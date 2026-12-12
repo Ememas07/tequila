@@ -45,6 +45,7 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
+    pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -76,6 +77,7 @@ impl Default for LaunchOptions {
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
+            kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -277,6 +279,7 @@ impl Config {
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
+            ("Kept mips budget", options.kept_mips_mb),
         ] {
             ensure!(
                 value.is_none_or(|amount| (1..=(u64::MAX >> 20)).contains(&amount)),

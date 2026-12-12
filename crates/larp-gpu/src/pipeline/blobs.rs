@@ -161,6 +161,11 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
     }
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
+    }
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -435,6 +440,20 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// The last graphics or mesh pipeline name for the warm manifest
+    /// on this thread ([`take_last_name`]).
+    static LAST_NAME: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Takes the graphics or mesh pipeline name recorded for the warm manifest
+/// on this thread, whether made, loaded or passed over.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The folder this run's blobs are kept in, if a cache folder is configured.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    entries()
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -457,11 +476,15 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Checks the cache during warming, before building the host description.
-pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
+/// Record the name once for the manifest and check the cache when warming.
+/// A compute pipeline always needs its host object and never uses the manifest.
+fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
+    if kind == "compute" {
+        return false;
+    }
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     if WARMING.get().0 && on_disk(name) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
         return true;
     }
     false
@@ -469,7 +492,7 @@ pub(crate) fn pass_over_if_on_disk(name: &str) -> bool {
 
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
+pub(crate) fn on_disk(name: &str) -> bool {
     if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
         return true;
     }
@@ -610,7 +633,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if kind != "compute" && pass_over_if_on_disk(name) {
+    if pass_over_if_on_disk(kind, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -1145,6 +1168,16 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_graphics_and_mesh_record_warm_manifest_names() {
+        let _ = take_last_name();
+        for kind in ["graphics", "mesh", "compute"] {
+            let (skipped, passed) = unless_on_disk(false, || pass_over_if_on_disk(kind, "name"));
+            assert!(!skipped && !passed);
+            assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
+        }
+    }
 
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {

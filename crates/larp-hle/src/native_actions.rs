@@ -28,7 +28,7 @@
 //! `ReadProcessMemory` syscalls.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -81,6 +81,11 @@ const KBM_SET_SOURCE_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x
 const SYSTEM_LOCK: usize = 0x0ab7_7b98;
 const CONTROLS_COUNT: usize = 0x0ab7_7bd4;
 const CONTROL_SIZE: usize = 0x160;
+/// Offset of the per-frame control state flags byte inside each `0x160`-byte control entry.
+/// Bit 1 (`0x02`) is set by `0x1401d66b0` (`or byte [rcx+0x158], 2`) when enabled and cleared
+/// by `0x1401d6790` (`and byte [rcx+0x158], 0xfd`) when disabled (e.g. `DISABLE_CONTROL_ACTION`).
+const CONTROL_FLAGS_OFFSET: u64 = 0x158;
+const CONTROL_ENABLED_BIT: u8 = 0x02;
 const SOURCES_CAP: usize = 0x0ab7_7e80;
 const SUB_SLOTS: usize = 0x0ab7_a0c0;
 const KBM_DEVICE: usize = 0x09ab_1bc0;
@@ -125,15 +130,98 @@ const HASH_DIVE: u32 = 0x0605_2d11;
 const HASH_VEH_CAR_AIM: u32 = 0x6777_b840;
 const HASH_VEH_BOAT_AIM: u32 = 0x92f5_f01e;
 
+// The radio station list also suppresses normal camera look.
+const RADIO_STICK_HASH: u32 = 0x69cf_4b1f;
+
 /// Minigame right-stick actions that require a steady positional 360-degree stick
-/// (hotwire/lockpick, fishing reel, rotate-right-stick minigames).
-const MINIGAME_RIGHT_STICK_HASHES: [u32; 6] = [
-    0xbd20_44f6, // INPUT_LOCKPICK_RIGHT_LR
-    0x1aaa_e62a, // INPUT_LOCKPICK_RIGHT_UD
-    0x4fd4_e558, // INPUT_MINIGAME_FISHING_RIGHT_AXIS_X
-    0x95f2_f193, // INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y
-    0x39ce_21f8, // INPUT_MINIGAME_ROTATE_RIGHT_STICK_X
-    0x4b91_c57f, // INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y
+/// (dual-stick and single-stick lockpicking, car slimjim/hotwire, safe cracking,
+/// fishing reel, rotate-right-stick minigames).
+const MINIGAME_RIGHT_STICK_HASHES: &[u32] = &[
+    joaat("INPUT_LOCKPICK_RIGHT_LR"),
+    joaat("INPUT_LOCKPICK_RIGHT_UD"),
+    joaat("INPUT_LOCKPICK_LR"),
+    joaat("INPUT_LOCKPICK_UD"),
+    joaat("INPUT_LOCKPICK_X"),
+    joaat("INPUT_LOCKPICK_Y"),
+    joaat("INPUT_LOCKPICK_AXIS_X"),
+    joaat("INPUT_LOCKPICK_AXIS_Y"),
+    joaat("INPUT_LOCKPICK_ROTATE_X"),
+    joaat("INPUT_LOCKPICK_ROTATE_Y"),
+    joaat("INPUT_SLIMJIM_LR"),
+    joaat("INPUT_SLIMJIM_UD"),
+    joaat("INPUT_SLIMJIM_RIGHT_LR"),
+    joaat("INPUT_SLIMJIM_RIGHT_UD"),
+    joaat("INPUT_SLIMJIM_X"),
+    joaat("INPUT_SLIMJIM_Y"),
+    joaat("INPUT_VEH_LOCKPICK_LR"),
+    joaat("INPUT_VEH_LOCKPICK_UD"),
+    joaat("INPUT_VEH_LOCKPICK_RIGHT_LR"),
+    joaat("INPUT_VEH_LOCKPICK_RIGHT_UD"),
+    joaat("INPUT_VEH_SLIMJIM_LR"),
+    joaat("INPUT_VEH_SLIMJIM_UD"),
+    joaat("INPUT_VEH_HOTWIRE_LR"),
+    joaat("INPUT_VEH_HOTWIRE_UD"),
+    joaat("INPUT_VEH_HOTWIRE_RIGHT_LR"),
+    joaat("INPUT_VEH_HOTWIRE_RIGHT_UD"),
+    joaat("INPUT_VEHICLE_LOCKPICK_LR"),
+    joaat("INPUT_VEHICLE_LOCKPICK_UD"),
+    joaat("INPUT_CARJACK_LR"),
+    joaat("INPUT_CARJACK_UD"),
+    joaat("INPUT_HIJACK_LR"),
+    joaat("INPUT_HIJACK_UD"),
+    joaat("INPUT_DOOR_LOCKPICK_LR"),
+    joaat("INPUT_DOOR_LOCKPICK_UD"),
+    joaat("INPUT_HOTWIRE_RIGHT_LR"),
+    joaat("INPUT_HOTWIRE_RIGHT_UD"),
+    joaat("INPUT_HOTWIRE_LR"),
+    joaat("INPUT_HOTWIRE_UD"),
+    joaat("INPUT_SAFE_CRACK_LR"),
+    joaat("INPUT_SAFE_CRACK_UD"),
+    joaat("INPUT_SAFE_DIAL_LR"),
+    joaat("INPUT_SAFE_DIAL_UD"),
+    joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_X"),
+    joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y"),
+    joaat("INPUT_MINIGAME_ROTATE_RIGHT_STICK_X"),
+    joaat("INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y"),
+    joaat("INPUT_MINIGAME_RIGHT_AXIS_X"),
+    joaat("INPUT_MINIGAME_RIGHT_AXIS_Y"),
+    joaat("INPUT_MINIGAME_RIGHT_LR"),
+    joaat("INPUT_MINIGAME_RIGHT_UD"),
+    joaat("INPUT_MINIGAME_RIGHT_STICK_X"),
+    joaat("INPUT_MINIGAME_RIGHT_STICK_Y"),
+    joaat("INPUT_MINIGAME_RIGHT_X"),
+    joaat("INPUT_MINIGAME_RIGHT_Y"),
+    joaat("INPUT_MINIGAME_STICK_LR"),
+    joaat("INPUT_MINIGAME_STICK_UD"),
+    // The van's slim jim break-in (names unknown): it disables `INPUT_LOOK_LR` / `INPUT_LOOK_UD`
+    // but leaves `INPUT_LOOK_*_ONLY` enabled, so the camera-look fallback below misses it.
+    0x8ca2_e22a,
+    0xbba2_a415,
+];
+
+/// Normal world camera-look right-stick actions. When NONE of these are enabled
+/// (`mapping + 0x41 == 1` AND `[control + 0x158] & 2 != 0`) while another right-stick
+/// control IS enabled, the game has suppressed camera look (e.g. via `DISABLE_CONTROL_ACTION`
+/// in clone-car-key / slimjim / single-stick minigames) and handed the right stick to a
+/// minigame, so mouse routes automatically to the positional 360° right stick without holding Alt.
+/// Frontend menus and the weapon wheel are already gated separately in `mnk.rs`.
+const CAMERA_LOOK_RIGHT_STICK_HASHES: &[u32] = &[
+    joaat("INPUT_LOOK_LR"),
+    joaat("INPUT_LOOK_UD"),
+    joaat("INPUT_LOOK_UP_ONLY"),
+    joaat("INPUT_LOOK_DOWN_ONLY"),
+    joaat("INPUT_LOOK_LEFT_ONLY"),
+    joaat("INPUT_LOOK_RIGHT_ONLY"),
+    joaat("INPUT_VEH_LOOK_LR"),
+    joaat("INPUT_VEH_LOOK_UD"),
+    joaat("INPUT_VEH_GUN_LR"),
+    joaat("INPUT_VEH_GUN_UD"),
+    joaat("INPUT_VEH_TURRET_LR"),
+    joaat("INPUT_VEH_TURRET_UD"),
+    joaat("INPUT_VEH_SUB_TURN_LR"),
+    joaat("INPUT_VEH_SUB_PITCH_UD"),
+    joaat("INPUT_AIM_LOOK_LR"),
+    joaat("INPUT_AIM_LOOK_UD"),
 ];
 
 /// Logical action slots.
@@ -334,7 +422,7 @@ pub(crate) fn clear_wheel() {
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
-static MINIGAME_RIGHT_STICK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
 static SLOT_USES_BUTTON: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(false) }; SLOT_COUNT];
@@ -354,15 +442,18 @@ struct CreatedMap {
 /// for Rust soundness, never contended in practice).
 #[derive(Default)]
 struct EngineState {
-    /// Cached `(control_index -> is_minigame_right_stick)` table populated once controls exist.
+    /// Cached control indices populated once controls exist.
     controls_len: usize,
     minigame_ctls: Vec<u16>,
+    camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
     /// Mapping address -> our patched `new_set` pointer, so each mapping is patched once
     /// and a recycled heap address with a fresh game set is safely detected and re-patched.
     patched: HashMap<u64, u64>,
     /// Actions we've already logged once on first patch.
     logged_hashes: Vec<u32>,
+    /// Active `RIGHT_X`/`RIGHT_Y` control hashes already logged once this run (diagnostic).
+    seen_right_stick_hashes: Vec<u32>,
     /// Created PC-only mappings (`INPUT_NEXT_WEAPON`, `INPUT_PREV_WEAPON`).
     created: Vec<CreatedMap>,
     /// Whether all KBM source records (`0x1020..`, `0x2200..`) have been pre-registered.
@@ -377,10 +468,30 @@ fn engine_state() -> std::sync::MutexGuard<'static, EngineState> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-/// True while GTA VI has any tracked lockpick / hotwire / fishing / rotate
-/// right-stick minigame mapping actively running (`+0x41 == 1`).
-pub(crate) fn minigame_right_stick_active() -> bool {
-    MINIGAME_RIGHT_STICK_ACTIVE.load(Ordering::Acquire)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum StickContext {
+    Idle,
+    Minigame,
+    Radio,
+}
+
+impl StickContext {
+    // Preserve the single-stick fallback on foot. In a vehicle the radio
+    // keeps cycling stations if the mouse holds a positional stick angle.
+    fn resolve(code: u8, seat: impl FnOnce() -> crate::vehicle::Seat) -> Self {
+        match code {
+            c if c == Self::Minigame as u8 => Self::Minigame,
+            c if c == Self::Radio as u8 => {
+                if seat() == crate::vehicle::Seat::None { Self::Minigame } else { Self::Radio }
+            }
+            _ => Self::Idle,
+        }
+    }
+}
+
+pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
+    StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
 }
 
 /// Installs the surgical native-action and active-context hook when `mnk` is active
@@ -463,10 +574,23 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
             update_control_indices(base as u64, &mut st);
-            let mg = scan_minigame_active(base as u64, &st.minigame_ctls);
-            let was_mg = MINIGAME_RIGHT_STICK_ACTIVE.swap(mg, Ordering::Release);
-            if mg != was_mg {
-                tracing::info!(active = mg, "native actions: right-stick minigame context switched");
+            let (context, matched_ctl) =
+                scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
+            if due_scan {
+                log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
+            }
+            if context as u8 != STICK_CONTEXT.swap(context as u8, Ordering::Release) {
+                let matched_hash = matched_ctl.and_then(|ctl| {
+                    controls_header(base as u64).and_then(|(count, cptr)| {
+                        (usize::from(ctl) < count).then(|| control_hash(cptr, usize::from(ctl)))
+                    })
+                });
+                tracing::info!(
+                    active = context == StickContext::Minigame,
+                    ?context,
+                    control_hash = format_args!("{:#010x}", matched_hash.unwrap_or(0)),
+                    "native actions: right-stick minigame context switched"
+                );
             }
             if cfg.enabled && subscribed {
                 if due_scan {
@@ -539,6 +663,17 @@ unsafe fn control_hash(cptr: u64, idx: usize) -> u32 {
     unsafe { ((cptr + (idx * CONTROL_SIZE) as u64 + 0x128) as *const u32).read_unaligned() }
 }
 
+unsafe fn control_enabled(cptr: u64, count: usize, ctl: u16) -> bool {
+    if cptr == 0 || usize::from(ctl) >= count {
+        return true;
+    }
+    let flags = unsafe {
+        ((cptr + (usize::from(ctl) * CONTROL_SIZE) as u64 + CONTROL_FLAGS_OFFSET) as *const u8)
+            .read()
+    };
+    (flags & CONTROL_ENABLED_BIT) != 0
+}
+
 /// Refreshes the cached minigame right-stick and `INPUT_JUMP` control indices
 /// whenever the controls array length changes (normally runs once at startup).
 unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
@@ -550,6 +685,7 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
     }
     st.controls_len = count;
     st.minigame_ctls.clear();
+    st.camera_look_ctls.clear();
     st.jump_ctl = None;
     for i in 0..count {
         let h = unsafe { control_hash(cptr, i) };
@@ -561,29 +697,63 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
         {
             st.minigame_ctls.push(idx);
         }
+        if CAMERA_LOOK_RIGHT_STICK_HASHES.contains(&h)
+            && let Ok(idx) = u16::try_from(i)
+        {
+            st.camera_look_ctls.push(idx);
+        }
     }
 }
 
-/// Read-only check: returns `true` iff any mapping currently listed under `RIGHT_X`
-/// (`0x3012`) or `RIGHT_Y` (`0x3013`) in the source map belongs to one of `minigame_ctls`
-/// and has its active byte (`+0x41`) set to `1`.
+/// Return the active right-stick context and matching control index. A known
+/// minigame takes priority over the radio, which takes priority over the guess
+/// based on missing camera look. A minigame is detected when either:
+/// 1. Any active mapping (`+0x41 == 1`) under `RIGHT_X` (`0x3012`) or `RIGHT_Y` (`0x3013`)
+///    belongs to `minigame_ctls`, OR
+/// 2. At least one right-stick mapping is active while NO normal camera/look/frontend
+///    mapping (`camera_look_ctls`) is active — catching single-right-stick minigames
+///    (e.g. car door slimjim/lockpick) even when their `INPUT_*` name is unknown.
 ///
 /// Split into a pure slice/pointer helper [`scan_minigame_active_in_map`] so unit tests
 /// can validate the exact source-map and mapping offsets against a synthetic arena.
-unsafe fn scan_minigame_active(base: u64, minigame_ctls: &[u16]) -> bool {
-    if minigame_ctls.is_empty() {
-        return false;
+unsafe fn scan_minigame_active(
+    base: u64,
+    minigame_ctls: &[u16],
+    camera_look_ctls: &[u16],
+) -> (StickContext, Option<u16>) {
+    if minigame_ctls.is_empty() && camera_look_ctls.is_empty() {
+        return (StickContext::Idle, None);
     }
+    let (controls_count, controls_ptr) = unsafe { controls_header(base) }.unwrap_or((0, 0));
     let hdr = (base as usize + SOURCES_CAP) as *const u8;
     let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
     let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
-    unsafe { scan_minigame_active_in_map(groups, gptr, minigame_ctls) }
+    unsafe {
+        scan_minigame_active_in_map(
+            groups,
+            gptr,
+            controls_count,
+            controls_ptr,
+            minigame_ctls,
+            camera_look_ctls,
+        )
+    }
 }
 
-unsafe fn scan_minigame_active_in_map(groups: usize, gptr: u64, minigame_ctls: &[u16]) -> bool {
-    if groups == 0 || groups >= 4096 || !ptr_ok(gptr) || minigame_ctls.is_empty() {
-        return false;
+unsafe fn scan_minigame_active_in_map(
+    groups: usize,
+    gptr: u64,
+    controls_count: usize,
+    controls_ptr: u64,
+    minigame_ctls: &[u16],
+    camera_look_ctls: &[u16],
+) -> (StickContext, Option<u16>) {
+    if groups == 0 || groups >= 4096 || !ptr_ok(gptr) || (minigame_ctls.is_empty() && camera_look_ctls.is_empty()) {
+        return (StickContext::Idle, None);
     }
+    let mut any_camera_look = false;
+    let mut radio = None;
+    let mut first_active_non_camera: Option<u16> = None;
     for g in 0..groups {
         let blk = gptr + (g * 0x790) as u64;
         for j in 0..16u64 {
@@ -609,14 +779,104 @@ unsafe fn scan_minigame_active_in_map(groups: usize, gptr: u64, minigame_ctls: &
                     }
                     let ctl = unsafe { ((m + 0x18) as *const u16).read_unaligned() };
                     let active = unsafe { ((m + 0x41) as *const u8).read() };
-                    if active == 1 && minigame_ctls.contains(&ctl) {
-                        return true;
+                    if active != 1 {
+                        continue;
+                    }
+                    if !unsafe { control_enabled(controls_ptr, controls_count, ctl) } {
+                        continue;
+                    }
+                    if minigame_ctls.contains(&ctl) {
+                        return (StickContext::Minigame, Some(ctl));
+                    }
+                    if camera_look_ctls.contains(&ctl) {
+                        any_camera_look = true;
+                    } else if !any_camera_look && radio.is_none() {
+                        first_active_non_camera.get_or_insert(ctl);
+                        if controls_ptr != 0 && usize::from(ctl) < controls_count
+                            && unsafe { control_hash(controls_ptr, usize::from(ctl)) } == RADIO_STICK_HASH
+                        {
+                            radio = Some(ctl);
+                        }
                     }
                 }
             }
         }
     }
-    false
+    if !camera_look_ctls.is_empty() && !any_camera_look {
+        if radio.is_some() {
+            return (StickContext::Radio, radio);
+        }
+        if first_active_non_camera.is_some() {
+            return (StickContext::Minigame, first_active_non_camera);
+        }
+    }
+    (StickContext::Idle, None)
+}
+
+/// Logs each distinct active (`+0x41 == 1`) control hash bound to `RIGHT_X`/`RIGHT_Y`
+/// once per session so any new minigame right-stick control is immediately identifiable
+/// in `launcher.log`.
+unsafe fn log_new_right_stick_controls(base: u64, seen: &mut Vec<u32>) {
+    if seen.len() >= 64 {
+        return;
+    }
+    let Some((count, cptr)) = (unsafe { controls_header(base) }) else {
+        return;
+    };
+    let hdr = (base as usize + SOURCES_CAP) as *const u8;
+    let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
+    let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+    if groups == 0 || groups >= 4096 || !ptr_ok(gptr) {
+        return;
+    }
+    for g in 0..groups {
+        let blk = gptr + (g * 0x790) as u64;
+        for j in 0..16u64 {
+            let ctrl = unsafe { ((blk + j) as *const u8).read() };
+            if ctrl >= 0x80 {
+                continue;
+            }
+            let rec = blk + 0x10 + j * 0x78;
+            let key = unsafe { (rec as *const u32).read_unaligned() };
+            if key != RIGHT_X && key != RIGHT_Y {
+                continue;
+            }
+            for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
+                let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
+                let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+                if n == 0 || n > 256 || !ptr_ok(p) {
+                    continue;
+                }
+                for q in 0..n {
+                    let m = unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() };
+                    if !ptr_ok(m) {
+                        continue;
+                    }
+                    let active = unsafe { ((m + 0x41) as *const u8).read() };
+                    if active != 1 {
+                        continue;
+                    }
+                    let ctl = usize::from(unsafe { ((m + 0x18) as *const u16).read_unaligned() });
+                    if ctl >= count {
+                        continue;
+                    }
+                    let h = unsafe { control_hash(cptr, ctl) };
+                    if !seen.contains(&h) {
+                        seen.push(h);
+                        tracing::debug!(
+                            axis = if key == RIGHT_X { "RIGHT_X" } else { "RIGHT_Y" },
+                            ctl,
+                            hash = format_args!("{h:#010x}"),
+                            "native actions: observed active right-stick control"
+                        );
+                        if seen.len() >= 64 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,12 +1496,14 @@ mod tests {
         assert_eq!(joaat("INPUT_DIVE"), HASH_DIVE);
         assert_eq!(joaat("INPUT_VEH_CAR_AIM"), HASH_VEH_CAR_AIM);
         assert_eq!(joaat("INPUT_VEH_BOAT_AIM"), HASH_VEH_BOAT_AIM);
-        assert_eq!(joaat("INPUT_LOCKPICK_RIGHT_LR"), MINIGAME_RIGHT_STICK_HASHES[0]);
-        assert_eq!(joaat("INPUT_LOCKPICK_RIGHT_UD"), MINIGAME_RIGHT_STICK_HASHES[1]);
-        assert_eq!(joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_X"), MINIGAME_RIGHT_STICK_HASHES[2]);
-        assert_eq!(joaat("INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y"), MINIGAME_RIGHT_STICK_HASHES[3]);
-        assert_eq!(joaat("INPUT_MINIGAME_ROTATE_RIGHT_STICK_X"), MINIGAME_RIGHT_STICK_HASHES[4]);
-        assert_eq!(joaat("INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y"), MINIGAME_RIGHT_STICK_HASHES[5]);
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbd20_44f6)); // INPUT_LOCKPICK_RIGHT_LR
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x1aaa_e62a)); // INPUT_LOCKPICK_RIGHT_UD
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x4fd4_e558)); // INPUT_MINIGAME_FISHING_RIGHT_AXIS_X
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x95f2_f193)); // INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x39ce_21f8)); // INPUT_MINIGAME_ROTATE_RIGHT_STICK_X
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x4b91_c57f)); // INPUT_MINIGAME_ROTATE_RIGHT_STICK_Y
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x8ca2_e22a)); // van slim jim break-in, X
+        assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbba2_a415)); // van slim jim break-in, Y
         // Case-insensitive parity.
         assert_eq!(joaat("input_next_weapon"), joaat("INPUT_NEXT_WEAPON"));
     }
@@ -1299,17 +1561,111 @@ mod tests {
 
         let gptr = std::ptr::addr_of!(group) as u64;
         let minigame_ctls = [lockpick_ctl, 0x01a5];
+        let camera_ctls = [0x0007u16];
 
         // Inactive mapping -> false.
-        assert!(!unsafe { scan_minigame_active_in_map(1, gptr, &minigame_ctls) });
+        assert_eq!(
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            (StickContext::Idle, None)
+        );
 
-        // Activate mapping (+0x41 = 1) -> detected immediately.
+        // Activate known minigame mapping (+0x41 = 1) -> detected immediately.
         mapping.bytes[0x41] = 1;
-        assert!(unsafe { scan_minigame_active_in_map(1, gptr, &minigame_ctls) });
+        assert_eq!(
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            (StickContext::Minigame, Some(lockpick_ctl))
+        );
 
-        // Unrelated control index -> false.
-        let other_ctl: u16 = 0x0007;
-        mapping.bytes[0x18..0x1a].copy_from_slice(&other_ctl.to_le_bytes());
-        assert!(!unsafe { scan_minigame_active_in_map(1, gptr, &minigame_ctls) });
+        // Normal camera look control active -> false (normal gameplay).
+        let camera_ctl: u16 = 0x0007;
+        mapping.bytes[0x18..0x1a].copy_from_slice(&camera_ctl.to_le_bytes());
+        assert_eq!(
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            (StickContext::Idle, None)
+        );
+
+        // Unknown single-stick minigame active while camera look is inactive -> detected!
+        let single_stick_ctl: u16 = 0x02bb;
+        mapping.bytes[0x18..0x1a].copy_from_slice(&single_stick_ctl.to_le_bytes());
+        assert_eq!(
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            (StickContext::Minigame, Some(single_stick_ctl))
+        );
+
+        // Camera look mapping stays active (+0x41 == 1), but script disables it via
+        // `DISABLE_CONTROL_ACTION` (clearing bit 1 of `[control + 0x158]`) while a
+        // script right-stick control remains enabled -> detected immediately!
+        #[derive(Clone)]
+        #[repr(C, align(8))]
+        struct FakeControl {
+            bytes: [u8; CONTROL_SIZE],
+        }
+        let mut controls = vec![FakeControl { bytes: [0; CONTROL_SIZE] }; 16];
+        let cam_ctl: u16 = 3;
+        let script_rs_ctl: u16 = 5;
+        controls[usize::from(cam_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+        controls[usize::from(script_rs_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+
+        let mut cam_map = FakeMapping { bytes: [0; 0x60] };
+        cam_map.bytes[0x18..0x1a].copy_from_slice(&cam_ctl.to_le_bytes());
+        cam_map.bytes[0x41] = 1;
+        let mut script_map = FakeMapping { bytes: [0; 0x60] };
+        script_map.bytes[0x18..0x1a].copy_from_slice(&script_rs_ctl.to_le_bytes());
+        script_map.bytes[0x41] = 1;
+
+        let both_entries: [u64; 2] = [
+            std::ptr::addr_of!(cam_map) as u64,
+            std::ptr::addr_of!(script_map) as u64,
+        ];
+        group.bytes[rec_off + 0x0c..rec_off + 0x10].copy_from_slice(&2u32.to_le_bytes());
+        group.bytes[rec_off + 0x10..rec_off + 0x18]
+            .copy_from_slice(&(both_entries.as_ptr() as u64).to_le_bytes());
+
+        let cptr = controls.as_ptr() as u64;
+        // Both enabled -> normal camera look (not minigame).
+        assert_eq!(
+            unsafe {
+                scan_minigame_active_in_map(1, gptr, controls.len(), cptr, &minigame_ctls, &[cam_ctl])
+            },
+            (StickContext::Idle, None)
+        );
+        // Script disables camera look (`[control + 0x158] &= ~2`) -> minigame activates immediately!
+        controls[usize::from(cam_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = 0;
+        assert_eq!(
+            unsafe {
+                scan_minigame_active_in_map(1, gptr, controls.len(), cptr, &minigame_ctls, &[cam_ctl])
+            },
+            (StickContext::Minigame, Some(script_rs_ctl))
+        );
+
+        controls[usize::from(script_rs_ctl)].bytes[0x128..0x12c]
+            .copy_from_slice(&0x69cf_4b1fu32.to_le_bytes());
+        let scan = |known: &[u16]| unsafe {
+            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, &[cam_ctl])
+        };
+        assert_eq!(scan(&minigame_ctls), (StickContext::Radio, Some(script_rs_ctl)));
+        assert_eq!(scan(&[script_rs_ctl]), (StickContext::Minigame, Some(script_rs_ctl)));
+
+        // An unrelated mapping preceding the radio must not hide it. A known
+        // minigame still wins, and an enabled camera cancels the fallback.
+        controls[usize::from(cam_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+        let scan_both = |known: &[u16], camera: &[u16]| unsafe {
+            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, camera)
+        };
+        assert_eq!(scan_both(&[], &[7]), (StickContext::Radio, Some(script_rs_ctl)));
+        assert_eq!(scan_both(&[cam_ctl], &[7]), (StickContext::Minigame, Some(cam_ctl)));
+        assert_eq!(scan_both(&[], &[cam_ctl]), (StickContext::Idle, None));
+    }
+
+    #[test]
+    fn radio_context_only_suppresses_stick_in_a_vehicle() {
+        use crate::vehicle::Seat;
+        use StickContext::*;
+        assert_eq!(StickContext::resolve(Radio as u8, || Seat::None), Minigame);
+        for seat in [Seat::Driver, Seat::BoatDriver, Seat::AircraftPilot, Seat::Passenger] {
+            assert_eq!(StickContext::resolve(Radio as u8, || seat), Radio);
+        }
+        assert_eq!(StickContext::resolve(Minigame as u8, || unreachable!()), Minigame);
+        assert_eq!(StickContext::resolve(Idle as u8, || unreachable!()), Idle);
     }
 }

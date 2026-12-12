@@ -4324,7 +4324,7 @@ function mountShell(): void {
             ${icons.kofi}<span>Buy me a coffee</span>
           </button>
           <button type="button" class="top-ver-btn" id="rail-update-btn" data-action="check-update" title="Check for TEQUILA updates">
-            <span class="rail-update-ver">v0.1.0</span>
+            <span class="rail-update-ver">v0.2.0</span>
           </button>
           <div class="win-controls" aria-label="Window controls">
             <button type="button" class="win-btn" data-action="win-min" title="Minimize" aria-label="Minimize window">${icons.winMin}</button>

@@ -229,6 +229,15 @@ export const launchFields: LaunchFieldMeta[] = [
     unit: 'MB',
   },
   {
+    key: 'keptMipsMb',
+    label: 'VRAM Mip Cache',
+    description: 'VRAM reserved for keeping streamed texture mips resident (2048 MB recommended on 16 GB+ GPUs).',
+    control: 'integer',
+    min: 1,
+    placeholder: 'Auto',
+    unit: 'MB',
+  },
+  {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
     description: 'Maximum decoded data kept in the DirectStorage disk cache.',
@@ -425,6 +434,7 @@ export const advancedEngineFields: string[] = [
   'mipBias',
   'streamBudget',
   'cardBudget',
+  'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',

@@ -19,35 +19,19 @@ use crate::host::HostList;
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
+const DEFAULT_FRESH_FRAMES: u64 = 30;
 const GIVE_UP_AFTER: u64 = 30;
 
 fn fresh_frames() -> u64 {
-    static FRESH: OnceLock<u64> = OnceLock::new();
-    *FRESH.get_or_init(|| {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
         std::env::var("LARP_RR_FRESH_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|n| n.clamp(4, 600))
-            .unwrap_or(30)
+            .map(|n| n.clamp(1, 600))
+            .unwrap_or(DEFAULT_FRESH_FRAMES)
     })
 }
-
-/// Consecutive 3D upscaler dispatches whose G-buffer age exceeds [`fresh_frames`]
-/// before falling back to DLSS SR (`LARP_RR_FALLBACK_DISPATCHES`, default 4).
-/// Prevents 2-5s black-screen cutscene fades (`no_inputs`) from triggering a
-/// 1-frame RR -> DLSS SR -> RR denoiser switch hitch on the first 3D frame back.
-fn fallback_dispatches() -> u64 {
-    static N: OnceLock<u64> = OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("LARP_RR_FALLBACK_DISPATCHES")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|n| n.clamp(1, 30))
-            .unwrap_or(4)
-    })
-}
-
-static STALE_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
@@ -257,15 +241,15 @@ impl Map {
         Ok(map)
     }
 
-    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
-        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
-            slots.push(("roughness", s));
-        }
-        if let Some(s) = self.specular_motion {
-            slots.push(("specmv", s));
-        }
-        slots
+    fn slots(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        let roughness = match self.roughness {
+            Roughness::Packed => None,
+            Roughness::Slot(s) | Roughness::Gloss(s) => Some(("roughness", s)),
+        };
+        [("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)]
+            .into_iter()
+            .chain(roughness)
+            .chain(self.specular_motion.map(|s| ("specmv", s)))
     }
 
     fn roughness_slot(&self) -> usize {
@@ -289,7 +273,7 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -303,7 +287,7 @@ pub(crate) fn map() -> Option<Result<&'static Map, String>> {
         }
     })
     .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+    .map(|r| r.as_ref().map_err(String::as_str))
 }
 
 fn srgb(format: u32) -> bool {
@@ -398,6 +382,12 @@ pub(crate) fn view() -> Option<View> {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
+}
+
+// Both SR and RR call took() on success. This survives the periodic reset
+// of the DLSS diagnostics counters, including during a G-buffer probe.
+fn has_evaluated() -> bool {
+    LAST_TAKEN.load(Relaxed) != 0
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -520,15 +510,7 @@ pub(crate) fn gather(
     };
     let fresh = fresh_frames();
     if now.saturating_sub(bound.frame) > fresh {
-        let stale = STALE_DISPATCHES.fetch_add(1, Relaxed) + 1;
-        if stale >= fallback_dispatches() {
-            return fallback(&format!(
-                "G-buffer {} not bound in the last {fresh} frames ({stale} dispatches)",
-                gbuffer::pass_key(&map.pass)
-            ));
-        }
-    } else {
-        STALE_DISPATCHES.store(0, Relaxed);
+        return fallback(&format!("G-buffer {} not bound in the last {fresh} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
@@ -663,11 +645,14 @@ mod tests {
     #[test]
     fn switching_triggers_reset_only_when_changing_mode() {
         LAST_TAKEN.store(0, Relaxed);
+        assert!(!has_evaluated());
         assert!(!switching(true) && !switching(false));
         took(false);
+        assert!(has_evaluated());
         assert!(!switching(false));
         assert!(switching(true));
         took(true);
+        assert!(has_evaluated());
         assert!(!switching(true));
         assert!(switching(false));
         LAST_TAKEN.store(0, Relaxed);

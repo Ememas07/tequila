@@ -219,6 +219,56 @@ fn files() -> &'static HashMap<ReplacementKey, File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// A deterministic digest of every active shader replacement (bytes, `.views`,
+/// and `.interface`), for the pipeline warm manifest (`pipeline::manifest`).
+pub(crate) fn identity() -> [u8; 32] {
+    static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+    *IDENTITY.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        let Some(Ok(files)) = FOLDER.get() else {
+            hash.update(b"no shader replacements");
+            return *hash.finalize().as_bytes();
+        };
+        let mut keys: Vec<&ReplacementKey> = files.keys().collect();
+        keys.sort_unstable_by_key(|k| (k.0.0, k.1));
+        hash.update(&(keys.len() as u64).to_le_bytes());
+        for key in keys {
+            let file = &files[key];
+            hash.update(&key.0.0.to_le_bytes());
+            hash.update(&(key.1.len() as u64).to_le_bytes());
+            hash.update(key.1.as_bytes());
+            hash.update(&(file.bytes.len() as u64).to_le_bytes());
+            hash.update(&file.bytes);
+            hash.update(&[u8::from(file.heap)]);
+            hash.update(&(file.views.len() as u64).to_le_bytes());
+            for v in &file.views {
+                hash.update(&v.slot.to_le_bytes());
+                hash.update(&v.dword.to_le_bytes());
+                hash.update(&[u8::from(v.positions)]);
+            }
+            match &file.interface {
+                Some(iface) => {
+                    hash.update(&[1]);
+                    hash.update(&[u8::from(iface.group_base.is_some())]);
+                    hash.update(&iface.group_base.unwrap_or(0).to_le_bytes());
+                    hash.update(&[u8::from(iface.strides)]);
+                    hash.update(&(iface.samplers.len() as u64).to_le_bytes());
+                    for (words, cmp) in &iface.samplers {
+                        for w in words {
+                            hash.update(&w.to_le_bytes());
+                        }
+                        hash.update(&[u8::from(*cmp)]);
+                    }
+                }
+                None => {
+                    hash.update(&[0]);
+                }
+            }
+        }
+        *hash.finalize().as_bytes()
+    })
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
 /// first that exists of `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
@@ -253,7 +303,7 @@ const RETIRED: &[&str] = &[
     // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
     // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
     // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
-    // flicker, and tree model swapping on NVIDIA). Compute replacements remain active.
+    // flicker, and tree model swapping on NVIDIA).
     "64ea0f3428db6a24.pixel",
     "6539386abadf88c7.pixel",
     "43e24028d4a1faef.pixel",
@@ -267,6 +317,8 @@ const RETIRED: &[&str] = &[
     "72c739b61097456d.vertex",
     "f841ad74ec6e7367.mesh",
     "5bd95fdec765c0d6.mesh",
+    // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
+    "6697dff15287e544.compute",
 ];
 
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
@@ -904,6 +956,8 @@ mod tests {
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));

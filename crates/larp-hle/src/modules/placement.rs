@@ -210,7 +210,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+fn better() -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -226,7 +226,9 @@ fn better() -> Option<u64> {
         .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let preferred = if under & fast != 0 { under & fast } else { fast };
+    // A second equal-class cache domain is not an efficiency core.
+    Some((preferred, fast))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -273,7 +275,10 @@ pub fn start() {
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
-static PROCESS_MASK: AtomicU64 = AtomicU64::new(0);
+fn spare_cores(allowed: u64, fast: u64) -> u64 {
+    let slow = allowed & !fast;
+    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
+}
 
 fn background_ecores_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -307,10 +312,18 @@ pub(crate) fn background_ecores_count() -> usize {
 /// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
 pub(crate) fn bind_background_ecores(ecores_only: bool) {
     let Some(bg_mask) = background_ecores_mask() else { return };
-    let proc_mask = PROCESS_MASK.load(Relaxed) as usize;
-    let target = if ecores_only { bg_mask } else if proc_mask != 0 { proc_mask } else { return };
+    // Restore the worker's original affinity on bulk loads. Its inherited
+    // mask may be narrower than the process-wide mask.
+    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+    let previous = OLD.get();
+    if ecores_only == (previous != 0) { return; }
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    let _ = set(current_thread(), target);
+    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
+    if old == 0 {
+        tracing::debug!("thread placement: background affinity request declined");
+        return;
+    }
+    OLD.set(if ecores_only { old } else { 0 });
     static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if ecores_only && !LOGGED.swap(true, Relaxed) {
         tracing::info!(
@@ -338,7 +351,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some((better, fast)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -351,14 +364,12 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    PROCESS_MASK.store(allowed as u64, Relaxed);
-    BACKGROUND_MASK.store((allowed as u64) & !wanted, Relaxed);
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+        background = ?background_ecores_mask().map(|m| listed(m as u64)),
+        "thread placement: selected title and background processors"
     );
     Some(wanted as usize)
 }
@@ -734,6 +745,14 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+
+    #[test]
+    fn background_affinity_respects_classes_and_process_restrictions() {
+        assert_eq!(super::spare_cores(0xffff, 0x0fff), 0xf000);
+        assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
+        assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
+        assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
+    }
 
     #[test]
     fn symmetric_l3_domains_choose_one_console_sized_domain() {
