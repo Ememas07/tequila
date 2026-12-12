@@ -1,6 +1,6 @@
-# Recommended Configuration for Tequila (`v0.2.0` — PS5 Pro+ Fidelity Profile)
+# Recommended Configuration for Tequila (`v0.2.0` — Maxed-Out Visuals Profile)
 
-These settings were A/B benchmarked on **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM (3440x1440 HDR10 VRR)** to deliver **PS5 Pro+ visual fidelity** (grain-free RT shadows, sharp particles/VFX, zero VRS blur) alongside **zero steady hitches and zero pipeline stalls**.
+These settings were A/B benchmarked on **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM (3440x1440 HDR10 VRR)** to push **visual quality to the max** (grain-free RT shadows, sharp particles/VFX, zero VRS blur) alongside **zero steady hitches and zero pipeline stalls**.
 
 ---
 
@@ -46,7 +46,7 @@ You do **not** need to set these manually — Tequila `v0.2.0` enables them auto
 
 ---
 
-## 4. Recommended `settings.ini` (PS5 Pro+ Ultra Fidelity + Sharp Particles/VFX)
+## 4. Recommended `settings.ini` (Maxed-Out Ultra Visuals + Sharp Particles/VFX)
 
 Key A/B-proven choices:
 - **`vrs_enabled = off` + `particle_quality = ultra` + `volumetrics_quality = ultra` + `lens_flares_screen_res_div_exponent = 0`:** Eliminates Variable Rate Shading softness on particles, smoke, foliage, and VFX.
