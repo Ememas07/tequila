@@ -57,6 +57,38 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
+const SUN_TILE_PACK: &[Code] = &[
+    // 2f03a2df10503cef packs material flags for each 16x16 sun-shadow tile.
+    // The low field (s8) is already ANDed with 15 or set to 2. The OR
+    // reduction in s20 can also carry bit 5. Shifting it into R8_UINT
+    // saturates the whole byte to 255 on this path, falsely setting bit 1
+    // (skip shadow classification). Narrow the upper field too. The
+    // fields are disjoint so (s9 << 4) + s8 is exactly the packed byte.
+    // Both SCC results are dead before the next scalar shift at 0x1390.
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        every_host: true,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        every_host: true,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+    },
+];
+
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_SUN_TILE_PACK")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")))
+}
+
 const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
@@ -67,6 +99,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
+        .chain(SUN_TILE_PACK.iter().filter(move |r| r.fnv == fnv && sun_tile_pack()))
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -775,6 +808,45 @@ mod tiled_shadow_tests {
                   0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
+        }
+    }
+}
+
+// Whiskey f0df676 (GPL-3.0): see SUN_TILE_PACK.
+#[cfg(test)]
+mod sun_tile_tests {
+    use super::SUN_TILE_PACK;
+
+    #[test]
+    fn packed_tile_writes_are_single_word_scalar_edits() {
+        let mut bytes = Vec::new();
+        for (patch, offset) in SUN_TILE_PACK.iter().zip([0x1330, 0x1354]) {
+            assert_eq!((patch.len, patch.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
+            assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
+            bytes.extend(patch.words[0].to_le_bytes());
+        }
+        bytes.extend(0xbf81_0000u32.to_le_bytes());
+        let ins = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(ins[0].name(), Some("s_and_b32"));
+        assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
+        assert_eq!(ins[2].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn material_bits_cannot_set_unrelated_shadow_flags() {
+        let [mask, pack] = SUN_TILE_PACK else { panic!("expected two edits") };
+        // SOP2 destination and two scalar source encodings.
+        let regs = |w: u32| ((w >> 16) & 127, w & 255, (w >> 8) & 255);
+        let (dst, src, literal) = regs(mask.words[0]);
+        let (out, high, low) = regs(pack.words[0]);
+        assert_eq!((dst, src, literal), (9, 20, 128 + 15));
+        assert_eq!((out, high, low), (46, dst, 8));
+        for any in 0..=255u32 {
+            for all in 0..=15 {
+                let packed = ((any & (literal - 128)) << 4) + all;
+                assert_eq!(packed.min(255), ((any << 4) | all) & 255);
+                assert_eq!(packed & 2, all & 2);
+            }
         }
     }
 }
