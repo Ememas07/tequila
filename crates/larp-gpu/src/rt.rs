@@ -171,7 +171,6 @@ struct Ready {
     /// instance misses: written by shaders, read here, plus its cached GPU address.
     counts: ID3D12Resource,
     counts_gpu: u64,
-    #[cfg(feature = "diagnostics")]
     counts_data: usize,
     copies: Copies,
 }
@@ -297,7 +296,6 @@ fn make_ready() -> Option<Ready> {
         empty_gpu,
         counts,
         counts_gpu,
-        #[cfg(feature = "diagnostics")]
         counts_data: data as usize,
         copies,
     })
@@ -828,7 +826,6 @@ impl Refusal {
         Refusal::Header,
     ];
 
-    #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
             Refusal::VertexFormat => "vertex format",
@@ -5858,6 +5855,48 @@ fn positions_report(frames: f64, delta: &[u32]) {
         f64::from(d(12)) / frames,
         f64::from(d(13)) / frames,
     );
+}
+
+/// Release builds: one line per report interval saying whether ray tracing saw the scene the
+/// raster passes drew (BuildWatch audit, item B). Instances that name no host structure miss
+/// geometry in every ray-traced pass; refused builds and builds without memory or a list leave
+/// structures out. Diagnostics builds report the same counters in full ([`report`]).
+#[cfg(not(feature = "diagnostics"))]
+pub(crate) fn completeness(frames: f64) {
+    static LAST_MISSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(ready) = made() else { return };
+    let c: Vec<u64> = C.iter().map(|v| v.swap(0, Ordering::Relaxed)).collect();
+    let refused: u64 = (0..Refusal::ALL.len()).map(|i| c[C_REFUSED + i]).sum();
+    let reasons: Vec<String> = Refusal::ALL
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| c[C_REFUSED + i] > 0)
+        .map(|(i, r)| format!("{} {}", r.name(), c[C_REFUSED + i]))
+        .collect();
+    // SAFETY: the counts buffer's persistent mapping (COUNTS_DWORDS dwords); shaders add to it
+    // while it is read, so a count may be one behind.
+    let now = unsafe { *(ready.counts_data as *const u32).add(larp_shader::emit::sites::RT_COUNTS as usize) };
+    let misses = now.wrapping_sub(LAST_MISSES.swap(now, Ordering::Relaxed));
+    let gaps = refused + c[C_NO_MEMORY] + c[C_NO_LIST] + u64::from(misses);
+    let per = |n: u64| n as f64 / frames.max(1.0);
+    let line = format!(
+        "ray tracing completeness per frame: builds {:.1}, top-level builds {:.1}; instances naming no host \
+         structure {:.2}; builds refused {:.2} ({}); \
+         without memory {:.2}, without a list {:.2}; updates without a structure {:.2}",
+        per(c[C_BUILDS]),
+        per(c[C_TOPS]),
+        per(u64::from(misses)),
+        per(refused),
+        if reasons.is_empty() { "none".to_owned() } else { reasons.join(", ") },
+        per(c[C_NO_MEMORY]),
+        per(c[C_NO_LIST]),
+        per(c[C_UPDATE_WITHOUT]),
+    );
+    if gaps == 0 {
+        tracing::info!("{line}");
+    } else {
+        tracing::warn!("{line}");
+    }
 }
 
 /// Counter values at the last report: the sites' cells, instance misses.

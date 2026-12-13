@@ -1971,16 +1971,14 @@ fn streamline_frame(
     // record it before F9 applies its post-rearm grace estimate.
     SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
     let (status, presented) = if let Some((status, presented, most)) = state {
-        // The panel's shown rate (F9) counts only the frames Streamline actually
-        // generated. Allow a brief post-rearm grace window (5 presents) so
-        // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157).
-        let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
+        // The panel's shown rate (F9) counts only the frames Streamline reports as
+        // presented. Tequila: no estimate from the requested count after a re-arm
+        // (VODKA 0.7.0 added `active_count` for 5 presents); a window the SDK
+        // reports as one frame reads as 1x until it reports more (BuildWatch, item E).
+        REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).ok();
         let extra = if presented >= 2 {
             REARM_GRACE.store(0, Relaxed);
             presented - 1
-        } else if status == 0 && focused && grace > 0 {
-            active_count
         } else {
             0
         };

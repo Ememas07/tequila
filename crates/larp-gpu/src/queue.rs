@@ -488,6 +488,28 @@ fn release_held_flagged(all: bool, by: Releaser) {
 }
 
 /// One pass over the waiting queues, [`RELEASING`] held by the caller.
+/// Waits a present passed unmet (BuildWatch audit, item C): a fence below its value, a memory
+/// value not reached. Each one means the part behind it ran before what it waited for.
+const FORCED_FENCE: usize = 0;
+const FORCED_VALUE: usize = 1;
+static FORCED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One line per report interval: how many held waits presents passed unmet.
+pub(crate) fn forced_report(frames: f64) {
+    let [fence, value] = [FORCED_FENCE, FORCED_VALUE].map(|i| FORCED[i].swap(0, Ordering::Relaxed));
+    let line = format!(
+        "queues: waits a present passed unmet per frame: fence {:.2}, memory value {:.2} (0 means every held \
+         submission ran after what it waited for)",
+        fence as f64 / frames.max(1.0),
+        value as f64 / frames.max(1.0),
+    );
+    if fence + value == 0 {
+        tracing::info!("{line}");
+    } else {
+        tracing::warn!("{line}");
+    }
+}
+
 fn drain_held(all: bool) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
@@ -506,9 +528,14 @@ fn drain_held(all: bool) {
                 let met = match held.front() {
                     None => break,
                     Some(Held::Wait(fence, value))
-                        if !all && crate::fence::value(fence.as_this()) < *value =>
+                        if crate::fence::value(fence.as_this()) < *value =>
                     {
-                        break;
+                        if !all {
+                            break;
+                        }
+                        // Passed at a present before its fence reached the value.
+                        FORCED[FORCED_FENCE].fetch_add(1, Ordering::Relaxed);
+                        None
                     }
                     Some(Held::Value(wait)) => match value_met(wait) {
                         None if !all => {
@@ -534,6 +561,7 @@ fn drain_held(all: bool) {
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && met.is_none() {
+                            FORCED[FORCED_VALUE].fetch_add(1, Ordering::Relaxed);
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(

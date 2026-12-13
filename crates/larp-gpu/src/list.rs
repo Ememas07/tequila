@@ -2417,6 +2417,7 @@ mod state {
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
+            crate::draw::note_dropped();
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
@@ -2435,6 +2436,7 @@ mod state {
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
+            crate::draw::note_dropped();
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));

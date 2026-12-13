@@ -2621,6 +2621,13 @@ fn meets(joined: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
 }
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// A draw or dispatch the list layer drops before it reaches a [`State`] (an indirect mesh
+/// dispatch, the y and z groups of a mesh dispatch): counted with the rest, so a frame missing
+/// it never reads as complete (BuildWatch audit, item D).
+pub(crate) fn note_dropped() {
+    DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -5097,6 +5104,8 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            // Counted like every other dropped dispatch, so a frame missing it never reads as complete.
+            DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if !self.bind(list, p, true) {

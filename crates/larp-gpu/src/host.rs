@@ -15374,6 +15374,9 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             crate::cardzones::report();
+            #[cfg(not(feature = "diagnostics"))]
+            crate::rt::completeness(frames);
+            crate::queue::forced_report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
