@@ -278,6 +278,35 @@ mod tests {
         assert_eq!(unsafe { (view as *const [u8; 32]).read() }, replacement);
         assert_ne!(shadow_view(row, (BUILT + 1) * 16, 0), view);
     }
+
+    #[test]
+    fn asked_with_respects_auto_and_explicit_async_compute() {
+        // Whiskey's cases: `auto` keeps 5 (None) while async compute is active, 8 when it is off.
+        assert_eq!(asked_with(8, Some("auto"), None, None, None), None);
+        assert_eq!(asked_with(8, Some("auto"), Some("1"), None, None), None);
+        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, None), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), Some("off"), None, None), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), Some("1"), Some("1"), None), Some(8));
+        assert_eq!(asked_with(8, None, Some("1"), None, None), None);
+        assert_eq!(asked_with(8, None, Some("true"), None, None), None);
+        assert_eq!(asked_with(8, None, Some("1"), Some("1"), None), Some(8));
+        assert_eq!(asked_with(8, None, None, None, None), Some(8));
+        assert_eq!(asked_with(8, None, Some("0"), None, None), Some(8));
+        // Explicit worker counts always take precedence.
+        assert_eq!(asked_with(8, Some("5"), Some("0"), None, None), None);
+        assert_eq!(asked_with(8, Some("6"), Some("1"), None, None), Some(6));
+        assert_eq!(asked_with(8, Some("8"), Some("1"), None, None), Some(8));
+        assert_eq!(asked_with(8, Some("12"), None, None, None), Some(8));
+    }
+
+    #[test]
+    fn auto_takes_every_worker_when_the_title_runs_no_async_compute() {
+        assert_eq!(asked_with(8, Some("auto"), None, None, Some(false)), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), Some("1"), None, Some(false)), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), None, None, Some(true)), None);
+        assert_eq!(asked_with(8, None, Some("1"), None, Some(false)), Some(8));
+        assert_eq!(asked_with(8, Some("6"), None, None, Some(false)), Some(6));
+    }
 }
 
 unsafe extern "C" {
@@ -740,13 +769,57 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+fn env_truthy(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn env_falsy(val: Option<&str>) -> bool {
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether the title's async compute queue does work this run: the host queue is not turned
+/// off (`LARP_ASYNC_COMPUTE`, `LARP_ONE_QUEUE`) and the title's own `async_compute_enabled`
+/// is not off (Tequila: with it off, nothing needs the context slots 5 workers keep free).
+fn async_compute_active(async_compute_env: Option<&str>, one_queue_env: Option<&str>, title: Option<bool>) -> bool {
+    !env_truthy(one_queue_env) && !env_falsy(async_compute_env) && title != Some(false)
+}
+
+/// Worker-count resolver (`None` keeps the title's built-in 5 workers and its async compute
+/// queue). Ported from Whiskey (338eca2 and the 0.1.1 snapshot, GPL-3.0): beyond 5 workers the
+/// title's async compute contexts collide with the added graphics slots
+/// (`1 render + 5*2 = 11 <= 12` context slots, `1 + 6*2 = 13 > 12`), so the title's async
+/// queue is switched off.
+fn asked_with(
+    most: usize,
+    workers: Option<&str>,
+    async_compute_env: Option<&str>,
+    one_queue_env: Option<&str>,
+    title_async: Option<bool>,
+) -> Option<usize> {
+    let Some(raw) = workers else {
+        if env_truthy(async_compute_env) && !env_truthy(one_queue_env) && title_async != Some(false) {
+            tracing::info!(
+                "recording threads: LARP_ASYNC_COMPUTE explicitly requested with LARP_SUBRENDER_WORKERS unset; \
+                 keeping {BUILT} workers so hardware async compute stays active (1 render + 5*2 = 11 <= 12 context slots)"
+            );
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
-    match text.trim().parse::<usize>() {
+    let text = raw.trim();
+    if text.eq_ignore_ascii_case("auto") {
+        if async_compute_active(async_compute_env, one_queue_env, title_async) {
+            tracing::info!(
+                "recording threads: LARP_SUBRENDER_WORKERS=auto selected {BUILT} workers to keep async compute active"
+            );
+            return None;
+        }
+        tracing::info!(
+            "recording threads: LARP_SUBRENDER_WORKERS=auto selected {most} workers (the title's async compute is off)"
+        );
+        return (most > BUILT).then_some(most);
+    }
+    match text.parse::<usize>() {
         Ok(n) if n <= BUILT => {
             if n < BUILT {
                 tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
@@ -759,10 +832,31 @@ fn asked(most: usize) -> Option<usize> {
         }
         Ok(n) => Some(n),
         Err(_) => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); using {most}");
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}, or auto); using {most}");
             (most > BUILT).then_some(most)
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for (`5..=8` or `auto`), else `most`
+/// (or `5` when `LARP_ASYNC_COMPUTE=1` is explicitly set).
+fn asked(most: usize) -> Option<usize> {
+    let workers = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
+    let one_q = std::env::var("LARP_ONE_QUEUE").ok();
+    let title = larp_hle::settings::title_async_compute();
+    let chosen = asked_with(most, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title);
+    if let Some(n) = chosen
+        && async_compute_active(async_env.as_deref(), one_q.as_deref(), title)
+    {
+        tracing::warn!(
+            workers = n,
+            "recording threads: {n} workers forces the title's async compute queue OFF (1 + {n}*2 > 12 title context slots); \
+             set LARP_SUBRENDER_WORKERS=5 or auto to keep hardware async compute active"
+        );
+    }
+    chosen
 }
 
 /// Gives the title in the image at `base` the recording threads

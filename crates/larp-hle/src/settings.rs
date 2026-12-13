@@ -545,6 +545,19 @@ pub fn output_size() -> Option<(u32, u32)> {
     o.env.as_ref().map(|(_, v)| size_of(*v))
 }
 
+/// The title's own `async_compute_enabled` this run asks for (the file's value), `None` where
+/// the file leaves the title's default (on). Known from [`load`] on; for `apps/larp`'s choice of
+/// recording threads before the title runs.
+pub fn title_async_compute() -> Option<bool> {
+    let guard = state();
+    let s = guard.as_ref()?;
+    s.opts
+        .iter()
+        .find(|o| o.def.key == "async_compute_enabled")
+        .and_then(Opt::written)
+        .map(|v| v >= 0.5)
+}
+
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
 /// file's at the start; kept at default and before the settings are loaded): for
 /// `apps/larp`'s patch before the title runs.
