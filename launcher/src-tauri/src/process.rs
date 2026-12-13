@@ -592,6 +592,8 @@ struct RunReport {
     /// VODKA's own crash report lines (`larp: unhandled exception …` and the
     /// `title said:` lines after it), when the run ended on a fault.
     fault: Vec<String>,
+    /// Only the terminal host D3D12 failure from this process.
+    removal_reason: Option<u32>,
 }
 
 struct Output {
@@ -806,6 +808,7 @@ impl Runner {
         let mut unknown_prepare = false;
         let mut panic: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
+        let mut removal_reason = None;
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -829,6 +832,9 @@ impl Runner {
             let mut update = None;
             for line in &lines {
                 let lower = line.text.to_ascii_lowercase();
+                if removal_reason.is_none() && lower.contains("dxgi_removal_reason=") {
+                    removal_reason = host_removal_reason(&lower);
+                }
                 if panic.is_none()
                     && let Some(at) = lower.find("panicked at ")
                 {
@@ -887,6 +893,7 @@ impl Runner {
             compatibility_mode: false,
             panic,
             fault,
+            removal_reason,
         })
     }
 }
@@ -919,6 +926,9 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 }
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
+    if let Some(reason) = report.removal_reason {
+        return removal_message(reason, report.exit.code());
+    }
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
     }
@@ -945,11 +955,33 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     )
 }
 
+fn host_removal_reason(line: &str) -> Option<u32> {
+    let (_, tail) = line.split_once("; dxgi_removal_reason=0x")?;
+    let digits = tail.split(|c: char| !c.is_ascii_hexdigit()).next()?;
+    if digits.len() != 8 { return None; }
+    u32::from_str_radix(digits, 16).ok().filter(|v| *v >= 0x8000_0000)
+}
+
+fn removal_message(reason: u32, exit: Option<i32>) -> String {
+    let name = match reason {
+        0x887A_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887A_0006 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887A_0007 => "DXGI_ERROR_DEVICE_RESET",
+        _ => "D3D12 device removed",
+    };
+    let wrapper = exit.map(|v| v as u32).filter(|v| *v != reason)
+        .map(|v| format!(" (process exit 0x{v:08X})")).unwrap_or_default();
+    format!("{name} 0x{reason:08X}{wrapper}. Please keep the latest log from Console → Open Logs Folder. Include the error, GPU, driver version, Frame Generation setting and scene in your report. Redact personal paths.")
+}
+
 fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
     let hex = raw as u32;
+    if matches!(hex, 0x887A_0005..=0x887A_0007) {
+        return removal_message(hex, code);
+    }
     let lower = crash_tail.to_ascii_lowercase();
     if lower.contains("os error 1455")
         || lower.contains("paging file is too small")
@@ -974,11 +1006,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
             }
         }
-        0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, run Apply NVIDIA Profile in Settings -> Advanced (sets 2 GB shader heap). On 8 GB GPUs, use Series S and close browsers/overlays.".into()
-        }
         0xC000_0409 => {
-            "Out of VRAM / Pagefile or Integrated GPU selected (0xC0000409): Set tequila.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
+            "TEQUILA stopped unexpectedly (0xC0000409). Check Console → Open Logs Folder for the final error before restarting.".into()
         }
         0x8000_0003 => {
             if lower.contains("+0x3e42541") {
@@ -1030,7 +1059,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     }
     message.push_str(". ");
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: run Apply NVIDIA Profile in Settings -> Advanced, use Series S on 8 GB cards, and close browsers and overlays."
+        "A graphics device error appears in the crash log. Keep the full error and driver version from Console → Open Logs Folder."
     } else if lower.contains("d3d12 xdxr error") || lower.contains("887e0003") {
         "D3D12 / Agility SDK initialization failed: open Runtimes -> verify Direct3D 12 Agility SDK, set tequila.exe to High Performance NVIDIA GPU in Windows Graphics Settings, and close overlays (RivaTuner/MSI Afterburner)."
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
@@ -1047,6 +1076,24 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {
+        for (code, label) in [(0x887a0005u32, "REMOVED"), (0x887a0006, "HUNG"), (0x887a0007, "RESET")] {
+            let direct = diagnose_exit_code(Kind::Play, Some(code as i32), "os error 1455");
+            assert!(direct.contains(label) && direct.contains(&format!("0x{code:08X}")));
+            let line = format!("error: device removed; dxgi_removal_reason=0x{code:08x}; debug layer");
+            assert_eq!(host_removal_reason(&line), Some(code));
+            let wrapped = removal_message(code, Some(101));
+            assert!(wrapped.contains(label) && wrapped.contains("process exit 0x00000065"));
+        }
+        for line in ["0x887a0006", "; dxgi_removal_reason=0x887a0",
+                     "; dxgi_removal_reason=0x887a00055", "; dxgi_removal_reason=0x00000000"] {
+            assert_eq!(host_removal_reason(line), None);
+        }
+        let fail_fast = diagnose_exit_code(Kind::Play, Some(0xc0000409u32 as i32), "");
+        assert!(!fail_fast.contains("VRAM"));
+    }
 
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
