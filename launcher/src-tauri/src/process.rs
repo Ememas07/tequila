@@ -1070,7 +1070,7 @@ mod tests {
             Some(101),
             "panicked at crates\\larp-shader\\src\\emit\\bitcode\\opt.rs:4211:27:",
         );
-        assert!(text.contains("internal VODKA error (0x00000065)"));
+        assert!(text.contains("internal TEQUILA error (0x00000065)"));
         assert!(text.contains("opt.rs:4211"));
         assert!(!text.contains("VRAM"));
     }

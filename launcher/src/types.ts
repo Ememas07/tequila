@@ -196,3 +196,35 @@ export interface SaveSource {
   slots: number
   newest: number
 }
+
+export interface VodkaImportOptions {
+  saves: boolean
+  settings: boolean
+  bindings: boolean
+  launcherOptions: boolean
+}
+
+export interface VodkaProfilePreview {
+  found: boolean
+  autoDetected: boolean
+  sourceDir: string
+  dataDir: string
+  sameAsCurrent: boolean
+  saveSlots: number
+  saveFiles: number
+  saveBytes: number
+  hasSettingsIni: boolean
+  hasBindingsIni: boolean
+  bindingsPath: string | null
+  hasLauncherConfig: boolean
+  detectedGameDir: string | null
+  detectedCacheDir: string | null
+  detectedOptionsSummary: string
+}
+
+export interface VodkaImportReport {
+  filesCopied: number
+  backupPath: string
+  importedSections: string[]
+  config: Config
+}

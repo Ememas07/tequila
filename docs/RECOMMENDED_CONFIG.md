@@ -1,12 +1,12 @@
-# Recommended Configuration for Tequila (`v0.2.0` — PS5 Pro+ Fidelity Profile)
+# Recommended Configuration for Tequila (High Visual Quality + High Native FPS)
 
-These settings were A/B benchmarked on **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM (3440x1440 HDR10 VRR)** to deliver **PS5 Pro+ visual fidelity** (grain-free RT shadows, sharp particles/VFX, zero VRS blur) alongside **zero steady hitches and zero pipeline stalls**.
+These settings were A/B benchmarked on **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM (3440x1440 HDR10 VRR)** to maximize **visual clarity, character texture sharpness, lighting/reflections, and grain-free shadows** while preserving **~3.5 GB of VRAM headroom (`level = 0`, `dropped = 0`)** and **zero steady hitches or pipeline stalls**.
 
 ---
 
-## 1. Built-In Engine Defaults (Automatic in Tequila `v0.2.0`)
+## 1. Built-In Engine Defaults (Automatic in Tequila `v0.2.0+`)
 
-You do **not** need to set these manually — Tequila `v0.2.0` enables them automatically (all can be opted out with `=0`):
+You do **not** need to set these manually — Tequila enables them automatically (all can be opted out with `=0`):
 - `LARP_THIN_LARGEST_FIRST=1` — schedules largest untranslated command lists first
 - `LARP_RT_BATCH_COPIES=1` — batches small RT mesh copies
 - `LARP_MIP_HEAP_INDEX=1` — indexed mip heap lookup
@@ -38,7 +38,7 @@ You do **not** need to set these manually — Tequila `v0.2.0` enables them auto
 ## 3. Recommended Launcher Options (`tequila-launcher.exe`)
 
 - **VRAM Mip Cache (`keptMipsMb`):** **`2048`** MB on 16 GB+ GPUs (leave `Auto` on 8–12 GB GPUs)
-- **Mip Bias (`mipBias`):** **`-0.6`** *(applied cleanly once with `v0.2.0`'s double-bias fix)*
+- **Mip Bias (`mipBias`):** **`-0.6`** *(applied cleanly once with Tequila's double-bias fix)*
 - **Subrender Workers:** **`8`**
 - **Ray Tracing:** **`Hardware`**
 - **Async Compute (host D3D12 queue):** **`On`**
@@ -46,14 +46,17 @@ You do **not** need to set these manually — Tequila `v0.2.0` enables them auto
 
 ---
 
-## 4. Recommended `settings.ini` (PS5 Pro+ Ultra Fidelity + Sharp Particles/VFX)
+## 4. Recommended `settings.ini` (High Visuals, Clean Shadows, Max Character Textures & High Native FPS)
 
-Key A/B-proven choices:
-- **`vrs_enabled = off` + `particle_quality = ultra` + `volumetrics_quality = ultra` + `lens_flares_screen_res_div_exponent = 0`:** Eliminates Variable Rate Shading softness on particles, smoke, foliage, and VFX.
-- **`volumetrics_raymarch_resolution_unclamped = off`:** Keeps full Ultra volumetrics quality without the heavy frametime spike measured when unclamped.
-- **`upscaler_sharpening = 0.2`:** Crisp image without exaggerating fine RT shadow texture.
-- **`async_compute_enabled = off`:** Eliminates cross-queue title sync jitter on CPU-bound GPUs while keeping host async compute on.
-- **`frame_rate = 40` / `desired_fps = 40`:** Pairs smoothly with native 2x FG (~67–80 FPS inside VRR).
+Key A/B-proven choices (avoiding VRAM bloat & shadow artifacts):
+- **Keep `rt_local_shadows = low`:** Prevents the known NVIDIA 16×16 / 8×8 blocky shadow defect on character skin and clothes (`skuza-oss/vodka#740` / `#646`) while saving GPU time.
+- **Set `rt_directional_shadows = medium`:** Upgrades ray-traced sun shadows cleanly without the heavy FPS cost of `high`.
+- **Leave `local_shadow_quality` and `directional_shadow_quality` at Series X default (`high`):** Raising `local_shadow_quality` to `ultra` adds **`+1.82 GB` of static shadow-atlas VRAM** on its own, starving streamed character textures (`level = 2` mip thinning) on 16 GB GPUs.
+- **Leave `volumetrics_quality` unset:** The title's Series X default is `4`, which is higher than `ultra` (`3`).
+- **Max character & HD textures:** `texture_detail = full`, `ped_max_texture_quality = ultra`, `ped_prop_max_texture_quality = ultra`, `vehicle_max_texture_quality = ultra`, `weapon_max_texture_quality = ultra`, `texture_streaming_quality = ultra`, `max_tex_upgrades_per_frame = 20`, `tex_lod_scale_hd = 2`, `tex_lod_scale_orphan_hd = 2`, `tex_lod_scale_mat_high = 0.5`.
+- **High-impact visual upgrades with minimal FPS/VRAM cost:** `global_illumination_quality = high`, `reflection_quality = high`, `lighting_quality = high`, `subsurface_scatter_quality = high`, `particle_quality = ultra`, `decal_quality = ultra`, `pom_quality = ultra`, `fur_display_quality = high`, `lens_flares_screen_res_div_exponent = 0`, `timecycle_quality = high`.
+- **`upscaler_sharpening = 0.2`:** Crisp image without exaggerating fine RT texture.
+- **`async_compute_enabled = off`:** Tighter frametimes on CPU-bound scenes while keeping host async compute on.
 
 ```ini
 [picture]
@@ -67,41 +70,38 @@ reflex = boost
 ray_reconstruction = on
 texture_detail = full
 hdr = on
+depth_of_field = off
+motion_blur = off
+vignette = off
+aim_vignette = off
+dark_edges = off
 
 [untested]
-desired_fps = 40
 async_compute_enabled = off
-vrs_enabled = off
 particle_quality = ultra
-volumetrics_quality = ultra
-volumetrics_lighting_quality = ultra
-volumetrics_raymarch_resolution_unclamped = off
 lens_flares_screen_res_div_exponent = 0
+decal_quality = ultra
+fur_display_quality = high
+pom_quality = ultra
+timecycle_quality = high
 texture_streaming_quality = ultra
-max_tex_upgrades_per_frame = 5
+max_tex_upgrades_per_frame = 20
 ped_max_texture_quality = ultra
 ped_prop_max_texture_quality = ultra
 vehicle_max_texture_quality = ultra
 weapon_max_texture_quality = ultra
-decal_quality = ultra
-pom_quality = ultra
-tex_lod_scale_hd = 1
-directional_shadow_quality = ultra
-local_shadow_quality = ultra
-soft_shadows = ultra
-shadow_long_shadows = on
-shadow_particle_shadows = on
-rt_directional_shadows = high
-rt_local_shadows = high
-rt_dynamic_shadows = on
-world_height_shadow_quality = 2
-lighting_quality = ultra
-subsurface_scattering_quality = ultra
-depth_of_field = off
-motion_blur = off
-vignette = off
-dark_edges = off
+tex_lod_scale_hd = 2
+tex_lod_scale_orphan_hd = 2
+tex_lod_scale_mat_high = 0.5
+global_illumination_quality = high
+reflection_quality = high
+lighting_quality = high
+subsurface_scatter_quality = high
+rt_directional_shadows = medium
+rt_local_shadows = low
 ```
+
+*(Note: `dark_edges = off` is optional; if you ever notice screen-edge square blocks in dark scenes, set `dark_edges = on`.)*
 
 ## 5. Windows Power Plan
 Set Windows Power Plan to **High Performance** (`powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c`) for tighter `p95` and `prep` consistency on desktop CPUs.

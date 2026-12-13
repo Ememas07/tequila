@@ -77,6 +77,9 @@ import type {
   UpdateInfo,
   UpdateProgress,
   Values,
+  VodkaImportOptions,
+  VodkaImportReport,
+  VodkaProfilePreview,
 } from './types'
 import './theme.css'
 import './style.css'
@@ -2215,6 +2218,17 @@ function drawSettingsTabContent(): void {
               <button type="button" class="btn sm" data-process="profile">${icons.spark}<span>Apply NV Profile</span></button>
             </div>
           </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <div class="setting-label-row">
+                <span class="setting-label">Migrate from VODKA</span>
+              </div>
+              <p class="setting-desc">Copy saves, <code>settings.ini</code>, <code>bindings.ini</code>, and game paths/options from an existing VODKA profile (copy-only, automatic backup, keeps <code>tequila.exe</code> &amp; Vice Album theme).</p>
+            </div>
+            <div class="setting-control-cell">
+              <button type="button" class="btn sm primary" data-action="open-vodka-migrate">${icons.download}<span>Import from VODKA</span></button>
+            </div>
+          </div>
         </div>
       </div>`
     updateChrome()
@@ -3300,6 +3314,39 @@ let setupBusy: string | null = null
 let setupResults: Record<string, string> = {}
 let saveSources: SaveSource[] | null = null
 let savesExtra: string | null = null
+let vodkaPreview: VodkaProfilePreview | null = null
+let vodkaCustomDir: string | null = null
+let vodkaOptions: VodkaImportOptions = {
+  saves: true,
+  settings: true,
+  bindings: true,
+  launcherOptions: true,
+}
+let vodkaOptionsInit = false
+let vodkaImporting = false
+let vodkaReport: VodkaImportReport | null = null
+let vodkaError: string | null = null
+
+async function refreshVodkaPreview(): Promise<void> {
+  try {
+    const preview = await invoke<VodkaProfilePreview>('inspect_vodka_profile', {
+      dataDir: config.paths.dataDir,
+      customDir: vodkaCustomDir,
+    })
+    vodkaPreview = preview
+    if (!vodkaOptionsInit || vodkaCustomDir !== null) {
+      vodkaOptions = {
+        saves: preview.saveFiles > 0,
+        settings: preview.hasSettingsIni,
+        bindings: preview.hasBindingsIni,
+        launcherOptions: preview.hasLauncherConfig,
+      }
+      vodkaOptionsInit = true
+    }
+  } catch (error) {
+    vodkaError = String(error)
+  }
+}
 
 /** Mirrors `pcsetup::recommended_preset` (Rust): console and texture detail by VRAM. */
 function recommendedPreset(): { console: string; texture: string } | null {
@@ -3324,6 +3371,7 @@ async function refreshSetup(): Promise<void> {
       config.paths.dataDir
         ? invoke<SaveSource[]>('find_saves', { dataDir: config.paths.dataDir, extra: savesExtra })
         : Promise.resolve([] as SaveSource[]),
+      refreshVodkaPreview(),
     ])
     setupChecks = checks
     saveSources = saves
@@ -3459,6 +3507,134 @@ function renderSaves(): string {
     <section class="card" aria-label="LarpCity saves">${rows}</section>`
 }
 
+function renderVodkaMigration(): string {
+  const p = vodkaPreview
+  const hasAny = Boolean(p?.found)
+  const savesAvail = Boolean(p && p.saveFiles > 0)
+  const settingsAvail = Boolean(p?.hasSettingsIni)
+  const bindingsAvail = Boolean(p?.hasBindingsIni)
+  const configAvail = Boolean(p?.hasLauncherConfig)
+
+  const canImport =
+    hasAny &&
+    !vodkaImporting &&
+    !setupBusy &&
+    ((vodkaOptions.saves && savesAvail) ||
+      (vodkaOptions.settings && settingsAvail) ||
+      (vodkaOptions.bindings && bindingsAvail) ||
+      (vodkaOptions.launcherOptions && configAvail))
+
+  const savesMeta = !p
+    ? 'Scanning…'
+    : savesAvail
+      ? `${p.saveSlots > 0 ? `${p.saveSlots} story slot${p.saveSlots === 1 ? '' : 's'} · ` : ''}${p.saveFiles} file${p.saveFiles === 1 ? '' : 's'} (${formatBytes(p.saveBytes)})`
+      : 'No save files detected'
+  const settingsMeta = !p
+    ? 'Scanning…'
+    : settingsAvail
+      ? 'settings.ini detected (graphics & engine overrides)'
+      : 'No settings.ini detected'
+  const bindingsMeta = !p
+    ? 'Scanning…'
+    : bindingsAvail
+      ? `bindings.ini detected`
+      : 'No custom bindings.ini detected'
+  const launchMeta = !p
+    ? 'Scanning…'
+    : configAvail
+      ? `${p.detectedOptionsSummary || 'launcher-config.json detected'} · keeps tequila.exe & Vice Album theme`
+      : 'No launcher-config.json detected'
+
+  const statusPill = !p
+    ? `<span class="readiness-pill"><span class="dot hollow"></span><span>Scanning…</span></span>`
+    : p.sameAsCurrent
+      ? `<span class="readiness-pill"><span class="dot warn"></span><span>Same as TEQUILA profile</span></span>`
+      : p.found
+        ? `<span class="readiness-pill"><span class="dot ok"></span><span>${p.autoDetected ? 'VODKA detected' : 'Folder ready'}</span></span>`
+        : `<span class="readiness-pill"><span class="dot hollow"></span><span>Not found automatically</span></span>`
+
+  const sourceLine = p?.sourceDir
+    ? esc(p.sourceDir)
+    : 'Pick your %APPDATA%\\app.skuza.vodka folder to import.'
+
+  const bodyHtml = !p
+    ? `<div class="empty-state">Looking for an existing VODKA profile…</div>`
+    : p.sameAsCurrent
+      ? `<div class="empty-state">The selected folder is already TEQUILA's own profile folder. Pick your VODKA folder instead (typically <code>%APPDATA%\\app.skuza.vodka</code>).</div>`
+      : !p.found
+        ? `<div class="empty-state">No VODKA profile found at <code>${esc(p.sourceDir || '%APPDATA%\\app.skuza.vodka')}</code>. Use <strong>Pick VODKA folder</strong> to select it manually.</div>`
+        : `
+          <div class="vodka-opt-grid">
+            <label class="vodka-opt-tile${savesAvail ? '' : ' is-disabled'}${vodkaOptions.saves && savesAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="saves"${vodkaOptions.saves && savesAvail ? ' checked' : ''}${savesAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Game Saves</span>
+                <span class="vodka-opt-meta">${esc(savesMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${settingsAvail ? '' : ' is-disabled'}${vodkaOptions.settings && settingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="settings"${vodkaOptions.settings && settingsAvail ? ' checked' : ''}${settingsAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Graphics &amp; Game Settings</span>
+                <span class="vodka-opt-meta">${esc(settingsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${bindingsAvail ? '' : ' is-disabled'}${vodkaOptions.bindings && bindingsAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="bindings"${vodkaOptions.bindings && bindingsAvail ? ' checked' : ''}${bindingsAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Controls / Keybinds</span>
+                <span class="vodka-opt-meta">${esc(bindingsMeta)}</span>
+              </span>
+            </label>
+            <label class="vodka-opt-tile${configAvail ? '' : ' is-disabled'}${vodkaOptions.launcherOptions && configAvail ? ' is-checked' : ''}">
+              <input type="checkbox" data-vodka-opt="launcherOptions"${vodkaOptions.launcherOptions && configAvail ? ' checked' : ''}${configAvail && !vodkaImporting ? '' : ' disabled'}>
+              <span class="vodka-opt-copy">
+                <span class="vodka-opt-title">Game Paths &amp; Launch Options</span>
+                <span class="vodka-opt-meta">${esc(launchMeta)}</span>
+              </span>
+            </label>
+          </div>
+          <div class="vodka-migrate-footer">
+            <div class="vodka-safety-pill">
+              <span class="dot ok"></span>
+              <span>Copy-only · VODKA files are never modified · Automatic backup created before writing</span>
+            </div>
+            <button type="button" class="btn primary" data-action="vodka-import"${canImport ? '' : ' disabled'}>
+              ${vodkaImporting ? icons.refresh : icons.download}
+              <span>${vodkaImporting ? 'Importing…' : 'Import Selected from VODKA'}</span>
+            </button>
+          </div>`
+
+  const feedbackHtml = vodkaError
+    ? `<div class="vodka-report-banner is-error"><strong>Import failed:</strong> ${esc(vodkaError)}</div>`
+    : vodkaReport
+      ? `<div class="vodka-report-banner is-ok">
+          <strong>Imported ${vodkaReport.filesCopied} file${vodkaReport.filesCopied === 1 ? '' : 's'} from VODKA</strong>
+          <span>${esc(vodkaReport.importedSections.join(' · '))}</span>
+          <small>TEQUILA backup saved to: <code>${esc(vodkaReport.backupPath)}</code></small>
+        </div>`
+      : ''
+
+  return `
+    <section class="runtimes-header-bar" id="vodka-migrate-section">
+      <div class="runtimes-summary">
+        <div class="runtimes-summary-top">
+          <span class="card-title">Migrate from VODKA</span>
+          ${statusPill}
+        </div>
+        <div class="runtimes-dir"><span class="runtimes-dir-text">${sourceLine}</span></div>
+      </div>
+      <div class="runtimes-top-actions">
+        <button type="button" class="btn sm" data-action="vodka-rescan"${vodkaImporting ? ' disabled' : ''}>${icons.refresh}<span>Rescan</span></button>
+        <button type="button" class="btn sm" data-action="vodka-browse"${vodkaImporting ? ' disabled' : ''}>${icons.folder}<span>Pick VODKA folder</span></button>
+      </div>
+    </section>
+    <section class="card vodka-migrate-card" aria-label="Migrate from VODKA">
+      ${bodyHtml}
+      ${feedbackHtml}
+    </section>`
+}
+
 function renderSetup(): string {
   const problems = setupChecks.filter(c => c.status === 'bad' || c.status === 'warn')
   const fixable = setupChecks.filter(c => c.fix && c.id !== 'gpu' && c.id !== 'driver')
@@ -3487,6 +3663,7 @@ function renderSetup(): string {
         </div>
       </section>
       <section class="card" aria-label="PC checks">${list}</section>
+      ${renderVodkaMigration()}
       ${renderSaves()}
     </div>`
 }
@@ -3697,6 +3874,57 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
           setupBusy = null
           renderPane()
         }
+      }
+      break
+    }
+    case 'open-vodka-migrate':
+      selectTab('Setup')
+      window.setTimeout(() => {
+        el('vodka-migrate-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      }, 60)
+      break
+    case 'vodka-rescan':
+      vodkaError = null
+      vodkaReport = null
+      await refreshVodkaPreview()
+      if (tab === 'Setup') renderPane()
+      break
+    case 'vodka-browse': {
+      const chosen = await open({ title: 'Select your VODKA profile folder (e.g. app.skuza.vodka)', directory: true, multiple: false })
+      if (typeof chosen === 'string') {
+        vodkaCustomDir = chosen
+        vodkaError = null
+        vodkaReport = null
+        await refreshVodkaPreview()
+        if (tab === 'Setup') renderPane()
+      }
+      break
+    }
+    case 'vodka-import': {
+      if (!vodkaPreview?.found || vodkaImporting) break
+      vodkaImporting = true
+      vodkaError = null
+      vodkaReport = null
+      renderPane()
+      try {
+        const report = await invoke<VodkaImportReport>('import_from_vodka', {
+          config,
+          sourceDir: vodkaPreview.sourceDir,
+          options: vodkaOptions,
+        })
+        config = report.config
+        vodkaReport = report
+        await Promise.all([refreshSettings(), refreshBindings(), refreshReady()])
+        updateChrome()
+        setNotice(
+          `Imported from VODKA (${report.filesCopied} file${report.filesCopied === 1 ? '' : 's'}). Backup saved in ${report.backupPath}.`,
+        )
+      } catch (error) {
+        vodkaError = String(error)
+        setNotice(error, true)
+      } finally {
+        vodkaImporting = false
+        if (tab === 'Setup') renderPane()
       }
       break
     }
@@ -3972,6 +4200,10 @@ function wireEvents(): void {
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {
       handleLaunchInput(target, target.dataset.option as keyof LaunchOptions)
+    } else if (target.dataset.vodkaOpt) {
+      const key = target.dataset.vodkaOpt as keyof VodkaImportOptions
+      vodkaOptions = { ...vodkaOptions, [key]: (target as HTMLInputElement).checked }
+      if (tab === 'Setup') renderPane()
     } else if (target.dataset.kbBool && bindingsState) {
       const key = target.dataset.kbBool as
         | 'nativeAim'
