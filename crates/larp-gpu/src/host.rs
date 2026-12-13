@@ -14970,6 +14970,45 @@ struct Meter {
     plots: Plots,
 }
 
+/// `LARP_FRAME_TIMES=<file>`: every time between the title's presents, in microseconds, in the
+/// order they happened, one line per report interval (`<unix ms> <us> <us> ...`). For benchmarks
+/// that need the frame-by-frame distribution (true 1% lows) instead of the interval percentiles.
+/// Off unless set; appends, so one file can hold a whole run.
+fn frame_times_out(times: &[u32]) {
+    use std::io::Write;
+    static OUT: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var_os("LARP_FRAME_TIMES")?;
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => Some(Mutex::new(std::io::BufWriter::new(file))),
+            Err(e) => {
+                tracing::warn!(error = %e, "LARP_FRAME_TIMES: the file could not be opened; frame times are not written");
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    if times.is_empty() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let mut line = String::with_capacity(times.len() * 6 + 16);
+    line.push_str(&now.to_string());
+    for t in times {
+        line.push(' ');
+        line.push_str(&t.to_string());
+    }
+    line.push('\n');
+    let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+    if out.write_all(line.as_bytes()).and_then(|()| out.flush()).is_err() {
+        static FAILED: std::sync::Once = std::sync::Once::new();
+        FAILED.call_once(|| tracing::warn!("LARP_FRAME_TIMES: a write failed (said once)"));
+    }
+}
+
 impl Meter {
     fn new() -> Self {
         let now = std::time::Instant::now();
@@ -15002,6 +15041,7 @@ impl Meter {
             tracing::info!(redirected_builds, paired_copies, "cumulative ray tracing activity since startup");
         }
         let mut times = std::mem::take(&mut self.intervals);
+        frame_times_out(&times);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
