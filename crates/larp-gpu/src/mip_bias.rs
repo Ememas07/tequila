@@ -8,8 +8,8 @@
 //!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
-//! - `stable`: `log2(ratio)` only while upscaling, preserving any negative
-//!   bias already set by the title.
+//! - `stable`: `log2(ratio)` only while upscaling, and only on samplers whose
+//!   own bias is not already negative (no stacking on a title bias; Tequila).
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
@@ -20,7 +20,7 @@
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
 //!
-//! Timing: `auto`, `auto-soft` and `stable` read the render/display ratio at the
+//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
 //! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
 //! populate the ratio). Samplers created before the first upscaler reset or
 //! dispatch receive offset `0.0` until recreated; static samplers in root
@@ -83,8 +83,9 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
-/// Pass the render-to-display width ratio while an upscaler is active,
-/// or `None` when off.
+/// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
+/// and `auto-soft`. Pass `Some(render_width / display_width)` while an
+/// upscaler is active, or `None` when off.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
     RENDER_RATIO.store(bits, Relaxed);
@@ -92,11 +93,7 @@ pub(crate) fn set_scale(ratio: Option<f32>) {
 
 fn render_ratio() -> Option<f32> {
     let bits = RENDER_RATIO.load(Relaxed);
-    if bits != 0 {
-        Some(f32::from_bits(bits))
-    } else {
-        crate::dlss::render_ratio()
-    }
+    (bits != 0).then(|| f32::from_bits(bits))
 }
 
 fn describe(mode: Mode) -> String {
@@ -104,24 +101,21 @@ fn describe(mode: Mode) -> String {
         Mode::Off => "off, the title's own bias".into(),
         Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
         Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
-        Mode::Stable => {
-            "stable, log2(render/display) when upscaling with nonnegative title bias".into()
-        }
+        Mode::Stable => "stable, log2(render/display) while upscaling, on non-negative title biases".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
 
 /// The offset to add for `mode`, given the scene's width over the display's
-/// (`None`: upscaler off). Always finite.
-fn offset(mode: Mode, ratio: Option<f32>, own: f32) -> f32 {
+/// (`None`: upscaler off) and the sampler's own bias. Always finite.
+pub(crate) fn offset(mode: Mode, ratio: Option<f32>, own: f32) -> f32 {
     let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
     let v = match mode {
         Mode::Off => 0.0,
         Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
         Mode::AutoSoft => log(ratio).unwrap_or(0.0),
-        Mode::Stable if own.is_finite() && own >= 0.0 => {
-            log(ratio.filter(|&r| r < 1.0)).unwrap_or(0.0)
-        }
+        // Below 1 only: DLAA and native output need no compensation.
+        Mode::Stable if own.is_finite() && own >= 0.0 => log(ratio.filter(|&r| r < 1.0)).unwrap_or(0.0),
         Mode::Stable => 0.0,
         Mode::Offset(v) => v,
     };

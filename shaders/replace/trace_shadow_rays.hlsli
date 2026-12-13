@@ -116,6 +116,9 @@ struct ShadowRaysHit
     uint cap;
 };
 
+// Vector loads and cached view shifts by ZerefDragnee1l (larpcity/larp #3765), via recompdev/tequila
+// 94e3ef88. The four adaptive or reduced-rate callers also use Hoernchen's pre-branch ballots
+// (larpcity/larp #3958) so DXC cannot split the allocation mask across the two branch arms.
 // The candidate body (07c9 C 0x2450, J 0x4224): 0xFFFFFFFF commits the candidate, 0 rejects it. `kind` is the
 // hit kind the walk holds at its entry and `bound` the t the matched path compares with (below).
 uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound)
@@ -143,8 +146,6 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     {
         return 0u;
     }
-    uint _11554 = _10176;
-    uint _11555 = _10278;
     uint _11558 = _10329;
     // Registers the body writes and the walk carries between candidates; nothing reads them after it.
     uint _11559 = 0u;
@@ -600,6 +601,7 @@ ShadowRaysHit shadow_rays_miss(float tmax)
 //   flags enter as D3D12 uses them). No opacity flag: the opaque test is live (triangle +48 bit 0 and the
 //   instance's flags, 0x2400-0x2444), so the host decides from the geometry's and the instance's flags,
 //   and only non-opaque candidates reach the body. Mask 0xD5 (instance +48 & 0xD5000000, 0x21B4).
+// - The host can skip procedural primitives because larp-gpu rt::describe accepts only triangles.
 // - The ray: [t min, t max) on the console (0x23D0, 0x23E0), [t min, t max] on the host; a candidate at
 //   exactly t max may differ. D3D12 takes no t min below 0: the host traces
 //   [max(t min, 0), t max], so a candidate in [t min, 0) is not found. A ray with a NaN, or with no
