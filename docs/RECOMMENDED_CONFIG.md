@@ -39,7 +39,7 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 - **VRAM Mip Cache (`keptMipsMb`):** **`2048`** MB on 16 GB+ GPUs (leave `Auto` on 8–12 GB GPUs)
 - **Mip Bias (`mipBias`):** **`-0.6`** *(applied cleanly once with Tequila's double-bias fix)*
-- **Subrender Workers:** **`8`**
+- **Subrender Workers:** **`Auto`** (8 when `async_compute_enabled = off` below, 5 when the game's async compute is on: more than 5 turn it off)
 - **Ray Tracing:** **`Hardware`**
 - **Async Compute (host D3D12 queue):** **`On`**
 - **MFG Unlocker:** **`Off`** when using native RTX 40 Series `2x` Frame Generation
@@ -50,7 +50,7 @@ You do **not** need to set these manually — Tequila enables them automatically
 
 Key A/B-proven choices (avoiding VRAM bloat & shadow artifacts):
 - **Keep `rt_local_shadows = low`:** Prevents the known NVIDIA 16×16 / 8×8 blocky shadow defect on character skin and clothes (`skuza-oss/vodka#740` / `#646`) while saving GPU time.
-- **Set `rt_directional_shadows = medium`:** Upgrades ray-traced sun shadows cleanly without the heavy FPS cost of `high`.
+- **Keep `rt_directional_shadows = low`:** `medium` draws a light halo around hair in sunlight, and side-by-side captures showed no visible gain elsewhere (v0.3.0 report).
 - **Leave `local_shadow_quality` and `directional_shadow_quality` at Series X default (`high`):** Raising `local_shadow_quality` to `ultra` adds **`+1.82 GB` of static shadow-atlas VRAM** on its own, starving streamed character textures (`level = 2` mip thinning) on 16 GB GPUs.
 - **Leave `volumetrics_quality` unset:** The title's Series X default is `4`, which is higher than `ultra` (`3`).
 - **Max character & HD textures:** `texture_detail = full`, `ped_max_texture_quality = ultra`, `ped_prop_max_texture_quality = ultra`, `vehicle_max_texture_quality = ultra`, `weapon_max_texture_quality = ultra`, `texture_streaming_quality = ultra`, `max_tex_upgrades_per_frame = 20`, `tex_lod_scale_hd = 2`, `tex_lod_scale_orphan_hd = 2`, `tex_lod_scale_mat_high = 0.5`.
@@ -97,7 +97,7 @@ global_illumination_quality = high
 reflection_quality = high
 lighting_quality = high
 subsurface_scatter_quality = high
-rt_directional_shadows = medium
+rt_directional_shadows = low
 rt_local_shadows = low
 ```
 

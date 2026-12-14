@@ -218,7 +218,8 @@ impl Config {
                     if review_workers(&mut config.launch) {
                         eprintln!(
                             "launcher: subrender workers moved from an inherited explicit count to Auto: \
-                             more than 5 workers turn the game's async compute off (1 + 2n > 12 context slots)"
+                             more than 5 workers turn the game's async compute off (1 + 2n > 12 context slots); \
+                             Auto still runs 8 when async_compute_enabled is off in settings.ini"
                         );
                     }
                     dirty = true;
