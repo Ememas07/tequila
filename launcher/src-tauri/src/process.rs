@@ -492,6 +492,14 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
+    if launch.async_compute && launch.subrender_workers > 5 {
+        // Never silent: the engine log says it too (`subrender.rs`).
+        eprintln!(
+            "launcher: {} subrender workers turn the game's async compute OFF (1 + {}x2 > 12 context slots); \
+             choose Auto or 5 to keep it",
+            launch.subrender_workers, launch.subrender_workers
+        );
+    }
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
