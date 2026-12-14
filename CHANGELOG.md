@@ -1,5 +1,46 @@
 # Changelog — Tequila
 
+## v0.3.0 (release candidate, 2026-12-14) — VODKA 0.7.0, Whiskey selections, better 1% lows
+
+Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.0_REPORT.md`.
+
+### Upstream
+- **VODKA v0.7.0** engine changes ported onto the Tequila base (`43b8031`), keeping Tequila's own fixes.
+- **VODKA PR #1850** (unmerged upstream): the shadow-mask sampling body stays wave-local on Wave32 for the three hair/shadow-mask passes (`6cd1ff5`, `LARP_LOCAL_WAVE_BODY=0` to disable).
+
+### Selected from Whiskey (credits and original commit IDs kept)
+- **16×16 squares in sunlight fixed:** sun tile pack overflow (Whiskey f0df676, `6acd1c6`, `LARP_SUN_TILE_PACK=0` to disable).
+- **`LARP_SUBRENDER_WORKERS=auto`** now works end to end (launcher `8248f61`, engine `0c1b084`): 5 workers while the title's async compute runs, all 8 when it is off.
+- **Updater journal** (Whiskey cbdcd0f, `d0347ef`): an interrupted update is rolled back on the next start.
+- **Device-loss reports** (Whiskey f676dde, `80eeecd`): the launcher keeps the DXGI removal code and no longer guesses "out of VRAM" on 0xC0000409.
+- **`LARP_PRELOAD_GBUFFER`** (Whiskey Cove, `009b5d4`), **opt-in**: preloads pipelines measured stalling first draws on camera cuts. Benefit not measured on Tequila yet.
+- Not taken: the Whiskey 0.1.1 translator/ABI block (63 default-on switches) — no significant gain on our machine and a worse tail.
+
+### Correctness audit (BuildWatch)
+- Release builds report incomplete frames: dropped draws (including two paths that were not counted), RT instances without a structure, waits a present passed unmet (`fdd591d`). All zero in the benchmark runs.
+- The Frame Generation readout no longer estimates generated frames after a re-arm; only frames actually presented count.
+
+### Settings
+- **Hair:** the white translucent shell on hair comes from RT sun shadows at `medium` and above. Recommended `rt_directional_shadows=low` (with `rt_local_shadows=low`, `local_shadow_quality=high`).
+
+### Measured (RTX 4080 SUPER, i5-14600KF, 3440×1440, DLSS Q + RR + FG, RT sun `medium`, aligned ABBA, 2 runs each)
+| Build | Mean FPS | p99 | 1% low |
+|---|---:|---:|---:|
+| VODKA 0.7.0 | 33.3 | 42.5 ms | 24.1 |
+| **Tequila 0.3.0** | **33.6** | **35.3 ms** | **28.4** |
+| Whiskey-based reference | 34.4 | 42.5 ms | 23.6 |
+
+Means are within run-to-run spread; the gain is in the tail (smoother frame pacing).
+
+### Tools
+- `LARP_FRAME_TIMES=<file>` writes every present interval (`827511d`).
+
+### Known issues
+- Title assertion `0x80000003` at `+0x31f50` during startup and a DLSS-G crash at exit: also present on VODKA 0.7.0.
+- `rt_local_shadows` above `low` still shows 8×8 blocks around local lights (investigation paused).
+
+---
+
 ## v0.2.0 (2026-12-12) — Maxed-Out Visuals, Grain-Free RT & Zero-Stutter Engine Overhaul
 
 ### Upstream Sync & Core Foundation
