@@ -553,3 +553,39 @@ one run at the user's request (too much bench time for the expected gain); not m
 **Fix:**
 - A one-time migration to Auto for a profile with more than 5 workers and async compute on, tracked by a `workersReviewed` marker (true for new profiles, so a later explicit choice is kept).
 - A warning line in the launcher log at each launch where the combination is still incoherent.
+
+### 10.5 Textures et réflexions
+
+**Textures:**
+- Already at the top on every key in A5 and in the user profile: `texture_detail = full`, ultra streaming and per-class limits, HD LOD scales.
+- Remaining question: the sampler bias. The launcher passes `LARP_MIP_BIAS=-0.6`, i.e. log2(2288/3440) = −0.59 at DLSS Quality.
+  - `f59ac2c` makes the sampler histogram appear in release logs. Before, it waited for a sampler made 30 s after the first, and the title makes all of them at startup.
+  - Result: all **86 title samplers carry a bias of 0**. The −0.6 applies once, with nothing stacked on top.
+- **Limit:** the title also holds an upscaler bias global, which it uses for streaming distance (`texevents`, diagnostics builds only). Whether it also applies that global in shaders is not established. The sampler descriptors themselves are clean.
+- No change.
+
+**Reflections:**
+- VODKA 0.7.1 made two presets usable:
+  - Ultra GI: the water pass and tile coordinates are corrected, and the finite reflection ranges are restored in the table (`gi_ultra.rs`).
+  - `reflection_quality = ultra`: saved for the next launch, because a crash was reported when it changed during play.
+- One capture run each against `ab_rc_1`: `install-rc3`, same 540 s point, `bench_input3`, captures at t002…t115.
+
+| Run | fps | 1% low | p99 ms | worst ms | draws/frame | frames > 50 ms | VRAM peak |
+|---|---|---|---|---|---|---|---|
+| ab_rc_1 (A5, `high`/`high`) | 33.52 | 26.1 | 38.28 | 54.4 | 5,541 | 2 | 11,841 MB |
+| ab_rc_2 (same) | 34.48 | 29.7 | 33.69 | 61.8 | 5,699 | 1 | 11,887 MB |
+| refl_reflultra | 37.45 | 30.5 | 32.79 | 81.9 | 5,491 | 2 | 11,658 MB |
+| refl_giultra | 32.95 | 20.4 | 48.99 | 117.9 | 7,995 | 33 | 12,515 MB |
+
+- **`reflection_quality = ultra`:**
+  - Same scene, same draws (−1%).
+  - The window reflection on the left is cleaner: tree silhouettes are less blocky and less noisy. Water is identical.
+  - No measurable cost: the tail is within the A5 pair's range.
+  - Its one in-window hitch (81.9 ms) is a Reflex wait on an ordinary 5,218-draw frame.
+  - The +12% fps is a single run and is not claimed as a gain.
+  - **Candidate.** Applies only at launch.
+- **`global_illumination_quality = ultra`: inconclusive.**
+  - The character turned toward the vegetation instead of leaning on the rail (captures t030+), so the scene differs.
+  - The +44% draws and the in-window hitches (18–25k-draw frames, Reflex / CPU time, no PSO wait) belong to that scene, not necessarily to the setting.
+  - No image comparison was possible. +670 MB VRAM peak.
+  - A fair test needs a run on the same scene.
