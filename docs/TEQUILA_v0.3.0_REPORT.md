@@ -645,3 +645,28 @@ one run at the user's request (too much bench time for the expected gain); not m
 - No comparable performance measurement of the Performance build on this machine yet (an ABBA on the same scene is needed). The waves branch's own numbers are native 4K, GPU-bound.
 - The waves branch reports Wave 2 and the async fix as merged but pending live tests.
 - Long play sessions (interiors, night, gunfights) and other GPU generations are untested.
+
+### 10.7 Standard vs Performance vs VODKA 0.7.2 (14 December, evening)
+
+| Run | fps | 1% low | p99 ms | frames > 50 ms | frames > 100 ms | hitches | draws/frame | VRAM peak |
+|---|---|---|---|---|---|---|---|---|
+| pa_std_1 (`tequila.exe`) | 38.89 | 29.9 | 33.46 | 19 | 3 | 11 | 5,529 | 11.4 GB |
+| pa_perf_1 (`tequila-performance.exe`) | 38.68 | 21.5 | 46.57 | 63 | 0 | 4 | 5,550 | 12.1 GB |
+
+- Same scene: draws differ by 0.4%.
+- The ABBA was cut after these two runs, at the user's request.
+- On this CPU-bound setup (3440×1440 DLSS Quality) the Performance build gains no fps. Its pacing is worse: 1% low −8.4 fps, p99 +13 ms, three times the frames over 50 ms, +0.7 GB VRAM. It has fewer large hitches.
+- This matches the waves branch's own finding: its gain is GPU-side, and its frame-to-frame jitter rose. One pair: an indication, not a verdict.
+
+**VODKA 0.7.2** (`eeb86ae`, built from the tag with the same flags, Agility 620, its own cache): no usable measurement.
+- `pa_vodka072_1`: cold cache, world reached after the aligned window.
+- `pa_vodka072_2` and `pa_vodka072_3`: another window took the foreground during the measured window (captures at t060 show the desktop). The scripted route then misses the game (8,086 and 8,340 draws/frame), and Streamline logs flip-queue errors.
+- Measurements stopped there.
+- Seen in its runs:
+  - **16×16 dark squares in sunlight:** 0.7.2 keeps `LARP_SUN_TILE_PACK` opt-in (`== Some("1")`). Tequila's default-on override is still needed.
+  - No pipeline stalls; VRAM peak 11.6 GB.
+
+**VODKA 0.7.2 for Tequila:** upstream now ships most of the waves/Whiskey work on by default: promoted root bindings (`LARP_PROMOTE_BINDINGS=0` to disable), the four sidecar replacements, early-depth recovery, per-shader profiles, paired shadows, barrier coalescing and transition runs. It also has the compute-list barrier layout fix.
+- Under the port rule (take the upstream form once upstream adopts a fix), rebasing Tequila on 0.7.2 would bring that ABI in upstream-maintained.
+- It would replace the separate Performance branch.
+- Before shipping it on by default, it must be measured against Tequila's pacing.
