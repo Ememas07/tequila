@@ -589,3 +589,40 @@ one run at the user's request (too much bench time for the expected gain); not m
   - The +44% draws and the in-window hitches (18–25k-draw frames, Reflex / CPU time, no PSO wait) belong to that scene, not necessarily to the setting.
   - No image comparison was possible. +670 MB VRAM peak.
   - A fair test needs a run on the same scene.
+
+### 10.6 Le build « waves » (Tequila 0.2.0 + ABI Whiskey) — preset Performance
+
+**Source:** a parallel fork of Tequila v0.2.0 (`6c2f699`, engine tree identical to our `94e3ef8`), branch `perf/tequila-4k-max` at `5206339`, received as a git bundle (checksums verified).
+- 15 commits: Wave 1 (the promoted resource ABI and Ada/Wave32 compiler passes, `e43f82e`/`100fed0`), its GPU scheduling commits, Wave 2A (async compute fix `76ead81`, `element=12` padding `334e5b3`) and Wave 2B (`86cb4e1`, `8a89dbb`).
+- Its own measurement: native 4K, no DLSS, GPU-bound, 27.2 → 38.2 fps. The raw logs confirm the figures. Frame-to-frame jitter p95 rose from 1.1 ms to 4–15 ms.
+- `e43f82e` is Whiskey's ABI block: `abi.rs` and `guarded.rs` are identical line for line to our Whiskey reference, `opt.rs` 99%.
+
+**Port:** all 13 non-merge commits are on branch `tequila/v0.3.0-perf` (authors and `cherry-pick -x` kept), merged with VODKA 0.7.1:
+- descriptor upload failures (0.7.1) carrying the port's slot shapes;
+- the shader cache keeping 0.7.1's keyed entries plus the promoted fields (format `TQS1`), and keying the optimisation profile per program;
+- 0.7.1's Radeon branch handling combined with the port's profiles (Radeon leaves the class-cone multiply out);
+- VODKA #1850's hair-shadow ranges kept;
+- `aca5460` dropped: 0.7.1 already had the worker/async logic;
+- `b2029e9` reduced to the multi-order packer: the isolation policy already existed.
+- The four rewritten volumetric/GI replacements, and the froxel and shadow-ray header changes, live in `shaders/replace-abi`, built into `shader-replace/abi`. That folder is read only by the Performance build.
+- `build.rs` now removes stale replacement outputs (stale sidecars in `target/shader-replace` would rebind default programs).
+
+**Why two executables:** with every switch of the port off, translating the game's 25,758 programs (`translate --list`, `LARP_EMIT_DUMP`, NVIDIA Wave32 host) still gave **23,626 programs different** from v0.3.0. The port rewrites translator functions in place (load coalescing among them), so no switch restores v0.3.0. The release therefore ships:
+- **`tequila.exe`**: branch `tequila/v0.3.0`, v0.3.0's translator.
+  - Translating the same 25,758 programs gives **25,758 identical** to `install-rc3`.
+  - Its replacement set is identical (179 files).
+  - Added from the waves branch, runtime only: the `element=12` lead lines (`334e5b3`) and no unordered access in the shared COMMON layout on compute lists (`76ead81`).
+- **`tequila-performance.exe`**: branch `tequila/v0.3.0-perf`, the port on by default.
+  - `LARP_PERFORMANCE=0` turns its 50 switches and gated paths off for A/B checks. That does not make it v0.3.0.
+  - Uses its own shader cache.
+- **Launcher:** `performance` (off by default) starts `tequila-performance.exe` with `LARP_PERFORMANCE=1`, or the standard engine with a message if that file is missing.
+
+**Tests:**
+- standard workspace: all passing;
+- Performance workspace: 1,921 passed, 0 failed, 49 ignored;
+- launcher: 48 passed.
+
+**Not done:**
+- No performance measurement of the Performance build on this machine yet. The waves branch's own numbers are native 4K, GPU-bound.
+- The waves branch reports Wave 2 and the async fix as merged but pending live tests.
+- Long play sessions (interiors, night, gunfights) and other GPU generations are untested.
