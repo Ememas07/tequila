@@ -163,6 +163,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'performance',
+    label: 'Performance Preset (Experimental)',
+    description: 'Starts tequila-performance.exe: promoted resource bindings and Ada/Wave32 shader optimisations (bigger gains when the GPU is the limit, e.g. native 4K). Off by default; the standard engine is Tequila v0.3.0. Uses its own shader cache.',
+    control: 'toggle',
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
@@ -428,6 +434,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'performance',
   'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',

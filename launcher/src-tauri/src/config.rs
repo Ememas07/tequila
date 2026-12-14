@@ -57,6 +57,10 @@ pub struct LaunchOptions {
     /// Missing in older files: those are checked once by [`review_workers`].
     #[serde(default)]
     pub workers_reviewed: bool,
+    /// The Performance preset: `tequila-performance.exe` (the promoted
+    /// resource ABI build) with `LARP_PERFORMANCE=1`. Off by default.
+    #[serde(default)]
+    pub performance: bool,
     pub lazy_pipelines: bool,
     pub perf_overlay: bool,
     pub ultrawide: bool,
@@ -90,6 +94,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
             workers_reviewed: true,
+            performance: false,
             lazy_pipelines: false,
             perf_overlay: false,
             ultrawide: false,
