@@ -69,7 +69,7 @@ fn cargo_binary_finds_compiled_replacements_without_an_override() {
 fn incomplete_promoted_replacement_falls_back_to_translation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let source = root.join("../../target/shader-replace");
-    let dir = std::env::temp_dir().join(format!("vodka-promotions-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("tequila-promotions-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let name = "2dc364df5d3278b8.compute.dxil";
     let shader = dir.join(name);
@@ -81,6 +81,7 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
         let result = Command::new(env!("CARGO_BIN_EXE_tequila"))
             .env("LARP_SHADER_REPLACE", &dir)
             .env("LARP_LOG", "info")
+            .env("NO_COLOR", "1")
             .env_remove("LARP_LOG_FILE")
             .arg("translate")
             .arg(root.join("tests"))
@@ -93,7 +94,7 @@ fn incomplete_promoted_replacement_falls_back_to_translation() {
             assert!(summary.contains("usable=1 ") && summary.contains("refused=0"), "{log}");
         } else {
             assert!(summary.contains("usable=0 ") && summary.contains("refused=1"), "{log}");
-            assert!(log.contains("VODKA-Setup.exe") && log.contains("vodka-win64.zip"), "{log}");
+            assert!(log.contains("tequila-win64.zip"), "{log}");
         }
     };
     check(false);

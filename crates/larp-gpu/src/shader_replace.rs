@@ -694,7 +694,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         tracing::warn!(
             file = %file.path.display(),
             "shader replacement refused: missing or incompatible binding sidecar for {binding}. \
-             Using the translation. Reinstall with VODKA-Setup.exe or extract the full vodka-win64.zip."
+             Using the translation. Extract the full tequila-win64.zip again (shader-replace/ included)."
         );
         false
     });
