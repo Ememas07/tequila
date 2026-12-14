@@ -1,0 +1,416 @@
+# Tequila v0.3.0 — engineering report
+
+Test machine: RTX 4080 SUPER 16 GB (driver 621.47), Core i5-14600KF (6P+8E), 32 GB DDR5, NVMe,
+3440×1440 HDR10 175 Hz, Windows 11. All results below come from this machine; nothing is
+extrapolated from other hardware. Benchmarks run on an isolated copy of the game data
+(`tequila-bench\data`); the personal saves and the game folder are never written.
+
+Status legend used throughout: **confirmed** (seen in source and in a run), **in source,
+not observed** (the path exists, no run hit it), **unverified** (not measured yet).
+
+## 1. Foundation
+
+Tequila is the base. Branch `tequila/v0.3.0` starts from the Tequila v0.2.0 snapshot
+(`198a7fb`: v0.2.0 `94e3ef8` + launcher WIP v0.2.1 with Migrate from VODKA).
+
+| Commit | What |
+|---|---|
+| `43b8031` | VODKA v0.7.0 ported file by file (see §2) |
+| `6acd1c6` | Whiskey f0df676: 16×16 sun-shadow tile squares |
+| `8248f61` | Whiskey 338eca2: launcher side of automatic worker count |
+| `fdd591d` | BuildWatch audit instrumentation (§4) |
+| `0c1b084` | Engine side of `LARP_SUBRENDER_WORKERS=auto` (§3) |
+
+Preserved separately, never overwritten: branch `ref/whiskey-based-integ` (VODKA 0.7.0 +
+Whiskey 0.1.1 + Tequila ports) and its binary `tequila-bench\ref-whiskey-based\tequila.exe`
+(SHA-256 `EBA0D126…CDBC0`). It is the comparison reference.
+
+## 2. VODKA v0.7.0 on the Tequila base
+
+v0.7.0 (`ad61e45`) is one squashed release commit over v0.6.3, so it was ported by file:
+
+- **135 engine files Tequila never touched: taken from v0.7.0.** Radeon/Linux compatibility,
+  Blackwell tiled-shadow override, reflection and RT fixes from vodka-rdna, GI Ultra stripe
+  fix, 4K indirect dispatch limit, save worker, input, crash reporting, memory and upload fixes.
+- **18 files changed on both sides: 3-way merged.** v0.7.0 had already adopted most of
+  Tequila v0.2.0 (credited in its changelog). Where both forms existed, the upstream form was
+  kept because it is wired into the rest of 0.7.0: shadow ranges (#641), RT compaction (#669),
+  `StoredShader`, worker condvars, RR SR prewarm, G-buffer signature, heapfeed overlap check.
+- **Tequila kept over upstream:** `LARP_THIN_LARGEST_FIRST` on by default (v0.2.0 measurement);
+  CPU placement / E-cores, EcoQoS, keep-SR, frame pacing (`frame.rs`), submit-ahead modules,
+  RT batch copies, `LARP_MIP_HEAP_INDEX`, `LARP_DSTORAGE_PREFETCH`, `LARP_MIP_BIAS=stable`,
+  256 MiB inflate cache on 24–47 GB RAM.
+- **Upstream kept over Tequila:** `LARP_RR_FRESH_FRAMES` capped at 4. The RR guide caches hold
+  title addresses, and longer reuse can point at another resource; the SR prewarm covers the
+  fade hitch v0.2.0 targeted.
+- **Dropped as orphaned by upstream code:** opt-in `LARP_SUBMIT_AHEAD_SEND_AS_PREPARED`
+  grouping and `LARP_THIN_THREADS=auto`.
+- **Not taken:** VODKA launcher, branding, updater, release/installer scripts, `.github`.
+
+Measured impact on Tequila: **unverified** until the ABBA runs in §6.
+
+## 3. Whiskey on the Tequila base
+
+| Whiskey | State | Why |
+|---|---|---|
+| f0df676 sun tile pack | Ported (`6acd1c6`) | Proven visual fix (16×16 black tiles in sunlight); two scalar instructions, switch `LARP_SUN_TILE_PACK=0` |
+| 338eca2 worker clamp | Ported, launcher (`8248f61`) + engine (`0c1b084`) | See below |
+| Binding ABI 5-tier, Ada passes, VSH5 sidecars (0.1.1 snapshot) | Not taken | 63 default-on switches in one squashed commit (+29k lines); ABBA v4 shows no significant gain and a worse tail (§6, §9.2) |
+| PSO first-use retention, Cove (`LARP_PRELOAD_GBUFFER`) | Ported, opt-in (`009b5d4`) | `reported` / `related` / `all`; off by default. Keys valid on Tequila as is (§9.6). Benefit not measured yet: needs one traversal run |
+| cbdcd0f updater journal | Ported (`d0347ef`) | Rollback journal for an interrupted update; adapted to archives without a launcher. Launcher tests pass |
+| f676dde device-loss reasons | Ported (`80eeecd`) | Keeps the DXGI removal HRESULT; no more "out of VRAM" guess on 0xC0000409. TS change reviewed, not type-checked (no Node.js here) |
+| 0e429a9 UHD indirect dispatch | Covered | Same fix family as `SPLIT=4` (#775), already in Tequila |
+
+**Automatic worker count.** Whiskey's `auto` keeps the title's 5 recording workers while its
+async compute queue runs (1 render + 5×2 = 11 of 12 context slots; more workers switch that
+queue off). Tequila adds the title's own `async_compute_enabled`: with it off (the current A5
+profile), nothing uses the freed slots, so `auto` takes all 8 workers. Before `0c1b084` the
+engine did not understand `auto` and fell back to 8 with a warning.
+
+## 4. BuildWatch audit
+
+Scope: the five areas BuildWatch raised for GTA VI LARP builds. Source inspection only tells
+which paths *exist*; release builds now report each area every ~5 s so runs show which paths
+*executed* (`fdd591d`).
+
+| Area | Finding in Tequila | Status | Action |
+|---|---|---|---|
+| A. Draws skipped while pipelines compile | A draw or dispatch whose PSO is not ready in the frame's budget is dropped (`host_pipeline()` → `None`), counted in "dropped per frame". One dispatch path (graphics pipeline on a dispatch) was not counted. | Confirmed in source; harness reads the count | Fixed the uncounted path; harness marks any measured block with drops as incomplete |
+| B. RT missing visible geometry | Release builds reported nothing on structures | Was unmeasurable | Release now logs builds, refusals by cause and TLAS instances naming no host structure (GPU counter) |
+| C. Present passing pending waits | `release_held(true)` at every present runs held work even when its fence or memory value is unmet (inherited VODKA design). Memory waits were logged; fence waits passed silently. | In source; 0 memory-value cases in 6 runs | Both now counted per frame; behavior unchanged pending evidence |
+| D. Shader/mesh work cut short | Translator caps loops per lane: 128 (pixel), 256 (vertex/mesh), 4,096 (compute), a capped lane is killed. Indirect `DispatchMeshX` dropped and mesh y/z groups ignored, previously counted as drawn. | Mesh paths in source, not observed in 20 runs; loop cap hits unmeasured | Mesh drops now counted as dropped; loop-cap hits need a diagnostics run (`LARP_LOOP_REPORT=1`) |
+| E. FG readouts | F9 added the requested generated count for 5 presents after a DLSS-G re-arm (VODKA 0.7.0) | Confirmed in source | Removed; F9 counts only frames Streamline reports. The harness measures native frames from the layer's presents and never uses the overlay |
+
+## 5. White window
+
+Reported during two launches of the Tequila build. In both, the window stayed framed with
+title "Americas" and without the layer's per-frame "| larp …" suffix: the window was not
+processing the layer's messages (the borderless switch is posted to it at swap chain creation).
+
+Controlled reproduction attempts, all rendering correctly: cold cache (empty) on both the
+Tequila and reference builds (black screen + "Compiling pipelines" banner, borderless), warm
+cache with A5 and with P1, world reached (6,000–7,800 draws/frame, 0 dropped). Root cause:
+**not established**; not reproduced in 5 launches. The harness now records the window title at
+world entry and flags any run where the suffix is missing.
+
+Also seen once: a title assertion `0x80000003` at `larp-image+0x31f50` during startup. The
+same assertion exists in this copy's crash history on `vodka.exe`; intermittent and
+pre-existing (upstream #931/#1237 family). The `nvngx_dlssg.dll` access violation at process
+exit is likewise pre-existing (34 entries, mostly `vodka.exe`).
+
+## 6. Benchmarks
+
+Method: `tequila-tools\bench.ps1` on the bench copy, A5 profile, 3440×1440, DLSS Quality + RR,
+FG 2×, same input script, 20 s warm-up after entering the world, 120 s measured, ABBA order,
+warm caches unless stated. Native FPS = title frames from the layer's presents; displayed FPS
+(with FG) is not used as a performance figure.
+
+**Methodology corrections made during this session.** A first ABBA series (vodka / Tequila /
+Whiskey ref) was discarded: its camera pans were timed from process start while each build
+entered the world at a different time, so the builds measured different views (3,861 to 5,900
+draws/frame across runs). The scorer also averaged in-world blocks outside the measured window.
+Fixes in `tequila-tools`:
+- `bench_input2.txt`: menus until 120 s, still camera until 240 s, pans from 240 s.
+- `bench.ps1 -AlignAt 240`: measurement starts exactly 240 s after launch for every build; a
+  build that enters the world later than that is rejected, not measured out of step.
+- `bench-score.ps1`: only blocks timestamped inside the window count. Per-frame statistics
+  (`f_*`: frames/time, true 1% low = mean of the slowest 1%, frames > 50 / > 100 ms) come from
+  `LARP_FRAME_TIMES` (Tequila only; `vodka.exe` lacks it, so cross-build comparisons use the
+  identical per-block statistics).
+- Each run is checked for completeness: blocks with dropped draws, RT instances without a
+  structure, waits passed unmet, window title; `complete=False` excludes a run.
+
+- **Same game state for every run.** A second series was discarded too: the game autosaves into
+  the bench copy, so each run started where the previous one ended (hospital at first, outdoors
+  later; draws/frame varied 3,600–5,900 in the same aligned window). `bench.ps1` now restores
+  `saves` and `storage` from a frozen snapshot (`tequila-bench\golden`, taken read-only from the
+  personal data) before every run.
+
+Personal data: every one of the 26+ benchmark runs used `LARP_DATA_DIR=tequila-bench\data`
+(checked in each run's `.env.txt`). The personal saves changed on 13 Dec at 21:24–21:35, when no
+benchmark was running (the user's own play session); the start-of-session hash list is
+therefore expected to differ for that reason only.
+
+**Series v4** (`-AlignAt 540`, golden saves, `bench_input3.txt`, all runs `complete`, 5.5–5.7k
+draws/frame). Native FPS, A5 profile (FG 2×):
+
+| Build | Runs (FPS) | Mean FPS | p99 (mean) | 1% low (mean) |
+|---|---|---:|---:|---:|
+| `vodka.exe` 0.7.0 | 34.43 / 32.16 | 33.3 | 42.5 ms | 24.1 |
+| Tequila `6cd1ff5` | 32.73 / 34.53 | 33.6 | 35.3 ms | 28.4 |
+| Whiskey-based reference (`ref/whiskey-based-v0.3.0-20261213`, carries the 0.1.1 translator) | 34.42 / 34.29 | 34.4 | 42.5 ms | 23.6 |
+
+Without FG (A5noFG): Tequila 35.32, `vodka.exe` 35.78 (one run each). **Confirmed:** the means
+sit inside the run-to-run spread (32.2–34.5); Tequila's tail (p99, 1% low) is clearly better
+than both. The +0.8 FPS of the Whiskey reference is not significant on two runs.
+
+## 7. Visual work
+
+### Local RT shadows (`rt_local_shadows` above `low`)
+Paused at the user's request; shipping settings keep `rt_local_shadows=low`,
+`rt_directional_shadows=low` (see "Hair" below), `local_shadow_quality=high`. Findings and the untested
+classifier fix: `docs/notes/rt-local-shadows-blocks.md` (on `ref/whiskey-based-integ`).
+The bug predates Whiskey (reproduced on `vodka.exe` with A0 settings).
+
+### Hair (translucent white shell, noisy strands)
+SDR cutscene captures (`-Burst`, same instant): the shell is there with RT sun shadows at
+`medium` and above, with or without the #1850 port and with or without Ray Reconstruction
+(`sA`, `sB`, `sD`); it is gone at `rt_directional_shadows=low` (`sC`). **Confirmed** cause: the RT
+sun path, not #1850 or RR. Likely mechanism (**unverified**): the sun rays' instance mask
+(`0xE5`/`0xA0` in the RTShadowTrace32 replacements) leaves hair out, so it gets no self-shadow;
+at `low` the shadow maps include it. The mask experiment (`install-exp`, `0xFF`) was built but
+not run, at the user's request. Decision: ship `rt_directional_shadows=low` (user settings and
+A5 profiles changed 14 Dec; the v4 series above ran at `medium`).
+
+### Render distance
+Series X defaults read from the title: `lod_scale` 1, `grass_lod` 1, texture distances 1
+(`tex_lod_scale_lod` 2, `slod1..4` 4/8/16/32), trees and impostors medium, `vehicle_hd_count` 2,
+`water_quality` 4 (above `ultra`: never force it lower). Candidate profiles D1 (×1.5) and D2
+(×2, trees/impostors ultra) in `tequila-bench\profiles`: **untested**.
+
+## 8. Root causes kept from the first integration
+
+- **16×16 squares in sunlight:** producer `2f03a2df10503cef` packs two 4-bit fields into an
+  R8_UINT; the upper one was not narrowed and saturated the byte, setting the "skip
+  classification" bit. Whiskey f0df676 (ported).
+- **Local RT shadow blocks:** constant-cost classifier `2620618869072a85` traces some tiles at
+  1/8 rate (8×8 blocks); see the note above.
+- **#775 DLSS ghosting:** FinalGather indirect dispatch truncated at `SPLIT=2`; `SPLIT=4`
+  covers 4K UQ / 3440×1440 DLAA. 5120×2160 DLAA still exceeds it.
+- **Shadow-map VRAM:** `local_shadow_quality=ultra` costs ~2.1 GB (13.5 GB vs 11.4 GB, with mip
+  drops); kept at `high`.
+
+## 9. Dépouillement du paquet Whiskey
+
+Desk review of `Desktop\Whiskey-to-Tequila` (private package; nothing from it is published). No
+new run. Every Whiskey figure comes from their machine and settings: RTX 4080 16 GB +
+i9-12900K, **3840×2160 native, hardware RT, no upscaler, no FG**, 60 FPS cap. Ours: 4080 SUPER +
+i5-14600KF, 3440×1440, DLSS Q + RR + FG. No number below transfers to Tequila as is.
+
+### 9.1 RUNS.tsv — 132 runs
+
+All 132 runs are at 3840×2160 / hardware RT / no upscaler / no FG, with uncontrolled weather, so
+"per resolution" has a single column. 128 are `complete`; `visual_equivalence` and `scene_match`
+are `unreviewed` on all 128 (nobody compared images). Zero missing draws and zero missing
+indirect operations everywhere. Only the 28 runs of the two screens (`aligned21`, `turns7`)
+carry an arm. Medians per arm, Δ against A in the same screen:
+
+| Arm (what it changes) | Scene | n | FPS | Δ FPS | p99 ms | p99.9 ms | worst ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| A control | shoreline | 5 | 36.49 | — | 37.8 | 51.8 | 78 |
+| B1 skip identical object uploads | shoreline | 2 | 36.69 | +0.20 | 37.4 | 54.8 | 61 |
+| B2 mip copies recorded in background | shoreline | 2 | 36.50 | +0.01 | 38.0 | 51.4 | 63 |
+| B3 reuse descriptor scans | shoreline | 2 | 36.47 | −0.02 | 36.8 | 51.0 | 61 |
+| B4 start recording earlier | shoreline | 2 | 36.55 | +0.06 | 38.8 | 50.3 | 91 |
+| B5 recording-worker priority | shoreline | 2 | 36.61 | +0.12 | 35.5 | 43.8 | 60 |
+| B6 separate UAV / companion pages | shoreline | 2 | 36.58 | +0.09 | 35.7 | 48.1 | 60 |
+| B7 mapped upload slabs | shoreline | 2 | 36.56 | +0.07 | 38.3 | 50.5 | 62 |
+| B7c direct committed uploads | shoreline | 2 | 36.64 | +0.15 | 36.9 | 51.0 | 70 |
+| A control | deck | 3 | 36.42 | — | 36.9 | 57.1 | 68 |
+| B5 | deck | 2 | 35.95 | −0.47 | 36.0 | 51.3 | 60 |
+| B6 | deck | 2 | 36.33 | −0.09 | 38.3 | 47.4 | 63 |
+
+- **No arm pays on average.** Every Δ (−0.47 to +0.20 FPS) sits inside the five A controls'
+  own spread (36.38–36.72).
+- **Only tail signal: B5 and B6 on the shoreline** (p99 −2 ms, p99.9 −4 to −8 ms). It does not
+  hold on the deck (B5 −0.47 FPS, B6 p99 +1.4 ms) and is partly a scoring artifact: rescored at
+  fixed time, the same B5 recording drops from 25.50 to 23.13 FPS 1% low. Whiskey's own
+  decision: keep A, no new default.
+- **Urban is where the tail is** (6 runs, p99 60–63 ms against 36–42 elsewhere), and no arm was
+  tried there.
+- **Unarmed worker screen (deck, 2 runs each):**
+  - auto (5 workers + async compute, 11/12 contexts): 36.22
+  - 5 + async: 36.90
+  - 8 without async: 35.84
+  - factory (8 + async requested, async refused): 35.72
+  - 5 without async: 33.43
+  
+  So with async on, 5 workers are at least as good as 8 without. Tequila's A5 runs async off
+  with `auto` → 8. The 5 + async combination has never been measured on our CPU (6P+8E).
+
+### 9.2 Switches — Switch-locations.tsv (465 names)
+
+`tequila/v0.3.0` lacks **141** of the 465 names, not 19. Full list with origin, default and
+files: `docs/notes/whiskey-switches.tsv`. Defaults were read from each read site in the source:
+`env_switch_on`, `optimization()` and "off unless 0/off/false" count as on.
+
+| Origin | Missing | On by default | Off / opt-in | Diagnostics / tests |
+|---|---:|---:|---:|---:|
+| Whiskey 0.1.1 (`whiskey-011`) | 101 | 63 | 17 | 21 |
+| production-dev | 1 | 0 | 1 (`PRESENT_INTERVALS`) | — |
+| Cove | 39 | 0 | 39 (explicit `=1` or a parser whose unset value is Off) | — |
+
+The 63 default-on switches of 0.1.1, by the files they touch:
+
+- **Translator only** (`larp-shader/src/emit/`: `bitcode/opt.rs`, `opt/guarded.rs`,
+  `bitcode.rs`, `lower.rs`, `abi.rs`, `shader.rs`, `by_hash.rs`), 33:
+  - `ABI_WIDE_LOADS` `BINDLESS_WIDE` `BUNDLE_TABLE_SRVS` `EARLY_DEPTH_RECOVER` `EXACT_VIEW_ID`
+    `EXEC_CLEANUP` `EXEC_EDGES` `FOG_TILE_BOUNDS` `FORWARD_RAW_LANES` `GFX_REG_OPT` `HALF_INDEX`
+  - `INPUT_CASTS` `JOINED_TABLES` `LIGHTING_GATES` `LOCAL_INPUTS` `LOCAL_LANE_READS`
+    `LOOP_LIGHTING_GATES` `MATERIAL_READS` `MESH_THREAD_BOUNDS` `NEXTGEN_CODEGEN` `PAIRED_SHADOWS`
+    `PINGPONG_EXCHANGE`
+  - `PROMOTE_SAMPLERS` `PROMOTE_TABLE_SRVS` `PROMOTE_TABLE_UAVS` `REMATERIALIZE` `SCHED_LOADS`
+    `SHADOW_CS_RELIEF` `STAGE_WEIGHTS` `UNIFIED_ABI_PLANNER` `WAVE32_INTRINSICS` `WAVE_FAST_SKIP`
+    `WAVE_UNIFORM_OPT`
+- **Translator + host root-signature contract** (`shader_cache.rs`, `pipeline.rs`,
+  `pipeline/host.rs`), 4: `PACKED_SHIFTS` `PROMOTE_CBVS` `PROMOTE_SRVS` `ROOT_BUDGET_GUARD`.
+- **Host only** (`larp-gpu`), 25:
+  - `draw.rs`: `ARRAY_VIEWS` `BUNDLE_RUNS` `BUNDLE_SUBRANGES`
+  - `host.rs`: `FENCE_PATHS` `PLANE_RANGES` `QUEUE_RANGES` `SHADOW_PAD_ELIDE` `TWIN_STRIPS`
+    `TWIN_VERSIONING`
+  - `poolheap.rs`: `POOL_COMPACT` `POOL_PACK` `UHD_PACK`
+  - `barriers.rs`: `COALESCE_LIST_BARRIERS` `TRANSITION_RUNS`
+  - `pipeline/make.rs`: `CUT_PSO_PRELOAD` `UHD_STRICT` `WARM_SIBLINGS`
+  - `texevents.rs`, `texevents/versions.rs`: `OBJECT_DEDUP` `DIRTY_MIPS`
+  - one each: `queues.rs` `ASYNC_DEP_SCHED`, `lib.rs` `CUT_BATCH`, `dlssfg.rs` `FG_COMPACT`,
+    `sparse.rs` `SPARSE_SLICE`, `staging.rs` `UPLOAD_TAILS`, `cardmem.rs` `VRAM_TRIM`
+- **HLE**, 1: `placement.rs` `DISABLE_ECOQOS`.
+
+**Porting cost.** In the repo, 0.1.1 is a single squashed commit on top of 0.7.0: +29,144 / −4,909
+lines over 87 engine files, 16,140 of them in `bitcode/opt.rs`. The 37 translator switches cannot be taken
+one by one without that rewrite and the ABI planner; root-signature changes also invalidate the
+shader cache. The 25 host switches are separable, but each one needs its own A/B. Measured value
+of the whole unit on our machine: the ABBA v4 reference carries it and lands at +0.8 FPS
+(not significant) with p99 42.5 vs 35.3 ms and a 1% low of 23.6 vs 28.4 (§6). **Not ported.**
+
+### 9.3 Smoothness report (13 Dec)
+
+- **Decision:** keep A; no candidate earns a default. The 28 comparisons: A at 36.37–36.56 FPS,
+  1% low 22.08–23.16. No arm reaches their 28–30 FPS 1% low target.
+- **Why the score changed:**
+  - A 5 s window that waits for ≥1,000 draws can start 5 s late and skip the first look-back.
+  - Nominally identical runs had 155k vs 217k pre-turn draws (door closed vs open).
+  - Same class of problem as our §6 corrections. One extra lesson for us: also check the draw
+    count right after each input, not only the window mean.
+- **What blocks:** first-use pipeline waits.
+  - 1,914 ms in a street.
+  - 2,315 ms at frame 39,621: 4 workers on one state, 9,215 ms summed but a 2,310 ms union.
+  - 161 + 567 ms at the waterfront.
+  - In the 2-hour run, 10 of the 13 intervals > 100 ms are first-use waits on unretained base
+    states.
+  - Separately, ~80 ms texture copies overlap `CreateHeap` and retirement on other threads.
+    That is a correlation, not a proven cause.
+- **Fix tried:** Cove `LARP_PRELOAD_GBUFFER=reported` retains 12 exact states and 11 mesh/pixel
+  pairs. On two launches, all 12 were ready before any request and none was requested on the
+  route. **The benefit is unmeasured.**
+- **2-hour run:**
+  - p99 33.9–36.7 ms per half hour.
+  - Private commit +364 MiB/h with R² 0.21: a possible leak, unconfirmed.
+  - Minimum budget margin 1,864 MiB.
+
+### 9.4 0.1.1 → 0.1.2
+
+0.1.2 was never released. `production-dev` adds 8 commits to 0.1.1 (+1,077 / −62 lines):
+
+| Commit | Content | For Tequila |
+|---|---|---|
+| e37e712 | `auto` workers + observed runtime activity | Already in (`8248f61`, `0c1b084`, plus the async-off case) |
+| cbdcd0f | Updater write journal; restores a package interrupted mid-update (`updater.rs` +213) | **Take** (robustness; Tequila has `updater.rs`) |
+| ca9010c 9e0a1ea 976f258 61e5be5 689980c 45cc617 | Stage clock (`critical.rs`), trace fields in `thin.rs`, gameplay scripts | Skip (instrumentation, no behavior change) |
+
+**Experiments described in the 0.1.2 report, not in production:**
+- E queued / F mapped (7eba1a6): +0.57 FPS mean (36.44 → 37.01), but 1% low −10.5 % / −13.3 %,
+  p99 +3.6 / +5.3 ms, frames > 50 ms going from 2 to 7 / 10. Whiskey held them back.
+  **Rejected** under our priorities (lows and pacing come before the mean).
+- D/C (93b5a40): C +2.24 % on a route whose draw count drifted 16–54 %; never qualified.
+
+**Title assertion.** `0x80000003` at `+0x31f50` (frame 32/33) is the one we see on `vodka.exe`
+(§5): upstream, not Whiskey-specific.
+
+### 9.5 Native-4K reports (12 Dec), "Why the progress looks small in FPS"
+
+- **Per-shader rewrites barely move FPS.** Six rewrites total 82.2 µs/frame of isolated GPU time,
+  about 0.11 FPS at 36.6 FPS. A 20 % gain on a 0.5 ms shader is worth 0.13 FPS, and overlap
+  across queues makes the per-pass sums an overestimate.
+- **The visible gains were host-side loading changes.** The first heap publication moved to
+  64 KiB placements in 16 MiB upload heaps: object creation went from 633–656 ms to 114.6 ms,
+  and the first pass from 863 to 314 ms. This removes hitches; it does not raise steady FPS. The
+  `LARP_OBJECT_SLAB` / `LARP_HEAP_FIRST_PUBLISH` / `LARP_TEX_LAYOUT_CACHE` switches are in
+  neither 0.1.1, Cove nor Tequila.
+- **"AM" report (WCT1 bank).** 19 shader selections + 3 lighting layouts gave +2.62 % (35.24 →
+  36.17 pooled, p99 45.6 → 42.9 ms). Caveats: 2 pairs only, B always first, uncontrolled weather,
+  and the bank is not in 0.1.1.
+- **They are GPU-bound** (99 % busy, 2,730 MHz, 137.7 M pixel invocations/frame). At 3440×1440
+  DLSS Q, host-side stalls weigh more for us than shader microseconds.
+
+### 9.6 first-use-012.json — reusable for `LARP_PRELOAD_GBUFFER`?
+
+**Contents:** 3 records.
+- The 2-hour run: 1,450 base depth pipelines observed/requested, and 11 episodes ≥ 100 ms, 10 of
+  them matched to 9 keys.
+- The two Cove candidate runs: 39 and 44 pipelines observed; 12/12 "prepared + preloaded,
+  request unobserved".
+
+**The keys are reusable as is; no recapture is needed for identity.**
+- A key is `blake3(stage + title shader hash per stage + GraphicsState::describe())`
+  (`pipeline/make.rs::key_of`).
+- That code and `describe()` are identical in Tequila and Cove. The shader hashes come from the
+  game's containers, independent of the translator and its ABI.
+- **Confirmed on data:** 2 of the 12 keys (`d9878628…`, `2aff525b…`) are already in Tequila's own
+  `drawn-pipelines.txt` (bench cache, 2,104 keys).
+
+**Limits:**
+- (a) The other 10 states were captured at their settings (4K native) and never came up on our
+  short route, so they may not occur at ours.
+- (b) Even Whiskey measured no benefit (0/12 requested).
+- (c) Tequila lacks the `TIER_RELATED` tier and the `make/geometry.rs` plumbing: about 690
+  lines across `make.rs` / `created.rs` / `geometry.rs`.
+- (d) Only 4 of our 625 bench logs carry a `pipeline: stall on draw/dispatch` line, all during
+  loading. **We have no traversal data on Tequila.**
+
+### 9.7 production-dev and Cove beyond 0.1.1
+
+Cove adds 109 commits to production-dev (+22,934 / −630 lines, 88 files). Every new switch is off
+by default.
+
+- **First-use PSO retention** (f887dbb, df0a4b3, 0178e68, 0570e90, ace0cb7, 3cc880c, 4aaa152,
+  ce6fd1c, 10913b5, 99554e0). This is the only Cove item aimed at an observed freeze (100 ms to
+  2.3 s). **Candidate**, conditional on §9.6 (d).
+- **f676dde: the launcher keeps DXGI device-loss reasons** and stops diagnosing VRAM it cannot
+  prove. **Take** (small, robustness).
+- **Host experiments with no stable win in Whiskey's own runs:** `OBJECT_DELTA` (arm E),
+  `DIRECT_SLABS` (F, B7c), `MIPS_PRERECORD` (B2), `HEAP_SCAN_*` (B3), `PRIVATE_UAV_PAGES` /
+  `TWIN_COLOUR_PAGES` (B6), `THIN_CRITICAL_BOOST` (B5), `PREP_BURST_OPT`,
+  `TEXTURE_CREATION_BATCH`, `DETILE_BATCH`, `BARRIER_BATCH`, `RECYCLE_STATE`, `HEAP_PICKS_BULK`,
+  `DSTORAGE_POOL`, `PRESENT_PLANE_HOLD`, `INDIRECT_WARM`, `HDR_ALIAS_GUARD`. Skip.
+- **The rest: diagnostics and harness** (`ROUTE_*`, `PREP_SPLIT/STAGES`, `BIND_CLOCK`,
+  `*_TRACE`, `DRAWN_LEDGER`, `FRAMEHEAP_PROBE`, gameplay scripts). Skip.
+
+### 9.8 EVIDENCE.tsv — where the raw data is
+
+4,120 files in 7 archives, ~1.6 GiB unpacked.
+
+| Archive | Unpacked | Contents | Useful? |
+|---|---:|---|---|
+| Open-world-012.zip | 177 MiB | Raw data for all 132 RUNS.tsv runs: `engine.log`, `gpu.csv`, `trial.json`, `result.json`. Also the 2-hour run (`engine.log` 6.3 MiB, `ram.jsonl`, `trend.json`) and both Cove candidates (8.8 / 9.6 MiB) | Yes: the only one needed to re-score or re-derive the first-use episodes |
+| Campaigns-012.zip | 2.3 MiB | Reports: `first-use-012.json`, `copy_overlap.py/json`, `world-*.pso.json`, `*.lane.json` | Yes if we port `PRELOAD_GBUFFER` |
+| GPU-validation-runs / GPU-research / Historical-harness / Early-incremental | 984 / 167 / 182 / 5 MiB | Translator validation (Ada, WCT1, ABI) and older versions | No (only if the 0.1.1 translator were ported) |
+| Visual-hotfix-and-playtest.zip | 106 MiB | Sun-tile fix correctness logs | No (fix already ported) |
+
+### 9.9 Conclusion
+
+**What we take, in order:**
+1. **A measurement, no code:** A5 with the title's async compute on (`auto` → 5 workers) against
+   the current setting (async off, `auto` → 8). This is Whiskey's best worker result, never tried
+   on our CPU.
+2. **`LARP_PRELOAD_GBUFFER=reported`** (Cove, opt-in), only once a Tequila traversal run shows
+   the same first-use waits. Its keys are valid as is (§9.6). Target: freezes of 0.1–2.3 s, i.e.
+   tail latency.
+3. **Launcher:** f676dde (device-loss reasons) and cbdcd0f (updater journal). Robustness, no
+   rendering impact.
+
+**Not taken:**
+- The 0.1.1 translator/ABI unit (63 default-on switches, +29k lines): not significant on our
+  machine, worse tail.
+- The E/F bundles: they cost 1% lows.
+- Cove's host experiments: no stable win.
+- The diagnostics.
+
+**Done (14 Dec):** item 3 ported (`d0347ef`, `80eeecd`); item 2 ported as opt-in (`009b5d4`,
+without `cold_cut`, warm siblings or route-wait timing; larp-gpu tests 586/586). Item 1 started then stopped after
+one run at the user's request (too much bench time for the expected gain); not measured.
+
+**Next measurements (only if worth it):**
+- (a) An ABBA of async on/5 workers vs off/8 workers, same harness (v4).
+- (b) A traversal run on Tequila (driving + neighborhood) that records
+  `pipeline: stall on draw/dispatch`, to decide on item 2.
