@@ -300,6 +300,16 @@ mod tests {
     }
 
     #[test]
+    fn default_cap_scales_with_frame_threads() {
+        assert_eq!(default_workers(8, 8), Some(6));
+        assert_eq!(default_workers(8, 12), Some(6));
+        assert_eq!(default_workers(8, 14), Some(7));
+        assert_eq!(default_workers(8, 16), Some(8));
+        assert_eq!(default_workers(8, 20), Some(8));
+        assert_eq!(default_workers(5, 16), None);
+    }
+
+    #[test]
     fn auto_takes_every_worker_when_the_title_runs_no_async_compute() {
         assert_eq!(asked_with(8, Some("auto"), None, None, Some(false)), Some(8));
         assert_eq!(asked_with(8, Some("auto"), Some("1"), None, Some(false)), Some(8));
@@ -769,6 +779,18 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
+/// Default recording-thread cap when `LARP_SUBRENDER_WORKERS` is unset or
+/// `auto` (VODKA v0.7.3, #2091): half the effective title/frame logical
+/// processors (`6` on 6C/12T or 6P+8E bound pools, `7` on 14T, `8` on
+/// 8C/16T+), never below [`BUILT`] + 1. Avoids oversubscribing six physical
+/// cores with eight recording threads beside the list translators.
+fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
+    if most <= BUILT {
+        return None;
+    }
+    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+}
+
 fn env_truthy(val: Option<&str>) -> bool {
     val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
@@ -846,7 +868,15 @@ fn asked(most: usize) -> Option<usize> {
     let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
     let one_q = std::env::var("LARP_ONE_QUEUE").ok();
     let title = larp_hle::settings::title_async_compute();
-    let chosen = asked_with(most, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title);
+    // VODKA v0.7.3's per-core default (6 on <= 12 threads, 7 on 14, 8 on 16+) caps
+    // the unset and `auto` cases only; an explicit count keeps the build's maximum.
+    let explicit = workers.as_deref().is_some_and(|w| w.trim().parse::<usize>().is_ok());
+    let cap = if explicit {
+        most
+    } else {
+        default_workers(most, larp_hle::modules::placement::effective_frame_threads()).unwrap_or(most)
+    };
+    let chosen = asked_with(cap, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title);
     if let Some(n) = chosen
         && async_compute_active(async_env.as_deref(), one_q.as_deref(), title)
     {
