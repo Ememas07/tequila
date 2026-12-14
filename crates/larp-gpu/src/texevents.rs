@@ -4200,8 +4200,74 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
+///
+/// `LARP_OBJECT_DEDUP` (default on, `0` turns it off; ported from VODKA
+/// v0.7.1): `Host::object_send` records these copies back to back in one
+/// list, with no read of any texture between them, each a whole
+/// `CopyTextureRegion` of its footprint to the subresource's origin. So a
+/// copy that a later one in the same run of uploads into the same host
+/// texture repeats (same subresource, same format and extent: the very same
+/// destination bytes) is overwritten before anything can see it, and is
+/// dropped ([`drop_overwritten_copies`]); an upload left with no copy goes
+/// with its upload memory, which no list names then.
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    std::mem::take(&mut *lock(&OBJECT_UPLOADS))
+    let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    static ON: OnceLock<bool> = OnceLock::new();
+    if uploads.len() > 1 && *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DEDUP")) {
+        drop_overwritten_copies(&mut uploads, |a, b| Arc::ptr_eq(&a.host, &b.host), |u| &mut u.copies);
+    }
+    uploads
+}
+
+/// One copy of [`ObjectUpload::copies`].
+type ObjectCopy = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+
+/// Drops from `uploads` (in recording order) each copy that a later upload
+/// of the same run of adjacent uploads into one texture (`same`) writes
+/// again whole ([`retain_object_copies`]), and the uploads left with none.
+/// Only adjacent uploads into the one texture are looked at: nothing else
+/// (another texture that may share its memory) is recorded between them.
+fn drop_overwritten_copies<T>(
+    uploads: &mut Vec<T>,
+    same: impl Fn(&T, &T) -> bool,
+    copies: impl Fn(&mut T) -> &mut Vec<ObjectCopy>,
+) {
+    let before = uploads.len();
+    let mut dropped = 0u64;
+    for run in uploads.chunk_by_mut(|a, b| same(a, b)) {
+        if run.len() < 2 {
+            continue;
+        }
+        let mut seen = BTreeSet::new();
+        for upload in run.iter_mut().rev() {
+            let c = copies(upload);
+            let had = c.len();
+            retain_object_copies(c, &mut seen);
+            dropped += (had - c.len()) as u64;
+        }
+    }
+    if dropped != 0 {
+        uploads.retain_mut(|u| !copies(u).is_empty());
+        tracing::trace!(dropped, uploads_dropped = before - uploads.len(), "texture events: overwritten object copies dropped");
+    }
+}
+
+/// Keeps the copies of `copies` whose destination (subresource, and the
+/// footprint's format and extent, which a copy to the origin with no box
+/// writes whole) no later copy writes: none in `seen` (a later upload's),
+/// none later in `copies`. Adds those kept to `seen`.
+fn retain_object_copies(copies: &mut Vec<ObjectCopy>, seen: &mut BTreeSet<(u32, i32, u32, u32, u32)>) {
+    // Last first: the last write of a destination is the one kept.
+    let keep: Vec<bool> = copies
+        .iter()
+        .rev()
+        .map(|(sub, at)| {
+            let f = at.Footprint;
+            seen.insert((*sub, f.Format.0, f.Width, f.Height, f.Depth))
+        })
+        .collect();
+    let mut keep = keep.into_iter().rev();
+    copies.retain(|_| keep.next().unwrap_or(true));
 }
 
 /// An upload a drain records.
@@ -6213,5 +6279,80 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+}
+
+#[cfg(test)]
+mod object_dedup_tests {
+    use super::*;
+
+    /// A copy into subresource `sub`, a square of `width` texels, from
+    /// upload offset `offset`.
+    fn copy(sub: u32, width: u32, offset: u64) -> ObjectCopy {
+        let mut at = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, ..Default::default() };
+        at.Footprint.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        (at.Footprint.Width, at.Footprint.Height, at.Footprint.Depth) = (width, width, 1);
+        at.Footprint.RowPitch = width * 4;
+        (sub, at)
+    }
+
+    /// (texture, copies), in recording order.
+    fn run(uploads: &mut Vec<(u32, Vec<ObjectCopy>)>) {
+        drop_overwritten_copies(uploads, |a, b| a.0 == b.0, |u| &mut u.1);
+    }
+
+    fn offsets(uploads: &[(u32, Vec<ObjectCopy>)]) -> Vec<(u32, Vec<(u32, u64)>)> {
+        uploads.iter().map(|(t, c)| (*t, c.iter().map(|(s, at)| (*s, at.Offset)).collect())).collect()
+    }
+
+    #[test]
+    fn a_whole_rewrite_of_the_same_destination_drops_only_the_earlier_copy() {
+        let mut uploads = vec![
+            (1, vec![copy(0, 64, 0), copy(1, 32, 100)]),
+            (1, vec![copy(0, 64, 200)]),
+        ];
+        run(&mut uploads);
+        assert_eq!(offsets(&uploads), [(1, vec![(1, 100)]), (1, vec![(0, 200)])]);
+    }
+
+    #[test]
+    fn an_upload_left_with_no_copy_goes() {
+        let mut uploads = vec![(1, vec![copy(0, 64, 0)]), (1, vec![copy(0, 64, 10)]), (1, vec![copy(0, 64, 20)])];
+        run(&mut uploads);
+        assert_eq!(offsets(&uploads), [(1, vec![(0, 20)])]);
+    }
+
+    #[test]
+    fn other_textures_between_or_other_extents_keep_every_copy() {
+        // Texture 2 (which may share texture 1's memory) between them.
+        let mut between = vec![(1, vec![copy(0, 64, 0)]), (2, vec![copy(0, 64, 10)]), (1, vec![copy(0, 64, 20)])];
+        let expected = offsets(&between);
+        run(&mut between);
+        assert_eq!(offsets(&between), expected);
+        // Another subresource, or a footprint of another extent, is not the
+        // same destination.
+        let mut other = vec![(1, vec![copy(0, 64, 0)]), (1, vec![copy(1, 64, 10), copy(0, 32, 20)])];
+        let expected = offsets(&other);
+        run(&mut other);
+        assert_eq!(offsets(&other), expected);
+    }
+
+    #[test]
+    fn within_one_upload_the_last_write_wins() {
+        let mut seen = BTreeSet::new();
+        let mut copies = vec![copy(0, 64, 0), copy(1, 64, 10), copy(0, 64, 20)];
+        retain_object_copies(&mut copies, &mut seen);
+        assert_eq!(copies.iter().map(|c| c.1.Offset).collect::<Vec<_>>(), [10, 20]);
+    }
+
+    #[test]
+    fn object_copies_keep_distinct_subresources() {
+        let mut seen = BTreeSet::new();
+        let row = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut earlier = vec![(0, row), (1, row)];
+        retain_object_copies(&mut vec![(1, row)], &mut seen);
+        retain_object_copies(&mut earlier, &mut seen);
+        assert_eq!(earlier.len(), 1);
+        assert_eq!(earlier[0].0, 0);
     }
 }
