@@ -436,3 +436,120 @@ one run at the user's request (too much bench time for the expected gain); not m
 - (a) An ABBA of async on/5 workers vs off/8 workers, same harness (v4).
 - (b) A traversal run on Tequila (driving + neighborhood) that records
   `pipeline: stall on draw/dispatch`, to decide on item 2.
+
+## 10. Mesures du 14 décembre
+
+### 10.1 `LARP_PRELOAD_GBUFFER=reported` on a traversal (fresh caches)
+
+**Protocol:**
+- RC `3cc598c`, A5 profile (RT sun `low`), the same golden save for both runs.
+- An empty, dedicated pipeline cache for each run (`cache-pg-A`, `cache-pg-B`).
+- Keyboard route timed from world entry (`tequila-tools\routes\house.txt`, new `bench.ps1 -Route`): deck → stairs → lower deck → ground, then a camera sweep, 75 s.
+- Order B (`reported`) then A (unset): the NVIDIA driver cache can only help A, so the comparison is conservative for B.
+- Analysis: `tequila-tools\first-use.py`.
+
+**Route limit:** I could not script a reliable path into the street. Beyond the deck, the game's movement physics vary from run to run (four exploration runs).
+
+| | B `reported` | A unset |
+|---|---:|---:|
+| Launch → end of startup hold | 1,262 s | 206 s |
+| First-draw stalls before the world (≥ 50 ms) | 8, Σ 631 ms, longest 127 ms (frame 3, menu) | 0 |
+| First-draw stalls after world entry | **0** | **0** |
+| Hitches ≥ 80 ms after world entry | 5, longest 109.6 ms | 4, longest 114.4 ms |
+| `pso_wait` in those hitches | 0 ms | 0 ms |
+| Frames > 50 / > 100 ms | 16 / 2 | 31 / 2 |
+| p99 | 41.7 ms | 54.3 ms |
+
+**Reading:**
+- The 1,262 s vs 206 s gap, and B's 8 stalls in the menu, are the driver cache being cold for the first run, not the option: it only marks 12 states and 11 pairs.
+- After world entry, neither run waited on a single pipeline. With up-front compilation (the default, `LARP_LAZY_PIPELINES` unset), the startup hold makes everything the title creates before the world becomes playable.
+- The hitches are `thin_wait` (title recording on 23k–28k-draw frames at world entry), `gpu_wait` 55–88 ms, and a loading screen.
+- The p99 / > 50 ms gap is not attributable to the option (no PSO wait at all). It is route and traffic variance.
+
+**Verdict:** `reported` reduced nothing, because on this route there is nothing to reduce. **Do not enable it by default.**
+
+**Remaining scope:** Whiskey's stalls (0.1–2.3 s) happened after one to two hours of traversal, on states the title creates mid-game. This 75 s route does not cover that, and nothing scripted can reach those areas reproducibly here. The option stays opt-in.
+
+### 10.2 ABBA 0.2.0 vs 0.3.0 (point 540 s)
+
+**Setup:**
+- 0.2.0 = `tequila-preview\tequila.exe` copied unchanged to `install-v020`, with its own shader-replace and cache `cache-v020`.
+- 0.3.0 = `install-rc2`, build `cc06618` (VODKA 0.7.1 included), cache `cache-tq`.
+- A5 profile; both binaries read every A5 key.
+- `LARP_RR_FRESH_FRAMES=4` on both arms. 0.2.0 accepts 1..600, 0.3.0 caps at 4.
+- 8 workers on both arms (the 0.2.0 value).
+- Order v020 / rc / rc / v020, after one unscored warm-up run per build. Measure 120 s, `bench_input3`.
+
+| Run | fps | 1% low | p99 ms | p999 ms | worst ms | draws/frame |
+|---|---|---|---|---|---|---|
+| ab_v020_1 | 33.82 | 27.0 | 37.09 | n/a | 49.4 | 5,553 |
+| ab_rc_1 | 33.52 | 26.1 | 38.28 | 47.8 | 54.4 | 5,541 |
+| ab_rc_2 | 34.48 | 29.7 | 33.69 | 37.1 | 61.8 | 5,699 |
+| ab_v020_2 | 34.99 | 30.1 | 33.26 | n/a | 56.2 | 5,573 |
+
+- fps, 1% low, p99 and worst come from the 5 s host blocks, which both builds log, so they compare across builds.
+- p999 needs `LARP_FRAME_TIMES`, which 0.2.0 doesn't have.
+- **±2% draws rule:**
+  - Pair 1 (v020_1 / rc_1) differs by 0.2%: kept.
+  - Pair 2 (rc_2 / v020_2) differs by 2.25%: excluded by the rule. It points the same way (v020 +1.5% fps).
+- No hitch ≥ 80 ms and no pipeline stall in any of the four runs.
+- 0.3.0 per-frame data: 2 frames > 50 ms in rc_1, 1 in rc_2; none > 100 ms.
+
+**Audit lines 0.2.0 lacks:**
+- per-frame times (`LARP_FRAME_TIMES`, so no p999 or per-frame 1% low);
+- ray tracing completeness per frame;
+- present waits passed unmet (fences / memory values);
+- pipeline cache reuse, both startup and render phases;
+- the warm manifest;
+- the DLSS bias mask and the denoiser switch;
+- dstorage workers.
+
+**Other differences seen:**
+- 0.2.0 takes a `0xc0000005` in `nvngx_dlssg.dll` at shutdown, after the window has closed, in both runs. It doesn't affect the measurement. 0.3.0 shuts down cleanly.
+- 0.3.0 logged 16 `shader replacement refused` warnings. They are Whiskey-era sidecars (`.cbvs/.srvs/.tsrvs/.tuavs`) left in the shared `target/shader-replace` folder, which build.rs never prunes, and they got copied into the package.
+  - The engine ignores them, and the `.dxil` files are byte-identical to the clean set. No effect on rendering or on this measurement.
+  - The official `scripts/build-release.ps1` is not affected: it only takes outputs that have a source in `shaders/replace`. The leftovers came from my manual bench packaging, which will copy `target/release/shader-replace` (staged by build.rs with exactly the built files) from now on.
+
+**Verdict:** on this CPU-bound point (≈ 5,550 draws/frame), 0.3.0 neither gains nor loses against 0.2.0. The gap is −0.9% fps on pair 1 and within the noise between pairs. All of the frametime advantage (1% low ≈ 27–30, p99 ≈ 33–38 ms, no hitch) was already there in 0.2.0. What 0.3.0 adds here is measurability (per-frame audit) and correctness (VODKA 0.7.1, worker migration), not frame rate.
+
+### 10.3 VODKA 0.7.1 (`e8b9775`)
+
+**Import:**
+- Upstream tag `v0.7.1` (0585b40) fetched as `vodka-v0.7.1`; backup tag `backup-20261214-pre-vodka071` taken before any change.
+- 0.7.1 is 11 commits over 0.7.0, 233 files, +40k lines (the release commit is a squash).
+- Three-way port (base 0.7.0) of `crates/`, `apps/`, `shaders/` and the replay / visual-comparison tools with their docs: 179 files, +35,377 / −4,195.
+- Not imported: launcher, `linux/`, install and release scripts, README, CHANGELOG, CI.
+- 7 files in conflict, resolved by hand (detail in the commit message).
+
+**Whiskey cross-check** (inventory `docs/notes/whiskey-switches.tsv`, credits in the diff):
+
+| 0.7.1 change | Whiskey origin? | Decision |
+|---|---|---|
+| Sun tile pack, `2f03a2df10503cef` (`LARP_SUN_TILE_PACK`) | **Yes**: f0df676, credited to @frizzynero | Upstream's form taken. **Kept on by default in Tequila** (upstream ships it opt-in, writing "unverified"); it is our visually confirmed 16×16 fix. `=0` turns it off. Our 6acd1c6 is replaced by the upstream form. |
+| Shader cache: a write failure no longer keeps a failed translation (`shader_cache.rs`, `larp-pipeline` `Cache::store`) | **Yes**: credited "Whiskey v0.1.1 by @frizzynero" | Taken in upstream's form (robustness; not one of the 63 switches) |
+| `LARP_REPLAY_CAPTURE` and the replay tooling | Same name as a Whiskey 0.1.1 diagnostic, **no credit**, separate implementation | Taken (diagnostics, off) |
+| `LARP_RECORD_PRIORITY` | Same idea as Whiskey arm B5, but credited to ka1qux/clancy-larp 9be9ccf | Taken, **opt-in** (default off) |
+| `LARP_TEXTURE_AT_CACHE` | Close to Whiskey's `TEX_LAYOUT_CACHE`; credited to LarpCity #1279 / clancy-larp | Taken, opt-in |
+| The other 40 new switches (AMD fixes, frame warp, sharpen replay, mixer, audio…) | No | Taken |
+
+- **None of the 63 Whiskey switches we rejected on measurement is adopted by 0.7.1.**
+- **Not in 0.7.1:** VODKA PR #1850 (our `6cd1ff5`, kept) and the `auto` worker count (our `8248f61` + `0c1b084`, kept).
+
+**Verification:**
+- Workspace tests: **1,805 passed, 0 failed, 49 ignored**.
+- The `diagnostics` and `replay` variants build without warnings.
+- Launcher: 47 passed.
+
+### 10.4 The 8-worker trap (`cc06618`)
+
+**Finding:**
+- Tequila 0.2.0 wrote `subrenderWorkers: 8` into every profile by default (with `asyncCompute: true`).
+- 0.3.0 keeps explicit 5–8 choices, so a profile carried over from 0.2.0 stays at 8: 1 + 8×2 contexts > 12, and the game's async compute queue goes off.
+- Until now this was visible only in the engine log, the runtime panel and the option descriptions.
+- The user's own profile is in this case. It is harmless there only because their settings already turn the game's async compute off.
+
+**The 0.3.0 default alone did not protect upgrading users.**
+
+**Fix:**
+- A one-time migration to Auto for a profile with more than 5 workers and async compute on, tracked by a `workersReviewed` marker (true for new profiles, so a later explicit choice is kept).
+- A warning line in the launcher log at each launch where the combination is still incoherent.
