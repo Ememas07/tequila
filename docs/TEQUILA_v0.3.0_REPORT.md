@@ -618,9 +618,17 @@ one run at the user's request (too much bench time for the expected gain); not m
 - **Launcher:** `performance` (off by default) starts `tequila-performance.exe` with `LARP_PERFORMANCE=1`, or the standard engine with a message if that file is missing.
 
 **Tests:**
-- standard workspace: all passing;
+- standard workspace: 1,809 passed, 0 failed, 49 ignored;
 - Performance workspace: 1,921 passed, 0 failed, 49 ignored;
 - launcher: 48 passed.
+
+**Launch check (A5, 3440×1440 DLSS):**
+- **Standard** (`install-std`, `28ca2f1`): world after 330 s; 0 errors, 0 hitches, 0 pipeline stalls.
+- **Performance** (`install-perf`, `1ca933b`, fresh cache):
+  - World after 1,210 s: the new translator fills an empty shader cache.
+  - 0 errors, no device loss. The world renders correctly (capture `smoke_perf_t115`).
+  - One pipeline exceeded the 64-DWORD root budget and fell back to unpromoted translations, as designed.
+  - The measurement window was missed (late world entry), so no frame figures.
 
 **Not done:**
 - No performance measurement of the Performance build on this machine yet. The waves branch's own numbers are native 4K, GPU-bound.
