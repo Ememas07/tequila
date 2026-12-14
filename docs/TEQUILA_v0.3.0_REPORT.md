@@ -630,7 +630,18 @@ one run at the user's request (too much bench time for the expected gain); not m
   - One pipeline exceeded the 64-DWORD root budget and fell back to unpromoted translations, as designed.
   - The measurement window was missed (late world entry), so no frame figures.
 
+**Performance measurement, warm cache (`perf_1`, same protocol as `ab_rc_1/2`):** not comparable.
+
+| Run | fps | 1% low | p99 ms | frames > 50 ms | draws/frame | VRAM peak |
+|---|---|---|---|---|---|---|
+| ab_rc_1 / ab_rc_2 (0.3.0) | 33.5 / 34.5 | 26.1 / 29.7 | 38.3 / 33.7 | 2 / 1 | 5,541 / 5,699 | 11.8 GB |
+| perf_1 | 35.2 | 19.1 | 52.4 | 67 | 7,276 | 13.5 GB |
+
+- The game played a cutscene in the measured window (capture `perf_1_t115`), so draws/frame are +31% and the ±2% rule excludes the run.
+- Its 11 hitches are on 15k–20k-draw camera cuts: Reflex wait and preparation time, no PSO or GPU wait.
+- The cutscene renders correctly: hair, skin, backlit shadows and liquids show no artifact.
+
 **Not done:**
-- No performance measurement of the Performance build on this machine yet. The waves branch's own numbers are native 4K, GPU-bound.
+- No comparable performance measurement of the Performance build on this machine yet (an ABBA on the same scene is needed). The waves branch's own numbers are native 4K, GPU-bound.
 - The waves branch reports Wave 2 and the async fix as merged but pending live tests.
 - Long play sessions (interiors, night, gunfights) and other GPU generations are untested.
