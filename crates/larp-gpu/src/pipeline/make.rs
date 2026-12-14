@@ -37,6 +37,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod geometry;
 mod prebind;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
@@ -47,6 +48,8 @@ const TIER_DRAWN: u8 = 1;
 const TIER_NO_DEPTH_SHADOW: u8 = 2;
 /// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
 const TIER_NO_DEPTH_OTHER: u8 = 3;
+/// Six-target depth-tested geometry kept for camera cuts (`LARP_PRELOAD_GBUFFER`, [`geometry`]).
+const TIER_RELATED: u8 = 4;
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -122,7 +125,7 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_RELATED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, _) => None,
         (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
@@ -281,7 +284,7 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
-    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_NO_DEPTH_OTHER`]).
+    /// Startup preload tier ([`TIER_NONE`]..=[`TIER_RELATED`]).
     preload_tier: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
@@ -1394,7 +1397,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    // `LARP_PRELOAD_GBUFFER` (opt-in): exact states measured stalling first draws.
+    let reported = geometry::reported(&p);
+    if !p.computes() && (prior_draws().contains(p.key()) || reported || geometry::first_visit(&p)) {
         p.mark_preload_drawn();
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
@@ -1402,7 +1407,9 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     }
     if lazy && !p.computes() {
         static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
-        if QUADS.get_or_init(super::created::quads).contains(p.key()) {
+        if QUADS.get_or_init(super::created::quads).contains(p.key())
+            || (reported && p.shaders.iter().any(|s| s.stage == "mesh"))
+        {
             let q = shared(Pending::quad_of(&p));
             q.mark_preload_drawn();
             queue(&q);
@@ -1438,6 +1445,7 @@ fn listed() {
         let mut containers = super::created::containers();
         let with_variant = super::created::quads();
         let drawn_keys = prior_draws();
+        let mut geometry = geometry::Plan::new(&list, drawn_keys);
         let target_sets: HashSet<String> = if with_variant.is_empty() {
             HashSet::new()
         } else {
@@ -1461,22 +1469,26 @@ fn listed() {
             let variant = !target_sets.is_empty()
                 && graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            if drawn_keys.contains(p.key()) {
+            let reported = geometry::reported(&p);
+            if reported || drawn_keys.contains(p.key()) || geometry::first_visit(&p) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
             }
+            geometry.protect(&p);
             queue(&p);
             queued += 1;
-            if variant {
+            if variant || (reported && p.shaders.iter().any(|s| s.stage == "mesh")) {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_keys.contains(q.key()) {
+                if reported || drawn_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
+                geometry.protect(&q);
                 queue(&q);
                 variants += 1;
             }
         }
+        geometry.report();
         tracing::info!(
             listed = list.len(),
             queued,
@@ -1808,7 +1820,7 @@ impl Queue {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
-                TIER_NO_DEPTH_OTHER => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_RELATED => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
         }
