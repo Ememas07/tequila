@@ -652,6 +652,10 @@ one run at the user's request (too much bench time for the expected gain); not m
 |---|---|---|---|---|---|---|---|---|
 | pa_std_1 (`tequila.exe`) | 38.89 | 29.9 | 33.46 | 19 | 3 | 11 | 5,529 | 11.4 GB |
 | pa_perf_1 (`tequila-performance.exe`) | 38.68 | 21.5 | 46.57 | 63 | 0 | 4 | 5,550 | 12.1 GB |
+| pa_vodka072_2 (VODKA 0.7.2) ⚠ | 33.33 | 19.2 | 52.01 | n/a | n/a | 14 | 8,086 | 11.7 GB |
+| pa_vodka072_3 (VODKA 0.7.2) ⚠ | 37.65 | 24.3 | 41.07 | n/a | n/a | 8 | 8,340 | 11.6 GB |
+
+⚠ The game lost the foreground during both VODKA windows, so these rows are not comparable. The 0.7.2 binary logs no per-frame times, hence no counts over 50/100 ms. Worst frames: 153.9 and 112.4 ms.
 
 - Same scene: draws differ by 0.4%.
 - The ABBA was cut after these two runs, at the user's request.
