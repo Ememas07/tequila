@@ -245,12 +245,32 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
         );
     }
     stats.add(desc.MipLODBias, verdict);
-    if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
-        stats.summarised = true;
-        SUMMARISED.store(true, Relaxed);
-        tracing::info!("{}", stats.summary());
+    if stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER {
+        summarise(&mut stats);
     }
     out
+}
+
+fn summarise(stats: &mut Stats) {
+    if stats.summarised {
+        return;
+    }
+    stats.summarised = true;
+    SUMMARISED.store(true, Relaxed);
+    tracing::info!("{}", stats.summary());
+}
+
+/// From the periodic report: the summary [`SUMMARY_AFTER`] past the first
+/// sampler even when the title makes no further one (it makes its samplers
+/// at startup, so the check in [`adjust`] alone may never come).
+pub(crate) fn report() {
+    if SUMMARISED.load(Relaxed) {
+        return;
+    }
+    let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
+    if stats.first.is_some_and(|first| first.elapsed() >= SUMMARY_AFTER) {
+        summarise(&mut stats);
+    }
 }
 
 #[cfg(test)]

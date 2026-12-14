@@ -15715,6 +15715,7 @@ impl Meter {
             #[cfg(not(feature = "diagnostics"))]
             crate::rt::completeness(frames);
             crate::queue::forced_report(frames);
+            crate::mip_bias::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
