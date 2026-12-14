@@ -249,7 +249,7 @@ pub(crate) struct Host {
     copy_sent: std::sync::atomic::AtomicU64,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
-    copy_waited: Mutex<[u64; 2]>,
+    copy_waited: Mutex<CopyDependencies>,
     /// Signalled on the graphics queue behind changes to the tile mappings
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -2409,7 +2409,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
-            copy_waited: Mutex::new([0; 2]),
+            copy_waited: Mutex::default(),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -5529,6 +5529,48 @@ impl Touch {
     }
 }
 
+/// What each host queue's work from here on is behind of the copy queue
+/// ([`Host::behind_copies`]): `covered`, the copy fence value it waited for
+/// (or found reached). With `LARP_FENCE_PATHS` a queue's signals keep what
+/// was covered ahead of them (the newest few, where it grew), and a queue
+/// told to wait for the other's signal is covered as far as that signal is
+/// ([`Host::order`]): its next copy wait goes only for what is newer. A
+/// signal let out of the few only loses a proof (a copy wait as before).
+#[derive(Default)]
+struct CopyDependencies {
+    covered: [u64; 2],
+    /// Per queue, newest first: (fence value signalled, copy fence value
+    /// covered ahead of it).
+    signals: [[(u64, u64); 8]; 2],
+}
+
+/// `LARP_FENCE_PATHS` (off by default; `1` turns it on): [`CopyDependencies`].
+/// Tequila keeps it opt-in: the Whiskey analysis ranks narrowed queue waits
+/// among the small-gain, high-risk changes, and it was never measured here.
+fn fence_paths() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FENCE_PATHS").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl CopyDependencies {
+    /// Queue `queue` signals `signal` behind everything it was sent.
+    fn publish(&mut self, queue: usize, signal: u64) {
+        let history = &mut self.signals[queue];
+        if self.covered[queue] > history[0].1 {
+            history.rotate_right(1);
+            history[0] = (signal, self.covered[queue]);
+        }
+    }
+
+    /// Queue `queue` is told to wait for the other queue's signal `waited`.
+    fn inherit(&mut self, queue: usize, waited: u64) {
+        let other = crate::queues::other(queue);
+        if let Some(&(_, copy)) = self.signals[other].iter().find(|&&(signal, _)| signal != 0 && signal <= waited) {
+            self.covered[queue] = self.covered[queue].max(copy);
+        }
+    }
+}
+
 /// What a submission and a flight of the other host queue the card may
 /// still run share ([`meet`]).
 #[derive(Default)]
@@ -8645,10 +8687,10 @@ impl Host {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
+        if value <= waited.covered[queue] {
             return;
         }
-        waited[queue] = value;
+        waited.covered[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
@@ -10624,6 +10666,9 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the other ({e})"));
         }
         waited[queue] = value;
+        if fence_paths() {
+            self.copy_waited.lock().unwrap_or_else(|e| e.into_inner()).inherit(queue, value);
+        }
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -10654,8 +10699,15 @@ impl Host {
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
+        // Under the lock of the copy waits ([`Host::behind_copies`]): what
+        // they cover is what is ahead of this signal on the queue.
+        let mut dependencies = fence_paths().then(|| self.copy_waited.lock().unwrap_or_else(|e| e.into_inner()));
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        if let Some(deps) = dependencies.as_mut() {
+            deps.publish(queue, value);
+        }
+        drop(dependencies);
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -11349,7 +11401,12 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
-        if queue == crate::queues::GRAPHICS {
+        // A setup list's wait below (for all the compute queue was sent) is
+        // on the same fence and before any send: it covers this one.
+        let setup = runs.iter().any(|r| r.repeat().syncs);
+        if queue == crate::queues::GRAPHICS
+            && !(setup && fence_paths() && submitted[crate::queues::COMPUTE] >= after[crate::queues::COMPUTE])
+        {
             self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
         }
         let floor = self.title_ordered(queue, after);
@@ -11359,7 +11416,6 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
-        let setup = runs.iter().any(|r| r.repeat().syncs);
         for r in runs {
             let repeat = r.repeat();
             if repeat.again {
