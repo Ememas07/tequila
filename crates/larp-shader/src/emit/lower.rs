@@ -5037,6 +5037,11 @@ impl<'a> Lower<'a> {
         let promoted_bundle = self.bundle_first.map_or(0, |first| {
             promoted_table_srvs.iter().filter(|e| e.0 >= first).count().min(255) as u8
         });
+        let promoted_bundle = super::abi::compact_bundle(
+            &promoted_table_srvs,
+            promoted_bundle,
+            matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs),
+        );
         let promoted_samplers: Vec<(u8, u8, u32, u8)> = self
             .promoted_sampler_tables
             .iter()

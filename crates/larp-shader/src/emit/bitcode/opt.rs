@@ -10214,7 +10214,12 @@ impl Module {
     }
 
     fn simplify_legacy_muls(&mut self) -> bool {
-        if crate::emit::shader_opt() & crate::emit::FAST_MUL_LEGACY == 0 {
+        // `LARP_LEGACY_MUL_FAST=0` (Tequila, from nerofrizzy's 86cb4e1)
+        // keeps every guarded legacy product as the console computes it.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if crate::emit::shader_opt() & crate::emit::FAST_MUL_LEGACY == 0
+            || !*ON.get_or_init(|| crate::emit::lower::env_switch_on("LARP_LEGACY_MUL_FAST"))
+        {
             return false;
         }
         let reached = self.reached();
