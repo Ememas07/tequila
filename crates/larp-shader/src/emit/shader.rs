@@ -1056,6 +1056,10 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
+                self.m.report_pass(self.lds_dwords * 4);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

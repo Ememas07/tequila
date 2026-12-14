@@ -1081,6 +1081,7 @@ impl HostPipeline {
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility, quad) in &stages {
+            let first_param = params.len();
             let translated = translation(shader, quad, fallback, lean)?;
             let t = &translated.host;
             let stage_fallback =
@@ -1465,6 +1466,15 @@ impl HostPipeline {
                     RegisterSpace: SAMPLER_SPACE,
                     ShaderVisibility: visibility,
                 });
+            }
+            // `LARP_PASS_METADATA=1` (diagnostics, off): each stage's share of the
+            // root signature (nerofrizzy's waves branch).
+            static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
+                tracing::info!(hash = %shader.hash, visibility = visibility.0,
+                    stage_dw = root_param_dwords(&params[first_param..]),
+                    cumulative_dw = root_param_dwords(&params),
+                    "shader root parameters");
             }
             bound.push(stage);
         }

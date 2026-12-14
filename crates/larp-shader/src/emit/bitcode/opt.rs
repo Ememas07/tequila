@@ -10213,6 +10213,47 @@ impl Module {
         any_changed
     }
 
+    /// `LARP_PASS_METADATA=1` (diagnostics, off by default): one line per
+    /// translated program on stderr after its passes: live-value estimate,
+    /// LDS, raw loads by binding, widened loads, material reads, votes,
+    /// barriers, branches, IR size. From nerofrizzy's waves branch (e43f82e).
+    pub(crate) fn report_pass(&self, lds_bytes: u32) {
+        if self.blocks.is_empty() { return; }
+        let tree = self.dominator_tree();
+        let (_, _, _, _, _, peak) = self.compute_liveness_info(&tree);
+        let mut raw = [0usize; 4];
+        let mut wide = 0usize;
+        let mut material = 0usize;
+        let mut votes = 0usize;
+        let mut barriers = 0usize;
+        let mut branches = 0usize;
+        let mut ir = 0usize;
+        for &b in &tree.order {
+            branches += usize::from(matches!(self.blocks[b].term, Some(Term::CondBr(..))));
+            ir += self.blocks[b].body.len() + self.blocks[b].phis.len();
+            for &id in &self.blocks[b].body {
+                material += usize::from(self.material_read(id).is_some());
+                votes += usize::from(self.call_args(V::Inst(id), "dx.op.waveAnyTrue").is_some());
+                barriers += usize::from(self.barrier_mode(id).is_some());
+                let Some((_, args, source)) = self.raw_srv_load(id) else { continue };
+                let class = if self.call_args(source, "dx.op.createHandleFromHeap").is_some() {
+                    0
+                } else {
+                    match self.singleton_binding(args[1]) {
+                        Some((_, 2, 0)) => 1,
+                        Some((128..=143, 1, 0)) => 2,
+                        _ => 3,
+                    }
+                };
+                raw[class] += 1;
+                wide += usize::from(self.int_k(args[4]).is_some_and(|(_, mask)| mask > 1));
+            }
+        }
+        let hash = crate::emit::by_hash::current_hash();
+        let [heap, table, root, other] = raw;
+        eprintln!("shader {hash:016x} live_est={peak} lds_bytes={lds_bytes} raw_heap={heap} raw_space2={table} raw_root={root} raw_other={other} raw_wide={wide} material_reads={material} votes={votes} barriers={barriers} branches={branches} ir={ir}");
+    }
+
     fn simplify_legacy_muls(&mut self) -> bool {
         // `LARP_LEGACY_MUL_FAST=0` (Tequila, from nerofrizzy's 86cb4e1)
         // keeps every guarded legacy product as the console computes it.
