@@ -1404,7 +1404,11 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
     }
     // Valid compute-queue texture accesses per layout.
     let layout_mask = match layout {
-        LAYOUT_COMMON | LAYOUT_COMPUTE_COMMON => {
+        // The shared COMMON layout takes no unordered access; the compute
+        // queue's does (D3D12 enhanced barriers; from the Tequila 0.2.0
+        // waves branch, 76ead81).
+        LAYOUT_COMMON => ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
+        LAYOUT_COMPUTE_COMMON => {
             ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE
         }
         LAYOUT_GENERIC_READ | LAYOUT_COMPUTE_GENERIC_READ => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
@@ -2569,5 +2573,14 @@ mod copy_source_layout_tests {
             let (_, kept, _) = compute_texture_side(SYNC_COMPUTE_SHADING, access, layout.0 as u32);
             assert_eq!(kept, access, "{layout:?}");
         }
+        // Unordered access: the compute queue's COMMON, never the shared one.
+        let (_, kept, _) = compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON);
+        assert_eq!(kept & ACCESS_UNORDERED_ACCESS, 0);
+        let (_, kept, _) = compute_texture_side(
+            SYNC_COMPUTE_SHADING,
+            ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON.0 as u32,
+        );
+        assert_eq!(kept, ACCESS_UNORDERED_ACCESS);
     }
 }
