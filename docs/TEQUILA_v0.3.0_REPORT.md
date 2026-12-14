@@ -674,3 +674,62 @@ one run at the user's request (too much bench time for the expected gain); not m
 - Under the port rule (take the upstream form once upstream adopts a fix), rebasing Tequila on 0.7.2 would bring that ABI in upstream-maintained.
 - It would replace the separate Performance branch.
 - Before shipping it on by default, it must be measured against Tequila's pacing.
+
+## 11. Synchronisation sur VODKA 0.7.2 (branch `tequila/v0.4.0-vodka072`)
+
+**Method:**
+- Backup tag `backup-20261214-pre-vodka072`; copy of the current build in `tequila-bench/backup-std-20261214`.
+- The engine tree (`crates`, `apps`, `shaders`, `Cargo.lock`) is VODKA v0.7.2 (`eeb86ae`). Tequila's diff over v0.7.1 (36 files, +2,416/−519) is replayed three-way on top (`4087c3d`).
+- 33 files applied cleanly; 3 conflicted (`barriers.rs`, `pipeline/make.rs`, `rt.rs`). Each resolution is noted in the commit.
+- Exceptions to "0.7.2 wins":
+  - in `rt.rs`, a build's scratch over an earlier result (or the reverse) stays a dependency, never redirected (parallel builds);
+  - `TIER_RELATED` moved to 5 beside 0.7.2's `TIER_PREDICTED`.
+- Pacing: `subrender.rs` is v0.3.0's byte for byte; `frame.rs` is v0.3.0's plus 0.7.2's five lines for adaptive mip limits (off by default).
+
+**From the perf branch:**
+- `LIST_TYPE_GUARD`, `POOL_PACK`, `UHD_PACK`, `OBJECT_DEDUP`, `COMPACT_TABLES`, `LEGACY_MUL_FAST`: on.
+- `FENCE_PATHS`: off.
+- `PASS_METADATA`: off.
+- `SHADER_SPECIALIZE`: left out.
+- Not taken from `86cb4e1`: the root-budget trim. It retranslates a stage uncached while its pipeline is made; 0.7.2's fallback to the cached unpromoted translation is kept (regularity first).
+
+**Defaults:**
+- `LARP_PROMOTE_CBVS` / `LARP_PROMOTE_SRVS`: on.
+- `LARP_PROMOTE_TABLE_SRVS`, `LARP_PROMOTE_SAMPLERS`, `LARP_PROMOTE_TABLE_UAVS`: off (0.7.2 has them on).
+
+**Launcher:**
+- Tequila's UI and backend kept.
+- The shipped-shader list and `build-release.ps1` include the promoted-shader sidecars.
+- The Performance toggle is reverted.
+
+**Tests:** engine workspace 1,987 passed, 0 failed, 51 ignored; launcher 49 passed.
+
+**Translation attribution (25,758 programs, NVIDIA Wave32 host):**
+
+| Comparison | Differ | Attributed to |
+|---|---|---|
+| port, defaults, vs raw 0.7.2 | 21,545 | table promotions off (Tequila default) + the 5 below |
+| port, tables on, vs raw 0.7.2 | 5 | 3 `CS_GenerateShadowMasks*` (VODKA PR #1850, `LOCAL_WAVE_BODY`), 1 `CS_DepthProcessingHBO` (sun tiles on, `6acd1c6`), 1 `PS_EntityFireResolve` (`COMPACT_TABLES`, identical with it off) |
+| port vs Tequila 0.3.0 | 25,645 | 0.7.2's translator and ABI |
+
+**Replacement shaders:** identical to raw 0.7.2 (196 files, sidecars included).
+
+**ABBA, A5, 540 s point** (current = `install-std`, port = `install-v072port`, built at `c0f7983`):
+
+| Run | fps | 1% low | p99 ms | worst ms | jitter p95 median / worst block | blocks > 2.5 ms | hitches in window | frames > 50 ms | draws/frame | VRAM |
+|---|---|---|---|---|---|---|---|---|---|---|
+| s72_cur_1 | 34.30 | 26.4 | 37.92 | 176.2 | 6.4 / 42.8 | 23/23 | 7 | 18 | 5,466 | 11.9 GB |
+| s72_port_2 | 41.15 | 30.5 | 32.80 | 74.3 | 7.45 / 22.5 | 24/24 | 0 | 7 | 5,617 | 11.3 GB |
+| s72_cur_2 | 38.56 | 32.0 | 31.23 | 78.3 | 6.2 / 9.4 | 24/24 | 0 | 2 | 5,443 | 11.5 GB |
+
+- `s72_port_1`: invalid. The warm-up was never launched (script error), so the cold-cache startup missed the window.
+- `s72_port_3`: game in focus but a cutscene played at the measurement point (9,337 draws/frame, capture `s72_port_3_t060`). Not comparable.
+- Draws/frame: `s72_port_2` is +2.8% / +3.2% against the two current runs, just outside the ±2% rule.
+- Dropped draws: 0 in all runs. RT completeness unchanged (0 missing, 0 refused).
+- **The absolute jitter criteria (block p95 median ≤ 1.5 ms, ≤ 2 blocks > 2.5 ms) fail on the current build itself** under this protocol (6.2–6.4 ms, every block above 2.5 ms). They cannot decide here; the relative ones can.
+
+**Verdict:** not accepted as the default.
+- No valid pair under the ±2% rule.
+- On the closest one, the port has higher fps (+7% / +20%), no in-window hitch, fewer frames over 50 ms and less VRAM.
+- But its frame-to-frame p95 is about 1 ms worse than both current runs (7.45 against 6.2 / 6.4 ms), and its 1% low and p99 fall between the two current runs.
+- Under the regularity-first rule, `tequila/v0.3.0` stays the default until a clean pair settles the jitter question.
