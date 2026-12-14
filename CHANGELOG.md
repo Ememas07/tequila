@@ -1,5 +1,37 @@
 # Changelog — Tequila
 
+## Unreleased (branch `tequila/v0.4.0-vodka073`, not the default yet)
+
+Tequila's changes replayed on **VODKA v0.7.3** (via v0.7.2). Details: `docs/TEQUILA_v0.3.0_REPORT.md` §11.
+
+### Upstream
+- **VODKA v0.7.2** (`4087c3d`): Whiskey's promoted resource bindings, maintained upstream, plus ray tracing lifetime fixes, VRAM and memory work and the compute-list barrier fix.
+  - Tequila keeps root CBV/SRV promotion on and **promoted tables off by default** (`LARP_PROMOTE_TABLE_SRVS`, `LARP_PROMOTE_SAMPLERS` and `LARP_PROMOTE_TABLE_UAVS` turn them on). Promoted tables cost a root table bind per draw.
+- **VODKA v0.7.3** (`d351f25`):
+  - the RTX 40 dark 16×16 tile fix (sun shaders on unpromoted bindings);
+  - promoted-binding cache fixes;
+  - on-demand translator priority;
+  - faster BCPack and detile streaming;
+  - audio and `shader-replace/` hardening.
+  - Its per-core worker default caps Tequila's `auto` (8 on 16+ threads, 6 on 6-core CPUs).
+
+### Kept from Tequila
+- Frame pacing and workers.
+- Sun tiles on by default and VODKA #1850 hair shadows.
+- RT parallel builds and batch copies.
+- DirectStorage prefetch, mip heap index, automatic mip cache.
+- G-buffer preload and frame timing.
+- The launcher. The 0.7.2 port also ships the promoted-shader sidecars.
+
+### From the Tequila 0.2.0 waves branch (nerofrizzy, GPL-3.0, authors kept)
+- **On:**
+  - `LARP_LIST_TYPE_GUARD` (async compute 0x887A0001);
+  - `LARP_POOL_PACK` / `LARP_UHD_PACK` (multi-order alias packing, R11G11B10 kept apart);
+  - `LARP_OBJECT_DEDUP`;
+  - `LARP_COMPACT_TABLES`;
+  - `LARP_LEGACY_MUL_FAST`.
+- **Off:** `LARP_FENCE_PATHS`, `LARP_PASS_METADATA`.
+
 ## v0.3.0 (release candidate, 2026-12-14) — VODKA 0.7.0, Whiskey selections, better 1% lows
 
 Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.0_REPORT.md`.
