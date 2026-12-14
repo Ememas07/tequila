@@ -733,3 +733,27 @@ one run at the user's request (too much bench time for the expected gain); not m
 - On the closest one, the port has higher fps (+7% / +20%), no in-window hitch, fewer frames over 50 ms and less VRAM.
 - But its frame-to-frame p95 is about 1 ms worse than both current runs (7.45 against 6.2 / 6.4 ms), and its 1% low and p99 fall between the two current runs.
 - Under the regularity-first rule, `tequila/v0.3.0` stays the default until a clean pair settles the jitter question.
+
+### 11.1 VODKA 0.7.3 on top (`d351f25`)
+
+**Method:** VODKA's v0.7.2 → v0.7.3 engine diff (`8ae22b0`, 37 files, +8,435/−2,827) applied three-way in one pass. 32 files clean; 5 conflicts.
+- `thin.rs`: 0.7.3 now has `LARP_THIN_LARGEST_FIRST` on by default, as Tequila did.
+- `mips.rs` and `maintenance.rs`: 0.7.3's `RwLock` mip map, with Tequila's kept limit and `LARP_MIP_HEAP_INDEX` re-applied.
+- `shader_replace.rs`: 0.7.3's refusal reasons with Tequila's package name.
+- `subrender.rs`: Tequila's worker logic (auto with async compute, explicit counts), with 0.7.3's per-core cap for the unset and `auto` cases (6 on ≤ 12 threads, 7 on 14, 8 on 16+; 8 on the i5-14600KF).
+
+**What 0.7.3 changes by default:**
+- **RTX 40 sun tiles:** `2f03a2df10503cef` and `9991e29feaa26e3e` take unpromoted bindings on NVIDIA. That removes the promoted-binding cause of the dark 16×16 tiles, which the 0.7.2 sync was exposed to.
+- **Promoted-binding cache fixes:** snapshot expiry on GPU writes, exact overlap checks, no forced CBV copies from unrelated barriers.
+- **CPU scheduling:** translator priority on demand (`LARP_THIN_PRIORITY`), early priority and `WORKER_QUANTUM=1`. Upstream measured −14% median p99 on a 6-core Ryzen; not measured here.
+- **Streaming:** BCPack decode 2×, detile scratch pool to 16 MiB plus a livelock fix, `RwLock` mips with background compaction, heap teardown on its own thread.
+- **Robustness:** `shader-replace/` integrity checks and SMT audio fixes.
+- Not on this machine: the DirectStorage overflow workers (≤ 12 threads only).
+- Off by default: DLSS 5 on all RTX cards.
+- Not taken: 0.7.3's launcher (Tequila's launcher stays).
+
+**Tests:** engine 2,064 passed, 0 failed.
+- `v072_cache_compat.rs` pins Tequila's own translator and rule digests.
+- Its `shipped_replacements` check expects VODKA's release DXC. With the Windows SDK DXC the outputs are byte-identical to a raw 0.7.2 build on this machine, so it is skipped here, as its header documents.
+
+**Measurement:** the three-way bench (Tequila 0.3.0, this sync, raw VODKA 0.7.3) was prepared with draws-checked runs and cancelled at the user's request before any run. The sync stays off the default (§11 verdict); bench installs `install-v073port` and `install-vodka073` are ready.
