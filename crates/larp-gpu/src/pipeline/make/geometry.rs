@@ -109,14 +109,14 @@ pub(super) fn reported(p: &Pending) -> bool {
 
 /// Startup-only. We observe actual prior draws to find a neighborhood of
 /// new materials and geometry likely to be exposed by rapid viewpoint changes.
-pub(super) struct Plan<'a> {
+pub(super) struct Plan {
     mode: Mode,
-    stages: HashSet<(&'static str, &'a str)>,
+    stages: HashSet<(&'static str, String)>,
     kept: [usize;2],
 }
 
-impl<'a> Plan<'a> {
-    pub(super) fn new(list: &'a [crate::pipeline::created::Listed], drawn: &HashSet<String>) -> Self {
+impl Plan {
+    pub(super) fn new(list: &[crate::pipeline::created::Listed], drawn: &HashSet<String>) -> Self {
         let mode = mode();
         let mut stages = HashSet::new();
         if mode == Mode::Related && !drawn.is_empty() {
@@ -127,7 +127,7 @@ impl<'a> Plan<'a> {
                 if !rec.graphics().is_some_and(|g| g.targets.NumRenderTargets == 6 && g.is_depth_tested_geometry()) {
                     continue;
                 }
-                stages.extend(rec.shaders.iter().map(|(stage,hash)| (*stage, hash.as_str())));
+                stages.extend(rec.shaders.iter().map(|(stage,hash)| (*stage, hash.clone())));
             }
         }
         Self { mode, stages, kept:[0;2] }
@@ -139,7 +139,7 @@ impl<'a> Plan<'a> {
             return;
         }
         if self.mode == Mode::Related && !p.shaders.iter().any(|s|
-            self.stages.contains(&(s.stage, s.hash.as_str()))) {
+            self.stages.contains(&(s.stage, s.hash.clone()))) {
             return;
         }
         // Use the existing unseen tier (4 GiB physical and commit floor).
