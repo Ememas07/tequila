@@ -19,6 +19,7 @@ Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.
 - Not taken: the Whiskey 0.1.1 translator/ABI block (63 default-on switches) — no significant gain on our machine and a worse tail.
 
 ### Correctness audit (BuildWatch)
+- **Async compute barriers:** barriers on the game's async compute queue used the wrong layout numbers (inherited from VODKA v0.7.1): resources could be handed over in the wrong state, or with access the layout forbids. Fixed against the SDK values, with a test (`bc0a224`).
 - Release builds report incomplete frames: dropped draws (including two paths that were not counted), RT instances without a structure, waits a present passed unmet (`fdd591d`). All zero in the benchmark runs.
 - The Frame Generation readout no longer estimates generated frames after a re-arm; only frames actually presented count.
 
