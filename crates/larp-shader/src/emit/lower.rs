@@ -12010,11 +12010,16 @@ impl<'a> Lower<'a> {
         }
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
         let mode = MODE.get_or_init(|| {
+            // Tequila: off unless asked for. Promoted tables add a root
+            // table bind per draw; in the waves branch's runs they reached
+            // 38k binds a frame and the frame-to-frame p95 left 1 ms.
             let Ok(raw) = std::env::var("LARP_PROMOTE_TABLE_SRVS") else {
-                return Mode::All;
+                return Mode::Off;
             };
             let s = raw.trim();
-            if s.is_empty() || s == "1" || s.eq_ignore_ascii_case("all") {
+            if s.is_empty() {
+                Mode::Off
+            } else if s == "1" || s.eq_ignore_ascii_case("all") {
                 Mode::All
             } else if s == "0" || s.eq_ignore_ascii_case("off") {
                 Mode::Off

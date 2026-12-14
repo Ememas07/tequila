@@ -563,16 +563,18 @@ pub(crate) fn unified() -> bool {
     *ON.get_or_init(|| super::lower::env_switch_on("LARP_UNIFIED_ABI_PLANNER"))
 }
 
-/// `LARP_PROMOTE_SAMPLERS` (default on).
+/// `LARP_PROMOTE_SAMPLERS` (Tequila: off by default, `1` turns it on; promoted
+/// tables cost a root table bind per draw).
 pub(crate) fn promote_samplers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("LARP_PROMOTE_SAMPLERS"))
+    *ON.get_or_init(|| std::env::var("LARP_PROMOTE_SAMPLERS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
 }
 
-/// `LARP_PROMOTE_TABLE_UAVS` (default on).
+/// `LARP_PROMOTE_TABLE_UAVS` (Tequila: off by default, `1` turns it on; promoted
+/// tables cost a root table bind per draw).
 pub(crate) fn promote_table_uavs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_switch_on("LARP_PROMOTE_TABLE_UAVS"))
+    *ON.get_or_init(|| std::env::var("LARP_PROMOTE_TABLE_UAVS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true")))
 }
 
 /// `LARP_BUNDLE_TABLE_SRVS`: unset, `1` or `overflow`: [`Bundle::Overflow`];
