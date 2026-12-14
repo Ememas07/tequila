@@ -165,8 +165,30 @@ A5 profiles changed 14 Dec; the v4 series above ran at `medium`).
 ### Render distance
 Series X defaults read from the title: `lod_scale` 1, `grass_lod` 1, texture distances 1
 (`tex_lod_scale_lod` 2, `slod1..4` 4/8/16/32), trees and impostors medium, `vehicle_hd_count` 2,
-`water_quality` 4 (above `ultra`: never force it lower). Candidate profiles D1 (×1.5) and D2
-(×2, trees/impostors ultra) in `tequila-bench\profiles`: **untested**.
+`water_quality` 4 (above `ultra`: never force it lower). Candidate profiles D1 (×1.5, trees and
+impostors high) and D2 (×2, ultra), SDR variants `D1sdr` / `D2sdr` = `A5sdr` plus the distance lines.
+
+**Captures (14 Dec, one run each, `entry12`, the same cutscene instant in all three):**
+`tequila-bench\runs\dist_far.png`, `dist_right.png`.
+- **Mid-distance trees (islands 50–200 m): clear gain.** At the default they are dense LOD blobs;
+  D1 and D2 draw real trees (trunk, branches, sky through the canopy).
+- **Far shore and horizon: no visible difference.** The haze dominates.
+- **D2 vs D1:** hardly distinguishable in these crops.
+- **D1 frame:** shows an LOD cross-fade dither patch in progress on one island. It is transient,
+  not a defect of D1.
+
+**Cost (indicative only):** one run per profile, and after the cutscene the camera script did not
+land on the same views (8.1k / 5.7k / 10.1k draws/frame).
+
+| Profile | FPS | p99 | VRAM peak |
+|---|---:|---:|---:|
+| default | 40.8 | 29.6 ms | 11.3 GB |
+| D1 | 40.0 | 32.5 ms | 11.7 GB |
+| D2 | 36.7 | 35.3 ms | 11.7 GB |
+
+**Decision (14 Dec): D1 applied to the user settings** (backup `settings.ini.bak-20261214-d1`).
+D1 gives the visible gain; D2 adds no visible detail for a likely
+higher cost.
 
 ## 8. Root causes kept from the first integration
 
