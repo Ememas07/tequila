@@ -224,3 +224,9 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+/// A default-on runtime optimization: on unless `name` is `0`, `off`, `false`
+/// or `no`. Callers cache it at their call site.
+pub(crate) fn optimization(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
