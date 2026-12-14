@@ -257,7 +257,6 @@ fn overlay_theme_env(theme: &config::Theme) -> String {
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
 const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
-    "LARP_PERFORMANCE",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
@@ -303,37 +302,13 @@ fn is_managed_larp_env(upper_name: &str) -> bool {
             .any(|key| key.eq_ignore_ascii_case(upper_name))
 }
 
-/// The Performance preset's engine beside `tequila.exe`.
-const PERFORMANCE_EXE: &str = "tequila-performance.exe";
-
-/// The engine to start: `tequila.exe` (Tequila v0.3.0's translator), or with
-/// the Performance preset the build beside it that carries the promoted
-/// resource ABI. A missing Performance build falls back, never silently.
-fn engine_exe(larp_exe: &Path, performance: bool) -> std::path::PathBuf {
-    if !performance {
-        return larp_exe.to_path_buf();
-    }
-    let candidate = larp_exe.with_file_name(PERFORMANCE_EXE);
-    if candidate.is_file() {
-        candidate
-    } else {
-        eprintln!(
-            "launcher: Performance preset on but {} is missing beside {}; starting the standard engine",
-            PERFORMANCE_EXE,
-            larp_exe.display()
-        );
-        larp_exe.to_path_buf()
-    }
-}
-
 fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
     let paths = &config.paths;
     ensure!(
         !config::is_launcher_exe(&paths.larp_exe),
         "TEQUILA Executable is set to tequila-launcher.exe (the launcher itself). Select tequila.exe in Settings -> Game & Paths."
     );
-    let engine = engine_exe(&paths.larp_exe, config.launch.performance);
-    let mut child = command(&engine);
+    let mut child = command(&paths.larp_exe);
     child.current_dir(root);
     child
         .stdin(Stdio::null())
@@ -349,9 +324,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     child.env("LARP_LOG", "info").env("NO_COLOR", "1");
-    if config.launch.performance && engine.file_name().is_some_and(|n| n.eq_ignore_ascii_case(PERFORMANCE_EXE)) {
-        child.env("LARP_PERFORMANCE", "1");
-    }
     if kind == Kind::Profile {
         return Ok(child);
     }
@@ -1385,25 +1357,5 @@ mod tests {
         // (a managed key matches whatever case the variable was set in)
         assert!(is_managed_larp_env("LARP_RESOLUTION"));
         assert!(is_managed_larp_env("LARP_CACHE_DIR"));
-    }
-}
-
-#[cfg(test)]
-mod performance_engine_tests {
-    use super::*;
-
-    #[test]
-    fn the_performance_build_is_used_only_when_asked_and_present() {
-        let dir = std::env::temp_dir().join(format!("tequila-perf-exe-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let standard = dir.join("tequila.exe");
-        assert_eq!(engine_exe(&standard, false), standard);
-        // Asked for but missing: the standard engine.
-        assert_eq!(engine_exe(&standard, true), standard);
-        let performance = dir.join(PERFORMANCE_EXE);
-        std::fs::write(&performance, b"").unwrap();
-        assert_eq!(engine_exe(&standard, true), performance);
-        assert_eq!(engine_exe(&standard, false), standard);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
