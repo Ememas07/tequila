@@ -2493,7 +2493,7 @@ impl KeptCap {
         let next = if matches!(self, Self::Vram) {
             ceiling.min(available)
         } else {
-            ceiling.min(kept.saturating_add(available / 2)).max(base.min(ceiling))
+            ceiling.min(kept.saturating_add(available / 2)).max(base)
         };
         if spare > 0 && next > base && previous > base && previous.abs_diff(next) < 256 << 20 {
             if matches!(self, Self::Vram) { previous.min(next) } else { previous.min(ceiling) }
