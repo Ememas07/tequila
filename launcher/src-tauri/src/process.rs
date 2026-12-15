@@ -288,6 +288,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
+    "LARP_TEXTURE_POLICY",
+    "LARP_QUAD_PREWARM",
+    "LARP_RAIN_BARRIERS",
     "LARP_DSTORAGE_CACHE_GB",
 ];
 
@@ -522,6 +525,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(kept) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", kept.to_string());
+    }
+    if let Some(policy) = &launch.texture_policy {
+        child.env("LARP_TEXTURE_POLICY", policy);
+    }
+    if launch.quad_prewarm {
+        child.env("LARP_QUAD_PREWARM", "1");
+    }
+    if launch.rain_barriers.as_deref() == Some("off") {
+        child.env("LARP_RAIN_BARRIERS", "off");
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
@@ -1326,6 +1338,9 @@ mod tests {
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
         launch.mip_bias = Some(-0.5);
+        launch.texture_policy = Some("full".into());
+        launch.quad_prewarm = true;
+        launch.rain_barriers = Some("off".into());
         launch.dstorage_cache_gb = Some(4);
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let set: Vec<String> = child
@@ -1334,11 +1349,22 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
+        }
+    }
+
+    #[test]
+    fn new_engine_options_are_unset_by_default_and_set_when_chosen() {
+        let defaults = Config::default().launch;
+        assert_eq!(defaults.texture_policy, None);
+        assert!(!defaults.quad_prewarm);
+        assert_eq!(defaults.rain_barriers, None);
+        for key in ["LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
+            assert!(is_managed_larp_env(key));
         }
     }
 

@@ -45,6 +45,9 @@ export interface LaunchOptions {
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
+  texturePolicy: string | null
+  quadPrewarm: boolean
+  rainBarriers: string | null
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string

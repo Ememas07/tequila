@@ -72,6 +72,26 @@ const pairChoices = (...values: string[]): [string, string][] => values.map(v =>
 
 export const launchFields: LaunchFieldMeta[] = [
   {
+    key: 'texturePolicy',
+    label: 'Texture streaming policy (experimental)',
+    description: 'vram: size the kept-mip cache from your card\'s VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.',
+    control: 'select',
+    choices: [['', 'Default'], ['vram', 'vram'], ['full', 'full']],
+  },
+  {
+    key: 'quadPrewarm',
+    label: 'Prepare LOD fade variants ahead (experimental)',
+    description: 'Builds the quad-mask pipeline variant used by the title\'s LOD cross-fades before the first fade, to avoid a first-time pop.',
+    control: 'toggle',
+  },
+  {
+    key: 'rainBarriers',
+    label: 'Rain streak barrier fix',
+    description: 'On by default. Off restores the 0.2 barrier path (diagnostic).',
+    control: 'select',
+    choices: [['', 'Default (on)'], ['off', 'off']],
+  },
+  {
     key: 'console',
     label: 'Console Profile',
     description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.',
@@ -435,6 +455,9 @@ export const advancedEngineFields: string[] = [
   'streamBudget',
   'cardBudget',
   'keptMipsMb',
+  'texturePolicy',
+  'quadPrewarm',
+  'rainBarriers',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',

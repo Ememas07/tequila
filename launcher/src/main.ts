@@ -1512,7 +1512,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
     controlHtml = `
       <div class="select-wrap">
         <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
-          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
+          ${field.choices.map(([v, l]) => `<option value="${esc(v)}"${(val == null ? v === '' : String(val) === v) ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
       </div>`
@@ -3404,6 +3404,8 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
     else if (target.type === 'number') value = target.value === '' ? null : target.valueAsNumber
   } else if (key === 'subrenderWorkers') {
     value = Number(target.value)
+  } else if (target.value === '') {
+    value = null
   }
   if (
     typeof value === 'number' &&

@@ -46,6 +46,9 @@ pub struct LaunchOptions {
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
+    pub texture_policy: Option<String>,
+    pub quad_prewarm: bool,
+    pub rain_barriers: Option<String>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -82,6 +85,9 @@ impl Default for LaunchOptions {
             stream_budget: None,
             card_budget: None,
             kept_mips_mb: None,
+            texture_policy: None,
+            quad_prewarm: false,
+            rain_barriers: None,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
@@ -290,6 +296,8 @@ impl Config {
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
         );
+        ensure!(options.texture_policy.as_deref().is_none_or(|v| matches!(v, "vram" | "full")), "Choose a supported texture policy");
+        ensure!(options.rain_barriers.as_deref().is_none_or(|v| v == "off"), "Choose a supported rain barrier mode");
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto or 5 to 8 subrender workers"
