@@ -45,7 +45,11 @@ struct Window {
     max: u32,
 }
 
-static WINDOW: Mutex<Window> = Mutex::new(Window { micros: Vec::new(), shown: 0, max: 0 });
+static WINDOW: Mutex<Window> = Mutex::new(Window {
+    micros: Vec::new(),
+    shown: 0,
+    max: 0,
+});
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether the trace is on, read once.
@@ -62,7 +66,11 @@ pub(crate) fn on() -> bool {
 
 /// A default-off switch word: on for `1`, `on`, `true`, `yes`.
 fn switch_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|w| w.eq_ignore_ascii_case(v)))
+    value.map(str::trim).is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(v))
+    })
 }
 
 /// The time a growth change was asked for. Counted pending while it lives.
@@ -160,7 +168,8 @@ pub(super) fn tick() {
         (micros, shown, max)
     };
     micros.sort_unstable();
-    let (pool, pool_budget) = crate::pager::pressure_sample().map_or((0, 0), |(_, _, used, budget)| (used, budget));
+    let (pool, pool_budget) =
+        crate::pager::pressure_sample().map_or((0, 0), |(_, _, used, budget)| (used, budget));
     let (card, budget) = crate::cardmem::figures().map_or((0, 0), |f| (f.used, f.budget));
     tracing::info!(
         pending = PENDING.load(Relaxed),

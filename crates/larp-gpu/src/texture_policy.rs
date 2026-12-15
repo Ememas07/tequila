@@ -39,7 +39,9 @@ const GIB: u64 = 1 << 30;
 
 /// Parse a raw value; `None` for one that names no policy.
 fn parse(value: Option<&str>) -> Option<Policy> {
-    let Some(value) = value else { return Some(Policy::Off) };
+    let Some(value) = value else {
+        return Some(Policy::Off);
+    };
     let v = value.trim();
     if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") {
         Some(Policy::Off)
