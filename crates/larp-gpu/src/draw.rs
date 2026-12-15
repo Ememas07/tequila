@@ -4174,6 +4174,10 @@ impl State {
             self.quad_used();
         }
         let Quad::Pixels(pixels, _partial) = self.quad_class(p) else {
+            // `LARP_QUAD_PREWARM` (off): the variant made before the fade needs it.
+            if crate::pipeline::wants_quad_prewarm(self.quad_mask.is_some(), p.mesh) {
+                crate::pipeline::prewarm_quad(self.pipeline as This);
+            }
             return p;
         };
         #[cfg(feature = "diagnostics")]
