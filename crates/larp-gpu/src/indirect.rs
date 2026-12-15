@@ -570,7 +570,10 @@ const RECORD_WORK: u32 = 1 << 26;
 /// far inside 32 bits for the clamp's sums.
 const MOST_HEADROOM: u32 = 3;
 
-/// `LARP_INDIRECT_HEADROOM=N` (opt-in, 0 = off, at most 3): the list's
+/// Tequila default for [`headroom`] since 0.3.0 (the extended draw distance).
+const DEFAULT_HEADROOM: u32 = 1;
+
+/// `LARP_INDIRECT_HEADROOM=N` (default 1, 0 = off, at most 3): the list's
 /// budget ([`BUDGET`]) and a draw record's vertex instances
 /// ([`RECORD_WORK`]) times 2^N. Tequila WP-B: with an extended draw
 /// distance an instanced vegetation list could reach the bounds, which cut
@@ -594,7 +597,7 @@ pub(crate) fn headroom() -> u32 {
 }
 
 fn parse_headroom(value: Option<&str>) -> u32 {
-    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(MOST_HEADROOM))
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(DEFAULT_HEADROOM, |n| n.min(MOST_HEADROOM))
 }
 
 /// The list's indirect budget in force ([`BUDGET`] times 2^[`headroom`]).
@@ -1193,10 +1196,11 @@ mod tests {
     }
 
     #[test]
-    fn headroom_is_opt_in_and_bounded() {
-        assert_eq!(parse_headroom(None), 0);
-        assert_eq!(parse_headroom(Some("")), 0);
-        assert_eq!(parse_headroom(Some("x")), 0);
+    fn headroom_defaults_to_one_and_is_bounded() {
+        assert_eq!(parse_headroom(None), DEFAULT_HEADROOM);
+        assert_eq!(parse_headroom(Some("")), DEFAULT_HEADROOM);
+        assert_eq!(parse_headroom(Some("x")), DEFAULT_HEADROOM);
+        assert_eq!(parse_headroom(Some("0")), 0);
         assert_eq!(parse_headroom(Some("2")), 2);
         assert_eq!(parse_headroom(Some("9")), MOST_HEADROOM);
         let off = clamp_source_with(SPLIT, 0);
@@ -1217,7 +1221,7 @@ mod tests {
         assert_eq!(BUDGET, 1 << 27);
         let source = clamp_source(SPLIT);
         assert!(source.contains("static const uint GROUPS = 1u << 20;"));
-        assert!(source.contains(&format!("static const uint BUDGET = {BUDGET}u;")));
+        assert!(source.contains(&format!("static const uint BUDGET = {}u;", BUDGET << headroom())));
         assert_eq!(SPLIT * PART / 8, 32_767);
         assert_eq!(Some(PART_BYTES as u32), min_stride(2));
         assert_eq!(validate_layout((2, PART_BYTES as u32, SPLIT), 0, None), Some(SPLIT_BYTES));

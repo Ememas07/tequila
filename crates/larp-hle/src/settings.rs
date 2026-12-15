@@ -821,10 +821,17 @@ fn is_draw_scale_controlled(key: &str) -> bool {
     matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
 
+/// Tequila's draw distance scale when neither the settings file nor
+/// `LARP_DRAW_SCALE` picks one: 150%. `100%` gives the title's own distances.
+const DEFAULT_DRAW_SCALE: f64 = 1.5;
+
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
-    opts.iter()
-        .find(|o| o.def.target == Target::DrawScale)
-        .and_then(Opt::written)
+    Some(
+        opts.iter()
+            .find(|o| o.def.target == Target::DrawScale)
+            .and_then(Opt::written)
+            .unwrap_or(DEFAULT_DRAW_SCALE),
+    )
 }
 
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,

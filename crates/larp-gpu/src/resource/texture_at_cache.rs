@@ -1,6 +1,6 @@
 //! Bounded per-thread lookup adapted from Bud-Open (LarpCity #1279,
-//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. Opt in with
-//! `LARP_TEXTURE_AT_CACHE=1`.
+//! 1b3a83d589b9) via ka1qux/clancy-larp 072268e50d1a. On by default in
+//! Tequila since 0.3.0; `LARP_TEXTURE_AT_CACHE=0` (or `off`/`false`) turns it off.
 //!
 //! Only [`super::PLACED_TEXTURES`] qualifies. Its first reference stays in
 //! the append-only table for the run. We borrow that same identity, without
@@ -14,9 +14,9 @@ use super::This;
 use crate::host::FastMap;
 
 fn requested(raw: Option<&str>) -> bool {
-    raw.is_some_and(|raw| {
+    raw.is_none_or(|raw| {
         let s = raw.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -63,17 +63,11 @@ mod tests {
 
     #[test]
     fn explicit_opt_in_only() {
-        for off in [
-            None,
-            Some(""),
-            Some("off"),
-            Some("0"),
-            Some("false"),
-            Some("typo"),
-        ] {
-            assert!(!requested(off));
+        for off in ["off", "0", " 0 ", "false", "OFF"] {
+            assert!(!requested(Some(off)));
         }
-        for on in [" 1 ", "ON", "True"] {
+        assert!(requested(None));
+        for on in [" 1 ", "ON", "True", ""] {
             assert!(requested(Some(on)));
         }
     }

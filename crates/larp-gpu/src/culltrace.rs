@@ -13,14 +13,14 @@
 //! - draws that asked for part of the 2x2 quad (the title's quad sample mask,
 //!   its screen-door fades) and were drawn whole because the quad mask
 //!   variant was still being made (`draw::State::quad_pipeline`;
-//!   `LARP_QUAD_VARIANT_WAIT=1` waits, `LARP_QUAD_PREWARM` makes it ahead);
+//!   they wait by default, `LARP_QUAD_VARIANT_WAIT=0` does not, `LARP_QUAD_PREWARM` makes it ahead);
 //! - draws whose quad mask enables no pixel and that are not recorded (the
 //!   title's own intent: counted for completeness, nothing is lost);
 //! - quad mask variants queued ahead by `LARP_QUAD_PREWARM`;
 //! - indirect executions: the most of a list's work budget one run spent,
 //!   the runs that spent all of it (their later records ran empty), and the
 //!   records whose counts the clamp changed (bounds or budget;
-//!   `LARP_INDIRECT_HEADROOM` raises both).
+//!   `LARP_INDIRECT_HEADROOM`, 1 by default, raises both).
 //!
 //! The title's own culling (frustum, occlusion, LOD, imposters, small
 //! objects) runs on the card in its own compute passes and is not the

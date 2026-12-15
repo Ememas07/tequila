@@ -1,9 +1,9 @@
 # Tequila (`tequila.exe` & `tequila-launcher.exe`)
 
-**Tequila `v0.2.0`** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts** (**738 / 738 unit tests passing, 0 warnings**).
+**Tequila `v0.3.0` (pre-release)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, now on the **VODKA v0.7.3** engine, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
 
 > **Honest Hardware Expectations**  
-> Tequila is **not** a low-spec or "potato PC" tweak pack. Its anti-stutter architecture (`LARP_KEEP_GRAPHICS_PIPELINES=base` RAM PSO retention, resident DLSS SR alongside Ray Reconstruction, enlarged VRAM mip caching, and maxed-out visual defaults) is engineered for **mid-to-high-end NVIDIA RTX systems** with **12–16 GB+ VRAM** and **32 GB RAM** recommended.  
+> Tequila is **not** a low-spec or "potato PC" tweak pack. Its anti-stutter architecture (every compiled pipeline kept in RAM by default behind a 4 GiB free-RAM guard, resident DLSS SR alongside Ray Reconstruction, enlarged VRAM mip caching, and maxed-out visual defaults) is engineered for **mid-to-high-end NVIDIA RTX systems** with **12–16 GB+ VRAM** and **32 GB RAM** recommended.  
 > Direct A/B benchmarks were measured on an **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM (3440x1440 HDR10 VRR)** system; other tiers below are honest engineering recommendations based on measured memory footprints and hardware checks.
 
 > **License & Upstream Attribution (GPL-3.0)**  
@@ -12,7 +12,21 @@
 
 ---
 
-## What's New & Improved in Tequila `v0.2.0`
+## What's New in Tequila `v0.3.0` (pre-release)
+
+- **Engine on VODKA v0.7.3** (via v0.7.2): RTX 40 dark 16×16 tile fix, promoted-binding cache fixes, faster BCPack/detile streaming, audio and `shader-replace/` hardening. Promoted tables are on again, as upstream.
+- **Rain fix from VODKA 0.7.4 ported:** card-side padded SRV/CBV copies are synchronized with enhanced barriers.
+- **New defaults, nothing to set:** draw distance **150 %** (`draw_scale`, 100 % is the title's own), every compiled pipeline kept in RAM (with a 4 GiB free-RAM guard), quad variants waited for, texture address cache on, indirect headroom 1, thin quantum 1. Variables that no code reads any more are listed in [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
+- **Mods manager:** `Mods` tab in the launcher and a `tequila-mods` command line ([docs/mods.md](docs/mods.md)).
+- **Frame Warp (experimental, off by default):** needs NVIDIA's `nvngx_latewarp.dll`, which Tequila does not ship ([docs/frame-warp.md](docs/frame-warp.md)).
+- **Mip streaming:** VRAM policy, adaptive mip limits and texture headroom respected.
+- Kept from 0.2.0: sun tile pack, hair shadows, RT batch copies, DirectStorage prefetch, mip heap index, automatic mip cache, frame pacing and the launcher. Full list: [CHANGELOG.md](CHANGELOG.md).
+
+> **Pre-release:** no clean A/B measurement against 0.2.0 on this exact build yet. The figures in the changelog come from the 0.3.0 release candidate (VODKA 0.7.0 base).
+
+---
+
+## What Tequila `v0.2.0` added (still included)
 
 | Area / Feature | Tequila `v0.1.0` | Upstream Baseline | **Tequila `v0.2.0`** *(Maxed-Out Visuals & CPU Overhaul)* |
 |---|---|---|---|
@@ -36,7 +50,7 @@
 |---|---|---|---|
 | **GPU (NVIDIA)** | **RTX 2060 / 3060 (8–10 GB VRAM)** *(Series S profile; 6 GB requires Texture Detail `-2`)* | **RTX 4070 / 4070 SUPER (12 GB VRAM)** *(resident DLSS SR + RR + native DLSS FG 2x)* | **RTX 4080 / 4080 SUPER / 4090 / 5070 Ti+ (16 GB+ VRAM)** *(2048 MB VRAM mip cache + Ultra textures + `vrs_enabled=off`)* |
 | **CPU** | **6C/12T with AVX2 (`x86-64-v3`)** *(Intel 10th Gen / AMD Ryzen 3600+)* | **Intel 12th–14th Gen Hybrid** *(i5-13600K / 14600K)* or **AMD Ryzen 7 5800X3D / 7700X / 7800X3D** | **i5-14600K / i7-14700K** or **AMD Ryzen 7 7800X3D / 9800X3D / 7950X3D** |
-| **RAM** | **16 GB** *(keep `LARP_KEEP_GRAPHICS_PIPELINES=0` + System-Managed pagefile)* | **32 GB** *(recommended for `LARP_KEEP_GRAPHICS_PIPELINES=base` + 256 MiB inflate cache)* | **32 GB+** |
+| **RAM** | **16 GB** *(set `LARP_KEEP_GRAPHICS_PIPELINES=0` + System-Managed pagefile)* | **32 GB** *(recommended for the default pipeline retention + automatic inflate cache)* | **32 GB+** |
 | **Storage** | SATA / NVMe SSD | **NVMe SSD** *(DirectStorage streaming + shader/PSO cache)* | **PCIe 4.0 NVMe SSD** |
 | **OS & Driver** | Windows 10/11 64-bit, **NVIDIA >= 572.16** | **Windows 11 64-bit**, **NVIDIA >= 572.16**, HAGS enabled | **Windows 11 64-bit**, **NVIDIA >= 572.16**, HAGS + VRR/G-Sync |
 
@@ -49,7 +63,7 @@
 
 Measured on **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 GB RAM**, `3440x1440` HDR10, DLSS Quality + Ray Reconstruction + Native 2x Frame Generation, Ultra textures/shadows/particles/volumetrics, `vrs_enabled=off`:
 
-| Metric | Measured Result (`Tequila v0.2.0` Engine) |
+| Metric | Measured Result (`Tequila v0.2.0` Engine — historical, not re-measured on `v0.3.0`) |
 |---|---|
 | **Steady World Median Frametime** | **`29.9 ms`** (`33.4 FPS` base / **`66.8 FPS`** with native 2x FG) |
 | **95th Percentile (`p95`)** | **`35.9 ms`** |
@@ -65,10 +79,26 @@ Measured on **NVIDIA RTX 4080 SUPER 16 GB + Intel Core i5-14600KF (6P+8E) + 32 G
 
 ## Built-In Defaults (Safe Opt-Out)
 
-Tequila `v0.2.0` enables its A/B-proven engine optimizations **out of the box** (all remain overridable via environment variables):
+Tequila `v0.3.0` ships these engine choices **out of the box** (all remain overridable via environment variables; see [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md) for the full list):
 
-| Switch | Tequila `v0.2.0` Default | Opt-Out / Override |
+| Switch | Tequila `v0.3.0` Default | Opt-Out / Override |
 |---|---|---|
+| `draw_scale` (Draw Distance, `settings.ini`) | **`150%`** *(new in v0.3.0)* | Set it in the launcher; `100%` is the title's own distance |
+| `LARP_KEEP_GRAPHICS_PIPELINES` | **`all`** *(new in v0.3.0)* | Set `=0` to stop keeping compiled pipelines in RAM (16 GB systems) |
+| `LARP_KEEP_MIN_FREE_MB` | **`4096`** *(was 2560)* | Any integer `>= 2048`; retention pauses below this much free RAM |
+| `LARP_QUAD_VARIANT_WAIT` | **ON** *(new in v0.3.0)* | Set `=0` to stop waiting for quad shader variants |
+| `LARP_TEXTURE_AT_CACHE` | **ON** *(new in v0.3.0)* | Set `=0` to disable the texture address cache |
+| `LARP_INDIRECT_HEADROOM` | **`1`** *(new in v0.3.0)* | Set `=0` for the engine's original indirect budget |
+| `LARP_THIN_QUANTUM` | **`1`** | `1..=64` (VODKA 0.7.2 used `4`) |
+| `LARP_THIN_LARGEST_FIRST` | **ON** (`1`) | Set `=0` to disable largest-first command-list scheduling |
+| `LARP_RT_BATCH_COPIES` | **ON** (`1`) | Set `=0` to disable small RT mesh copy batching |
+| `LARP_MIP_HEAP_INDEX` | **ON** (`1`) | Set `=0` to disable indexed mip heap lookup |
+| `LARP_DSTORAGE_PREFETCH` | **ON** (`1`) | Set `=0` to disable `PrefetchVirtualMemory` read-ahead |
+| `LARP_RR_FRESH_FRAMES` | **`4`** *(engine maximum on the 0.7.3 base)* | Any integer `1..=4` |
+| `LARP_INFLATE_CACHE_MB` | **`256`** *(on 24–47 GB RAM)* | `0..=2048` |
+| `LARP_RT_PARALLEL` / `LARP_SMOOTH_FRAME_PACING` / `LARP_HEAP_DIRECT` | **OFF** *(opt-in only)* | Kept off by default |
+
+---|---|---|
 | `LARP_THIN_LARGEST_FIRST` | **ON** (`1`) | Set `=0` to disable largest-first command-list scheduling |
 | `LARP_RT_BATCH_COPIES` | **ON** (`1`) | Set `=0` to disable small RT mesh copy batching |
 | `LARP_MIP_HEAP_INDEX` | **ON** (`1`) | Set `=0` to disable indexed mip heap lookup |
@@ -80,9 +110,9 @@ Tequila `v0.2.0` enables its A/B-proven engine optimizations **out of the box** 
 
 ---
 
-## Quick Usage & Updating from `v0.1.0`
+## Quick Usage & Updating from `v0.2.0`
 
-- **Updating from Tequila `v0.1.0`:** Simply open **`tequila-launcher.exe`** — the built-in auto-updater will detect **`v0.2.0`**, verify `SHA256SUMS.txt`, update `tequila.exe`, `tequila-launcher.exe`, and `shader-replace/` automatically, and restart without touching your saves, `settings.ini`, or runtime DLLs.
+- **Updating from Tequila `v0.2.0`:** `v0.3.0` is published as a **pre-release**, so download **`tequila-win64.zip`** from its Release page and extract it over your Tequila folder (replace `tequila.exe`, `tequila-launcher.exe` and `shader-replace/`). Your saves, `settings.ini` and runtime DLLs are not in the zip and stay untouched. The launcher's auto-updater only follows full releases.
 - **Fresh install:** Download **`tequila-win64.zip`** from **Releases**, extract everything into one folder, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes (`D3D12`, `DLSS`, `Streamline`, `SDL3`) from the **Runtimes** tab.
 - **Recommended maxed-out visual config:** See [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 

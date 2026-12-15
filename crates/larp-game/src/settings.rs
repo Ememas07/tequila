@@ -112,7 +112,8 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::DrawScale => Some("150%"),
+            Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
 
@@ -669,7 +670,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
-        about: "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.",
+        about: "Scales object and grass detail distances (Tequila default 150%; 100% is the title's own) and raises small-object culling below 100% to cut CPU draw calls live.",
         target: Target::DrawScale,
         choices: DRAW_SCALE,
         when: When::Now,

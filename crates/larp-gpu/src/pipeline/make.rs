@@ -150,11 +150,20 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
     }
 }
 
-// Tequila's optional broader retention, with the same physical and commit
+fn quad_variant_wait_requested(raw: Option<&str>) -> bool {
+    raw.is_none_or(|raw| raw.trim() != "0")
+}
+
+// Tequila's broader retention, with the same physical and commit
 // safeguards as normal preloading. Quad variants are substantially more
-// expensive, so only the explicit "all" mode includes them.
+// expensive, so only "all" includes them. "all" is the Tequila default
+// since 0.3.0 (unset); `LARP_KEEP_GRAPHICS_PIPELINES=0` turns it off.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Retention { Default, Base, All }
+
+fn retention_from(raw: Option<&str>) -> Retention {
+    raw.map_or(Retention::All, retention)
+}
 
 fn retention(raw: &str) -> Retention {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -211,7 +220,7 @@ impl RetentionChecks {
 
 fn extra_retention(variant: bool) -> bool {
     static MODE: OnceLock<Retention> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
+    let mode = *MODE.get_or_init(|| retention_from(std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").ok().as_deref()));
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
@@ -1038,13 +1047,13 @@ fn wait_all_graphics() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
 }
 
-/// `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad
-/// mask PSO variants (#1640). Off by default so draws fall back to the base PSO
-/// while background workers compile unseen variants.
+/// Draws wait for their non-lasting quad mask PSO variant (#1640) instead
+/// of falling back to the base PSO. Tequila default since 0.3.0 (no
+/// variant pop-in); `LARP_QUAD_VARIANT_WAIT=0` restores the fallback.
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_QUAD_VARIANT_WAIT").is_some_and(|v| v == "1");
+        let on = quad_variant_wait_requested(std::env::var("LARP_QUAD_VARIANT_WAIT").ok().as_deref());
         if on {
             tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
         }
@@ -3825,12 +3834,22 @@ mod tests {
     }
 
     #[test]
-    fn broad_graphics_retention_requires_an_explicit_request() {
+    fn broad_graphics_retention_values() {
         for raw in ["", "auto", "off", "0", "unknown"] {
             assert!(retention(raw) == Retention::Default);
         }
         assert!(retention(" BASE ") == Retention::Base);
         assert!(retention("all") == Retention::All);
+    }
+
+    #[test]
+    fn tequila_defaults_keep_all_pipelines_and_wait_for_quad_variants() {
+        assert!(retention_from(None) == Retention::All);
+        assert!(retention_from(Some("0")) == Retention::Default);
+        assert!(retention_from(Some("base")) == Retention::Base);
+        assert!(quad_variant_wait_requested(None));
+        assert!(quad_variant_wait_requested(Some("1")));
+        assert!(!quad_variant_wait_requested(Some(" 0 ")));
     }
 
     #[test]

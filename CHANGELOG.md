@@ -1,8 +1,29 @@
 # Changelog — Tequila
 
-## Unreleased (branch `tequila/v0.4.0-vodka073`, not the default yet)
+## v0.3.0 (pre-release, 2026-12-15) — VODKA 0.7.3 engine, 150% draw distance, pipelines kept in RAM
 
 Tequila's changes replayed on **VODKA v0.7.3** (via v0.7.2). Details: `docs/TEQUILA_v0.3.0_REPORT.md` §11.
+Published as a **pre-release**: no A/B comparison against Tequila 0.2.0 has been run on this build yet. The figures under the release candidate below were measured on the earlier VODKA 0.7.0 base, not on this one.
+
+### New Tequila defaults
+All of these were opt-in switches before; they are now on unless you turn them off.
+- **Draw distance 150%** (`draw_scale`): the launcher and the engine default to 150%; `100%` is the title's own distance.
+- **Compiled pipelines kept in RAM** (`LARP_KEEP_GRAPHICS_PIPELINES=all`), behind a free-RAM guard: retention pauses below **4 GiB** free (`LARP_KEEP_MIN_FREE_MB`, minimum 2048). `LARP_KEEP_GRAPHICS_PIPELINES=0` turns it off (recommended on 16 GB).
+- **Quad shader variants waited for** instead of drawing the fallback (`LARP_QUAD_VARIANT_WAIT=0` restores the fallback).
+- **Texture address cache** (`LARP_TEXTURE_AT_CACHE=0` turns it off).
+- **Indirect headroom 1** (`LARP_INDIRECT_HEADROOM`, `0..=3`): twice the engine's indirect budget per list.
+- **Thin-list quantum 1** (`LARP_THIN_QUANTUM`, `1..=64`; VODKA 0.7.2 used 4) (`a6e2c8c`).
+- No longer read by the engine (remove them from your scripts): `LARP_KEEP_WORLD_LOAD`, `LARP_KEEP_DRAWN_PIPELINES`, `LARP_PIPELINE_WAIT_MS`, `LARP_RR_KEEP_SR`.
+
+### New in Tequila
+- **Rain fix** from VODKA 0.7.4 ported (`e0555b4`, `688db7c`).
+- **Mods manager:** `tequila-mods` CLI and a **Mods** tab in the launcher (`docs/mods.md`).
+- **Mip streaming policy** (`7066fae`..`3bc5e11`).
+- **Frame Warp** (experimental, adapted from tomk134's patch, `7006092`): **off by default**, `frame_warp = on` enables it, warp capped at 1.9°. It needs NVIDIA's `nvngx_latewarp.dll`, which Tequila does **not** ship (`docs/frame-warp.md`).
+- `LARP_HEAP_DIRECT` is opt-in (off) (`66b6286`).
+- Launcher: experimental engine options (`279de66`), sunset overlay palette (`f389f15`).
+- Pipeline manifest: runtime-only variables no longer invalidate the cache (`d325618`).
+- Diagnostics (opt-in): `LARP_CULL_TRACE`, `LARP_QUAD_PREWARM`.
 
 ### Upstream
 - **VODKA v0.7.2** (`4087c3d`): Whiskey's promoted resource bindings, maintained upstream, plus ray tracing lifetime fixes, VRAM and memory work and the compute-list barrier fix.
@@ -32,7 +53,9 @@ Tequila's changes replayed on **VODKA v0.7.3** (via v0.7.2). Details: `docs/TEQU
   - `LARP_LEGACY_MUL_FAST`.
 - **Off:** `LARP_FENCE_PATHS`, `LARP_PASS_METADATA`.
 
-## v0.3.0 (release candidate, 2026-12-14) — VODKA 0.7.0, Whiskey selections, better 1% lows
+## v0.3.0 release candidate (2026-12-14, not published) — VODKA 0.7.0 base, Whiskey selections, better 1% lows
+
+Everything below is included in the v0.3.0 pre-release above, except where the 0.7.2/0.7.3 port replaced it.
 
 Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.0_REPORT.md`.
 
@@ -58,7 +81,7 @@ Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.
 ### Settings
 - **Hair:** the white translucent shell on hair comes from RT sun shadows at `medium` and above. Recommended `rt_directional_shadows=low` (with `rt_local_shadows=low`, `local_shadow_quality=high`).
 
-### Measured (RTX 4080 SUPER, i5-14600KF, 3440×1440, DLSS Q + RR + FG, RT sun `medium`, aligned ABBA, 2 runs each)
+### Measured on the release candidate (VODKA 0.7.0 base, not re-measured on 0.7.3) (RTX 4080 SUPER, i5-14600KF, 3440×1440, DLSS Q + RR + FG, RT sun `medium`, aligned ABBA, 2 runs each)
 | Build | Mean FPS | p99 | 1% low |
 |---|---:|---:|---:|
 | VODKA 0.7.0 | 33.3 | 42.5 ms | 24.1 |
