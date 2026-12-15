@@ -1807,7 +1807,8 @@ fn detile(
         })();
         if let Some(prepared) = source {
             d.done.push((level, slice));
-            let upload_bytes = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            let upload_bytes =
+                u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
             add(count, upload_bytes);
             d.upload_bytes = d.upload_bytes.saturating_add(upload_bytes);
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
@@ -1851,8 +1852,10 @@ fn detile(
                 // the detiling just now.
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
-            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
-            d.upload_bytes = d.upload_bytes.saturating_add(u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            let upload_bytes =
+                u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            add(count, upload_bytes);
+            d.upload_bytes = d.upload_bytes.saturating_add(upload_bytes);
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
