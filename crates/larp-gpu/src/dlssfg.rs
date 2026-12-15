@@ -2032,6 +2032,22 @@ fn streamline_frame(
         scale(inputs.vectors_scale[0]) / inputs.vectors_size[0].max(1) as f32,
         scale(inputs.vectors_scale[1]) / inputs.vectors_size[1].max(1) as f32,
     ];
+    {
+        // Once per run, at info so a release build shows it: the motion
+        // vector scale Streamline is given (a suspected cause of double
+        // images when it is not one texel per unit; Streamline issue 63).
+        static SAID_SCALE: AtomicBool = AtomicBool::new(false);
+        if !SAID_SCALE.swap(true, Relaxed) {
+            tracing::info!(
+                render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                vectors = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
+                game_scale = format_args!("{} {}", inputs.vectors_scale[0], inputs.vectors_scale[1]),
+                mvec_scale = format_args!("{} {}", constants.mvec_scale[0], constants.mvec_scale[1]),
+                picture = format_args!("{}x{}", size[0], size[1]),
+                "DLSS frame generation: motion vector scale given to Streamline (said once)"
+            );
+        }
+    }
     constants.position = position;
     constants.up = up;
     constants.right = right;
