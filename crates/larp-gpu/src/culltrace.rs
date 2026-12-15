@@ -4,9 +4,12 @@
 //! paired before/after captures get a number beside the picture.
 //!
 //! What is counted (per frame, averaged over the report's interval):
-//! - draws dropped while their host pipeline is still being made (depth-tested
-//!   world geometry is not waited for, `pipeline::make::is_async_geometry`;
-//!   `LARP_WAIT_PIPELINES=1` waits), and draws dropped for any other reason;
+//! - every draw and dispatch the layer dropped (`draw::take_dropped`); of
+//!   those, the draws dropped at record time are split into "no host pipeline
+//!   yet" (depth-tested world geometry is not waited for,
+//!   `pipeline::make::is_async_geometry`; `LARP_WAIT_PIPELINES=1` waits) and
+//!   "other"; the rest (dispatches, skipped or builder pipelines, early
+//!   returns) is reported as one remainder, not broken down;
 //! - draws that asked for part of the 2x2 quad (the title's quad sample mask,
 //!   its screen-door fades) and were drawn whole because the quad mask
 //!   variant was still being made (`draw::State::quad_pipeline`;
@@ -95,14 +98,14 @@ pub(crate) fn report(i: &Interval) {
     let n = COUNTS.each_ref().map(|c| c.swap(0, Relaxed));
     let f = i.frames.max(1.0);
     tracing::info!(
-        "cull trace     per frame: dropped {:.1} (no host pipeline yet {:.1}, other {:.1}; all layer drops incl. \
-         dispatches {:.1}), quad-masked draws drawn whole while their variant is made {:.1}, quad-masked out by the \
-         title {:.1}, variants queued ahead {}; pipelines queued {}; indirect: most of a list's budget {:.1}%, \
-         {} runs spent all of it, {:.1} records clamped of which {:.2} changed",
+        "cull trace     per frame: layer drops {:.1} (draws at record time: no host pipeline yet {:.1}, other \
+         {:.1}; not broken down: dispatches and early returns {:.1}), quad-masked draws drawn whole while their \
+         variant is made {:.1}, quad-masked out by the title {:.1}, variants queued ahead {}; pipelines queued {}; \
+         indirect: most of a list's budget {:.1}%, {} runs spent all of it, {:.1} records clamped of which {:.2} changed",
+        i.dropped as f64 / f,
         n[Why::NoPipeline as usize] as f64 / f,
         n[Why::Other as usize] as f64 / f,
-        (n[Why::NoPipeline as usize] + n[Why::Other as usize]) as f64 / f,
-        i.dropped as f64 / f,
+        i.dropped.saturating_sub(n[Why::NoPipeline as usize] + n[Why::Other as usize]) as f64 / f,
         n[Why::QuadWhole as usize] as f64 / f,
         n[Why::QuadMaskedOut as usize] as f64 / f,
         n[Why::QuadPrewarmed as usize],
