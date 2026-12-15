@@ -3311,6 +3311,19 @@ pub(crate) fn note_dropped() {
     DROPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// `LARP_CULL_TRACE`: a draw not run on the host, by whether its host
+/// pipeline is made yet (a peek: it queues and waits for nothing).
+#[inline]
+fn trace_dropped(pipeline: usize) {
+    if crate::culltrace::on() {
+        crate::culltrace::note(if crate::pipeline::peek_host_pipeline(pipeline as This).is_none() {
+            crate::culltrace::Why::NoPipeline
+        } else {
+            crate::culltrace::Why::Other
+        });
+    }
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -4139,6 +4152,9 @@ impl State {
         let out = skip_masked_draw(self.quad_class(p), || {
             p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
         });
+        if out {
+            crate::culltrace::note(crate::culltrace::Why::QuadMaskedOut);
+        }
         #[cfg(feature = "diagnostics")]
         if out {
             quad_count(QuadN::Skipped, 1);
@@ -4176,6 +4192,7 @@ impl State {
                 v
             }
             _ => {
+                crate::culltrace::note(crate::culltrace::Why::QuadWhole);
                 #[cfg(feature = "diagnostics")]
                 quad_count(QuadN::Whole, 1);
                 p
@@ -7041,6 +7058,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            trace_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -9889,6 +9907,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            trace_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -10087,6 +10106,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            trace_dropped(self.pipeline);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }

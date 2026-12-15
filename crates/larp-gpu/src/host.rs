@@ -14051,7 +14051,9 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        self.budget_with_notes(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+        self.budget_with_notes(
+            cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) || crate::culltrace::on(),
+        )
     }
 
     fn budget_with_notes(&self, notes: bool) -> Option<u64> {
@@ -15988,6 +15990,16 @@ impl Meter {
                 n[1],
                 n[0],
             );
+            // `LARP_CULL_TRACE` (off): the same interval's figures, at INFO.
+            crate::culltrace::report(&crate::culltrace::Interval {
+                frames,
+                dropped: dropped_count,
+                making: crate::pipeline::making(),
+                budget_most_pct: spent as f64 * 100.0 / f64::from(crate::indirect::budget()),
+                budget_full_runs: full,
+                clamped: n[1],
+                clamp_changed: n[0],
+            });
         }
         {
             let m = |i: usize| crate::shadow::MAPPED[i].load(Ordering::Relaxed);
