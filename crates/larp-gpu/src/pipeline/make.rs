@@ -937,6 +937,25 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// `LARP_QUAD_PREWARM` (`super::prewarm_quad`): queues the quad mask
+/// variant `q` behind the asked-for pipelines before any draw asks for it,
+/// and keeps it once made (as the variants an earlier run's list names,
+/// [`created`]: `TIER_DRAWN`, under the drawn preload's RAM floor), so the
+/// title's first screen-door fade with it finds it made instead of being
+/// drawn whole. Nothing waits for it. Returns whether it was queued now.
+pub(crate) fn prewarm(q: &Arc<Pending>) -> bool {
+    if q.base.is_none()
+        || q.made.get().is_some()
+        || q.warmed.load(Ordering::Relaxed)
+        || q.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+    {
+        return false;
+    }
+    q.mark_preload_drawn();
+    queue(q);
+    true
+}
+
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {

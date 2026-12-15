@@ -14051,7 +14051,9 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        self.budget_with_notes(cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+        self.budget_with_notes(
+            cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG) || crate::culltrace::on(),
+        )
     }
 
     fn budget_with_notes(&self, notes: bool) -> Option<u64> {
@@ -14097,7 +14099,7 @@ impl HostList {
                 // copy, as the list's end copied it here).
                 let spent = u64::from(words.read_volatile());
                 BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= u64::from(crate::indirect::BUDGET) {
+                if spent >= u64::from(crate::indirect::budget()) {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
@@ -15970,7 +15972,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
              {full} runs spent all of it (their later records ran empty)",
-            spent as f64 * 100.0 / f64::from(crate::indirect::BUDGET),
+            spent as f64 * 100.0 / f64::from(crate::indirect::budget()),
         );
         #[cfg(feature = "diagnostics")]
         {
@@ -15988,6 +15990,16 @@ impl Meter {
                 n[1],
                 n[0],
             );
+            // `LARP_CULL_TRACE` (off): the same interval's figures, at INFO.
+            crate::culltrace::report(&crate::culltrace::Interval {
+                frames,
+                dropped: dropped_count,
+                making: crate::pipeline::making(),
+                budget_most_pct: spent as f64 * 100.0 / f64::from(crate::indirect::budget()),
+                budget_full_runs: full,
+                clamped: n[1],
+                clamp_changed: n[0],
+            });
         }
         {
             let m = |i: usize| crate::shadow::MAPPED[i].load(Ordering::Relaxed);

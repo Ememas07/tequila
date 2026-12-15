@@ -26,6 +26,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod cullfirst;
+mod culltrace;
 pub mod nvprofile;
 mod pix;
 mod made;

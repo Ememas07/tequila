@@ -985,6 +985,69 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// `LARP_QUAD_PREWARM` (opt-in, off): which draws queue their pipeline's
+/// quad mask variant ahead of the title's first fade with it ([`prewarm_quad`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuadPrewarm {
+    /// The variant is queued when a draw first needs it, and the draws drawn
+    /// whole until it is made (VODKA's behaviour, #1640).
+    Off,
+    /// `1`/`on`/`masked`: also when a draw has a quad sample mask set that
+    /// enables the whole quad (the title's fades set masks; a full one is the
+    /// fade's start or end).
+    Masked,
+    /// `mesh`: also at every draw with a mesh-shader pipeline (the startup
+    /// list's heuristic for variants, `make::created`).
+    Mesh,
+}
+
+fn parse_quad_prewarm(value: Option<&str>) -> QuadPrewarm {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes" | "masked") => QuadPrewarm::Masked,
+        Some("mesh" | "all") => QuadPrewarm::Mesh,
+        _ => QuadPrewarm::Off,
+    }
+}
+
+/// `LARP_QUAD_PREWARM`, read once.
+pub(crate) fn quad_prewarm() -> QuadPrewarm {
+    static MODE: OnceLock<QuadPrewarm> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_quad_prewarm(std::env::var("LARP_QUAD_PREWARM").ok().as_deref());
+        if mode != QuadPrewarm::Off {
+            tracing::info!(?mode, "pipelines: quad mask variants are made ahead of the title's first fade (LARP_QUAD_PREWARM)");
+        }
+        mode
+    })
+}
+
+/// Whether a draw whose quad mask leaves the quad whole (`masked`: a mask
+/// is set) with a host pipeline that is `mesh` queues its variant ahead.
+pub(crate) fn wants_quad_prewarm(masked: bool, mesh: bool) -> bool {
+    match quad_prewarm() {
+        QuadPrewarm::Off => false,
+        QuadPrewarm::Masked => masked,
+        QuadPrewarm::Mesh => masked || mesh,
+    }
+}
+
+/// Queues the quad mask variant of a title pipeline ahead of its first use
+/// (`make::prewarm`), once: a pipeline whose variant a draw has asked for
+/// or that was queued already costs one load.
+pub(crate) fn prewarm_quad(this: This) {
+    if this.is_null() {
+        return;
+    }
+    let p = pipeline(this);
+    if p.quad.get().is_some() || p.builder {
+        return;
+    }
+    let q = p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host)));
+    if make::prewarm(q) {
+        crate::culltrace::note(crate::culltrace::Why::QuadPrewarmed);
+    }
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -1728,5 +1791,21 @@ mod shed_tests {
         };
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &persisted), Some(1));
         rebalance(r.translated().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod quad_prewarm_tests {
+    use super::{QuadPrewarm, parse_quad_prewarm};
+
+    #[test]
+    fn quad_prewarm_is_opt_in() {
+        assert_eq!(parse_quad_prewarm(None), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("0")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("off")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("bogus")), QuadPrewarm::Off);
+        assert_eq!(parse_quad_prewarm(Some("1")), QuadPrewarm::Masked);
+        assert_eq!(parse_quad_prewarm(Some(" Masked ")), QuadPrewarm::Masked);
+        assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
     }
 }

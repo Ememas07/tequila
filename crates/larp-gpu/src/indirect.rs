@@ -44,12 +44,19 @@ use crate::host::{HostList, host};
 // Build once when compiling the clamp. The shader writes exactly the records
 // draw.rs executes, with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
+    clamp_source_with(parts, headroom())
+}
+
+fn clamp_source_with(parts: u32, headroom: u32) -> String {
     format!(
         "static const uint SPLIT = {parts}u;\n\
-         static const uint BUDGET = {BUDGET}u;\n\
+         static const uint BUDGET = {}u;\n\
+         static const uint RECORD_WORK = {}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
+        BUDGET << headroom,
+        RECORD_WORK << headroom,
         PART_BYTES / 4
     )
 }
@@ -182,7 +189,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             want = uint2(0, 0);
         }
         uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        uint instances = min(want.y, RECORD_WORK / max(count, 1u));
         cost = count * instances;
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
@@ -556,6 +563,44 @@ pub(crate) fn records(
 /// Shared by the clamp and the host's spending diagnostics (rinsrevenge,
 /// #904). Keep the work limit independent of the number of split records.
 pub(crate) const BUDGET: u32 = 1 << 27;
+/// The most vertex instances one draw record runs (its instances are cut
+/// to fit): 2^26.
+const RECORD_WORK: u32 = 1 << 26;
+/// `LARP_INDIRECT_HEADROOM` at most: 2^30 a list, 2^29 a record, still
+/// far inside 32 bits for the clamp's sums.
+const MOST_HEADROOM: u32 = 3;
+
+/// `LARP_INDIRECT_HEADROOM=N` (opt-in, 0 = off, at most 3): the list's
+/// budget ([`BUDGET`]) and a draw record's vertex instances
+/// ([`RECORD_WORK`]) times 2^N. Tequila WP-B: with an extended draw
+/// distance an instanced vegetation list could reach the bounds, which cut
+/// its last records or instances (`LARP_CULL_TRACE` counts the runs that
+/// spent the whole budget). A list of garbage records runs up to 2^N times
+/// longer before it is cut.
+pub(crate) fn headroom() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_headroom(std::env::var("LARP_INDIRECT_HEADROOM").ok().as_deref());
+        if n != 0 {
+            tracing::info!(
+                headroom = n,
+                budget = BUDGET << n,
+                record = RECORD_WORK << n,
+                "indirect: list budget and record bound raised (LARP_INDIRECT_HEADROOM)"
+            );
+        }
+        n
+    })
+}
+
+fn parse_headroom(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(MOST_HEADROOM))
+}
+
+/// The list's indirect budget in force ([`BUDGET`] times 2^[`headroom`]).
+pub(crate) fn budget() -> u32 {
+    BUDGET << headroom()
+}
 
 /// FinalGather needs up to eight groups per 16x16 tile (four in checkerboard
 /// mode). Four parts cover 32,767 full-rate tiles. Larger requests fall back
@@ -1145,6 +1190,24 @@ mod tests {
             assert_eq!(tiles <= PART, parts <= 8);
             assert_eq!(tiles * 4 <= SPLIT * PART, parts <= 8);
         }
+    }
+
+    #[test]
+    fn headroom_is_opt_in_and_bounded() {
+        assert_eq!(parse_headroom(None), 0);
+        assert_eq!(parse_headroom(Some("")), 0);
+        assert_eq!(parse_headroom(Some("x")), 0);
+        assert_eq!(parse_headroom(Some("2")), 2);
+        assert_eq!(parse_headroom(Some("9")), MOST_HEADROOM);
+        let off = clamp_source_with(SPLIT, 0);
+        assert!(off.contains("static const uint BUDGET = 134217728u;"));
+        assert!(off.contains("static const uint RECORD_WORK = 67108864u;"));
+        assert!(!SOURCE.contains("1u << 26"));
+        let most = clamp_source_with(SPLIT, MOST_HEADROOM);
+        assert!(most.contains(&format!("static const uint BUDGET = {}u;", 1u32 << 30)));
+        assert!(most.contains(&format!("static const uint RECORD_WORK = {}u;", 1u32 << 29)));
+        // The clamp adds a record's cost to a total below the budget.
+        assert!(u64::from(BUDGET << MOST_HEADROOM) * 2 <= u64::from(u32::MAX) + 1);
     }
 
     #[test]
