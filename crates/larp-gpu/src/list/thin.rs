@@ -488,7 +488,19 @@ static WORK: Condvar = Condvar::new();
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
 // draining a non-required background list yields at the very next chunk boundary
 // (1 chunk) so required work never waits behind multi-chunk future-frame lists.
+// `LARP_THIN_QUANTUM=N` (1..=64) sets the chunk count instead; VODKA 0.7.2 used 4.
 const WORKER_QUANTUM: usize = 1;
+
+fn worker_quantum() -> usize {
+    static QUANTUM: OnceLock<usize> = OnceLock::new();
+    *QUANTUM.get_or_init(|| {
+        std::env::var("LARP_THIN_QUANTUM")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or(WORKER_QUANTUM)
+    })
+}
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -1154,7 +1166,7 @@ impl Recording {
                         completed += 1;
                         if worker
                             && SUBMITTING.load(Acquire) != 0
-                            && completed.is_multiple_of(WORKER_QUANTUM)
+                            && completed.is_multiple_of(worker_quantum())
                             && !self.required.load(Acquire)
                             && inner.has_pending()
                             && !wake
@@ -1400,6 +1412,7 @@ fn start() {
         largest_first = by_size,
         priority = prio_mode.label(),
         cores = if fast_cores { "fast" } else { "all" },
+        quantum = worker_quantum(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
