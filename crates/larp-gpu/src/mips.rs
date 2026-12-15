@@ -381,6 +381,8 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// With `LARP_MIP_TRACE`: when a growing change was asked for.
+    at: Option<trace::Stamp>,
 }
 
 /// A handle's record.
@@ -645,6 +647,8 @@ pub(crate) struct Mips {
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 /// Lock-free mirror of `MIPS.store.kept_bytes` for frame-thread and worker checks.
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The kept textures' cap at the store's last look (`LARP_MIP_TRACE`).
+static KEPT_LIMIT: AtomicU64 = AtomicU64::new(0);
 
 fn sync_kept_bytes(m: &Mips) {
     KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
@@ -782,6 +786,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        at: trace::stamp(new),
     });
 }
 
@@ -952,6 +957,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    trace::read(len);
     // Made before the handles' lock is taken: other threads wait for that.
     let memory = Memory::for_read(len as usize);
     with_mips(|m| {
@@ -2032,6 +2038,7 @@ fn complete(
     c: Change,
     show: impl FnOnce(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
 ) {
+    let at = c.at;
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
     if hosted.unmade() {
         if c.found && let Some(name) = c.name {
@@ -2047,6 +2054,7 @@ fn complete(
             return;
         }
         show(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        trace::shown(at, true);
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -2119,9 +2127,11 @@ fn complete(
     if let Some((old, subresources, bytes)) = copy {
         add(CARD_COPIES, subresources.len() as u64);
         add(CARD_BYTES, bytes);
+        trace::copied(bytes);
         ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
     }
     show(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    trace::shown(at, false);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -2338,6 +2348,7 @@ impl Store {
         self.going.expire(crate::host::finished(), frame);
         let figures = crate::cardmem::figures();
         self.limit = kept_cap().limit(figures, self.kept_bytes, self.limit);
+        KEPT_LIMIT.store(self.limit, Relaxed);
         self.trim_to_limit(frame);
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
@@ -2395,6 +2406,7 @@ impl Stored {
         going.record(crate::host::started(), frame, self.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, self.bytes);
+        trace::evicted(self.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, self.bytes);
         self.bytes
@@ -2411,6 +2423,7 @@ enum KeptCap {
     Default,
     Manual(u64),
     Auto(u64),
+    Vram,
 }
 
 impl KeptCap {
@@ -2445,6 +2458,8 @@ impl KeptCap {
             Self::Manual(bytes) => return kept_limit(f.target(), Some(bytes)),
             Self::Auto(_) if f.budget == 0 => return 0,
             Self::Auto(max) => max,
+            Self::Vram if f.budget == 0 => return 0,
+            Self::Vram => crate::texture_policy::kept_ceiling(f.budget, 0),
         };
         let base = kept_limit(f.target(), None);
         // The card already counts kept textures. Limit growth to half the spare
@@ -2454,8 +2469,23 @@ impl KeptCap {
             .saturating_sub(f.used)
             .saturating_sub(f.reserve())
             .saturating_sub(reserve);
-        let ceiling = max.min(f.budget.saturating_sub(8 << 30) / 2);
-        let next = ceiling.min(kept.saturating_add(spare / 2)).max(base);
+        let (ceiling, available) = if matches!(self, Self::Vram) {
+            // `used` includes this cache. Add it back to find the cache's
+            // current-free budget, then retain explicit driver/RT/swapchain
+            // headroom and the existing engine reserves.
+            let ceiling = max.min(f.budget.saturating_sub(crate::texture_policy::headroom(f.budget)));
+            let available = f.budget.saturating_sub(f.used).saturating_add(kept)
+                .saturating_sub(crate::texture_policy::headroom(f.budget))
+                .saturating_sub(f.reserve()).saturating_sub(reserve);
+            (ceiling, available)
+        } else {
+            (max.min(f.budget.saturating_sub(8 << 30) / 2), spare)
+        };
+        let next = if matches!(self, Self::Vram) {
+            ceiling.min(available).max(base.min(ceiling))
+        } else {
+            ceiling.min(kept.saturating_add(available / 2)).max(base.min(ceiling))
+        };
         if spare > 0 && next > base && previous > base && previous.abs_diff(next) < 256 << 20 {
             previous.min(ceiling)
         } else {
@@ -2467,10 +2497,15 @@ impl KeptCap {
 fn kept_cap() -> KeptCap {
     static CAP: OnceLock<KeptCap> = OnceLock::new();
     *CAP.get_or_init(|| {
-        KeptCap::parse(
+        let explicit = KeptCap::parse(
             std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref(),
             std::env::var("LARP_KEPT_MIPS_AUTO_GB").ok().as_deref(),
-        )
+        );
+        if matches!(explicit, KeptCap::Default) && crate::texture_policy::vram() {
+            KeptCap::Vram
+        } else {
+            explicit
+        }
     })
 }
 
@@ -2490,9 +2525,11 @@ pub(crate) fn kept_bytes() -> u64 {
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
     maintenance::submit(crate::frame::current());
+    trace::tick();
 }
 
 mod maintenance;
+mod trace;
 
 /// Never queue the submission behind a storage worker just to trim the
 /// cache (the contention described in MrHumanRebel's VODKA #947). A split
@@ -4277,6 +4314,16 @@ mod kept_limit_tests {
         assert_eq!(auto.limit(card(0, 0), GIB, 4 * GIB), 0);
         assert_eq!(auto.limit(None, GIB, 4 * GIB), 0);
         assert_eq!(KeptCap::Manual(GIB).limit(None, GIB, GIB), 0);
+    }
+
+    #[test]
+    fn vram_policy_scales_with_budget_and_preserves_headroom() {
+        let vram = KeptCap::Vram;
+        assert_eq!(vram.limit(card(16 * GIB, 4 * GIB), 0, 0), 3 * GIB);
+        assert_eq!(vram.limit(card(24 * GIB, 8 * GIB), 0, 0), 4 * GIB);
+        let crowded = card(16 * GIB, 15 * GIB);
+        assert_eq!(vram.limit(crowded, 2 * GIB, 2 * GIB), 2 * GIB);
+        assert_eq!(vram.limit(card(8 * GIB, 2 * GIB), 0, 0), 512 << 20);
     }
 
     #[test]
