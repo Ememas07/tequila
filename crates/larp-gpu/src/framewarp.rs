@@ -82,8 +82,21 @@ impl CameraTuning {
 
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
 static WITH_FG: AtomicBool = AtomicBool::new(false);
-/// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
-static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
+/// 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel
+/// (above 2.0 deg it leaves that path). It is the default and also the ceiling:
+/// `LARP_FRAME_WARP_MAX_DEG` can only lower it.
+const MAX_DEG_CEILING: f32 = 1.9;
+static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(MAX_DEG_CEILING.to_bits());
+
+/// `LARP_FRAME_WARP_MAX_DEG` override, kept inside `[0.5, MAX_DEG_CEILING]`.
+fn max_deg_override(deg: f32) -> Option<f32> {
+    deg.is_finite().then(|| deg.clamp(0.5, MAX_DEG_CEILING))
+}
+
+/// Set when `frame_warp = on` was asked for but `nvngx_latewarp.dll` is
+/// missing: Frame Warp then stays Off (no input capture, no warp) and the
+/// menu and overlay say why.
+static REFUSED: AtomicBool = AtomicBool::new(false);
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 
 /// Lock states:
@@ -129,9 +142,16 @@ fn camera_tuning() -> &'static CameraTuning {
         }
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_MAX_DEG")
             && let Ok(deg) = v.trim().parse::<f32>()
-            && deg.is_finite()
+            && let Some(limit) = max_deg_override(deg)
         {
-            MAX_DEG_BITS.store(deg.clamp(0.5, 15.0).to_bits(), Ordering::Relaxed);
+            if deg > MAX_DEG_CEILING {
+                tracing::warn!(
+                    asked = deg,
+                    used = limit,
+                    "frame warp: LARP_FRAME_WARP_MAX_DEG above the 1.9 deg ceiling (the latewarp DLL leaves its clean path above 2.0 deg); capped"
+                );
+            }
+            MAX_DEG_BITS.store(limit.to_bits(), Ordering::Relaxed);
         }
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_INPUT_DELAY_MS")
             && let Ok(ms) = v.trim().parse::<f32>()
@@ -152,6 +172,20 @@ fn camera_tuning() -> &'static CameraTuning {
 /// Selected only by the manual frame_warp entry in settings.ini.
 pub fn set_mode(mode: Mode) {
     init_from_env();
+    let mode = if mode != Mode::Off && latewarp_dll_path().is_none() {
+        if !REFUSED.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                searched = %latewarp_search_description(),
+                "frame warp: refused, nvngx_latewarp.dll not found; Frame Warp stays off. The DLL is not shipped with Tequila (NVIDIA does not allow redistributing it): place your own copy in one of the searched locations (see docs/frame-warp.md)"
+            );
+        }
+        Mode::Off
+    } else {
+        if mode == Mode::Off {
+            REFUSED.store(false, Ordering::Release);
+        }
+        mode
+    };
     let prev = MODE.swap(mode as u8, Ordering::AcqRel);
     if prev != mode as u8 {
         GENERATION.fetch_add(1, Ordering::AcqRel);
@@ -246,11 +280,12 @@ pub(crate) struct OverlayStats {
 /// Lock-free live snapshot for the expanded overlay (`None` when Frame Warp is Off).
 #[inline]
 pub(crate) fn overlay_stats() -> Option<OverlayStats> {
-    if !active() {
+    let refused = REFUSED.load(Ordering::Relaxed);
+    if !active() && !refused {
         return None;
     }
     let backend = ACTIVE_BACKEND.load(Ordering::Relaxed);
-    let missing_dll = backend == 0 && latewarp_dll_path().is_none();
+    let missing_dll = refused || (backend == 0 && latewarp_dll_path().is_none());
     Some(OverlayStats {
         backend,
         missing_dll,
@@ -264,11 +299,11 @@ pub(crate) fn overlay_stats() -> Option<OverlayStats> {
 
 /// Live status string for the in-game F10 menu.
 pub fn status() -> String {
+    if REFUSED.load(Ordering::Relaxed) {
+        return "Off: nvngx_latewarp.dll not found (not shipped; put yours in dlss/ or streamline/)".to_owned();
+    }
     if !active() {
         return String::new();
-    }
-    if ACTIVE_BACKEND.load(Ordering::Relaxed) == 0 && latewarp_dll_path().is_none() {
-        return "nvngx_latewarp.dll not found (place in dlss/ or streamline/)".to_owned();
     }
     if !TRUSTED_NOW.load(Ordering::Relaxed) {
         return "NVIDIA Reflex 2 (calibrating camera...)".to_owned();
@@ -987,35 +1022,68 @@ fn to_f32_16(m: &[[f64; 4]; 4]) -> [f32; 16] {
 // 3. NVIDIA Reflex 2 (`nvngx_latewarp.dll`) Discovery & Direct NGX Backend
 // ============================================================================
 
+/// NVIDIA's over-the-air NGX models folder, searched last, with up to 3 subfolders below it.
+const LATEWARP_OTA_ROOT: &str = r"C:\ProgramData\NVIDIA\NGX\models\latewarp";
+
+/// Folders searched for `nvngx_latewarp.dll`, in order, before the OTA folder:
+/// `LARP_LATEWARP_PATH`, `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, then the
+/// executable's folder and its `dlss/` and `streamline/` subfolders.
+fn latewarp_candidate_dirs() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["LARP_LATEWARP_PATH", "LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                candidates.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.to_path_buf());
+        candidates.push(dir.join("dlss"));
+        candidates.push(dir.join("streamline"));
+    }
+    candidates
+}
+
+/// Every location searched, for the refusal message.
+fn latewarp_search_description() -> String {
+    search_description_for(&latewarp_candidate_dirs())
+}
+
+fn search_description_for(candidates: &[PathBuf]) -> String {
+    let mut parts: Vec<String> = candidates.iter().map(|d| d.display().to_string()).collect();
+    parts.push(format!("{LATEWARP_OTA_ROOT} (and up to 3 subfolders)"));
+    parts.join("; ")
+}
+
+/// A candidate may name the folder holding the DLL or, for the env vars, the DLL itself.
+fn dll_in(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file()
+        && candidate
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("nvngx_latewarp.dll"))
+    {
+        return Some(candidate.to_path_buf());
+    }
+    let dll = candidate.join("nvngx_latewarp.dll");
+    dll.is_file().then_some(dll)
+}
+
 /// Searches standard VODKA and NVIDIA NGX folders for `nvngx_latewarp.dll`.
+/// Only looks; never downloads or copies the DLL (it is not redistributable).
 pub fn latewarp_dll_path() -> Option<PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND
         .get_or_init(|| {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            for var in ["LARP_LATEWARP_PATH", "LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
-                if let Ok(val) = std::env::var(var) {
-                    let trimmed = val.trim();
-                    if !trimmed.is_empty() {
-                        candidates.push(PathBuf::from(trimmed));
-                    }
-                }
-            }
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(dir) = exe.parent()
-            {
-                candidates.push(dir.to_path_buf());
-                candidates.push(dir.join("dlss"));
-                candidates.push(dir.join("streamline"));
-            }
-            for dir in &candidates {
-                let dll = dir.join("nvngx_latewarp.dll");
-                if dll.is_file() {
+            for candidate in &latewarp_candidate_dirs() {
+                if let Some(dll) = dll_in(candidate) {
                     return Some(dll);
                 }
             }
-            let ota_root = Path::new(r"C:\ProgramData\NVIDIA\NGX\models\latewarp");
-            if let Some(found) = find_file_recursive(ota_root, "nvngx_latewarp.dll", 4) {
+            if let Some(found) = find_file_recursive(Path::new(LATEWARP_OTA_ROOT), "nvngx_latewarp.dll", 4) {
                 return Some(found);
             }
             None
@@ -1681,6 +1749,42 @@ mod camera_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_deg_override_never_exceeds_clean_path_ceiling() {
+        assert_eq!(MAX_DEG_CEILING, 1.9);
+        assert_eq!(f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) <= MAX_DEG_CEILING, true);
+        assert_eq!(max_deg_override(1.0), Some(1.0));
+        assert_eq!(max_deg_override(1.9), Some(1.9));
+        assert_eq!(max_deg_override(2.5), Some(1.9));
+        assert_eq!(max_deg_override(15.0), Some(1.9));
+        assert_eq!(max_deg_override(0.1), Some(0.5));
+        assert_eq!(max_deg_override(f32::NAN), None);
+        assert_eq!(max_deg_override(f32::INFINITY), None);
+    }
+
+    #[test]
+    fn refusal_lists_every_searched_location() {
+        let text = latewarp_search_description();
+        assert!(text.contains("dlss"), "{text}");
+        assert!(text.contains("streamline"), "{text}");
+        assert!(text.contains(r"NGX\models\latewarp"), "{text}");
+        let custom = PathBuf::from(r"Z:\custom\latewarp-dir");
+        let text = search_description_for(&[custom.clone()]);
+        assert!(text.starts_with(&custom.display().to_string()), "{text}");
+    }
+
+    #[test]
+    fn dll_lookup_accepts_a_folder_or_the_dll_itself() {
+        let dir = std::env::temp_dir().join(format!("larp-latewarp-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dll = dir.join("nvngx_latewarp.dll");
+        std::fs::write(&dll, b"").unwrap();
+        assert_eq!(dll_in(&dir), Some(dll.clone()));
+        assert_eq!(dll_in(&dll), Some(dll.clone()));
+        assert_eq!(dll_in(&dir.join("missing")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {
