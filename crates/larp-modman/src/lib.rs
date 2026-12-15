@@ -15,6 +15,7 @@
 //!
 //! Only `.dll` and `.asi` files directly in `mods\` and `mods\disabled\` are
 //! ever moved, and nothing is deleted except the marker and temporary files.
+//! Every change is refused for a `mods\` folder inside the game folder.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -32,6 +33,33 @@ pub const NO_MODS_ENV: &str = "LARP_NO_MODS";
 const OFF_TEXT: &str = "All mods are off while this file exists.\r\n\
 Delete it, or run mods-all-on.cmd, to turn them back on.\r\n";
 const ORDER_HEADER: &str = "# Load order: one mod file name per line, the first loads first.";
+
+/// The game's executable: a folder holding it is the game folder.
+pub const GAME_EXE: &str = "game_scarlett_master.exe";
+
+/// The game folder that `dir` is or is inside of, if any.
+pub fn game_folder_of(dir: &Path) -> Option<PathBuf> {
+    let dir = std::path::absolute(dir).ok()?;
+    dir.ancestors()
+        .find(|folder| folder.join(GAME_EXE).is_file())
+        .map(Path::to_owned)
+}
+
+/// Refuses a change to a mods folder inside the game folder.
+fn check_writable(dir: &Path) -> io::Result<()> {
+    let Some(game) = game_folder_of(dir) else {
+        return Ok(());
+    };
+    Err(fail(
+        ErrorKind::PermissionDenied,
+        format!(
+            "{} is inside the game folder ({}), where Tequila never writes; \
+             keep tequila.exe in a folder of its own",
+            dir.display(),
+            game.display()
+        ),
+    ))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModKind {
@@ -164,6 +192,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<ModEntry>> {
 /// Moves a mod between `mods\` and `mods\disabled\`. Does nothing when it is
 /// already where it should be.
 pub fn set_enabled(dir: &Path, name: &str, enabled: bool) -> io::Result<()> {
+    check_writable(dir)?;
     check_name(name)?;
     let disabled = dir.join(DISABLED_DIR);
     let (from, to) = if enabled {
@@ -189,6 +218,7 @@ pub fn set_enabled(dir: &Path, name: &str, enabled: bool) -> io::Result<()> {
 /// the same name, enabled or disabled, is only replaced when `overwrite` is
 /// set (else [`ErrorKind::AlreadyExists`]), and then moves to `removed\`.
 pub fn add(dir: &Path, source: &Path, overwrite: bool) -> io::Result<PathBuf> {
+    check_writable(dir)?;
     let name = source.file_name().and_then(OsStr::to_str).ok_or_else(|| {
         fail(
             ErrorKind::InvalidInput,
@@ -244,6 +274,7 @@ pub fn add(dir: &Path, source: &Path, overwrite: bool) -> io::Result<PathBuf> {
 /// Removes a mod by moving it (both copies, should there be two) to
 /// `removed\`.
 pub fn remove(dir: &Path, name: &str) -> io::Result<()> {
+    check_writable(dir)?;
     check_name(name)?;
     let found: Vec<PathBuf> = [find(dir, name)?, find(&dir.join(DISABLED_DIR), name)?]
         .into_iter()
@@ -259,6 +290,7 @@ pub fn remove(dir: &Path, name: &str) -> io::Result<()> {
 /// writes `load-order.txt`. Comment lines move to the top; names it listed for
 /// mods that are not enabled now keep their place after the name before them.
 pub fn set_position(dir: &Path, name: &str, position: usize) -> io::Result<()> {
+    check_writable(dir)?;
     check_name(name)?;
     if position == 0 {
         return Err(fail(ErrorKind::InvalidInput, "positions start at 1".into()));
@@ -310,6 +342,7 @@ pub fn set_position(dir: &Path, name: &str, position: usize) -> io::Result<()> {
 
 /// Turns all mods off or back on, with the marker file.
 pub fn set_all_off(dir: &Path, off: bool) -> io::Result<()> {
+    check_writable(dir)?;
     let marker = dir.join(OFF_MARKER);
     if off {
         fs::create_dir_all(dir)?;

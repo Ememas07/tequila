@@ -347,3 +347,26 @@ fn all_off_is_a_marker_beside_the_disabled_folder() {
     assert!(!is_all_off(&dir));
     assert_eq!(names(&dir), [off("a.dll")]);
 }
+
+#[test]
+fn nothing_is_written_inside_the_game_folder() {
+    let temp = Temp::new();
+    let dir = temp.mods();
+    temp.file("mods/a.dll", "a");
+    let source = temp.file("downloads/b.dll", "b");
+    temp.file(GAME_EXE, "");
+    assert_eq!(game_folder_of(&dir), Some(temp.0.clone()));
+    let refused = [
+        set_enabled(&dir, "a.dll", false),
+        add(&dir, &source, false).map(|_| ()),
+        remove(&dir, "a.dll"),
+        set_position(&dir, "a.dll", 1),
+        set_all_off(&dir, true),
+    ];
+    for result in refused {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+    // Looking is still allowed, and nothing changed.
+    assert_eq!(list(&dir).unwrap().len(), 1);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
