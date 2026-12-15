@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "tequila-launcher"
-version = "0.3.0"
+version = "0.3.0-pre"
 dependencies = [
  "anyhow",
  "larp-modman",

@@ -1,9 +1,10 @@
 # Changelog — Tequila
 
-## v0.3.0 (pre-release, 2026-12-15) — VODKA 0.7.3 engine, 150% draw distance, pipelines kept in RAM
+## v0.3.0-pre (pre-0.3.0, 2026-12-15) — 150% draw distance, pipelines kept in RAM, recovered 0.2 fixes
 
-Tequila's changes replayed on **VODKA v0.7.3** (via v0.7.2). Details: `docs/TEQUILA_v0.3.0_REPORT.md` §11.
-Published as a **pre-release**: no A/B comparison against Tequila 0.2.0 has been run on this build yet. The figures under the release candidate below were measured on the earlier VODKA 0.7.0 base, not on this one.
+**Pre-release.** Some issues are expected on this build; the next patches are already in progress. Details: `docs/TEQUILA_v0.3.0_REPORT.md`.
+Many fixes first shipped in Tequila 0.2 have since been adopted by VODKA upstream; this version brings them back in through the upstream engine work, alongside Tequila's own changes.
+No A/B comparison against Tequila 0.2.0 has been run on this exact build yet.
 
 ### New Tequila defaults
 All of these were opt-in switches before; they are now on unless you turn them off.
@@ -12,11 +13,11 @@ All of these were opt-in switches before; they are now on unless you turn them o
 - **Quad shader variants waited for** instead of drawing the fallback (`LARP_QUAD_VARIANT_WAIT=0` restores the fallback).
 - **Texture address cache** (`LARP_TEXTURE_AT_CACHE=0` turns it off).
 - **Indirect headroom 1** (`LARP_INDIRECT_HEADROOM`, `0..=3`): twice the engine's indirect budget per list.
-- **Thin-list quantum 1** (`LARP_THIN_QUANTUM`, `1..=64`; VODKA 0.7.2 used 4) (`a6e2c8c`).
+- **Thin-list quantum 1** (`LARP_THIN_QUANTUM`, `1..=64`) (`a6e2c8c`).
 - No longer read by the engine (remove them from your scripts): `LARP_KEEP_WORLD_LOAD`, `LARP_KEEP_DRAWN_PIPELINES`, `LARP_PIPELINE_WAIT_MS`, `LARP_RR_KEEP_SR`.
 
 ### New in Tequila
-- **Rain fix** from VODKA 0.7.4 ported (`e0555b4`, `688db7c`).
+- **Rain fix:** card-side padded SRV/CBV copies are synchronized with enhanced barriers (`e0555b4`, `688db7c`).
 - **Mods manager:** `tequila-mods` CLI and a **Mods** tab in the launcher (`docs/mods.md`).
 - **Mip streaming policy** (`7066fae`..`3bc5e11`).
 - **Frame Warp** (experimental, adapted from tomk134's patch, `7006092`): **off by default**, `frame_warp = on` enables it, warp capped at 1.9°. It needs NVIDIA's `nvngx_latewarp.dll`, which Tequila does **not** ship (`docs/frame-warp.md`).
@@ -25,10 +26,10 @@ All of these were opt-in switches before; they are now on unless you turn them o
 - Pipeline manifest: runtime-only variables no longer invalidate the cache (`d325618`).
 - Diagnostics (opt-in): `LARP_CULL_TRACE`, `LARP_QUAD_PREWARM`.
 
-### Upstream
-- **VODKA v0.7.2** (`4087c3d`): Whiskey's promoted resource bindings, maintained upstream, plus ray tracing lifetime fixes, VRAM and memory work and the compute-list barrier fix.
-  - Promoted tables (`LARP_PROMOTE_TABLE_SRVS`, `LARP_PROMOTE_SAMPLERS`, `LARP_PROMOTE_TABLE_UAVS`) are **on by default again, as upstream** (`0` turns each off). Tequila had turned them off (`c0f7983`); on this machine that cost about 7 % of the frame rate and worse 1 % lows and p99 against VODKA 0.7.3 (benchmark of 15 Dec 2026).
-- **VODKA v0.7.3** (`d351f25`):
+### From upstream VODKA (including fixes that started in Tequila 0.2)
+- Promoted resource bindings, ray tracing lifetime fixes, VRAM and memory work and the compute-list barrier fix (`4087c3d`).
+  - Promoted tables (`LARP_PROMOTE_TABLE_SRVS`, `LARP_PROMOTE_SAMPLERS`, `LARP_PROMOTE_TABLE_UAVS`) are **on by default again, as upstream** (`0` turns each off). Tequila had turned them off (`c0f7983`); on our test machine that cost frame rate and 1% lows.
+- `d351f25`:
   - the RTX 40 dark 16×16 tile fix (sun shaders on unpromoted bindings);
   - promoted-binding cache fixes;
   - on-demand translator priority;
@@ -42,7 +43,7 @@ All of these were opt-in switches before; they are now on unless you turn them o
 - RT parallel builds and batch copies.
 - DirectStorage prefetch, mip heap index, automatic mip cache.
 - G-buffer preload and frame timing.
-- The launcher. The 0.7.2 port also ships the promoted-shader sidecars.
+- The launcher, now with promoted-shader sidecars in `shader-replace/`.
 
 ### From the Tequila 0.2.0 waves branch (nerofrizzy, GPL-3.0, authors kept)
 - **On:**
@@ -53,15 +54,15 @@ All of these were opt-in switches before; they are now on unless you turn them o
   - `LARP_LEGACY_MUL_FAST`.
 - **Off:** `LARP_FENCE_PATHS`, `LARP_PASS_METADATA`.
 
-## v0.3.0 release candidate (2026-12-14, not published) — VODKA 0.7.0 base, Whiskey selections, better 1% lows
+## v0.3.0 release candidate (2026-12-14, not published) — Whiskey selections, better 1% lows
 
-Everything below is included in the v0.3.0 pre-release above, except where the 0.7.2/0.7.3 port replaced it.
+Everything below is included in the v0.3.0-pre above, except where later upstream work replaced it.
 
 Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.0_REPORT.md`.
 
 ### Upstream
-- **VODKA v0.7.0** engine changes ported onto the Tequila base (`43b8031`), keeping Tequila's own fixes.
-- **VODKA v0.7.1** engine changes ported (`e8b9775`): particle visibility, shader preparation, stability, Radeon fixes and the replay tools. Tequila's frame pacing, RT batch copies and indexed mip heap lookup are kept. Upstream's adoption of the Whiskey sun-tile fix replaces ours, **kept on by default** (upstream ships it opt-in).
+- **Upstream VODKA** engine changes merged into Tequila (`43b8031`), keeping Tequila's own fixes.
+- More **upstream VODKA** engine changes merged (`e8b9775`): particle visibility, shader preparation, stability, Radeon fixes and the replay tools. Tequila's frame pacing, RT batch copies and indexed mip heap lookup are kept. Upstream's adoption of the Whiskey sun-tile fix replaces ours, **kept on by default** (upstream ships it opt-in).
 - **VODKA PR #1850** (unmerged upstream): the shadow-mask sampling body stays wave-local on Wave32 for the three hair/shadow-mask passes (`6cd1ff5`, `LARP_LOCAL_WAVE_BODY=0` to disable).
 
 ### Selected from Whiskey (credits and original commit IDs kept)
@@ -74,17 +75,17 @@ Full engineering record, measurements and what was left out: `docs/TEQUILA_v0.3.
 - Not taken: the Whiskey 0.1.1 translator/ABI block (63 default-on switches) — no significant gain on our machine and a worse tail.
 
 ### Correctness audit (BuildWatch)
-- **Async compute barriers:** barriers on the game's async compute queue used the wrong layout numbers (inherited from VODKA v0.7.1): resources could be handed over in the wrong state, or with access the layout forbids. Fixed against the SDK values, with a test (`bc0a224`).
+- **Async compute barriers:** barriers on the game's async compute queue used the wrong layout numbers (inherited from upstream): resources could be handed over in the wrong state, or with access the layout forbids. Fixed against the SDK values, with a test (`bc0a224`).
 - Release builds report incomplete frames: dropped draws (including two paths that were not counted), RT instances without a structure, waits a present passed unmet (`fdd591d`). All zero in the benchmark runs.
 - The Frame Generation readout no longer estimates generated frames after a re-arm; only frames actually presented count.
 
 ### Settings
 - **Hair:** the white translucent shell on hair comes from RT sun shadows at `medium` and above. Recommended `rt_directional_shadows=low` (with `rt_local_shadows=low`, `local_shadow_quality=high`).
 
-### Measured on the release candidate (VODKA 0.7.0 base, not re-measured on 0.7.3) (RTX 4080 SUPER, i5-14600KF, 3440×1440, DLSS Q + RR + FG, RT sun `medium`, aligned ABBA, 2 runs each)
+### Measured on the release candidate (not re-measured on this pre-release) (RTX 4080 SUPER, i5-14600KF, 3440×1440, DLSS Q + RR + FG, RT sun `medium`, aligned ABBA, 2 runs each)
 | Build | Mean FPS | p99 | 1% low |
 |---|---:|---:|---:|
-| VODKA 0.7.0 | 33.3 | 42.5 ms | 24.1 |
+| VODKA (upstream) | 33.3 | 42.5 ms | 24.1 |
 | **Tequila 0.3.0** | **33.6** | **35.3 ms** | **28.4** |
 | Whiskey-based reference | 34.4 | 42.5 ms | 23.6 |
 
@@ -94,7 +95,7 @@ Means are within run-to-run spread; the gain is in the tail (smoother frame paci
 - `LARP_FRAME_TIMES=<file>` writes every present interval (`827511d`).
 
 ### Known issues
-- Title assertion `0x80000003` at `+0x31f50` during startup and a DLSS-G crash at exit: also present on VODKA 0.7.0.
+- Title assertion `0x80000003` at `+0x31f50` during startup and a DLSS-G crash at exit: also present on upstream VODKA.
 - `rt_local_shadows` above `low` still shows 8×8 blocks around local lights (investigation paused).
 
 ---

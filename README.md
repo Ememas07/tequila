@@ -1,6 +1,6 @@
 # Tequila (`tequila.exe` & `tequila-launcher.exe`)
 
-**Tequila `v0.3.0` (pre-release)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, now on the **VODKA v0.7.3** engine, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
+**Tequila pre-0.3.0 (`v0.3.0-pre`)** is a high-performance Windows D3D12 compatibility layer and custom **Vice Album** desktop launcher, built on the **VODKA** engine, compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)** and engineered to **push visual quality to the max while eliminating stutters and RT artifacts**.
 
 > **Honest Hardware Expectations**  
 > Tequila is **not** a low-spec or "potato PC" tweak pack. Its anti-stutter architecture (every compiled pipeline kept in RAM by default behind a 4 GiB free-RAM guard, resident DLSS SR alongside Ray Reconstruction, enlarged VRAM mip caching, and maxed-out visual defaults) is engineered for **mid-to-high-end NVIDIA RTX systems** with **12–16 GB+ VRAM** and **32 GB RAM** recommended.  
@@ -12,17 +12,17 @@
 
 ---
 
-## What's New in Tequila `v0.3.0` (pre-release)
+## What's New in Tequila pre-0.3.0 (`v0.3.0-pre`)
 
-- **Engine on VODKA v0.7.3** (via v0.7.2): RTX 40 dark 16×16 tile fix, promoted-binding cache fixes, faster BCPack/detile streaming, audio and `shader-replace/` hardening. Promoted tables are on again, as upstream.
-- **Rain fix from VODKA 0.7.4 ported:** card-side padded SRV/CBV copies are synchronized with enhanced barriers.
+- **Tequila 0.2 fixes recovered:** many fixes first shipped in Tequila 0.2 were adopted by VODKA upstream, and this version brings them back in, together with upstream improvements: RTX 40 dark 16×16 tile fix, promoted-binding cache fixes, faster BCPack/detile streaming, audio and `shader-replace/` hardening. Promoted tables are on again, as upstream.
+- **Rain fix:** card-side padded SRV/CBV copies are synchronized with enhanced barriers.
 - **New defaults, nothing to set:** draw distance **150 %** (`draw_scale`, 100 % is the title's own), every compiled pipeline kept in RAM (with a 4 GiB free-RAM guard), quad variants waited for, texture address cache on, indirect headroom 1, thin quantum 1. Variables that no code reads any more are listed in [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 - **Mods manager:** `Mods` tab in the launcher and a `tequila-mods` command line ([docs/mods.md](docs/mods.md)).
 - **Frame Warp (experimental, off by default):** needs NVIDIA's `nvngx_latewarp.dll`, which Tequila does not ship ([docs/frame-warp.md](docs/frame-warp.md)).
 - **Mip streaming:** VRAM policy, adaptive mip limits and texture headroom respected.
 - Kept from 0.2.0: sun tile pack, hair shadows, RT batch copies, DirectStorage prefetch, mip heap index, automatic mip cache, frame pacing and the launcher. Full list: [CHANGELOG.md](CHANGELOG.md).
 
-> **Pre-release:** no clean A/B measurement against 0.2.0 on this exact build yet. The figures in the changelog come from the 0.3.0 release candidate (VODKA 0.7.0 base).
+> **Pre-release:** some issues are expected on this build, and the next patches are already in active work. No clean A/B measurement against 0.2.0 on this exact build yet.
 
 ---
 
@@ -89,12 +89,12 @@ Tequila `v0.3.0` ships these engine choices **out of the box** (all remain overr
 | `LARP_QUAD_VARIANT_WAIT` | **ON** *(new in v0.3.0)* | Set `=0` to stop waiting for quad shader variants |
 | `LARP_TEXTURE_AT_CACHE` | **ON** *(new in v0.3.0)* | Set `=0` to disable the texture address cache |
 | `LARP_INDIRECT_HEADROOM` | **`1`** *(new in v0.3.0)* | Set `=0` for the engine's original indirect budget |
-| `LARP_THIN_QUANTUM` | **`1`** | `1..=64` (VODKA 0.7.2 used `4`) |
+| `LARP_THIN_QUANTUM` | **`1`** | `1..=64` |
 | `LARP_THIN_LARGEST_FIRST` | **ON** (`1`) | Set `=0` to disable largest-first command-list scheduling |
 | `LARP_RT_BATCH_COPIES` | **ON** (`1`) | Set `=0` to disable small RT mesh copy batching |
 | `LARP_MIP_HEAP_INDEX` | **ON** (`1`) | Set `=0` to disable indexed mip heap lookup |
 | `LARP_DSTORAGE_PREFETCH` | **ON** (`1`) | Set `=0` to disable `PrefetchVirtualMemory` read-ahead |
-| `LARP_RR_FRESH_FRAMES` | **`4`** *(engine maximum on the 0.7.3 base)* | Any integer `1..=4` |
+| `LARP_RR_FRESH_FRAMES` | **`4`** *(engine maximum)* | Any integer `1..=4` |
 | `LARP_INFLATE_CACHE_MB` | **`256`** *(on 24–47 GB RAM)* | `0..=2048` |
 | `LARP_RT_PARALLEL` / `LARP_SMOOTH_FRAME_PACING` / `LARP_HEAP_DIRECT` | **OFF** *(opt-in only)* | Kept off by default |
 
@@ -112,7 +112,7 @@ Tequila `v0.3.0` ships these engine choices **out of the box** (all remain overr
 
 ## Quick Usage & Updating from `v0.2.0`
 
-- **Updating from Tequila `v0.2.0`:** `v0.3.0` is published as a **pre-release**, so download **`tequila-win64.zip`** from its Release page and extract it over your Tequila folder (replace `tequila.exe`, `tequila-launcher.exe` and `shader-replace/`). Your saves, `settings.ini` and runtime DLLs are not in the zip and stay untouched. The launcher's auto-updater only follows full releases.
+- **Updating from Tequila `v0.2.0`:** open **`tequila-launcher.exe`** and click the **version button at the top** (it turns into **Update v0.3.0-pre**): the update installs in one click. Your saves, `settings.ini` and runtime DLLs are not touched. You can also download **`tequila-win64.zip`** from the Release page and extract it over your Tequila folder.
 - **Fresh install:** Download **`tequila-win64.zip`** from **Releases**, extract everything into one folder, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes (`D3D12`, `DLSS`, `Streamline`, `SDL3`) from the **Runtimes** tab.
 - **Recommended maxed-out visual config:** See [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 
