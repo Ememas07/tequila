@@ -14097,7 +14097,7 @@ impl HostList {
                 // copy, as the list's end copied it here).
                 let spent = u64::from(words.read_volatile());
                 BUDGET_SPENT[0].fetch_max(spent, Ordering::Relaxed);
-                if spent >= u64::from(crate::indirect::BUDGET) {
+                if spent >= u64::from(crate::indirect::budget()) {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
@@ -15970,7 +15970,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
              {full} runs spent all of it (their later records ran empty)",
-            spent as f64 * 100.0 / f64::from(crate::indirect::BUDGET),
+            spent as f64 * 100.0 / f64::from(crate::indirect::budget()),
         );
         #[cfg(feature = "diagnostics")]
         {
