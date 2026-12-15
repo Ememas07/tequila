@@ -332,6 +332,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-modman"
+version = "0.1.0"
+
+[[package]]
 name = "larp-opus"
 version = "0.1.0"
 dependencies = [
