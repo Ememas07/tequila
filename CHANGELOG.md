@@ -6,7 +6,7 @@ Tequila's changes replayed on **VODKA v0.7.3** (via v0.7.2). Details: `docs/TEQU
 
 ### Upstream
 - **VODKA v0.7.2** (`4087c3d`): Whiskey's promoted resource bindings, maintained upstream, plus ray tracing lifetime fixes, VRAM and memory work and the compute-list barrier fix.
-  - Tequila keeps root CBV/SRV promotion on and **promoted tables off by default** (`LARP_PROMOTE_TABLE_SRVS`, `LARP_PROMOTE_SAMPLERS` and `LARP_PROMOTE_TABLE_UAVS` turn them on). Promoted tables cost a root table bind per draw.
+  - Promoted tables (`LARP_PROMOTE_TABLE_SRVS`, `LARP_PROMOTE_SAMPLERS`, `LARP_PROMOTE_TABLE_UAVS`) are **on by default again, as upstream** (`0` turns each off). Tequila had turned them off (`c0f7983`); on this machine that cost about 7 % of the frame rate and worse 1 % lows and p99 against VODKA 0.7.3 (benchmark of 15 Dec 2026).
 - **VODKA v0.7.3** (`d351f25`):
   - the RTX 40 dark 16×16 tile fix (sun shaders on unpromoted bindings);
   - promoted-binding cache fixes;
