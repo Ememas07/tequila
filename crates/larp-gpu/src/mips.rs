@@ -2453,15 +2453,15 @@ impl KeptCap {
         reserve: u64,
     ) -> u64 {
         let Some(f) = figures else { return 0 };
+        let base = kept_limit(f.target(), None);
         let max = match self {
             Self::Default => return kept_limit(f.target(), None),
             Self::Manual(bytes) => return kept_limit(f.target(), Some(bytes)),
             Self::Auto(_) if f.budget == 0 => return 0,
             Self::Auto(max) => max,
             Self::Vram if f.budget == 0 => return 0,
-            Self::Vram => crate::texture_policy::kept_ceiling(f.budget, 0),
+            Self::Vram => crate::texture_policy::kept_ceiling(f.budget, base),
         };
-        let base = kept_limit(f.target(), None);
         // The card already counts kept textures. Limit growth to half the spare
         // space and let trim account for reusable heap space under pressure.
         let spare = f
@@ -2482,7 +2482,7 @@ impl KeptCap {
             (max.min(f.budget.saturating_sub(8 << 30) / 2), spare)
         };
         let next = if matches!(self, Self::Vram) {
-            ceiling.min(available).max(base.min(ceiling))
+            ceiling.min(available)
         } else {
             ceiling.min(kept.saturating_add(available / 2)).max(base.min(ceiling))
         };
@@ -4322,8 +4322,9 @@ mod kept_limit_tests {
         assert_eq!(vram.limit(card(16 * GIB, 4 * GIB), 0, 0), 3 * GIB);
         assert_eq!(vram.limit(card(24 * GIB, 8 * GIB), 0, 0), 4 * GIB);
         let crowded = card(16 * GIB, 15 * GIB);
-        assert_eq!(vram.limit(crowded, 2 * GIB, 2 * GIB), 2 * GIB);
-        assert_eq!(vram.limit(card(8 * GIB, 2 * GIB), 0, 0), 512 << 20);
+        assert_eq!(vram.limit(crowded, 2 * GIB, 2 * GIB), GIB);
+        let small = card(8 * GIB, 2 * GIB);
+        assert_eq!(vram.limit(small, 0, 0), KeptCap::Default.limit(small, 0, 0));
     }
 
     #[test]

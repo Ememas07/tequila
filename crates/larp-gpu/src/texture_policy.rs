@@ -4,7 +4,7 @@
 //! | value                | meaning                                                   |
 //! |----------------------|-----------------------------------------------------------|
 //! | unset, `off`, `0`, empty | Unchanged behaviour (the kept-mip cache stays at its fixed 128–512 MiB cap). |
-//! | `vram`, `1`          | Size the kept-mip cache from the card's budget: it grows into memory the card has spare after an explicit headroom for the driver, ray-tracing structures and the swap chain, up to [`kept_ceiling`]; it shrinks back (oldest kept mips first) as soon as that headroom is not there. Never below the old cap. |
+//! | `vram`, `1`          | Size the kept-mip cache from the card's budget: it grows into memory the card has spare after explicit headroom for the driver, ray-tracing structures and the swap chain, up to [`kept_ceiling`]; when needed, the store shrinks it by evicting the oldest kept textures first. |
 //!
 //! Any other value is read as `off`, with a warning. `LARP_KEPT_MIPS_MB` and
 //! `LARP_KEPT_MIPS_AUTO_GB` still win over the policy for the kept cap.
