@@ -4,6 +4,7 @@ mod bindings;
 mod config;
 mod hardware;
 mod migrate;
+mod mods;
 mod pcsetup;
 mod process;
 mod runtimes;
@@ -414,6 +415,13 @@ fn main() {
             import_saves,
             inspect_vodka_profile,
             import_from_vodka,
+            mods::list_mods,
+            mods::set_mod_enabled,
+            mods::add_mod,
+            mods::remove_mod,
+            mods::move_mod,
+            mods::set_mods_off,
+            mods::open_mods_folder,
         ])
         .run(tauri::generate_context!())
         .expect("LARP Launcher failed to start");
