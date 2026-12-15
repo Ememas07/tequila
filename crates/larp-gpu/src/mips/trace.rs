@@ -8,8 +8,9 @@
 //!   window, and the time from the title's request ([`open_change`]) to the
 //!   new levels being handed to the display queue ([`complete`]'s `show`).
 //!   `kept_hits` of them came from the kept-mip cache (no read).
-//! - `read_mb`: bytes the title's reads brought (`read_into`); `copied_mb`:
-//!   bytes of kept levels copied card-to-card into grown textures.
+//! - `read_mb`: bytes the title's reads brought (`read_into`); `upload_mb`:
+//!   detiled footprint bytes queued to texture uploads; `copied_mb`: bytes of
+//!   kept levels copied card-to-card into grown textures.
 //! - `kept_mb` / `kept_limit_mb`: the kept-mip cache and its cap now;
 //!   `evicted` / `evicted_mb`: kept textures let go in the window.
 //! - `pool_mb` / `pool_budget_mb`: the title's streaming pool use and budget.
@@ -32,6 +33,7 @@ const SAMPLES: usize = 4096;
 
 static PENDING: AtomicU64 = AtomicU64::new(0);
 static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_BYTES: AtomicU64 = AtomicU64::new(0);
 static COPIED_BYTES: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 static EVICTED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -113,6 +115,12 @@ pub(super) fn read(bytes: u64) {
     }
 }
 
+pub(super) fn uploaded(bytes: u64) {
+    if on() {
+        UPLOAD_BYTES.fetch_add(bytes, Relaxed);
+    }
+}
+
 pub(super) fn copied(bytes: u64) {
     if on() {
         COPIED_BYTES.fetch_add(bytes, Relaxed);
@@ -179,6 +187,7 @@ pub(super) fn tick() {
         max_ms = ms(max),
         kept_hits = KEPT_HITS.swap(0, Relaxed),
         read_mb = mb(READ_BYTES.swap(0, Relaxed)),
+        upload_mb = mb(UPLOAD_BYTES.swap(0, Relaxed)),
         copied_mb = mb(COPIED_BYTES.swap(0, Relaxed)),
         kept_mb = mb(super::kept_bytes()),
         kept_limit_mb = mb(super::KEPT_LIMIT.load(Relaxed)),

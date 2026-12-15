@@ -1333,6 +1333,7 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            trace::uploaded(d.upload_bytes);
             if d.upload.is_some() || !d.gpu.is_empty() {
                 made_ahead(&hosted);
             }
@@ -1574,6 +1575,7 @@ const PLACEMENT: u64 = 512;
 struct Detiled {
     upload: Option<Op>,
     gpu: Vec<Op>,
+    upload_bytes: u64,
     /// The upload memory's mapping, from the start of its buffer (the
     /// footprints' offsets are from there): null with no upload.
     base: *const u8,
@@ -1723,6 +1725,7 @@ fn detile(
     let mut d = Detiled {
         upload: None,
         gpu: Vec::new(),
+        upload_bytes: 0,
         base: std::ptr::null(),
         done: Vec::new(),
         misplaced: false,
@@ -1804,7 +1807,9 @@ fn detile(
         })();
         if let Some(prepared) = source {
             d.done.push((level, slice));
-            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            let upload_bytes = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            add(count, upload_bytes);
+            d.upload_bytes = d.upload_bytes.saturating_add(upload_bytes);
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
             cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
@@ -1847,6 +1852,7 @@ fn detile(
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            d.upload_bytes = d.upload_bytes.saturating_add(u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
