@@ -1,5 +1,25 @@
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
+
+/** A .dll or .asi in the mods folder, as `src-tauri/src/mods.rs` sends it. */
+export interface ModRow {
+  name: string
+  path: string
+  kind: 'dll' | 'asi'
+  size: number
+  enabled: boolean
+  /** 1-based load position; null while disabled. */
+  position: number | null
+}
+
+export interface ModList {
+  dir: string
+  allOff: boolean
+  envOff: boolean
+  /** Set when the mods folder is inside the game folder, which is never written to. */
+  gameFolder: string | null
+  mods: ModRow[]
+}
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
