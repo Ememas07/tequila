@@ -186,6 +186,18 @@ fn refuses_names_that_leave_the_mods_folder() {
         "a.txt",
         "..",
         "",
+        "CON.dll",
+        "nul.dll",
+        "aux.asi",
+        "Prn.dll",
+        "com1.dll",
+        "LPT9.asi",
+        "com\u{b9}.dll",
+        "lpt\u{b2}.dll",
+        "con.foo.dll",
+        "conin$.dll",
+        "a.dll.",
+        "a.dll ",
     ] {
         assert_eq!(kind(remove(&dir, name)), ErrorKind::InvalidInput, "{name}");
         assert_eq!(
@@ -369,4 +381,91 @@ fn nothing_is_written_inside_the_game_folder() {
     // Looking is still allowed, and nothing changed.
     assert_eq!(list(&dir).unwrap().len(), 1);
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn ordinary_names_close_to_devices_are_accepted() {
+    for name in ["console.dll", "com10.dll", "lpt.asi", "nullify.dll", "a.con.dll"] {
+        assert!(check_name(name).is_ok(), "{name}");
+    }
+}
+
+/// Makes `link` a junction to the folder `target`; false where junctions
+/// cannot be made, and the test using it then checks nothing.
+fn junction(link: &Path, target: &Path) -> bool {
+    fs::create_dir_all(target).unwrap();
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(target)
+        .output()
+        .is_ok_and(|out| out.status.success())
+        && link.is_dir()
+}
+
+fn assert_all_refused(dir: &Path, source: &Path) {
+    let refused = [
+        set_enabled(dir, "a.dll", false),
+        add(dir, source, false).map(|_| ()),
+        remove(dir, "a.dll"),
+        set_position(dir, "a.dll", 1),
+        set_all_off(dir, true),
+    ];
+    for result in refused {
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    }
+}
+
+#[test]
+fn a_junction_into_the_game_folder_is_refused() {
+    let temp = Temp::new();
+    let game = temp.0.join("game");
+    temp.file("game/game_scarlett_master.exe", "");
+    let dir = temp.mods();
+    if !junction(&dir, &game.join("mods")) {
+        eprintln!("junctions unavailable: test skipped");
+        return;
+    }
+    temp.file("mods/a.dll", "a");
+    let source = temp.file("downloads/b.dll", "b");
+    assert_eq!(game_folder_of(&dir), None);
+    assert_all_refused(&dir, &source);
+    assert_eq!(fs::read_dir(game.join("mods")).unwrap().count(), 1);
+}
+
+#[test]
+fn junctioned_disabled_or_removed_folders_into_the_game_folder_are_refused() {
+    for sub in [DISABLED_DIR, REMOVED_DIR] {
+        let temp = Temp::new();
+        let game = temp.0.join("game");
+        temp.file("game/game_scarlett_master.exe", "");
+        let dir = temp.mods();
+        temp.file("mods/a.dll", "a");
+        if !junction(&dir.join(sub), &game.join("inner")) {
+            eprintln!("junctions unavailable: test skipped");
+            return;
+        }
+        let source = temp.file("downloads/b.dll", "b");
+        assert_all_refused(&dir, &source);
+        assert!(temp.has("mods/a.dll"), "{sub}");
+        assert_eq!(fs::read_dir(game.join("inner")).unwrap().count(), 0, "{sub}");
+    }
+}
+
+#[test]
+fn a_junction_elsewhere_is_still_allowed() {
+    let temp = Temp::new();
+    let dir = temp.mods();
+    if !junction(&dir, &temp.0.join("elsewhere")) {
+        eprintln!("junctions unavailable: test skipped");
+        return;
+    }
+    temp.file("mods/a.dll", "a");
+    set_enabled(&dir, "a.dll", false).unwrap();
+    assert!(temp.has("elsewhere/disabled/a.dll"));
 }

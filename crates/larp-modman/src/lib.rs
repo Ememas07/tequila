@@ -45,20 +45,65 @@ pub fn game_folder_of(dir: &Path) -> Option<PathBuf> {
         .map(Path::to_owned)
 }
 
-/// Refuses a change to a mods folder inside the game folder.
+/// Refuses a change to a mods folder inside the game folder: by its path, or
+/// once links and junctions are followed, for `mods\` and for the `disabled\`
+/// and `removed\` folders that files move into. Checked when an operation
+/// starts: a link made while it runs is not seen.
 fn check_writable(dir: &Path) -> io::Result<()> {
-    let Some(game) = game_folder_of(dir) else {
-        return Ok(());
-    };
-    Err(fail(
-        ErrorKind::PermissionDenied,
-        format!(
-            "{} is inside the game folder ({}), where Tequila never writes; \
-             keep tequila.exe in a folder of its own",
-            dir.display(),
-            game.display()
-        ),
-    ))
+    for folder in [dir.to_owned(), dir.join(DISABLED_DIR), dir.join(REMOVED_DIR)] {
+        let real = resolved(&folder)?;
+        if let Some(game) = game_folder_of(&folder).or_else(|| game_folder_of(&real)) {
+            return Err(fail(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "{} is inside the game folder ({}), links and junctions followed, \
+                     where Tequila never writes; keep tequila.exe and its mods in a \
+                     folder of their own",
+                    folder.display(),
+                    game.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where `path` really is: the longest part of it that exists, with links and
+/// junctions followed, then the rest of it as written.
+fn resolved(path: &Path) -> io::Result<PathBuf> {
+    let path = std::path::absolute(path)?;
+    let mut rest = Vec::new();
+    let mut existing = path.as_path();
+    loop {
+        match fs::canonicalize(existing) {
+            Ok(real) => return Ok(rest.iter().rev().fold(real, |real, part| real.join(part))),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match (existing.parent(), existing.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        rest.push(name.to_owned());
+                        existing = parent;
+                    }
+                    _ => return Ok(path.clone()),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Refuses to write a file through a link or junction, which could lead
+/// anywhere, the game folder included.
+fn check_not_link(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(fail(
+            ErrorKind::PermissionDenied,
+            format!(
+                "{} is a link or junction; Tequila does not write through links",
+                path.display()
+            ),
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +302,7 @@ pub fn add(dir: &Path, source: &Path, overwrite: bool) -> io::Result<PathBuf> {
     // leaves the installed mod as it was.
     let part = dir.join(format!("{name}.part"));
     let target = dir.join(name);
+    check_not_link(&part)?;
     let copied = fs::copy(source, &part)
         .and_then(|_| {
             existing
@@ -336,6 +382,7 @@ pub fn set_position(dir: &Path, name: &str, position: usize) -> io::Result<()> {
     }
     lines.extend(names.iter().map(String::as_str));
     let part = dir.join(format!("{ORDER_FILE}.part"));
+    check_not_link(&part)?;
     fs::write(&part, lines.join("\r\n") + "\r\n")?;
     fs::rename(&part, dir.join(ORDER_FILE))
 }
@@ -346,6 +393,7 @@ pub fn set_all_off(dir: &Path, off: bool) -> io::Result<()> {
     let marker = dir.join(OFF_MARKER);
     if off {
         fs::create_dir_all(dir)?;
+        check_not_link(&marker)?;
         fs::write(marker, OFF_TEXT)
     } else {
         match fs::remove_file(marker) {
@@ -378,11 +426,11 @@ fn same_name(a: &str, b: &str) -> bool {
 }
 
 /// Every operation takes a bare `.dll` or `.asi` file name, so that none can
-/// reach outside the mods folder.
+/// reach outside the mods folder, and not one Windows takes for a device.
 fn check_name(name: &str) -> io::Result<()> {
     let path = Path::new(name);
     let bare = !name.contains(['/', '\\', ':']) && path.file_name() == Some(OsStr::new(name));
-    if bare && mod_kind(path).is_some() {
+    if bare && mod_kind(path).is_some() && !windows_reserved(name) {
         Ok(())
     } else {
         Err(fail(
@@ -390,6 +438,35 @@ fn check_name(name: &str) -> io::Result<()> {
             format!("{name} is not a mod file name (a .dll or .asi file, without folders)"),
         ))
     }
+}
+
+/// A name Windows does not treat as an ordinary file name: a device (`CON`,
+/// `NUL`, `COM1`, `LPT²` and so on, in any case, whatever follows the first
+/// dot) or one ending in a dot or a space.
+fn windows_reserved(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|digit| {
+            let mut chars = digit.chars();
+            matches!(
+                (chars.next(), chars.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
+    };
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT")
 }
 
 /// The mod file of `folder` called `name`, in any case.

@@ -28,6 +28,11 @@ The engine also loads mods from the folder named by `LARP_MODS_DIR`, if set, bef
 Tequila never writes into the game folder. If `tequila.exe` sits inside the game folder (the
 one with `game_scarlett_master.exe`, or a folder under it), the command line and the launcher
 can list the mods but refuse to change them. Move `tequila.exe` into a folder of its own.
+The same refusal applies when `mods`, `mods\disabled` or `mods\removed` is a link or junction
+that leads into the game folder, and Tequila never writes a file through a link. These checks run
+when a change starts; a link created while it runs is not seen. Mod file names that Windows
+reserves for devices (`CON`, `NUL`, `COM1`, `LPT1` and so on) or that end in a dot or a space
+are refused.
 
 ## Turning mods off
 
