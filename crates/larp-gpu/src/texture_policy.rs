@@ -5,6 +5,7 @@
 //! |----------------------|-----------------------------------------------------------|
 //! | unset, `off`, `0`, empty | Unchanged behaviour (the kept-mip cache stays at its fixed 128–512 MiB cap). |
 //! | `vram`, `1`          | Size the kept-mip cache from the card's budget: it grows into memory the card has spare after explicit headroom for the driver, ray-tracing structures and the swap chain, up to [`kept_ceiling`]; when needed, the store shrinks it by evicting the oldest kept textures first. |
+//! | `full`, `2`          | `vram`, plus the existing adaptive title upgrade allowance. When title frames are slower than their target and memory pressure is absent, near/visible mip requests can be admitted sooner. |
 //!
 //! Any other value is read as `off`, with a warning. `LARP_KEPT_MIPS_MB` and
 //! `LARP_KEPT_MIPS_AUTO_GB` still win over the policy for the kept cap.
@@ -20,6 +21,7 @@ use std::sync::OnceLock;
 pub enum Policy {
     Off,
     Vram,
+    Full,
 }
 
 impl Policy {
@@ -27,6 +29,7 @@ impl Policy {
         match self {
             Self::Off => "off",
             Self::Vram => "vram",
+            Self::Full => "full",
         }
     }
 }
@@ -42,6 +45,8 @@ fn parse(value: Option<&str>) -> Option<Policy> {
         Some(Policy::Off)
     } else if v == "1" || v.eq_ignore_ascii_case("vram") {
         Some(Policy::Vram)
+    } else if v == "2" || v.eq_ignore_ascii_case("full") {
+        Some(Policy::Full)
     } else {
         None
     }
@@ -53,7 +58,7 @@ pub fn policy() -> Policy {
     *POLICY.get_or_init(|| {
         let raw = std::env::var("LARP_TEXTURE_POLICY").ok();
         let policy = parse(raw.as_deref()).unwrap_or_else(|| {
-            tracing::warn!("LARP_TEXTURE_POLICY: {raw:?} is none of off, vram; read as off");
+            tracing::warn!("LARP_TEXTURE_POLICY: {raw:?} is none of off, vram, full; read as off");
             Policy::Off
         });
         if policy != Policy::Off {
@@ -65,7 +70,12 @@ pub fn policy() -> Policy {
 
 /// Whether the kept-mip cache follows the card's budget.
 pub fn vram() -> bool {
-    policy() == Policy::Vram
+    matches!(policy(), Policy::Vram | Policy::Full)
+}
+
+/// Whether to enable the existing title-side adaptive per-frame allowance.
+pub fn relax() -> bool {
+    policy() == Policy::Full
 }
 
 /// Card memory left untouched for the driver, ray-tracing acceleration
@@ -98,7 +108,10 @@ mod tests {
         for vram in ["1", "vram", "VRAM", "vram "] {
             assert_eq!(parse(Some(vram)), Some(Policy::Vram), "{vram:?}");
         }
-        for bad in ["yes", "on", "2", "full", "3", "max"] {
+        for full in ["2", "full", "Full", " full"] {
+            assert_eq!(parse(Some(full)), Some(Policy::Full), "{full:?}");
+        }
+        for bad in ["yes", "on", "3", "max"] {
             assert_eq!(parse(Some(bad)), None, "{bad:?}");
         }
     }
