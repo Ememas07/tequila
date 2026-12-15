@@ -232,9 +232,10 @@ impl Look {
 }
 
 /// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the VODKA launcher's CSS
-/// design tokens (`launcher/src/theme.css`), defaulting to **Ember** (dark
-/// volcanic charcoal & orange) and overridable via `LARP_OVERLAY_THEME`.
+/// menu, and pipeline compilation banner). Mirrors the Tequila launcher's CSS
+/// design tokens (`launcher/src/theme.css`), defaulting to **Sunset** (deep
+/// navy & neon pink, the launcher's default theme) and overridable via
+/// `LARP_OVERLAY_THEME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OverlayPalette {
     bg: [u8; 3],
@@ -268,6 +269,23 @@ fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
 }
 
 impl OverlayPalette {
+    /// The Tequila launcher's default theme ("sunset").
+    const SUNSET: Self = Self {
+        bg: [0x07, 0x14, 0x2b],
+        bg_elevated: [0x0b, 0x1d, 0x3d],
+        surface: [0x11, 0x29, 0x54],
+        surface_hover: [0x17, 0x37, 0x6e],
+        border: [0x1e, 0x3e, 0x78],
+        border_strong: [0x39, 0x68, 0xb8],
+        fg: [0xf3, 0xf7, 0xff],
+        fg_muted: [0xa9, 0xc2, 0xe8],
+        fg_subtle: [0x6d, 0x8c, 0xc0],
+        accent: [0xff, 0x74, 0xbe],
+        ok: [0x5e, 0xea, 0xd4],
+        warn: [0xfb, 0xbf, 0x24],
+        danger: [0xfb, 0x71, 0x85],
+    };
+
     const EMBER: Self = Self {
         bg: [0x0c, 0x0b, 0x0a],
         bg_elevated: [0x14, 0x12, 0x10],
@@ -366,6 +384,7 @@ impl OverlayPalette {
 
     fn from_preset(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
+            "sunset" | "tequila" => Some(Self::SUNSET),
             "ember" => Some(Self::EMBER),
             "obsidian" => Some(Self::OBSIDIAN),
             "paper" => Some(Self::PAPER),
@@ -377,7 +396,7 @@ impl OverlayPalette {
     }
 
     fn parse(spec: &str) -> Self {
-        let mut p = Self::EMBER;
+        let mut p = Self::SUNSET;
         for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((key, val)) = part.split_once('=') {
                 if key.eq_ignore_ascii_case("preset") {
@@ -426,7 +445,7 @@ fn palette() -> &'static OverlayPalette {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::EMBER)
+            .unwrap_or(OverlayPalette::SUNSET)
     })
 }
 
@@ -1151,7 +1170,9 @@ mod theme_tests {
         assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
         assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
         assert_eq!(OverlayPalette::parse("ink"), OverlayPalette::INK);
-        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::EMBER);
+        assert_eq!(OverlayPalette::parse("sunset"), OverlayPalette::SUNSET);
+        assert_eq!(OverlayPalette::parse("tequila"), OverlayPalette::SUNSET);
+        assert_eq!(OverlayPalette::parse("unknown"), OverlayPalette::SUNSET);
 
         let custom = OverlayPalette::parse("obsidian;accent=#ff5500;bg=#101010;ok=#00ff88");
         assert_eq!(custom.bg, [0x10, 0x10, 0x10]);
