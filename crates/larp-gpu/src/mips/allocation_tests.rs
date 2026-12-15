@@ -80,6 +80,7 @@ fn fresh(r: &mut Record, new: (u32, u32)) -> Arc<Hosted> {
         found: false,
         found_hashes: None,
         hashes: Hashes::new(),
+        at: None,
     });
     r.next_change += 1;
     r.target = first;

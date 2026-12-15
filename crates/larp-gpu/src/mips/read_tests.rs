@@ -20,6 +20,7 @@ fn open_volume() -> u64 {
         found: false,
         found_hashes: None,
         hashes: Hashes::new(),
+        at: None,
     };
     let r = Record {
         range: Range {
