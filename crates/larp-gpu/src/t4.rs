@@ -196,6 +196,12 @@ pub(crate) struct Queue {
     pub(crate) fence: ID3D12Fence,
 }
 
+// Both timelines advance monotonically. Never treat D3D12's removed-device
+// sentinel as successful completion and never wait on the CPU.
+fn needs_wait(completed: u64, ready: u64) -> bool {
+    completed == u64::MAX || completed < ready
+}
+
 impl Queue {
     pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         // SAFETY: ordinary D3D12 queue and fence creation.
@@ -230,13 +236,18 @@ impl Queue {
     ) -> windows::core::Result<()> {
         // SAFETY: as the caller promises.
         unsafe {
-            self.queue.Wait(fence, ready)?;
+            if needs_wait(fence.GetCompletedValue(), ready) {
+                self.queue.Wait(fence, ready)?;
+            }
             self.queue.ExecuteCommandLists(&[Some(compute.clone())]);
             self.queue.Signal(&self.fence, ready)?;
             if !beside.is_empty() {
                 direct.ExecuteCommandLists(beside);
             }
-            direct.Wait(&self.fence, ready)
+            if needs_wait(self.fence.GetCompletedValue(), ready) {
+                direct.Wait(&self.fence, ready)?;
+            }
+            Ok(())
         }
     }
 }
@@ -553,6 +564,16 @@ mod tests {
             Some(Join::SharedResource)
         );
         assert_eq!(first_join(false, false, false, false), None);
+    }
+
+    #[test]
+    fn only_completed_dependencies_can_skip_a_queue_wait() {
+        for ready in 1..=128 {
+            assert!(needs_wait(ready - 1, ready));
+            assert!(!needs_wait(ready, ready));
+            assert!(!needs_wait(ready + 1, ready));
+            assert!(needs_wait(u64::MAX, ready));
+        }
     }
 
     #[test]

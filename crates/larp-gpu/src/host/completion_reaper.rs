@@ -151,9 +151,12 @@ impl Reaper {
     #[inline(never)]
     pub(super) fn defer(&self, at: u64, bytes: usize, item: Payload) {
         let mut pending = self.lock();
+        let idle = !pending.ready() && !pending.dropping;
         if pending.defer(at, bytes, item) {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            if idle {
+                self.changed.notify_all();
+            }
         }
     }
 
@@ -161,10 +164,19 @@ impl Reaper {
     #[inline(never)]
     pub(super) fn complete(&self, at: u64) {
         let mut pending = self.lock();
+        if at <= pending.finished {
+            return;
+        }
+        // The worker rechecks ready work under this lock after every
+        // batch. A burst of completions only needs one wakeup. Pressure
+        // and flush waiters are notified by the worker on the way down.
+        let idle = !pending.ready() && !pending.dropping;
         pending.complete(at);
         if pending.ready() {
             self.pressure.store(pending.under_pressure(), Ordering::Relaxed);
-            self.changed.notify_all();
+            if idle {
+                self.changed.notify_all();
+            }
         }
     }
 

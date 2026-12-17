@@ -7,7 +7,7 @@
 
 use larp_shader::HwStage;
 use larp_shader::emit::{
-    HostShader, PROMOTED_CBV_BASE, ROOT_CBV_SPACE, ROOT_SIGNATURE_DWORDS, SAMPLER_SPACE,
+    HostShader, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE, PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, ROOT_SIGNATURE_DWORDS, SAMPLER_SPACE,
     SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, StaticSampler,
     USER_DATA_SPACE, sites,
 };
@@ -149,6 +149,33 @@ pub(super) struct MappedStage {
     pub(super) root_srvs: Vec<(u8, u32)>,
     pub(super) root_uavs: Vec<(u8, u32)>,
     pub(super) promoted_cbvs: Vec<(u8, u32, u32)>,
+    promoted_srvs: Vec<(u8, u8, u32, u32, u32)>,
+    // The host builds the table plans in shader order. Only their root
+    // indices change, never the entries, bounds, shifts or sampler offsets.
+    tables: u32,
+    own: usize,
+    bundle: Option<u8>,
+    samplers: usize,
+}
+
+impl MappedStage {
+    /// Compare with the host's already built binding plan before replacing
+    /// any parameter indices. Reject new binding kinds until mapped here.
+    fn matches(&self, s: &Stage) -> bool {
+        let slots = |a: &[(u8, u32)], b: &[(u8, u32)]| a.iter().map(|v| v.0).eq(b.iter().map(|v| v.0));
+        s.root_cbvs.is_empty()
+            && self.promoted_srvs.iter().map(|v| (v.0, v.1, v.2, v.3))
+                .eq(s.promoted_srvs.iter().map(|v| (v.0, v.1, v.2, v.3)))
+            && s.promoted_table_srvs.len() == self.own
+            && s.promoted_bundle.as_ref().map(|b| b.count) == self.bundle
+            && s.promoted_samplers.len() == self.samplers
+            && s.promoted_table_uavs.is_empty()
+            && s.promoted_uav_bundle.is_none()
+            && s.user_data.is_none_or(|(_, words)| self.user_data.is_some_and(|(_, n)| n >= words))
+            && slots(&self.root_srvs, &s.root_srvs)
+            && slots(&self.root_uavs, &s.root_uavs)
+            && self.promoted_cbvs.iter().map(|v| (v.0, v.1)).eq(s.promoted_cbvs.iter().map(|v| (v.0, v.1)))
+    }
 }
 
 /// Keep each range at a stable address while D3D12 borrows the parameter array.
@@ -196,14 +223,18 @@ impl Layout {
     }
 
     pub(super) fn tables(&mut self, visibility: D3D12_SHADER_VISIBILITY) -> u32 {
-        self.ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+        self.table(visibility, D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: 1,
             BaseShaderRegister: u32::from(SLOT_TABLES),
             RegisterSpace: ROOT_CBV_SPACE,
             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
             OffsetInDescriptorsFromTableStart: 0,
-        }));
+        })
+    }
+
+    fn table(&mut self, visibility: D3D12_SHADER_VISIBILITY, range: D3D12_DESCRIPTOR_RANGE1) -> u32 {
+        self.ranges.push(Box::new(range));
         let table = D3D12_ROOT_DESCRIPTOR_TABLE1 {
             NumDescriptorRanges: 1,
             pDescriptorRanges: &**self.ranges.last().unwrap(),
@@ -255,19 +286,6 @@ impl Layout {
         self.descriptor(visibility, D3D12_ROOT_PARAMETER_TYPE_SRV, reg, flags)
     }
 
-    pub(super) fn promos(&mut self, visibility: D3D12_SHADER_VISIBILITY, cap: u8) -> (u32, u8) {
-        let first = self.params.len() as u32;
-        for n in 0..cap {
-            self.descriptor(
-                visibility,
-                D3D12_ROOT_PARAMETER_TYPE_CBV,
-                PROMOTED_CBV_BASE + n,
-                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
-            );
-        }
-        (first, cap)
-    }
-
     /// Position is the shader register. Preserve visibility and filtering.
     fn samplers(
         &mut self,
@@ -309,23 +327,24 @@ impl Layout {
         t: &HostShader,
         visibility: D3D12_SHADER_VISIBILITY,
         constants: (u32, u32),
-        promos: (u32, u8),
+        promo_cap: u8,
         srvs: &[(u8, u32)],
         uavs: &[(u8, u32)],
+        graphics_stores: Option<bool>,
     ) -> Result<(), Refusal> {
-        if !t.promoted_srvs.is_empty()
-            || !t.promoted_table_srvs.is_empty()
-            || !t.promoted_samplers.is_empty()
-            || !t.promoted_table_uavs.is_empty()
-            || t.promoted_bundle != 0
+        if !t.promoted_table_uavs.is_empty()
+            || (graphics_stores.is_none() && (!t.promoted_srvs.is_empty()
+                || !t.promoted_table_srvs.is_empty() || !t.promoted_samplers.is_empty() || t.promoted_bundle != 0))
         {
             return Err(Refusal::Promotions);
         }
         if t.user_data.iter().any(|u| u.index >= constants.1) {
             return Err(Refusal::UserData);
         }
-        let dwords = t.user_data_dwords();
-        let user_data = (dwords != 0).then_some((constants.0, dwords));
+        // draw fills a zeroed slice of precisely this length, then patches
+        // the live words. Even an empty stage must clear the previous PSO's
+        // constants when the root signature stays bound.
+        let user_data = (constants.1 != 0).then_some(constants);
         let map = |slots: &[u8], available: &[(u8, u32)], err| {
             let mut result = Vec::with_capacity(slots.len());
             for &slot in slots {
@@ -337,23 +356,95 @@ impl Layout {
             }
             Ok(result)
         };
-        let root_srvs = map(&t.root_srvs, srvs, Refusal::RootSrv)?;
+        let mut root_srvs = map(&t.root_srvs, srvs, Refusal::RootSrv)?;
+        let mut promoted_srvs = Vec::with_capacity(t.promoted_srvs.len());
+        root_srvs.retain(|&(reg, param)| {
+            if (PROMOTED_SRV_BASE..sites::SLOT_RTAS).contains(&reg)
+                && let Some(&(_, slot, entry, bytes)) = t.promoted_srvs.iter().find(|v| v.0 == reg)
+            {
+                promoted_srvs.push((reg - PROMOTED_SRV_BASE, slot, entry, bytes, param));
+                return false;
+            }
+            true
+        });
+        if promoted_srvs.len() != t.promoted_srvs.len() {
+            return Err(Refusal::Promotions);
+        }
         let root_uavs = map(&t.root_uavs, uavs, Refusal::RootUav)?;
-        if t.root_cbvs.len() != t.promoted_cbvs.len() || t.root_cbvs.len() > usize::from(promos.1) {
+        if t.root_cbvs.len() != t.promoted_cbvs.len() || t.root_cbvs.len() > usize::from(promo_cap) {
             return Err(Refusal::RootCbv);
         }
-        let mut promoted_cbvs = Vec::with_capacity(t.root_cbvs.len());
-        for (i, &reg) in t.root_cbvs.iter().enumerate() {
+        // There is no draw-side binding for an unused CBV. Specialize the
+        // suffix by register mask, never by table slot or entry. Sparse and
+        // reordered declarations still bind the exact b-register in DXIL.
+        let mut mask = 0u8;
+        for &reg in &t.root_cbvs {
             let idx = reg.checked_sub(PROMOTED_CBV_BASE).ok_or(Refusal::RootCbv)?;
-            if idx >= promos.1 || t.root_cbvs[..i].contains(&reg) {
+            if idx >= promo_cap || mask & (1 << idx) != 0 {
                 return Err(Refusal::RootCbv);
             }
+            mask |= 1 << idx;
+        }
+        let base = self.params.len() as u32;
+        for idx in 0..promo_cap {
+            if mask & (1 << idx) != 0 {
+                self.descriptor(
+                    visibility,
+                    D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    PROMOTED_CBV_BASE + idx,
+                    D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                );
+            }
+        }
+        let mut promoted_cbvs = Vec::with_capacity(t.root_cbvs.len());
+        for &reg in &t.root_cbvs {
+            let lower = (1u8 << (reg - PROMOTED_CBV_BASE)) - 1;
             let &(_, slot, entry) = t
                 .promoted_cbvs
                 .iter()
                 .find(|p| p.0 == reg)
                 .ok_or(Refusal::RootCbv)?;
-            promoted_cbvs.push((slot, entry, promos.0 + u32::from(idx)));
+            promoted_cbvs.push((slot, entry, base + (mask & lower).count_ones()));
+        }
+        let tables = self.params.len() as u32;
+        let (own, bundled) = t.table_srv_split();
+        let bundle = t.bundle_range();
+        if bundled.len() != usize::from(t.promoted_bundle) || !bundled.is_empty() && bundle.is_none() {
+            return Err(Refusal::Promotions);
+        }
+        if let Some(stores) = graphics_stores {
+            // Preserve the host's separate ranges and its final contiguous
+            // bundle, including static buffer bounds checks.
+            for (i, &(reg, _, _, _)) in t.promoted_table_srvs.iter().enumerate() {
+                if i > 0 && t.promoted_table_srvs[i - 1].0 >= reg {
+                    return Err(Refusal::Promotions);
+                }
+            }
+            let mut range = |kind, reg: u8, count: u8, flags| {
+                self.table(visibility, D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: kind,
+                    BaseShaderRegister: reg.into(),
+                    RegisterSpace: PROMOTED_TABLE_SRV_SPACE,
+                    NumDescriptors: count.into(),
+                    Flags: flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                });
+            };
+            for &(reg, _, _, shape) in own {
+                range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, 1, super::host::table_srv_range_flags([shape], stores));
+            }
+            if let Some((reg, count)) = bundle {
+                range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, count,
+                    super::host::table_srv_range_flags(bundled.iter().map(|v| v.3), stores));
+            }
+            let mut end = 0;
+            for &(reg, _, _, count) in &t.promoted_samplers {
+                if count == 0 || u32::from(reg) < end {
+                    return Err(Refusal::Promotions);
+                }
+                end = u32::from(reg) + u32::from(count);
+                range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, count, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+            }
         }
         self.samplers(visibility, &t.static_samplers)?;
         if root_param_dwords(&self.params) > ROOT_SIGNATURE_DWORDS {
@@ -364,6 +455,11 @@ impl Layout {
             root_srvs,
             root_uavs,
             promoted_cbvs,
+            promoted_srvs,
+            tables,
+            own: own.len(),
+            bundle: bundle.map(|v| v.1),
+            samplers: t.promoted_samplers.len(),
         });
         Ok(())
     }
@@ -375,7 +471,7 @@ impl Layout {
         bound: &mut [Stage],
         create: impl FnOnce(&[D3D12_ROOT_PARAMETER1], &[D3D12_STATIC_SAMPLER_DESC]) -> Option<T>,
     ) -> Option<T> {
-        if bound.len() != self.stages.len() {
+        if bound.len() != self.stages.len() || !bound.iter().zip(&self.stages).all(|(s, m)| m.matches(s)) {
             return None;
         }
         let root = create(&self.params, &self.samplers)?;
@@ -383,9 +479,7 @@ impl Layout {
         Some(root)
     }
 
-    /// Moves each stage's bindings to their places in this layout. Only
-    /// those this layout maps: a stage it accepted binds nothing else
-    /// (no title root CBV, no promoted views but constant buffers).
+    /// Move only after validating every stage, preserving the host's table plans.
     fn commit(self, bound: &mut [Stage]) {
         for (stage, mapping) in bound.iter_mut().zip(self.stages) {
             debug_assert!(stage.root_cbvs.is_empty());
@@ -393,7 +487,115 @@ impl Layout {
             stage.root_srvs = mapping.root_srvs;
             stage.root_uavs = mapping.root_uavs;
             stage.promoted_cbvs = mapping.promoted_cbvs;
+            stage.promoted_srvs = mapping.promoted_srvs;
+            let mut next = mapping.tables;
+            for view in &mut stage.promoted_table_srvs {
+                view.4 = next;
+                next += 1;
+            }
+            if let Some(bundle) = &mut stage.promoted_bundle {
+                bundle.param = next;
+                next += 1;
+            }
+            for sampler in &mut stage.promoted_samplers {
+                sampler.3 = next;
+                next += 1;
+            }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn check_bindings(&self, shaders: &[&HostShader]) {
+        assert!(self.cost() <= ROOT_SIGNATURE_DWORDS);
+        assert_eq!(self.stages.len(), shaders.len());
+        let mut cbvs = 0;
+        for (stage, t) in self.stages.iter().zip(shaders) {
+            let vis = match t.stage {
+                HwStage::Vs => D3D12_SHADER_VISIBILITY_VERTEX,
+                HwStage::Ms => D3D12_SHADER_VISIBILITY_MESH,
+                HwStage::Ps => D3D12_SHADER_VISIBILITY_PIXEL,
+                HwStage::Cs => D3D12_SHADER_VISIBILITY_ALL,
+                _ => panic!("unexpected stage"),
+            };
+            if let Some((at, n)) = stage.user_data {
+                let param = self.params[at as usize];
+                assert_eq!(param.ShaderVisibility, vis);
+                assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+                // SAFETY: check each parameter's tag before reading its union.
+                let words = unsafe { param.Anonymous.Constants };
+                assert_eq!((words.ShaderRegister, words.RegisterSpace, words.Num32BitValues), (0, USER_DATA_SPACE, n));
+                assert!(n >= t.user_data_dwords());
+            } else {
+                assert!(t.user_data.is_empty());
+            }
+            let mut srvs = stage.root_srvs.clone();
+            for &(idx, slot, entry, size, at) in &stage.promoted_srvs {
+                let reg = PROMOTED_SRV_BASE + idx;
+                assert!(t.promoted_srvs.contains(&(reg, slot, entry, size)));
+                srvs.push((reg, at));
+            }
+            srvs.sort_by_key(|&(reg, _)| t.root_srvs.iter().position(|&r| r == reg));
+            for (slots, mapped, kind) in [
+                (&t.root_srvs, &srvs, D3D12_ROOT_PARAMETER_TYPE_SRV),
+                (&t.root_uavs, &stage.root_uavs, D3D12_ROOT_PARAMETER_TYPE_UAV),
+            ] {
+                assert_eq!(slots.len(), mapped.len());
+                for (&reg, &(slot, at)) in slots.iter().zip(mapped) {
+                    assert_eq!(slot, reg);
+                    let p = self.params[at as usize];
+                    if slot == SLOT_TABLES && kind == D3D12_ROOT_PARAMETER_TYPE_SRV {
+                        assert_eq!(p.ShaderVisibility, vis);
+                        assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+                        // SAFETY: the layout still owns this boxed range.
+                        let range = unsafe { *p.Anonymous.DescriptorTable.pDescriptorRanges };
+                        assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+                        assert_eq!((range.BaseShaderRegister, range.RegisterSpace, range.NumDescriptors), (reg.into(), ROOT_CBV_SPACE, 1));
+                    } else {
+                        assert_eq!(p.ParameterType, kind);
+                        assert_eq!(p.ShaderVisibility, if matches!(slot, SLOT_SHIFTS | SLOT_STRIDES) {
+                            D3D12_SHADER_VISIBILITY_ALL
+                        } else { vis });
+                        let desc = unsafe { p.Anonymous.Descriptor };
+                        assert_eq!((desc.ShaderRegister, desc.RegisterSpace), (reg.into(), ROOT_CBV_SPACE));
+                    }
+                }
+            }
+            let mut at = stage.tables as usize;
+            let mut check_range = |kind, reg: u8, count: u8| {
+                let p = self.params[at];
+                at += 1;
+                assert_eq!(p.ShaderVisibility, vis);
+                assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+                // SAFETY: the owning layout and boxed range are live.
+                let r = unsafe { *p.Anonymous.DescriptorTable.pDescriptorRanges };
+                assert_eq!(r.RangeType, kind);
+                assert_eq!(r.NumDescriptors, u32::from(count));
+                assert_eq!(r.RegisterSpace, PROMOTED_TABLE_SRV_SPACE);
+                assert_eq!(r.BaseShaderRegister, u32::from(reg));
+            };
+            for &(reg, ..) in t.table_srv_split().0 {
+                check_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, 1);
+            }
+            if let Some((reg, count)) = t.bundle_range() {
+                check_range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, reg, count);
+            }
+            for &(reg, _, _, count) in &t.promoted_samplers {
+                check_range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, reg, count);
+            }
+            assert_eq!(stage.promoted_cbvs.len(), t.root_cbvs.len());
+            for (&reg, &(slot, entry, at)) in t.root_cbvs.iter().zip(&stage.promoted_cbvs) {
+                let param = self.params[at as usize];
+                assert_eq!(param.ShaderVisibility, vis);
+                assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+                let desc = unsafe { param.Anonymous.Descriptor };
+                assert_eq!((desc.ShaderRegister, desc.RegisterSpace), (reg.into(), ROOT_CBV_SPACE));
+                assert!(t.promoted_cbvs.contains(&(reg, slot, entry)));
+                cbvs += 1;
+            }
+        }
+        assert_eq!(cbvs, self.params.iter().filter(|p| p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV).count());
+        assert_eq!(self.stages.iter().filter(|s| s.user_data.is_some()).count(),
+            self.params.iter().filter(|p| p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS).count());
     }
 
     #[cfg(test)]
@@ -465,9 +667,15 @@ fn map_compute_stage(t: &HostShader) -> Result<(CsCanonKind, Layout), Refusal> {
             srvs.push((reg, layout.srv(vis, reg, true)));
         }
     }
-    let promo = layout.promos(vis, cap);
-    layout.map_stage(t, vis, constants, promo, &srvs, &uavs)?;
+    layout.map_stage(t, vis, constants, cap, &srvs, &uavs, None)?;
     Ok((kind, layout))
+}
+
+#[cfg(test)]
+pub(super) fn check_compute(t: &HostShader) -> Option<Layout> {
+    let (_, layout) = map_compute_stage(t).ok()?;
+    layout.check_bindings(&[t]);
+    Some(layout)
 }
 
 /// Call before the ordinary root is created, passing a closure over the
@@ -550,21 +758,23 @@ mod tests {
         let empty = shader(HwStage::Cs, 0);
         let (kind, standard) = map_compute_stage(&empty).unwrap();
         assert_eq!(kind, CsCanonKind::Standard);
-        assert_eq!(standard.cost(), 41);
-        assert_eq!(standard.stages[0].user_data, None);
+        assert_eq!(standard.cost(), 25);
+        assert_eq!(standard.stages[0].user_data, Some((0, 20)));
         let mut t = shader(HwStage::Cs, 19);
         t.root_srvs = vec![SLOT_STRIDES, SLOT_TABLES, SLOT_SHIFTS];
         t.root_cbvs = vec![135, 128];
         t.promoted_cbvs = vec![(128, 0, 5), (135, 2, 65539)];
         let (_, mapped) = map_compute_stage(&t).unwrap();
-        assert_eq!(standard.serialize(), mapped.serialize());
+        assert_ne!(standard.serialize(), mapped.serialize());
+        t.root_cbvs.reverse();
+        assert_eq!(map_compute_stage(&t).unwrap().1.serialize(), mapped.serialize());
         let stage = &mapped.stages[0];
         assert_eq!(stage.user_data, Some((0, 20)));
         assert_eq!(
             stage.root_srvs,
             [(SLOT_STRIDES, 3), (SLOT_TABLES, 1), (SLOT_SHIFTS, 2)]
         );
-        assert_eq!(stage.promoted_cbvs, [(2, 65539, 11), (0, 5, 4)]);
+        assert_eq!(stage.promoted_cbvs, [(2, 65539, 5), (0, 5, 4)]);
         assert_eq!(mapped.ranges.len(), 1);
         assert_eq!(mapped.ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
         for &(_, _, i) in &stage.promoted_cbvs {
@@ -572,11 +782,34 @@ mod tests {
             assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
             let d = unsafe { p.Anonymous.Descriptor };
             assert_eq!(d.RegisterSpace, ROOT_CBV_SPACE);
-            assert_eq!(d.ShaderRegister, 128 + i - 4);
+            assert_eq!(d.ShaderRegister, if i == 4 { 128 } else { 135 });
             assert_eq!(
                 d.Flags,
                 D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
             );
+        }
+    }
+
+    #[test]
+    fn every_compute_promotion_mask_has_exact_bindings_and_full_constants() {
+        for (words, cap, limit) in [(0, 8, 20), (20, 8, 20), (21, 6, 28), (28, 6, 28)] {
+            for mask in 0..1u32 << cap {
+                let mut t = shader(HwStage::Cs, words);
+                t.root_srvs = vec![SLOT_STRIDES, SLOT_SHIFTS, SLOT_TABLES];
+                if words > 20 {
+                    t.root_srvs.push(SLOT_MEMORY);
+                    t.root_uavs.push(SLOT_FAULTS);
+                    t.root_srvs.extend(sites::SLOT_RTAS..sites::SLOT_RTAS + sites::RTAS_VIEWS);
+                }
+                for i in (0..cap).rev().filter(|i| mask & (1 << i) != 0) {
+                    t.root_cbvs.push(PROMOTED_CBV_BASE + i);
+                    t.promoted_cbvs.push((PROMOTED_CBV_BASE + i, i, mask));
+                }
+                t.promoted_cbvs.reverse();
+                let layout = check_compute(&t).unwrap();
+                assert_eq!(layout.stages[0].user_data, Some((0, limit)));
+                assert!(!layout.serialize().is_empty());
+            }
         }
     }
 
@@ -589,7 +822,7 @@ mod tests {
         t.root_uavs.push(SLOT_FAULTS);
         let (kind, root) = map_compute_stage(&t).unwrap();
         assert_eq!(kind, CsCanonKind::ExtendedRt);
-        assert_eq!(root.cost(), 57);
+        assert_eq!(root.cost(), 45);
         let stage = &root.stages[0];
         assert_eq!(stage.root_uavs, [(SLOT_FAULTS, 5)]);
         for &(slot, i) in &stage.root_srvs {

@@ -65,8 +65,8 @@ use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
-/// Most queue calls taken and finished together ([`take_group`]).
-const CALL_GROUP_MOST: usize = 16;
+/// Drain the available burst in one lock acquisition. Never wait to fill it.
+const CALL_GROUP_MOST: usize = MOST_QUEUED;
 
 /// Whether a switch value turns a default-on feature off (`0`, `off`,
 /// `false`, `no`; any case, surrounding blanks ignored).
@@ -115,13 +115,29 @@ fn enabled(name: &str) -> bool {
     default_on(std::env::var(name).ok().as_deref())
 }
 
-/// `LARP_SUBMIT_AHEAD_SEND_AS_PREPARED`: on by default (`0|off|false|no`
-/// turns it off): each prepared list of a submission is sent while the rest
-/// are still being prepared (`crate::host::sendprep`). Read once.
+/// Keep the first call and its immediate successor eligible for early sends.
+/// With two title submissions already outstanding, avoid splitting another
+/// call into multiple flights (and more helper/epilogue passes). Queue waits
+/// and signals alone never imply that there is work to overlap preparation.
+/// An explicit send-as-prepared setting takes precedence over this hint.
 pub(crate) fn send_as_prepared() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| enabled("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED"))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED").ok().map(|s| !opted_out(&s))
+    });
+    let early = allow_split(asked, crate::perf_flags::wddm_batch(), OUTSTANDING.load(Relaxed));
+    if !early && asked.is_none() {
+        add(WHOLE, 1);
+    }
+    early
 }
+
+fn allow_split(asked: Option<bool>, batch: bool, outstanding: u64) -> bool {
+    asked.unwrap_or(!batch || outstanding < 2)
+}
+
+/// Scheduling hint only. Never used for ordering or drain completion.
+static OUTSTANDING: AtomicU64 = AtomicU64::new(0);
 
 /// A call queued for `larp-submit-ahead`.
 enum Work {
@@ -137,7 +153,7 @@ struct Line {
     pushed: u64,
     done: u64,
     blocked_producers: usize,
-    next_drain: Option<u64>,
+    drains: VecDeque<u64>,
 }
 
 impl Line {
@@ -147,22 +163,36 @@ impl Line {
             pushed: 0,
             done: 0,
             blocked_producers: 0,
-            next_drain: None,
+            drains: VecDeque::new(),
         }
     }
 
     fn register_drain(&mut self, target: u64) {
-        self.next_drain = Some(self.next_drain.map_or(target, |next| next.min(target)));
+        // Targets are snapshots of pushed under the line lock. Keep all
+        // distinct targets so a second waiter cannot miss its boundary
+        // while still waking up from the first broadcast.
+        if self.drains.back().is_none_or(|&last| last < target) {
+            self.drains.push_back(target);
+        }
     }
 
-    fn finish(&mut self) -> bool {
-        self.done += 1;
-        if self.next_drain == Some(self.done) {
-            // Later drains register again after the broadcast if still pending.
-            self.next_drain = None;
-            return true;
+    fn finish(&mut self, calls: usize) -> bool {
+        self.done += calls as u64;
+        let mut wake = false;
+        while self.drains.front().is_some_and(|&at| at <= self.done) {
+            self.drains.pop_front();
+            wake = true;
         }
-        false
+        wake
+    }
+
+    fn publish(&mut self, calls: usize) -> bool {
+        let wake = self.finish(calls);
+        DONE.store(self.done, SeqCst);
+        if wake {
+            DRAIN_AT.store(self.drains.front().copied().unwrap_or(0), SeqCst);
+        }
+        wake
     }
 }
 
@@ -176,7 +206,7 @@ static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
-/// Lock-free mirror of [`Line::next_drain`] (0: none; updated under
+/// Lock-free mirror of the first of [`Line::drains`] (0: none; updated under
 /// [`LINE`]): the worker looks at it between the calls of a group.
 static DRAIN_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -221,7 +251,8 @@ const DRAINS: usize = 11;
 const LATE: usize = DRAINS + 8;
 /// Queue calls run in a group behind another ([`take_group`]).
 const GROUPED: usize = LATE + 1;
-const N: usize = GROUPED + 1;
+const WHOLE: usize = GROUPED + 1;
+const N: usize = WHOLE + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -261,6 +292,9 @@ fn push(work: Work) {
         line.blocked_producers -= 1;
     }
     let idle = line.done == line.pushed;
+    if matches!(work, Work::Lists(_)) {
+        OUTSTANDING.fetch_add(1, Relaxed);
+    }
     let at = Instant::now();
     line.queue.push_back((work, at));
     line.pushed += 1;
@@ -307,9 +341,9 @@ fn wait_all(why: Drain) {
     if line.done >= target {
         return;
     }
+    line.register_drain(target);
+    DRAIN_AT.store(line.drains[0], SeqCst);
     while line.done < target {
-        line.register_drain(target);
-        DRAIN_AT.store(line.next_drain.unwrap_or(0), SeqCst);
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
@@ -380,18 +414,16 @@ fn worker() {
             }
         }
         let taken = group.len();
-        add(GROUPED, taken as u64 - 1);
+        let (mut delay_sum, mut delay_max, mut late, mut run_us) = (0, 0, 0, 0);
         // Calls of the group already finished (for a drain inside it).
         let mut finished = 0;
         for (ran, (work, at)) in (1..).zip(group.drain(..)) {
-            let delay = at.elapsed().as_micros() as u64;
-            add(RUNS, 1);
-            add(DELAY_US, delay);
-            STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
-            if delay > LATE_US {
-                add(LATE, 1);
-            }
             let began = Instant::now();
+            let delay = began.duration_since(at).as_micros() as u64;
+            delay_sum += delay;
+            delay_max = delay_max.max(delay);
+            late += u64::from(delay > LATE_US);
+            let lists = matches!(work, Work::Lists(_));
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
                 // Mirror the title-thread FFI boundary where unwinding is impossible.
                 tracing::error!(
@@ -399,21 +431,24 @@ fn worker() {
                 );
                 std::process::abort();
             }
-            add(RUN_US, began.elapsed().as_micros() as u64);
+            if lists {
+                OUTSTANDING.fetch_sub(1, Relaxed);
+            }
+            run_us += began.elapsed().as_micros() as u64;
             if finish_early(DRAIN_AT.load(SeqCst), base, ran as u64, ran < taken) {
                 finish(finished..ran);
                 finished = ran;
             }
         }
+        add(GROUPED, taken as u64 - 1);
+        add(RUNS, taken as u64);
+        add(DELAY_US, delay_sum);
+        STATS[DELAY_MOST_US].fetch_max(delay_max, Relaxed);
+        add(LATE, late);
+        add(RUN_US, run_us);
         // The rest under the lock the next take needs anyway.
         line = lock();
-        let mut wake_drains = false;
-        for _ in finished..taken {
-            wake_drains |= line.finish();
-        }
-        DONE.store(line.done, SeqCst);
-        DRAIN_AT.store(line.next_drain.unwrap_or(0), SeqCst);
-        if wake_drains {
+        if line.publish(taken - finished) {
             RAN.notify_all();
         }
     }
@@ -426,12 +461,7 @@ fn finish(calls: std::ops::Range<usize>) {
         return;
     }
     let mut line = lock();
-    let mut wake_drains = false;
-    for _ in calls {
-        wake_drains |= line.finish();
-    }
-    DONE.store(line.done, SeqCst);
-    DRAIN_AT.store(line.next_drain.unwrap_or(0), SeqCst);
+    let wake_drains = line.publish(calls.len());
     drop(line);
     if wake_drains {
         RAN.notify_all();
@@ -465,7 +495,8 @@ pub(crate) fn line(frames: f64) {
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
          enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.1} calls \
-         (signals, waits and title submissions) taken behind another without the line's lock (LARP_WDDM_BATCH)",
+         (signals, waits and title submissions) taken behind another without the line's lock, {:.1} multi-list \
+         calls kept whole under backlog (LARP_WDDM_BATCH)",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -486,6 +517,7 @@ pub(crate) fn line(frames: f64) {
         s[LATE],
         s[QUEUED_MOST],
         per(s[GROUPED]),
+        per(s[WHOLE]),
     );
 }
 
@@ -539,10 +571,10 @@ mod tests {
         let mut line = Line::new();
         line.pushed = 5;
         line.register_drain(2);
-        let woke = (0..3).fold(false, |woke, _| line.finish() | woke);
+        let woke = line.finish(3);
         assert!(woke);
         assert_eq!(line.done, 3);
-        assert_eq!(line.next_drain, None);
+        assert!(line.drains.is_empty());
     }
 
     #[test]
@@ -568,12 +600,15 @@ mod tests {
         }
     }
 
-    /// The process switch reads as the parser says for the environment the
-    /// tests run in (on when unset).
+    /// Only the default can adapt to a backlog of title submissions.
     #[test]
-    fn send_as_prepared_follows_its_variable() {
-        let asked = std::env::var("LARP_SUBMIT_AHEAD_SEND_AS_PREPARED").ok();
-        assert_eq!(super::send_as_prepared(), default_on(asked.as_deref()));
+    fn send_as_prepared_keeps_frame_start_and_explicit_overrides() {
+        for outstanding in 0..=64 {
+            assert_eq!(super::allow_split(None, true, outstanding), outstanding < 2);
+            assert!(super::allow_split(None, false, outstanding));
+            assert!(super::allow_split(Some(true), true, outstanding));
+            assert!(!super::allow_split(Some(false), false, outstanding));
+        }
     }
 
     #[test]
@@ -582,14 +617,15 @@ mod tests {
         line.pushed = 4;
         line.register_drain(2);
         line.register_drain(3);
-        assert!(!line.finish());
-        assert!(line.finish());
-        // A new drain can take the lock before the woken waiter registers again.
-        line.register_drain(4);
         line.register_drain(3);
-        assert!(line.finish());
+        assert!(!line.finish(1));
+        assert!(line.finish(1));
+        // The second waiter need not wake and register again.
         line.register_drain(4);
-        assert!(line.finish());
+        assert_eq!(line.drains, [3, 4]);
+        assert!(line.finish(1));
+        assert!(line.finish(1));
+        assert!(line.drains.is_empty());
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

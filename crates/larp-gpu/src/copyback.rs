@@ -281,13 +281,26 @@ pub(crate) fn mapped(
 
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // Readback runs are already sorted within each list. Keep their allocation
-    // and only sort when combining lists disturbed that order.
-    // readbacks::copies has already removed empty and clipped spans. Other
-    // callers (host queue touch tracking) retain isolated point markers.
-    if !ranges.is_sorted() {
-        ranges.sort_unstable();
+    // Each list is sorted. Collapse even repeated prefixes of later
+    // lists before sorting. A descending start can never be discarded:
+    // it might bridge a gap to an earlier interval. Preserve isolated
+    // point markers used by queue touch tracking.
+    let mut ordered = true;
+    ranges.dedup_by(|next, last| {
+        if next.0 < last.0 {
+            ordered = false;
+            return false;
+        }
+        if next.0 > last.1 {
+            return false;
+        }
+        last.1 = last.1.max(next.1);
+        true
+    });
+    if ordered {
+        return ranges;
     }
+    ranges.sort_unstable_by_key(|r| r.0);
     ranges.dedup_by(|next, last| {
         if next.0 > last.1 {
             return false;
@@ -329,12 +342,26 @@ pub(crate) fn behind<'a>(
     tail: &mut Option<SubmissionTail<'a>>,
 ) {
     let Some(&last) = runs.last() else { return };
-    // The textures read through a buffer that the runs' lists wrote.
-    let kept = buffers::written(runs);
+    // One list-lock pass for both kinds of work. A texture can be owed
+    // its first copy even on an otherwise empty submission. will_copy
+    // checks that debt too, including retries from a failed recording.
+    let mut textures = smallvec::SmallVec::new();
+    let mut writers = smallvec::SmallVec::<[&HostList; 8]>::new();
+    for &run in runs {
+        if run.copyback_candidates(&mut textures) {
+            writers.push(run);
+        }
+    }
+    let kept = if buffers::will_copy(&textures) { buffers::written(runs) } else { Vec::new() };
     // readbacks::copies groups all lists by live object generation and
     // clips before joined(). The same intervals drive GPU copies and CPU
     // landing, so neither side can overwrite a gap between writes.
-    let buffer_copies = readbacks::copies(host, runs, number);
+    // Diagnostics may have a pending verification without a writer.
+    let buffer_copies = if writers.is_empty() && !cfg!(feature = "diagnostics") {
+        Vec::new()
+    } else {
+        readbacks::copies(host, &writers, number)
+    };
     if kept.is_empty() && buffer_copies.is_empty() {
         return;
     }
@@ -528,6 +555,22 @@ mod tests {
         assert_eq!(merged.as_ptr(), storage);
         assert_eq!(merged, [(8, 15), (16, 28)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn joins_descending_bridges_without_losing_touch_markers_or_overflowing() {
+        let top = usize::MAX;
+        for ranges in [
+            vec![(0, 1), (8, 12), (6, 8), (1, 6)],
+            vec![(8, 12), (8, 10), (8, 9), (0, 8)],
+            vec![(1, 6), (0, 1), (2, 12), (11, 12)],
+        ] {
+            assert_eq!(joined(ranges), [(0, 12)]);
+        }
+        assert_eq!(
+            joined(vec![(top, top), (3, 3), (7, 9), (top - 2, top), (9, 9), (3, 3)]),
+            [(3, 3), (7, 9), (top - 2, top)]
+        );
     }
 
     #[test]
