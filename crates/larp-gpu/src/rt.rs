@@ -832,31 +832,8 @@ fn batch_opt() -> bool {
     *ON.get_or_init(|| crate::optimization("LARP_RT_BATCH_OPT"))
 }
 
-/// Evict one old key per miss at capacity. Clearing thousands of keys
-/// under the recording lock would produce another spike during streaming.
-const PREBUILD_KEPT_MOST: usize = 8192;
-
-#[derive(Default)]
-struct PrebuildKept {
-    sizes: HashMap<Arc<[u32]>, [u64; 3]>,
-    order: std::collections::VecDeque<Arc<[u32]>>,
-}
-
-impl PrebuildKept {
-    fn insert(&mut self, key: &[u32], sizes: [u64; 3]) {
-        // Another recorder may have answered the same query meanwhile.
-        if self.sizes.contains_key(key) {
-            return;
-        }
-        if self.order.len() == PREBUILD_KEPT_MOST {
-            let oldest = self.order.pop_front().unwrap();
-            self.sizes.remove(&oldest);
-        }
-        let key = Arc::<[u32]>::from(key);
-        self.order.push_back(key.clone());
-        self.sizes.insert(key, sizes);
-    }
-}
+mod opt;
+use opt::PrebuildKept;
 
 /// Read-mostly: every recorder takes the read lock for a hit, and the write
 /// lock only to insert a miss's answer (after asking the driver unlocked).
@@ -949,7 +926,7 @@ unsafe fn prebuild_info(
         unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
         info
     };
-    if !batch_opt() {
+    if !batch_opt() || !opt::memo() {
         return ask();
     }
     PREBUILD_KEY.with_borrow_mut(|key| {
@@ -957,7 +934,7 @@ unsafe fn prebuild_info(
         if !unsafe { prebuild_key(inputs, key) } {
             return ask();
         }
-        let kept = PREBUILD_KEPT.read().unwrap_or_else(|e| e.into_inner()).sizes.get(&key[..]).copied();
+        let kept = PREBUILD_KEPT.read().unwrap_or_else(|e| e.into_inner()).get(key);
         if let Some([result, scratch, update]) = kept {
             PREBUILD_HITS.fetch_add(1, Ordering::Relaxed);
             return D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
@@ -2342,6 +2319,7 @@ impl<T> LiveCache<T> {
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
 
+// VODKA v0.7.7 #2892 (658fe2e), GPL-3.0-or-later.
 /// A change of bottom levels can be followed by a long gap with no top-level
 /// builds. No list can reuse the old tables then, but the cache still holds
 /// their position ranges, slab leases and sparse spans. Retire them only if
@@ -2401,7 +2379,7 @@ fn live_with(
         let cap = m.as_ref().map_or(0, BTreeMap::len);
         let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
         let mut offsets: Vec<u32> = Vec::with_capacity(cap);
-        let mut seen_bufs: crate::host::FastSet<usize> = crate::host::FastSet::default();
+        let mut seen_bufs = opt::LiveBuffers::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
         let mut ranges: Vec<Arc<Range>> = Vec::with_capacity(cap);
         // Leases (prebuilt levels) and spans (reserved blocks) are each a
@@ -2427,7 +2405,7 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                if seen_bufs.insert(s.resource.as_raw() as usize) {
+                if seen_bufs.first(s.resource.as_raw() as usize) {
                     buffers.push(s.resource.clone());
                 }
                 if let Some(r) = &s.range {
@@ -3283,6 +3261,9 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
         discard(dest);
         None
     };
+    if let Some(placement) = opt::kept_place(dest, need, top) {
+        return Some(placement);
+    }
     match range_at(dest) {
         None | Some((_, 0, _)) => refuse(Some(C_UNPLACED)),
         // TLAS instance translation already maps every BLAS name to its host GPU address.
@@ -3678,6 +3659,7 @@ fn heap_counts() -> [u64; 7] {
 
 /// The pool's address ([`SLOT_POOL`]); `None` before [`Ready`] is made.
 pub(crate) fn pool() -> Option<u64> {
+    opt::pool_asked();
     Some(made()?.copies.gpu)
 }
 
@@ -3689,6 +3671,9 @@ pub(crate) fn counters() -> Option<u64> {
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    if opt::said_here(opt::SAID_BOUND, hash) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -3711,6 +3696,9 @@ pub(crate) fn walks_bound(hash: &str) {
 /// traced is not there.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
+    if !cfg!(feature = "diagnostics") && opt::said_here(opt::SAID_UNBUILT, hash) {
+        return run;
+    }
     if !run {
         dropped_unbuilt(hash, 0, "its walks of the console's structures, which nothing builds");
     } else {
@@ -4676,8 +4664,9 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
+    let window = opt::Window::<24>::new(at);
     let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
+        (window.word(at), window.word(at + 4), window.word(at + 8), window.word(at + 12), window.long(at + 16))
     else {
         return Err(Refusal::Unreadable);
     };
@@ -4716,8 +4705,9 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+    let window = opt::Window::<56>::new(g);
+    let r = |at: u64| window.word(at).ok_or(Refusal::Unreadable);
+    let r64 = |at: u64| window.long(at).ok_or(Refusal::Unreadable);
     if r(g)? != 0 {
         return Err(Refusal::Procedural);
     }
@@ -5857,6 +5847,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 job.array.clone()
             } else {
                 let (len, triangles) = copy_len(&job.geometries);
+                let triangles = opt::copied_triangles(triangles);
                 let own = previous.as_ref()
                     .filter(|s| !s.top && s.gpu == gpu)
                     .and_then(|s| s.range.clone())
@@ -6429,36 +6420,6 @@ mod prebuild_key_tests {
         if std::env::var_os("LARP_RT_PARALLEL").is_none() {
             assert!(super::parallel_builds());
         }
-    }
-
-    #[test]
-    fn prebuild_cache_hits_under_concurrent_read_locks() {
-        let cache = std::sync::RwLock::new(super::PrebuildKept::default());
-        cache.write().unwrap().insert(&[7, 8], [1, 2, 3]);
-        // Two readers at once: a hit never waits for another hit.
-        let a = cache.read().unwrap();
-        let b = cache.try_read().expect("a second reader while the first holds its lock");
-        assert_eq!(a.sizes.get(&[7, 8][..]), Some(&[1, 2, 3]));
-        assert_eq!(b.sizes.get(&[7, 8][..]), Some(&[1, 2, 3]));
-        assert!(cache.try_write().is_err());
-        drop((a, b));
-        cache.write().unwrap().insert(&[9], [4, 5, 6]);
-        assert_eq!(cache.read().unwrap().sizes.len(), 2);
-    }
-
-    #[test]
-    fn prebuild_cache_deduplicates_concurrent_misses_and_evicts_one_answer() {
-        let mut cache = super::PrebuildKept::default();
-        let cap = super::PREBUILD_KEPT_MOST as u32;
-        for n in 0..=cap {
-            cache.insert(&[n], [n as u64, 2, 3]);
-            cache.insert(&[n], [n as u64, 2, 3]);
-        }
-        assert_eq!(cache.order.len(), cap as usize);
-        assert_eq!(cache.sizes.len(), cap as usize);
-        assert!(!cache.sizes.contains_key(&[0][..]));
-        assert_eq!(cache.sizes[&[1][..]], [1, 2, 3]);
-        assert_eq!(cache.sizes[&[cap][..]], [cap as u64, 2, 3]);
     }
 
     #[test]
@@ -9934,6 +9895,21 @@ mod cpu_overhaul_tests {
         assert_eq!(*recording, 0);
         drop(recording);
         assert!(tables[0].upgrade().is_none());
+    }
+
+    #[test]
+    fn skipped_busy_sweep_retries_without_displacing_a_newer_table() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(3);
+        let mut writer = cache.write().unwrap();
+        writer.put(2, None, Arc::new(20));
+        assert!(super::take_stale_tables(&cache, 4, &previous).is_none());
+        writer.put(5, None, Arc::new(50));
+        drop(writer);
+        assert!(super::take_stale_tables(&cache, 5, &previous).is_none());
+        assert_eq!(cache.read().unwrap().get(5, 0).as_deref(), Some(&50));
+        assert!(super::take_stale_tables(&cache, 6, &previous).is_none());
+        assert!(super::take_stale_tables(&cache, 6, &previous).is_some());
     }
 
     #[test]

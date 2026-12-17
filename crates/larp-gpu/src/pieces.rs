@@ -71,13 +71,9 @@
 //!   with the system copy: every piece whose system range meets memory the
 //!   streaming allocator takes back, a block or a small page's slots
 //!   (`crate::pager`, [`released`]), whatever the memory was handed out
-//!   for. A released piece's space, and an own buffer's slots, are free
-//!   again once the host submissions started before the release have
-//!   finished. The title releases memory and waits for no GPU work, and
-//!   nothing of its ties a release to the lists that name the buffer:
-//!   a list it recorded before a release and sends after the rest reads
-//!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   for. Recorded descriptor tables can reach submission after release.
+//!   Keep units, sparse spans and dedicated slots for at least three recording
+//!   frames, then wait for the submissions seen at that boundary.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -189,6 +185,430 @@ static CLASSES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 pub fn classes(placed: usize, vertex: usize) {
     CLASSES[0].store(placed, Relaxed);
     CLASSES[1].store(vertex, Relaxed);
+    lod2::install(placed, vertex);
+}
+
+// VODKA v0.7.7 f87f5a6 (GPL-3.0-or-later), @0-afk620 #2700,
+// adapted from @sanleesam #3217. Opt-in only. The reserve assumes one
+// grower and no concurrent resets. Both callers ignore the return. A
+// refused append also skips the flag at +0x33 and work at +0x4f2ab60.
+mod lod2 {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    // apps/larp::pieces::install checks the complete retail BLAKE3 and
+    // the piece entry points before passing both vtables to classes().
+    const PLACED: usize = 0x61E_0350;
+    const VERTEX: usize = 0x65F_6FB0;
+    const ADD: usize = 0x25E_6310;
+    const ENTRY: [u8; 8] = [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0];
+    const FIRST: usize = 0x940_BFF0;
+    const END_AT: usize = 0x957_F170;
+    const STRIDE: usize = 32;
+    const PERMITS: usize = 256;
+    const CAPACITY: usize = 47_500;
+
+    #[derive(Clone, Copy)]
+    struct Layout {
+        add: usize,
+        first: usize,
+        end_at: usize,
+        last: usize,
+    }
+
+    impl Layout {
+        fn checked(base: usize, size: usize) -> Option<Self> {
+            let image_end = base.checked_add(size)?;
+            let add = base.checked_add(ADD)?;
+            let first = base.checked_add(FIRST)?;
+            let end_at = base.checked_add(END_AT)?;
+            let span = end_at.checked_sub(first)?;
+            let capacity = span / STRIDE;
+            if base == 0
+                || add.checked_add(ENTRY.len())? > image_end
+                || end_at.checked_add(size_of::<usize>())? > image_end
+                || !first.is_multiple_of(align_of::<usize>())
+                || !end_at.is_multiple_of(align_of::<AtomicUsize>())
+                || !span.is_multiple_of(STRIDE)
+                || capacity != CAPACITY
+                || capacity <= PERMITS
+            {
+                return None;
+            }
+            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
+            Some(Self {
+                add,
+                first,
+                end_at,
+                last,
+            })
+        }
+
+        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
+            let Self {
+                first,
+                last,
+                end_at,
+                ..
+            } = self;
+            if !(first..last).contains(&end) || !(end - first).is_multiple_of(STRIDE) {
+                return Err(
+                    if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
+                        Refusal::Capacity
+                    } else {
+                        Refusal::Cursor
+                    },
+                );
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Capacity,
+        Cursor,
+        Permit,
+    }
+
+    struct Permit<'a>(&'a AtomicUsize);
+
+    impl<'a> Permit<'a> {
+        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
+            active
+                .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                    n.checked_add(1).filter(|&next| next <= PERMITS)
+                })
+                .map_err(|_| Refusal::Permit)?;
+            Ok(Self(active))
+        }
+    }
+
+    impl Drop for Permit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    fn forward(
+        layout: Layout,
+        active: &AtomicUsize,
+        cursor: impl FnOnce() -> usize,
+        original: impl FnOnce(usize) -> usize,
+        instance: usize,
+    ) -> Result<usize, Refusal> {
+        let _permit = Permit::take(active)?;
+        layout.check_cursor(cursor())?;
+        Ok(original(instance))
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static LAYOUT: OnceLock<Layout> = OnceLock::new();
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
+    static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
+    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
+
+    fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
+        next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
+            (now_ms >= deadline).then(|| now_ms.saturating_add(1000))
+        })
+        .is_ok()
+    }
+
+    fn refused(reason: Refusal) -> usize {
+        let count = match reason {
+            Refusal::Capacity => &CAPACITY_DROPS,
+            Refusal::Cursor => &CURSOR_DROPS,
+            Refusal::Permit => &PERMIT_DROPS,
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        static START: OnceLock<Instant> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if log_due(
+            &NEXT,
+            START.get_or_init(Instant::now).elapsed().as_millis() as u64,
+        ) {
+            tracing::warn!(
+                ?reason,
+                capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
+                permits = PERMIT_DROPS.load(Ordering::Relaxed),
+                "instance list: skipped an append"
+            );
+        }
+        0
+    }
+
+    extern "system" fn add(instance: usize) -> usize {
+        let trampoline = ORIGINAL.load(Ordering::Acquire);
+        if trampoline == 0 {
+            return 0;
+        }
+        let Some(&layout) = LAYOUT.get() else {
+            return 0;
+        };
+        // SAFETY: the relay published the displaced entry with this ABI.
+        let original: extern "system" fn(usize) -> usize =
+            unsafe { std::mem::transmute(trampoline) };
+        forward(
+            layout,
+            &ACTIVE,
+            || {
+                // SAFETY: exact image, checked bounds and alignment. The cursor
+                // is a pointer-sized atomic, sampled only while holding a permit.
+                unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }
+                    .load(Ordering::Acquire)
+            },
+            |arg| original(arg),
+            instance,
+        )
+        .unwrap_or_else(refused)
+    }
+
+    pub(super) fn install(placed: usize, vertex: usize) {
+        if !std::env::var_os("LARP_LOD2_GUARD").is_some_and(|v| v == "1") {
+            return;
+        }
+        let Some(base) = placed
+            .checked_sub(PLACED)
+            .filter(|&b| vertex.checked_sub(VERTEX) == Some(b))
+        else {
+            tracing::warn!("LOD-2 guard: unknown vtables");
+            return;
+        };
+        let read_u32 = |at: usize| {
+            let mut bytes = [0; 4];
+            crate::host::read_title(at as *const u8, &mut bytes)
+                .then(|| u32::from_le_bytes(bytes) as usize)
+        };
+        let layout = read_u32(base + 0x3c)
+            .filter(|&pe| pe <= 0x1000 && read_u32(base + pe) == Some(0x4550))
+            .and_then(|pe| read_u32(base + pe + 0x50))
+            .and_then(|size| Layout::checked(base, size));
+        let Some(layout) = layout else {
+            tracing::warn!("LOD-2 guard: unsupported image bounds");
+            return;
+        };
+        let mut entry = [0; ENTRY.len()];
+        if !crate::host::read_title(layout.add as *const u8, &mut entry)
+            || entry != ENTRY
+            || LAYOUT.set(layout).is_err()
+        {
+            tracing::warn!("LOD-2 guard: unexpected entry or already installed");
+            return;
+        }
+        // SAFETY: exact retail image before any title threads, verified
+        // non-RIP-relative whole instructions and checked continuation.
+        if unsafe { redirect(layout.add) } {
+            tracing::info!("LOD-2 guard enabled with {PERMITS} reserved records");
+        } else {
+            tracing::warn!("LOD-2 guard: no executable relay available");
+        }
+    }
+
+    // Reduced form of larp-loader's detour for this single fixed entry.
+    // The GPU crate has no dependency on the front end or the loader.
+    unsafe fn redirect(target: usize) -> bool {
+        use windows_sys::Win32::System::{
+            Diagnostics::Debug::FlushInstructionCache,
+            Memory::{
+                MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+                PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+            },
+            Threading::GetCurrentProcess,
+        };
+        const JUMP: [u8; 6] = [0xff, 0x25, 0, 0, 0, 0];
+        let mut code = Vec::new();
+        code.extend(JUMP);
+        code.extend((add as *const () as usize).to_le_bytes());
+        let original = code.len();
+        code.extend(ENTRY);
+        code.extend(JUMP);
+        code.extend((target + ENTRY.len()).to_le_bytes());
+        // Only claim free allocation-granularity pages in rel32 reach.
+        let aligned = target & !0xffff;
+        for step in 1..0x8000usize {
+            let delta = step << 16;
+            for at in [aligned.checked_add(delta), aligned.checked_sub(delta)]
+                .into_iter()
+                .flatten()
+            {
+                let Ok(rel) = i32::try_from(at as i64 - (target + 5) as i64) else {
+                    continue;
+                };
+                if at == 0 {
+                    continue;
+                }
+                // SAFETY: newly allocated page is writable only during
+                // construction. Publish the copy before redirecting the
+                // checked entry, restore protection and flush both ranges.
+                unsafe {
+                    let page = VirtualAlloc(
+                        at as _,
+                        code.len(),
+                        MEM_COMMIT | MEM_RESERVE,
+                        PAGE_READWRITE,
+                    );
+                    if page.is_null() {
+                        continue;
+                    }
+                    let mut old = 0;
+                    std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+                    if VirtualProtect(page, code.len(), PAGE_EXECUTE_READ, &mut old) == 0
+                        || FlushInstructionCache(GetCurrentProcess(), page, code.len()) == 0
+                        || VirtualProtect(
+                            target as _,
+                            ENTRY.len(),
+                            PAGE_EXECUTE_READWRITE,
+                            &mut old,
+                        ) == 0
+                    {
+                        VirtualFree(page, 0, MEM_RELEASE);
+                        return false;
+                    }
+                    ORIGINAL.store(at + original, Ordering::Release);
+                    let entry = std::slice::from_raw_parts_mut(target as *mut u8, ENTRY.len());
+                    entry[0] = 0xe9;
+                    entry[1..5].copy_from_slice(&rel.to_le_bytes());
+                    entry[5..].fill(0xcc);
+                    VirtualProtect(target as _, ENTRY.len(), old, &mut old);
+                    FlushInstructionCache(GetCurrentProcess(), target as _, ENTRY.len());
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        const BASE: usize = 0x7ffd1ea40000;
+        const SIZE: usize = END_AT + 8;
+
+        #[test]
+        fn image_must_cover_the_entire_cursor() {
+            let layout = Layout::checked(BASE, SIZE).unwrap();
+            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
+            for (base, size) in [
+                (0, SIZE),
+                (BASE + 1, SIZE),
+                (BASE, SIZE - 1),
+                (usize::MAX - 7, SIZE),
+            ] {
+                assert!(Layout::checked(base, size).is_none());
+            }
+        }
+
+        #[test]
+        fn corrupt_or_full_cursor_does_not_touch_instance_or_list() {
+            let layout = Layout::checked(BASE, SIZE).unwrap();
+            let Layout {
+                first,
+                last,
+                end_at,
+                ..
+            } = layout;
+            let active = AtomicUsize::new(0);
+            for end in [
+                0,
+                0x2_6728_2200,
+                first - 32,
+                first - 1,
+                first + 1,
+                last - 1,
+                last + 1,
+                end_at + 32,
+                usize::MAX,
+                last,
+                last + 32,
+                end_at,
+            ] {
+                let cursor = AtomicUsize::new(end);
+                let mut instance = 42;
+                let mut record = 7;
+                let result = forward(
+                    layout,
+                    &active,
+                    || cursor.load(Ordering::Relaxed),
+                    |_| {
+                        cursor.store(0, Ordering::Relaxed);
+                        instance = 0;
+                        record = 0;
+                        1
+                    },
+                    123,
+                );
+                let expected = if [last, last + 32, end_at].contains(&end) {
+                    Refusal::Capacity
+                } else {
+                    Refusal::Cursor
+                };
+                assert_eq!(result, Err(expected));
+                assert_eq!(result.unwrap_or_else(refused), 0);
+                assert_eq!(
+                    (cursor.load(Ordering::Relaxed), instance, record),
+                    (end, 42, 7)
+                );
+                assert_eq!(active.load(Ordering::Relaxed), 0);
+            }
+            for end in [first, first + 32, last - 32, first] {
+                assert_eq!(forward(layout, &active, || end, |arg| arg + 1, 41), Ok(42));
+            }
+        }
+
+        #[test]
+        fn permits_precede_cursor_load_and_span_recursive_calls() {
+            let layout = Layout::checked(BASE, SIZE).unwrap();
+            let active = AtomicUsize::new(0);
+            let held: Vec<_> = (0..PERMITS)
+                .map(|_| Permit::take(&active).unwrap())
+                .collect();
+            for _ in 0..2 {
+                assert_eq!(
+                    forward(layout, &active, || panic!(), |_| panic!(), 0),
+                    Err(Refusal::Permit)
+                );
+            }
+            drop(held);
+            let result = forward(
+                layout,
+                &active,
+                || layout.first,
+                |arg| {
+                    assert_eq!(active.load(Ordering::Relaxed), 1);
+                    forward(
+                        layout,
+                        &active,
+                        || layout.first,
+                        |inner| {
+                            assert_eq!(active.load(Ordering::Relaxed), 2);
+                            inner
+                        },
+                        arg,
+                    )
+                    .unwrap()
+                },
+                usize::MAX,
+            );
+            assert_eq!(result, Ok(usize::MAX));
+            assert_eq!(active.load(Ordering::Relaxed), 0);
+            active.store(usize::MAX, Ordering::Relaxed);
+            assert!(Permit::take(&active).is_err());
+        }
+
+        #[test]
+        fn log_first_drop_then_at_most_once_per_second() {
+            let next = AtomicU64::new(0);
+            assert!(log_due(&next, 0));
+            assert!(!log_due(&next, 0));
+            assert!(!log_due(&next, 999));
+            assert!(log_due(&next, 1000));
+            assert!(!log_due(&next, 1999));
+        }
+    }
 }
 
 /// A piece's kind, by its buffer object's class; for the report only.
@@ -258,13 +678,54 @@ struct Buffer {
     sparse: Option<Arc<crate::sparse::Sparse>>,
 }
 
-/// What waits for the submissions started at a release to finish.
+/// What waits for both recording and GPU completion.
 enum Rest {
     /// Units of a large buffer, with the chunks the piece held: a list
     /// started before the release may still read them.
     Units(u32, u32, u32, Option<Arc<crate::sparse::Span>>),
     /// An own buffer's slots.
     Own(u32),
+}
+
+// As for pool resets, allow lists recorded one or two frames earlier
+// to enter the queues before sampling STARTED. Capture each frame only
+// once so continuous later submissions cannot starve reclamation.
+#[derive(Default)]
+struct RecordingGrace {
+    frames: VecDeque<(u64, usize)>,
+    flights: VecDeque<(u64, usize)>,
+}
+
+impl RecordingGrace {
+    fn released(&mut self, frame: u64, buffers: u64) {
+        let after = frame.saturating_add(buffers.max(3));
+        if let Some((at, count)) = self.frames.back_mut()
+            && *at == after
+        {
+            *count += 1;
+        } else {
+            self.frames.push_back((after, 1));
+        }
+    }
+
+    fn ready(&mut self, frame: u64, (started, finished): (u64, u64)) -> usize {
+        let mut count = 0;
+        while let Some(&(after, n)) = self.frames.front() {
+            if after > frame {
+                break;
+            }
+            self.frames.pop_front();
+            self.flights.push_back((started, n));
+        }
+        while let Some(&(until, n)) = self.flights.front() {
+            if until > finished {
+                break;
+            }
+            self.flights.pop_front();
+            count += n;
+        }
+        count
+    }
 }
 
 struct Upload {
@@ -286,7 +747,8 @@ struct State {
     by_system: HashMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
-    resting: VecDeque<(u64, Rest)>,
+    resting: VecDeque<Rest>,
+    grace: RecordingGrace,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -342,11 +804,33 @@ impl State {
         found
     }
 
+    // VODKA v0.7.7 #2844 (658fe2e), GPL-3.0-or-later.
+    /// The caller releases every returned address under the same lock.
+    /// Every piece indexed in a fully returned page overlaps the release.
+    /// Take its list once instead of filtering it again for each piece.
+    /// `release` still removes crossing pieces from neighbouring pages.
+    fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
+        if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
+            return self.meeting(a, b);
+        }
+        let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
+        let mut found = pages.next().unwrap_or_default();
+        for page in pages {
+            found.extend(page);
+        }
+        // Match meeting's order and release a piece spanning pages only once.
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// What waited for submissions that have now finished is free again.
     fn settle(&mut self) {
-        let finished = crate::host::submissions().1;
-        while self.resting.front().is_some_and(|r| r.0 <= finished) {
-            let Some((_, rest)) = self.resting.pop_front() else { break };
+        if self.resting.is_empty() {
+            return;
+        }
+        let ready = self.grace.ready(crate::frame::current(), crate::host::submissions());
+        for rest in self.resting.drain(..ready) {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
@@ -367,9 +851,10 @@ impl State {
                         // Views staged there answer no more.
                         let start = slot_address(slot);
                         crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
-                        // Lists not yet run that still hold the host copy
-                        // keep the buffer.
-                        drop(b);
+                        drop(shadows);
+                        // Also cover any submission begun during invalidation.
+                        // Other recorded lists retain their own Shadow.
+                        crate::host::retire(b.resource);
                     }
                 }
             }
@@ -499,10 +984,8 @@ impl State {
         Some((slot, offset, span))
     }
 
-    /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
-    /// (`crate::descriptor::stage::left`).
+    /// Invalidate staged views immediately. Storage remains pinned through
+    /// the recording grace and the corresponding submission boundary.
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
         crate::descriptor::stage::left(address, address + p.len.max(1));
@@ -517,10 +1000,10 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        self.grace.released(crate::frame::current(), crate::slotfree::swap_buffers());
+        self.resting.push_back(rest);
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -1034,8 +1517,9 @@ mod upload_tests {
     #[test]
     fn paused_table_owner_cannot_block_ready_drain_and_late_publication() {
         let mut s = State::default();
-        s.resting.push_back((0, Rest::Units(0, 0, 1, None)));
-        s.resting.push_back((u64::MAX, Rest::Units(0, 1, 1, None)));
+        s.grace.flights.extend([(0, 1), (u64::MAX, 1)]);
+        s.resting.push_back(Rest::Units(0, 0, 1, None));
+        s.resting.push_back(Rest::Units(0, 1, 1, None));
         let table = Mutex::new(Some(s));
         let pending = Mutex::new(Queue::new());
         let drained = Condvar::new();
@@ -1141,9 +1625,117 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.take_for_release(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn late_submission_pins_geometry_until_its_own_fence() {
+        let mut grace = RecordingGrace::default();
+        grace.released(10, 2);
+        grace.released(10, 2);
+        grace.released(11, 3);
+        assert_eq!(grace.ready(12, (60, 60)), 0);
+        // A previously recorded list reached submission in the grace window.
+        assert_eq!(grace.ready(13, (63, 60)), 0);
+        assert_eq!(grace.ready(14, (70, 62)), 0);
+        assert_eq!(grace.ready(15, (72, 63)), 2);
+        assert_eq!(grace.ready(16, (80, 70)), 1);
+        assert_eq!(grace.ready(17, (90, 90)), 0);
+        grace.released(18, 8);
+        assert_eq!(grace.ready(25, (95, 95)), 0);
+        assert_eq!(grace.ready(26, (96, 96)), 1);
+    }
+
+    fn insert(s: &mut State, address: u64, system: usize, used: usize) {
+        s.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: address,
+                len: (used as u64).max(1).next_multiple_of(UNIT),
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Placed,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        s.by_object.insert(address as usize, address);
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            s.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn whole_pages_are_taken_once_in_address_order() {
+        let mut s = State::default();
+        insert(&mut s, 3 * UNIT, REACH - 1, 2);
+        insert(&mut s, UNIT, 2 * REACH - 1, 2);
+        insert(&mut s, 2 * UNIT, 2 * REACH, 0);
+        insert(&mut s, 4 * UNIT, 3 * REACH, 1);
+        let expected = s.meeting(REACH, 3 * REACH);
+        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        let taken = s.take_for_release(REACH, 3 * REACH);
+        assert_eq!(taken, expected);
+        assert!(!s.by_system.contains_key(&1));
+        assert!(!s.by_system.contains_key(&2));
+        assert_eq!(s.by_system[&0], [3 * UNIT]);
+        for address in taken {
+            s.release(address);
+        }
+        assert!(!s.by_system.contains_key(&0));
+        assert_eq!(s.by_system[&3], [4 * UNIT]);
+        assert_eq!(s.by_object.len(), 1);
+        let units: Vec<_> = s
+            .resting
+            .iter()
+            .map(|rest| match rest {
+                Rest::Units(_, first, _, _) => *first,
+                Rest::Own(_) => panic!("expected a piece of the shared buffer"),
+            })
+            .collect();
+        assert_eq!(units, [1, 2, 3]);
+    }
+
+    #[test]
+    fn partial_page_release_preserves_unrelated_pieces() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 0, 4096);
+        insert(&mut s, 32 * UNIT, 4096, 4096);
+        insert(&mut s, 64 * UNIT, 8192, 4096);
+        assert_eq!(s.take_for_release(0, 4096), [UNIT]);
+        assert_eq!(s.take_for_release(8192, REACH), [64 * UNIT]);
+        assert_eq!(s.take_for_release(4096, 8192), [32 * UNIT]);
+        assert_eq!(s.by_system[&0], [UNIT, 32 * UNIT, 64 * UNIT]);
+    }
+
+    #[test]
+    fn dense_and_empty_pages_select_the_same_pieces_as_meeting() {
+        let mut s = State::default();
+        for i in (0..2048).rev() {
+            insert(&mut s, (i as u64 + 1) * UNIT, REACH + 32 * i, 32);
+        }
+        let expected = s.meeting(0, 3 * REACH);
+        assert_eq!(expected.len(), 2048);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert!(s.by_system.is_empty());
+        for address in expected {
+            s.release(address);
+        }
+        assert_eq!(s.resting.len(), 2048);
+        assert!(s.take_for_release(0, 3 * REACH).is_empty());
     }
 }
 

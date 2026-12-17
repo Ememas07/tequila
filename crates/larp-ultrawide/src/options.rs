@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.7.7 (f87f5a6), GPL-3.0-or-later.
 //! uw-options.ini: created once next to the dll, never overwritten. Empty or missing entries mean "off".
 use crate::sys::dll_dir;
 
@@ -336,6 +337,23 @@ mod tests {
         assert!(new.find("This file is created once").unwrap() < a && a < r && r < h, "{new}");
         assert!(new.contains("auto_res = true\n\n// Output resolution") && new.contains("res_x = 3440\nres_y = 1440\n"));
         assert_eq!(top_up(&new), new, "nothing to add twice");
+    }
+
+    #[test]
+    fn native_ini_uses_host_pools_only_when_both_targets_fit() {
+        for (size, mode, hosted) in [
+            ("res_x=2560\nres_y=1440", "full", true),
+            ("res_x=2562\nres_y=1440", "full", false),
+            ("res_x=3440\nres_y=1440", "full", false),
+            ("", "full", false),
+            ("res_x=3840\nres_y=960\nhud_scale=0.8", "full", false),
+            ("res_x=2560\nres_y=1440", "game", false),
+            ("res_x=3440\nres_y=1440", "off", true),
+        ] {
+            let ini = format!("{size}\ndisable_upscaling={mode}\n");
+            let o = crate::resolve_options(None, || parse(&ini));
+            assert_eq!(o.hosted, hosted, "{ini}");
+        }
     }
 
     #[test]
