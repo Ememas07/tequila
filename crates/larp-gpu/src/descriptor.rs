@@ -15,6 +15,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 pub(crate) mod host;
 mod setnames;
 pub(crate) mod stage;
+pub(crate) mod v2_fast;
 
 /// Offline translation as on a host whose view heap ends in the null slot
 /// `null_slot`: the translator gets the two clamps the game sets from its
@@ -520,6 +521,13 @@ impl RtvRecord {
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
         self.host_desc(TEXTURE_2D)
+    }
+
+    // Scratch CPU handles are overwritten in place. Compare resolved
+    // descriptions, including the implicit format of typeless resources.
+    pub(crate) fn resolved_view_key(&self, depth: bool) -> (u32, [u32; 6]) {
+        self.host_desc::<[u32; 6]>(if depth { 3 } else { 4 })
+            .map_or((0, [0; 6]), |words| (1, words))
     }
 
     /// The description words as a host type, the format as the host has it.
@@ -1731,8 +1739,25 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
+// LMB v0.6.3 (GPL-3.0-or-later). Keep the counted writer and parked-reader
+// protocol shared with batch reads. The mapping never changes during a run.
+const FAST_STRIPES: usize = 1 << 13;
+static FAST_STRIPE: [Stripe; FAST_STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; FAST_STRIPES];
+
+#[inline]
+pub(super) fn fast_stripe_index(handle: u64) -> usize {
+    let mut z = handle >> 5;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) as usize) & (FAST_STRIPES - 1)
+}
+
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    if v2_fast::env_enabled() {
+        return &FAST_STRIPE[fast_stripe_index(handle)].0;
+    }
     let slot = (handle >> 5) as usize;
     &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
@@ -2454,7 +2479,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
-    let step = u64::from(increment(kind).unwrap_or(0));
+    let Some(step) = increment(kind).map(u64::from) else { return };
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
         // Slot by slot, each write counted in its stripe ([`writing`]); from
@@ -2465,8 +2490,17 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::will_write(dst, len);
         }
+        let fast = v2_fast::env_enabled() && step <= 32;
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+            if fast {
+                if step == 32 {
+                    copy_record::<8>(dst + at, src + at);
+                } else {
+                    copy_record::<4>(dst + at, src + at);
+                }
+                continue;
+            }
             let _writing = writing(dst + at);
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
@@ -2479,6 +2513,19 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             crate::tablefill::written(dst, len);
         }
     }
+}
+
+#[inline]
+fn copy_record<const N: usize>(dst: u64, src: u64) {
+    if dst == src {
+        return;
+    }
+    // Read the whole source before taking the destination guard, since
+    // the two slots can hash to the same stripe.
+    let words = read_record::<N>(src);
+    let _writing = writing(dst);
+    // SAFETY: CopyDescriptorsSimple gave both slots with this format.
+    unsafe { (dst as *mut [u32; N]).write_unaligned(words) };
 }
 
 /// Device method: ranges of descriptors (start and count each) gathered
@@ -2604,7 +2651,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     let found = object::is(iid, &HEAP_IIDS).then_some(this);
     object::answer(DESCRIPTOR_HEAP, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+pub(crate) extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -2844,6 +2891,21 @@ mod placed_view_tests {
         desc[4] += 1; // A different first mip must still get its own shape.
         let (other, _) = shape_of(false, &resource, &desc);
         assert_ne!(shape_number(other).unwrap(), numbers[0]);
+    }
+
+    #[test]
+    fn v2_fast_copy_is_overlap_safe_for_sampler_and_view_records() {
+        for (kind, stride) in [(VIEWS_KIND, 32), (SAMPLERS, 16)] {
+            let mut data: [u64; 20] = std::array::from_fn(|i| (i as u64 + 1) << 32);
+            let original = data;
+            let start = data.as_mut_ptr() as u64;
+            let words = stride as usize / 8;
+            copy_simple(std::ptr::null(), 4, start + stride, start, kind);
+            assert_eq!(data[words..5 * words], original[..4 * words]);
+            copy_simple(std::ptr::null(), 4, start, start + stride, kind);
+            copy_simple(std::ptr::null(), 4, start, start, kind);
+            assert_eq!(data[..4 * words], original[..4 * words]);
+        }
     }
 
     #[test]
