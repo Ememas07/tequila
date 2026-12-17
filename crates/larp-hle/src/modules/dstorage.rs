@@ -1,3 +1,4 @@
+// Performance changes adapted from VODKA v0.7.7 (d494eb0, 2475487), GPL-3.0-or-later.
 //! The console's DirectStorage (`XCRDAPI.dll`): a factory that opens files
 //! and creates request queues and status arrays the title polls. Its
 //! interfaces have grown since 2020 (new interface ids, new slots); the
@@ -16,9 +17,8 @@
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
 //!
-//! A BCPack request from a file is served from the decoded-result store
-//! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]). Plain zlib reads may reuse decoded bytes in RAM.
+//! File-backed BCPack and large plain zlib requests can reuse decoded bytes
+//! across runs ([`store`]). Plain zlib first checks a working set in RAM.
 //! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -39,7 +39,6 @@ use windows_sys::Win32::System::Threading::{
 
 mod inflate_cache;
 mod prefetch;
-mod scratch;
 mod stats;
 mod store;
 
@@ -537,17 +536,105 @@ impl Pending {
     }
 
     fn push(&self, batch: &mut Batch, command: Command) {
-        batch.commands.push(command);
+        batch.push(command);
         self.unsubmitted_len.store(batch.commands.len(), Ordering::Release);
     }
 }
 
 struct Batch {
     commands: Vec<Command>,
+    destinations: Destinations,
     // Upper bound on the batch size at last submit or capacity check.
     // Completions only make more room, so workers never need this lock.
     limit: usize,
     closed: bool,
+}
+
+impl Batch {
+    fn push(&mut self, command: Command) {
+        self.destinations.push(match &command {
+            Command::Read(r, _) => r.address_destination(),
+            Command::Status(_) => None,
+        });
+        self.commands.push(command);
+    }
+}
+
+const GROUP_SIZE: usize = 32;
+
+struct DestinationGroup {
+    count: usize,
+    min_start: usize,
+    max_end: usize,
+}
+
+#[derive(Default)]
+struct Destinations {
+    groups: VecDeque<DestinationGroup>,
+    len: usize,
+    // Never refill popped positions: a steady queue of 32 reads must
+    // eventually lose the bounds of every completed read.
+    tail_room: usize,
+}
+
+impl Destinations {
+    fn push(&mut self, destination: Option<(usize, usize)>) {
+        if self.tail_room == 0 || self.groups.is_empty() {
+            self.tail_room = GROUP_SIZE;
+            // The empty bounds exclude groups containing only statuses or pages.
+            self.groups.push_back(DestinationGroup {
+                count: 0,
+                min_start: usize::MAX,
+                max_end: 0,
+            });
+        }
+        self.tail_room -= 1;
+        let group = self.groups.back_mut().unwrap();
+        group.count += 1;
+        self.len += 1;
+        if let Some((at, len)) = destination {
+            group.min_start = group.min_start.min(at);
+            group.max_end = group.max_end.max(at.saturating_add(len.max(1)));
+        }
+    }
+
+    fn pop_front(&mut self) {
+        // Removed prefixes may widen the bounds until this group drains.
+        let first = self.groups.front_mut().unwrap();
+        first.count -= 1;
+        self.len -= 1;
+        if first.count == 0 {
+            self.groups.pop_front();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.groups.clear();
+        self.len = 0;
+        self.tail_room = 0;
+    }
+
+    fn any(
+        &self,
+        len: usize,
+        at: usize,
+        end: usize,
+        mut scan: impl FnMut(std::ops::Range<usize>) -> bool,
+    ) -> bool {
+        if len < GROUP_SIZE || len != self.len {
+            return scan(0..len);
+        }
+        // Logical ranges let VecDeque handle wrap in constant time per group.
+        let mut start = 0;
+        for group in &self.groups {
+            let next = start + group.count;
+            if group.min_start < end && at < group.max_end && scan(start..next) {
+                return true;
+            }
+            start = next;
+        }
+        false
+    }
 }
 
 // SAFETY: the same retained requests and status references as in Lane,
@@ -626,6 +713,7 @@ struct Lane {
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Submission, Option<Destination>)>,
+    destinations: Destinations,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -863,8 +951,8 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// Keeps file-backed BCPack and large plain zlib results in the cache
+/// directory across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
@@ -904,7 +992,9 @@ impl ReadBoost {
 // On shared CPUs only reader zero may match the frame threads, and only
 // for an aged read. Preserve the two leading primaries on larger hosts.
 fn active_priority(base: i32, burst: bool, adaptive: bool, boost: ReadBoost, large: bool, reader: usize) -> i32 {
-    if !adaptive || boost == ReadBoost::None {
+    // Shared CPUs keep ordinary burst work below normal. Urgent streaming
+    // may reach normal, but burst workers never get the primary boost.
+    if !adaptive || boost == ReadBoost::None || (burst && !large && boost == ReadBoost::Normal) {
         return base;
     }
     if !burst && (large && reader < 2 || reader == 0 && boost == ReadBoost::Urgent) {
@@ -1131,6 +1221,7 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, submitted, into) = lane.reads.pop_front()?;
+        lane.destinations.pop_front();
         if lane.bypasses >= MAX_HOL_BYPASS {
             stats::capped_start();
         }
@@ -1213,7 +1304,9 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => {
-                    if let Some((at, len)) = request.address_destination() {
+                    let destination = request.address_destination();
+                    lane.destinations.push(destination);
+                    if let Some((at, len)) = destination {
                         let end = at.saturating_add(len.max(1));
                         let (lo, hi) = lane.bounds.get_or_insert((at, end));
                         *lo = (*lo).min(at);
@@ -1228,6 +1321,7 @@ impl Lanes {
             }
         }
         let pushed = lane.reads.len() - before;
+        batch.destinations.clear();
         batch.limit = lane.room();
         lane.unsubmitted.unsubmitted_len.store(0, Ordering::Release);
         drop(batch);
@@ -1271,6 +1365,7 @@ impl Lane {
             unsubmitted: Arc::new(Pending {
                 batch: Mutex::new(Batch {
                     commands: Vec::new(),
+                    destinations: Destinations::default(),
                     limit: capacity,
                     closed: false,
                 }),
@@ -1278,6 +1373,7 @@ impl Lane {
             }),
             bounds: None,
             reads: VecDeque::new(),
+            destinations: Destinations::default(),
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -1356,6 +1452,7 @@ impl Scheduler {
             let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
             batch.closed = true;
             lane.unsubmitted.unsubmitted_len.store(0, Ordering::Release);
+            batch.destinations.clear();
             std::mem::take(&mut batch.commands)
         };
         for command in pending {
@@ -1373,6 +1470,7 @@ impl Scheduler {
                 dropped.push(into);
             }
         }
+        lane.destinations.clear();
         lane.statuses.clear(); // releases their arrays
         if had_reads {
             lanes.publish_pressure();
@@ -1543,15 +1641,17 @@ fn in_flight(lanes: &Lanes, at: usize, len: usize) -> bool {
     lanes.lanes.values().any(|l| {
         let pending = l.unsubmitted.unsubmitted_len.load(Ordering::Acquire) != 0 && {
             let batch = l.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
-            batch
-                .commands
-                .iter()
-                .any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
+            batch.destinations.any(batch.commands.len(), at, end, |range| {
+                batch.commands[range]
+                    .iter()
+                    .any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
+            })
         };
         pending
             || (l.bounds.is_some_and(|(lo, hi)| lo < end && at < hi)
-                && (l.reads.iter().any(|r| meets(r.1.address_destination()))
-                    || l.running.values().any(|&d| meets(d))))
+                && (l.destinations.any(l.reads.len(), at, end, |range| {
+                    l.reads.range(range).any(|r| meets(r.1.address_destination()))
+                }) || l.running.values().any(|&d| meets(d))))
     })
 }
 
@@ -1841,16 +1941,16 @@ fn execute(
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    if let Some(result) = inflate_cache::serve(request) {
-        let entry = result?;
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| entry.fill(request, out))
-        })?;
-        return Ok(Served::Decoded);
-    }
+    let miss = match inflate_cache::lookup(request) {
+        inflate_cache::Lookup::Hit(bytes) => {
+            let entry = inflate_cache::Entry::Decoded(bytes);
+            return write_decoded(request, into, None, |out| entry.fill(request, out));
+        }
+        inflate_cache::Lookup::Miss(miss) => Some(miss),
+        inflate_cache::Lookup::Direct => None,
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
+    // Probe the store before reading the archive or allocating decode space.
     let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
@@ -1869,16 +1969,33 @@ fn execute(
                 Ok(n)
             })
         })?;
+        if let Some(miss) = miss {
+            miss.remember_stored(bytes);
+        }
         return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
     if let Some((running, next)) = prefetch {
         running.prefetch_next(next);
     }
+    if let Some(miss) = miss {
+        let entry = miss.serve(request, source)?;
+        return write_decoded(request, into, wanted, |out| entry.fill(request, out));
+    }
+    write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
+}
+
+fn write_decoded(
+    request: &Request,
+    into: Option<&Destination>,
+    wanted: Option<store::Wanted<'_>>,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<Served, HRESULT> {
+    let size = request.destination_size as usize;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = fill(out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1889,7 +2006,7 @@ fn execute(
         wanted.put(kept);
     }
     tracing::trace!(
-        options = format_args!("{options:#x}"),
+        options = format_args!("{:#x}", request.options),
         offset = request.offset,
         size,
         "dstorage: request done"
@@ -1987,11 +2104,12 @@ fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     inflate_zlib(source, out).map_err(|_| INVALID_DATA)
 }
 
+thread_local! {
+    static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+        std::cell::RefCell::new(larp_deflate::Decompressor::new());
+}
+
 fn inflate_libdeflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
-    thread_local! {
-        static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
-            std::cell::RefCell::new(larp_deflate::Decompressor::new());
-    }
     DECOMP.with_borrow_mut(|slot| {
         let Some(d) = slot.as_mut() else {
             return inflate_zlib(source, out).map_err(|_| INVALID_DATA);
@@ -2541,7 +2659,7 @@ mod queue_tests {
             .lanes
             .get_mut(&id)
             .unwrap()
-            .unsubmitted.lock().unwrap().commands
+            .unsubmitted.lock().unwrap()
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
     }
@@ -2565,7 +2683,7 @@ mod queue_tests {
         lanes.lanes.insert(1, Lane::new(0, 8));
         let lane = lanes.lanes.get_mut(&1).unwrap();
         for (size, options) in [(6, 0), (6, ZLIB), (9, 0)] {
-            lane.unsubmitted.lock().unwrap().commands.push(Command::Read(
+            lane.unsubmitted.lock().unwrap().push(Command::Read(
                 QueuedRequest::new(test_req(size << 20, options)),
                 None,
             ));
@@ -2596,8 +2714,24 @@ mod queue_tests {
             assert_eq!(boost == ReadBoost::Urgent, urgent);
             assert_eq!(active_priority(0, false, true, boost, false, 0), i32::from(urgent));
             assert_eq!(active_priority(0, false, true, boost, false, 1), 0);
-            assert_eq!(active_priority(-1, true, true, boost, false, 2), 0);
+            assert_eq!(active_priority(-1, true, true, boost, false, 2), if urgent { 0 } else { -1 });
             assert_eq!(active_priority(-1, false, false, boost, false, 0), -1);
+        }
+    }
+
+    #[test]
+    fn only_urgent_bursts_reach_normal_on_shared_cpus() {
+        let base = THREAD_PRIORITY_BELOW_NORMAL;
+        for large in [false, true] {
+            for boost in [ReadBoost::None, ReadBoost::Normal, ReadBoost::Urgent] {
+                let expected = match boost {
+                    ReadBoost::None => base,
+                    ReadBoost::Normal if !large => base,
+                    _ => THREAD_PRIORITY_NORMAL,
+                };
+                assert_eq!(active_priority(base, true, true, boost, large, 2), expected);
+                assert_eq!(active_priority(base, true, false, boost, large, 2), base);
+            }
         }
     }
 
@@ -2628,7 +2762,8 @@ mod queue_tests {
         assert_eq!(active_priority(2, false, false, first.boost, true, 1), 2);
         let helper = lanes.start_for(true, &Condvar::new()).unwrap();
         assert_eq!(active_priority(-1, true, true, helper.boost, true, 2), 0);
-        assert_eq!(active_priority(-1, true, true, helper.boost, false, 2), 0);
+        let shared = if helper.boost == ReadBoost::Urgent { 0 } else { -1 };
+        assert_eq!(active_priority(-1, true, true, helper.boost, false, 2), shared);
         assert_eq!(active_priority(-1, true, false, helper.boost, true, 2), -1);
         lanes.finish(&helper, Ok(()));
         lanes.finish(&first, Ok(()));
@@ -2689,6 +2824,137 @@ mod queue_tests {
         scheduler.enqueue(1, &pending, read(0x5000));
         assert!(pending.lock().unwrap().commands.is_empty());
         assert!(!in_flight(&scheduler.lock(), 0x2000, 0x4000));
+    }
+
+    fn compare_destination_scans(lanes: &Lanes) {
+        let probes = (0..100).map(|i| (i * 256, 0)).chain([
+            (0, usize::MAX), (1, 255), (255, 2), (4097, 1), (0x10000, 64),
+            (usize::MAX - 8, 32), (usize::MAX - 1, 1), (usize::MAX, 0),
+        ]);
+        for (at, len) in probes {
+            let end = at.saturating_add(len.max(1));
+            let meets = |d: Option<(usize, usize)>| {
+                d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)))
+            };
+            let expected = lanes.lanes.values().any(|lane| {
+                let batch = lane.unsubmitted.lock().unwrap();
+                assert_eq!(lane.unsubmitted.unsubmitted_len.load(Ordering::Acquire), batch.commands.len());
+                assert_eq!(batch.destinations.len, batch.commands.len());
+                assert_eq!(lane.destinations.len, lane.reads.len());
+                batch.commands.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
+                    || lane.reads.iter().any(|r| meets(r.1.address_destination()))
+                    || lane.running.values().any(|&d| meets(d))
+            });
+            assert_eq!(in_flight(lanes, at, len), expected, "at={at} len={len}");
+        }
+    }
+
+    #[test]
+    fn grouped_destination_scans_follow_enqueue_submit_wrap_finish_and_close() {
+        let mut lanes = test_lanes(STAGING);
+        let lane = Lane::new(0, 66);
+        let pending = lane.unsubmitted.clone();
+        lanes.lanes.insert(1, lane);
+        lanes.lanes.insert(2, Lane::new(0, 4));
+        let other = lanes.lanes[&2].unsubmitted.clone();
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            burst_work: Condvar::new(),
+            finished: Condvar::new(),
+        };
+        let read = |i: usize| {
+            let (at, size, options) = match i % 17 {
+                0 => (usize::MAX - 4, 16, 0),
+                1 => (usize::MAX, 0, 0),
+                2 => (0x10000, 64, PAGE_DESTINATION),
+                3 | 4 => (4096, 0, 0),
+                _ => ((i % 100) * 256, 1, 0),
+            };
+            Command::Read(QueuedRequest::new(Request {
+                destination: at as *mut c_void,
+                ..test_req(size, options)
+            }), None)
+        };
+        // The leading status frees a slot when enqueue auto-submits the full batch.
+        let array = Instance::create(
+            Object::new("dstorage status array", &STATUS_VTABLE),
+            StatusArray { entries: Box::new([AtomicI32::new(E_PENDING)]) },
+        ).cast();
+        scheduler.enqueue(1, &pending, Command::Status(Status { array, index: 0, submitted: Stamp::now() }));
+        compare_destination_scans(&scheduler.lock());
+        for i in 0..65 {
+            scheduler.enqueue(1, &pending, read(i));
+            compare_destination_scans(&scheduler.lock());
+        }
+        assert_eq!(scheduler.lock().lanes[&1].reads.len(), 64);
+        scheduler.lock().submit(1);
+        compare_destination_scans(&scheduler.lock());
+        let capacity = scheduler.lock().lanes[&1].reads.capacity();
+        let mut wrapped = false;
+        for i in 0..capacity {
+            let mut lanes = scheduler.lock();
+            let job = lanes.start().unwrap();
+            compare_destination_scans(&lanes);
+            lanes.finish(&job, Ok(()));
+            compare_destination_scans(&lanes);
+            drop(lanes);
+            scheduler.enqueue(1, &pending, read(i + 65));
+            let mut lanes = scheduler.lock();
+            compare_destination_scans(&lanes);
+            lanes.submit(1);
+            wrapped |= !lanes.lanes[&1].reads.as_slices().1.is_empty();
+            compare_destination_scans(&lanes);
+        }
+        assert!(wrapped);
+        scheduler.enqueue(2, &other, read(76));
+        let mut lanes = scheduler.lock();
+        compare_destination_scans(&lanes);
+        lanes.submit(2);
+        compare_destination_scans(&lanes);
+        while lanes.lanes[&1].reads.len() > 29 || !lanes.lanes[&2].reads.is_empty() {
+            let job = lanes.start().unwrap();
+            compare_destination_scans(&lanes);
+            lanes.finish(&job, Err(END_OF_FILE));
+            compare_destination_scans(&lanes);
+        }
+        drop(lanes);
+        for i in 0..33 {
+            scheduler.enqueue(1, &pending, read(i));
+            compare_destination_scans(&scheduler.lock());
+        }
+        scheduler.close_lane(1);
+        assert_eq!(pending.lock().unwrap().destinations.len, 0);
+        compare_destination_scans(&scheduler.lock());
+        scheduler.close_lane(2);
+        compare_destination_scans(&scheduler.lock());
+    }
+
+    #[test]
+    fn destination_groups_only_visit_candidates_and_fall_back_for_short_or_missing_summaries() {
+        let mut groups = Destinations::default();
+        for i in 0..96 {
+            groups.push((i >= 32).then_some((i * 8, 1)));
+        }
+        let mut scans = Vec::new();
+        assert!(!groups.any(96, 400, 401, |range| { scans.push(range); false }));
+        assert_eq!(scans, [32..64]);
+        assert!(!groups.any(96, 0, 1, |_| panic!("disjoint")));
+        assert!(groups.any(95, 0, 1, |range| range == (0..95)));
+        for _ in 0..65 {
+            groups.pop_front();
+        }
+        assert!(groups.any(31, 0, 1, |range| range == (0..31)));
+
+        groups.clear();
+        for _ in 0..32 {
+            groups.push(Some((0, 64)));
+        }
+        for _ in 0..32 {
+            groups.pop_front();
+            groups.push(Some((1024, 64)));
+        }
+        assert!(!groups.any(32, 0, 1, |_| panic!("stale bounds after a full turnover")));
     }
 
     #[test]
@@ -2796,7 +3062,7 @@ mod queue_tests {
             let lane = lanes.lanes.get_mut(&1).unwrap();
             for tag in (batch * 3)..(batch * 3 + 3) {
                 let request = Request { tag, ..test_req(1, 0) };
-                lane.unsubmitted.lock().unwrap().commands.push(Command::Read(QueuedRequest::new(request), None));
+                lane.unsubmitted.lock().unwrap().push(Command::Read(QueuedRequest::new(request), None));
             }
             let before = {
                 let batch = lane.unsubmitted.lock().unwrap();
@@ -3016,13 +3282,12 @@ mod queue_tests {
             .unsubmitted
             .lock()
             .unwrap()
-            .commands
             .push(Command::Status(status()));
         lanes.submit(HIGH_A);
         let lane = lanes.lanes.get_mut(&HIGH_B).unwrap();
         for _ in 0..MAX_HOL_BYPASS + 2 {
             let request = Request { destination_size: 60 << 20, ..test_req(4 << 20, ZLIB) };
-            lane.unsubmitted.lock().unwrap().commands.push(Command::Read(QueuedRequest::new(request), None));
+            lane.unsubmitted.lock().unwrap().push(Command::Read(QueuedRequest::new(request), None));
         }
         lanes.submit(HIGH_B);
 
@@ -3536,5 +3801,294 @@ mod queue_tests {
         assert_eq!(&out, b"ello");
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+}
+
+// VODKA v0.7.7 (d494eb0, GPL-3.0-or-later). Keep one pool for archive reads,
+// decoded store hits and intermediate stages. Three consecutive conflicts
+// of the same size class replace the idle pair within the same 8 MiB cap.
+mod scratch {
+    //! Reuse initialized file and inflate buffers (adapted from eyyun's
+    //! larpcity/larp #1544). Archive reads and decoded store hits use the same
+    //! slot. Both slots together retain at most the old store reader's allowance.
+
+    use std::cell::RefCell;
+    use std::collections::TryReserveError;
+    use std::ops::{Deref, DerefMut};
+
+    pub(super) const RETAIN_CAP: usize = 8 << 20;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Slot {
+        Read,
+        Intermediate,
+    }
+
+    const MIB: usize = 1 << 20;
+
+    struct Pool {
+        idle: [Vec<u8>; 2],
+        live: usize,
+        streak: Option<(Slot, usize, u8)>,
+    }
+
+    thread_local! {
+        static POOL: RefCell<Pool> = const { RefCell::new(Pool {
+            idle: [Vec::new(), Vec::new()],
+            live: 0,
+            streak: None,
+        }) };
+    }
+
+    /// A request owns its bytes until its last use, including on decoder replay.
+    /// The vector keeps its initialized high-water mark. Only the current prefix
+    /// is visible, and file reads must fill it completely before it can be used.
+    pub(super) struct Scratch {
+        bytes: Vec<u8>,
+        len: usize,
+        slot: Slot,
+        // The live-borrow count belongs to the thread that issued this buffer.
+        _local: std::marker::PhantomData<*mut ()>,
+    }
+
+    impl Scratch {
+        pub(super) fn read(len: usize) -> Result<Self, TryReserveError> {
+            Self::take(Slot::Read, len)
+        }
+
+        pub(super) fn intermediate(len: usize) -> Result<Self, TryReserveError> {
+            Self::take(Slot::Intermediate, len)
+        }
+
+        fn take(slot: Slot, len: usize) -> Result<Self, TryReserveError> {
+            Self::take_with(slot, len, Vec::try_reserve_exact)
+        }
+
+        fn take_with(
+            slot: Slot,
+            len: usize,
+            reserve: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+        ) -> Result<Self, TryReserveError> {
+            let mut bytes = POOL.with_borrow_mut(|pool| {
+                let previous = pool.streak.take();
+                pool.live += 1;
+                if !(1..=RETAIN_CAP).contains(&len) {
+                    return Vec::new();
+                }
+                let index = slot as usize;
+                let other = 1 - index;
+                if len + pool.idle[other].capacity() <= RETAIN_CAP {
+                    return std::mem::take(&mut pool.idle[index]);
+                }
+                // A previous two-stage decode may occupy the entire allowance.
+                if slot == Slot::Read && pool.idle[other].len() >= len {
+                    return std::mem::take(&mut pool.idle[other]);
+                }
+                // Nested stages interrupt the streak, even if dropped out of order.
+                if pool.live == 1 {
+                    let mib = len.div_ceil(MIB);
+                    let count = match previous {
+                        Some((s, size, n)) if s == slot && size == mib => n + 1,
+                        _ => 1,
+                    };
+                    pool.streak = Some((slot, mib, count));
+                }
+                Vec::new()
+            });
+            if bytes.len() < len {
+                let extra = len - bytes.len();
+                if let Err(error) = reserve(&mut bytes, extra) {
+                    POOL.with_borrow_mut(|pool| {
+                        pool.live -= 1;
+                        pool.streak = None;
+                    });
+                    return Err(error);
+                }
+                bytes.resize(len, 0);
+            }
+            Ok(Self { bytes, len, slot, _local: std::marker::PhantomData })
+        }
+
+        pub(super) fn truncate(&mut self, len: usize) {
+            self.len = self.len.min(len);
+        }
+    }
+
+    impl Deref for Scratch {
+        type Target = [u8];
+
+        fn deref(&self) -> &[u8] {
+            &self.bytes[..self.len]
+        }
+    }
+
+    impl DerefMut for Scratch {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes[..self.len]
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let cap = self.bytes.capacity();
+            let _ = POOL.try_with(|cell| {
+                let Ok(mut pool) = cell.try_borrow_mut() else {
+                    return;
+                };
+                pool.live -= 1;
+                if !(1..=RETAIN_CAP).contains(&cap) {
+                    pool.streak = None;
+                    return;
+                }
+                let slot = self.slot as usize;
+                if pool.live == 0 && matches!(pool.streak, Some((_, _, 3))) {
+                    pool.streak = None;
+                    // A conflict always allocated a fresh vector. Its initialized
+                    // length still holds the original request after truncate().
+                    if pool.idle[slot].capacity() < self.bytes.len() {
+                        pool.idle[1 - slot] = Vec::new();
+                        pool.idle[slot] = std::mem::take(&mut self.bytes);
+                        return;
+                    }
+                }
+                if cap > pool.idle[slot].capacity() && cap + pool.idle[1 - slot].capacity() <= RETAIN_CAP {
+                    pool.idle[slot] = std::mem::take(&mut self.bytes);
+                }
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn simultaneous_stages_expose_only_their_prefix_and_reuse_initialized_bytes() {
+            let mut source = Scratch::read(8192).unwrap();
+            source.fill(0x2a);
+            let mut packed = Scratch::intermediate(16384).unwrap();
+            packed.fill(0x7a);
+            packed.truncate(12);
+            assert_eq!(&*packed, &[0x7a; 12]);
+            assert_eq!(&*source, &[0x2a; 8192]);
+            let addresses = (source.as_ptr(), packed.as_ptr());
+            drop((source, packed));
+            let source = Scratch::read(4).unwrap();
+            let packed = Scratch::intermediate(512).unwrap();
+            assert_eq!((source.as_ptr(), packed.as_ptr()), addresses);
+            assert_eq!(&*source, &[0x2a; 4]);
+            assert_eq!(&*packed, &[0x7a; 512]);
+        }
+
+        fn warm_pair() {
+            drop(Scratch::read(4 * MIB).unwrap());
+            drop(Scratch::intermediate(4 * MIB).unwrap());
+            assert_eq!(capacities(), [4 * MIB; 2]);
+        }
+
+        fn capacities() -> [usize; 2] {
+            POOL.with_borrow(|pool| {
+                let caps = pool.idle.each_ref().map(Vec::capacity);
+                assert!(caps.iter().sum::<usize>() <= RETAIN_CAP);
+                caps
+            })
+        }
+
+        #[test]
+        fn third_conflict_replaces_the_idle_pair_and_reuses_the_initialized_prefix() {
+            warm_pair();
+            let mut allocations = 0;
+            for i in 0..6 {
+                let mut read = Scratch::take_with(Slot::Read, 5 * MIB, |v, extra| {
+                    allocations += 1;
+                    v.try_reserve_exact(extra)
+                }).unwrap();
+                if i == 2 {
+                    read[5 * MIB - 1] = 42;
+                    read.truncate(7);
+                } else if i > 2 {
+                    assert_eq!(read[5 * MIB - 1], 42);
+                }
+                drop(read);
+                assert_eq!(capacities(), if i < 2 { [4 * MIB; 2] } else { [5 * MIB, 0] });
+            }
+            assert_eq!(allocations, 3);
+        }
+
+        #[test]
+        fn reuse_outliers_failed_reserve_and_nested_borrows_interrupt_conflicts() {
+            warm_pair();
+            for _ in 0..4 {
+                drop(Scratch::read(5 * MIB).unwrap());
+                drop(Scratch::read(4 * MIB).unwrap());
+            }
+            let twice = || {
+                for _ in 0..2 {
+                    drop(Scratch::read(5 * MIB).unwrap());
+                    assert_eq!(capacities(), [4 * MIB; 2]);
+                }
+            };
+            twice();
+            drop(Scratch::read(RETAIN_CAP + 1).unwrap());
+            twice();
+            assert!(Scratch::take_with(Slot::Read, 5 * MIB, |v, _| v.try_reserve_exact(usize::MAX)).is_err());
+            twice();
+            // Even a retainable request may receive an over-cap allocation.
+            let oversized = Scratch::take_with(Slot::Read, 5 * MIB, |v, _| {
+                v.try_reserve_exact(RETAIN_CAP + 1)
+            }).unwrap();
+            drop(oversized);
+            twice();
+            let third = Scratch::read(5 * MIB).unwrap();
+            let live = Scratch::read(1).unwrap();
+            drop(third);
+            assert_eq!(capacities(), [0, 4 * MIB]);
+            drop(live);
+            assert_eq!(capacities(), [4 * MIB; 2]);
+            POOL.with_borrow(|pool| assert!(pool.live == 0 && pool.streak.is_none()));
+        }
+
+        #[test]
+        fn streak_requires_the_same_slot_and_rounded_size() {
+            warm_pair();
+            for (slot, len) in [
+                (Slot::Read, 5 * MIB), (Slot::Read, 5 * MIB),
+                (Slot::Intermediate, 5 * MIB), (Slot::Intermediate, 5 * MIB),
+                (Slot::Intermediate, 5 * MIB + 1), (Slot::Intermediate, 6 * MIB - 1),
+            ] {
+                drop(Scratch::take(slot, len).unwrap());
+                assert_eq!(capacities(), [4 * MIB; 2]);
+            }
+            drop(Scratch::intermediate(6 * MIB).unwrap());
+            assert_eq!(capacities(), [0, 6 * MIB]);
+        }
+
+        #[test]
+        fn a_large_idle_intermediate_becomes_the_read_buffer() {
+            let packed = Scratch::intermediate(RETAIN_CAP).unwrap();
+            let at = packed.as_ptr();
+            drop(packed);
+            for _ in 0..3 {
+                let source = Scratch::read(1 << 20).unwrap();
+                assert_eq!(source.as_ptr(), at);
+                assert_eq!(source.len(), 1 << 20);
+            }
+            POOL.with_borrow(|pool| assert_eq!(pool.idle.iter().map(Vec::capacity).sum::<usize>(), RETAIN_CAP));
+        }
+
+        #[test]
+        fn two_stages_share_one_retention_limit_and_outliers_leave_warm_storage_intact() {
+            let source = Scratch::read(RETAIN_CAP / 2).unwrap();
+            let at = source.as_ptr();
+            drop(source);
+            drop(Scratch::intermediate(RETAIN_CAP / 2).unwrap());
+            drop(Scratch::read(RETAIN_CAP / 2 + 1).unwrap());
+            drop(Scratch::intermediate(RETAIN_CAP / 2 + 1).unwrap());
+            drop(Scratch::read(RETAIN_CAP + 1).unwrap());
+            POOL.with_borrow(|pool| {
+                assert!(pool.idle.iter().map(Vec::capacity).sum::<usize>() <= RETAIN_CAP)
+            });
+            assert_eq!(Scratch::read(1).unwrap().as_ptr(), at);
+        }
     }
 }
