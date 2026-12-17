@@ -293,6 +293,180 @@ fn exposure_uav_barrier_for(p: &crate::pipeline::host::HostPipeline) -> bool {
         && p.stages.first().is_some_and(|s| needs_exposure_uav_barrier(exposure_uav_barrier_enabled(), s.shader.hash.as_str()))
 }
 
+// W11 twins, `LARP_UBER_DUMP` and the store-provenance dispatch scope:
+// adapted from larp-more-better v0.6.3 (draw.rs `run_uber`, `record_uber`,
+// `bind_with_dispatch_scope`), GPL-3.0-or-later.
+
+/// The dwords the title set at root parameter `slot`, if that parameter
+/// holds root constants.
+#[inline]
+fn root_constants(roots: &[Root], slot: u8) -> Option<&[u32]> {
+    match roots.get(usize::from(slot)) {
+        Some(Root::Constants(words)) => Some(words),
+        _ => None,
+    }
+}
+
+/// Whether `bound` (the host list's current PSO) serves a command that
+/// records with `run`: it is `run`, or the base or twin of `p` (which share
+/// one root signature and every root argument, so switching between them
+/// is the PSO alone).
+#[inline(always)]
+fn pso_bound_for(p: &HostPipeline, bound: usize, run: usize) -> bool {
+    bound == run || twin_pair_bound(bound, p.pso.as_raw() as usize, p.twin().map(|t| t.pso.as_raw() as usize))
+}
+
+/// Whether `bound` is one of a pipeline's pair: its base `base` or its
+/// twin `twin` (none without one).
+#[inline(always)]
+fn twin_pair_bound(bound: usize, base: usize, twin: Option<usize>) -> bool {
+    twin.is_some_and(|twin| bound != 0 && (bound == twin || bound == base))
+}
+
+/// The constant view entry `entry` of the table the title bound at root
+/// parameter `slot`, with its host copy (`LARP_UBER_DUMP`). `None` for no
+/// table, another kind of view, an empty one, or one in memory the GPU
+/// owns: nothing a guard could read.
+fn bound_cbv(roots: &[Root], slot: u8, entry: u16) -> Option<crate::uber_guard::BoundCbv> {
+    let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
+        return None;
+    };
+    if table == 0 {
+        return None;
+    }
+    // Records are 32 bytes (8 dwords): the profile's entry is the table
+    // dword over 8 (`crate::uber_dump::words`).
+    let View::Constant(address, size) = crate::descriptor::view(table.checked_add(u64::from(entry) * 32)?)? else {
+        return None;
+    };
+    let byte_len = u64::from(size);
+    if address == 0 || byte_len == 0 || crate::regions::touches_owned(address as usize, byte_len as usize) {
+        return None;
+    }
+    let shadow = crate::shadow::find(address, byte_len)?;
+    Some(crate::uber_guard::BoundCbv { bound_gpu_va: shadow.gpu(address), title_address: address, byte_len, shadow })
+}
+
+use crate::pipeline::replaced::Stores;
+
+/// Replacement stages' store kinds ([`replaced_stores`]), by shader and
+/// variant. Each entry holds its shader, so its address is never another's.
+type ReplacedStores = crate::host::FastMap<(usize, u8), (std::sync::Arc<crate::pipeline::Shader>, Stores)>;
+static REPLACED_STORES: std::sync::RwLock<Option<ReplacedStores>> = std::sync::RwLock::new(None);
+/// Entries kept at most: replacements are few; past this the map restarts.
+const REPLACED_STORES_MOST: usize = 4096;
+
+/// What a replacement stage's code can store: its container classified
+/// (`crate::pipeline::replaced::classify_replacement`: an audited
+/// fingerprint, else its store scan met with the UAVs it declares), once a
+/// shader and variant. Without its code: [`Stores::Mixed`].
+fn replaced_stores(stage: &crate::pipeline::host::Stage) -> Stores {
+    let key = (
+        std::sync::Arc::as_ptr(&stage.shader) as usize,
+        u8::from(stage.quad) | u8::from(stage.lean) << 1 | u8::from(stage.fallback) << 2,
+    );
+    if let Some((_, stores)) = REPLACED_STORES.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return *stores;
+    }
+    // A replacement's code is never shed: held, no reload.
+    let stores = stage
+        .shader
+        .dxil_bytes_for(stage.quad, stage.fallback, stage.lean)
+        .map_or(Stores::Mixed, |dxil| crate::pipeline::replaced::classify_replacement(&dxil));
+    let mut kept = REPLACED_STORES.write().unwrap_or_else(|e| e.into_inner());
+    let map = kept.get_or_insert_with(Default::default);
+    if map.len() >= REPLACED_STORES_MOST {
+        map.clear();
+    }
+    map.insert(key, (std::sync::Arc::clone(&stage.shader), stores));
+    stores
+}
+
+/// What a stage's code can store, an upper bound: the translator's flags
+/// for a translation of the console program
+/// (`crate::pipeline::Translated::stores`, `stores_images`), its
+/// classification for a replacement.
+fn stage_stores(stage: &crate::pipeline::host::Stage) -> Stores {
+    let t = stage.translated();
+    if t.replaced {
+        replaced_stores(stage)
+    } else {
+        Stores::from_kinds(t.stores || t.stores_by_address, t.stores_images)
+    }
+}
+
+/// Whether the store-provenance scope may narrow what a command of `p` is
+/// taken to write: `LARP_STORE_PROVENANCE` on and no W11 twin (whose code
+/// is not the one classified).
+#[inline]
+fn provenance_scope(p: &HostPipeline) -> bool {
+    p.twin().is_none() && crate::perf_flags::store_provenance()
+}
+
+/// Whether `stage` of `p` can store to buffers: the translator's flags
+/// (`Translated::stores`), narrowed, never widened, for a replacement
+/// proven to store no buffer ([`stage_stores`]) under
+/// [`provenance_scope`]. False leaves its table UAV ranges, root views and
+/// memory by address undeclared as written: nothing to copy back.
+#[inline]
+fn stage_writes_buffers(p: &HostPipeline, stage: &crate::pipeline::host::Stage) -> bool {
+    let t = stage.translated();
+    narrowed_buffer_writes(t.stores, t.replaced, || provenance_scope(p), || replaced_stores(stage))
+}
+
+/// [`stage_writes_buffers`] of a stage whose translator flag is `stores`:
+/// only a replacement (`replaced`) in scope (`scope`) whose classification
+/// (`proven`) stores no buffer is narrowed; nothing is ever widened.
+#[inline]
+fn narrowed_buffer_writes(stores: bool, replaced: bool, scope: impl FnOnce() -> bool, proven: impl FnOnce() -> Stores) -> bool {
+    stores && !(replaced && scope() && !proven().writes_buffers())
+}
+
+/// Whether a dispatch of compute pipeline `p` leaves every depth texture
+/// and colour twin as they were (`HostList::note_gpu_commands`). The
+/// translator's rule first (with `LARP_TWIN_VERSIONING`, a translation that
+/// stores no image; else one that stores nothing); then, under
+/// [`provenance_scope`], the same rule of what each stage is proven to
+/// store, replacements included ([`keeps_twins`]).
+fn dispatch_preserves_twin(p: &HostPipeline) -> bool {
+    let Some(stage) = p.stages.first() else {
+        return false;
+    };
+    let shader = stage.translated();
+    let versioning = crate::host::twin_versioning();
+    let translator = if versioning {
+        // Non-replaced compute shaders that write only buffers (`!stores_images`)
+        // cannot alter any depth texture or colour twin (`RWTexture2D`).
+        !(shader.replaced || shader.stores_images)
+    } else {
+        !(shader.replaced || shader.stores || shader.stores_images)
+    };
+    keeps_twins(translator, versioning, || provenance_scope(p), p.stages.iter().map(stage_stores))
+}
+
+/// [`dispatch_preserves_twin`]: the translator's answer `translator`, else
+/// in scope (`scope`) whether every stage's proven kind (`stages`) stores
+/// no image ([`crate::resource::dispatch_keeps_twins`]) and, without
+/// per-pair versioning (`versioning`), nothing at all: the translator's own
+/// rule there, which a proof only extends to replacements.
+fn keeps_twins(translator: bool, versioning: bool, scope: impl FnOnce() -> bool, mut stages: impl Iterator<Item = Stores>) -> bool {
+    translator
+        || (scope() && stages.all(|s| crate::resource::dispatch_keeps_twins(s) && (versioning || s.is_read_only())))
+}
+
+/// Whether a dispatch of `p` is proven to store nothing at all (a
+/// replacement classified [`Stores::ReadOnly`], under
+/// [`provenance_scope`]): it alters no buffer, so the list's
+/// indirect-argument epoch need not move. A translation is never taken for
+/// read-only here (its flags do not speak for every host-side write).
+#[inline]
+fn dispatch_read_only(p: &HostPipeline) -> bool {
+    !p.stages.is_empty()
+        && p.stages.iter().all(|s| s.translated().replaced)
+        && provenance_scope(p)
+        && p.stages.iter().all(|s| replaced_stores(s).is_read_only())
+}
+
 #[cfg(feature = "diagnostics")]
 static STAGED_MEMO_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
@@ -7180,7 +7354,122 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    ///
+    /// With `LARP_UBER_DUMP` set, each bound command's watched constant
+    /// words are observed for a W11 profile ([`State::observe_uber`]).
+    #[inline]
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let bound = self.bind_pipeline(list, p, compute);
+        if bound && crate::uber_dump::enabled() {
+            self.observe_uber(p, compute);
+        }
+        bound
+    }
+
+    /// The PSO a command of `p` records with ([`HostPipeline::pso_for_roots`]):
+    /// its W11 twin when the twin is decided by root constants alone and
+    /// the title's root constants hold every assumed word, else the base.
+    ///
+    /// A twin that assumes a constant-view word is never picked at
+    /// recording: those bytes reach the GPU from the host copy refreshed at
+    /// submission (and GPU work earlier in the submission may write them),
+    /// so no read here can prove what the command will see. It needs a
+    /// predicate evaluated under the submission lock
+    /// ([`crate::uber_guard::Predicate::publish`]); until the list has one,
+    /// the base runs.
+    #[inline(always)]
+    fn uber_pso<'p>(
+        &self,
+        p: &'p HostPipeline,
+        compute: bool,
+    ) -> (&'p ID3D12PipelineState, Option<&'p windows::core::IUnknown>) {
+        if p.twin().is_none() {
+            return (&p.pso, p.pso_unk.as_ref());
+        }
+        // (Each decision is counted by the guard: `crate::uber_guard::report`.)
+        let roots = self.roots_ref(compute);
+        p.pso_for_roots(|slot| root_constants(roots, slot))
+    }
+
+    /// Sets `pso` (the base of `p` or its twin) on the host list and keeps
+    /// it for the list: the title may release the pipeline before it
+    /// submits.
+    fn set_host_pso(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+        pso: &ID3D12PipelineState,
+        unk: Option<&windows::core::IUnknown>,
+    ) {
+        // By host object: a title pipeline released and another made at its
+        // address is another host pipeline (the list keeps the old one).
+        let list_id = list.id();
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            self.kept_unk.clear();
+        }
+        let l = &list.list;
+        // SAFETY: an open list and a live pipeline of the bound root
+        // signature (a twin is made with its base's).
+        let set_pipeline = || unsafe { l.SetPipelineState(pso) };
+        if let Some(trace) = &p.bind_trace {
+            let (bind, elapsed_us) = if compute {
+                trace.measure(set_pipeline)
+            } else {
+                trace_graphics_bind(list, list_id, p, trace, set_pipeline)
+            };
+            if elapsed_us >= trace.threshold_us {
+                tracing::info!(
+                    elapsed_us,
+                    bind,
+                    kind = if compute { "compute" } else { "graphics" },
+                    prewarmed = trace.prewarmed,
+                    list = list_id,
+                    pso = format_args!("{:p}", pso.as_raw()),
+                    blob = %trace.blob,
+                    shaders = %p.name,
+                    "PSO bind: SetPipelineState"
+                );
+            }
+        } else {
+            set_pipeline();
+        }
+        self.host_pipeline = pso.as_raw() as usize;
+        if self.noted_pipelines.insert(self.host_pipeline) {
+            list.used_pipeline(&p.name);
+        }
+        // The title may release the pipeline before it submits the list.
+        match unk {
+            Some(unk) => self.keep_unk(list, self.host_pipeline, Some(unk)),
+            // (A twin whose handle could not be pre-cast: kept by COM.)
+            None if self.kept_ptrs.insert(self.host_pipeline) => list.keep(pso),
+            None => {}
+        }
+    }
+
+    /// `LARP_UBER_DUMP`: counts what the bound command of `p` finds at
+    /// each constant word a W11 profile could assume
+    /// ([`crate::uber_dump::observe_stage`]): its root constants, and the
+    /// dwords of its tables' constant views read only where a guard could
+    /// read them (never GPU-owned or GPU-written title memory).
+    #[cold]
+    fn observe_uber(&self, p: &HostPipeline, compute: bool) {
+        let roots = self.roots_ref(compute);
+        let hazards = crate::uber_guard::Hazards { repeated: false, unknown_writes: false, gpu_writes: &[], copies: &[] };
+        for stage in &p.stages {
+            crate::uber_dump::observe_stage(
+                stage,
+                |slot| root_constants(roots, slot),
+                |slot, entry| bound_cbv(roots, slot, entry),
+                &hazards,
+            );
+        }
+    }
+
+    fn bind_pipeline(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _memo = crate::descriptor::host::memo_scope(list.id() as usize);
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
@@ -7206,6 +7495,11 @@ impl State {
         let ci = usize::from(compute);
         let pso = p.pso.as_raw() as usize;
         let root = p.root.as_raw() as usize;
+        // W11: the PSO this command records with: the pipeline's
+        // constant-specialized twin when its root constants prove every
+        // assumed word, else the base. One predicted branch without a twin.
+        let (run_pso, run_unk) = self.uber_pso(p, compute);
+        let run_raw = run_pso.as_raw() as usize;
         let key = |state: &State| BindKey {
             pso, root, heaps: state.heaps, quad: state.quad_bits,
             refresh: list.refresh_key(), indirect: list.indirect_epoch(), textures: list.texture_writes(),
@@ -7215,9 +7509,14 @@ impl State {
         };
         let candidate = fast_bind_enabled() && p.stages.len() <= 2;
         if candidate && self.bind_cache[ci].key.is_some()
-            && self.host_pipeline == pso && self.host_roots[ci] == root && self.host_heaps == self.heaps
+            && pso_bound_for(p, self.host_pipeline, run_raw) && self.host_roots[ci] == root && self.host_heaps == self.heaps
             && self.bind_cache[ci].matches(key(self))
         {
+            // Base and twin share the root signature and every root
+            // argument: switching between them is the PSO alone.
+            if self.host_pipeline != run_raw {
+                self.set_host_pso(list, p, compute, run_pso, run_unk);
+            }
             // A sampler descriptor may be rewritten without rebinding its
             // table. Keep the normal mirror check on these hits.
             for stage in &p.stages {
@@ -7290,44 +7589,8 @@ impl State {
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
-            let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
-            // SAFETY: an open list and a live pipeline.
-            let set_pipeline = || unsafe { l.SetPipelineState(&p.pso) };
-            if let Some(trace) = &p.bind_trace {
-                let (bind, elapsed_us) = if compute {
-                    trace.measure(set_pipeline)
-                } else {
-                    trace_graphics_bind(list, list_id, p, trace, set_pipeline)
-                };
-                if elapsed_us >= trace.threshold_us {
-                    tracing::info!(
-                        elapsed_us,
-                        bind,
-                        kind = if compute { "compute" } else { "graphics" },
-                        prewarmed = trace.prewarmed,
-                        list = list_id,
-                        pso = format_args!("{:p}", p.pso.as_raw()),
-                        blob = %trace.blob,
-                        shaders = %p.name,
-                        "PSO bind: SetPipelineState"
-                    );
-                }
-            } else {
-                set_pipeline();
-            }
-            self.host_pipeline = p.pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
-                list.used_pipeline(&p.name);
-            }
-            // The title may release the pipeline before it submits the list.
-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+        if self.host_pipeline != run_raw {
+            self.set_host_pso(list, p, compute, run_pso, run_unk);
         }
         // Hoist per-draw invariant view-heap, live-serial, and epoch setup once
         // across all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
@@ -7432,7 +7695,11 @@ impl State {
             if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
-            STORES.set(t.stores);
+            // What the shader can store to buffers: the translator's flags,
+            // narrowed for a replacement whose code is proven to store none
+            // (`LARP_STORE_PROVENANCE`, [`stage_writes_buffers`]).
+            let writes = stage_writes_buffers(p, stage);
+            STORES.set(writes);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
@@ -7467,7 +7734,6 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = t.stores;
             writes_buffers |= writes;
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
@@ -8697,19 +8963,12 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        list.note_gpu_commands(|| {
-            p.stages.first().is_some_and(|stage| {
-                let shader = stage.translated();
-                if crate::host::twin_versioning() {
-                    // Non-replaced compute shaders that write only buffers (`!stores_images`)
-                    // cannot alter any depth texture or colour twin (`RWTexture2D`).
-                    !(shader.replaced || shader.stores_images)
-                } else {
-                    !(shader.replaced || shader.stores || shader.stores_images)
-                }
-            })
-        });
-        list.bump_indirect_epoch();
+        list.note_gpu_commands(|| dispatch_preserves_twin(p));
+        // A dispatch proven to store nothing at all alters no buffer an
+        // indirect execution (or a bind's snapshot) reads.
+        if !dispatch_read_only(p) {
+            list.bump_indirect_epoch();
+        }
         // The exposure histogram sums read what the clear dispatched just
         // before wrote: order them (`LARP_EXPOSURE_UAV_BARRIER`).
         if exposure_uav_barrier_for(p) {
@@ -13230,7 +13489,13 @@ impl State {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }
-        list.note_gpu_work();
+        if kind == DISPATCH {
+            // As a direct dispatch: one that stores no image keeps the
+            // list's depth/twin proofs (`LARP_STORE_PROVENANCE`).
+            list.note_gpu_commands(|| dispatch_preserves_twin(p));
+        } else {
+            list.note_gpu_work();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
@@ -17637,5 +17902,84 @@ mod heap_table_and_dispatch_tests {
             first_clamp_signature(&mut said, (100 + i, [65_536, 1, 1]));
         }
         assert_eq!(said.len(), CLAMP_SIGNATURES);
+    }
+}
+
+#[cfg(test)]
+mod uber_twin_and_provenance_tests {
+    use super::*;
+    use crate::uber_guard::{ConstAssumption, ConstAssumptions, ConstKind, Outcome, Predicate};
+
+    fn ud(slot: u8, dword: u32, value: u32) -> ConstAssumption {
+        ConstAssumption { kind: ConstKind::Ud, table_slot: slot, ud_index: 0, entry_idx: 0, byte_off: dword, value }
+    }
+
+    #[test]
+    fn twin_selection_reads_only_the_titles_root_constants() {
+        let roots = vec![Root::Table(0x1000), Root::Constants(vec![7, 9]), Root::View(0x2000, 16), Root::None];
+        assert_eq!(root_constants(&roots, 1), Some(&[7u32, 9][..]));
+        // A table, a root view, an unset or absent parameter: no constants.
+        for slot in [0, 2, 3, 4, 200] {
+            assert_eq!(root_constants(&roots, slot), None);
+        }
+        // The guard decides from them as the twin's pick does: every word
+        // held picks the twin; a changed, short or missing one the base.
+        let hold = ConstAssumptions::new(vec![ud(1, 1, 9)]).unwrap();
+        assert!(Predicate::capture(&hold, |s| root_constants(&roots, s), |_, _| None).is_ok());
+        let changed = ConstAssumptions::new(vec![ud(1, 0, 8)]).unwrap();
+        assert_eq!(
+            Predicate::capture(&changed, |s| root_constants(&roots, s), |_, _| None).err(),
+            Some(Outcome::Mismatch)
+        );
+        let short = ConstAssumptions::new(vec![ud(1, 2, 0)]).unwrap();
+        assert_eq!(Predicate::capture(&short, |s| root_constants(&roots, s), |_, _| None).err(), Some(Outcome::Unmapped));
+        let table = ConstAssumptions::new(vec![ud(0, 0, 0)]).unwrap();
+        assert_eq!(Predicate::capture(&table, |s| root_constants(&roots, s), |_, _| None).err(), Some(Outcome::Unmapped));
+    }
+
+    #[test]
+    fn base_and_twin_swap_only_within_one_pipeline() {
+        let (base, twin, other) = (0x100, 0x200, 0x300);
+        // No twin: only the exact PSO counts as bound.
+        assert!(!twin_pair_bound(base, base, None));
+        assert!(!twin_pair_bound(other, base, None));
+        // A twin: either of the pair is the PSO alone away.
+        assert!(twin_pair_bound(base, base, Some(twin)));
+        assert!(twin_pair_bound(twin, base, Some(twin)));
+        assert!(!twin_pair_bound(other, base, Some(twin)));
+        // Nothing bound yet (or forgotten): a full bind.
+        assert!(!twin_pair_bound(0, base, Some(twin)));
+    }
+
+    #[test]
+    fn provenance_only_narrows_replacements_proven_to_store_no_buffer() {
+        let never = || -> Stores { panic!("a translation's flags are never re-classified") };
+        // Never widened: a stage the translator proves store-free stays so.
+        assert!(!narrowed_buffer_writes(false, true, || true, || Stores::Mixed));
+        // A translation keeps its flags.
+        assert!(narrowed_buffer_writes(true, false, || true, never));
+        // Out of scope (switch off, or a W11 twin bound): conservative.
+        assert!(narrowed_buffer_writes(true, true, || false, || Stores::ReadOnly));
+        // In scope: read-only or image-only replacements write no buffer.
+        assert!(!narrowed_buffer_writes(true, true, || true, || Stores::ReadOnly));
+        assert!(!narrowed_buffer_writes(true, true, || true, || Stores::Image));
+        assert!(narrowed_buffer_writes(true, true, || true, || Stores::Buffer));
+        assert!(narrowed_buffer_writes(true, true, || true, || Stores::Mixed));
+    }
+
+    #[test]
+    fn read_only_and_buffer_dispatches_keep_depth_twins_in_scope() {
+        // The translator's own proof stands without asking further.
+        assert!(keeps_twins(true, true, || panic!("not asked"), std::iter::empty()));
+        // Out of scope: the conservative answer.
+        assert!(!keeps_twins(false, true, || false, [Stores::ReadOnly].into_iter()));
+        // In scope: every stage must store no image (and the switch be on).
+        let on = crate::perf_flags::store_provenance();
+        assert_eq!(keeps_twins(false, true, || true, [Stores::ReadOnly, Stores::Buffer].into_iter()), on);
+        assert!(!keeps_twins(false, true, || true, [Stores::Buffer, Stores::Image].into_iter()));
+        assert!(!keeps_twins(false, true, || true, [Stores::Mixed].into_iter()));
+        // Without per-pair versioning only a stage that stores nothing does.
+        assert_eq!(keeps_twins(false, false, || true, [Stores::ReadOnly].into_iter()), on);
+        assert!(!keeps_twins(false, false, || true, [Stores::Buffer].into_iter()));
     }
 }

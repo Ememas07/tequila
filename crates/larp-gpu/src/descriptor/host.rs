@@ -3491,6 +3491,11 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            // `LARP_BUFFER_AHEAD`: a buffer view written now is made at its
+            // first draw, which finds (or makes) its host copy then. Its
+            // memory is handed to the background maker now, so the draw
+            // thread finds the copy made (handed after the slot's lock).
+            let ahead = if later && waiting.is_none() && crate::bufahead::on() { ahead_range(&view) } else { None };
             let sampler_slot = self.sampler_made.get(index as usize);
             if let Some(slot) = sampler_slot {
                 slot.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -3625,6 +3630,9 @@ impl HostHeap {
             drop(made);
             if let Some(old) = displaced {
                 crate::host::retire(old);
+            }
+            if let Some((address, len)) = ahead {
+                hand_ahead(address, len);
             }
             if publication.is_err() && by == By::HeapPass {
                 // Drop any old pick. Looking up the copy again here could
@@ -3891,6 +3899,56 @@ pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
 /// view reads.
 pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
     buffer_extent_with_read_end(view, None)
+}
+
+/// The title memory whose host copy buffer view `view` reads, for
+/// `LARP_BUFFER_AHEAD` ([`crate::bufahead::written`]): a constant view's
+/// range, else the whole buffer the view is of ([`buffer_extent`]: what a
+/// copy is made for). Adapted from larp-more-better v0.6.3
+/// (descriptor/host.rs `ahead_range`, GPL-3.0-or-later).
+fn ahead_range(view: &View) -> Option<(u64, u64)> {
+    match *view {
+        View::Constant(address, size) => Some((address, u64::from(size))),
+        _ => buffer_extent(view),
+    }
+    .filter(|&(address, len)| address != 0 && len != 0)
+}
+
+/// Pages of title memory ([`AHEAD_PAGE`]) this thread handed to
+/// `LARP_BUFFER_AHEAD` this frame, by a direct-mapped slot: (page + 1,
+/// frame). A title's constant ring writes thousands of views a frame into
+/// a few buffers; one hand a page a frame is all the maker needs (one copy
+/// covers its buffer), and the rest skip its lock.
+const AHEAD_PAGE: u32 = 16;
+const AHEAD_SLOTS: usize = 256;
+
+thread_local! {
+    static AHEAD_HANDED: std::cell::RefCell<[(u64, u64); AHEAD_SLOTS]> =
+        const { std::cell::RefCell::new([(0, 0); AHEAD_SLOTS]) };
+}
+
+/// Hands `[address, address + len)` to the background maker
+/// ([`crate::bufahead::written`]) unless this thread handed its first page
+/// this frame ([`AHEAD_HANDED`]).
+fn hand_ahead(address: u64, len: u64) {
+    if !ahead_is_new(address, crate::frame::current()) {
+        return;
+    }
+    crate::bufahead::written(address, len);
+}
+
+/// Whether `address`'s page is new to this thread in `frame` (noted if so).
+fn ahead_is_new(address: u64, frame: u64) -> bool {
+    let page = address >> AHEAD_PAGE;
+    let slot = (page ^ page >> 8) as usize % AHEAD_SLOTS;
+    AHEAD_HANDED.with_borrow_mut(|handed| {
+        let entry = &mut handed[slot];
+        if *entry == (page + 1, frame) {
+            return false;
+        }
+        *entry = (page + 1, frame);
+        true
+    })
 }
 
 fn buffer_extent_with_read_end(view: &View, read_end: Option<u64>) -> Option<(u64, u64)> {
@@ -7762,5 +7820,31 @@ mod paging_slot_and_null_kind_tests {
         // The slot showed a view since, or is made again on purpose.
         assert!(!elides_null(NULL_KIND_CBV, NULL_KIND_CBV, 1 << 32 | 3, false));
         assert!(!elides_null(NULL_KIND_CBV, NULL_KIND_CBV, 0, true));
+    }
+}
+
+#[cfg(test)]
+mod buffer_ahead_tests {
+    use super::{View, ahead_is_new, ahead_range};
+
+    #[test]
+    fn written_constant_views_are_handed_by_their_range() {
+        assert_eq!(ahead_range(&View::Constant(0x1_0000, 256)), Some((0x1_0000, 256)));
+        assert_eq!(ahead_range(&View::Constant(0, 256)), None);
+        assert_eq!(ahead_range(&View::Constant(0x1_0000, 0)), None);
+    }
+
+    #[test]
+    fn a_page_is_handed_once_a_frame_a_thread() {
+        let page = 0x7_0000_0000u64;
+        assert!(ahead_is_new(page + 0x40, 10));
+        // Another view in the same 64 KiB page, the same frame: skipped.
+        assert!(!ahead_is_new(page + 0x800, 10));
+        // The next frame hands it again.
+        assert!(ahead_is_new(page + 0x800, 11));
+        // Another page is its own.
+        assert!(ahead_is_new(page + (1 << super::AHEAD_PAGE), 11));
+        // On another thread nothing is shared.
+        std::thread::spawn(move || assert!(ahead_is_new(page + 0x40, 11))).join().unwrap();
     }
 }
