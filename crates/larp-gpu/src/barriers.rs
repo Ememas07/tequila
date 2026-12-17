@@ -2178,7 +2178,10 @@ fn parse_discard_zero_mode(raw: Option<&str>) -> DiscardZeroMode {
         Some("auto" | "1" | "on" | "true" | "yes") => DiscardZeroMode::Auto,
         Some("pooled") => DiscardZeroMode::Pooled,
         Some("all") => DiscardZeroMode::All,
-        _ => DiscardZeroMode::Off,
+        Some("0" | "off" | "false" | "no") => DiscardZeroMode::Off,
+        // Unset or unrecognised: `Auto`, as documented above and as in
+        // larp-more-better v0.6.3 (GPL-3.0-or-later).
+        _ => DiscardZeroMode::Auto,
     }
 }
 
@@ -4003,9 +4006,12 @@ mod tests {
     }
 
     #[test]
-    fn discard_zero_mode_defaults_to_off_and_parses_overrides() {
-        for raw in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("unknown")] {
+    fn discard_zero_mode_defaults_to_auto_and_parses_overrides() {
+        for raw in [Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
             assert_eq!(parse_discard_zero_mode(raw), DiscardZeroMode::Off, "{raw:?}");
+        }
+        for raw in [None, Some(""), Some("unknown")] {
+            assert_eq!(parse_discard_zero_mode(raw), DiscardZeroMode::Auto, "{raw:?}");
         }
         for raw in ["auto", " AUTO ", "1", "on", "true", "yes"] {
             assert_eq!(parse_discard_zero_mode(Some(raw)), DiscardZeroMode::Auto, "{raw:?}");
@@ -5543,9 +5549,10 @@ mod wave4_tests {
     }
 
     #[test]
-    fn wave4_switches_leave_discard_zero_off_and_twin_read_layouts_exact() {
-        // `LARP_DISCARD_ZERO` keeps defaulting to off whatever Wave 4 does.
-        assert_eq!(parse_discard_zero_mode(None), DiscardZeroMode::Off);
+    fn wave4_switches_leave_discard_zero_auto_and_twin_read_layouts_exact() {
+        // `LARP_DISCARD_ZERO` defaults to `Auto` (pooled textures only)
+        // whatever Wave 4 does.
+        assert_eq!(parse_discard_zero_mode(None), DiscardZeroMode::Auto);
         for layout in [1, 5, 6, 7, 9, 11, 19, 21, 22, 25, 27, 28] {
             assert!(twin_read_only_layout(layout), "{layout}");
         }
