@@ -164,8 +164,8 @@ static GIVEN_LIMIT_US: AtomicU32 = AtomicU32::new(0);
 /// frame at the next call, so Reflex and the flip clock pace the same rate
 /// instead of one holding the update thread for a frame the other then
 /// delays again. `LARP_REFLEX_FRAME_LIMIT=0` gives no limit (the driver's
-/// sleep then only keeps the queue empty). Streamline's options take no
-/// limit from here.
+/// sleep then only keeps the queue empty). DLSS-G also suppresses this
+/// limit so it cannot cap the generated output.
 pub(crate) fn frame_limit(interval: Duration) {
     LIMIT_US.store(limit_us(interval, limit_switch()), Relaxed);
 }
@@ -190,7 +190,11 @@ fn default_on(asked: Option<&str>) -> bool {
 /// options are given again ([`stale`]).
 fn limit_now() -> u32 {
     let limit = LIMIT_US.load(Relaxed);
-    if limit != 0 && fg_now() { 0 } else { limit }
+    output_limit(limit, limit != 0 && fg_now())
+}
+
+fn output_limit(limit: u32, dlss_fg: bool) -> u32 {
+    if dlss_fg { 0 } else { limit }
 }
 
 /// DLSS frame generation through Streamline: given with the options, which
@@ -234,9 +238,9 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        return if wanted != Mode::Off as u8 {
+    let (wanted, paused) = effective_now();
+    if paused {
+        return if WANTED.load(Relaxed) != Mode::Off as u8 {
             "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
         } else {
             String::new()
@@ -275,24 +279,23 @@ enum Backend {
 ///   mismatched DXGI present counts (#224).
 /// - While NVIDIA DLSS Frame Generation through Streamline is enabled, promote
 ///   `Off` to `On` because DLSS-G requires Reflex.
-fn wanted_now() -> u8 {
-    let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
-        if wanted != Mode::Off as u8 {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::info!(
-                    "Reflex: paused while XeSS frame generation uses Intel XeLL (set LARP_REFLEX_WITH_XEFG=1 to force both)"
-                );
-            }
-        }
-        return Mode::Off as u8;
-    }
-    if wanted == Mode::Off as u8 && crate::streamline::active() && crate::dlssfg::dlss_wanted() {
-        Mode::On as u8
+fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) {
+    if reserved && !force {
+        (Mode::Off as u8, true)
+    } else if wanted == Mode::Off as u8 && dlss {
+        (Mode::On as u8, false)
     } else {
-        wanted
+        (wanted, false)
     }
+}
+
+fn effective_now() -> (u8, bool) {
+    let wanted = WANTED.load(Relaxed);
+    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(), wanted == Mode::Off as u8 && fg_now())
+}
+
+fn wanted_now() -> u8 {
+    effective_now().0
 }
 
 /// The calls while the mode is on. A change of what is asked for is given
@@ -905,6 +908,31 @@ mod tests {
         }
         for asked in ["0", "off", "FALSE", " no "] {
             assert!(!default_on(Some(asked)));
+        }
+    }
+
+    #[test]
+    fn dlss_generation_never_caps_presented_frames_and_restores_the_title_limit() {
+        let on = Mode::On as u8;
+        for limit in [16_667, 25_000, 33_333] {
+            let generated = output_limit(limit, true);
+            assert_eq!(generated, 0);
+            assert!(stale(on, on, limit, generated));
+            assert_eq!(output_limit(limit, false), limit);
+            assert!(stale(on, on, generated, limit));
+        }
+    }
+
+    #[test]
+    fn fallback_applies_latest_request_and_keeps_streamline_promotion() {
+        for mode in [Mode::Off, Mode::On, Mode::Boost] {
+            let wanted = mode as u8;
+            assert_eq!(effective(wanted, true, false, false), (Mode::Off as u8, true));
+            assert_eq!(effective(wanted, true, true, false), (wanted, false));
+            for force in [false, true] {
+                assert_eq!(effective(wanted, false, force, false), (wanted, false));
+                assert_eq!(effective(wanted, false, force, true), (wanted.max(Mode::On as u8), false));
+            }
         }
     }
 }

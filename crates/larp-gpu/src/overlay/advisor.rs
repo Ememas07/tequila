@@ -772,10 +772,33 @@ impl Alerts {
 
 /// The three lines of an alert: what is wrong, what helps, how to hide it.
 pub fn alert_lines(cause: Cause) -> [String; 3] {
+    // Query the physical adapter only for a visible VRAM alert with DXGI figures.
+    let physical = match cause {
+        Cause::Vram { usage: Some(_), .. } => crate::host::host().map_or(0, |h| h.adapter_memory()),
+        _ => 0,
+    };
+    alert_lines_for_card(cause, physical)
+}
+
+fn alert_lines_for_card(cause: Cause, physical: u64) -> [String; 3] {
+    const BUDGET_GAP: u64 = 1536 << 20;
     const VRAM_EFFECT: &str = "FPS drops, stutters & slow/blurry textures";
     const MEMORY_EFFECT: &str = "risk of heavy stutters or crash";
     const MEMORY_FIX: &str = "Fix: Close browser/background apps, or free disk space for Windows pagefile";
     let (what, fix) = match cause {
+        Cause::Vram { usage: Some(u), fix } if u.budget > 0 && physical.saturating_sub(u.budget) >= BUDGET_GAP => {
+            // Keep the Windows allowance and card size together within 84 columns.
+            let what = format!(
+                "VRAM NEARLY FULL ({:.1} / {:.1} GB Windows budget on {:.0} GB card) - stutter risk",
+                gb(u.used), gb(u.budget), gb(physical)
+            );
+            let fix = match fix {
+                VramFix::NeuralRendering => "Fix: Lower Texture detail, disable NR or close browser/Discord/OBS/Wallpaper Engine",
+                VramFix::RayReconstruction => "Fix: Lower Texture detail, disable RR or close browser/Discord/OBS/Wallpaper Engine",
+                VramFix::TextureDetail => "Fix: Lower Texture detail in F10 or close browser/Discord/OBS/Wallpaper Engine",
+            };
+            (what, fix)
+        }
         Cause::Vram { usage, fix } => (
             match usage {
                 Some(u) => format!("VRAM NEARLY FULL ({:.1} / {:.1} GB) - {VRAM_EFFECT}", gb(u.used), gb(u.budget)),
@@ -1621,6 +1644,27 @@ mod tests {
                         "{text}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn shrunk_windows_budget_explains_card_size_and_background_apps() {
+        let cause = |used, budget, fix| Cause::Vram { usage: usage(used, budget), fix };
+        let budget = 78 * GB / 10;
+        let vram = cause(79 * GB / 10, budget, VramFix::TextureDetail);
+        let lines = alert_lines_for_card(vram, 12 * GB);
+        assert!(lines[0].contains("7.9 / 7.8 GB Windows budget on 12 GB card"));
+        assert!(lines[1].contains("close browser/Discord/OBS/Wallpaper Engine"));
+        let threshold = budget + 3 * GB / 2;
+        assert!(alert_lines_for_card(vram, threshold)[0].contains("Windows budget"));
+        for physical in [0, budget - 1, threshold - 1] {
+            assert_eq!(alert_lines_for_card(vram, physical), alert_lines_for_card(vram, 0));
+        }
+        for fix in [VramFix::TextureDetail, VramFix::RayReconstruction, VramFix::NeuralRendering] {
+            let big = cause(9999 * GB, 9997 * GB, fix);
+            for line in alert_lines_for_card(big, 9999 * GB) {
+                assert!(line.is_ascii() && line.len() <= usize::from(ALERT_COLUMNS), "{line}");
             }
         }
     }

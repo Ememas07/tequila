@@ -1635,9 +1635,10 @@ impl SrIdle {
     }
 }
 
-// A resident feature needs less spare memory than a speculative creation.
+// A resident SR already counts against usage. Keep it across RR runs so
+// aiming down sights can switch back without a synchronous NGX creation.
 fn keep_sr_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
+    budget.saturating_sub(used) >= 512 << 20
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -1863,10 +1864,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
-        jitter = [-jitter[0], -jitter[1]];
-    }
+    let jitter = signed_jitter(
+        [read(desc, 0x168), read(desc, 0x16C)],
+        dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
+    );
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
@@ -1944,9 +1945,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
             };
-            if crate::xess::dispatch(xess, list, state, &asked).is_err() {
+            let Ok(recorded) = crate::xess::dispatch(xess, list, state, &asked) else {
+                crate::dlssfg::missed_upscale(Some(title_list));
                 return;
-            }
+            };
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
@@ -1957,8 +1959,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     render,
                     upscale,
                     vectors_scale: scale,
-                    jitter,
-                    reset,
+                    jitter: recorded.jitter,
+                    reset: recorded.reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
@@ -1968,6 +1970,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         });
         if !ran {
+            xess.skipped();
+            crate::dlssfg::missed_upscale(None);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
@@ -2093,6 +2097,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
+                } else {
+                    // A failed RR evaluation may have recorded partial UAV writes
+                    // to the same output that SR will use on this list.
+                    // SAFETY: query the live host device before recording the retry.
+                    if !crate::host::host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_ok()) {
+                        return;
+                    }
+                    crate::barriers::compute_uav(list);
                 }
             } else {
                 if made || guides.converted {
@@ -2234,8 +2246,31 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+fn dlss_negates(fsr: bool, xess: bool, ngx: Option<bool>) -> bool {
+    !fsr && !xess && ngx == Some(true)
+}
+
+pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
+    if negate { [-jitter[0], -jitter[1]] } else { jitter }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jitter_overrides_apply_only_to_the_selected_backend() {
+        let j = [0.25, -0.5];
+        for ngx in [None, Some(false), Some(true)] {
+            for local in [false, true] {
+                for (fsr, xess) in [(true, false), (false, true), (false, false)] {
+                    let parsed = super::signed_jitter(j, super::dlss_negates(fsr, xess, ngx));
+                    let actual = super::signed_jitter(parsed, xess && local);
+                    let flip = if xess { local } else { !fsr && ngx == Some(true) };
+                    assert_eq!(actual, if flip { [-0.25, 0.5] } else { j });
+                }
+            }
+        }
+    }
+
     use super::{
         Console, DLSS, Duration, FSR, Instant, Mutex, OWN, QUALITY, SrBackoff, SrIdle, XESS,
         feature_request, scaled_size, native_allowed, perf_quality,
@@ -2587,7 +2622,10 @@ mod tests {
         let start = Instant::now();
         let rr = |dispatch, ms| {
             release_idle(&slot, |idle| {
-                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || keep_sr_room(7 << 30, 5 << 30))
+                // Under pressure with only 256 MiB left in a 7 GiB Windows budget.
+                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || {
+                    keep_sr_room(7 << 30, (7 << 30) - (256 << 20))
+                })
             })
         };
         assert!(!rr(1, 0));
@@ -2605,6 +2643,22 @@ mod tests {
     }
 
     #[test]
+    fn standby_sr_survives_long_rr_runs_on_small_budgets() {
+        use super::keep_sr_room;
+        let mut idle = SrIdle::default();
+        let backoff = Mutex::new(SrBackoff::Armed);
+        let start = Instant::now();
+        let budget = 7 << 30;
+        for dispatch in 1..=12 {
+            let now = start + Duration::from_secs(dispatch - 1);
+            let used = if dispatch <= 4 { 5 << 30 } else { budget - (512 << 20) };
+            assert!(!idle.after_rr(dispatch, None, now, &backoff, || keep_sr_room(budget, used)));
+        }
+        assert!(matches!(*backoff.lock().unwrap(), SrBackoff::Armed));
+        assert!(!keep_sr_room(budget, budget - (512 << 20) + 1));
+    }
+
+    #[test]
     fn sr_on_12gb_stays_until_headroom_changes() {
         use super::{keep_sr_room, prewarm_room};
         let gb = 1u64 << 30;
@@ -2612,7 +2666,7 @@ mod tests {
         assert!(keep_sr_room(budget, used));
         assert!(!prewarm_room(budget, used));
         assert!(keep_sr_room(10 * gb, 9 * gb));
-        assert!(!keep_sr_room(10 * gb - 1, 0));
+        assert!(keep_sr_room(10 * gb - 1, 0));
         assert!(!keep_sr_room(budget, budget + 1));
         let mut idle = SrIdle::default();
         let backoff = Mutex::new(SrBackoff::Armed);
@@ -2627,7 +2681,7 @@ mod tests {
         }
         assert_eq!(queries, 1);
         assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
-            keep_sr_room(budget, budget - gb + 1)
+            keep_sr_room(budget, budget - gb / 2 + 1)
         }));
     }
 

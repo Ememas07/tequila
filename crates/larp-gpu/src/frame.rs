@@ -68,28 +68,34 @@ fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
     (wait - tail, tail)
 }
 
-fn sleep_then_spin(deadline: Instant, adaptive_us: Option<&AtomicU64>) -> Duration {
-    let start = Instant::now();
-    let wait = deadline.saturating_duration_since(start);
-    if wait.is_zero() {
-        return Duration::ZERO;
+/// Keep the target fixed even if the thread was preempted after planning.
+/// Return time blocked and lateness separately, including coarse overshoot.
+fn wait_until(
+    deadline: Instant,
+    adaptive_us: Option<&AtomicU64>,
+    mut now: impl FnMut() -> Instant,
+    sleep: impl FnOnce(Duration),
+) -> (Duration, Duration) {
+    let start = now();
+    if start >= deadline {
+        return (Duration::ZERO, start.duration_since(deadline));
     }
     let margin = adaptive_us.map_or(SPIN_MARGIN, |us| {
         Duration::from_micros(us.load(Ordering::Relaxed))
     });
-    let (coarse, _) = sleep_spin_split(wait, margin);
+    let (coarse, _) = sleep_spin_split(deadline - start, margin);
     if !coarse.is_zero() {
-        std::thread::sleep(coarse);
+        sleep(coarse);
         if let Some(us) = adaptive_us {
-            let overshoot = start.elapsed().saturating_sub(coarse);
+            let overshoot = now().duration_since(start).saturating_sub(coarse);
             let next = next_spin_margin(margin, overshoot);
             us.store(next.as_micros() as u64, Ordering::Relaxed);
         }
     }
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            return now.duration_since(start);
+        let end = now();
+        if end >= deadline {
+            return (end - start, end - deadline);
         }
         std::hint::spin_loop();
     }
@@ -130,28 +136,38 @@ struct FrameWait {
 }
 
 impl Clock {
-    fn plan(&mut self, now: Instant, last: u64, limit: Duration, smooth: bool) -> FrameWait {
-        let elapsed = now.duration_since(self.start).as_nanos();
+    fn next_tick(&self, now: Instant, last: u64) -> Option<(u64, Instant, bool)> {
+        let elapsed = now.saturating_duration_since(self.start).as_nanos();
         let interval = self.interval.as_nanos().max(1);
-        let tick = (self.first + (elapsed / interval) as u64 + 1).max(last + 1);
-        let at = u128::from(tick - self.first) * interval;
-        let next = self.start + Duration::from_nanos(at as u64);
-        let missed = tick > last + 1;
-        let timeout = now + limit;
+        let after = last.checked_add(1)?;
+        let tick = self.first.checked_add(u64::try_from(elapsed / interval).ok()?)?.checked_add(1)?.max(after);
+        let at = u128::from(tick - self.first).checked_mul(interval)?;
+        let next = self.start.checked_add(Duration::from_nanos(u64::try_from(at).ok()?))?;
+        Some((tick, next, tick > after))
+    }
+
+    fn plan(&mut self, now: Instant, last: u64, limit: Duration, smooth: bool, replay: bool) -> FrameWait {
+        let expired = |tick, deadline| FrameWait { tick, deadline, timed_out: true, smooth: false };
+        let Some((tick, next, missed)) = self.next_tick(now, last) else {
+            return expired(last, now);
+        };
+        let Some(timeout) = now.checked_add(limit) else {
+            return expired(last, now);
+        };
+        // Only full waits are synthetic. A replay can run many ticks ahead
+        // of wall time, even beyond the caller's normal timeout.
+        if replay && limit >= self.interval {
+            return FrameWait { tick: tick - u64::from(missed), deadline: now, timed_out: false, smooth: false };
+        }
         if next > timeout {
-            return FrameWait {
-                tick,
-                deadline: timeout,
-                timed_out: true,
-                smooth: false,
-            };
+            return expired(tick, timeout);
         }
         let mut deadline = if missed { now } else { next };
         let smooth = smooth && limit >= self.interval;
         if smooth {
             // Recover at most a quarter interval per flip, without moving the clock's origin.
             deadline = deadline.max(self.earliest.unwrap_or(now).min(timeout));
-            self.earliest = Some(deadline + self.interval - self.interval / 4);
+            self.earliest = deadline.checked_add(self.interval - self.interval / 4);
         }
         let tick = tick - u64::from(missed);
         if missed && self.rebase && limit >= self.interval {
@@ -276,13 +292,8 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-// The title can request 16,667 us even with a higher frame_rate override.
-// Measure host headroom without changing its settings or simulation step.
-// Only full waits are synthetic. Polls keep their original timeout and
-// TOKEN_ON_TIMEOUT behavior, and a successful wait still consumes one tick.
-#[cfg(feature = "replay")]
-fn diagnostic_wait(unpaced: bool, blocking: bool, wait: Duration) -> Duration {
-    if unpaced && blocking { Duration::ZERO } else { wait }
+fn issues_token(kind: u32, hr: HRESULT, flags: u32) -> bool {
+    kind == ORIGIN && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0)
 }
 
 #[cfg(feature = "replay")]
@@ -335,8 +346,11 @@ pub(crate) extern "system" fn wait(
     let last = &LAST[index];
     let limit = Duration::from_millis(u64::from(timeout_ms));
     let smooth = !origin && *SMOOTH;
-    #[cfg_attr(not(feature = "replay"), allow(unused_mut))]
-    let (mut wait, interval) = {
+    #[cfg(feature = "replay")]
+    let replay = unpaced();
+    #[cfg(not(feature = "replay"))]
+    let replay = false;
+    let (wait, poll, planned_at) = {
         let mut clocks = clock();
         let now = Instant::now();
         let clocks = clocks.timer.get_or_insert_with(|| {
@@ -350,24 +364,21 @@ pub(crate) extern "system" fn wait(
             }; LAST.len()]
         });
         let event = &mut clocks[index];
-        let wait = event.plan(now, last.load(Ordering::Relaxed), limit, smooth);
-        (wait, event.interval)
+        let wait = event.plan(now, last.load(Ordering::Relaxed), limit, smooth, replay);
+        (wait, limit < event.interval, now)
     };
-    // A poll: its time is up before the clock's next tick can come.
-    let poll = limit < interval;
-    #[cfg(feature = "replay")]
-    if !wait.timed_out {
-        // CPU diagnostic (VODKA 0.7.1): blocking waits end at once, polls are unchanged.
-        let now = Instant::now();
-        wait.deadline = now + diagnostic_wait(unpaced(), !poll, wait.deadline.saturating_duration_since(now));
-    }
     let _timed = crate::framewaits::call(if poll {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
     let adaptive_us = (wait.smooth || adaptive_spin()).then_some(&SPIN_US[index]);
-    let wait_us = sleep_then_spin(wait.deadline, adaptive_us).as_micros() as u64;
+    let (blocked, _late) = if wait.deadline <= planned_at {
+        (Duration::ZERO, Duration::ZERO)
+    } else {
+        wait_until(wait.deadline, adaptive_us, Instant::now, std::thread::sleep)
+    };
+    let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     let hr = if wait.timed_out {
@@ -383,7 +394,7 @@ pub(crate) extern "system" fn wait(
         add(C::PaceUs, wait_us);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
-    if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+    if issues_token(kind, hr, flags) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
@@ -412,7 +423,9 @@ pub(crate) extern "system" fn wait(
         flags,
         hr,
         tick = wait.tick,
-        wait_us,
+        planned_us = wait.deadline.saturating_duration_since(planned_at).as_micros() as u64,
+        blocked_us = wait_us,
+        late_us = _late.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
     );
@@ -462,7 +475,7 @@ mod tests {
             )
         );
 
-        assert_eq!(sleep_then_spin(Instant::now(), None), Duration::ZERO);
+        assert_eq!(wait_until(Instant::now(), None, Instant::now, |_| panic!()).0, Duration::ZERO);
     }
 
     fn test_clock() -> Clock {
@@ -487,7 +500,7 @@ mod tests {
         let mut flips = vec![now];
         for &w in work {
             now += w;
-            let wait = clock.plan(now, last, Duration::from_millis(100), smooth);
+            let wait = clock.plan(now, last, Duration::from_millis(100), smooth, false);
             assert!(!wait.timed_out);
             assert!(wait.tick > last, "a tick repeats");
             assert!(wait.deadline >= now);
@@ -535,16 +548,16 @@ mod tests {
         let ms = Duration::from_millis;
         let mut clock = rebasing_clock();
         let start = clock.start;
-        let missed = clock.plan(start + ms(39), 41, ms(50), false);
+        let missed = clock.plan(start + ms(39), 41, ms(50), false, false);
         assert!(!missed.timed_out);
         assert_eq!((missed.tick, missed.deadline), (43, start + ms(39)));
         assert_eq!((clock.start, clock.first), (start + ms(39), 43));
-        let next = clock.plan(start + ms(40), missed.tick, ms(50), false);
+        let next = clock.plan(start + ms(40), missed.tick, ms(50), false, false);
         assert_eq!((next.tick, next.deadline), (44, start + ms(49)));
         // A second miss rebases again; ticks keep rising past the old grid's.
-        let late = clock.plan(start + ms(75), next.tick, ms(50), false);
+        let late = clock.plan(start + ms(75), next.tick, ms(50), false, false);
         assert_eq!((late.tick, late.deadline), (46, start + ms(75)));
-        let after = clock.plan(start + ms(76), late.tick, ms(50), false);
+        let after = clock.plan(start + ms(76), late.tick, ms(50), false, false);
         assert_eq!((after.tick, after.deadline), (47, start + ms(85)));
     }
 
@@ -568,16 +581,16 @@ mod tests {
         let mut clock = rebasing_clock();
         let start = clock.start;
         // On time: no miss.
-        let on_time = clock.plan(start + ms(7), 40, ms(50), false);
+        let on_time = clock.plan(start + ms(7), 40, ms(50), false, false);
         assert_eq!((on_time.tick, on_time.deadline), (41, start + ms(10)));
         assert_eq!((clock.start, clock.first), (start, 40));
         // A poll that finds a missed tick returns it at once and keeps the grid.
-        let poll = clock.plan(start + ms(27), 41, ms(3), false);
+        let poll = clock.plan(start + ms(27), 41, ms(3), false, false);
         assert!(!poll.timed_out);
         assert_eq!((poll.tick, poll.deadline), (42, start + ms(27)));
         assert_eq!((clock.start, clock.first), (start, 40));
         // A time-out.
-        let out = clock.plan(start + ms(31), 43, ms(2), false);
+        let out = clock.plan(start + ms(31), 43, ms(2), false, false);
         assert!(out.timed_out);
         assert_eq!((clock.start, clock.first), (start, 40));
     }
@@ -597,7 +610,7 @@ mod tests {
         let mut margin = SPIN_MARGIN;
         for (i, late) in [200, 0, 0].into_iter().enumerate() {
             let last = clock.first + i as u64;
-            let wait = clock.plan(now, last, clock.interval, true);
+            let wait = clock.plan(now, last, clock.interval, true, false);
             assert!(wait.smooth);
             assert_eq!(wait.tick, last + 1);
             assert_eq!(wait.deadline, clock.start + clock.interval * (i as u32 + 1));
@@ -658,7 +671,7 @@ mod tests {
             let mut last = clock.first;
             for work in [25_000, 28_000, 25_500, 26_000, 27_000, 25_000] {
                 now += us(work);
-                let wait = clock.plan(now, last, Duration::from_millis(100), smooth);
+                let wait = clock.plan(now, last, Duration::from_millis(100), smooth, false);
                 assert!(!wait.timed_out);
                 assert_eq!(wait.deadline, now, "smooth={smooth}");
                 last = wait.tick;
@@ -672,11 +685,11 @@ mod tests {
             let mut clock = Clock { rebase, ..test_clock() };
             let start = clock.start;
             let limit = Duration::from_millis(50);
-            let first = clock.plan(start + Duration::from_millis(7), 40, limit, smooth);
+            let first = clock.plan(start + Duration::from_millis(7), 40, limit, smooth, false);
             assert_eq!(first.smooth, smooth);
             assert_eq!(first.tick, 41);
             assert_eq!(first.deadline, start + Duration::from_millis(10));
-            let next = clock.plan(first.deadline - Duration::from_micros(1), 41, limit, smooth);
+            let next = clock.plan(first.deadline - Duration::from_micros(1), 41, limit, smooth, false);
             assert_eq!(next.tick, 42);
             assert_eq!(next.deadline, start + Duration::from_millis(20));
             assert_eq!((clock.start, clock.first), (start, 40));
@@ -690,13 +703,13 @@ mod tests {
             let start = clock.start;
             let late = start + Duration::from_millis(39);
             let limit = Duration::from_millis(50);
-            let missed = clock.plan(late, 41, limit, smooth);
+            let missed = clock.plan(late, 41, limit, smooth, false);
             assert!(!missed.timed_out);
             assert_eq!(missed.tick, 43);
             assert_eq!(missed.deadline, late);
 
             let ready = late + Duration::from_micros(500);
-            let next = clock.plan(ready, missed.tick, limit, smooth);
+            let next = clock.plan(ready, missed.tick, limit, smooth, false);
             assert_eq!(next.tick, 44);
             let expected_us = if smooth { 46_500 } else { 40_000 };
             assert_eq!(next.deadline, start + Duration::from_micros(expected_us));
@@ -709,16 +722,16 @@ mod tests {
         let mut clock = test_clock();
         let start = clock.start;
         let ms = Duration::from_millis;
-        let first = clock.plan(start + ms(39), 41, ms(50), true);
-        let second = clock.plan(start + ms(41), first.tick, ms(50), true);
+        let first = clock.plan(start + ms(39), 41, ms(50), true, false);
+        let second = clock.plan(start + ms(41), first.tick, ms(50), true, false);
         assert_eq!(second.tick, 44);
         assert_eq!(
             second.deadline - first.deadline,
             Duration::from_micros(7500)
         );
-        let third = clock.plan(second.deadline, second.tick, ms(50), true);
-        let fourth = clock.plan(third.deadline, third.tick, ms(50), true);
-        let fifth = clock.plan(fourth.deadline, fourth.tick, ms(50), true);
+        let third = clock.plan(second.deadline, second.tick, ms(50), true, false);
+        let fourth = clock.plan(third.deadline, third.tick, ms(50), true, false);
+        let fifth = clock.plan(fourth.deadline, fourth.tick, ms(50), true, false);
         assert_eq!(fifth.deadline, start + ms(70));
         assert_eq!(fifth.tick, 47);
     }
@@ -728,9 +741,9 @@ mod tests {
         let mut clock = test_clock();
         let start = clock.start;
         let ms = Duration::from_millis;
-        assert_eq!(clock.plan(start + ms(11), 40, ms(50), true).tick, 41);
-        assert_eq!(clock.plan(start + ms(22), 41, ms(50), true).tick, 42);
-        let poll = clock.plan(start + ms(29), 42, ms(1), true);
+        assert_eq!(clock.plan(start + ms(11), 40, ms(50), true, false).tick, 41);
+        assert_eq!(clock.plan(start + ms(22), 41, ms(50), true, false).tick, 42);
+        let poll = clock.plan(start + ms(29), 42, ms(1), true, false);
         assert!(!poll.timed_out);
         assert_eq!(poll.deadline, start + ms(30));
     }
@@ -740,8 +753,8 @@ mod tests {
         let mut clock = test_clock();
         let start = clock.start;
         let ms = Duration::from_millis;
-        let late = clock.plan(start + ms(38), 41, ms(50), true);
-        let poll = clock.plan(start + ms(39), late.tick, ms(1), true);
+        let late = clock.plan(start + ms(38), 41, ms(50), true, false);
+        let poll = clock.plan(start + ms(39), late.tick, ms(1), true, false);
         assert!(!poll.timed_out);
         assert!(!poll.smooth);
         assert_eq!(poll.deadline, start + ms(40));
@@ -760,12 +773,12 @@ mod tests {
         let start = clock.start;
         let now = start + Duration::from_millis(27);
         for limit in [Duration::ZERO, Duration::from_millis(2)] {
-            let poll = clock.plan(now, 40, limit, true);
+            let poll = clock.plan(now, 40, limit, true, false);
             assert!(poll.timed_out);
             assert!(!poll.smooth);
             assert_eq!(poll.deadline, now + limit);
         }
-        let boundary = clock.plan(now, 40, Duration::from_millis(3), true);
+        let boundary = clock.plan(now, 40, Duration::from_millis(3), true, false);
         assert!(!boundary.timed_out);
         assert_eq!(boundary.tick, 42);
         assert_eq!(boundary.deadline, now);
@@ -773,14 +786,68 @@ mod tests {
         assert_eq!(clock.first, 40);
     }
 
-    #[cfg(feature = "replay")]
     #[test]
     fn unpaced_probe_leaves_poll_timeouts_and_normal_waits_alone() {
-        for wait in [Duration::ZERO, Duration::from_nanos(100), SIXTIETH, Duration::from_secs(2)] {
-            assert_eq!(diagnostic_wait(false, false, wait), wait);
-            assert_eq!(diagnostic_wait(false, true, wait), wait);
-            assert_eq!(diagnostic_wait(true, false, wait), wait);
-            assert_eq!(diagnostic_wait(true, true, wait), Duration::ZERO);
+        let mut clock = test_clock();
+        let ms = Duration::from_millis;
+        let now = clock.start + ms(1);
+        for replay in [true, false] {
+            let poll = clock.plan(now, 42, ms(3), false, replay);
+            assert!(poll.timed_out);
+            assert_eq!(poll.deadline, now + ms(3));
+            let full = clock.plan(now, 42, ms(10), false, replay);
+            assert_eq!(full.timed_out, !replay);
+            assert_eq!((full.tick, full.deadline), (43, if replay { now } else { now + ms(10) }));
+        }
+        assert!(issues_token(ORIGIN, S_OK, 0));
+        assert!(!issues_token(ORIGIN, TIMEOUT, 0));
+        assert!(issues_token(ORIGIN, TIMEOUT, TOKEN_ON_TIMEOUT));
+        assert!(!issues_token(1, S_OK, TOKEN_ON_TIMEOUT));
+        assert!(clock.next_tick(now, u64::MAX).is_none());
+        clock.first = u64::MAX;
+        assert!(clock.next_tick(now, 0).is_none());
+    }
+
+    #[test]
+    fn deadlines_survive_preemption_and_coarse_overshoot() {
+        let mut clock = test_clock();
+        let us = Duration::from_micros;
+        let at = clock.start + us(2000);
+        for (limit, delay, blocked, timeout) in [
+            (10000, 0, 8000, false), (10000, 2000, 6000, false), (10000, 6900, 1100, false),
+            (10000, 10000, 0, false), (3000, 1000, 2000, true), (3000, 9000, 0, true),
+            (8000, 0, 8000, false),
+        ] {
+            let p = clock.plan(at, 40, us(limit), false, false);
+            assert_eq!(p.timed_out, timeout);
+            let now = std::cell::Cell::new(at + us(delay));
+            let (actual, late) = wait_until(p.deadline, None, || {
+                let t = now.get();
+                now.set(t + us(1));
+                t
+            }, |d| now.set(now.get() + d));
+            assert_eq!(actual, us(blocked));
+            assert_eq!(late, us(delay).saturating_sub(p.deadline - at));
+        }
+        let time = std::cell::Cell::new(at);
+        assert_eq!(
+            wait_until(at + us(8000), None, || time.get(), |d| time.set(at + d + us(2000))),
+            (us(8500), us(500))
+        );
+    }
+
+    #[test]
+    fn caps_stay_on_the_original_phase() {
+        for hz in [30, 40, 60, 120, 240] {
+            let interval = Duration::from_micros((1_000_000 + hz / 2) / hz);
+            let mut clock = Clock { interval, ..rebasing_clock() };
+            let start = clock.start;
+            for i in 0..500 {
+                let now = start + interval * i + Duration::from_micros(300);
+                let last = 40 + u64::from(i);
+                let p = clock.plan(now, last, interval, false, false);
+                assert_eq!((p.timed_out, p.deadline, p.tick), (false, start + interval * (i + 1), last + 1));
+            }
         }
     }
 
