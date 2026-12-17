@@ -2,6 +2,7 @@
 //!
 //! Read W11 JSON lines once. A profile nominates words for specialization,
 //! never proof of their runtime values. Every selected word needs a guard.
+//! The default profile is built in ([`BUILTIN_PROFILE`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
@@ -385,24 +386,69 @@ fn max_words_per_hash_from(
     Ok(parsed_max.unwrap_or(MAX_ASSUMPTIONS_PER_HASH))
 }
 
+/// The curated W11 profile built into the binary: 100%-invariant,
+/// CPU-written CBV words of the costliest native-4K compute and pixel
+/// programs (RTX 4080 open-world capture `uber_openworld_v2`), kept only
+/// where an offline audit showed the folded translation is accepted by
+/// `ConstAssumptions::specialize` (same host ABI), passes the SDK
+/// `dxil.dll` validator and is measurably smaller (fewer DXIL instructions,
+/// branches or loads). Only integer, mask, exact small-float and exact
+/// reciprocal values are admitted, never free camera/sun floats. It only
+/// nominates words: `crate::uber_guard` still checks every word of every
+/// command and runs the base PSO on any difference.
+pub(crate) const BUILTIN_PROFILE: &str = include_str!("uber_builtin.jsonl");
+
+/// Where the W11 profile comes from (`LARP_UBER_CONSTS_SPEC`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpecSource {
+    /// Unset, empty, `1`/`on`/`true`/`yes`, `builtin` or `default`: [`BUILTIN_PROFILE`].
+    Builtin,
+    /// `0`/`off`/`false`/`no`: no profile, no twins.
+    Off,
+    /// Anything else names a W11 JSON-lines file, as before.
+    File(std::ffi::OsString),
+}
+
+fn spec_source(raw: Option<&std::ffi::OsStr>) -> SpecSource {
+    let Some(raw) = raw else {
+        return SpecSource::Builtin;
+    };
+    match raw
+        .to_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("" | "1" | "on" | "true" | "yes" | "builtin" | "default") => SpecSource::Builtin,
+        Some("0" | "off" | "false" | "no") => SpecSource::Off,
+        _ => SpecSource::File(raw.to_owned()),
+    }
+}
+
 static PROFILE: OnceLock<Result<Option<UberProfile>, String>> = OnceLock::new();
 
 fn open() -> Result<Option<&'static UberProfile>, String> {
     PROFILE
         .get_or_init(|| {
-            let Some(path) = std::env::var_os(SPEC_ENV) else {
-                return Ok(None);
-            };
+            let source = spec_source(std::env::var_os(SPEC_ENV).as_deref());
             let min_draws = min_draws_from(std::env::var(MIN_DRAWS_ENV).ok().as_deref())?;
             let max_words_per_hash = max_words_per_hash_from(
                 std::env::var(SINGLE_WORD_ONLY_ENV).ok().as_deref(),
                 std::env::var(MAX_WORDS_PER_HASH_ENV).ok().as_deref(),
             )?;
-            let text = std::fs::read_to_string(&path).map_err(|e| {
-                format!("{SPEC_ENV}: {}: {e}", std::path::Path::new(&path).display())
-            })?;
-            let profile = profile_of_capped(&text, min_draws, max_words_per_hash)?;
+            let file;
+            let (text, from) = match &source {
+                SpecSource::Off => return Ok(None),
+                SpecSource::Builtin => (BUILTIN_PROFILE, "builtin".to_owned()),
+                SpecSource::File(path) => {
+                    let path = std::path::Path::new(path);
+                    file = std::fs::read_to_string(path)
+                        .map_err(|e| format!("{SPEC_ENV}: {}: {e}", path.display()))?;
+                    (file.as_str(), path.display().to_string())
+                }
+            };
+            let profile = profile_of_capped(text, min_draws, max_words_per_hash)?;
             tracing::info!(
+                from,
                 records = profile.records,
                 rejected = profile.rejected,
                 hashes = profile.by_hash.len(),
@@ -417,7 +463,10 @@ fn open() -> Result<Option<&'static UberProfile>, String> {
         .map_err(Clone::clone)
 }
 
-/// Opt-in runtime accessor. A missing or malformed file leaves the base PSO active.
+/// Runtime accessor, only while the W11 guard is on (`crate::uber_guard::enabled`).
+/// Without `LARP_UBER_CONSTS_SPEC` (or with `1`/`builtin`) it is the built-in
+/// curated profile; `0`/`off` disables it; a path overrides it. A missing or
+/// malformed file leaves the base PSO active.
 pub(crate) fn profile() -> Option<&'static UberProfile> {
     if !crate::uber_guard::enabled() {
         return None;
@@ -543,6 +592,93 @@ mod tests {
         candidate.code[0] = 1;
         candidate.assumptions = other.assumptions(HASH).unwrap();
         assert_ne!(key, candidate.pso_key("base"));
+    }
+
+    #[test]
+    fn builtin_profile_is_admitted_whole() {
+        assert!(
+            BUILTIN_PROFILE.len() < 64 * 1024,
+            "keep the built-in profile compact"
+        );
+        let rows: Vec<Record> = BUILTIN_PROFILE
+            .lines()
+            .map(|l| parse_line(l).unwrap())
+            .collect();
+        let mut words: HashMap<&str, usize> = HashMap::new();
+        for r in &rows {
+            // Only CPU-written CBV words of compute/pixel programs, one value
+            // on every observed draw, never a skipped or overflowing draw.
+            assert_eq!(r.kind, ConstKind::Cbv, "{}", r.hash);
+            assert!(matches!(r.stage.as_str(), "cs" | "ps"), "{}", r.hash);
+            assert_eq!(r.values.len(), 1, "{}", r.hash);
+            assert_eq!(r.values[0].1, r.total_draws, "{}", r.hash);
+            assert_eq!(
+                (r.gpu_written_skipped, r.unmapped_or_oob, r.overflow_draws),
+                (0, 0, 0),
+                "{}",
+                r.hash
+            );
+            assert!(r.total_draws >= 50, "{}", r.hash);
+            *words.entry(r.hash.as_str()).or_default() += 1;
+        }
+        // Every word survives the default admission and the per-hash cap, so
+        // the runtime twin is exactly the audited one.
+        let p = profile_of_capped(BUILTIN_PROFILE, DEFAULT_MIN_DRAWS, MAX_ASSUMPTIONS_PER_HASH)
+            .unwrap();
+        assert_eq!((p.records, p.rejected), (rows.len(), 0));
+        assert_eq!(p.by_hash.len(), words.len());
+        for (hash, n) in words {
+            assert!(n <= MAX_ASSUMPTIONS_PER_HASH, "{hash}");
+            let a = p.assumptions(hash).unwrap().as_slice();
+            assert_eq!(a.len(), n, "{hash}");
+            assert!(a.iter().all(|w| w.kind == ConstKind::Cbv), "{hash}");
+        }
+    }
+
+    #[test]
+    fn builtin_words_are_guarded_one_by_one() {
+        use crate::uber_guard::{ConstAssumption, ConstAssumptions, Outcome, Predicate};
+        let p = profile_of_capped(BUILTIN_PROFILE, DEFAULT_MIN_DRAWS, MAX_ASSUMPTIONS_PER_HASH)
+            .unwrap();
+        for (hash, a) in &p.by_hash {
+            // No CBV view bound for a word: the base runs, never the twin.
+            assert!(
+                matches!(
+                    Predicate::capture(a, |_| None, |_, _| None),
+                    Err(Outcome::Unmapped)
+                ),
+                "{hash}"
+            );
+            // Any single word with another value is another twin.
+            for i in 0..a.as_slice().len() {
+                let mut words: Vec<ConstAssumption> = a.as_slice().to_vec();
+                words[i].value ^= 1;
+                let other = ConstAssumptions::new(words).unwrap();
+                assert_ne!(other.cache_key(), a.cache_key(), "{hash}");
+            }
+        }
+    }
+
+    #[test]
+    fn spec_switch_defaults_to_builtin() {
+        use std::ffi::OsStr;
+        assert_eq!(spec_source(None), SpecSource::Builtin);
+        for on in ["", " ", "1", "ON", "true", "yes", "builtin", " Default "] {
+            assert_eq!(
+                spec_source(Some(OsStr::new(on))),
+                SpecSource::Builtin,
+                "{on:?}"
+            );
+        }
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert_eq!(
+                spec_source(Some(OsStr::new(off))),
+                SpecSource::Off,
+                "{off:?}"
+            );
+        }
+        let path = OsStr::new(r"C:\profiles\uber.jsonl");
+        assert_eq!(spec_source(Some(path)), SpecSource::File(path.to_owned()));
     }
 
     #[test]
