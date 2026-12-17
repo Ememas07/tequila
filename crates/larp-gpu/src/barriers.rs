@@ -1766,6 +1766,20 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[global], &[]);
 }
 
+/// Compute-to-compute UAV barrier (`SYNC_COMPUTE_SHADING` + `ACCESS_UNORDERED_ACCESS`).
+/// Used before `214cae4f6e1ef745` (exposure histogram sums) and on RR->SR fallback
+/// (adapted from larp-more-better v0.6.1, GPL-3.0-or-later).
+#[allow(dead_code)]
+pub(crate) fn compute_uav(list: &HostList) {
+    list.note_gpu_barrier_work();
+    list.bump_indirect_epoch();
+    let global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+    };
+    record(&list.list7, &[global], &[]);
+}
+
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {

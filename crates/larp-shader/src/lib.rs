@@ -231,6 +231,14 @@ pub const SWITCHES: &[&str] = &[
     "LARP_T253_BYPASS",
     "LARP_TILE_BALANCE_CLAMP",
     "LARP_W32_CBV_REMAT",
+    // Native 4K FPS Wave 2 (VODKA v0.7.7 shader fixes + LMB safety/tune profiles)
+    "LARP_JOIN_EDGES",
+    "LARP_LOOP_EXIT",
+    "LARP_PROMOTED_CBV_SHIFT",
+    "LARP_UNIFORM_FIRST_LANE",
+    "LARP_SOUND_LEGACY_MULS",
+    "LARP_FINITE_BLOOM",
+    "LARP_LMB_TUNE_PROFILES",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes
