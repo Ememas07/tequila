@@ -3,6 +3,7 @@
 //! Paging adapted from iPixzl/larp, a0267cf. Bounded paging waits,
 //! `DENY_OVERBUDGET` admission and the four-tier priorities adapted from
 //! larp-more-better v0.6.1 (`residency.rs`, GPL-3.0-or-later).
+//! Committed texture tiers adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -66,6 +67,36 @@ fn flag_on(value: Option<&str>) -> bool {
 pub(crate) fn priorities_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| flag_on(std::env::var("LARP_RESIDENCY_PRIORITY").ok().as_deref()))
+}
+
+/// Frame surfaces stay hot even when created as copy destinations or
+/// UAV-only textures. Leave ordinary read-only textures at WDDM's default.
+fn texture_priority(pool: crate::hostmem::Pool, flags: D3D12_RESOURCE_FLAGS) -> Option<Priority> {
+    use crate::hostmem::Pool;
+    if matches!(pool, Pool::FrameGen | Pool::RayReconstruction | Pool::Sharpen)
+        || flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        || flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        Some(Priority::Critical)
+    } else if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+        Some(Priority::Elevated)
+    } else {
+        None
+    }
+}
+
+/// Call at committed texture creation with the same pool as `hostmem::committed`.
+/// For placed textures only the owning heap can receive a priority.
+#[allow(dead_code)]
+pub(crate) fn set_committed_texture(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    pool: crate::hostmem::Pool,
+    flags: D3D12_RESOURCE_FLAGS,
+) {
+    if let Some(priority) = texture_priority(pool, flags) {
+        set_resource(device, texture, priority);
+    }
 }
 
 /// Sets the residency priority of a **committed** resource (never a placed
@@ -580,6 +611,25 @@ mod tests {
     use super::{
         GATE_WAIT, Priority, Publication, SETTLE_WAIT, flag_on, may_page_async, publication, room_of, wait_until,
     };
+
+    #[test]
+    fn committed_frame_surfaces_are_critical_regardless_of_usage_flags() {
+        use crate::hostmem::Pool;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use super::texture_priority;
+
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        for pool in [Pool::FrameGen, Pool::RayReconstruction, Pool::Sharpen] {
+            for flags in [D3D12_RESOURCE_FLAG_NONE, uav] {
+                assert_eq!(texture_priority(pool, flags), Some(Priority::Critical));
+            }
+        }
+        for flags in [D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL] {
+            assert_eq!(texture_priority(Pool::Textures, flags | uav), Some(Priority::Critical));
+        }
+        assert_eq!(texture_priority(Pool::Textures, uav), Some(Priority::Elevated));
+        assert_eq!(texture_priority(Pool::Textures, D3D12_RESOURCE_FLAG_NONE), None);
+    }
 
     #[test]
     fn priority_switch_defaults_on_and_respects_opt_out() {
