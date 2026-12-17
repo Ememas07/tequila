@@ -13,8 +13,8 @@
 // - OSG1: SV_Target0 (xyzw), SV_Target1 (xyzw), SV_Target2 (xy).
 //
 // Optimizations vs translated DXIL (1,762 IR insts, live_quad_kills=2, 31 quadReadLaneAt):
-// - Finish quad derivatives before alpha discard. Only surviving pixels fetch object metadata,
-//   test voxel volumes and dither. Defer shading and motion until both tests pass.
+// - Reject whole quads before the normal and specular samples. Keep rejected lanes
+//   of mixed quads through the transformed normal derivatives for specular AA.
 // - Native `ddx_coarse`/`ddy_coarse` eliminates all 31 manual `quadReadLaneAt` swizzles.
 // - Skips grazing-angle derivative/cross/normalize/pow completely when `grazingExp == 0`.
 // - Hoists voxel volume descriptor handle + `maxDist` out of the volume loop and vectorizes the
@@ -108,6 +108,182 @@ struct PSOutput
     float2 rt2 : SV_Target2;
 };
 
+float filter_voxels(ByteAddressBuffer matBuf, uint matBase, uint foundBfOff,
+                    uint3 foundDims, float3 foundGridPos, float falloffExp, bool positive)
+{
+    int3 baseCell = int3(floor(foundGridPos));
+    float3 fracOff = 0.5f - foundGridPos;
+    const float NEG_TWO_THIRDS = asfloat(0xbf2aaaabu);
+
+    float occSum = 0.0f;
+    float wSum = 0.0f;
+
+    // Positive falloff has compact support. The zero and negative
+    // cases still visit all 27 taps, in the same x/y/z order.
+    for (int ox = -1; ox <= 1; ++ox)
+    {
+        int cx = baseCell.x + ox;
+        bool inX = (uint(cx) < foundDims.x);
+        float dx = fracOff.x + float(cx);
+        float dx2 = dx * dx;
+
+        for (int oy = -1; oy <= 1; ++oy)
+        {
+            int cy = baseCell.y + oy;
+            bool inXY = inX && (uint(cy) < foundDims.y);
+            float dy = fracOff.y + float(cy);
+            float dxy2 = mad(dy, dy, dx2);
+            if (positive & (dxy2 >= 2.25f)) continue;
+
+            for (int oz = -1; oz <= 1; ++oz)
+            {
+                int cz = baseCell.z + oz;
+                float w = 1.0f;
+                [branch]
+                if (positive | (falloffExp != 0.0f))
+                {
+                    float dz = fracOff.z + float(cz);
+                    float d2 = mad(dz, dz, dxy2);
+                    if (positive & (d2 >= 2.25f)) continue;
+                    float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
+                    [branch]
+                    if (positive & (falloffExp == 1.0f))
+                        w = t;
+                    else if (positive & (falloffExp == 2.0f))
+                        w = t * t;
+                    else
+                        w = exp2(falloffExp * log2(t));
+                }
+
+                if (inXY && (uint(cz) < foundDims.z))
+                {
+                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
+                    uint wordOff = (bitIdx >> 5u) << 2u;
+                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
+                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
+                        occSum += w;
+                }
+                wSum += w;
+            }
+        }
+    }
+
+    return mad(-occSum, rcp(wSum), 1.0f);
+}
+
+float voxel_visibility(uint tabA, uint tabB, ByteAddressBuffer matBuf, uint matBase,
+                       float3 position, bool fadeEnabled, out uint objFlags)
+{
+    uint voxCfgBase;
+    ByteAddressBuffer voxCfgBuf = open_raw(tabA, 288u, voxCfgBase);
+    uint voxGlobalFlags = voxCfgBuf.Load(raw_off(voxCfgBase, 40u));
+    bool useVolumes = (voxGlobalFlags & 1u) != 0u;
+
+    // Only voxel tests and distance fade use the object record. Both
+    // switches are draw constants, so the entire draw can bypass the chain.
+    objFlags = 0u;
+    [branch]
+    if (!(useVolumes | fadeEnabled))
+        return 1.0f;
+
+    uint propBase;
+    ByteAddressBuffer propBuf = open_raw(tabB, 96u, propBase);
+    uint propIdx = propBuf.Load(raw_off(propBase, 20u));
+    uint objTblBase;
+    ByteAddressBuffer objTblBuf = open_raw(tabA, 2848u, objTblBase);
+    uint objPacked = objTblBuf.Load(raw_off(objTblBase, propIdx * 48u + 36u));
+    uint objOff = (objPacked & 0xffffu) * 76u;
+    uint objVoxBase;
+    ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
+    objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
+
+    [branch]
+    if (!useVolumes || (objFlags & 16u) != 0u)
+        return 1.0f;
+
+    uint volCount = WaveReadLaneFirst(min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u));
+    [branch]
+    if (volCount == 0u)
+        return 1.0f;
+
+    uint camBase;
+    ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
+    float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
+    float3 relPos = position - camOrigin;
+
+    uint voxDescBase;
+    ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
+    float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
+
+    uint foundBfOff = 0xffffffffu;
+    float3 foundSize = 0.0f;
+    float3 foundGridPos = float3(0.0f, 0.0f, 0.0f);
+    float foundSdf = 1.0f;
+
+    for (uint vi = 0u; vi < volCount; ++vi)
+    {
+        uint volIdx = objVoxBuf.Load(raw_off(objVoxBase, objOff + 4u + (vi << 2u)));
+        uint volOff = volIdx * 84u;
+
+        uint bfByteOff = voxDescBuf.Load(raw_off(voxDescBase, volOff));
+        if (bfByteOff == 0xffffffffu) continue;
+
+        float4 r0 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 4u)));
+        float4 r1 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 20u)));
+        float4 r2 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 36u)));
+        float3 d = relPos - float3(r0.w, r1.w, r2.w);
+        float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
+
+        uint4 dMin = voxDescBuf.Load4(raw_off(voxDescBase, volOff + 52u));
+        float3 bMax = asfloat(voxDescBuf.Load3(raw_off(voxDescBase, volOff + 68u)));
+
+        uint dimsPacked = dMin.x;
+        float3 bMin = asfloat(dMin.yzw);
+        uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
+        float3 fDims = float3(dims);
+        float3 localOffset = local - bMin;
+        float3 voxelSize = (bMax - bMin) * rcp(fDims);
+
+        float3 gridPos = localOffset * rcp(voxelSize);
+
+        float sdf;
+        if (all(gridPos >= 0.0f) && all(gridPos < fDims))
+        {
+            float3 edgeDist = min(fDims - gridPos, gridPos) * voxelSize;
+            sdf = -min(edgeDist.x, min(edgeDist.y, edgeDist.z));
+        }
+        else
+        {
+            float3 delta = (gridPos - clamp(gridPos, 0.0f, fDims)) * voxelSize;
+            sdf = length(delta);
+        }
+
+        if (sdf <= maxDist)
+        {
+            foundBfOff = bfByteOff;
+            foundSize = fDims;
+            foundGridPos = gridPos;
+            foundSdf = sdf;
+            break;
+        }
+    }
+
+    // The first volume within maxDist wins even if the point is outside.
+    // A positive sentinel also covers the no-hit case.
+    [branch]
+    if (foundSdf <= 0.0f)
+    {
+        float falloffExp = asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 12u)));
+        // Ten-bit dimensions round-trip exactly. Only the filter needs integers.
+        // Specialize outside the tap loop to avoid testing the sign per tap.
+        [branch]
+        if (falloffExp > 0.0f)
+            return filter_voxels(matBuf, matBase, foundBfOff, uint3(foundSize), foundGridPos, falloffExp, true);
+        return filter_voxels(matBuf, matBase, foundBfOff, uint3(foundSize), foundGridPos, falloffExp, false);
+    }
+    return 1.0f;
+}
+
 PSOutput main(PSInput inp)
 {
     const uint tabA       = ud[2].x;
@@ -116,22 +292,16 @@ PSOutput main(PSInput inp)
     const uint matByteOff = ud[3].z;
 
     const float2 uv = inp.tc0.xy;
-    const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;
 
     // Bindless texture indices from buffer at table A + 0xac0 (2752), also used as voxel bitfield buffer.
     uint matBase;
     ByteAddressBuffer matBuf = open_raw(tabA, 2752u, matBase);
     uint3 texIndices = matBuf.Load3(raw_off(matBase, matByteOff));
     const uint albedoSlot = title_slot(texIndices.x);
-    const uint specSlot   = title_slot(texIndices.y);
-    const uint normSlot   = title_slot(texIndices.z);
-
-    // Sample albedo texture (SamplerDescriptorHeap[82]) before Kill #1.
     Texture2D<float4> albedoTex = ResourceDescriptorHeap[albedoSlot];
     SamplerState sampAlbedo = SamplerDescriptorHeap[82];
-    float4 albedo = albedoTex.Sample(sampAlbedo, uv);
 
-    // Open material CBV (table C + 0x000) and check Kill #1 (grazing-angle / alpha cutoff).
+    // Open material CBV (table C + 0x000) and resolve the grazing-angle cutoff.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
     // Fade enable and the three cutoff words are contiguous in a valid
@@ -151,7 +321,8 @@ PSOutput main(PSInput inp)
     const float baseCutoff = asfloat(cutoff.y);
     const float grazingExp = asfloat(cutoff.z);
     const float maxCutoff  = asfloat(cutoff.w);
-    bool alphaRejected = false;
+    const bool fadeEnabled = cutoff.x != 0u;
+    float threshold = 0.0f;
 
     [branch]
     if (grazingExp != 0.0f)
@@ -161,15 +332,24 @@ PSOutput main(PSInput inp)
         float3 faceN = safe_normalize(cross(dpdx, dpdy));
         float3 viewN = safe_normalize(inp.tc11);
         float ndotv = abs(dot(viewN, faceN));
-        float thresh = min(maxCutoff, baseCutoff + (1.0f - exp2(grazingExp * log2(ndotv))));
-        alphaRejected = thresh > saturate(albedo.a);
+        threshold = min(maxCutoff, baseCutoff + (1.0f - exp2(grazingExp * log2(ndotv))));
     }
     else if (baseCutoff != 0.0f)
     {
-        alphaRejected = min(maxCutoff, baseCutoff) > saturate(albedo.a);
+        threshold = min(maxCutoff, baseCutoff);
     }
 
-    // Sample normal & spec/rough/tint maps (implicit derivatives valid for whole 2x2 quad).
+    float4 albedo = albedoTex.Sample(sampAlbedo, uv);
+    bool alphaRejected = threshold > saturate(albedo.a);
+
+    // Specular AA needs rejected neighbors too. Clip only entire quads
+    // here, leaving mixed quads intact for implicit LOD and normal derivatives.
+    uint reject = uint(alphaRejected | IsHelperLane());
+    uint rowRejected = reject & QuadReadAcrossX(reject);
+    clip(-int(rowRejected & QuadReadAcrossY(rowRejected)));
+
+    const uint specSlot = title_slot(texIndices.y);
+    const uint normSlot = title_slot(texIndices.z);
     Texture2D<float4> normTex = ResourceDescriptorHeap[normSlot];
     Texture2D<float4> specTex = ResourceDescriptorHeap[specSlot];
     SamplerState sampNorm = SamplerDescriptorHeap[75];
@@ -189,15 +369,16 @@ PSOutput main(PSInput inp)
         nTS_xy *= c84.x;
     }
 
+    const float faceSign = (inp.isFrontFace != 0u) ? 1.0f : -1.0f;
     float3 vtxN = inp.tc1 * faceSign;
     float3 N_ws = safe_normalize(inp.tc2 * nTS_xy.x + inp.tc3 * nTS_xy.y + vtxN * nTS_z);
 
     // Specular anti-aliasing from coarse normal derivatives + grazing roughness boost.
     float3 dNdx = ddx_coarse(N_ws);
     float3 dNdy = ddy_coarse(N_ws);
-    // Kill #1: all implicit LOD samples and coarse derivatives have consumed the full quad.
+    // Finish the alpha test now that mixed quads have supplied all derivatives.
     [branch]
-    if (alphaRejected || IsHelperLane())
+    if (reject != 0u)
     {
         discard;
         return (PSOutput)0;
@@ -206,208 +387,32 @@ PSOutput main(PSInput inp)
     // Reduce six derivative components to one scalar before the voxel loop.
     float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
 
-    // Object metadata lookup: table B + 0x60 -> table A + 0xb20 -> table A + 0x320.
-    uint propBase;
-    ByteAddressBuffer propBuf = open_raw(tabB, 96u, propBase);
-    uint propIdx = propBuf.Load(raw_off(propBase, 20u));
+    // Consume vertex tint, specular map and tangent frame before the volume walk.
+    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
+    float luma = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
+    float tintLuma = c20.y * luma;
+    float tintMask = c20.x * (specSample.a * inp.color1.w);
+    float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
 
-    uint objTblBase;
-    ByteAddressBuffer objTblBuf = open_raw(tabA, 2848u, objTblBase);
-    uint objPacked = objTblBuf.Load(raw_off(objTblBase, propIdx * 48u + 36u));
-    const uint objOff = (objPacked & 0xffffu) * 76u;
+    float3 viewDir = safe_normalize(inp.tc4);
+    float fres1 = saturate(1.0f + dot(N_ws, viewDir));
+    float fres2 = fres1 * fres1;
+    float fres4 = fres2 * fres2;
+    float fres10 = (fres4 * fres4) * fres2;
+    float baseRough = mad(fres10, mad(c84.y + 1.0f, specSample.g, -specSample.g), specSample.g);
 
-    uint voxCfgBase;
-    ByteAddressBuffer voxCfgBuf = open_raw(tabA, 288u, voxCfgBase);
-    uint voxGlobalFlags = voxCfgBuf.Load(raw_off(voxCfgBase, 40u));
+    // Octahedral normal encoding.
+    float invL1 = rcp(abs(N_ws.y) + abs(N_ws.x) + abs(N_ws.z));
+    float nx = N_ws.x * invL1;
+    float ny = N_ws.y * invL1;
+    float negNz = saturate(N_ws.z * (-invL1));
+    float encX = mad(mad(N_ws.x, invL1, (nx >= 0.0f) ? negNz : -negNz), 0.5f, 0.5f);
+    float encY = mad(mad(N_ws.y, invL1, (ny >= 0.0f) ? negNz : -negNz), 0.5f, 0.5f);
 
-    uint objVoxBase;
-    ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
-    uint objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
+    float scaledAlpha = c84.z * albedo.a;
 
-    // Only the final dither test consumes voxOcc.
-    float voxOcc = 1.0f;
-    [branch]
-    if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u)
-    {
-        // Both object lookup keys come from draw constants. No quad operations remain.
-        uint volCount = WaveReadLaneFirst(min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u));
-        [branch]
-        if (volCount > 0u)
-        {
-            uint camBase;
-            ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
-            float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
-            float3 relPos = inp.tc4 - camOrigin;
-
-            uint voxDescBase;
-            ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
-            float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
-
-            bool foundVol = false;
-            uint foundBfOff = 0xffffffffu;
-            uint3 foundDims = uint3(0u, 0u, 0u);
-            float3 foundGridPos = float3(0.0f, 0.0f, 0.0f);
-            float foundSdf = 1.0f;
-
-            for (uint vi = 0u; vi < volCount; ++vi)
-            {
-                uint volIdx = objVoxBuf.Load(raw_off(objVoxBase, objOff + 4u + (vi << 2u)));
-                uint volOff = volIdx * 84u;
-
-                uint bfByteOff = voxDescBuf.Load(raw_off(voxDescBase, volOff));
-                float4 r0 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 4u)));
-                float4 r1 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 20u)));
-                float4 r2 = asfloat(voxDescBuf.Load4(raw_off(voxDescBase, volOff + 36u)));
-                uint4 dMin = voxDescBuf.Load4(raw_off(voxDescBase, volOff + 52u));
-                float3 bMax = asfloat(voxDescBuf.Load3(raw_off(voxDescBase, volOff + 68u)));
-
-                uint dimsPacked = dMin.x;
-                float3 bMin = asfloat(dMin.yzw);
-                uint3 dims = uint3(dimsPacked & 1023u, (dimsPacked >> 10u) & 1023u, (dimsPacked >> 20u) & 1023u);
-                float3 fDims = float3(dims);
-                float3 voxelSize = (bMax - bMin) * rcp(fDims);
-
-                float3 d = relPos - float3(r0.w, r1.w, r2.w);
-                float3 local = d.x * r0.xyz + d.y * r1.xyz + d.z * r2.xyz;
-                float3 gridPos = (local - bMin) * rcp(voxelSize);
-
-                float sdf;
-                if (all(gridPos >= 0.0f) && all(gridPos < fDims))
-                {
-                    float3 edgeDist = min(fDims - gridPos, gridPos) * voxelSize;
-                    sdf = -min(edgeDist.x, min(edgeDist.y, edgeDist.z));
-                }
-                else
-                {
-                    float3 delta = (gridPos - clamp(gridPos, 0.0f, fDims)) * voxelSize;
-                    sdf = length(delta);
-                }
-
-                if (bfByteOff != 0xffffffffu && sdf <= maxDist)
-                {
-                    foundVol = true;
-                    foundBfOff = bfByteOff;
-                    foundDims = dims;
-                    foundGridPos = gridPos;
-                    foundSdf = sdf;
-                    break;
-                }
-            }
-
-            [branch]
-            if (foundVol && foundSdf <= 0.0f)
-            {
-                float falloffExp = asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 12u)));
-                int3 baseCell = int3(floor(foundGridPos));
-                float3 fracOff = 0.5f - foundGridPos;
-                const float NEG_TWO_THIRDS = asfloat(0xbf2aaaabu);
-
-                float occSum = 0.0f;
-                float wSum = 0.0f;
-
-                [branch]
-                if (falloffExp > 0.0f)
-                {
-                    for (int ox = -1; ox <= 1; ++ox)
-                    {
-                        int cx = baseCell.x + ox;
-                        bool inX = (uint(cx) < foundDims.x);
-                        float dx = fracOff.x + float(cx);
-                        float dx2 = dx * dx;
-
-                        for (int oy = -1; oy <= 1; ++oy)
-                        {
-                            int cy = baseCell.y + oy;
-                            bool inXY = inX && (uint(cy) < foundDims.y);
-                            float dy = fracOff.y + float(cy);
-                            float dxy2 = mad(dy, dy, dx2);
-                            if (dxy2 >= 2.25f) continue;
-
-                            for (int oz = -1; oz <= 1; ++oz)
-                            {
-                                int cz = baseCell.z + oz;
-                                float dz = fracOff.z + float(cz);
-                                float d2 = mad(dz, dz, dxy2);
-                                if (d2 >= 2.25f) continue;
-
-                                float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
-                                float w;
-                                [branch]
-                                if (falloffExp == 1.0f)
-                                {
-                                    w = t;
-                                }
-                                else if (falloffExp == 2.0f)
-                                {
-                                    w = t * t;
-                                }
-                                else
-                                {
-                                    w = exp2(falloffExp * log2(t));
-                                }
-
-                                if (inXY && (uint(cz) < foundDims.z))
-                                {
-                                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                    uint wordOff = (bitIdx >> 5u) << 2u;
-                                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
-                                    {
-                                        occSum += w;
-                                    }
-                                }
-                                wSum += w;
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    for (int ox = -1; ox <= 1; ++ox)
-                    {
-                        int cx = baseCell.x + ox;
-                        bool inX = (uint(cx) < foundDims.x);
-                        float dx = fracOff.x + float(cx);
-                        float dx2 = dx * dx;
-
-                        for (int oy = -1; oy <= 1; ++oy)
-                        {
-                            int cy = baseCell.y + oy;
-                            bool inXY = inX && (uint(cy) < foundDims.y);
-                            float dy = fracOff.y + float(cy);
-                            float dxy2 = mad(dy, dy, dx2);
-
-                            for (int oz = -1; oz <= 1; ++oz)
-                            {
-                                int cz = baseCell.z + oz;
-                                float w = 1.0f;
-                                if (falloffExp != 0.0f)
-                                {
-                                    float dz = fracOff.z + float(cz);
-                                    float t = saturate((sqrt(mad(dz, dz, dxy2)) - 1.5f) * NEG_TWO_THIRDS);
-                                    w = exp2(falloffExp * log2(t));
-                                }
-
-                                if (inXY && (uint(cz) < foundDims.z))
-                                {
-                                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
-                                    uint wordOff = (bitIdx >> 5u) << 2u;
-                                    uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
-                                    if ((bits & (1u << (bitIdx & 31u))) != 0u)
-                                    {
-                                        occSum += w;
-                                    }
-                                }
-                                wSum += w;
-                            }
-                        }
-                    }
-                }
-
-                voxOcc = mad(-occSum, rcp(wSum), 1.0f);
-            }
-        }
-    }
+    uint objFlags;
+    float voxOcc = voxel_visibility(tabA, tabB, matBuf, matBase, inp.tc4, fadeEnabled, objFlags);
 
     uint frmBase;
     ByteAddressBuffer frmBuf = open_raw(tabA, 1760u, frmBase); // 0x6e0
@@ -416,7 +421,7 @@ PSOutput main(PSInput inp)
     float opacity = voxOcc * inp.color3;
 
     [branch]
-    if ((objFlags & 2u) == 0u && cutoff.x != 0u)
+    if ((objFlags & 2u) == 0u && fadeEnabled)
     {
         float2 fadeRange = asfloat(frmBuf.Load2(raw_off(frmBase, 1512u))); // 0x5e8, 0x5ec
         float fadeT = saturate(fadeRange.y * (inp.svPos.w - fadeRange.x));
@@ -426,7 +431,7 @@ PSOutput main(PSInput inp)
         uvInt = int(fadeT3 * float(uvInt));
     }
 
-    // Interleaved Gradient Noise dither test (Kill #2).
+    // Interleaved Gradient Noise dither test.
     uint frameIdx = frmBuf.Load(raw_off(frmBase, 1520u)); // 0x5f0
     uint seed = (((uint(uvInt) << 4u) | 9u) + frameIdx) & 63u;
     float2 ignPos = mad(asfloat(0x40b2d2d8u), float(seed), inp.svPos.xy);
@@ -444,7 +449,7 @@ PSOutput main(PSInput inp)
 
     float invOp = 1.0f - opacity;
     float fadeFactor = (ditherInv != 0u) ? (ditherFadeW * invOp) : mad(-ditherFadeW, invOp, 1.0f);
-    float alphaVal = saturate((c84.z * albedo.a) * alphaMul);
+    float alphaVal = saturate(scaledAlpha * alphaMul);
     [branch]
     if (ign > alphaVal * fadeFactor)
     {
@@ -457,20 +462,7 @@ PSOutput main(PSInput inp)
     const float INV_TWO_PI = asfloat(0x3e22f983u);
     float specAA = sqrt(min(asfloat(0x3e3851ecu), (INV_TWO_PI * normVar) * (roughMipBias + 1.0f)));
 
-    float3 viewDir = safe_normalize(inp.tc4);
-    float fres1 = saturate(1.0f + dot(N_ws, viewDir));
-    float fres2 = fres1 * fres1;
-    float fres4 = fres2 * fres2;
-    float fres10 = (fres4 * fres4) * fres2;
-    float baseRough = mad(fres10, mad(c84.y + 1.0f, specSample.g, -specSample.g), specSample.g);
     float roughness = saturate(baseRough + specAA);
-
-    // Albedo vertex tinting.
-    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
-    float luma = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
-    float tintLuma = c20.y * luma;
-    float tintMask = c20.x * (specSample.a * inp.color1.w);
-    float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
 
     // Motion vectors and the same cubic distance fade used for the dither seed.
     uint jitterBase;
@@ -480,14 +472,6 @@ PSOutput main(PSInput inp)
     float invPrevW = rcp(inp.tc6.w);
     float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy));
     mv *= motionFade;
-
-    // Octahedral normal encoding.
-    float invL1 = rcp(abs(N_ws.y) + abs(N_ws.x) + abs(N_ws.z));
-    float nx = N_ws.x * invL1;
-    float ny = N_ws.y * invL1;
-    float negNz = saturate(N_ws.z * (-invL1));
-    float encX = mad(mad(N_ws.x, invL1, (nx >= 0.0f) ? negNz : -negNz), 0.5f, 0.5f);
-    float encY = mad(mad(N_ws.y, invL1, (ny >= 0.0f) ? negNz : -negNz), 0.5f, 0.5f);
 
     float invSpecR = 1.0f - specSample.r;
 
