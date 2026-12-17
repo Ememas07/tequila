@@ -238,9 +238,12 @@ struct Limits {
 impl Limits {
     /// Before `LARP_HOST_BOUNDED_REAP`.
     const WIDE: Self = Self { slice: 256, objects: 16_384, bytes: 64 << 20 };
-    /// 64-object passes, 4096 objects or 64 MiB waiting (larp-more-better's
-    /// completion reaper watermarks).
-    const BOUNDED: Self = Self { slice: 64, objects: 4096, bytes: 64 << 20 };
+    /// 64-object passes, 12288 objects or 64 MiB waiting (larp-more-better's
+    /// completion reaper watermarks, the object count tripled for Tequila
+    /// 0.3.0: an ADS zoom or a Vice City fly-in retires thousands of small
+    /// mip textures at once, and past 4096 the rest went to WDDM `Release`
+    /// inline on the render thread).
+    const BOUNDED: Self = Self { slice: 64, objects: 12_288, bytes: 64 << 20 };
 
     fn current() -> Self {
         if bounded_reap() { Self::BOUNDED } else { Self::WIDE }
@@ -372,12 +375,13 @@ mod reap_tests {
     }
 
     #[test]
-    fn bounded_reap_takes_64_and_spills_past_4096_objects_or_64_mib() {
+    fn bounded_reap_takes_64_and_spills_past_12288_objects_or_64_mib() {
         let b = Limits::BOUNDED;
-        assert_eq!((b.slice, b.objects, b.bytes), (64, 4096, 64 << 20));
+        assert_eq!((b.slice, b.objects, b.bytes), (64, 12_288, 64 << 20));
         assert!(b.admits(0, 0, 0));
-        assert!(b.admits(4095, 0, 1));
-        assert!(!b.admits(4096, 0, 0), "the object watermark spills inline");
+        assert!(b.admits(4096, 0, 1), "an ADS burst past the old watermark still waits");
+        assert!(b.admits(12_287, 0, 1));
+        assert!(!b.admits(12_288, 0, 0), "the object watermark spills inline");
         assert!(b.admits(10, (64 << 20) - 16, 16));
         assert!(!b.admits(10, (64 << 20) - 16, 17), "the byte watermark spills inline");
         assert!(!b.admits(0, 64 << 20, 1));
@@ -385,7 +389,7 @@ mod reap_tests {
         assert!(!b.admits(0, 0, (64 << 20) + 1));
         // The earlier limits are kept for the opt-out.
         let w = Limits::WIDE;
-        assert!(w.admits(4096, 0, 0) && !w.admits(16_384, 0, 0));
+        assert!(w.admits(12_288, 0, 0) && !w.admits(16_384, 0, 0));
         assert!(w.slice > b.slice);
     }
 }
