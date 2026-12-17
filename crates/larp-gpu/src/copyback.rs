@@ -213,6 +213,39 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// Ranges in order, those that overlap or touch as one.
+pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // Readback runs are already sorted within each list. Keep their allocation
+    // and only sort when combining lists disturbed that order.
+    // readbacks::copies has already removed empty and clipped spans. Other
+    // callers (host queue touch tracking) retain isolated point markers.
+    if !ranges.is_sorted() {
+        ranges.sort_unstable();
+    }
+    ranges.dedup_by(|next, last| {
+        if next.0 > last.1 {
+            return false;
+        }
+        last.1 = last.1.max(next.1);
+        true
+    });
+    ranges
+}
+
+/// Bracket each source once while retaining every distinct mapped destination.
+/// Avoid hashing the common one- or two-source submission.
+fn unique_sources<K, T>(work: &[(K, Arc<T>)]) -> impl Iterator<Item = &Arc<T>> {
+    let mut seen = crate::host::FastSet::default();
+    work.iter().enumerate().filter_map(move |(i, (_, copy))| {
+        let first = if work.len() <= 8 {
+            !work[..i].iter().any(|(_, prior)| Arc::ptr_eq(prior, copy))
+        } else {
+            seen.insert(Arc::as_ptr(copy) as usize)
+        };
+        first.then_some(copy)
+    })
+}
+
 /// Records into the tail of submission `number` of `runs` to copy each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -232,7 +265,9 @@ pub(crate) fn behind<'a>(
     let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
-    // The readback objects the runs' lists wrote, and the check's compares.
+    // readbacks::copies groups all lists by live object generation and
+    // clips before joined(). The same intervals drive GPU copies and CPU
+    // landing, so neither side can overwrite a gap between writes.
     let buffer_copies = readbacks::copies(host, runs, number);
     if kept.is_empty() && buffer_copies.is_empty() {
         return;
@@ -251,12 +286,7 @@ pub(crate) fn behind<'a>(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        // Multiple mapped destinations may share one texture. Keep each
-        // copy, but bracket the source only once, including queue evidence.
-        if kept[..i].iter().any(|(_, prior)| Arc::ptr_eq(prior, copy)) {
-            continue;
-        }
+    for copy in unique_sources(&kept) {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if there.is_empty() {
             continue;
@@ -278,7 +308,11 @@ pub(crate) fn behind<'a>(
     // This leaves CopyBufferRegion and CopyTextureRegion contiguous, with
     // no layout restore or global UAV barrier between them. Both still
     // complete in the original submission's final fence group.
-    readbacks::record(list, &buffer_copies);
+    // One call for the submission. record emits one UAV wait for all
+    // nonempty ranges, then one CopyBufferRegion per joined interval.
+    if !buffer_copies.is_empty() {
+        readbacks::record(list, &buffer_copies);
+    }
     buffers::record(list, &kept);
     crate::barriers::record_textures(list, &from);
     tail.finish_mark();
@@ -397,4 +431,52 @@ pub(crate) fn report(frames: f64) {
         ever[WATER_READS + 1],
         ever[WATER_READS],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copyback_joins_across_lists_in_place_and_preserves_single_byte_gaps() {
+        let spans = vec![(20, 28), (8, 10), (10, 15), (8, 10), (16, 22), (9, 11)];
+        let storage = spans.as_ptr();
+        let merged = joined(spans);
+        assert_eq!(merged.as_ptr(), storage);
+        assert_eq!(merged, [(8, 15), (16, 28)]);
+        assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn copyback_coverage_matches_each_declared_byte() {
+        for seed in 0..128usize {
+            let ranges: Vec<_> = (0..32).map(|i| {
+                let start = (seed * 37 + i * 19) % 240;
+                (start, start + (seed ^ i) % 13)
+            }).collect();
+            let mut expected = [false; 256];
+            for &(lo, hi) in &ranges {
+                expected[lo..hi].fill(true);
+            }
+            let mut actual = [false; 256];
+            for (lo, hi) in joined(ranges.into_iter().filter(|(lo, hi)| lo < hi).collect()) {
+                assert!(lo < hi && !actual[lo..hi].contains(&true));
+                actual[lo..hi].fill(true);
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn copies_sharing_a_source_keep_all_destinations_and_one_bracket() {
+        let a = Arc::new(1);
+        let b = Arc::new(1);
+        for n in [2, 8, 9, 64] {
+            let work: Vec<_> = (0..n).map(|i| (i, if i == 1 { b.clone() } else { a.clone() })).collect();
+            let sources: Vec<_> = unique_sources(&work).collect();
+            assert_eq!(sources.len(), 2);
+            assert!(Arc::ptr_eq(sources[0], &a) && Arc::ptr_eq(sources[1], &b));
+            assert_eq!(work.len(), n);
+        }
+    }
 }
