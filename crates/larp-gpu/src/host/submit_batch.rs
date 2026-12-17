@@ -79,7 +79,16 @@ pub(super) fn batching(
 /// groups, and stay at precisely the same command-list boundaries.
 pub(super) fn prepend<T>(preludes: &mut Vec<T>, lists: &mut Vec<T>, ends: &mut [usize]) -> usize {
     let prefix = preludes.len();
-    preludes.append(lists);
+    // The host reserves twice the number of title runs and reuses the
+    // resulting vector on the next submission. Keep that storage when
+    // appending to the short-lived prelude would otherwise reallocate.
+    if lists.len() > preludes.capacity() - prefix && prefix <= lists.capacity() - lists.len() {
+        lists.append(preludes);
+        lists.rotate_right(prefix);
+        std::mem::swap(preludes, lists);
+    } else {
+        preludes.append(lists);
+    }
     for end in ends {
         *end += prefix;
     }
@@ -87,6 +96,18 @@ pub(super) fn prepend<T>(preludes: &mut Vec<T>, lists: &mut Vec<T>, ends: &mut [
 }
 
 static MERGED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl super::HostList {
+    /// Snapshot just the submission's candidate keys while looking for
+    /// readback writes. Do not clone every written texture to find out
+    /// that none of them has a mapped destination. Release the list lock
+    /// before consulting the texture registry (which can lock lists).
+    pub(crate) fn copyback_candidates(&self, textures: &mut smallvec::SmallVec<[usize; 64]>) -> bool {
+        let deferred = self.deferred();
+        textures.extend(deferred.wrote.keys().copied());
+        !deferred.readbacks.is_empty()
+    }
+}
 
 /// A [`Batching::Flush`] sent `lists` helper lists in one call.
 pub(super) fn merged(lists: usize) {
@@ -121,6 +142,24 @@ mod tests {
             preludes,
             ["object", "mip", "texture", "title 0", "title 1", "readback"]
         );
+    }
+
+    #[test]
+    fn large_groups_reuse_title_storage_and_preserve_every_fence() {
+        for count in 1..=64 {
+            for prefix in 1..=8 {
+                let mut helpers = (0..prefix).collect::<Vec<_>>();
+                let mut lists = Vec::with_capacity(count + prefix);
+                let storage = lists.as_ptr();
+                lists.extend(prefix..prefix + count);
+                let mut ends = [0, count / 2, count / 2, count];
+                assert_eq!(prepend(&mut helpers, &mut lists, &mut ends), prefix);
+                assert!(lists.is_empty());
+                assert_eq!(helpers.as_ptr(), storage);
+                assert!(helpers.into_iter().eq(0..prefix + count));
+                assert_eq!(ends, [prefix, prefix + count / 2, prefix + count / 2, prefix + count]);
+            }
+        }
     }
 
     #[test]

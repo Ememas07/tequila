@@ -161,6 +161,36 @@ mod tests {
     }
 
     #[test]
+    fn skipped_submissions_never_publish_a_speculative_zero() {
+        // Exercise every five-recording sequence of skipped, unused,
+        // uncharged and charged list recordings with both policies.
+        for policy in [false, true] {
+            for mut sequence in 0..4usize.pow(5) {
+                let mut primed = false;
+                let mut card_zero = false;
+                for _ in 0..5 {
+                    let action = sequence % 4;
+                    sequence /= 4;
+                    let begin = zero_at_begin(policy, primed);
+                    assert!(begin || card_zero);
+                    let used = action != 1;
+                    let charged = action == 3;
+                    let state = if begin || charged { STATE_UAV } else { STATE_COMMON };
+                    let close = at_close(used, state, policy);
+                    if action == 0 {
+                        continue;
+                    }
+                    if used && (begin || charged) {
+                        card_zero = policy;
+                    }
+                    primed = leaves_zeroed(close, policy, primed);
+                    assert_eq!(primed, card_zero);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn override_is_scoped_to_the_closure() {
         let outer = budget_zero_at_close();
         with_budget_zero_at_close(!outer, || assert_eq!(budget_zero_at_close(), !outer));

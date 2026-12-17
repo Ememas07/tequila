@@ -71,8 +71,17 @@ impl<T: Clone> Registry<T> {
         let path = dir.join(FILE);
         let mut refused = 0u32;
         let cut = with_list_lock(dir, || {
-            let bytes = std::fs::read(&path).unwrap_or_default();
-            for root in parse(&bytes).0 {
+            // Replay and repair use the same snapshot, including when
+            // thousands of older, per-PSO signatures precede shared ones.
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            let (records, whole) = parse(&bytes);
+            made.reserve(records.len());
+            known.listed.reserve(records.len());
+            for root in records {
                 known.note(root);
                 if made.contains_key(root) {
                     continue;
@@ -84,9 +93,15 @@ impl<T: Clone> Registry<T> {
                     Err(_) => refused += 1,
                 }
             }
-            // Cut a torn tail; what was whole is known.
-            let (_, whole) = open_cut(&path, 0, |_, _| false)?;
-            known.seen = whole;
+            if whole == 0 {
+                std::fs::write(&path, TAG)?;
+                known.seen = TAG.len();
+            } else {
+                if whole != bytes.len() {
+                    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(whole as u64)?;
+                }
+                known.seen = whole;
+            }
             Ok(())
         });
         if let Err(e) = &cut {
@@ -268,8 +283,10 @@ fn open_cut(
     if has(&added, from == 0) {
         return Ok((None, whole));
     }
-    file.set_len(whole as u64)?;
-    file.seek(SeekFrom::Start(whole as u64))?;
+    if whole != len {
+        file.set_len(whole as u64)?;
+        file.seek(SeekFrom::Start(whole as u64))?;
+    }
     if whole == 0 {
         file.write_all(TAG)?;
         return Ok((Some(file), TAG.len()));
@@ -380,6 +397,25 @@ mod tests {
         assert_eq!((registry.made.len(), refused), (4, 0));
         assert_eq!(next, [b"b".to_vec(), b"a".to_vec(), b"c".to_vec(), b"new".to_vec()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_keeps_one_object_per_shared_signature_across_many_pipelines() {
+        let dir = fixture("shared");
+        let roots = (0..32u32).map(|id| id.to_le_bytes().to_vec()).collect::<Vec<_>>();
+        let bytes = list(&roots);
+        std::fs::write(dir.join(FILE), &bytes).unwrap();
+        let (mut registry, refused) = Registry::listed(Some(&dir), |bytes| {
+            Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+        });
+        assert_eq!(refused, 0);
+        for i in 0..100_000 {
+            let key = (i * 13) % roots.len();
+            assert_eq!(registry.get(&roots[key], |_| panic!("duplicate creation")).unwrap(), key as u32);
+        }
+        assert_eq!(registry.made.len(), roots.len());
+        assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
