@@ -12,22 +12,54 @@ use larp_shader::emit::{
     USER_DATA_SPACE, sites,
 };
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::host::{Stage, root_param_dwords};
 
 pub(crate) const CS_CANON_ROOT_ENV: &str = "LARP_CS_CANON_ROOT";
+/// LMB's single compute root. This translator keeps its two canonical
+/// compute layouts ([`CsCanonKind`]); the switch turns them on like
+/// [`CS_CANON_ROOT_ENV`].
+pub(crate) const CS_SINGLE_ROOT_ENV: &str = "LARP_CS_SINGLE_ROOT";
+/// LMB's single constant bank (S23) needs its translator's bank-0 lowering,
+/// which this one does not have: it is read and reported, never applied.
+pub(crate) const CS_S23_SINGLE_BANK_ENV: &str = "LARP_CS_S23_SINGLE_BANK";
 const SAMPLER_CAP: usize = 2032;
 
+fn parse_bool_env(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Opt-in (off by default, as in LMB v0.6.3): a compute pipeline whose
+/// bindings fit takes a shared canonical root signature instead of its own.
 pub(crate) fn cs_canon_root_env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_bool_env(std::env::var(CS_CANON_ROOT_ENV).ok().as_deref()))
+}
+
+/// Whether compute pipelines try the canonical roots: [`CS_CANON_ROOT_ENV`]
+/// or [`CS_SINGLE_ROOT_ENV`]. Read and logged once.
+pub(crate) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var(CS_CANON_ROOT_ENV).is_ok_and(|s| {
-            matches!(
-                s.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+        let flag = |name: &str| parse_bool_env(std::env::var(name).ok().as_deref());
+        let (canon, single, s23) = (cs_canon_root_env_enabled(), flag(CS_SINGLE_ROOT_ENV), flag(CS_S23_SINGLE_BANK_ENV));
+        if s23 {
+            tracing::warn!(
+                "{CS_S23_SINGLE_BANK_ENV}: this translator has no single-bank (S23) compute lowering; ignored"
+            );
+        }
+        let on = canon || single;
+        if on {
+            tracing::info!(
+                canon,
+                single,
+                "canonical compute root signatures: on ({CS_CANON_ROOT_ENV}/{CS_SINGLE_ROOT_ENV}); a pipeline \
+                 whose bindings do not fit keeps its own"
+            );
+        }
+        on
     })
 }
 
@@ -47,6 +79,67 @@ pub(super) enum Refusal {
     Promotions,
     StaticSamplers,
     Budget,
+}
+
+impl Refusal {
+    const ALL: [Refusal; 8] = [
+        Refusal::Stages,
+        Refusal::UserData,
+        Refusal::RootSrv,
+        Refusal::RootUav,
+        Refusal::RootCbv,
+        Refusal::Promotions,
+        Refusal::StaticSamplers,
+        Refusal::Budget,
+    ];
+}
+
+/// How often canonical roots were taken, refused (by reason) or failed to
+/// be made: one set for compute, one for graphics (`super::gfx_canon`).
+pub(super) struct Counters {
+    taken: AtomicU64,
+    refused: [AtomicU64; Refusal::ALL.len()],
+    failed: AtomicU64,
+}
+
+impl Counters {
+    pub(super) const fn new() -> Self {
+        Self { taken: AtomicU64::new(0), refused: [const { AtomicU64::new(0) }; Refusal::ALL.len()], failed: AtomicU64::new(0) }
+    }
+
+    pub(super) fn taken(&self) {
+        self.taken.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn refused(&self, reason: Refusal) {
+        self.refused[reason as usize].fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn failed(&self) {
+        self.failed.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn report(&self, what: &str) {
+        let taken = self.taken.load(Relaxed);
+        let failed = self.failed.load(Relaxed);
+        let refused: Vec<String> = Refusal::ALL
+            .iter()
+            .zip(&self.refused)
+            .filter_map(|(r, n)| Some(n.load(Relaxed)).filter(|&n| n != 0).map(|n| format!("{r:?} {n}")))
+            .collect();
+        if taken != 0 || failed != 0 || !refused.is_empty() {
+            tracing::info!(taken, failed, refused = %refused.join(", "), "{what}: canonical root signatures");
+        }
+    }
+}
+
+static COUNTERS: Counters = Counters::new();
+
+/// Logs how many compute pipelines took a canonical root.
+pub(crate) fn report() {
+    if enabled() {
+        COUNTERS.report("compute pipelines");
+    }
 }
 
 /// Per-shader binding destinations, independent of the shared signature.
@@ -286,13 +379,21 @@ impl Layout {
             return None;
         }
         let root = create(&self.params, &self.samplers)?;
+        self.commit(bound);
+        Some(root)
+    }
+
+    /// Moves each stage's bindings to their places in this layout. Only
+    /// those this layout maps: a stage it accepted binds nothing else
+    /// (no title root CBV, no promoted views but constant buffers).
+    fn commit(self, bound: &mut [Stage]) {
         for (stage, mapping) in bound.iter_mut().zip(self.stages) {
+            debug_assert!(stage.root_cbvs.is_empty());
             stage.user_data = mapping.user_data;
             stage.root_srvs = mapping.root_srvs;
             stage.root_uavs = mapping.root_uavs;
             stage.promoted_cbvs = mapping.promoted_cbvs;
         }
-        Some(root)
     }
 
     #[cfg(test)]
@@ -375,7 +476,7 @@ pub(crate) fn try_create<T>(
     bound: &mut [Stage],
     create: impl FnOnce(&[D3D12_ROOT_PARAMETER1], &[D3D12_STATIC_SAMPLER_DESC]) -> Option<T>,
 ) -> Option<T> {
-    if !cs_canon_root_env_enabled() {
+    if !enabled() {
         return None;
     }
     let [stage] = bound else {
@@ -385,12 +486,26 @@ pub(crate) fn try_create<T>(
     if t.replaced {
         return None;
     }
-    let (_, layout) = map_compute_stage(&t.host).ok()?;
-    layout.create(bound, create)
+    let layout = match map_compute_stage(&t.host) {
+        Ok((_, layout)) => layout,
+        Err(reason) => {
+            COUNTERS.refused(reason);
+            return None;
+        }
+    };
+    let made = layout.create(bound, create);
+    if made.is_some() { COUNTERS.taken() } else { COUNTERS.failed() }
+    made
+}
+
+/// The pipeline refused a canonical root at its creation: it is made again
+/// with its own (counted as a failure).
+pub(crate) fn pipeline_refused() {
+    COUNTERS.failed();
 }
 
 #[cfg(test)]
-pub(super) fn shader(stage: HwStage, dwords: u32) -> HostShader {
+pub(crate) fn shader(stage: HwStage, dwords: u32) -> HostShader {
     HostShader {
         stage,
         dxil: Vec::new(),
@@ -553,6 +668,28 @@ mod tests {
             ..a
         }];
         assert_eq!(map_compute_stage(&t).err(), Some(Refusal::StaticSamplers));
+    }
+
+    #[test]
+    fn canonical_roots_are_opt_in() {
+        assert!(!parse_bool_env(None));
+        assert!(!parse_bool_env(Some("")));
+        assert!(!parse_bool_env(Some("0")));
+        for on in ["1", " ON ", "true", "yes"] {
+            assert!(parse_bool_env(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn refusal_counters_cover_every_reason() {
+        let c = Counters::new();
+        for (i, &r) in Refusal::ALL.iter().enumerate() {
+            assert_eq!(r as usize, i);
+            c.refused(r);
+        }
+        c.taken();
+        assert!(c.refused.iter().all(|n| n.load(Relaxed) == 1));
+        assert_eq!(c.taken.load(Relaxed), 1);
     }
 
     #[test]

@@ -273,7 +273,7 @@ impl UberProfile {
     }
 }
 
-fn profile_of_capped(
+pub(crate) fn profile_of_capped(
     text: &str,
     min_draws: u64,
     max_words_per_hash: usize,

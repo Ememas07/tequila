@@ -912,6 +912,41 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Its W11 constant-specialized twin, made beside the base PSO with the
+    /// same root signature (`super::dual`): what a command runs only when
+    /// its guard proves every assumed word ([`HostPipeline::pso_for_roots`],
+    /// [`super::dual::Twin::capture`]).
+    // Read by the draw path's twin selection (`crate::draw`, a later wave).
+    #[allow(dead_code)]
+    pub(crate) uber: Option<super::dual::Twin>,
+    /// Its root signature is a shared canonical one (`super::cs_canon`,
+    /// `super::gfx_canon`), not its own.
+    #[allow(dead_code)]
+    pub(crate) canonical_root: bool,
+}
+
+// The draw path's side of the W11 twins (`crate::draw`, a later wave).
+#[allow(dead_code)]
+impl HostPipeline {
+    /// The W11 twin, if this pipeline has one.
+    pub(crate) fn twin(&self) -> Option<&super::dual::Twin> {
+        self.uber.as_ref()
+    }
+
+    /// The PSO (and its pre-cast handle) to record a command with, given the
+    /// command's root constants (the title's root parameter → its dwords):
+    /// the twin when it is decided by root constants alone and every one
+    /// holds its assumed value, else the base. A twin with a constant-view
+    /// word is never picked here: see [`super::dual::Twin::capture`].
+    pub(crate) fn pso_for_roots<'a>(
+        &self,
+        constants: impl FnMut(u8) -> Option<&'a [u32]>,
+    ) -> (&ID3D12PipelineState, Option<&windows::core::IUnknown>) {
+        match &self.uber {
+            Some(twin) if twin.pick_by_roots(constants) => (&twin.pso, twin.pso_unk.as_ref()),
+            _ => (&self.pso, self.pso_unk.as_ref()),
+        }
+    }
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
@@ -998,18 +1033,21 @@ impl HostPipeline {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, false, if guarded { LeanStages::All } else { LeanStages::None })
+        Self::build(shaders, g, quad, false, if guarded { LeanStages::All } else { LeanStages::None }, true)
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
     /// `lean`, the stages it names (a quad mask variant included) run their
-    /// translation with nothing promoted.
+    /// translation with nothing promoted. With `canon`, a pipeline whose
+    /// bindings fit a canonical root signature takes it when that is on
+    /// (`super::cs_canon`, `super::gfx_canon`); without, its own.
     fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
         fallback: bool,
         lean: LeanStages,
+        canon: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -1580,15 +1618,41 @@ impl HostPipeline {
                     SAID.call_once(|| {
                         tracing::warn!(?shaders, root_dwords, ?next, "host root signature: retrying over-budget layout");
                     });
-                    return Self::build(shaders, g, quad, fallback, next);
+                    return Self::build(shaders, g, quad, fallback, next, canon);
                 }
                 if pair && can_fallback {
-                    return Self::build(shaders, g, quad, true, LeanStages::None);
+                    return Self::build(shaders, g, quad, true, LeanStages::None, canon);
                 }
             }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
-        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
+        // A canonical root signature (`LARP_CS_CANON_ROOT`/`LARP_CS_SINGLE_ROOT`,
+        // `LARP_GFX_UNIFIED_ROOT`): the same bindings at shared places, after
+        // the #2810 budget retries above. A pipeline whose bindings do not fit
+        // keeps its own layout untouched; one whose PSO is refused with the
+        // shared root is made again with its own (`rejected`).
+        let mut canonical = None;
+        if canon
+            && !quad
+            && quad_stage.is_none()
+            && !zero_gs_rect
+            && g.is_none_or(|g| g.topology.0 != RECTANGLES)
+        {
+            let make = |params: &[D3D12_ROOT_PARAMETER1], samplers: &[D3D12_STATIC_SAMPLER_DESC]| {
+                root_signature(&host.device, params, samplers, flags)
+                    .inspect_err(|e| {
+                        tracing::debug!(error = %e, ?shaders, "canonical root signature: not made, the pipeline keeps its own");
+                    })
+                    .ok()
+            };
+            canonical = if compute.is_some() {
+                super::cs_canon::try_create(&mut bound, make)
+            } else {
+                super::gfx_canon::try_create(&mut bound, make)
+            };
+        }
+        let canonical_root = canonical.is_some();
+        let (root, root_blob) = match canonical.map_or_else(|| root_signature(&host.device, &params, &samplers, flags), Ok) {
             Ok(root) => root,
             Err(e) if can_fallback => {
                 tracing::warn!(
@@ -1596,7 +1660,7 @@ impl HostPipeline {
                     ?shaders,
                     "host root signature: refused with a shader replacement, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true, LeanStages::None);
+                return Self::build(shaders, g, quad, true, LeanStages::None, canon);
             }
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(
@@ -1607,7 +1671,7 @@ impl HostPipeline {
                     samplers = samplers.len(),
                     "host root signature: retrying invalid layout without promotions"
                 );
-                return Self::build(shaders, g, quad, fallback, LeanStages::All);
+                return Self::build(shaders, g, quad, fallback, LeanStages::All, canon);
             }
             Err(e) => {
                 tracing::warn!(
@@ -1629,12 +1693,20 @@ impl HostPipeline {
                 return None;
             }
             host.log_messages();
-            if can_fallback {
+            if canonical_root {
+                if compute.is_some() {
+                    super::cs_canon::pipeline_refused();
+                } else {
+                    super::gfx_canon::pipeline_refused();
+                }
+                tracing::warn!(%error, ?shaders, kind, "host pipeline: refused with a canonical root signature, retrying with its own");
+                Self::build(shaders, g, quad, fallback, lean, false)
+            } else if can_fallback {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: retrying without shader replacements");
-                Self::build(shaders, g, quad, true, LeanStages::None)
+                Self::build(shaders, g, quad, true, LeanStages::None, canon)
             } else if retry_lean(can_reduce, &error) {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
-                Self::build(shaders, g, quad, fallback, LeanStages::All)
+                Self::build(shaders, g, quad, fallback, LeanStages::All, canon)
             } else {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
                 None
@@ -1691,9 +1763,16 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let uber = if super::dual::enabled() {
+                bound.first().and_then(|stage| super::dual::compute(stage, dxils[0].as_deref()?, &host.device, &root, &name))
+            } else {
+                None
+            };
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                uber,
+                canonical_root,
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
@@ -1761,6 +1840,10 @@ impl HostPipeline {
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
+                // Mesh twins are not made: the stream form names its blob
+                // for the warm manifest (`super::dual::BLOB_KIND`).
+                uber: None,
+                canonical_root,
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
@@ -1858,7 +1941,7 @@ impl HostPipeline {
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, "graphics");
             }
             super::blobs::pipeline(
                 name,
@@ -1905,10 +1988,42 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        // The pixel twin: the same description but its pixel code, kept
+        // under a name of its own that never enters the warm manifest.
+        let uber = if super::dual::enabled() {
+            let make_twin = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+                if depth_bounds {
+                    return graphics_depth_bounds_pipeline(
+                        &host.device,
+                        &root,
+                        desc,
+                        g.depth1(),
+                        name,
+                        super::dual::BLOB_KIND,
+                    );
+                }
+                super::blobs::pipeline(
+                    name,
+                    super::dual::BLOB_KIND,
+                    // SAFETY: the description points at live data; the
+                    // cached blob outlives the call.
+                    |attempt| unsafe {
+                        let desc = with_cached(desc, attempt.cached, |d, c| d.CachedPSO = c);
+                        attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+                    },
+                )
+            };
+            let codes: Vec<&[u8]> = dxils.iter().map(|d| d.as_deref().unwrap_or_default()).collect();
+            super::dual::graphics(&bound, &codes, &desc, &blob, make_twin)
+        } else {
+            None
+        };
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
         Some(HostPipeline {
+            uber,
+            canonical_root,
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
@@ -1977,7 +2092,7 @@ fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
 /// A copy of `desc` with `cached` set in it by `set` (`pipeline::blobs`).
 /// Bit for bit, and never dropped: the description's root signature is a
 /// borrowed pointer that neither copy releases.
-fn with_cached<D>(
+pub(super) fn with_cached<D>(
     desc: &D,
     cached: Option<&[u8]>,
     set: impl FnOnce(&mut D, D3D12_CACHED_PIPELINE_STATE),
@@ -2044,6 +2159,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    kind: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -2088,13 +2204,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, kind)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, &mut stream, name, kind)
     }
 }
 
@@ -2382,7 +2498,9 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        (device.CreateRootSignature(0, bytes)?, Arc::<[u8]>::from(bytes))
+        // One object per serialized description for the run, made in the
+        // order of earlier runs (`super::roots`).
+        (super::roots::get(device, bytes)?, Arc::<[u8]>::from(bytes))
     };
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));

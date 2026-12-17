@@ -2194,6 +2194,9 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             super::created::containers()
         };
         let selected = list.len();
+        // Creations a W11 profile names a stage of: each may make a twin
+        // beside its base (`super::dual`).
+        let uber_twin_candidates = super::created::profiled(&list);
         let stored_shaders = containers.len();
         // `LARP_PRELOAD_GBUFFER` (opt-in): before `list` is consumed below.
         let mut geometry = geometry::Plan::new(&list, drawn_keys);
@@ -2285,6 +2288,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             drawn_only = lazy && replay_drawn && !predict,
             related_preloads,
             selected,
+            uber_twin_candidates,
             stored_shaders,
             queued,
             quad_mask_variants = variants,
@@ -3895,8 +3899,14 @@ fn workers() -> bool {
         let mut started = 0;
         // A cold, lazy run can queue its first pipeline before translation
         // or manifest loading has probed the adapter.
-        let _ = crate::host::host();
+        let host = crate::host::host();
         crate::drivercache::start();
+        // The root signatures of earlier runs, made again in their order
+        // before any worker makes a pipeline (`super::roots`): the driver's
+        // shader cache finds those pipelines only by them.
+        if let Some(host) = host {
+            super::roots::replay(&host.device);
+        }
         let plan = worker_count();
         let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
             (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
@@ -4015,6 +4025,9 @@ fn say_drained() {
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
             "host pipelines: all made"
         );
+        super::cs_canon::report();
+        super::gfx_canon::report();
+        crate::uber_guard::report();
     }
 }
 

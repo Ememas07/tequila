@@ -900,6 +900,21 @@ pub(crate) struct Listed {
     state: Option<Rc<Stream>>,
 }
 
+/// How many of `list` have a compute or pixel stage a W11 profile names
+/// (`crate::uber_spec`): those whose host pipelines may make a twin.
+pub(crate) fn profiled(list: &[Listed]) -> usize {
+    let Some(profile) = crate::uber_spec::profile() else {
+        return 0;
+    };
+    profiled_by(list, |hash| profile.assumptions(hash).is_some())
+}
+
+fn profiled_by(list: &[Listed], named: impl Fn(&str) -> bool) -> usize {
+    list.iter()
+        .filter(|l| l.shaders.iter().any(|(stage, hash)| matches!(*stage, "compute" | "pixel") && named(hash)))
+        .count()
+}
+
 #[cfg(test)]
 pub(super) fn replay_record(record: &Record) -> Listed {
     listed(&record.body(), &mut HashMap::new()).unwrap()
@@ -1272,6 +1287,24 @@ pub(crate) fn list() -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_profiled_compute_and_pixel_stages_count_as_twin_candidates() {
+        let listed = |shaders: &[(&'static str, &str)]| Listed {
+            shaders: shaders.iter().map(|&(stage, hash)| (stage, hash.to_owned())).collect(),
+            state: None,
+        };
+        let list = [
+            listed(&[("vertex", "aaaaaaaaaaaaaaaa"), ("pixel", "bbbbbbbbbbbbbbbb")]),
+            listed(&[("compute", "bbbbbbbbbbbbbbbb")]),
+            // A vertex stage is never specialized, even if its hash is named.
+            listed(&[("vertex", "bbbbbbbbbbbbbbbb"), ("pixel", "cccccccccccccccc")]),
+            listed(&[("compute", "dddddddddddddddd")]),
+        ];
+        assert_eq!(profiled_by(&list, |h| h == "bbbbbbbbbbbbbbbb"), 2);
+        assert_eq!(profiled_by(&list, |_| false), 0);
+        assert_eq!(profiled_by(&list, |_| true), 4);
+    }
 
     #[test]
     fn saving_indexes_the_same_complete_shaders_as_replay() {
