@@ -7,6 +7,43 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
+// VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
+// bypasses the LLVM profile runtime's normal exit handler.
+#[cfg(feature = "pgo-flush")]
+fn start_pgo_flusher() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let started = std::thread::Builder::new().name("pgo-flush".into()).spawn(|| {
+        let _policy = larp_core::thread_policy::apply_background_thread("pgo-flush");
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            // SAFETY: -Cprofile-generate links the matching LLVM profile runtime.
+            let rc = unsafe { __llvm_profile_write_file() };
+            tracing::info!(rc, "pgo: flushed LLVM profile data");
+        }
+    });
+    if let Err(error) = started {
+        tracing::warn!(%error, "pgo: could not start the profile writer");
+    }
+}
+
+// The GPU callback switches between in-world work and bulk loading. Keep the
+// original thread selection until the worker returns to bulk loading.
+fn background_worker(background: bool) {
+    use larp_core::thread_policy::{BackgroundThreadPolicy, apply_background_thread};
+    thread_local! {
+        static POLICY: std::cell::RefCell<Option<BackgroundThreadPolicy>> = const { std::cell::RefCell::new(None) };
+    }
+    POLICY.with_borrow_mut(|policy| {
+        if background {
+            policy.get_or_insert_with(|| apply_background_thread("gpu worker"));
+        } else {
+            *policy = None;
+        }
+    });
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -49,7 +86,10 @@ pub fn run(
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
-    larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
+    match cfg.cache_subdir("dstorage") {
+        Ok(dir) => larp_hle::modules::dstorage::use_cache(dir),
+        Err(error) => tracing::warn!(%error, "dstorage store: cache unavailable, decoding directly"),
+    }
     let image = larp_loader::load(&prepared, &images)?;
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
@@ -134,9 +174,34 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    larp_core::thread_policy::init();
+    // Register before placement::start's legacy background callback. Priority
+    // only and disabled modes preserve the existing worker placement.
+    if larp_core::thread_policy::soft_background_enabled() {
+        larp_gpu::on_background_thread(background_worker);
+    }
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
     // Host device creation (including upscaler setup) can map driver caches
     // before the title has a chance to reserve its 32-bit graphics heap.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    #[cfg(windows)]
+    {
+        // mimalloc reads its Windows page-size options before main. Supply
+        // a dedicated arena after the low-address guest reservation instead.
+        unsafe extern "C" {
+            fn mi_manage_os_memory(
+                start: *mut std::ffi::c_void,
+                size: usize,
+                committed: bool,
+                pinned: bool,
+                zero: bool,
+                numa_node: i32,
+            ) -> bool;
+        }
+        // SAFETY: the global allocator links mimalloc v3 with this exact ABI.
+        unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
+    }
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;

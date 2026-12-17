@@ -317,7 +317,12 @@ pub(crate) fn open(dir: PathBuf) {
             if unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } == 0 {
                 tracing::debug!("dstorage store: host declined background priority");
             }
-            crate::modules::placement::bind_background_ecores(true);
+            let _policy = if larp_core::thread_policy::soft_background_enabled() {
+                Some(larp_core::thread_policy::apply_background_thread("dstorage store"))
+            } else {
+                crate::modules::placement::bind_background_ecores(true);
+                None
+            };
             match load(store, &dir) {
                 Ok(files) => {
                     store.state.store(READY, Release);
@@ -329,8 +334,9 @@ pub(crate) fn open(dir: PathBuf) {
                 }
             }
         });
-    if started.is_err() {
+    if let Err(error) = started {
         store.fail_startup();
+        tracing::warn!(%error, "dstorage store: could not start writer, decoding directly");
     }
 }
 
@@ -387,6 +393,9 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// Opens the two files (emptied if another identity made them) and reads
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
+    // The caller checks the cache path and normally creates it. It can
+    // disappear before this worker runs. Concurrent create_dir_all is safe.
+    std::fs::create_dir_all(dir)?;
     let open = |name: &str| {
         OpenOptions::new()
             .read(true)
@@ -397,23 +406,35 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             .share_mode(FILE_SHARE_READ)
             .open(dir.join(name))
     };
-    let (data, index) = (open("data.bin")?, open("index.bin")?);
+    // The first handle excludes other writers throughout initialization
+    // and use. Acquire both before truncating either. Their paired headers
+    // are the identity marker, so no separate lock file can go stale.
+    let data = open("data.bin")?;
+    let index = open("index.bin")?;
+    let data_len = data.metadata()?.len();
+    let index_len = index.metadata()?.len();
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
     header[16..].copy_from_slice(&identity());
-    let ours = |file: &std::fs::File| {
+    let ours = |file: &std::fs::File, len: u64| -> std::io::Result<bool> {
+        if len < HEADER {
+            return Ok(false); // new file or interrupted header write
+        }
         let mut found = [0u8; HEADER as usize];
-        read_all_at(file, &mut found, 0).is_ok() && found == header
+        // A transient read failure is not evidence of another decoder.
+        read_all_at(file, &mut found, 0)?;
+        Ok(found == header)
     };
-    if !(ours(&data) && ours(&index)) {
-        let had = data.metadata()?.len();
-        data.set_len(0)?;
+    let data_matches = ours(&data, data_len)?;
+    let index_matches = ours(&index, index_len)?;
+    if !data_matches || !index_matches {
         index.set_len(0)?;
+        data.set_len(0)?;
         write_all_at(&data, &header, 0)?;
         write_all_at(&index, &header, 0)?;
         tracing::info!(
             dir = %dir.display(),
-            emptied_mb = had >> 20,
+            emptied_mb = data_len >> 20,
             "dstorage store: new (another decoder, format or none before)"
         );
         store.publish_usage(HEADER, 0);
@@ -424,12 +445,15 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             index_end: HEADER,
         });
     }
-    let data_len = data.metadata()?.len();
-    let index_len = index.metadata()?.len();
-    let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut maps: [IndexMap; INDEX_SHARDS] = std::array::from_fn(|_| {
-        IndexMap::with_capacity_and_hasher(whole / INDEX_SHARDS, Default::default())
-    });
+    let whole = usize::try_from((index_len - HEADER) / INDEX_RECORD as u64)
+        .map_err(|_| std::io::ErrorKind::InvalidData)?;
+    // A damaged or sparse index can advertise an enormous record count.
+    // Bound speculative allocation and grow only for validated records.
+    let mut maps: [IndexMap; INDEX_SHARDS] = std::array::from_fn(|_| IndexMap::default());
+    for map in &mut maps {
+        map.try_reserve((whole / INDEX_SHARDS).min(64 * 1024))
+            .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+    }
     let (mut data_end, mut bad) = (HEADER, 0u64);
     let mut zlib_bytes = 0u64;
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
@@ -449,6 +473,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 crc: word(KEY + 16),
             };
             if zlib_rs::crc32::crc32(0, &record[..INDEX_RECORD - 4]) != own
+                || loc.len > word(40) // destination size in the key, zlib can be shorter
                 || loc.offset < HEADER
                 || loc.offset.saturating_add(loc.record_len()) > data_len
             {
@@ -461,7 +486,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
                 zlib_bytes = zlib_bytes.saturating_add(loc.record_len());
             }
             // A later record of a key (one stored again after a bad read) wins.
-            maps[key.shard()].insert(key, loc);
+            let map = &mut maps[key.shard()];
+            map.try_reserve(1).map_err(|_| std::io::ErrorKind::OutOfMemory)?;
+            map.insert(key, loc);
             data_end = data_end.max(loc.offset + loc.record_len());
         }
         remaining -= take;
@@ -1017,9 +1044,13 @@ impl Wanted<'_> {
     /// Reads and checks the record at `loc`, through this thread's own
     /// handle on the data file and reusable scratch buffer.
     fn read(&self, store: &Store, loc: Loc) -> Result<Stored, Unread> {
-        let need = loc.record_len() as usize;
+        // Reject a corrupt path length before allocating scratch memory.
+        if loc.path_len as usize != self.file.path.len() {
+            return Err(Unread::Bad);
+        }
+        let need = usize::try_from(loc.record_len()).map_err(|_| Unread::Bad)?;
         let record = READER.with(|cell| {
-            let mut reader = cell.borrow_mut();
+            let mut reader = cell.try_borrow_mut().map_err(|_| Unread::NoReader)?;
             let file = reader.file_for(&store.data).ok_or(Unread::NoReader)?;
             let mut record = Scratch::read(need).map_err(|_| Unread::NoReader)?;
             read_all_at(file, &mut record, loc.offset).map_err(|_| Unread::Bad)?;
@@ -1351,6 +1382,55 @@ mod tests {
             path: file.path.clone(),
             bytes: FIXTURE.keep(payload).expect("reserve fixture payload"),
         }
+    }
+
+    #[test]
+    fn concurrent_first_open_has_one_writer_and_complete_headers() {
+        let root = TempDir::new("first-open");
+        let dir = root.0.join("missing").join("dstorage");
+        let barrier = std::sync::Barrier::new(8);
+        // Keep successful handles alive until every contender has finished.
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+                let store = Store::new(&dir, 1 << 20);
+                barrier.wait();
+                load(&store, &dir)
+            })).collect();
+            workers.into_iter().map(|worker| worker.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        for error in results.iter().filter_map(|r| r.as_ref().err()) {
+            assert_eq!(error.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+        }
+        let mut reader = Reader::new();
+        let data = reader.file_for(&dir.join("data.bin")).unwrap();
+        let mut header = [0; HEADER as usize];
+        read_all_at(data, &mut header, 0).unwrap();
+        assert_eq!(&header[..16], MAGIC);
+        assert_eq!(header[16..], identity());
+        assert_eq!(std::fs::read(dir.join("index.bin")).unwrap(), header);
+        drop(results);
+        let store = Store::new(&dir, 1 << 20);
+        let files = load(&store, &dir).unwrap();
+        assert_eq!((files.data_end, files.index_end), (HEADER, HEADER));
+    }
+
+    #[test]
+    fn interrupted_first_open_recovers_only_after_both_handles_are_owned() {
+        let dir = TempDir::new("torn-header");
+        let data = dir.0.join("data.bin");
+        let index = dir.0.join("index.bin");
+        std::fs::write(&data, MAGIC).unwrap();
+        let locked = OpenOptions::new().write(true).create_new(true).share_mode(0)
+            .open(&index).unwrap();
+        let store = Store::new(&dir.0, 1 << 20);
+        assert!(load(&store, &dir.0).is_err());
+        assert_eq!(&std::fs::read(&data).unwrap(), MAGIC);
+        drop(locked);
+        let files = load(&store, &dir.0).unwrap();
+        assert_eq!(files.data.metadata().unwrap().len(), HEADER);
+        assert_eq!(files.index.metadata().unwrap().len(), HEADER);
+        assert_eq!(std::fs::read(&data).unwrap(), std::fs::read(&index).unwrap());
     }
 
     #[test]
