@@ -1,11 +1,63 @@
 //! Folded mesh read motion. Adapted from larp-more-better v0.6.1
-//! (mesh_fold_v2.rs and pressure.rs, GPL-3.0-or-later).
+//! (mesh_fold_v2.rs and pressure.rs, GPL-3.0-or-later), with the v0.6.3
+//! (GPL-3.0-or-later) Wave 4 levers:
+//!
+//! - `LARP_E3_MESH_FOLD_DYN` (default on): past the fixed uniform budget,
+//!   further reads of the folded loop move while the measured register peak
+//!   keeps the warp's occupancy on an NVIDIA SM (`pressure::keeps_occupancy`), found
+//!   by the rollback-safe bisection of `trial.rs`.
+//! - `LARP_MESH_GUARD_MERGE` (opt-in on NVIDIA wave32 hosts): runs of output
+//!   stores behind the same guard, each in its own diamond, become one
+//!   diamond in any mesh program, folded or not
+//!   ([`Module::merge_mesh_output_guards`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::pressure::keeps_occupancy;
+use super::trial::Fit;
 use super::{
-    Bin, Const, Module, Op, Term, Tree, Ty, TypeDef, V, for_each_operand, pred, successors,
+    Bin, Const, Effect, Module, Op, Term, Tree, Ty, TypeDef, V, bitcode_passes, for_each_operand,
+    pred, successors,
 };
+
+thread_local! {
+    static MESH_FOLD_DYN_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `LARP_E3_MESH_FOLD_DYN` (default on; `0`, `off` or `false` turns it off).
+pub(crate) fn mesh_fold_dyn_enabled() -> bool {
+    if let Some(on) = MESH_FOLD_DYN_OVERRIDE.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bitcode_passes::switch_default_on(std::env::var("LARP_E3_MESH_FOLD_DYN").ok().as_deref())
+    })
+}
+
+/// Runs `f` with [`mesh_fold_dyn_enabled`] forced on this thread.
+#[cfg(test)]
+pub(super) fn with_mesh_fold_dyn<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MESH_FOLD_DYN_OVERRIDE.with(|o| o.set(self.0));
+        }
+    }
+    let _reset = Reset(MESH_FOLD_DYN_OVERRIDE.with(|o| o.replace(Some(on))));
+    f()
+}
+
+/// `LARP_MESH_GUARD_MERGE` (opt-in `1`), only on an NVIDIA wave32 host.
+pub(crate) fn mesh_guard_merge_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::emit::lower::host_nvidia()
+        && crate::emit::lower::host_uses_wave32()
+        && *ON.get_or_init(|| {
+            bitcode_passes::switch_opt_in(std::env::var("LARP_MESH_GUARD_MERGE").ok().as_deref())
+        })
+}
 
 const HALF_REG: usize = 2;
 const MAX_UNIFORM_SCALARS: usize = 24;
@@ -183,8 +235,8 @@ impl Module {
         let mut moved = 0;
         let mut taken = BTreeSet::new();
         let mut sources = BTreeSet::new();
-        for group in groups {
-            for &(_, id) in &group {
+        for group in &groups {
+            for &(_, id) in group {
                 for_each_operand(&self.insts[id as usize].op, |v| {
                     if let V::Inst(i) = v {
                         uses[i as usize] -= 1;
@@ -201,7 +253,7 @@ impl Module {
                 break;
             }
             budget -= cost;
-            for (b, id) in group {
+            for &(b, id) in group {
                 taken.insert(id);
                 sources.insert(b);
                 self.blocks[preheader].body.push(id);
@@ -211,7 +263,31 @@ impl Module {
         for b in sources {
             self.blocks[b].body.retain(|id| !taken.contains(id));
         }
+        if moved < groups.len() && mesh_fold_dyn_enabled() {
+            moved += self.hoist_fitting_occupancy(preheader, &groups[moved..]);
+        }
         moved
+    }
+
+    /// `LARP_E3_MESH_FOLD_DYN`: the longest further prefix of `rest` whose
+    /// measured register peak keeps the occupancy of the loop as it stands.
+    /// Every group was proven movable; only the budget held it back.
+    fn hoist_fitting_occupancy(&mut self, preheader: usize, rest: &[Hoist]) -> usize {
+        let before = self.register_peak();
+        let (taken, _) = self.apply_fitting(
+            rest.len(),
+            Fit::Prefix,
+            |after| keeps_occupancy(before, after),
+            |m, take| {
+                for &n in take {
+                    for &(b, id) in &rest[n] {
+                        m.blocks[b].body.retain(|&x| x != id);
+                        m.blocks[preheader].body.push(id);
+                    }
+                }
+            },
+        );
+        taken.len()
     }
 
     /// Check the induction variable and edges so a coincidental back edge
@@ -309,6 +385,161 @@ impl Module {
             }
         }
         0
+    }
+}
+
+impl Module {
+    /// The vertex or primitive index a mesh output store writes.
+    fn mesh_output_index(&self, id: u32) -> Option<V> {
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return None;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        (name.starts_with("dx.op.storeVertexOutput")
+            || name.starts_with("dx.op.storePrimitiveOutput"))
+        .then(|| args.get(5).copied())
+        .flatten()
+    }
+
+    /// `head: if guard { arm } join`, `arm` holding an output store and
+    /// entered from `head` alone: the guard, arm, join and output index.
+    fn output_guard_diamond(&self, tree: &Tree, head: usize) -> Option<(V, usize, usize, V)> {
+        let Some(Term::CondBr(guard, arm, join)) = self.blocks[head].term else {
+            return None;
+        };
+        if arm == join
+            || tree.preds[arm] != [head]
+            || !self.blocks[arm].phis.is_empty()
+            || !matches!(self.blocks[arm].term, Some(Term::Br(to)) if to == join)
+        {
+            return None;
+        }
+        let index = self.blocks[arm]
+            .body
+            .iter()
+            .find_map(|&id| self.mesh_output_index(id))?;
+        Some((guard, arm, join, index))
+    }
+
+    /// Whether `arm` only computes lane-local values for itself and stores
+    /// outputs at `index`: its body can run in another arm of the same guard.
+    fn mergeable_output_arm(&self, effects: &[Effect], escapes: &[bool], arm: usize, index: V) -> bool {
+        !escapes[arm]
+            && self.blocks[arm].body.iter().all(|&id| match self.mesh_output_index(id) {
+                Some(at) => at == index,
+                None => match &self.insts[id as usize].op {
+                    Op::Call(f, _) => {
+                        effects[*f as usize] == Effect::Pure
+                            && !matches!(self.dx_code(id), Some(93..=96))
+                    }
+                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => {
+                        true
+                    }
+                    _ => false,
+                },
+            })
+    }
+
+    /// `LARP_MESH_GUARD_MERGE` (LMB v0.6.3, standalone form): a run of
+    /// diamonds that each store outputs at one index behind the same guard,
+    /// joined by empty blocks, becomes one diamond holding every store in
+    /// order. The guard is one SSA value, so a lane takes every arm of the
+    /// run or none. Run through `checked_rewrite`.
+    pub(crate) fn merge_mesh_output_guards(&mut self) -> bool {
+        if self.blocks.len() < 4
+            || !self.funcs.iter().any(|f| {
+                f.name.starts_with("dx.op.storeVertexOutput")
+                    || f.name.starts_with("dx.op.storePrimitiveOutput")
+            })
+        {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut home = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                home[id as usize] = b;
+            }
+        }
+        let mut escapes = vec![false; self.blocks.len()];
+        for &b in &tree.order {
+            // A phi reads at the end of its predecessor: anywhere it is, it escapes.
+            let mut used = |v: V, anywhere: bool| {
+                if let V::Inst(id) = v
+                    && let Some(&from) = home.get(id as usize)
+                    && from != usize::MAX
+                    && (anywhere || from != b)
+                {
+                    escapes[from] = true;
+                }
+            };
+            for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                if let Op::Phi(incoming) = &self.insts[id as usize].op {
+                    for &(v, _) in incoming {
+                        used(v, true);
+                    }
+                } else {
+                    for_each_operand(&self.insts[id as usize].op, |v| used(v, false));
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
+                used(c, false);
+            }
+        }
+        let mut bridged = vec![false; self.blocks.len()];
+        let mut runs = Vec::new();
+        for &head in &tree.order {
+            if bridged[head] {
+                continue;
+            }
+            let Some((guard, arm, mut join, index)) = self.output_guard_diamond(&tree, head) else {
+                continue;
+            };
+            if !self.mergeable_output_arm(&effects, &escapes, arm, index) {
+                continue;
+            }
+            let mut arms = vec![arm];
+            while let Some((next_guard, next, after, _)) = self.output_guard_diamond(&tree, join)
+                && next_guard == guard
+                && !arms.contains(&next)
+                && self.blocks[join].phis.is_empty()
+                && self.blocks[join].body.is_empty()
+                && tree.preds[join].len() == 2
+                && self.mergeable_output_arm(&effects, &escapes, next, index)
+            {
+                bridged[join] = true;
+                arms.push(next);
+                join = after;
+            }
+            if arms.len() > 1 {
+                runs.push((head, guard, arms, join));
+            }
+        }
+        for (head, guard, arms, exit) in &runs {
+            let (first, last) = (arms[0], arms[arms.len() - 1]);
+            let last_bridge = tree.preds[last][0];
+            for &arm in &arms[1..] {
+                let body = std::mem::take(&mut self.blocks[arm].body);
+                self.blocks[first].body.extend(body);
+                self.blocks[arm].term = None;
+                self.blocks[tree.preds[arm][0]].term = None;
+            }
+            self.blocks[*head].term = Some(Term::CondBr(*guard, first, *exit));
+            self.blocks[first].term = Some(Term::Br(*exit));
+            for &phi in &self.blocks[*exit].phis {
+                if let Op::Phi(incoming) = &mut self.insts[phi as usize].op {
+                    for (_, from) in incoming.iter_mut() {
+                        if *from == last {
+                            *from = first;
+                        } else if *from == last_bridge {
+                            *from = *head;
+                        }
+                    }
+                }
+            }
+        }
+        !runs.is_empty()
     }
 }
 
@@ -511,8 +742,12 @@ mod tests {
         assert!(!in_entry(&s, read));
     }
 
-    #[test]
-    fn budget_preserves_a_prefix_and_the_address_clamps() {
+    /// Twelve shift-table reads in the body of a 128-thread mesh program.
+    pub(super) fn budget_fixture() -> Shader {
+        budget_reads().0
+    }
+
+    fn budget_reads() -> (Shader, Vec<u32>) {
         let mut s = mesh_shell();
         let tid = s.op(
             0,
@@ -548,10 +783,18 @@ mod tests {
             &[tid, z, z, z],
         );
         s.m.terminate(body, Term::Ret);
+        (s, reads)
+    }
+
+    #[test]
+    fn budget_preserves_a_prefix_and_the_address_clamps() {
+        let (mut s, reads) = budget_reads();
         let (pre, header, latch) = s.m.fold_mesh_wave32_ex(4, s.t.i32).unwrap();
         assert_eq!(s.m.hoist_folded_mesh_reads_at(pre, latch, header), 0);
         assert_eq!(s.m.hoist_folded_mesh_reads_at(pre, header, usize::MAX), 0);
-        let moved = s.m.hoist_folded_mesh_reads_at(pre, header, latch);
+        let moved = super::with_mesh_fold_dyn(false, || {
+            s.m.hoist_folded_mesh_reads_at(pre, header, latch)
+        });
         let n = reads.iter().take_while(|&&i| in_entry(&s, i)).count();
         assert_eq!(moved, n);
         assert_eq!(s.m.hoist_folded_mesh_reads(), 0);
@@ -578,3 +821,133 @@ mod tests {
         assert!(!in_entry(s, data.shared));
     }
 }
+
+#[cfg(test)]
+mod w4_tests {
+    use super::super::pressure::resident_warps;
+    use super::*;
+    use crate::emit::bitcode::Attr;
+
+    #[test]
+    fn occupancy_follows_the_ada_register_cliffs() {
+        assert_eq!(resident_warps(1), 48);
+        assert_eq!(resident_warps(40), 48);
+        assert_eq!(resident_warps(41), 42);
+        assert_eq!(resident_warps(48), 42);
+        assert_eq!(resident_warps(64), 32);
+        assert_eq!(resident_warps(80), 25);
+        let regs = |r: usize| r * HALF_REG;
+        assert!(keeps_occupancy(regs(20), regs(40)));
+        assert!(!keeps_occupancy(regs(40), regs(41)));
+        assert!(keeps_occupancy(regs(42), regs(48)));
+        assert!(!keeps_occupancy(regs(48), regs(64)));
+        assert!(keeps_occupancy(regs(100), regs(90)));
+        assert!(!keeps_occupancy(regs(250), regs(260)));
+    }
+
+    /// Twelve reads of the folded loop: the fixed budget moves a prefix, the
+    /// dynamic one a longer prefix that keeps the measured occupancy.
+    #[test]
+    fn dynamic_budget_extends_the_prefix_within_occupancy() {
+        let moved = |dyn_on: bool| {
+            let mut s = tests::budget_fixture();
+            let (pre, header, latch) = s.m.fold_mesh_wave32_ex(4, s.t.i32).unwrap();
+            let before = s.m.register_peak();
+            let moved =
+                with_mesh_fold_dyn(dyn_on, || s.m.hoist_folded_mesh_reads_at(pre, header, latch));
+            assert_eq!(s.m.ssa_check(), Ok(()));
+            if dyn_on {
+                assert!(keeps_occupancy(before, s.m.register_peak()) || moved == 0);
+            }
+            moved
+        };
+        let fixed = moved(false);
+        let dynamic = moved(true);
+        assert!(fixed > 0);
+        assert!(dynamic >= fixed, "fixed={fixed} dynamic={dynamic}");
+    }
+
+    struct Outputs {
+        m: Module,
+        head: usize,
+        arms: [usize; 2],
+        exit: usize,
+    }
+
+    fn x_free(m: &mut Module, b: usize, lane: V) -> V {
+        let k = m.i32(3);
+        m.bin(b, Bin::Xor, lane, k)
+    }
+
+    /// `head: if g { store a } j1: if g2 { store b } exit`.
+    fn output_diamonds(same_guard: bool, escape: bool) -> Outputs {
+        let mut m = Module::default();
+        let [head, a1, j1, a2, exit] = std::array::from_fn(|_| m.new_block());
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let void = m.void();
+        let ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
+        let store = m.function("dx.op.storeVertexOutput.f32", ty, Some(Attr::NoUnwind), false);
+        let ptr = m.global("lane", i32t, 3);
+        let lane = m.load(head, ptr);
+        let limit = m.i32(64);
+        let g = m.cmp(head, pred::IULT, lane, limit);
+        let g2 = if same_guard {
+            g
+        } else {
+            let other = m.i32(32);
+            m.cmp(head, pred::IULT, lane, other)
+        };
+        m.terminate(head, Term::CondBr(g, a1, j1));
+        let code = m.i32(5);
+        let zero = m.i32(0);
+        let col = m.i8(0);
+        let one = m.f32(1.0f32.to_bits());
+        let x = m.bin(a1, Bin::Add, lane, zero);
+        let fx = m.cast(a1, super::super::Cast::UiToFp, x, f32t);
+        m.call(a1, store, vec![code, zero, zero, col, fx, lane]);
+        m.terminate(a1, Term::Br(j1));
+        m.terminate(j1, Term::CondBr(g2, a2, exit));
+        let row = m.i32(1);
+        let free = x_free(&mut m, a2, lane);
+        let y = m.bin(a2, Bin::Add, free, zero);
+        m.call(a2, store, vec![code, row, zero, col, one, lane]);
+        m.terminate(a2, Term::Br(exit));
+        if escape {
+            // The second arm's value leaves it through the exit's phi.
+            let merged = m.phi(exit, i32t);
+            m.set_phi(merged, vec![(y, a2), (zero, j1)]);
+            m.store(exit, ptr, merged);
+        }
+        m.terminate(exit, Term::Ret);
+        Outputs { m, head, arms: [a1, a2], exit }
+    }
+
+    #[test]
+    fn guard_merge_joins_a_run_of_same_guard_output_diamonds() {
+        let Outputs { mut m, head, arms: [a1, a2], exit } = output_diamonds(true, false);
+        assert!(m.checked_rewrite(Module::merge_mesh_output_guards));
+        assert!(matches!(m.blocks[head].term, Some(Term::CondBr(_, t, f)) if t == a1 && f == exit));
+        assert!(matches!(m.blocks[a1].term, Some(Term::Br(t)) if t == exit));
+        let stores = m.blocks[a1]
+            .body
+            .iter()
+            .filter(|&&i| m.mesh_output_index(i).is_some())
+            .count();
+        assert_eq!(stores, 2);
+        assert!(m.blocks[a2].body.is_empty());
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn guard_merge_keeps_different_guards_and_escaping_arms_apart() {
+        for (same_guard, escape) in [(false, false), (true, true)] {
+            let Outputs { mut m, head, arms: [a1, _], .. } = output_diamonds(same_guard, escape);
+            assert!(!m.checked_rewrite(Module::merge_mesh_output_guards));
+            assert!(matches!(m.blocks[head].term, Some(Term::CondBr(_, t, _)) if t == a1));
+            assert_eq!(m.ssa_check(), Ok(()));
+        }
+    }
+}
+

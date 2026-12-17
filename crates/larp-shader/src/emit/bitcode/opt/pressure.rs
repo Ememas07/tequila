@@ -1,4 +1,7 @@
-//! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL.
+//! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL,
+//! with the v0.6.3 (GPL-3.0-or-later) Wave 4 register-cliff budget: the
+//! 40-register step of Ada's and Blackwell's 48-warp SM, and the occupancy
+//! test that trial hoisting and wide loads share.
 #![allow(dead_code)]
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -20,6 +23,8 @@ pub(super) struct OptContext {
 /// scheduling heuristic, never a prediction of the driver allocation.
 pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
     let target = match regs {
+        // Ada and Blackwell hold all 48 warps of an SM at 40 registers.
+        41..=48 => 40,
         49..=56 => 48,
         65..=72 => 64,
         81..=88 => 80,
@@ -56,7 +61,39 @@ impl Module {
     }
 }
 
-pub(super) const HALF_REG: usize = 2;
+pub(in crate::emit::bitcode) const HALF_REG: usize = 2;
+
+// Wave 4 (larp-more-better v0.6.3, GPL-3.0-or-later): occupancy on an
+// NVIDIA SM, for motions that must not cross a register cliff.
+
+/// Registers of one NVIDIA SM (Ada and Blackwell) and its most resident warps.
+const SM_REGISTERS: usize = 65536;
+const SM_WARPS: usize = 48;
+/// Per-thread registers are allocated in steps of this many.
+const REG_STEP: usize = 8;
+/// The most registers a thread may own before the compiler spills.
+const MOST_REGS: usize = 255;
+
+/// Warps of 32 threads one SM can hold at `regs` registers each.
+pub(in crate::emit::bitcode) fn resident_warps(regs: usize) -> usize {
+    let per_thread = regs.max(1).next_multiple_of(REG_STEP);
+    (SM_REGISTERS / (per_thread * 32)).min(SM_WARPS)
+}
+
+/// Whether a peak of `after` half registers keeps the occupancy `before`
+/// half registers allowed (LMB v0.6.3 `keeps_occupancy`, with Ada's and
+/// Blackwell's 48-warp SM: the 40/48/56/64/80-register cliffs) and stays
+/// clear of spilling.
+pub(in crate::emit::bitcode) fn keeps_occupancy(before: usize, after: usize) -> bool {
+    let (before, after) = (before.div_ceil(HALF_REG), after.div_ceil(HALF_REG));
+    after <= before || (after <= MOST_REGS && resident_warps(after) >= resident_warps(before))
+}
+
+/// Per block: the peak of [`Pressure`] in half registers (`None`: an empty module).
+pub(in crate::emit::bitcode) fn block_register_peaks(m: &Module) -> Option<Vec<usize>> {
+    Pressure::new(m).map(|p| p.peaks)
+}
+
 pub(super) const HOT_WINDOW: usize = 24 * HALF_REG;
 
 #[derive(Clone, Copy)]
@@ -384,9 +421,11 @@ fn ada_only_budgets_cliffs_that_fit_more_groups() {
     for r in [80, 89, 96, 113, 128, 153, 168, 193, 248, 255] {
         assert_eq!(cliff_cap(r, &ctx), None);
     }
-    for r in [49, 56, 65, 72, 81, 88, 97, 112, 129, 152, 169, 192] {
+    for r in [41, 48, 49, 56, 65, 72, 81, 88, 97, 112, 129, 152, 169, 192] {
         assert!(cliff_cap(r, &ctx).is_some());
     }
+    assert_eq!(cliff_cap(48, &ctx), Some(24));
+    assert_eq!(cliff_cap(40, &ctx), None);
     ctx.is_compute = true;
     ctx.threads = Some([16, 16, 1]);
     assert_eq!(cliff_cap(169, &ctx), None);

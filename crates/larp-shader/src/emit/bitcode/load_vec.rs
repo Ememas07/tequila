@@ -5,9 +5,18 @@
 //! per component, so a partial read still returns zero for exactly the
 //! out-of-view dwords. A status result, structured offset, gap, changing
 //! clamp, or possible wrap invalidates that equivalence.
+//!
+//! Wave 4 audit against larp-more-better v0.6.3 `load_vec.rs`
+//! (GPL-3.0-or-later): its `LARP_E3_LOAD_VEC_WIDE` rules (i32 runs, the
+//! 192-instruction uniform span, shifted and clamped offsets, table spans)
+//! are all here. What v0.6.3 adds is the register budget: a run spread over
+//! more than [`MAX_SPAN`] instructions keeps every later lane live from the
+//! first read, so it only combines while the block's register peak keeps the
+//! SM's occupancy (the 40/48/56/64/80-register cliffs of Ada and Blackwell).
 
 use std::collections::BTreeMap;
 
+use super::opt::pressure::{HALF_REG, block_register_peaks, keeps_occupancy};
 use super::opt::{Effect, LOADS};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V, for_each_operand, pred, successors};
 use crate::emit::shader::{
@@ -544,6 +553,7 @@ impl Module {
         let mut uniform = None;
         let mut runs = Vec::new();
         let mut guarded = Vec::new();
+        let mut peaks: Option<Option<Vec<usize>>> = None;
         for (b, block) in self.blocks.iter().enumerate() {
             if !reached[b] || block.body.len() < 2 || (tables && self.whole_quad.contains(&b)) {
                 continue;
@@ -635,6 +645,10 @@ impl Module {
                             }
                             let uni = uniform.get_or_insert_with(|| self.wave_uniformity());
                             if !run.iter().all(|l| uni.at(V::Inst(l.id), b)) {
+                                continue;
+                            }
+                            let peaks = peaks.get_or_insert_with(|| block_register_peaks(self));
+                            if !long_span_fits(peaks.as_deref(), b, width) {
                                 continue;
                             }
                         }
@@ -782,6 +796,16 @@ impl Module {
         self.terminate(wide, Term::Br(tail));
         self.terminate(slow, Term::Br(tail));
     }
+}
+
+/// Whether a run of `width` dwords spread past [`MAX_SPAN`] in block `b`
+/// keeps the block's occupancy: the `width - 1` lanes read early stay live
+/// across the span on top of the block's peak.
+fn long_span_fits(peaks: Option<&[usize]>, b: usize, width: usize) -> bool {
+    let Some(&peak) = peaks.and_then(|p| p.get(b)) else {
+        return true;
+    };
+    keeps_occupancy(peak, peak + (width - 1) * HALF_REG)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1103,6 +1127,54 @@ mod tests {
                 "varying={varying} span={span}"
             );
         }
+    }
+
+    #[test]
+    fn long_span_budget_follows_the_register_cliffs() {
+        let half = |regs: usize| regs * HALF_REG;
+        assert!(long_span_fits(None, 0, 4));
+        assert!(long_span_fits(Some(&[half(30)]), 0, 4));
+        assert!(!long_span_fits(Some(&[half(40)]), 0, 2), "40 -> 41 registers loses warps");
+        assert!(long_span_fits(Some(&[half(57)]), 0, 4), "57 -> 60 stays at 64");
+        assert!(!long_span_fits(Some(&[half(64)]), 0, 2));
+        assert!(long_span_fits(Some(&[half(30), half(64)]), 0, 2), "per block");
+    }
+
+    /// A uniform run spread over 100 instructions while `live` other
+    /// values span the block: it combines exactly when the budget allows.
+    #[test]
+    fn long_uniform_spans_respect_block_pressure() {
+        let (mut fitting, mut refused) = (0, 0);
+        for live in (0..96).step_by(3) {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_MEMORY);
+            let x = thread(&mut s);
+            let ptr = s.m.global("spill", s.t.i32, 3);
+            let held: Vec<V> = (0..live).map(|_| s.m.load(b, ptr)).collect();
+            let base = s.m.i32(0);
+            let four = s.m.i32(4);
+            let next = s.m.i32(4);
+            scalar(&mut s, h, base);
+            for _ in 0..97 {
+                s.m.bin(b, Bin::Add, x, four);
+            }
+            scalar(&mut s, h, next);
+            let mut acc = x;
+            for v in held {
+                acc = s.m.bin(b, Bin::Add, acc, v);
+            }
+            s.m.store(b, ptr, acc);
+            s.m.terminate(b, Term::Ret);
+            let fits = long_span_fits(block_register_peaks(&s.m).as_deref(), b, 2);
+            assert_eq!(s.m.vectorize_raw_loads(), fits, "live={live}");
+            if fits {
+                fitting += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(fitting > 0 && refused > 0, "fitting={fitting} refused={refused}");
     }
 
     #[test]

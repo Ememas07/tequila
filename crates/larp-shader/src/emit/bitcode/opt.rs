@@ -81,6 +81,7 @@ use crate::emit::shader::{
 };
 
 mod amd_branches;
+pub(crate) mod bitcode_passes;
 pub(crate) mod bounded_loops;
 pub(crate) mod cbv_remat;
 pub(crate) mod finite_legacy_mul;
@@ -93,6 +94,7 @@ pub(crate) mod half_lanes;
 mod lanes;
 pub(crate) mod mesh_fold_v2;
 pub(crate) mod pressure;
+pub(crate) mod trial;
 mod widen;
 use amd_branches::AmdBranches;
 
@@ -785,68 +787,6 @@ enum QuadLanePat {
     Across(u8),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct GuardSet {
-    entries: [(V, bool); 4],
-    len: u8,
-}
-
-impl GuardSet {
-    const DUMMY: (V, bool) = (V::Inst(0), false);
-
-    fn empty() -> Self {
-        Self { entries: [Self::DUMMY; 4], len: 0 }
-    }
-
-    fn single(v: V, holds: bool) -> Self {
-        Self {
-            entries: [(v, holds), Self::DUMMY, Self::DUMMY, Self::DUMMY],
-            len: 1,
-        }
-    }
-
-    fn slice(&self) -> &[(V, bool)] {
-        &self.entries[..self.len as usize]
-    }
-
-    fn push(&mut self, v: V, holds: bool) {
-        if self.slice().contains(&(v, holds)) {
-            return;
-        }
-        if (self.len as usize) < self.entries.len() {
-            self.entries[self.len as usize] = (v, holds);
-            self.len += 1;
-        } else {
-            self.entries[3] = (v, holds);
-        }
-    }
-
-    fn with(mut self, v: V, holds: bool) -> Self {
-        self.push(v, holds);
-        self
-    }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Demand {
-    #[default]
-    Unused,
-    When(GuardSet),
-    Always,
-}
-
-impl Demand {
-    fn record(self, demands: &mut [Self], operand: V) {
-        if let V::Inst(i) = operand {
-            let previous = &mut demands[i as usize];
-            if *previous == Self::Unused {
-                *previous = self;
-            } else if *previous != self && self != Self::Unused {
-                *previous = Self::Always;
-            }
-        }
-    }
-}
 
 fn mask(bits: u32) -> u64 {
     if bits >= 64 { !0 } else { (1 << bits) - 1 }
@@ -2172,6 +2112,27 @@ impl Module {
         profile: crate::emit::by_hash::OptProfile,
         branches: AmdBranches,
     ) {
+        // `LARP_E3_FMAD_CONTRACT=0` withholds every explicit FMad contraction
+        // for this run; the module's own setting is kept for later runs.
+        let allow_fmad = self.allow_fmad_contract;
+        self.allow_fmad_contract &= fmad_contract_enabled();
+        let _cliff = CliffScope::enter(if passes & DEAD != 0 { self.w4_cliff_cap() } else { None });
+        self.optimise_passes(passes, profile, branches);
+        self.allow_fmad_contract = allow_fmad;
+    }
+
+    fn optimise_passes(
+        &mut self,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        branches: AmdBranches,
+    ) {
+        if passes & FOLD != 0
+            && mesh_fold_v2::mesh_guard_merge_enabled()
+            && !self.blocks.is_empty()
+        {
+            self.checked_rewrite(Self::merge_mesh_output_guards);
+        }
         if passes & DEAD != 0 {
             self.relax_class_products();
         }
@@ -2280,6 +2241,14 @@ impl Module {
             if guards_changed {
                 self.merge(passes, cfg);
             }
+        }
+        // LMB v0.6.3 `u32_range` (`LARP_BITCODE_PASSES`): clamps a whole-function
+        // bound proves inactive, including loop-carried address arithmetic.
+        if passes & (INT_RANGE | FOLD) == (INT_RANGE | FOLD)
+            && !self.blocks.is_empty()
+            && self.checked_rewrite(Self::strip_redundant_u32_clamps)
+        {
+            self.merge(passes, cfg);
         }
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             self.place_descriptors(cfg.descriptors);
@@ -2439,9 +2408,13 @@ impl Module {
                 if self.sink_t253_shifts() > 0 {
                     self.drop_dead();
                 }
-                if self.pass_w32_cbv_remat() {
+                // A register-cliff budget owns the late motion (LMB v0.6.3).
+                if cliff_cap_now().is_none() && self.pass_w32_cbv_remat() {
                     self.drop_dead();
                 }
+            }
+            if passes & REUSE != 0 {
+                self.run_w4_sinking();
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
@@ -2727,343 +2700,6 @@ impl Module {
             return self.guard_implies(guard, holds, nt, depth - 1).map(|v| !v);
         }
         None
-    }
-
-    /// Operations whose output depends only on the operands of this lane.
-    /// Memory, handles and operations that observe other lanes end the walk.
-    fn propagates_demand(&self, op: &Op) -> bool {
-        match op {
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) => true,
-            Op::Call(f, args) => {
-                let Some(name) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
-                    return false;
-                };
-                match name.split('.').next().unwrap() {
-                    "unary" => args
-                        .first()
-                        .and_then(|&v| self.int_value(v))
-                        .is_some_and(|code| matches!(code, 6..=29)),
-                    "binary"
-                    | "tertiary"
-                    | "unaryBits"
-                    | "dot2"
-                    | "dot3"
-                    | "dot4"
-                    | "isSpecialFloat"
-                    | "legacyF16ToF32"
-                    | "legacyF32ToF16" => true,
-                    _ => false,
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn guards_imply(&self, gs: &GuardSet, target: V, depth: u32) -> Option<bool> {
-        for &(g, h) in gs.slice() {
-            if let Some(r) = self.guard_implies(g, h, target, depth) {
-                return Some(r);
-            }
-        }
-        if depth > 0
-            && let Some(op) = self.op_of(target)
-        {
-            match *op {
-                Op::Bin(Bin::And, a, b) => {
-                    let ra = self.guards_imply(gs, a, depth - 1);
-                    if ra == Some(false) {
-                        return Some(false);
-                    }
-                    let rb = self.guards_imply(gs, b, depth - 1);
-                    if rb == Some(false) {
-                        return Some(false);
-                    }
-                    if ra == Some(true) && rb == Some(true) {
-                        return Some(true);
-                    }
-                }
-                Op::Bin(Bin::Or, a, b) => {
-                    let ra = self.guards_imply(gs, a, depth - 1);
-                    if ra == Some(true) {
-                        return Some(true);
-                    }
-                    let rb = self.guards_imply(gs, b, depth - 1);
-                    if rb == Some(true) {
-                        return Some(true);
-                    }
-                    if ra == Some(false) && rb == Some(false) {
-                        return Some(false);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    fn collect_conjuncts(&self, g: V, h: bool, out: &mut [(V, bool); 16], len: &mut usize, depth: u32) {
-        if *len >= out.len() {
-            return;
-        }
-        if !out[..*len].contains(&(g, h)) {
-            out[*len] = (g, h);
-            *len += 1;
-        }
-        if depth == 0 || *len >= out.len() {
-            return;
-        }
-        let Some(op) = self.op_of(g) else { return };
-        match *op {
-            Op::Bin(Bin::And, a, b) if h => {
-                self.collect_conjuncts(a, true, out, len, depth - 1);
-                self.collect_conjuncts(b, true, out, len, depth - 1);
-            }
-            Op::Bin(Bin::Or, a, b) if !h => {
-                self.collect_conjuncts(a, false, out, len, depth - 1);
-                self.collect_conjuncts(b, false, out, len, depth - 1);
-            }
-            Op::Bin(Bin::Xor, a, b) => match (self.int_k(a), self.int_k(b)) {
-                (None, Some((1, 1))) => self.collect_conjuncts(a, !h, out, len, depth - 1),
-                (Some((1, 1)), None) => self.collect_conjuncts(b, !h, out, len, depth - 1),
-                _ => {}
-            },
-            Op::Select(c, t, f) if self.int_bits(self.type_of(g)) == Some(1) => {
-                let kt = self.int_k(t).map(|k| k.1);
-                let kf = self.int_k(f).map(|k| k.1);
-                if h {
-                    if kt == Some(0) {
-                        self.collect_conjuncts(c, false, out, len, depth - 1);
-                        self.collect_conjuncts(f, true, out, len, depth - 1);
-                    } else if kf == Some(0) {
-                        self.collect_conjuncts(c, true, out, len, depth - 1);
-                        self.collect_conjuncts(t, true, out, len, depth - 1);
-                    }
-                } else if kt == Some(1) {
-                    self.collect_conjuncts(c, false, out, len, depth - 1);
-                    self.collect_conjuncts(f, false, out, len, depth - 1);
-                } else if kf == Some(1) {
-                    self.collect_conjuncts(c, true, out, len, depth - 1);
-                    self.collect_conjuncts(t, false, out, len, depth - 1);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn record_demand(&self, demands: &mut [Demand], demand: Demand, operand: V) {
-        let V::Inst(i) = operand else { return };
-        let previous = &mut demands[i as usize];
-        if *previous == Demand::Unused {
-            *previous = demand;
-        } else if *previous != demand && demand != Demand::Unused {
-            match (*previous, demand) {
-                (Demand::When(g1), Demand::When(g2)) => {
-                    let mut merged = GuardSet::empty();
-                    for &(a, ha) in g1.slice() {
-                        if self.guards_imply(&g2, a, 4) == Some(ha) {
-                            merged.push(a, ha);
-                        }
-                    }
-                    for &(b, hb) in g2.slice() {
-                        if self.guards_imply(&g1, b, 4) == Some(hb) {
-                            merged.push(b, hb);
-                        }
-                    }
-                    if merged.len == 0 {
-                        let mut c1 = [GuardSet::DUMMY; 16];
-                        let mut n1 = 0usize;
-                        for &(a, ha) in g1.slice() {
-                            self.collect_conjuncts(a, ha, &mut c1, &mut n1, 5);
-                        }
-                        for &(a, ha) in &c1[..n1] {
-                            if self.guards_imply(&g2, a, 5) == Some(ha) {
-                                merged.push(a, ha);
-                            }
-                        }
-                    }
-                    *previous = if merged.len > 0 {
-                        Demand::When(merged)
-                    } else {
-                        Demand::Always
-                    };
-                }
-                _ => *previous = Demand::Always,
-            }
-        }
-    }
-
-    /// Trace use conditions back from register selects, including through nested
-    /// selects, shared ALU expressions, and acyclic `Op::Phi` joins whenever
-    /// every use needs the same or implied lanes.
-    fn remove_guarded_selects(&mut self) -> bool {
-        let tree = self.dominator_tree();
-        let effects = self.effects();
-        let k_false = self.bool(false);
-        let k_true = self.bool(true);
-        let nb = self.blocks.len();
-        let mut rpo_pos = vec![usize::MAX; nb];
-        for (pos, &b) in tree.order.iter().enumerate() {
-            rpo_pos[b] = pos;
-        }
-        let mut def_block = vec![usize::MAX; self.insts.len()];
-        let mut phi_always = vec![false; nb];
-        for &b in &tree.order {
-            for &p in &self.blocks[b].phis {
-                def_block[p as usize] = b;
-            }
-            for &id in &self.blocks[b].body {
-                def_block[id as usize] = b;
-            }
-            if tree.preds[b]
-                .iter()
-                .any(|&pred| rpo_pos[pred] == usize::MAX || rpo_pos[pred] >= rpo_pos[b])
-            {
-                phi_always[b] = true;
-            }
-        }
-        let mut demands = vec![Demand::Unused; self.insts.len()];
-        let mut repl = vec![None; self.insts.len()];
-        for &b in &tree.order {
-            if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
-                Demand::Always.record(&mut demands, c);
-            }
-            if phi_always[b] {
-                for &p in &self.blocks[b].phis {
-                    for_each_operand(&self.insts[p as usize].op, |v| {
-                        Demand::Always.record(&mut demands, v);
-                    });
-                }
-            }
-        }
-        let mut changed = false;
-        for &b in tree.order.iter().rev() {
-            for &i in self.blocks[b].body.iter().rev() {
-                let op = &self.insts[i as usize].op;
-                let demand = demands[i as usize];
-                if demand == Demand::Unused && !self.has_effect(&effects, i) {
-                    continue;
-                }
-                match *op {
-                    Op::Select(c, t, f) => {
-                        if let Demand::When(gs) = demand
-                            && let Some(c_val) = self.guards_imply(&gs, c, 5)
-                        {
-                            let chosen = if c_val { t } else { f };
-                            self.record_demand(&mut demands, demand, chosen);
-                            repl[i as usize] = Some(chosen);
-                            changed = true;
-                        } else {
-                            self.record_demand(&mut demands, demand, c);
-                            let dt = match demand {
-                                Demand::When(gs) => Demand::When(gs.with(c, true)),
-                                _ => Demand::When(GuardSet::single(c, true)),
-                            };
-                            let df = match demand {
-                                Demand::When(gs) => Demand::When(gs.with(c, false)),
-                                _ => Demand::When(GuardSet::single(c, false)),
-                            };
-                            self.record_demand(&mut demands, dt, t);
-                            self.record_demand(&mut demands, df, f);
-                        }
-                    }
-                    Op::Bin(Bin::And, a, b_op)
-                        if self.int_bits(self.insts[i as usize].ty) == Some(1) =>
-                    {
-                        if let Demand::When(gs) = demand {
-                            if let Some(av) = self.guards_imply(&gs, a, 4) {
-                                let chosen = if av { b_op } else { k_false };
-                                self.record_demand(&mut demands, demand, chosen);
-                                repl[i as usize] = Some(chosen);
-                                changed = true;
-                                continue;
-                            }
-                            if let Some(bv) = self.guards_imply(&gs, b_op, 4) {
-                                let chosen = if bv { a } else { k_false };
-                                self.record_demand(&mut demands, demand, chosen);
-                                repl[i as usize] = Some(chosen);
-                                changed = true;
-                                continue;
-                            }
-                        }
-                        self.record_demand(&mut demands, demand, a);
-                        self.record_demand(&mut demands, demand, b_op);
-                    }
-                    Op::Bin(Bin::Or, a, b_op)
-                        if self.int_bits(self.insts[i as usize].ty) == Some(1) =>
-                    {
-                        if let Demand::When(gs) = demand {
-                            if let Some(av) = self.guards_imply(&gs, a, 4) {
-                                let chosen = if av { k_true } else { b_op };
-                                self.record_demand(&mut demands, demand, chosen);
-                                repl[i as usize] = Some(chosen);
-                                changed = true;
-                                continue;
-                            }
-                            if let Some(bv) = self.guards_imply(&gs, b_op, 4) {
-                                let chosen = if bv { k_true } else { a };
-                                self.record_demand(&mut demands, demand, chosen);
-                                repl[i as usize] = Some(chosen);
-                                changed = true;
-                                continue;
-                            }
-                        }
-                        self.record_demand(&mut demands, demand, a);
-                        self.record_demand(&mut demands, demand, b_op);
-                    }
-                    _ => {
-                        let operands = if self.propagates_demand(op) {
-                            demand
-                        } else {
-                            Demand::Always
-                        };
-                        for_each_operand(op, |v| self.record_demand(&mut demands, operands, v));
-                    }
-                }
-            }
-            if !phi_always[b] {
-                for &p in &self.blocks[b].phis {
-                    let d = demands[p as usize];
-                    if d == Demand::Unused {
-                        continue;
-                    }
-                    let phi_d = match d {
-                        Demand::When(gs) => {
-                            let mut kept = GuardSet::empty();
-                            for &(g, h) in gs.slice() {
-                                let dom_ok = match g {
-                                    V::Inst(gi) => {
-                                        let gb = def_block[gi as usize];
-                                        gb != usize::MAX
-                                            && gb != b
-                                            && Self::dominates(&tree.idom, gb, b)
-                                    }
-                                    _ => true,
-                                };
-                                if dom_ok {
-                                    kept.push(g, h);
-                                }
-                            }
-                            if kept.len > 0 {
-                                Demand::When(kept)
-                            } else {
-                                Demand::Always
-                            }
-                        }
-                        other => other,
-                    };
-                    for_each_operand(&self.insts[p as usize].op, |v| {
-                        self.record_demand(&mut demands, phi_d, v);
-                    });
-                }
-            }
-        }
-        if changed {
-            for blk in &mut self.blocks {
-                blk.body.retain(|&i| repl[i as usize].is_none());
-            }
-            self.rewrite_values(&repl);
-        }
-        changed
     }
 
     /// The blocks reached from the entry.
@@ -4438,303 +4074,6 @@ impl Module {
         }
     }
 
-    /// VGPRs carry float bits through chains of selects and phis, including
-    /// back edges. Retype a connected set of joins together when all of its
-    /// inputs are float bits and its only external uses cast back to float.
-    fn retype_float_joins(&mut self) {
-        let (float, i32t) = (self.float(), self.int(32));
-        let instructions = || {
-            self.blocks
-                .iter()
-                .flat_map(|b| b.phis.iter().chain(&b.body).copied())
-        };
-        let joins: Vec<_> = instructions()
-            .filter(|&i| {
-                let inst = &self.insts[i as usize];
-                inst.ty == i32t && matches!(inst.op, Op::Phi(_) | Op::Select(..))
-            })
-            .collect();
-        if joins.is_empty() {
-            return;
-        }
-        let mut index = vec![None; self.insts.len()];
-        for (n, &i) in joins.iter().enumerate() {
-            index[i as usize] = Some(n);
-        }
-        let join_index = |v: V| match v {
-            V::Inst(i) => index[i as usize],
-            _ => None,
-        };
-        let mut neighbors = vec![Vec::new(); joins.len()];
-        let mut blocked = vec![false; joins.len()];
-        for (n, &i) in joins.iter().enumerate() {
-            let mut input = |v| {
-                if let Some(m) = join_index(v) {
-                    if n != m {
-                        neighbors[n].push(m);
-                        neighbors[m].push(n);
-                    }
-                } else if !matches!(v, V::Const(_))
-                    && !matches!(self.op_of(v), Some(&Op::Cast(Cast::Bitcast, f))
-                        if self.type_of(f) == float)
-                {
-                    blocked[n] = true;
-                }
-            };
-            match &self.insts[i as usize].op {
-                Op::Phi(incoming) => incoming.iter().for_each(|&(v, _)| input(v)),
-                &Op::Select(_, a, b) => {
-                    input(a);
-                    input(b);
-                }
-                _ => unreachable!(),
-            }
-        }
-        let mut casts = Vec::new();
-        let mut block_use = |v| {
-            if let Some(n) = join_index(v) {
-                blocked[n] = true;
-            }
-        };
-        for i in instructions() {
-            let inst = &self.insts[i as usize];
-            if let Op::Cast(Cast::Bitcast, v) = inst.op
-                && inst.ty == float
-                && let Some(n) = join_index(v)
-            {
-                casts.push((i, n));
-            } else if index[i as usize].is_none() {
-                for_each_operand(&inst.op, &mut block_use);
-            }
-        }
-        for md in &self.mds {
-            if let MdDef::Value(_, v) = *md {
-                block_use(v);
-            }
-        }
-        let mut seen = vec![false; joins.len()];
-        let mut convert = vec![false; joins.len()];
-        let mut repl = vec![None; self.insts.len()];
-        for (cast, n) in casts {
-            if !seen[n] {
-                let mut component = vec![n];
-                seen[n] = true;
-                let mut cursor = 0;
-                while let Some(&m) = component.get(cursor) {
-                    cursor += 1;
-                    for &next in &neighbors[m] {
-                        if !seen[next] {
-                            seen[next] = true;
-                            component.push(next);
-                        }
-                    }
-                }
-                if component.iter().all(|&m| !blocked[m]) {
-                    for m in component {
-                        convert[m] = true;
-                    }
-                }
-            }
-            if convert[n] {
-                repl[cast as usize] = Some(V::Inst(joins[n]));
-            }
-        }
-        for (n, &i) in joins.iter().enumerate() {
-            if !convert[n] {
-                continue;
-            }
-            let mut op = self.insts[i as usize].op.clone();
-            let mut input = |v: V| {
-                if join_index(v).is_some() {
-                    v
-                } else if self.undef_value(v) {
-                    self.undef(float)
-                } else {
-                    self.fold_bitcast(v, float).expect("proved float bits")
-                }
-            };
-            match &mut op {
-                Op::Phi(incoming) => incoming.iter_mut().for_each(|(v, _)| *v = input(*v)),
-                Op::Select(_, a, b) => {
-                    *a = input(*a);
-                    *b = input(*b);
-                }
-                _ => unreachable!(),
-            }
-            self.insts[i as usize] = super::Inst { ty: float, op };
-        }
-        self.rewrite_values(&repl);
-    }
-
-    /// A conservative bound for integer address expressions. Stop at unknown
-    /// producers and at arithmetic that could wrap at the operand's width.
-    fn unsigned_max(&self, v: V, bits: u32, depth: u32) -> u64 {
-        if let Some((_, k)) = self.int_k(v) {
-            return k;
-        }
-        let full = mask(bits);
-        let V::Inst(i) = v else { return full };
-        if depth == 0 {
-            return full;
-        }
-        let bound = |x| self.unsigned_max(x, bits, depth - 1);
-        let constant = |x| self.int_k(x).map(|(_, k)| k);
-        let op = &self.insts[i as usize].op;
-        match *op {
-            Op::Bin(Bin::And, a, b) => {
-                let a = bound(a);
-                if a == 0 { 0 } else { a.min(bound(b)) }
-            }
-            Op::Bin(Bin::Or | Bin::Xor, a, b) => {
-                // The numeric maximum is not itself a mask of possible bits.
-                let possible = |x| {
-                    constant(x).unwrap_or_else(|| {
-                        u64::MAX.checked_shr(bound(x).leading_zeros()).unwrap_or(0)
-                    })
-                };
-                let a = possible(a);
-                if a == full { full } else { a | possible(b) }
-            }
-            Op::Bin(Bin::Add, a, b) => bound(a).saturating_add(bound(b)).min(full),
-            Op::Bin(Bin::Mul, a, b) => bound(a).saturating_mul(bound(b)).min(full),
-            Op::Bin(Bin::LShr | Bin::Shl, a, b) => {
-                let Some(n) = constant(b).filter(|&n| n < u64::from(bits)) else {
-                    return full;
-                };
-                let max = bound(a);
-                if matches!(op, Op::Bin(Bin::LShr, ..)) {
-                    max >> n
-                } else if max <= full >> n {
-                    max << n
-                } else {
-                    full & (full << n)
-                }
-            }
-            Op::Cast(Cast::ZExt, x) => {
-                let from = self.int_bits(self.type_of(x)).expect("integer extension");
-                self.unsigned_max(x, from, depth - 1)
-            }
-            Op::Select(c, a, b) => {
-                let a_max = if bits == 32 && self.is_heap_view_offset(c, a) {
-                    CONSTANTS_REACH
-                } else {
-                    bound(a)
-                };
-                if a_max == full {
-                    full
-                } else {
-                    a_max.max(bound(b))
-                }
-            }
-            Op::Phi(ref incoming) if !incoming.is_empty() => {
-                // A cycle reaches the depth limit and contributes the full
-                // range, unless a mask or clamp on the back edge bounds it.
-                let mut max = 0;
-                for &(x, _) in incoming {
-                    max = max.max(bound(x));
-                    if max == full {
-                        break;
-                    }
-                }
-                max
-            }
-            Op::Extract(..) | Op::Cast(Cast::Bitcast, _)
-                if self.int_bits(self.type_of(v)) == Some(32)
-                    && self.host_table_dword(v) == Some(SLOT_SHIFTS) =>
-            {
-                12
-            }
-            Op::Call(f, ref args) => {
-                let name = self.funcs[f as usize].name.as_str();
-                if name == "dx.op.legacyF32ToF16"
-                    && args.first().and_then(|&op| self.int_value(op)) == Some(130)
-                {
-                    0xFFFF
-                } else if name == "dx.op.tertiary.i32"
-                    && args.len() == 4
-                    && self.int_value(args[0]) == Some(52)
-                    && let Some((_, w)) = self.int_k(args[1])
-                {
-                    let w = (w as u32) & 31;
-                    (1u64 << w) - 1
-                } else if name == "dx.op.tertiary.i32"
-                    && let &[opcode, a, b, c] = args.as_slice()
-                    && self.int_value(opcode) == Some(49)
-                {
-                    bound(a)
-                        .saturating_mul(bound(b))
-                        .saturating_add(bound(c))
-                        .min(full)
-                } else if let Some((a, b)) = self.binary_i32_operands(op, 40) {
-                    bound(a).min(bound(b))
-                } else if let Some((a, b)) = self.binary_i32_operands(op, 39) {
-                    bound(a).max(bound(b))
-                } else {
-                    full
-                }
-            }
-            _ => full,
-        }
-    }
-
-    fn add_cannot_wrap(&self, a: V, b: V, bits: u32, depth: u32) -> bool {
-        self.unsigned_max(a, bits, depth)
-            .checked_add(self.unsigned_max(b, bits, depth))
-            .is_some_and(|max| max <= mask(bits))
-    }
-
-    fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
-        if count == 0 {
-            return true;
-        }
-        if let Some((_, k)) = self.int_k(v) {
-            return k.trailing_zeros() >= count;
-        }
-        if depth == 0 {
-            return false;
-        }
-        let aligned = |x| self.low_bits_zero(x, count, depth - 1);
-        match self.op_of(v) {
-            Some(&Op::Bin(Bin::Shl, x, s)) => self.int_k(s).is_some_and(|(bits, s)| {
-                s < u64::from(bits)
-                    && self.low_bits_zero(x, count.saturating_sub(s as u32), depth - 1)
-            }),
-            Some(&Op::Bin(Bin::Mul, a, b)) => {
-                if let Some((_, k)) = self.int_k(a) {
-                    k == 0
-                        || self.low_bits_zero(b, count.saturating_sub(k.trailing_zeros()), depth - 1)
-                } else if let Some((_, k)) = self.int_k(b) {
-                    k == 0
-                        || self.low_bits_zero(a, count.saturating_sub(k.trailing_zeros()), depth - 1)
-                } else {
-                    aligned(a) || aligned(b)
-                }
-            }
-            Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b))
-            | Some(&Op::Select(_, a, b)) => aligned(a) && aligned(b),
-            Some(&Op::Bin(Bin::And, a, b)) => aligned(a) || aligned(b),
-            Some(Op::Phi(incoming)) if !incoming.is_empty() => {
-                incoming.iter().all(|&(inc, _)| {
-                    if inc == v {
-                        return true;
-                    }
-                    if let Some(&Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, a, b)) =
-                        self.op_of(inc)
-                    {
-                        if a == v && aligned(b) {
-                            return true;
-                        }
-                        if b == v && aligned(a) {
-                            return true;
-                        }
-                    }
-                    aligned(inc)
-                })
-            }
-            _ => false,
-        }
-    }
-
     /// Splits a 32-bit byte address `v` into `(base, const_offset)` where
     /// `v == base.wrapping_add(const_offset)` (or `base | const_offset` with
     /// disjoint low bits). Used to check whether a chunk stays inside one
@@ -4860,98 +4199,6 @@ impl Module {
                     break;
                 }
             }
-        }
-    }
-
-    /// The sum in UMax(sum, term) is already at least term if it cannot wrap.
-    fn nonwrapping_max_sum(&self, op: &Op) -> Option<V> {
-        let (a, b) = self.binary_i32_operands(op, 39)?;
-        for (sum, term) in [(a, b), (b, a)] {
-            if let Some(&Op::Bin(Bin::Add, x, y)) = self.op_of(sum)
-                && (term == x || term == y)
-                && self.add_cannot_wrap(x, y, 32, 8)
-            {
-                return Some(sum);
-            }
-        }
-        None
-    }
-
-    /// Folds integer address operations and composes casts without changing width or signedness.
-    fn simplify_integer(&mut self, i: u32, changed: &mut bool) -> Option<V> {
-        let inst = &self.insts[i as usize];
-        match inst.op {
-            Op::Cmp(pred::IULT, sum, base) => {
-                let &Op::Bin(Bin::Add, a, b) = self.op_of(sum)? else {
-                    return None;
-                };
-                let bits = self.int_bits(self.type_of(sum))?;
-                if (base == a || base == b) && self.add_cannot_wrap(a, b, bits, 8) {
-                    return Some(self.bool(false));
-                }
-                None
-            }
-            Op::Call(..) => {
-                if let Some(sum) = self.nonwrapping_max_sum(&inst.op) {
-                    return Some(sum);
-                }
-                let (x, limit) = self.umin_limit(&inst.op)?;
-                if self.unsigned_max(x, 32, 6) <= limit {
-                    return Some(x);
-                }
-                if self.int_k(x).is_some() {
-                    return Some(self.k(inst.ty, 32, limit));
-                }
-                // If the outer clamp is tighter, apply it directly to the input.
-                if let V::Inst(inner) = x
-                    && let Some((input, _)) = self.umin_limit(&self.insts[inner as usize].op)
-                    && let Op::Call(_, args) = &mut self.insts[i as usize].op
-                {
-                    for arg in &mut args[1..] {
-                        if *arg == x {
-                            *arg = input;
-                        }
-                    }
-                    *changed = true;
-                }
-                None
-            }
-            Op::Bin(Bin::And, a, b) => {
-                let (x, bits, k) = self
-                    .int_k(b)
-                    .map(|(w, k)| (a, w, k))
-                    .or_else(|| self.int_k(a).map(|(w, k)| (b, w, k)))?;
-                let max = self.unsigned_max(x, bits, 6);
-                let possible = u64::MAX.checked_shr(max.leading_zeros()).unwrap_or(0);
-                let cleared = possible & !k;
-                let count = u64::BITS - cleared.leading_zeros();
-                self.low_bits_zero(x, count, 4).then_some(x)
-            }
-            Op::Cast(outer @ (Cast::Trunc | Cast::ZExt | Cast::SExt), V::Inst(inner)) => {
-                let Op::Cast(extension @ (Cast::ZExt | Cast::SExt), x) =
-                    self.insts[inner as usize].op
-                else {
-                    return None;
-                };
-                let cast = match outer {
-                    Cast::Trunc => {
-                        let to = self.int_bits(inst.ty)?;
-                        let from = self.int_bits(self.type_of(x))?;
-                        match to.cmp(&from) {
-                            std::cmp::Ordering::Less => Cast::Trunc,
-                            std::cmp::Ordering::Equal => return Some(x),
-                            std::cmp::Ordering::Greater => extension,
-                        }
-                    }
-                    Cast::SExt => extension,
-                    Cast::ZExt if extension == Cast::ZExt => Cast::ZExt,
-                    _ => return None,
-                };
-                self.insts[i as usize].op = Op::Cast(cast, x);
-                *changed = true;
-                None
-            }
-            _ => None,
         }
     }
 
@@ -11351,6 +10598,34 @@ impl Module {
                     .collect();
                 let mut hoisted = Vec::new();
                 const MAX_HIGH_PRESSURE_HOIST: usize = 12;
+                // Wave 4 (LMB v0.6.3): `LARP_LICM_CBUF` also hoists from the
+                // blocks that run whenever the header runs, and
+                // `LARP_W32_PRESSURE_HOIST` (or a `LARP_W4_CLIFF` budget) keeps
+                // the loop's live-ins below a register budget.
+                let cbuf_level = licm_cbuf_level();
+                let guaranteed = if cbuf_level > 0 && !high_pressure {
+                    self.guaranteed_loop_blocks(&tree, h, &in_loop)
+                } else {
+                    vec![false; n]
+                };
+                let cliff = cliff_cap_now();
+                let pressure_on =
+                    !high_pressure && (w32_pressure_hoist_enabled() || cliff.is_some());
+                let loop_insts: usize = if pressure_on {
+                    loop_blocks.iter().map(|&lb| self.blocks[lb].body.len()).sum()
+                } else {
+                    0
+                };
+                let v2 = w32_pressure_v2_enabled() && cliff.is_none();
+                let restrained = pressure_on && !(v2 && loop_insts < MEGA_LOOP_INSTS);
+                let live_in_cap = cliff
+                    .unwrap_or(32)
+                    .min(if loop_insts >= 500 { 24 } else { 32 });
+                let mut live_in = if restrained {
+                    self.loop_live_in_cost(&loop_blocks, &in_loop, &def_block, cliff.is_some())
+                } else {
+                    0
+                };
                 for &b in &loop_blocks {
                     let in_header = b == h;
                     let body = std::mem::take(&mut self.blocks[b].body);
@@ -11374,7 +10649,23 @@ impl Module {
                                 }
                             }
                         } else {
-                            self.is_hoistable_pure(&effects, id, in_header)
+                            let runs_with_header = in_header
+                                || (guaranteed[b]
+                                    && (cbuf_level >= 2
+                                        || matches!(&self.insts[id as usize].op,
+                                            Op::Call(f, _) if self.funcs[*f as usize]
+                                                .name
+                                                .starts_with("dx.op.cbufferLoadLegacy."))));
+                            let fits = !restrained || {
+                                let cheap = matches!(
+                                    self.insts[id as usize].op,
+                                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..)
+                                );
+                                (cliff.is_none() || guaranteed[b] || in_header)
+                                    && live_in + self.live_width(cliff.is_some(), id) <= live_in_cap
+                                    && !(loop_insts >= 400 && cheap)
+                            };
+                            fits && self.is_hoistable_pure(&effects, id, runs_with_header)
                         };
                         if allow
                             && self.operands_outside_loop(
@@ -11383,6 +10674,9 @@ impl Module {
                                 &self.insts[id as usize].op,
                             )
                         {
+                            if restrained {
+                                live_in += self.live_width(cliff.is_some(), id);
+                            }
                             def_block[id as usize] = preheader;
                             hoisted.push(id);
                             round_changed = true;
@@ -13914,6 +13208,971 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+}
+
+// Wave 4 (larp-more-better v0.6.3, GPL-3.0-or-later): live-range sinking,
+// pressure-budgeted loop hoisting and register-cliff relief. The switches are
+// read here (registered in `larp_shader::SWITCHES`) so the passes depend on
+// nothing in `emit::mod`.
+
+/// `LARP_SHADER_SINK_LCA` (default on): [`Module::sink_to_lca`].
+pub(crate) fn sink_lca_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bitcode_passes::switch_default_on(std::env::var("LARP_SHADER_SINK_LCA").ok().as_deref())
+    })
+}
+
+/// `LARP_E3_DEMAND_SINK`: `Some(true)` forces [`Module::demand_sink_exit_loads`]
+/// on (`1`), `Some(false)` off (`0`); unset, it runs on shaders above
+/// [`DEMAND_SINK_REGS`] registers and under a register cliff.
+fn demand_sink_setting() -> Option<bool> {
+    static SETTING: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *SETTING.get_or_init(|| {
+        let value = std::env::var("LARP_E3_DEMAND_SINK").ok();
+        let value = value.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        value.map(|v| bitcode_passes::switch_opt_in(Some(v)))
+    })
+}
+
+/// `LARP_W32_PRESSURE_HOIST` (default on): loop hoisting keeps the loop's
+/// live-ins under a budget.
+pub(crate) fn w32_pressure_hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bitcode_passes::switch_default_on(std::env::var("LARP_W32_PRESSURE_HOIST").ok().as_deref())
+    })
+}
+
+/// `LARP_W32_PRESSURE_V2` (default on): the budget only restrains loops of at
+/// least [`MEGA_LOOP_INSTS`] instructions (or a register cliff).
+pub(crate) fn w32_pressure_v2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bitcode_passes::switch_default_on(std::env::var("LARP_W32_PRESSURE_V2").ok().as_deref())
+    })
+}
+
+/// `LARP_W4_CLIFF` (opt-in `1`): register-cliff relief on NVIDIA wave32
+/// hosts, Ada as well as Blackwell.
+fn w4_cliff_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| bitcode_passes::switch_opt_in(std::env::var("LARP_W4_CLIFF").ok().as_deref()))
+}
+
+/// `LARP_E3_FMAD_CONTRACT` (default on; `0` keeps every add and multiply
+/// apart): the explicit `FMad` contractions, each still behind the strict
+/// cone, `LARP_SOUND_LEGACY_MULS` / finite-bloom / decal bounds and the
+/// shadow-relief exclusion.
+pub(crate) fn fmad_contract_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        bitcode_passes::switch_default_on(std::env::var("LARP_E3_FMAD_CONTRACT").ok().as_deref())
+    })
+}
+
+/// `LARP_LICM_CBUF` (default `1`; `0`/`off` disables): `1` hoists
+/// constant-row constant-buffer reads from every block that runs whenever
+/// the loop header runs, `2` hoists any pure instruction from those blocks.
+pub(crate) fn licm_cbuf_level() -> u32 {
+    static LEVEL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| licm_cbuf_from(std::env::var("LARP_LICM_CBUF").ok().as_deref()))
+}
+
+fn licm_cbuf_from(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        None | Some("") => 1,
+        Some(v) if !bitcode_passes::switch_default_on(Some(v)) => 0,
+        Some(v) => v.parse::<u32>().map_or(1, |level| level.min(2)),
+    }
+}
+
+/// Loops of at least this many instructions are restrained even with
+/// [`w32_pressure_v2_enabled`].
+pub(super) const MEGA_LOOP_INSTS: usize = 1500;
+/// Estimated registers above which demand sinking runs unasked.
+const DEMAND_SINK_REGS: usize = 64;
+
+thread_local! {
+    /// The live-in budget of [`Module::w4_cliff_cap`] while a module is optimised.
+    static CLIFF_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn cliff_cap_now() -> Option<usize> {
+    CLIFF_CAP.with(std::cell::Cell::get)
+}
+
+/// Sets the cliff budget for the duration of one optimisation.
+struct CliffScope(Option<usize>);
+
+impl CliffScope {
+    fn enter(cap: Option<usize>) -> Self {
+        Self(CLIFF_CAP.with(|c| c.replace(cap)))
+    }
+}
+
+impl Drop for CliffScope {
+    fn drop(&mut self) {
+        CLIFF_CAP.with(|c| c.set(self.0));
+    }
+}
+
+/// Per block: the headers of the natural loops it is in, sorted.
+fn loops_of_blocks(m: &Module, tree: &Tree) -> Vec<Vec<usize>> {
+    let n = m.blocks.len();
+    let mut loops: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut visited = vec![false; n];
+    let mut stack = Vec::new();
+    for &b in &tree.order {
+        for &s in successors(m.blocks[b].term).iter() {
+            if s >= n || !Module::dominates(&tree.idom, s, b) {
+                continue;
+            }
+            visited.fill(false);
+            visited[s] = true;
+            loops[s].push(s);
+            if b != s {
+                visited[b] = true;
+                loops[b].push(s);
+                stack.push(b);
+                while let Some(cur) = stack.pop() {
+                    for &p in &tree.preds[cur] {
+                        if !visited[p] {
+                            visited[p] = true;
+                            loops[p].push(s);
+                            stack.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for l in &mut loops {
+        l.sort_unstable();
+        l.dedup();
+    }
+    loops
+}
+
+/// Per instruction: where it is read, as (reader or `u32::MAX` for a
+/// terminator or phi edge, block). A phi reads at the end of its predecessor.
+fn use_sites(m: &Module, tree: &Tree) -> Vec<Vec<(u32, usize)>> {
+    let n = m.insts.len();
+    let mut sites: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
+    for &b in &tree.order {
+        for &id in &m.blocks[b].phis {
+            if let Op::Phi(incoming) = &m.insts[id as usize].op {
+                for &(v, from) in incoming {
+                    if let V::Inst(d) = v
+                        && (d as usize) < n
+                    {
+                        sites[d as usize].push((u32::MAX, from));
+                    }
+                }
+            }
+        }
+        for &id in &m.blocks[b].body {
+            for_each_operand(&m.insts[id as usize].op, |v| {
+                if let V::Inst(d) = v
+                    && (d as usize) < n
+                {
+                    sites[d as usize].push((id, b));
+                }
+            });
+        }
+        if let Some(Term::CondBr(V::Inst(d), _, _)) = m.blocks[b].term
+            && (d as usize) < n
+        {
+            sites[d as usize].push((u32::MAX, b));
+        }
+    }
+    sites
+}
+
+impl Module {
+    /// Whether `ty` is `dx.types.Handle`.
+    fn is_handle_ty(&self, ty: Ty) -> bool {
+        matches!(&self.types[ty.0 as usize], TypeDef::Struct(Some(name), _) if name == "dx.types.Handle")
+    }
+
+    /// A `cbufferLoadLegacy` at a constant row (or its extract).
+    fn is_const_row_cbuffer(&self, v: V) -> bool {
+        let Some(Op::Call(f, args)) = self.op_of(v) else {
+            return false;
+        };
+        self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.")
+            && args.get(2).is_some_and(|&row| self.int_k(row).is_some())
+    }
+
+    /// The register-cliff budget (LMB v0.6.3 `cliff_cap`) for this module:
+    /// with `LARP_W4_CLIFF=1` on an NVIDIA wave32 host (Ada or Blackwell), a
+    /// pixel program whose estimated registers sit just above an occupancy
+    /// step gets a live-in budget that would let it drop below the step.
+    fn w4_cliff_cap(&self) -> Option<usize> {
+        if !w4_cliff_requested()
+            || !crate::emit::lower::host_nvidia()
+            || !crate::emit::lower::host_uses_wave32()
+            || !self.pixel_stage
+            || self.blocks.is_empty()
+        {
+            return None;
+        }
+        let regs = self.register_peak().div_ceil(pressure::HALF_REG).min(255) as u8;
+        let ctx = pressure::OptContext {
+            host_wave: 32,
+            ..pressure::OptContext::default()
+        };
+        pressure::cliff_cap(regs, &ctx)
+    }
+
+    /// [`Module::cliff_width`] under a cliff budget, else one per value.
+    fn live_width(&self, cliff: bool, id: u32) -> usize {
+        if cliff { self.cliff_width(id) } else { 1 }
+    }
+
+    /// Whether [`Self::sink_to_lca`] may move `id`: a pure value with at
+    /// most one instruction operand (so moving it shortens one range and
+    /// lengthens at most one), never a handle, a derivative, an exact or
+    /// strict float operation, or a read other than a constant row.
+    fn is_lca_sinkable(&self, id: u32, strict: &[bool]) -> bool {
+        let inst = &self.insts[id as usize];
+        if matches!(self.types[inst.ty.0 as usize], TypeDef::Void)
+            || self.is_handle_ty(inst.ty)
+            || strict.get(id as usize).copied().unwrap_or(true)
+        {
+            return false;
+        }
+        let at_most_one = |a: V, b: V| !matches!(a, V::Inst(_)) || !matches!(b, V::Inst(_));
+        let integer = self.int_bits(inst.ty).is_some();
+        match inst.op {
+            Op::Bin(
+                Bin::Add | Bin::Sub | Bin::Shl | Bin::LShr | Bin::AShr | Bin::And | Bin::Or | Bin::Xor,
+                a,
+                b,
+            ) => integer || at_most_one(a, b),
+            Op::Bin(Bin::Mul, a, b) => at_most_one(a, b),
+            // Only a float division: an integer one may trap on zero.
+            Op::Bin(Bin::SDiv, a, b) => !integer && at_most_one(a, b),
+            Op::Bin(..) => false,
+            Op::Cast(..) => true,
+            Op::Cmp(_, a, b) => self.int_bits(self.type_of(a)).is_some() || at_most_one(a, b),
+            Op::Select(_, t, f) => integer || (!matches!(t, V::Inst(_)) && !matches!(f, V::Inst(_))),
+            Op::Extract(src, _) => self.is_const_row_cbuffer(src),
+            Op::Call(f, ref args) => {
+                let name = self.funcs[f as usize].name.as_str();
+                let Some(short) = name.strip_prefix("dx.op.") else {
+                    return false;
+                };
+                let code = args.first().and_then(|&a| self.int_k(a)).map(|(_, c)| c);
+                if short.starts_with("cbufferLoadLegacy.") {
+                    self.is_const_row_cbuffer(V::Inst(id))
+                } else if short == "binary.i32" {
+                    args.len() == 3 && matches!(code, Some(37..=40))
+                } else if short.starts_with("unary.") {
+                    // Never a quad derivative (83..=86).
+                    matches!(code, Some(c) if !(83..=86).contains(&c))
+                        && self.funcs[f as usize].attr == Some(Attr::ReadNone)
+                } else {
+                    short.starts_with("unaryBits.")
+                        || short.starts_with("isSpecialFloat.")
+                        || matches!(short, "legacyF16ToF32" | "legacyF32ToF16")
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// [`DEAD`], `LARP_SHADER_SINK_LCA` (LMB v0.6.3): moves pure values
+    /// down the dominator tree to the lowest common dominator of their reads
+    /// (never into a loop they were not in), so values a branch alone needs
+    /// stop occupying registers on the other paths. Two rounds, so a value
+    /// that only fed moved values follows them.
+    pub(super) fn sink_to_lca(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        if tree.order.len() < 2 {
+            return false;
+        }
+        let loops = loops_of_blocks(self, &tree);
+        let strict = self.strict_fp_insts();
+        let moved = self.sink_to_lca_round(&tree, &loops, &strict);
+        if moved {
+            self.sink_to_lca_round(&tree, &loops, &strict);
+        }
+        moved
+    }
+
+    fn sink_to_lca_round(&mut self, tree: &Tree, loops: &[Vec<usize>], strict: &[bool]) -> bool {
+        let n_blocks = self.blocks.len();
+        let n_insts = self.insts.len();
+        let mut sites = use_sites(self, tree);
+        let reached = |b: usize| b < n_blocks && (b == tree.order[0] || tree.idom[b] != usize::MAX);
+        let mut moved = vec![false; n_insts];
+        let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); n_blocks];
+        let mut any = false;
+        for &b in tree.order.iter().rev() {
+            for &id in self.blocks[b].body.iter().rev() {
+                let here = &sites[id as usize];
+                if here.is_empty() || !self.is_lca_sinkable(id, strict) {
+                    continue;
+                }
+                if !here.iter().all(|&(_, ub)| reached(ub)) {
+                    continue;
+                }
+                let lca = here[1..].iter().fold(here[0].1, |lca, &(_, ub)| tree.common(lca, ub));
+                if lca == b
+                    || !Self::dominates(&tree.idom, b, lca)
+                    || !loops[lca].iter().all(|h| loops[b].binary_search(h).is_ok())
+                {
+                    continue;
+                }
+                moved[id as usize] = true;
+                prepend[lca].push(id);
+                any = true;
+                // Its operands are now read in `lca`.
+                let op = self.insts[id as usize].op.clone();
+                for_each_operand(&op, |v| {
+                    if let V::Inst(d) = v
+                        && (d as usize) < n_insts
+                    {
+                        for (reader, ub) in &mut sites[d as usize] {
+                            if *reader == id {
+                                *ub = lca;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        if !any {
+            return false;
+        }
+        for (b, mut items) in prepend.into_iter().enumerate() {
+            self.blocks[b].body.retain(|&id| !moved[id as usize]);
+            if !items.is_empty() {
+                // Readers were taken first: reversed, definitions come first.
+                items.reverse();
+                items.append(&mut self.blocks[b].body);
+                self.blocks[b].body = items;
+            }
+        }
+        true
+    }
+
+    /// Whether [`Self::demand_sink_exit_loads`] may move `id`: a read of a
+    /// view nothing in this program can change (a read-only view, or any
+    /// buffer when the program stores to none), without derivatives.
+    fn is_demand_sinkable_load(
+        &self,
+        effects: &[Effect],
+        id: u32,
+        no_buffer_stores: bool,
+        ff: &FixedFuncs,
+    ) -> bool {
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        if self.class(effects, id) != Effect::Reads {
+            return false;
+        }
+        let name = self.funcs[*f as usize].name.as_str();
+        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+        let code = args.first().and_then(|&a| self.int_k(a)).map(|(_, c)| c);
+        let read = short.starts_with("rawBufferLoad")
+            || short.starts_with("bufferLoad")
+            || short.starts_with("textureLoad")
+            || (short.starts_with("sampleLevel") && code == Some(62));
+        read && (args.get(1).is_some_and(|&h| self.mesh_readonly_handle(h))
+            || self.fixed_read(id, no_buffer_stores, ff))
+    }
+
+    /// `LARP_E3_DEMAND_SINK` (LMB v0.6.3 lever 7): moves read-only loads
+    /// (with the extracts of them in the same block) from a block to the
+    /// lowest common dominator of their readers, when (1) no write, barrier
+    /// or discard lies after the load in its block or on any path to there,
+    /// (2) that block is in no loop the load was not in and cannot run again
+    /// without the load's block, and (3) it does not post-dominate the
+    /// load's block: some path out now skips the load.
+    pub(crate) fn demand_sink_exit_loads(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        if tree.order.len() < 2 {
+            return false;
+        }
+        let n_blocks = self.blocks.len();
+        let n_insts = self.insts.len();
+        let effects = self.effects();
+        let ff = self.fixed_funcs();
+        let no_buffer_stores = !self.stores_to_buffers();
+        let pd = pressure::post_dominators(self, &tree);
+        let post_dominates = |a: usize, mut b: usize| {
+            for _ in 0..=n_blocks {
+                if b == a {
+                    return true;
+                }
+                match pd.get(b) {
+                    Some(&next) if next != b && next != usize::MAX => b = next,
+                    _ => return false,
+                }
+            }
+            false
+        };
+        let loops = loops_of_blocks(self, &tree);
+        let writes = |m: &Self, id: u32| m.class(&effects, id) == Effect::Writes;
+        let block_writes: Vec<bool> = (0..n_blocks)
+            .map(|b| self.blocks[b].body.iter().any(|&id| writes(self, id)))
+            .collect();
+        let sites = use_sites(self, &tree);
+        let reached = |b: usize| b < n_blocks && (b == tree.order[0] || tree.idom[b] != usize::MAX);
+        // Whether a block strictly between `b` and `lca` may write.
+        let path_writes = |b: usize, lca: usize| {
+            let mut seen = vec![false; n_blocks];
+            let mut work: Vec<usize> = tree.preds[lca].clone();
+            while let Some(cur) = work.pop() {
+                if cur == b || std::mem::replace(&mut seen[cur], true) {
+                    continue;
+                }
+                if block_writes[cur] {
+                    return true;
+                }
+                work.extend_from_slice(&tree.preds[cur]);
+            }
+            false
+        };
+        let repeats_without = |lca: usize, b: usize, m: &Self| {
+            let mut seen = vec![false; n_blocks];
+            let mut work: Vec<usize> = successors(m.blocks[lca].term).to_vec();
+            while let Some(cur) = work.pop() {
+                if cur == lca {
+                    return true;
+                }
+                if cur == b || cur >= n_blocks || std::mem::replace(&mut seen[cur], true) {
+                    continue;
+                }
+                work.extend(successors(m.blocks[cur].term).iter().copied());
+            }
+            false
+        };
+        let mut moved = vec![false; n_insts];
+        let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); n_blocks];
+        let mut any = false;
+        for &b in tree.order.iter().rev() {
+            let body = &self.blocks[b].body;
+            let mut write_after = vec![false; body.len()];
+            let mut seen_write = false;
+            for pos in (0..body.len()).rev() {
+                write_after[pos] = seen_write;
+                seen_write |= writes(self, body[pos]);
+            }
+            for pos in (0..body.len()).rev() {
+                let id = body[pos];
+                if moved[id as usize]
+                    || write_after[pos]
+                    || !self.is_demand_sinkable_load(&effects, id, no_buffer_stores, &ff)
+                    || sites[id as usize].is_empty()
+                {
+                    continue;
+                }
+                // Its extracts in `b` move along; anything else reading it in
+                // `b` keeps it there.
+                let mut extracts = Vec::new();
+                let mut readers = Vec::new();
+                let mut stays = false;
+                for &(reader, ub) in &sites[id as usize] {
+                    if ub != b {
+                        readers.push(ub);
+                    } else if reader != u32::MAX
+                        && matches!(self.insts[reader as usize].op, Op::Extract(V::Inst(src), _) if src == id)
+                    {
+                        if !extracts.contains(&reader) {
+                            extracts.push(reader);
+                        }
+                        for &(_, eb) in &sites[reader as usize] {
+                            stays |= eb == b;
+                            readers.push(eb);
+                        }
+                    } else {
+                        stays = true;
+                    }
+                    if stays {
+                        break;
+                    }
+                }
+                if stays || readers.is_empty() || !readers.iter().all(|&ub| reached(ub)) {
+                    continue;
+                }
+                let lca = readers[1..].iter().fold(readers[0], |lca, &ub| tree.common(lca, ub));
+                if lca == b
+                    || !Self::dominates(&tree.idom, b, lca)
+                    || !loops[lca].iter().all(|h| loops[b].binary_search(h).is_ok())
+                    || repeats_without(lca, b, self)
+                    || post_dominates(lca, b)
+                    || path_writes(b, lca)
+                {
+                    continue;
+                }
+                extracts.sort_by_key(|e| body.iter().position(|x| x == e).unwrap_or(usize::MAX));
+                moved[id as usize] = true;
+                for &e in &extracts {
+                    moved[e as usize] = true;
+                }
+                // Stored reversed, as `prepend` is reversed on insertion.
+                for &x in extracts.iter().rev() {
+                    prepend[lca].push(x);
+                }
+                prepend[lca].push(id);
+                any = true;
+            }
+        }
+        if !any {
+            return false;
+        }
+        for (b, mut items) in prepend.into_iter().enumerate() {
+            self.blocks[b].body.retain(|&id| !moved[id as usize]);
+            if !items.is_empty() {
+                items.reverse();
+                items.append(&mut self.blocks[b].body);
+                self.blocks[b].body = items;
+            }
+        }
+        true
+    }
+
+    /// Whether demand sinking runs on this module: forced by
+    /// `LARP_E3_DEMAND_SINK`, else on a register cliff or above
+    /// [`DEMAND_SINK_REGS`] estimated registers.
+    fn wants_demand_sink(&self, cliff: bool) -> bool {
+        match demand_sink_setting() {
+            Some(on) => on,
+            None => cliff || self.register_peak().div_ceil(pressure::HALF_REG) > DEMAND_SINK_REGS,
+        }
+    }
+
+    /// The late live-range passes: demand sinking of exit-path loads, then
+    /// LCA sinking (skipped under a register cliff, as in v0.6.3), each
+    /// kept only if the module stays well formed.
+    fn run_w4_sinking(&mut self) {
+        if self.blocks.len() < 2 {
+            return;
+        }
+        let cliff = cliff_cap_now().is_some();
+        if self.wants_demand_sink(cliff) && self.checked_rewrite(Self::demand_sink_exit_loads) {
+            self.drop_dead();
+        }
+        if sink_lca_enabled() && !cliff {
+            self.checked_rewrite(Self::sink_to_lca);
+        }
+    }
+
+    /// The blocks that run every time loop `header` runs: the header and the
+    /// chain of blocks it reaches by unconditional branches, each with its
+    /// predecessor alone, inside the loop and up to a barrier.
+    fn guaranteed_loop_blocks(&self, tree: &Tree, header: usize, in_loop: &[bool]) -> Vec<bool> {
+        let mut guaranteed = vec![false; self.blocks.len()];
+        let mut cur = header;
+        loop {
+            if guaranteed[cur] {
+                break;
+            }
+            guaranteed[cur] = true;
+            let barrier = self.blocks[cur].body.iter().any(|&i| {
+                matches!(self.insts[i as usize].op, Op::Call(f, _)
+                    if self.funcs[f as usize].name.starts_with("dx.op.barrier"))
+            });
+            if barrier {
+                break;
+            }
+            match self.blocks[cur].term {
+                Some(Term::Br(next))
+                    if next < in_loop.len()
+                        && in_loop[next]
+                        && next != header
+                        && tree.preds[next].len() == 1
+                        && tree.preds[next][0] == cur =>
+                {
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+        guaranteed
+    }
+}
+
+impl Module {
+    /// What the values defined outside a loop and read in it occupy: one
+    /// each, or their registers under a cliff budget.
+    fn loop_live_in_cost(
+        &self,
+        loop_blocks: &[usize],
+        in_loop: &[bool],
+        def_block: &[usize],
+        cliff: bool,
+    ) -> usize {
+        let mut live = std::collections::BTreeSet::new();
+        let mut note = |v: V| {
+            if let V::Inst(u) = v
+                && let Some(&db) = def_block.get(u as usize)
+                && db != usize::MAX
+                && !in_loop[db]
+            {
+                live.insert(u);
+            }
+        };
+        for &lb in loop_blocks {
+            let blk = &self.blocks[lb];
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, &mut note);
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term {
+                note(c);
+            }
+        }
+        live.into_iter().map(|u| self.live_width(cliff, u)).sum()
+    }
+}
+
+#[cfg(test)]
+mod w4_tests {
+    use super::*;
+
+    fn inst(v: V) -> u32 {
+        let V::Inst(i) = v else { unreachable!() };
+        i
+    }
+
+    fn block_of(m: &Module, v: V) -> Option<usize> {
+        let i = inst(v);
+        m.blocks
+            .iter()
+            .position(|b| b.phis.contains(&i) || b.body.contains(&i))
+    }
+
+    /// An annotated SRV (`readonly`) or UAV handle of slot `reg`.
+    fn bound_handle(m: &mut Module, b: usize, reg: u32, uav: bool) -> V {
+        let i1t = m.int(1);
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let create_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
+        let create =
+            m.function("dx.op.createHandleFromBinding", create_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
+        let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let slot = m.i32(reg);
+        let space = m.i32(0);
+        let class = m.i8(u8::from(uav));
+        let bind = m.aggregate(bind_ty, &[slot, slot, space, class]);
+        let flags = m.i32(if uav { 0x100b } else { 11 });
+        let zero = m.i32(0);
+        let props = m.aggregate(props_ty, &[flags, zero]);
+        let op_create = m.i32(217);
+        let op_ann = m.i32(216);
+        let no = m.bool(false);
+        let raw = m.call(b, create, vec![op_create, bind, slot, no]);
+        m.call(b, annotate, vec![op_ann, raw, props])
+    }
+
+    fn raw_load(m: &mut Module, b: usize, h: V, at: V) -> V {
+        let i8t = m.int(8);
+        let i32t = m.int(32);
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let ty = m.func_ty(ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
+        let f = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+        let code = m.i32(139);
+        let undef = m.undef(i32t);
+        let mask = m.i8(1);
+        let align = m.i32(4);
+        m.call(b, f, vec![code, h, at, undef, mask, align])
+    }
+
+    #[test]
+    fn licm_cbuf_levels_parse() {
+        assert_eq!(licm_cbuf_from(None), 1);
+        assert_eq!(licm_cbuf_from(Some(" ")), 1);
+        assert_eq!(licm_cbuf_from(Some("0")), 0);
+        assert_eq!(licm_cbuf_from(Some("off")), 0);
+        assert_eq!(licm_cbuf_from(Some("2")), 2);
+        assert_eq!(licm_cbuf_from(Some("9")), 2);
+        assert_eq!(licm_cbuf_from(Some("on")), 1);
+    }
+
+    #[test]
+    fn cliff_scope_is_set_for_one_run_only() {
+        assert_eq!(cliff_cap_now(), None);
+        {
+            let _scope = CliffScope::enter(Some(7));
+            assert_eq!(cliff_cap_now(), Some(7));
+        }
+        assert_eq!(cliff_cap_now(), None);
+    }
+
+    /// entry: x, y = x + 1, z = y * 3, both = x ^ 5; branch to `left`
+    /// (reads z) or `right` (reads both); `join` reads `both`.
+    #[test]
+    fn sink_to_lca_moves_pure_values_into_the_branch_that_reads_them() {
+        let mut m = Module::default();
+        let [entry, left, right, join] = std::array::from_fn(|_| m.new_block());
+        let i32t = m.int(32);
+        let ptr = m.global("out", i32t, 3);
+        let x = m.load(entry, ptr);
+        let one = m.i32(1);
+        let three = m.i32(3);
+        let five = m.i32(5);
+        let y = m.bin(entry, Bin::Add, x, one);
+        let z = m.bin(entry, Bin::Mul, y, three);
+        let both = m.bin(entry, Bin::Xor, x, five);
+        let zero = m.i32(0);
+        let c = m.cmp(entry, pred::NE, x, zero);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.store(left, ptr, z);
+        m.terminate(left, Term::Br(join));
+        m.store(right, ptr, both);
+        m.terminate(right, Term::Br(join));
+        m.store(join, ptr, both);
+        m.terminate(join, Term::Ret);
+
+        assert!(m.sink_to_lca());
+        assert_eq!(block_of(&m, z), Some(left));
+        assert_eq!(block_of(&m, y), Some(left), "an operand follows its only reader");
+        assert_eq!(block_of(&m, both), Some(entry), "read on two paths: stays");
+        assert_eq!(block_of(&m, c), Some(entry), "the branch reads it");
+        let body = &m.blocks[left].body;
+        let at = |v| body.iter().position(|&i| i == inst(v)).unwrap();
+        assert!(at(y) < at(z));
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn sink_to_lca_never_enters_a_loop_nor_moves_handles_or_strict_values() {
+        let mut m = Module::default();
+        let [entry, hdr, exit] = std::array::from_fn(|_| m.new_block());
+        let i32t = m.int(32);
+        let ptr = m.global("out", i32t, 3);
+        let x = m.load(entry, ptr);
+        let one = m.i32(1);
+        let inv = m.bin(entry, Bin::Add, x, one);
+        let h = bound_handle(&mut m, entry, 3, false);
+        m.terminate(entry, Term::Br(hdr));
+        let iv = m.phi(hdr, i32t);
+        let next = m.bin(hdr, Bin::Add, iv, inv);
+        let r = raw_load(&mut m, hdr, h, next);
+        let e = m.extract(hdr, r, 0);
+        m.store(hdr, ptr, e);
+        m.set_phi(iv, vec![(x, entry), (next, hdr)]);
+        let limit = m.i32(64);
+        let c = m.cmp(hdr, pred::IULT, next, limit);
+        m.terminate(hdr, Term::CondBr(c, hdr, exit));
+        m.terminate(exit, Term::Ret);
+        assert!(!m.sink_to_lca());
+        assert_eq!(block_of(&m, inv), Some(entry));
+        assert_eq!(block_of(&m, h), Some(entry));
+    }
+
+    /// entry: a read-only load whose value only `cold` reads; `hot` returns.
+    fn exit_path(store_after: bool, read_in_join: bool, uav: bool) -> (Module, V, V, usize) {
+        let mut m = Module::default();
+        let [entry, cold, hot, join] = std::array::from_fn(|_| m.new_block());
+        let i32t = m.int(32);
+        let ptr = m.global("out", i32t, 3);
+        let x = m.load(entry, ptr);
+        let h = bound_handle(&mut m, entry, 4, uav);
+        let r = raw_load(&mut m, entry, h, x);
+        let e = m.extract(entry, r, 0);
+        if store_after {
+            m.store(entry, ptr, x);
+        }
+        let zero = m.i32(0);
+        let c = m.cmp(entry, pred::NE, x, zero);
+        m.terminate(entry, Term::CondBr(c, cold, hot));
+        if read_in_join {
+            m.terminate(cold, Term::Br(join));
+            m.terminate(hot, Term::Br(join));
+            m.store(join, ptr, e);
+        } else {
+            m.store(cold, ptr, e);
+            m.terminate(cold, Term::Br(join));
+            m.terminate(hot, Term::Br(join));
+        }
+        if uav {
+            // A buffer store off the load's path: the view is writable.
+            let i8t = m.int(8);
+            let void = m.void();
+            let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+            let ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+            let f = m.function("dx.op.rawBufferStore.i32", ty, None, false);
+            let code = m.i32(140);
+            let undef = m.undef(i32t);
+            let mask = m.i8(1);
+            let align = m.i32(4);
+            m.call(hot, f, vec![code, h, x, undef, x, undef, undef, undef, mask, align]);
+        }
+        m.terminate(join, Term::Ret);
+        (m, r, e, cold)
+    }
+
+    #[test]
+    fn demand_sink_moves_read_only_loads_to_the_only_path_that_reads_them() {
+        let (mut m, r, e, cold) = exit_path(false, false, false);
+        assert!(m.demand_sink_exit_loads());
+        assert_eq!(block_of(&m, r), Some(cold));
+        assert_eq!(block_of(&m, e), Some(cold));
+        let body = &m.blocks[cold].body;
+        assert_eq!(&body[..2], [inst(r), inst(e)]);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn demand_sink_keeps_loads_behind_writes_post_dominating_reads_and_writable_views() {
+        for (store_after, read_in_join, uav) in
+            [(true, false, false), (false, true, false), (false, false, true)]
+        {
+            let (mut m, r, _, _) = exit_path(store_after, read_in_join, uav);
+            assert!(
+                !m.demand_sink_exit_loads(),
+                "store_after={store_after} read_in_join={read_in_join} uav={uav}"
+            );
+            assert_eq!(block_of(&m, r), Some(0));
+        }
+    }
+
+    /// A loop that reads `outside` values defined before it, `filler`
+    /// instructions long, with one invariant add of two of them.
+    fn wide_loop(outside: usize, filler: usize) -> (Module, V, usize) {
+        let mut m = Module::default();
+        let [pre, hdr, exit] = std::array::from_fn(|_| m.new_block());
+        let i32t = m.int(32);
+        let ptr = m.global("out", i32t, 3);
+        let defs: Vec<V> = (0..outside).map(|_| m.load(pre, ptr)).collect();
+        m.terminate(pre, Term::Br(hdr));
+        let iv = m.phi(hdr, i32t);
+        let inv = m.bin(hdr, Bin::Add, defs[0], defs[1]);
+        let mut acc = m.bin(hdr, Bin::Add, iv, inv);
+        for k in 0..filler {
+            acc = m.bin(hdr, Bin::Add, acc, defs[k % outside]);
+        }
+        m.store(hdr, ptr, acc);
+        let one = m.i32(1);
+        let next = m.bin(hdr, Bin::Add, iv, one);
+        let zero = m.i32(0);
+        m.set_phi(iv, vec![(zero, pre), (next, hdr)]);
+        let limit = m.i32(8);
+        let c = m.cmp(hdr, pred::IULT, next, limit);
+        m.terminate(hdr, Term::CondBr(c, hdr, exit));
+        m.terminate(exit, Term::Ret);
+        (m, inv, pre)
+    }
+
+    #[test]
+    fn pressure_hoist_restrains_only_mega_loops_over_budget() {
+        let (mut m, inv, pre) = wide_loop(4, 16);
+        assert!(m.hoist_loop_invariant(LicmMode::Full));
+        assert_eq!(block_of(&m, inv), Some(pre), "small loop hoists as before");
+
+        let (mut m, inv, pre) = wide_loop(40, MEGA_LOOP_INSTS);
+        m.hoist_loop_invariant(LicmMode::Full);
+        if w32_pressure_hoist_enabled() {
+            assert_ne!(block_of(&m, inv), Some(pre), "40 live-ins exceed the budget");
+        }
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn loop_live_in_cost_counts_each_outside_value_once() {
+        let (m, _, _) = wide_loop(6, 12);
+        let tree = m.dominator_tree();
+        let mut def_block = vec![usize::MAX; m.insts.len()];
+        for &b in &tree.order {
+            for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        let in_loop = [false, true, false];
+        assert_eq!(m.loop_live_in_cost(&[1], &in_loop, &def_block, false), 6);
+        assert_eq!(m.loop_live_in_cost(&[1], &in_loop, &def_block, true), 6);
+    }
+
+    /// A heap constant view read at a constant row in `body`, which runs on
+    /// every iteration (`guarded`: only when a lane condition holds).
+    fn cbuffer_loop(guarded: bool) -> (Module, V, usize) {
+        let mut m = Module::default();
+        let [pre, hdr, body, latch, exit] = std::array::from_fn(|_| m.new_block());
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let handle_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let cbuf_ret = m.named_struct("dx.types.CBufRet.f32", vec![f32t, f32t, f32t, f32t]);
+        let heap_ty = m.func_ty(handle_ty, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let cb_ty = m.func_ty(cbuf_ret, vec![i32t, handle_ty, i32t]);
+        let cb = m.function("dx.op.cbufferLoadLegacy.f32", cb_ty, Some(Attr::ReadOnly), false);
+        let ptr = m.global("slot", i32t, 3);
+        let fptr = m.global("out", f32t, 3);
+        let slot = m.load(pre, ptr);
+        let op_heap = m.i32(218);
+        let no = m.bool(false);
+        let h = m.call(pre, heap, vec![op_heap, slot, no, no]);
+        m.terminate(pre, Term::Br(hdr));
+        let iv = m.phi(hdr, i32t);
+        if guarded {
+            let zero = m.i32(0);
+            let c = m.cmp(hdr, pred::NE, slot, zero);
+            m.terminate(hdr, Term::CondBr(c, body, latch));
+        } else {
+            m.terminate(hdr, Term::Br(body));
+        }
+        let op_cb = m.i32(59);
+        let row = m.i32(2);
+        let read = m.call(body, cb, vec![op_cb, h, row]);
+        let e = m.extract(body, read, 0);
+        m.store(body, fptr, e);
+        m.terminate(body, Term::Br(latch));
+        let one = m.i32(1);
+        let next = m.bin(latch, Bin::Add, iv, one);
+        let zero = m.i32(0);
+        m.set_phi(iv, vec![(zero, pre), (next, latch)]);
+        let limit = m.i32(4);
+        let c = m.cmp(latch, pred::IULT, next, limit);
+        m.terminate(latch, Term::CondBr(c, hdr, exit));
+        m.terminate(exit, Term::Ret);
+        (m, read, pre)
+    }
+
+    #[test]
+    fn licm_cbuf_hoists_heap_constant_reads_only_from_blocks_that_always_run() {
+        let (mut m, read, pre) = cbuffer_loop(false);
+        m.hoist_loop_invariant(LicmMode::Full);
+        if licm_cbuf_level() > 0 {
+            assert_eq!(block_of(&m, read), Some(pre));
+        }
+        assert_eq!(m.ssa_check(), Ok(()));
+
+        // Behind a lane condition the heap view may not be a constant view.
+        let (mut m, read, pre) = cbuffer_loop(true);
+        m.hoist_loop_invariant(LicmMode::Full);
+        assert_ne!(block_of(&m, read), Some(pre));
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn fmad_switch_keeps_the_module_setting() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        m.terminate(b, Term::Ret);
+        m.set_allow_fmad_contract(true);
+        m.optimise(ALL);
+        assert!(m.allow_fmad_contract);
+        m.set_allow_fmad_contract(false);
+        m.optimise(ALL);
+        assert!(!m.allow_fmad_contract);
     }
 }
 
