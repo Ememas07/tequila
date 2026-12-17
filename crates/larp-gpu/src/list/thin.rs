@@ -168,10 +168,68 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
-fn release_refs(refs: Vec<usize>) {
+fn release_refs(refs: impl IntoIterator<Item = usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
+    }
+}
+
+static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+/// Title lists closed with only pure state recorded, never translated.
+pub(crate) fn empty_lists_elided() -> u64 {
+    EMPTY_LISTS_ELIDED.load(Relaxed)
+}
+
+const RETAIN_SLOTS: usize = 32;
+
+/// Non-owning membership index. Pins move to Inner at each handover and
+/// cannot be released while the front is still open. Never evict a key:
+/// a collision or overflow must not acquire a second pin.
+#[derive(Default)]
+struct Retained {
+    slots: [usize; RETAIN_SLOTS],
+    overflow: Option<Box<crate::host::FastSet<usize>>>,
+    overflow_active: bool,
+}
+
+impl Retained {
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..RETAIN_SLOTS {
+            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.extend(self.slots);
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = [0; RETAIN_SLOTS];
+        self.overflow_active = false;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
     }
 }
 
@@ -185,9 +243,11 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    retained: Retained,
+    /// Any command whose translation could be observed outside this list.
+    has_work: bool,
+    /// Even a state-only prefix can have external work recorded on its back.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -211,13 +271,20 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+    }
+
+    fn clear_refs(&mut self) {
+        self.retained.clear();
+        release_refs(self.refs.drain(..));
+        if self.refs.capacity() > 512 {
+            self.refs = Vec::new();
+        }
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -237,11 +304,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
-        }
+        self.clear_refs();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -253,6 +316,8 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -264,6 +329,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -276,6 +342,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -304,18 +371,18 @@ impl Front {
         let words = if self.closed {
             std::mem::take(&mut self.words)
         } else {
+            self.handed_any = true;
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            // Keep the front's allocation warm. Membership spans chunks,
+            // including pins that are now owned by the translator.
+            inner.refs.append(&mut self.refs);
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
                 t.queued = Some(std::time::Instant::now());
@@ -352,9 +419,25 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put(CLOSE, &[]);
         self.closed = true;
+        let Some(recording) = &self.recording else { return };
+        // Empty state-only lists (VODKA v0.7.7 `b96831a` B5, GPL-3.0-or-later):
+        // nothing recorded could be seen outside the list and no chunk left
+        // the front, so no list of ours is made, translated, reset or closed;
+        // [`submitted`] leaves the null back out. RESET can emit a timestamp
+        // even before the first title command. Decide before appending
+        // CLOSE, which could itself fill the chunk.
+        if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
+            recording.mark_empty_done();
+            give_back_to([std::mem::take(&mut self.words)], &WORDS);
+            self.clear_refs();
+            EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            return;
+        }
+        // Zero arguments. Hand over once, without taking a replacement buffer.
+        self.words.push(CLOSE);
         self.hand_over();
+        self.clear_refs();
     }
 }
 
@@ -442,25 +525,26 @@ fn give_back(streams: Vec<Vec<u64>>) {
     give_back_to(streams, &WORDS);
 }
 
-fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
+fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
+    let streams = streams.as_mut();
     if streams.is_empty() {
         return;
     }
-    let mut streams = streams.into_iter();
+    let mut streams = streams.iter_mut();
     let kept_local = TLS_WORDS.try_with(|c| {
         let mut local = c.borrow_mut();
         while local.len() < TLS_WORDS_MAX {
-            let Some(mut s) = streams.next() else { break };
+            let Some(s) = streams.next() else { break };
             if s.capacity() <= 16 * CHUNK {
                 s.clear();
-                local.push(s);
+                local.push(std::mem::take(s));
             }
         }
     });
     if kept_local.is_ok() && streams.len() != 0 {
         let mut words = held(pool);
-        // Leave rejected buffers in the iterator to be freed after unlocking.
-        for s in streams.as_mut_slice() {
+        // Rejected buffers stay in the caller's storage until after unlocking.
+        for s in streams {
             words.keep(s);
         }
     }
@@ -1381,6 +1465,19 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// No chunk escaped the front. A null back is omitted by submitted().
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.done.store(true, Release);
+        let wake = inner.needs_wake(true, &self.waiters);
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
+    }
+
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
         let p = self.back_ptr.load(Acquire);
@@ -1678,6 +1775,12 @@ impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
+            // FG inputs are keyed by the translated back, never the front.
+            // Its next RESET may now be arbitrarily far away if lists are
+            // elided. Retire abandoned inputs before pooling that back.
+            if *self.abandoned.get_mut() {
+                crate::dlssfg::discard_recording(inner.back as This);
+            }
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
@@ -2521,6 +2624,28 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// Only translation that can be discarded with a fresh, unshared back.
+/// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
+/// TOPOLOGY can warn once, TABLE can populate persistent layouts and TARGETS
+/// can publish G-buffer bindings. Keep all of those and unknown opcodes.
+#[inline]
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        // Capture, quad counters and CBV writer tracking run at translation
+        // under diagnostics. ROOT_VIEW already took its size on the front.
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -4194,6 +4319,7 @@ mod scheduler_tests {
     fn closed_front_releases_its_chunk_buffer_instead_of_hoarding_it() {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
+        front.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
         assert!(front.words.capacity() >= chunk());
         let recording = front.recording.clone().unwrap();
         held(&recording.inner).scheduled = true;
@@ -4343,6 +4469,280 @@ mod table_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod elision_tests {
+    use super::*;
+
+    // A pipeline header with non-deleting AddRef/Release slots. Reset only
+    // stores the initial pointer, so no device or pipeline is needed.
+    static HEADER: Table<3> = Table(object::missing_table::<{ object::PIPELINE }, 3>());
+
+    // Force all objects to hash to the same slot, even before overflow.
+    #[repr(C, align(1024))]
+    struct Counted {
+        object: Object,
+        adds: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    impl Counted {
+        fn new() -> Self {
+            extern "system" fn add(ptr: This) -> u32 {
+                // SAFETY: this table belongs only to Counted, whose first field is Object.
+                unsafe { &*ptr.cast::<Counted>() }.adds.fetch_add(1, Relaxed);
+                object::add_ref(ptr)
+            }
+            extern "system" fn release(ptr: This) -> u32 {
+                // SAFETY: the test keeps the object alive through the last release.
+                unsafe { &*ptr.cast::<Counted>() }.releases.fetch_add(1, Relaxed);
+                object::release(ptr)
+            }
+            static TABLE: Table<3> = Table([std::ptr::null(), add as *const (), release as *const ()]);
+            Self { object: Object::new(&TABLE), adds: 0.into(), releases: 0.into() }
+        }
+
+        fn check(&self, adds: usize, releases: usize) {
+            assert_eq!((self.adds.load(Relaxed), self.releases.load(Relaxed)), (adds, releases));
+        }
+    }
+
+    #[test]
+    fn retain_once_across_collisions_overflow_handover_and_completion() {
+        let objects: Vec<_> = (0..65).map(|_| Counted::new()).collect();
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        held(&recording.inner).scheduled = true;
+        for object in &objects[..RETAIN_SLOTS] {
+            front.retain(&object.object);
+            front.retain(&objects[0].object);
+        }
+        assert!(front.retained.overflow.is_none());
+        let buffer = front.refs.as_ptr();
+        front.hand_over();
+        assert!(front.refs.is_empty());
+        assert_eq!(front.refs.as_ptr(), buffer);
+        assert_eq!(held(&recording.inner).refs.len(), RETAIN_SLOTS);
+        for object in objects.iter().rev().chain(&objects) {
+            front.retain(&object.object);
+        }
+        assert!(front.retained.overflow_active && front.retained.overflow.is_some());
+        front.close();
+        assert!(
+            !front.retained.overflow_active
+                && front.retained.overflow.as_ref().is_some_and(|set| set.is_empty())
+                && front.retained.slots == [0; RETAIN_SLOTS]
+        );
+        for object in &objects {
+            object.check(1, 0);
+        }
+        assert!(recording.run(false).is_none());
+        for object in &objects {
+            object.check(1, 1);
+        }
+        drop(front);
+        drop(recording);
+        for object in &objects {
+            object.check(1, 1);
+        }
+    }
+
+    #[test]
+    fn retain_resets_on_abandon_elision_and_drop() {
+        let (a, b) = (Counted::new(), Counted::new());
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let abandoned = front.recording.clone().unwrap();
+        held(&abandoned.inner).scheduled = true;
+        front.retain(&a.object);
+        front.hand_over();
+        front.retain(&b.object);
+        front.retain(&a.object);
+        front.leave();
+        b.check(1, 1);
+        a.check(1, 0);
+        drop(abandoned);
+        a.check(1, 1);
+
+        front.begin(0, std::ptr::null());
+        for _ in 0..3 {
+            front.retain(&a.object);
+            front.retain(&b.object);
+        }
+        let recording = front.recording.clone().unwrap();
+        if larp_tracy::ON || crate::cardzones::times() {
+            // Reserve the job only when timestamps preclude elision.
+            held(&recording.inner).scheduled = true;
+        }
+        front.close();
+        if !recording.done() {
+            assert!(recording.run(false).is_none());
+        }
+        a.check(2, 2);
+        b.check(2, 2);
+        front.begin(0, std::ptr::null());
+        front.retain(&a.object);
+        front.retain(&a.object);
+        drop(front);
+        a.check(3, 3);
+    }
+
+    #[test]
+    fn state_only_recording_short_circuits_without_worker_or_host_list() {
+        let pipeline = Object::new(&HEADER);
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(object::add_ref(&pipeline), 1);
+        assert_eq!(list_reset(this, this, &pipeline), S_OK);
+        assert_eq!(object::release(&pipeline), 1);
+        viewports(this, 1, &D3D12_VIEWPORT::default());
+        compute_constant(this, 0, 42, 0);
+        let (rec, storage, remaining) = {
+            let f = locked_front(this);
+            assert_eq!(f.refs.len(), 1);
+            (f.recording.clone().unwrap(), f.words.as_ptr(), chunk() - 1 - f.words.len())
+        };
+        // A final CLOSE would hit the handover threshold exactly.
+        let values = vec![0u32; (remaining - 3) * 2];
+        graphics_constants(this, 1, values.len() as u32, values.as_ptr(), 0);
+        assert_eq!(locked_front(this).words.len(), chunk() - 1);
+        let before = empty_lists_elided();
+        assert_eq!(list_close(this), S_OK);
+        if larp_tracy::ON || crate::cardzones::times() {
+            rec.wait(true);
+            assert_eq!(rec.handed.load(Acquire), 1);
+            return;
+        }
+        assert!(rec.done() && held(&rec.inner).closed);
+        assert!(empty_lists_elided() > before);
+        assert_eq!(rec.handed.load(Acquire), 0);
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &rec)));
+        assert!(rec.back().is_null() && host_list(this).is_none());
+        assert_eq!(object::add_ref(&pipeline), 1, "initial pipeline still pinned");
+        object::release(&pipeline);
+        {
+            let f = locked_front(this);
+            assert!(f.refs.is_empty() && f.retained.slots == [0; RETAIN_SLOTS] && f.retained.overflow.is_none());
+            assert_eq!(f.words.capacity(), 0);
+        }
+        TLS_WORDS.with_borrow(|local| assert!(local.iter().any(|s| s.is_empty() && s.as_ptr() == storage)));
+        let lists = submitted(&[this, this]);
+        assert!(lists.is_empty() && detach_parts(&lists).is_empty());
+        assert!(submitted_as(this).is_null());
+    }
+
+    #[test]
+    fn side_effecting_opcodes_force_full_translation() {
+        // Independent inventory of the full stream, including all plain
+        // commands, reserved clear/discard slots and a future opcode.
+        let mut work = vec![
+            Plain::TOPOLOGY as u64, Plain::SET_PIPELINE as u64, Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64, Plain::DISPATCH as u64, Plain::DISPATCH_X as u64,
+            Plain::DISPATCH_MESH as u64, Plain::DISPATCH_MESH_X as u64, Plain::COPY_BUFFER as u64,
+            Plain::COPY_RESOURCE as u64, Plain::COPY_RESOURCE_X as u64, Plain::COPY_MEMORY as u64,
+            Plain::RESOLVE as u64, Plain::BEGIN_QUERY as u64, Plain::END_QUERY as u64,
+            Plain::RESOLVE_QUERIES as u64, Plain::EXECUTE_INDIRECT as u64, Plain::WRITE32 as u64,
+            Plain::WRITE64 as u64, Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64,
+            Plain::SYNC_CACHE as u64, Plain::SYNC_WAIT as u64, UPLOAD, BARRIER, BARRIER_GROUPS,
+            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, TABLE, after(19), after(20), after(21), 0xffff,
+        ];
+        if cfg!(feature = "diagnostics") {
+            work.extend([
+                Plain::STENCIL_REF as u64, Plain::DEPTH_BOUNDS as u64, Plain::QUAD_MASK as u64,
+                Plain::COMPUTE_VIEW as u64, Plain::GRAPHICS_VIEW as u64,
+            ]);
+        }
+        for op in 0..=ROOT_VIEW {
+            assert_eq!(is_pure_state_op(op), !work.contains(&op), "opcode {op}");
+        }
+        assert!((ROOT_VIEW + 1..=0xffff).all(|op| !is_pure_state_op(op)));
+        assert!(!is_pure_state_op(u64::MAX));
+        for op in work {
+            for blob in [false, true] {
+                let mut f = Front::default();
+                f.begin(0, std::ptr::null());
+                let rec = f.recording.clone().unwrap();
+                // Reserve the translator to inspect both writers' handoffs.
+                // Only UPLOAD owns data, so give it a real box and drain it.
+                held(&rec.inner).scheduled = true;
+                let arg = if op == UPLOAD {
+                    Box::into_raw(Box::new(Upload {
+                        block: vec![0; 16], place: 0, size: 16, _lifetime: None,
+                    })) as u64
+                } else {
+                    0
+                };
+                if blob {
+                    f.put_with(op, &[arg], &[]);
+                } else {
+                    f.put(op, &[arg]);
+                }
+                f.put(Plain::COMPUTE_CONSTANT as u64, &[0, 1, 0]);
+                assert!(f.has_work && !f.handed_any, "opcode {op}, blob {blob}");
+                f.close();
+                assert!(!rec.done());
+                assert_eq!(rec.handed.load(Acquire), 1);
+                assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
+                if op == UPLOAD {
+                    assert!(rec.run(true).is_none() && rec.done());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handed_off_chunk_never_short_circuits_on_close() {
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+        // RT builds/copies and upscalers reach the back through this drain.
+        let back = for_external(this);
+        assert!(!back.is_null());
+        let rec = {
+            let f = locked_front(this);
+            assert!(f.handed_any && !f.has_work);
+            f.recording.clone().unwrap()
+        };
+        held(&rec.inner).scheduled = true;
+        assert_eq!(list_close(this), S_OK);
+        assert!(!rec.done());
+        assert_eq!(rec.handed.load(Acquire), 2);
+        assert!(rec.run(true).is_none() && rec.done());
+        assert_eq!(submitted(&[this]), [back]);
+    }
+
+    #[test]
+    fn short_circuit_handles_re_reset_and_drop_cleanly() {
+        let pipeline = Object::new(&HEADER);
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(list_close(this), S_OK);
+        assert!(submitted(&[this]).is_empty());
+        assert_eq!(list_reset(this, this, &pipeline), S_OK);
+        let first = locked_front(this).recording.clone().unwrap();
+        draw(this, 3, 1, 0, 0);
+        assert_eq!(list_reset(this, std::ptr::null(), &pipeline), E_INVALIDARG);
+        assert!(Arc::ptr_eq(&first, locked_front(this).recording.as_ref().unwrap()));
+        assert_eq!(list_reset_x(this, this, &pipeline, 0), S_OK);
+        assert!(first.abandoned.load(Acquire));
+        let next = locked_front(this).recording.clone().unwrap();
+        assert!(!locked_front(this).has_work);
+        let lists = submitted(&[this]); // implicit close
+        if !larp_tracy::ON && !crate::cardzones::times() {
+            assert!(lists.is_empty() && next.done());
+        }
+        assert_eq!(list_close(this), S_OK);
+        assert_eq!(submitted(&[this]), lists);
+        assert_eq!(list_reset(this, this, &pipeline), S_OK);
+        assert_eq!(Arc::strong_count(&next), 1);
+        let last = Arc::downgrade(locked_front(this).recording.as_ref().unwrap());
+        drop(list); // unfinished recording
+        assert!(last.upgrade().is_none());
+        assert_eq!(object::add_ref(&pipeline), 1);
+        object::release(&pipeline);
     }
 }
 

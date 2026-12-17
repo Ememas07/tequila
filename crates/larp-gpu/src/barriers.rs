@@ -1948,12 +1948,36 @@ fn transition_runs(textures: &[Texture], enabled: bool) -> std::borrow::Cow<'_, 
 /// Only compact the ranges of identical finalized tuples. The original
 /// per-entry layouts and write intent have already been published by Read.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    record_ordered(globals, textures, 0, |groups| {
+        // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
+        // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
+        // call, and the textures they borrow are held by the caller.
+        unsafe { list7.Barrier(groups) };
+    });
+}
+
+/// D3D12 Enhanced Barriers, "Barrier Ordering": group indices are part of
+/// queue order. Keep a texture prefix (the first `prefix` textures) *before*
+/// a subsequent global, even when both calls share one `Barrier` call
+/// (`LARP_COALESCE_MIXED_BARRIERS`). Compact each texture run alone.
+/// Adapted from VODKA v0.7.7 (`2898e85` G4, GPL-3.0-or-later).
+fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit: impl FnOnce(&[D3D12_BARRIER_GROUP])) {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = textures.len() > 1 && *RUNS.get_or_init(|| crate::enabled_by_default("LARP_TRANSITION_RUNS"));
-    let runs = transition_runs(textures, enabled);
-    let textures = runs.as_ref();
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    let (before, after) = textures.split_at(prefix.min(textures.len()));
+    let before = transition_runs(before, enabled);
+    let after = transition_runs(after, enabled);
+    let texture_group = |run: &[Texture]| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_TEXTURE,
+        NumBarriers: run.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: run.as_ptr().cast() },
+    };
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
     let mut count = 0;
+    if !before.is_empty() {
+        groups[count] = texture_group(&before);
+        count += 1;
+    }
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -1962,18 +1986,12 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    if !textures.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
-        };
+    if !after.is_empty() {
+        groups[count] = texture_group(&after);
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    // Global and Texture have the native layouts. Both runs live through emit.
+    emit(&groups[..count]);
 }
 
 /// Finalized barriers from one or more consecutive title calls.
@@ -1981,6 +1999,9 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 pub(crate) struct Batch {
     globals: Vec<Global>,
     textures: Vec<Texture>,
+    /// Textures queued before the single contiguous global group
+    /// ([`record_ordered`], `LARP_COALESCE_MIXED_BARRIERS`).
+    prefix: usize,
 }
 
 // SAFETY: texture pointers reference free-threaded D3D12 resources. The
@@ -2014,6 +2035,10 @@ pub(crate) fn list_start_dedup_enabled() -> bool {
         on
     })
 }
+
+/// Batches whose texture prefix was joined by a later global group
+/// (`LARP_COALESCE_MIXED_BARRIERS`, [`Batch::merge`]) since the start.
+pub(crate) static MIXED_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Title barrier calls joined to the pending batch by [`globals_subsumed`]
 /// (`LARP_LIST_START_DEDUP`), and legacy UAV barriers left out or joined to
@@ -2093,6 +2118,266 @@ pub(crate) fn s3_fast_clear_enabled() -> bool {
     })
 }
 
+/// Which textures are given zeros when the title takes them into use from
+/// the undefined layout with the discard flag into a layout its shaders
+/// read, or read and write as unordered access (`LARP_DISCARD_ZERO`):
+/// - `Auto` (the default) and `pooled`: host copies of the title's alias
+///   pool placed in its shared memory (`crate::poolheap`, `LARP_ALIAS_SHARE`
+///   on): the host's discard leaves there what other members last wrote,
+///   where the console's discard of a compressed target leaves its
+///   metadata saying cleared and the reads give zero. The title then reads
+///   texels it has not written and they came out as bright green, yellow
+///   and blue blocks and fringes (HDR colour of another pass).
+/// - `all`: every title texture (A/B and diagnostics only).
+/// - `off` (`0`/`off`/`false`/`no`): as before, nothing zeroed.
+///
+/// A texture with memory of its own, a depth texture, one of several
+/// samples, and one discarded into a layout the title then writes by draws,
+/// clears, copies or resolves (render target, depth write, copy or resolve
+/// destination) are never zeroed: zero cost there. Adapted under
+/// GPL-3.0-or-later from larp-more-better v0.6.1
+/// (`crates/larp-gpu/src/barriers.rs`, `DiscardZeroMode::Auto`,
+/// `zero_textures`); here every zero comes from a copy of a buffer of zeros.
+///
+/// `LARP_S3_FAST_CLEAR` is independent: it only changes the form of the
+/// title's own clears ([`s3_fast_clear_enabled`]), and this layer has no
+/// `KnownZero` birth elision, so no zeroing is ever left out on its account.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DiscardZeroMode {
+    Auto,
+    Pooled,
+    All,
+    Off,
+}
+
+fn parse_discard_zero_mode(raw: Option<&str>) -> DiscardZeroMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("pooled") => DiscardZeroMode::Pooled,
+        Some("all") => DiscardZeroMode::All,
+        Some("0" | "off" | "false" | "no") => DiscardZeroMode::Off,
+        _ => DiscardZeroMode::Auto,
+    }
+}
+
+pub(crate) fn discard_zero_mode() -> DiscardZeroMode {
+    static MODE: std::sync::OnceLock<DiscardZeroMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_discard_zero_mode(std::env::var("LARP_DISCARD_ZERO").ok().as_deref());
+        tracing::info!(?mode, "barriers: zeros for alias-pool textures discarded into shader use (LARP_DISCARD_ZERO)");
+        mode
+    })
+}
+
+/// Textures given zeros at a discard ([`discard_zero_mode`]) since the start.
+pub(crate) static DISCARD_ZEROED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn should_zero_on_discard(mode: DiscardZeroMode, pooled: impl FnOnce() -> bool) -> bool {
+    match mode {
+        DiscardZeroMode::Auto | DiscardZeroMode::Pooled => pooled(),
+        DiscardZeroMode::All => true,
+        DiscardZeroMode::Off => false,
+    }
+}
+
+/// Whether host entry `t` takes its texture into use out of the undefined
+/// layout with the discard flag, into a layout the title does not then
+/// write by draws, clears, copies or resolves (`written`: the title's
+/// layout is one it writes in, [`written_layout`]); unordered access counts
+/// as read here (its shaders may read texels they did not write).
+fn discards_into_shader_use(t: &Texture, written: bool) -> bool {
+    t.flags & BARRIER_FLAG_DISCARD != 0
+        && t.layout[0] == LAYOUT_UNDEFINED
+        && t.layout[1] != LAYOUT_UNDEFINED
+        && (!written || matches!(t.layout[1], LAYOUT_UNORDERED_ACCESS | 20 | 26))
+}
+
+/// The key `crate::poolheap::hold` gives every host copy placed in (or
+/// tiled over) the alias pool's shared heap.
+const POOL_HELD_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether `texture` is a host copy in the alias pool's shared memory.
+fn alias_pooled(texture: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query of a live resource; only the size is asked for.
+    unsafe { texture.GetPrivateData(&POOL_HELD_KEY, &mut size, None) }.is_ok() && size != 0
+}
+
+/// The bytes of [`zero_texels`].
+const ZERO_TEXELS: u64 = 8 << 20;
+
+/// [`ZERO_TEXELS`] bytes of zeros in the card's memory: a committed buffer
+/// as the system made it (zeroed), which nothing writes. Made at the first
+/// call; a failure is retried at most once a frame.
+fn zero_texels() -> Option<&'static ID3D12Resource> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static ZEROS: std::sync::OnceLock<ID3D12Resource> = std::sync::OnceLock::new();
+    static FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(zeros) = ZEROS.get() {
+        return Some(zeros);
+    }
+    let tag = crate::frame::current().wrapping_add(1);
+    if FAILED.load(Relaxed) == tag {
+        return None;
+    }
+    let made = crate::host::host().and_then(|h| h.uav_buffer(crate::hostmem::Pool::Copies, ZERO_TEXELS));
+    match made {
+        Some(zeros) => {
+            crate::host::name(&zeros, || "zeros for the alias pool's discarded textures".to_owned());
+            let _ = ZEROS.set(zeros);
+            ZEROS.get()
+        }
+        None => {
+            FAILED.store(tag, Relaxed);
+            None
+        }
+    }
+}
+
+/// The boxes `[y, z, height, depth]` (texel rows and slices) in which a
+/// subresource of `height` rows of `pitch` bytes and `depth` slices is
+/// filled from [`ZERO_TEXELS`] bytes: whole slices, as many as fit, or rows
+/// of one slice. (A 3840x2160 target of 8 bytes a texel is 63 MB: a buffer
+/// as large would take memory from the card the pool is shared to save.)
+fn zero_boxes(height: u32, depth: u32, pitch: u32) -> impl Iterator<Item = [u32; 4]> {
+    let slice = u64::from(height) * u64::from(pitch);
+    let (rows, slices) = if slice <= ZERO_TEXELS {
+        (height.max(1), (ZERO_TEXELS / slice.max(1)).clamp(1, u64::from(u32::MAX)) as u32)
+    } else {
+        ((ZERO_TEXELS / u64::from(pitch.max(1))).clamp(1, u64::from(u32::MAX)) as u32, 1)
+    };
+    (0..depth).step_by(slices as usize).flat_map(move |z| {
+        (0..height).step_by(rows as usize).map(move |y| [y, z, rows.min(height - y), slices.min(depth - z)])
+    })
+}
+
+/// The entries of `read` whose textures are given zeros
+/// ([`discard_zero_mode`]), into `zero`. Only an entry whose texture no
+/// other entry of the call names (the zeros go between the call's
+/// transitions and a later entry of the same texture would find it in the
+/// wrong layout), of a texture that draws or shaders write, one sample, no
+/// depth, and a format of one texel a row of its copy footprint.
+fn discard_zero_plan(read: &Read, zero: &mut Vec<usize>) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    zero.clear();
+    let mode = discard_zero_mode();
+    if mode == DiscardZeroMode::Off {
+        return;
+    }
+    for (i, (t, &(at, written))) in read.textures.iter().zip(&read.says).enumerate() {
+        if !discards_into_shader_use(t, written) {
+            continue;
+        }
+        let copy = &read.copies[at];
+        let flags = copy.flags() as i32;
+        if flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0
+            || flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0
+        {
+            continue;
+        }
+        if read.textures.iter().enumerate().any(|(j, other)| j != i && other.resource == t.resource) {
+            continue;
+        }
+        // SAFETY: a plain query of a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        if desc.SampleDesc.Count > 1 || !should_zero_on_discard(mode, || alias_pooled(&copy.texture)) {
+            continue;
+        }
+        zero.push(i);
+    }
+}
+
+/// Records `read`'s call with the entries `zero` gives zeros
+/// ([`discard_zero_plan`]): each such entry goes to COPY_DEST instead (its
+/// discard kept), zeros are copied over every subresource it names, and
+/// then it goes on to the layout, access and sync the title named, in a
+/// second `Barrier` call. False, with nothing recorded, where the zeros or
+/// the device are not there: the caller records the call as it is.
+fn zero_discarded(list: &HostList, read: &Read, zero: &[usize]) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    let (Some(zeros), Some(host)) = (zero_texels(), crate::host::host()) else {
+        return false;
+    };
+    let mut first = read.textures.clone();
+    let mut then = Vec::with_capacity(zero.len());
+    for &i in zero {
+        let t = read.textures[i];
+        let mut into = Texture { sync: [t.sync[0], SYNC_COPY], access: [t.access[0], ACCESS_COPY_DEST], ..t };
+        into.layout[1] = LAYOUT_COPY_DEST;
+        let mut back = Texture { sync: [SYNC_COPY, t.sync[1]], access: [ACCESS_COPY_DEST, t.access[1]], flags: 0, ..t };
+        back.layout[0] = LAYOUT_COPY_DEST;
+        if list.compute {
+            into = sanitize_compute_texture(&into);
+            back = sanitize_compute_texture(&back);
+        }
+        first[i] = into;
+        then.push(back);
+    }
+    record(&list.list7, &read.kept, &first);
+    for &i in zero {
+        let t = &read.textures[i];
+        let copy = &read.copies[read.says[i].0];
+        let shape = copy.shape();
+        // SAFETY: a plain query of a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        let count = shape[0].saturating_mul(shape[1]).saturating_mul(shape[2].max(1));
+        for sub in (0..count).filter(|&s| subresource_in_range(shape, t.sub, s)) {
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut rows = 0u32;
+            // SAFETY: the texture's own description; outputs for one subresource.
+            unsafe {
+                host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut footprint), Some(&mut rows), None, None)
+            };
+            let f = footprint.Footprint;
+            // A format of several texel rows a footprint row (block
+            // compressed) is never a target or unordered; leave it be.
+            if f.Width == 0 || rows != f.Height {
+                continue;
+            }
+            for [y, z, height, depth] in zero_boxes(f.Height, f.Depth.max(1), f.RowPitch) {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed for the call; the zeros live for the run.
+                    pResource: unsafe { std::mem::transmute_copy(zeros) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Height: height, Depth: depth, ..f },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: borrowed for the call; the list holds the texture
+                    // (`HostList::stated`).
+                    pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                };
+                // SAFETY: an open list; the box lies within the subresource
+                // and the zeros' footprint within the buffer.
+                unsafe { list.list.CopyTextureRegion(&to, 0, y, z, &from, None) };
+            }
+        }
+        DISCARD_ZEROED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    record(&list.list7, &[], &then);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "alias pool: a texture the title discards into use for its shaders is given zeros, as the console's \
+             discard leaves it (LARP_DISCARD_ZERO, said once)"
+        );
+    });
+    true
+}
+
 /// Title clears recorded as whole-view clears ([`s3_fast_clear_enabled`]),
 /// since the start: render target views, depth views.
 pub(crate) static S3_FAST_CLEARS: [std::sync::atomic::AtomicU64; 2] =
@@ -2133,6 +2418,43 @@ fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     !valid(a) || !valid(b) || [0, 2, 4].into_iter().all(|i| a[i] < b[i] + b[i + 1] && b[i] < a[i] + a[i + 1])
 }
 
+/// `LARP_COALESCE_MIXED_BARRIERS` (default on; `0`/`off`/`false`/`no`
+/// turns it off): a title call with globals joins a pending batch that
+/// holds only texture transitions (or a texture prefix and globals) as one
+/// `Barrier` call, the textures' group kept ahead of the globals' group
+/// ([`record_ordered`]). Never across a read/write hazard ([`mixed_hazard`]).
+/// Adapted from VODKA v0.7.7 (`2898e85` G4, GPL-3.0-or-later).
+pub(crate) fn mixed_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = runtime_switch_on(std::env::var("LARP_COALESCE_MIXED_BARRIERS").ok().as_deref());
+        tracing::info!(on, "barriers: ordered texture-then-global coalescing (LARP_COALESCE_MIXED_BARRIERS)");
+        on
+    })
+}
+
+/// A global names no resource. Unless it is buffer-only, keep a separate
+/// call for any possible read/write or write/write handoff when coalescing
+/// a texture prefix ahead of a global barrier. COMMON can include writes,
+/// and unrecognized masks do not prove independence. No sync or access mask
+/// is rewritten by this test.
+fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
+    const BUFFER_ONLY: u32 = 0x1 | ACCESS_CONSTANT_BUFFER | 0x4 | ACCESS_INDIRECT_ARGUMENT;
+    const READS: u32 = BUFFER_ONLY
+        | ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RESOLVE_SOURCE
+        | 0x10000;
+    let read = |access: u32| access != ACCESS_COMMON && access & !READS == 0;
+    globals.iter().any(|g| {
+        if g.access.iter().all(|&a| a != ACCESS_COMMON && a & !BUFFER_ONLY == 0) {
+            return false;
+        }
+        !read(g.access[0]) || textures.iter().any(|t| !read(t.access[1]))
+    })
+}
+
 fn ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
     globals.iter().any(|&g| g == FULL || has_split(g) || g.access.contains(&ACCESS_NO_ACCESS))
         || textures.iter().any(Texture::ordering_boundary)
@@ -2140,7 +2462,7 @@ fn ordering_boundary(globals: &[Global], textures: &[Texture]) -> bool {
 
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
-        Self { globals: globals.to_vec(), textures: textures.to_vec() }
+        Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -2150,6 +2472,7 @@ impl Batch {
     pub(crate) fn clear(&mut self) {
         self.globals.clear();
         self.textures.clear();
+        self.prefix = 0;
         // Do not retain an exceptional run spanning many groups on
         // every pooled command list. Keep up to one full group per kind.
         if self.globals.capacity() > MOST_RECORDS as usize {
@@ -2162,17 +2485,35 @@ impl Batch {
 
     /// A failed merge leaves both sides intact. The caller must record and
     /// clear this batch before accepting the new one. Never move a global
-    /// wait ahead of a texture transition (record emits the global group first).
+    /// wait ahead of a texture transition: a global joining a batch with
+    /// textures is recorded behind them ([`Batch::prefix`]).
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
-        self.try_merge_with(globals, textures, list_start_dedup_enabled())
+        self.merge(globals, textures, list_start_dedup_enabled(), mixed_barriers_enabled())
     }
 
-    /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` given: `subsume`
-    /// lets a call whose globals the pending globals all cover
-    /// ([`globals_subsumed`]) join a batch that holds textures, its globals
-    /// left out (nothing moves ahead of a pending transition: the pending
-    /// globals are recorded where they stood).
+    /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` given and mixed
+    /// coalescing off: `subsume` lets a call whose globals the pending
+    /// globals all cover ([`globals_subsumed`]) join a batch that holds
+    /// textures, its globals left out (nothing moves ahead of a pending
+    /// transition: the pending globals are recorded where they stood).
+    #[cfg(test)]
     pub(crate) fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], subsume: bool) -> bool {
+        self.merge(globals, textures, subsume, false)
+    }
+
+    /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` off and
+    /// `LARP_COALESCE_MIXED_BARRIERS` given.
+    #[cfg(test)]
+    fn try_merge_mixed(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
+        self.merge(globals, textures, false, mixed)
+    }
+
+    /// `subsume` (`LARP_LIST_START_DEDUP`) is tried first: a covered global
+    /// is left out where the pending ones stand. `mixed`
+    /// (`LARP_COALESCE_MIXED_BARRIERS`) then lets a remaining global follow
+    /// a texture-only prefix as its own later group: T,G and T,G,T but never
+    /// G,T,G (two distinct global groups), never across a hazard.
+    fn merge(&mut self, globals: &[Global], textures: &[Texture], subsume: bool, mixed: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
@@ -2193,14 +2534,27 @@ impl Batch {
                 LIST_START_DEDUPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 globals = &[];
             }
-            if (!self.textures.is_empty() && !globals.is_empty())
-                || ordering_boundary(&self.globals, &self.textures)
+            if ordering_boundary(&self.globals, &self.textures)
                 || ordering_boundary(globals, textures)
                 || textures.iter().any(|b| {
                     self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
                 })
             {
                 return false;
+            }
+            if !self.textures.is_empty() && !globals.is_empty() {
+                // G,T,G needs two distinct global groups. Never deduplicate
+                // globals across intervening transitions.
+                if !mixed
+                    || (!self.globals.is_empty() && self.prefix != self.textures.len())
+                    || mixed_hazard(&self.textures, globals)
+                {
+                    return false;
+                }
+                if self.globals.is_empty() {
+                    MIXED_COALESCED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.prefix = self.textures.len();
             }
         }
         if !globals.is_empty() {
@@ -2220,7 +2574,11 @@ impl Batch {
 
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         if !self.is_empty() {
-            record(list, &self.globals, &self.textures);
+            record_ordered(&self.globals, &self.textures, self.prefix, |groups| {
+                // SAFETY: an open list, the textures held by the originating
+                // host list; native layouts as in record().
+                unsafe { list.Barrier(groups) };
+            });
         }
     }
 }
@@ -2236,7 +2594,14 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
     }
     let mut pending = Batch::default();
     for batch in batches.iter().filter(|b| !b.is_empty()) {
-        if !pending.try_merge(&batch.globals, &batch.textures) {
+        // An already coalesced input cannot be flattened back into G,T.
+        if batch.prefix != 0 {
+            if !pending.is_empty() {
+                emit(&pending);
+                pending.clear();
+            }
+            emit(batch);
+        } else if !pending.try_merge(&batch.globals, &batch.textures) {
             emit(&pending);
             pending.clear();
             pending.try_merge(&batch.globals, &batch.textures);
@@ -2263,9 +2628,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
-    READ.with_borrow_mut(|read| {
+    thread_local! {
+        static ZERO: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    READ.with_borrow_mut(|read| ZERO.with_borrow_mut(|zero| {
         self::read(count, groups, read);
         read.prepare_for_list(list.compute);
+        // `LARP_DISCARD_ZERO`: the entries whose textures are given zeros.
+        discard_zero_plan(read, zero);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -2284,7 +2654,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         #[cfg(feature = "diagnostics")]
         stated(list, read);
         let mut invalidates_twin = false;
-        for (at, texture, says) in read.statements() {
+        for (i, (at, texture, says)) in read.statements().enumerate() {
+            // A texture given zeros is written in this list.
+            let says = says || zero.contains(&i);
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
             invalidates_twin |= texture.discards_contents();
         }
@@ -2319,16 +2691,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            if read.twins.is_empty() {
+            if read.twins.is_empty() && zero.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
             } else {
+                // Copies of zeros are native work: flush earlier batches
+                // and keep this list from folding into a barrier prelude.
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            if read.twins.is_empty() && coalesce_list_barriers() {
-                list.queue_barriers(&read.kept, &read.textures);
-            } else {
-                record(&list.list7, &read.kept, &read.textures);
+            // (Without the zeros, as the call stands.)
+            if zero.is_empty() || !zero_discarded(list, read, zero) {
+                if read.twins.is_empty() && coalesce_list_barriers() {
+                    list.queue_barriers(&read.kept, &read.textures);
+                } else {
+                    record(&list.list7, &read.kept, &read.textures);
+                }
             }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
@@ -2344,8 +2721,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.copies.clear();
         read.twins.clear();
         read.twin_waits.clear();
+        zero.clear();
         read.orders_indirect
-    })
+    }))
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -3042,13 +3420,186 @@ mod tests {
         ] {
             assert_eq!(folded(&[plain.clone(), fence, plain.clone()], true).len(), 3);
         }
-        // A later global cannot be reordered before an earlier texture.
+        // A UAV write scope can conflict with the transition to a shader read.
         let mut pending = plain;
         assert!(!pending.try_merge(&[global], &[b]));
         assert!(pending.globals.is_empty());
         assert_eq!(pending.textures.len(), 1);
         pending.clear();
         assert!(pending.try_merge(&[global], &[b]));
+    }
+
+    #[test]
+    fn discard_zero_mode_defaults_to_auto_and_parses_overrides() {
+        for raw in [None, Some(""), Some("auto"), Some(" AUTO "), Some("1"), Some("on"), Some("unknown")] {
+            assert_eq!(parse_discard_zero_mode(raw), DiscardZeroMode::Auto, "{raw:?}");
+        }
+        assert_eq!(parse_discard_zero_mode(Some("pooled")), DiscardZeroMode::Pooled);
+        assert_eq!(parse_discard_zero_mode(Some("All")), DiscardZeroMode::All);
+        for raw in ["0", "off", "FALSE", " no "] {
+            assert_eq!(parse_discard_zero_mode(Some(raw)), DiscardZeroMode::Off);
+        }
+        // Auto and pooled zero only shared alias-pool memory; the pool is
+        // asked only where it decides.
+        for mode in [DiscardZeroMode::Auto, DiscardZeroMode::Pooled] {
+            assert!(should_zero_on_discard(mode, || true));
+            assert!(!should_zero_on_discard(mode, || false));
+        }
+        assert!(should_zero_on_discard(DiscardZeroMode::All, || unreachable!()));
+        assert!(!should_zero_on_discard(DiscardZeroMode::Off, || unreachable!()));
+    }
+
+    #[test]
+    fn discard_zero_takes_only_undefined_discards_into_shader_use() {
+        let into = |to: u32, flags: u32| Texture { layout: [LAYOUT_UNDEFINED, to], flags, ..transition(0, 0) };
+        // Shader reads (and unordered access, which may read unwritten texels).
+        for to in [LAYOUT_SHADER_RESOURCE, LAYOUT_GENERIC_READ, LAYOUT_COMMON, 21, 27] {
+            assert!(discards_into_shader_use(&into(to, BARRIER_FLAG_DISCARD), written_layout(to)), "{to}");
+        }
+        for to in [LAYOUT_UNORDERED_ACCESS, 20, 26] {
+            assert!(discards_into_shader_use(&into(to, BARRIER_FLAG_DISCARD), true), "{to}");
+        }
+        // Draws, clears, copies and resolves write what they take: no zeros.
+        for to in [LAYOUT_RENDER_TARGET, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_COPY_DEST, LAYOUT_RESOLVE_DEST, 23, 29] {
+            assert!(!discards_into_shader_use(&into(to, BARRIER_FLAG_DISCARD), written_layout(to)), "{to}");
+        }
+        // No discard, not out of UNDEFINED, or into UNDEFINED: kept as stated.
+        assert!(!discards_into_shader_use(&into(LAYOUT_SHADER_RESOURCE, 0), false));
+        let from_read = Texture { layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE], flags: BARRIER_FLAG_DISCARD, ..transition(0, 0) };
+        assert!(!discards_into_shader_use(&from_read, false));
+        assert!(!discards_into_shader_use(&into(LAYOUT_UNDEFINED, BARRIER_FLAG_DISCARD), false));
+    }
+
+    #[test]
+    fn zero_boxes_cover_every_texel_once_within_the_zero_buffer() {
+        // (height, depth, pitch): a 4K HDR target, a small volume, a tall
+        // slice past the buffer, one row.
+        for (height, depth, pitch) in [(2160, 1, 3840 * 8), (64, 32, 256), (8192, 2, 16384 * 16), (1, 1, 256)] {
+            let mut covered = vec![0u32; (height * depth) as usize];
+            for [y, z, h, d] in zero_boxes(height, depth, pitch) {
+                assert!(h >= 1 && d >= 1 && y + h <= height && z + d <= depth);
+                assert!(u64::from(h) * u64::from(d) * u64::from(pitch) <= ZERO_TEXELS);
+                for zz in z..z + d {
+                    for yy in y..y + h {
+                        covered[(zz * height + yy) as usize] += 1;
+                    }
+                }
+            }
+            assert!(covered.iter().all(|&n| n == 1), "{height}x{depth}x{pitch}");
+        }
+    }
+
+    #[test]
+    fn mixed_groups_keep_native_order_masks_and_transition_run_boundaries() {
+        let a = transition(0, 0);
+        let b = transition(1, 0);
+        let g = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let mut pending = Batch::new(&[], &[a]);
+        assert!(!pending.try_merge_mixed(&[g], &[], false));
+        assert!(pending.try_merge_mixed(&[g], &[], true));
+        assert!(pending.try_merge_mixed(&[g], &[], true));
+        assert_eq!(pending.globals, [g]);
+        assert_eq!(pending.prefix, 1);
+        record_ordered(&pending.globals, &pending.textures, pending.prefix, |groups| {
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_TEXTURE);
+            assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+        });
+
+        pending.clear();
+        assert_eq!(pending.prefix, 0);
+        assert!(pending.try_merge_mixed(&[], &[a], true));
+        assert!(pending.try_merge_mixed(&[g], &[b], true));
+        assert!(!pending.try_merge_mixed(&[g], &[], true), "cannot fold across a second transition");
+        record_ordered(&pending.globals, &pending.textures, pending.prefix, |groups| {
+            assert_eq!(groups.len(), 3);
+            assert!(groups.iter().all(|group| group.NumBarriers == 1));
+            assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_GLOBAL);
+            // SAFETY: record_ordered borrows these native-layout arrays for the callback.
+            assert_eq!(unsafe { *groups[1].Anonymous.pGlobalBarriers.cast::<Global>() }, g);
+            for (group, expected) in [(&groups[0], a), (&groups[2], b)] {
+                assert_eq!(group.Type, D3D12_BARRIER_TYPE_TEXTURE);
+                // SAFETY: each texture group has exactly one live Texture.
+                let entry = unsafe { *group.Anonymous.pTextureBarriers.cast::<Texture>() };
+                assert_eq!((entry.sync, entry.access, entry.layout, entry.sub),
+                    (expected.sync, expected.access, expected.layout, expected.sub));
+            }
+        });
+        let read_first = Texture { access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS], layout: [21, 20], ..a };
+        let mut reverse = Batch::new(&[g], &[]);
+        assert!(reverse.try_merge_mixed(&[], &[read_first], true));
+        record_ordered(&reverse.globals, &reverse.textures, reverse.prefix, |groups| {
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_GLOBAL);
+            assert_eq!(groups[1].Type, D3D12_BARRIER_TYPE_TEXTURE);
+        });
+        assert!(!reverse.try_merge_mixed(&[g], &[], true));
+        let input = [Batch::new(&[], &[a]), Batch::new(&[g], &[])];
+        assert_eq!(folded(&input, true).len(), if mixed_barriers_enabled() { 1 } else { 2 });
+        assert_eq!(folded(&input, false).len(), 2);
+    }
+
+    #[test]
+    fn mixed_groups_reject_raw_war_waw_and_unknown_access_in_texture_first_and_preserve_g_then_t() {
+        let read = ACCESS_SHADER_RESOURCE;
+        let write = ACCESS_UNORDERED_ACCESS;
+        for first in [read, write, ACCESS_COMMON, ACCESS_NO_ACCESS, 0x4000_0000] {
+            for second in [read, write, ACCESS_COMMON, ACCESS_NO_ACCESS, 0x4000_0000] {
+                let mut t = transition(0, 0);
+                let mut g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [read; 2] };
+                t.access[1] = first;
+                g.access[0] = second;
+                let mut pending = Batch::new(&[], &[t]);
+                let merged = pending.try_merge_mixed(&[g], &[], true);
+                assert_eq!(merged, first == read && second == read, "T->G {first:x} {second:x}");
+                if !merged {
+                    assert_eq!(pending.prefix, 0);
+                    assert!(pending.globals.is_empty());
+                    assert!(!pending.textures.is_empty());
+                }
+            }
+        }
+        // Baseline G-then-T (e.g. UAV flush followed by RT->SRV transition)
+        // must keep coalescing both when mixed=false (A/B parity) and mixed=true.
+        for mixed in [false, true] {
+            let g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [write, read] };
+            let mut t = transition(0, 0);
+            t.access = [write, read];
+            let mut pending = Batch::new(&[g], &[]);
+            assert!(pending.try_merge_mixed(&[], &[t], mixed), "G->T parity mixed={mixed}");
+            assert_eq!(pending.prefix, 0);
+        }
+    }
+
+    #[test]
+    fn mixed_groups_respect_splits_discard_full_and_overlapping_layouts() {
+        let a = transition(0, 0);
+        let g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_CONSTANT_BUFFER; 2] };
+        for side in 0..2 {
+            let mut split = g;
+            split.sync[side] = SYNC_SPLIT;
+            let mut no_access = g;
+            no_access.access[side] = ACCESS_NO_ACCESS;
+            for fence in [FULL, split, no_access] {
+                assert!(!Batch::new(&[], &[a]).try_merge_mixed(&[fence], &[], true));
+                assert!(!Batch::new(&[fence], &[]).try_merge_mixed(&[], &[a], true));
+            }
+            let mut undefined = a;
+            undefined.layout[side] = LAYOUT_UNDEFINED;
+            let mut inactive = a;
+            inactive.access[side] = ACCESS_NO_ACCESS;
+            for fence in [undefined, inactive, Texture { sync: split.sync, ..a }, Texture { flags: BARRIER_FLAG_DISCARD, ..a }] {
+                assert!(!Batch::new(&[], &[fence]).try_merge_mixed(&[g], &[], true));
+                assert!(!Batch::new(&[g], &[]).try_merge_mixed(&[], &[fence], true));
+            }
+        }
+        let mut pending = Batch::new(&[], &[a]);
+        for sub in [a.sub, WHOLE, [0, 2, 0, 1, 0, 1]] {
+            assert!(!pending.try_merge_mixed(&[g], &[Texture { sub, layout: [21, 20], ..a }], true));
+            assert!(pending.globals.is_empty() && pending.prefix == 0);
+        }
+        assert!(pending.try_merge_mixed(&[g], &[], true));
+        assert!(!pending.try_merge_mixed(&[], &[a], true));
     }
 
     #[test]

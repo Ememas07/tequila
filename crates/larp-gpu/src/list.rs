@@ -3314,6 +3314,12 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// Title lists closed with only state recorded that were never translated,
+/// reset or closed on the host (VODKA v0.7.7 B5), since the start.
+pub(crate) fn empty_lists_elided() -> u64 {
+    thin::empty_lists_elided()
+}
+
 /// Before the title rewrites a global block's table (the caller lets one
 /// rewrite run at a time): while the returned guard lives, the persistent
 /// tables this thread writes are kept from draws being translated (none unless
