@@ -33,11 +33,13 @@ mod halves;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+/// Exchanges of a console wave64 program's two host waves made together
+/// (`LARP_EXCHANGE_GATHER`, larp-more-better v0.6.3), a child module likewise.
 #[path = "exchanges.rs"]
-#[allow(dead_code)]
 mod exchanges;
+/// `v_perm_b32` and `v_movrels_b32` lowering (`LARP_PERM_SHORT`, larp-more-better v0.6.3), a
+/// child module likewise.
 #[path = "lower/perm.rs"]
-#[allow(dead_code)]
 mod perm;
 use super::meshexact::MeshExact;
 
@@ -1773,6 +1775,10 @@ struct Lower<'a> {
     exchange_bank_adds: HashSet<u32>,
     exchange_trailing_syncs: HashSet<u32>,
     exchange_sites: Vec<super::bitcode::ExchangeSite>,
+    /// With ping-pong banks (`exchange_bank_stride`): exchanges are gathered
+    /// (`LARP_EXCHANGE_GATHER`, [`exchanges`]), and the one being gathered.
+    xgather: bool,
+    xs: exchanges::Gather,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -4156,6 +4162,8 @@ impl<'a> Lower<'a> {
     ) -> Self {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        #[cfg(test)]
+        exchanges::reset_stats();
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
@@ -4351,6 +4359,12 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 // (none for host waves on their own, which exchange nothing)
+                                // (`LARP_EXCHANGE_GATHER`: banks wide enough for the exchanges
+                                // one block may gather, [`exchanges::width`])
+                                let gather_pairs = match exchanges::gather_on() {
+                                    true => exchanges::width(p, &all),
+                                    false => 0,
+                                };
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 if !own_barriers {
                                     let n_waves = group.div_ceil(64);
@@ -4358,7 +4372,26 @@ impl<'a> Lower<'a> {
                                         && !LOCAL_WAVES.get()
                                         && group > 32;
                                     let extra = 2 * group.div_ceil(32) + 1;
-                                    if want_pp && s.lds_dwords + 16 * n_waves + extra <= 8000 {
+                                    // (wider banks leave the lane reads' batches below their
+                                    // budget, as the standard banks would)
+                                    let auto_batch = Self::ping_pong_exchange_enabled()
+                                        && !LOCAL_WAVES.get()
+                                        && !super::by_hash::current_lowering().batch;
+                                    let batch_dw = match exchanges::most_lane_reads(p).min(8) {
+                                        most if auto_batch && most > 1 => most * group.div_ceil(64),
+                                        _ => 0,
+                                    };
+                                    let standard = s.lds_dwords + 16 * n_waves + extra;
+                                    let budget = match batch_dw {
+                                        dw if dw > 0 && standard + 2 * dw <= 4096 => 4096 - 2 * dw,
+                                        _ => 8000,
+                                    };
+                                    let wide = s.lds_dwords + 4 * gather_pairs * n_waves + extra;
+                                    if want_pp && gather_pairs > 4 && wide <= budget {
+                                        s.lds_dwords += 4 * gather_pairs * n_waves;
+                                        exchange_bank_stride = Some(2 * gather_pairs * n_waves);
+                                        exchange_bank_pairs = gather_pairs as u8;
+                                    } else if want_pp && standard <= 8000 {
                                         s.lds_dwords += 16 * n_waves;
                                         exchange_bank_stride = Some(8 * n_waves);
                                         exchange_bank_pairs = 4;
@@ -4624,6 +4657,10 @@ impl<'a> Lower<'a> {
             exchange_bank_adds: HashSet::new(),
             exchange_trailing_syncs: HashSet::new(),
             exchange_sites: Vec::new(),
+            xgather: exchanges::gather_on()
+                && exchange_bank_stride.is_some()
+                && exchange_bank_pairs >= 2,
+            xs: exchanges::Gather::new(u32::from(exchange_bank_pairs)),
             halves,
             wave_base: None,
             flat: None,
@@ -4927,6 +4964,14 @@ impl<'a> Lower<'a> {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
+            // (a reduction over every lane given by the exchange being gathered, made when needed)
+            if self.xgather
+                && self.section_out.contains(&w)
+                && let Some(shape) = self.sections[&b][&start].shapes.get(&w).copied()
+                && self.defer_section(b, w, shape)
+            {
+                continue;
+            }
             let val = if self.section_out.contains(&w) {
                 let shape = self.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
@@ -5429,6 +5474,13 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                // (an exchange being gathered is made where a value it gives is first needed)
+                let guard = self.x.st.guards[b].get(i).copied().flatten();
+                if self.xs.waits_for(&p.blocks[b].insts[i])
+                    || self.xs.waits_for_bool(&self.x.st.bools, guard)
+                {
+                    self.flush();
+                }
                 if let Err(e) = self.inst(b, i) {
                     if self.split_join_needed && matches!(e, Stop::Fail(_)) {
                         return Err(unsupported(0, LANE_MASK));
@@ -5438,6 +5490,8 @@ impl<'a> Lower<'a> {
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
+                    self.flush_for_section(b, i, end);
+                    self.batch_sections(b, i);
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
@@ -5448,6 +5502,22 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            // An exchange still being gathered is made at the end of the block, unless the
+            // block's wave-wide branch exchanges its answer: then the two are made together.
+            let when = match self.x.st.exits[b] {
+                LaneExit::Branch { when, .. } => Some(when),
+                _ => None,
+            };
+            let fold = when.is_some()
+                && self.x.st.wide.contains(&b)
+                && self.exchange.as_ref().is_some_and(|e| !e.1)
+                && !self.local
+                && self.all_lanes(b)
+                && !self.mesh_plan.is_some_and(|plan| plan.block == b)
+                && !self.xs.waits_for_bool(&self.x.st.bools, when);
+            if !fold {
+                self.flush();
+            }
             if self.mesh_plan.is_some_and(|plan| plan.block == b) {
                 self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
             }
@@ -5466,6 +5536,8 @@ impl<'a> Lower<'a> {
                 }
                 return Err(e);
             }
+            // (left for the branch's exchange, which did not take it)
+            self.flush_late(b);
         }
         if self.split_join_needed {
             return Err(unsupported(0, LANE_MASK));
@@ -5483,6 +5555,8 @@ impl<'a> Lower<'a> {
         }
         let mesh_shape = self.mesh_shape_now();
         if let Some(stride) = self.exchange_bank_stride {
+            #[cfg(test)]
+            let adds = self.exchange_bank_adds.len() as u32;
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
                 self.s.m.coalesce_exchanges(
                     self.exchange_bank_pairs,
@@ -5491,6 +5565,16 @@ impl<'a> Lower<'a> {
                     &mut self.exchange_trailing_syncs,
                 );
             }
+            #[cfg(test)]
+            {
+                // (each exchange coalesced into another drops its own meeting)
+                let merged = adds - self.exchange_bank_adds.len() as u32;
+                let trailing = match self.exchange_bank_adds.is_empty() {
+                    true => 0,
+                    false => self.exchange_trailing_syncs.len() as u32,
+                };
+                exchanges::stat(|s| s.dropped += merged + trailing);
+            }
             self.s
                 .m
                 .ping_pong_exchanges(stride, &self.exchange_bank_adds, &self.exchange_trailing_syncs);
@@ -5498,6 +5582,10 @@ impl<'a> Lower<'a> {
         if let Some(stride) = self.gone_bank_stride
             && !self.gone_trailing_syncs.is_empty()
         {
+            #[cfg(test)]
+            if !self.gone_bank_adds.is_empty() {
+                exchanges::stat(|s| s.dropped += self.gone_trailing_syncs.len() as u32);
+            }
             self.s
                 .m
                 .ping_pong_exchanges(stride, &self.gone_bank_adds, &self.gone_trailing_syncs);
@@ -5505,6 +5593,10 @@ impl<'a> Lower<'a> {
         if let Some(stride) = self.batch_bank_stride
             && !self.batch_trailing_syncs.is_empty()
         {
+            #[cfg(test)]
+            if !self.batch_bank_adds.is_empty() {
+                exchanges::stat(|s| s.dropped += self.batch_trailing_syncs.len() as u32);
+            }
             self.s
                 .m
                 .ping_pong_exchanges(stride, &self.batch_bank_adds, &self.batch_trailing_syncs);
@@ -7617,6 +7709,12 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) -> V {
+        if block == self.cur {
+            // (an exchange being gathered: its stores are behind this barrier)
+            self.met();
+        }
+        #[cfg(test)]
+        exchanges::stat(|s| s.barriers += 1);
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -7651,6 +7749,11 @@ impl<'a> Lower<'a> {
     /// [`bitcode::Module::ping_pong_exchanges`]) when ping-pong is enabled,
     /// otherwise `pair` unchanged.
     fn exchange_bank_base(&mut self, at: usize, slot: u32) -> V {
+        // An exchange being gathered is made first: the banks alternate in the order the
+        // exchanges take them, one at a time ([`exchanges`]).
+        if at == self.cur && self.xs.is_open() {
+            self.flush();
+        }
         let pair = self.exchange_pair(slot);
         if self.exchange_bank_stride.is_some() {
             let zero = self.s.m.i32(0);
@@ -7673,6 +7776,15 @@ impl<'a> Lower<'a> {
         };
         if small || self.local {
             return self.s.m.i32(0);
+        }
+        if let Some(got) = self.gathered(at, &[mine]) {
+            // (made with the exchange being gathered: the other half's is the one not ours)
+            let (lo, hi) = got[0];
+            let c = self.cur;
+            let cl = self.console_lane();
+            let k32 = self.s.m.i32(32);
+            let upper = self.s.m.cmp(c, pred::IUGE, cl, k32);
+            return self.s.m.select(c, upper, lo, hi);
         }
         let pair = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
@@ -7726,6 +7838,9 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        if let Some(got) = self.gathered(at, &[mine]) {
+            return got[0];
+        }
         // the dwords of this thread's console wave in the active bank: its half's, then both
         let pair = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
@@ -7775,6 +7890,9 @@ impl<'a> Lower<'a> {
         if small {
             let z = self.s.m.i32(0);
             return ((mine0, z), (mine1, z));
+        }
+        if let Some(got) = self.gathered(at, &[mine0, mine1]) {
+            return (got[0], got[1]);
         }
         let pair = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
@@ -7830,11 +7948,8 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let shift = self.s.m.i32(match self.exchange_bank_pairs {
-            4 => 3,
-            2 => 2,
-            _ => 1,
-        });
+        // (two dwords per value a bank holds: `2 * exchange_bank_pairs`, a power of two)
+        let shift = self.s.m.i32((2 * u32::from(self.exchange_bank_pairs.max(1))).trailing_zeros());
         let scaled = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
         let v = self.s.m.bin(e, Bin::Add, base, scaled);
@@ -9810,6 +9925,9 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
+            self.met();
+            #[cfg(test)]
+            exchanges::stat(|s| s.barriers += 1);
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -9861,6 +9979,9 @@ impl<'a> Lower<'a> {
                 // waited for.
                 let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
                 self.meets.push(b);
+                self.met();
+                #[cfg(test)]
+                exchanges::stat(|s| s.barriers += 1);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -9990,6 +10111,9 @@ impl<'a> Lower<'a> {
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
+        self.met();
+        #[cfg(test)]
+        exchanges::stat(|s| s.barriers += 1);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
@@ -14300,7 +14424,17 @@ impl<'a> Lower<'a> {
                     return Err("an M0-relative move");
                 };
                 let indexed_src = name != "v_movreld_b32";
-                let value = if indexed_src {
+                let value = if indexed_src && perm::short_on() {
+                    // (`LARP_PERM_SHORT`: a select tree on M0's bits, log2 deep)
+                    let mut regs = Vec::new();
+                    for k in 0..=255u8.saturating_sub(sreg) {
+                        let Some(x) = inst.read(Reg::V(sreg + k)) else {
+                            break;
+                        };
+                        regs.push(self.i32_of(x)?);
+                    }
+                    self.indexed_read(c, m0, regs)
+                } else if indexed_src {
                     let mut r = self.s.m.i32(0);
                     for k in 0..=255u8.saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
@@ -15120,6 +15254,10 @@ impl<'a> Lower<'a> {
                         // ray-tracing builder's scans read a sum of scalars this way, inside
                         // a loop whose exit is per console wave).
                         return int(self, mine);
+                    }
+                    if self.defer_first_read(inst, mine, any, guard) {
+                        // (made with the exchange being gathered, where it is needed)
+                        return Ok(());
                     }
                     let c = self.cur;
                     if guard.is_none() && super::shader_opt() & super::bitcode::opt::FIRST != 0 {
@@ -16169,6 +16307,11 @@ impl<'a> Lower<'a> {
                     _ => {
                         // A computed selector: each byte picked at run time.
                         let (a, b, sv) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                        if perm::short_on() {
+                            // (`LARP_PERM_SHORT`: a choice among four dwords per byte, or the
+                            // constant form for a constant moved through a register)
+                            return Ok(self.perm_dynamic(a, b, sv));
+                        }
                         let mut r = k(self, 0);
                         for i in 0..4u32 {
                             let (sh, ff) = (k(self, 8 * i), k(self, 0xFF));
@@ -16211,6 +16354,10 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                if perm::short_on() {
+                    // (`LARP_PERM_SHORT`: bytes moved alike in one shift and mask)
+                    return Ok(self.perm_constant(a, b, sel));
+                }
                 let mut r = k(self, 0);
                 for i in 0..4 {
                     let pick = sel >> (8 * i) & 0xFF;
