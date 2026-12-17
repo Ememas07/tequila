@@ -112,6 +112,21 @@ impl GraphicsState {
             && self.targets.NumRenderTargets > 0
     }
 
+    /// Depth-only passes: shadow maps, static shadow-cache cascades and depth
+    /// prepasses (a bound, tested depth target and no colour target). With
+    /// `LARP_SHADOW_WAIT` (`crate::cullfirst::shadow_wait`) these always wait
+    /// for their pipeline and are never left out while it is made
+    /// (`crate::viking_drop`, Wave 6H): a cached cascade or a prepass missing
+    /// a caster keeps it missing (or z-fails what follows) until redrawn.
+    /// Every other non-lasting graphics pipeline (particles, smoke, muzzle
+    /// flashes, decals, lights, UI, and depth-tested colour geometry) may be
+    /// left out for a few frames while background workers make it.
+    pub(crate) fn is_depth_only(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.targets.NumRenderTargets == 0
+    }
+
     /// Procedural color passes (fullscreen triangle, blur, composite, etc.).
     /// DepthEnable alone also admits material variants with a bound DSV.
     pub(super) fn screen_pass(&self) -> bool {
@@ -2958,6 +2973,24 @@ mod tests {
         // Fullscreen lighting / post-process / UI with DepthEnable=false -> sync.
         g.depth.DepthEnable = false.into();
         assert!(!g.is_depth_tested_geometry());
+    }
+
+    #[test]
+    fn depth_only_passes_are_shadow_maps_and_prepasses_only() {
+        let mut g = GraphicsState::default();
+        // No depth target: fullscreen / UI.
+        assert!(!g.is_depth_only());
+        // Shadow map / cached cascade / prepass.
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(g.is_depth_only());
+        assert!(!g.is_depth_tested_geometry());
+        // A colour target: world geometry, not depth-only.
+        g.targets.NumRenderTargets = 1;
+        assert!(!g.is_depth_only());
+        // A depth target bound but not tested (particles' soft blend): not depth-only.
+        g.targets.NumRenderTargets = 0;
+        g.depth.DepthEnable = false.into();
+        assert!(!g.is_depth_only());
     }
 
     fn push_input(g: &mut GraphicsState, name: &str, index: u32, format: DXGI_FORMAT, slot: u32, offset: u32) {
