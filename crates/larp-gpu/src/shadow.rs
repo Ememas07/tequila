@@ -2552,8 +2552,17 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        self.note_owned_use(list, address, asked, ask);
+        first
+    }
+
+    /// [`Shadow::owned_use`] for a list that already holds this copy (the
+    /// heap pass holds it in its deferred batch, `crate::draw`): records
+    /// the read outside the list's deferred lock (VODKA v0.7.7 976bcc1,
+    /// GPL-3.0-or-later).
+    pub(crate) fn note_owned_use(&self, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) {
+        let len = asked.min(self.start + self.len - address);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2565,7 +2574,7 @@ impl Shadow {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = (address, len, asked, ask);
-            return first;
+            return;
         }
         // The fed heap: its truth is title memory, not the GPU's. With the
         // feed's check the list notes the read, for its submission.
@@ -2574,13 +2583,12 @@ impl Shadow {
             if crate::heapfeed::check_on() {
                 list.fed_read(address, len, ask);
             }
-            return first;
+            return;
         }
         #[cfg(feature = "diagnostics")]
         crate::regions::kept(address as usize, len as usize);
         #[cfg(not(feature = "diagnostics"))]
         let _ = (address, len);
-        first
     }
 
     /// Brings exactly `len` bytes at `address` up to date when `list` is
@@ -6089,6 +6097,70 @@ fn loose_window<T>(
     }
 }
 
+thread_local! {
+    /// The last taken-free gap this thread looked up ([`taken_gap_memo`]),
+    /// with the ownership epoch sampled before that lookup.
+    static TAKEN_GAP: std::cell::Cell<Option<(u64, usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `crate::regions::taken_gap`, remembered per thread under
+/// `crate::regions::taken_epoch` (VODKA v0.7.7 75441f2, GPL-3.0-or-later):
+/// a gap is bounded by the taken buffers around it alone, so while no
+/// ownership changed every ask inside it has the same gap. The epoch is
+/// sampled before the lookup, so a gap is never tagged with a newer one.
+fn taken_gap_memo(address: usize, len: usize) -> Option<(usize, usize)> {
+    taken_gap_memo_with(address, len, crate::regions::taken_epoch(), crate::regions::taken_gap)
+}
+
+fn taken_gap_memo_with(
+    address: usize,
+    len: usize,
+    epoch: u64,
+    look: impl FnOnce(usize, usize) -> Option<(usize, usize)>,
+) -> Option<(usize, usize)> {
+    let end = address.saturating_add(len.max(1));
+    if let Some((at, lo, hi)) = TAKEN_GAP.get()
+        && at == epoch
+        && lo <= address
+        && end <= hi
+    {
+        return Some((lo, hi));
+    }
+    let gap = look(address, len);
+    TAKEN_GAP.set(gap.map(|(lo, hi)| (epoch, lo, hi)));
+    gap
+}
+
+#[cfg(test)]
+#[test]
+fn taken_gap_memo_reuses_only_inside_the_gap_under_the_same_epoch() {
+    TAKEN_GAP.set(None);
+    let looks = std::cell::Cell::new(0);
+    let look = |gap: Option<(usize, usize)>| {
+        let looks = &looks;
+        move |_, _| {
+            looks.set(looks.get() + 1);
+            gap
+        }
+    };
+    assert_eq!(taken_gap_memo_with(0x1100, 0x10, 4, look(Some((0x1000, 0x2000)))), Some((0x1000, 0x2000)));
+    // Inside the gap, same epoch: no lookup.
+    assert_eq!(taken_gap_memo_with(0x1000, 0x1000, 4, look(None)), Some((0x1000, 0x2000)));
+    assert_eq!(taken_gap_memo_with(0x1fff, 0, 4, look(None)), Some((0x1000, 0x2000)));
+    assert_eq!(looks.get(), 1);
+    // Past the gap's end, or another epoch: looked up again.
+    assert_eq!(taken_gap_memo_with(0x1ff0, 0x20, 4, look(None)), None);
+    assert_eq!(looks.get(), 2);
+    // A miss is never remembered.
+    assert_eq!(taken_gap_memo_with(0x1100, 0x10, 4, look(Some((0x1000, 0x3000)))), Some((0x1000, 0x3000)));
+    assert_eq!(looks.get(), 3);
+    assert_eq!(taken_gap_memo_with(0x1100, 0x10, 6, look(Some((0x1080, 0x1200)))), Some((0x1080, 0x1200)));
+    assert_eq!(looks.get(), 4);
+    assert_eq!(taken_gap_memo_with(0x1100, 0x10, 6, look(None)), Some((0x1080, 0x1200)));
+    assert_eq!(looks.get(), 4);
+    TAKEN_GAP.set(None);
+}
+
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let (start, len) = window_of(address, end, WINDOW);
@@ -6115,7 +6187,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         if !crate::regions::touches_taken(start as usize, len as usize) {
             return Some((start, len));
         }
-        let gap = crate::regions::taken_gap(address as usize, (end - address) as usize);
+        let gap = taken_gap_memo(address as usize, (end - address) as usize);
         let gap = gap.and_then(|(lo, hi)| {
             clip_window_to_gap(start, len, address, end, lo as u64, hi as u64)
         });

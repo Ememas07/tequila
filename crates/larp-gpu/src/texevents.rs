@@ -1023,21 +1023,27 @@ struct Registry {
 impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
-    fn show(&mut self, handle: u64, view: &View, found: &Found) {
-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
+    /// `position`: the slot's place among those showing its address, if the
+    /// caller found it under this same registry lock ([`hold`]); else it is
+    /// looked for.
+    fn show(&mut self, handle: u64, view: &View, found: &Found, position: Option<usize>) {
+        let (Ok((hosted, resolved)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
             self.forget_slot(handle);
             return;
         };
         let at = address(desc);
         let mut words = [0; 10];
         words.copy_from_slice(&desc[..10]);
-        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
+        let shown =
+            Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words, resolved: *resolved };
         // A mip change often rebinds the same slot at the same address.
         // Preserve the reverse index and its allocation in this common case.
         if let Some(old) = self.by_handle.get_mut(&handle)
             && old.address == at
             && let Some(slots) = self.by_address.get_mut(&at)
-            && let Some(at) = slots.iter().position(|(slot, _)| *slot == handle)
+            && let Some(at) = position
+                .filter(|&i| slots.get(i).is_some_and(|(slot, _)| *slot == handle))
+                .or_else(|| slots.iter().position(|(slot, _)| *slot == handle))
         {
             *old = shown;
             let texture = &mut slots[at].1;
@@ -1984,7 +1990,7 @@ fn filled_read(late: &Late, before: u32) {
     if shown_from_levels(held, before, end) == shown_from_levels(held, now, end) {
         return;
     }
-    let slots = slots_showing_batch(&[late.address]);
+    let slots = slots_showing(&[late.address]);
     crate::descriptor::stage::placed_mip_changed(late.address);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
     with_queue(|q| q.remakes.extend(slots));
@@ -2275,6 +2281,18 @@ pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
 }
 
+/// Tests: whether `handle` was queued for a drain mirror, taking it (and
+/// its note as written) back out (VODKA v0.7.7 7b81822).
+#[cfg(test)]
+pub(crate) fn take_test_mirror(handle: u64) -> bool {
+    with_registry(|r| r.written.remove(&handle));
+    with_queue(|q| {
+        let before = q.mirrors.len();
+        q.mirrors.retain(|&h| h != handle);
+        q.mirrors.len() != before
+    })
+}
+
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
 pub(crate) fn left(view: &View) {
@@ -2525,6 +2543,10 @@ struct Shown {
     address: u64,
     key: [u32; 14],
     view: [u32; 10],
+    /// Actual SRV words after applying the entry's base, present levels
+    /// and minimum LOD clamp. These can change without a new record
+    /// (VODKA v0.7.7 7b81822).
+    resolved: [u32; 10],
 }
 
 /// What a slot showed when its host slot is to be made from a record of the
@@ -2609,6 +2631,33 @@ static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// `HoldFor` / `Judged::Unchanged`: ported from VODKA v0.7.7 7b81822 ("batch
+// texture descriptor remakes with Hold::Unchanged skip"), GPL-3.0-or-later;
+// Copyright (C) skuzadev and VODKA contributors.
+
+/// Why a registry record's slot is being made ([`hold_for`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldFor {
+    /// A draw (or a heap pass) reads the slot.
+    Draw,
+    /// The title (or the layer) wrote the record.
+    Write,
+    /// A submission's drain makes the slot again. `same_key`: the slot was
+    /// last made from this very record; `force_level_refresh`: its
+    /// texture's first level with bytes changed.
+    Drain { same_key: bool, force_level_refresh: bool },
+}
+
+/// What [`hold_for`] decided.
+pub(crate) enum Judged {
+    /// The published descriptor is current: a drain's remake of a slot made
+    /// from this record, of the same ready texture with the same resolved
+    /// words. Leave both made keys intact.
+    Unchanged,
+    /// As [`hold`] decides.
+    Hold(Hold),
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2799,20 +2848,48 @@ fn same_but_place(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new
 /// written. A making that finds the texture cannot be shown takes the note
 /// back ([`unshown`]).
 pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
-    let View::Placed(false, resource, desc) = view else { return Hold::Make(None, Found::none(Miss::Other, None)) };
+    // In a batched drain remake (`crate::descriptor::drain_batch`) the
+    // reason carries the batch's level refresh. Whether the slot was made
+    // from this very record is known only under the host heap's made lock,
+    // so `same_key` is false here and the drain never skips: it judges as
+    // a write does.
+    let reason = match (for_draw, crate::descriptor::drain_remake_refresh()) {
+        (true, _) => HoldFor::Draw,
+        (false, Some(force_level_refresh)) => HoldFor::Drain { same_key: false, force_level_refresh },
+        (false, None) => HoldFor::Write,
+    };
+    match hold_for(handle, key, view, reason) {
+        Judged::Hold(hold) => hold,
+        // Only `HoldFor::Drain { same_key: true, .. }` may skip.
+        Judged::Unchanged => unreachable!("a making that cannot skip was judged unchanged"),
+    }
+}
+
+/// [`hold`] for `reason`: a drain's remake of a slot made from this very
+/// record (`same_key`), with no level refresh forced, of the same ready
+/// texture whose resolved words are what the slot shows, is
+/// [`Judged::Unchanged`] (nothing is rotated, noted or made).
+pub(crate) fn hold_for(handle: u64, key: u64, view: &View, reason: HoldFor) -> Judged {
+    let View::Placed(false, resource, desc) = view else {
+        return Judged::Hold(Hold::Make(None, Found::none(Miss::Other, None)));
+    };
+    let for_draw = matches!(reason, HoldFor::Draw);
+    let mut may_skip = matches!(reason, HoldFor::Drain { same_key: true, force_level_refresh: false });
     if HOLDING.load(Relaxed) > 0
         && let Some(h) = held().get(&handle)
-        && h.key == key
-        && !h.due
     {
-        if for_draw {
-            add(HELD_BINDS, 1);
+        if h.key == key && !h.due {
+            if for_draw {
+                add(HELD_BINDS, 1);
+            }
+            return Judged::Hold(Hold::Keep);
         }
-        return Hold::Keep;
+        // A due flip or a hold for a different record still needs cleanup.
+        may_skip = false;
     }
     let address = address(desc);
     let new_key = crate::resource::placed_desc_key(resource);
-    let (texture, found) = with_registry(|r| {
+    let Some((texture, found)) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the
         // decision is taken under.
         let entry = r.entries.get(&address);
@@ -2820,17 +2897,21 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         // What the slot shows: a texture of the registry, or one whose
         // memory the title released since (`released`), which the slot
         // shows until it is made again or its lists have finished.
-        let (showing, released) = match r.by_handle.get(&handle) {
-            Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
-            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+        let (showing, released, position) = match r.by_handle.get(&handle) {
+            Some(s) => {
+                let slot = r.by_address.get(&s.address)
+                    .and_then(|v| v.iter().enumerate().find(|(_, (h, _))| *h == handle));
+                (slot.map(|(_, (_, old))| (s, old)), false, slot.map(|(i, _)| i))
+            }
+            None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true, None),
         };
-        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        let Some(new) = entry.filter(|e| e.key == new_key).map(|e| &e.hosted) else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {
-                r.show(handle, view, &texture);
+                r.show(handle, view, &texture, position);
             }
-            return (texture, Err(released));
+            return Some((texture, Err(released)));
         };
         let own = r.written.get(&handle) == Some(&key);
         // The record names the mip handle the slot shows: the same texture
@@ -2838,7 +2919,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let same_mip_handle = |s: &Shown| s.address == address && crate::mips::is_handle(address);
         let class = match showing {
             None => SHOWED_NOTHING,
-            Some((_, old)) if Arc::ptr_eq(old, &new) => SHOWED_SAME,
+            Some((_, old)) if Arc::ptr_eq(old, new) => SHOWED_SAME,
             Some((s, _)) if !own && !same_mip_handle(s) => SHOWED_COPIED,
             Some((s, _)) if same_texture(&s.key, &s.view, &new_key, desc) => {
                 if s.address == address { SHOWED_IN_PLACE } else { SHOWED_MOVED }
@@ -2853,6 +2934,21 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             Some(_) => SHOWED_OTHER,
         };
+        // Hosted::made is write-once. Compare the resolved words too:
+        // present may change before the forced refresh reaches this drain.
+        // An unready view still has work (including mips::needed).
+        if may_skip
+            && class == SHOWED_SAME
+            && !released
+            && new.ready()
+            && let Some((shown, _)) = showing
+            && shown.address == address
+            && let Ok((_, words)) = &texture.texture
+            && shown.resolved == *words
+        {
+            return None;
+        }
+        let new = new.clone();
         if released && showing.is_some() {
             add(LINGER_MADE + usize::from(matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED)), 1);
         }
@@ -2891,10 +2987,12 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         let early = if class == SHOWED_SAME { None } else { exposure(&new) };
         let keep = early.is_some() && matches!(class, SHOWED_IN_PLACE | SHOWED_MOVED | SHOWED_NOTHING);
         if !keep {
-            r.show(handle, view, &texture);
+            r.show(handle, view, &texture, position);
         }
-        (texture, Ok((new, class, early, keep, diag)))
-    });
+        Some((texture, Ok((new, class, early, keep, diag))))
+    }) else {
+        return Judged::Unchanged;
+    };
     let mut held = if HOLDING.load(Relaxed) > 0 { Some(held()) } else { None };
     let (new, class, early, keep, diag) = match found {
         Ok(found) => found,
@@ -2910,9 +3008,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             }
             if released {
                 add(LINGER_KEPT, 1);
-                return Hold::Keep;
+                return Judged::Hold(Hold::Keep);
             }
-            return Hold::Make(None, texture);
+            return Judged::Hold(Hold::Make(None, texture));
         }
     };
     if keep {
@@ -2949,7 +3047,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         if for_draw {
             add(HELD_BINDS, 1);
         }
-        return Hold::Keep;
+        return Judged::Hold(Hold::Keep);
     }
     if let Some(h) = held.as_mut().and_then(|h| h.remove(&handle)) {
         HOLDING.fetch_sub(1, Relaxed);
@@ -2962,7 +3060,7 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             _ => h.given_up(GAVE_UP_OTHER),
         }
     }
-    Hold::Make(Some(Making { class, early, diag }), texture)
+    Judged::Hold(Hold::Make(Some(Making { class, early, diag }), texture))
 }
 
 /// Whether a slot's view `old` (its resource description key and view
@@ -3532,7 +3630,14 @@ fn collect_slots_showing<T>(
 /// All distinct title slots whose host slot shows a texture at any of
 /// `addresses` (a mip handle's, `crate::mips`), gathered under one registry
 /// lock (larpcity/larp#5399).
-pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
+pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Remakes {
+    // A mip handle's exchange changes the levels its slots show: a forced
+    // level refresh (VODKA v0.7.7 7b81822).
+    Remakes::new(slots_showing(addresses), true)
+}
+
+/// [`slots_showing_batch`]'s slots.
+fn slots_showing(addresses: &[u64]) -> Vec<u64> {
     if addresses.is_empty() {
         return Vec::new();
     }
@@ -4717,6 +4822,83 @@ fn distinct_handles(first: &mut Vec<u64>, second: Option<&mut Vec<u64>>) {
     }
 }
 
+/// A drain's requests to remake the *current* record of each slot: a
+/// mirror of a written slot, or a level refresh (`LARP_FILLED_LEVELS`, a
+/// mip handle's exchange). Keep the first request of each slot; a forced
+/// level refresh takes precedence over a mirror of the same slot, and
+/// first-seen order is kept within each group (VODKA v0.7.7 7b81822).
+fn distinct_drain_requests(mirrors: &mut Vec<u64>, remakes: &mut Vec<u64>) {
+    if remakes.is_empty() {
+        distinct_handles(mirrors, None);
+    } else {
+        distinct_handles(remakes, Some(mirrors));
+    }
+}
+
+/// Slots a submission's drain makes again, in order (`Host::texture_send`
+/// remakes each, `crate::descriptor::remake`). Iterating them opens one
+/// batch for all of them on the iterating thread
+/// (`crate::descriptor::drain_batch`, VODKA v0.7.7 7b81822): identical
+/// texture views are made once in a private CPU-only heap and copied into
+/// each slot, and the judgement knows the batch's level refresh. With
+/// `LARP_W4_PLACED_SRV_CACHE=0` (the SRV reuse lever,
+/// `crate::descriptor::remake_batch_on`) each slot is made alone.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Remakes {
+    handles: Vec<u64>,
+    force_level_refresh: bool,
+}
+
+impl Remakes {
+    fn new(handles: Vec<u64>, force_level_refresh: bool) -> Self {
+        Self { handles, force_level_refresh }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.handles.is_empty()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        &self.handles
+    }
+}
+
+/// The slots of [`Remakes`], with the drain batch open until dropped.
+pub(crate) struct RemakesIter {
+    handles: std::vec::IntoIter<u64>,
+    _batch: Option<crate::descriptor::DrainBatch>,
+}
+
+impl Iterator for RemakesIter {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        self.handles.next()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.handles.size_hint()
+    }
+}
+
+impl IntoIterator for Remakes {
+    type Item = u64;
+    type IntoIter = RemakesIter;
+
+    fn into_iter(self) -> RemakesIter {
+        let batch = (!self.handles.is_empty())
+            .then(|| crate::descriptor::drain_batch(self.force_level_refresh, self.handles.len()))
+            .flatten();
+        RemakesIter { handles: self.handles.into_iter(), _batch: batch }
+    }
+}
+
 /// What a submission puts ahead of its lists ([`take`]).
 pub(crate) struct Drained {
     /// Slots showing that texture, whose memory the title released: made
@@ -4724,9 +4906,9 @@ pub(crate) struct Drained {
     /// finished ([`linger`]).
     pub(crate) unbind: Vec<(u64, Arc<Hosted>)>,
     pub(crate) uploads: Vec<Upload>,
-    pub(crate) mirrors: Vec<u64>,
+    pub(crate) mirrors: Remakes,
     /// Slots made again whatever their record (`LARP_FILLED_LEVELS`).
-    pub(crate) remakes: Vec<u64>,
+    pub(crate) remakes: Remakes,
 }
 
 /// What waits for the submission about to start (`Host::texture_send`):
@@ -4792,9 +4974,11 @@ pub(crate) fn take() -> Option<Drained> {
     add(DRAINS, 1);
     // These are requests to remake the *current* record, not snapshots.
     // Both lists are processed as By::Drain after all uploads, with no
-    // publication in between. Keep each slot's first request. Uploads,
-    // unbinds, mip exchanges and later due flips are independent events.
-    distinct_handles(&mut mirrors, Some(&mut remakes));
+    // publication in between. A forced level refresh takes precedence over
+    // a mirror of the same slot; keep first-seen order within each group.
+    // Uploads, unbinds, mip exchanges and later due flips are independent
+    // events.
+    distinct_drain_requests(&mut mirrors, &mut remakes);
     let mut uploads = Vec::with_capacity(pending.len());
     #[cfg(feature = "diagnostics")]
     let now = crate::frame::current();
@@ -4816,7 +5000,7 @@ pub(crate) fn take() -> Option<Drained> {
     }
     #[cfg(feature = "diagnostics")]
     add(DRAIN_US, began.elapsed().as_micros() as u64);
-    Some(Drained { unbind, uploads, mirrors, remakes })
+    Some(Drained { unbind, uploads, mirrors: Remakes::new(mirrors, false), remakes: Remakes::new(remakes, true) })
 }
 
 /// The host state of the registry's textures after a drain.
@@ -6673,6 +6857,86 @@ mod registry_tests {
     }
 
     #[test]
+    fn showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking() {
+        // Ported from VODKA v0.7.7 7b81822 (GPL-3.0-or-later).
+        let address = crate::mips::HANDLE | (1 << 24) | 0x4b4;
+        let slots = [0u64; 8];
+        let slot = slots.as_ptr() as u64;
+        let other = slot + 32;
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 7]);
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let view = View::Placed(false, key, desc);
+        let insert = |r: &mut Registry| {
+            let shape = Arc::new(make_shape(&key, 0, true).unwrap());
+            let hosted = Arc::new(Hosted::described(Default::default(), shape.desc, MIP_HANDLE));
+            hosted.enter();
+            hosted.set_sent(1);
+            assert!(r.entries.insert(address, Entry {
+                key, first: 0, serial: 1, kind: LEVELS, shape, hosted, hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            }).is_none());
+        };
+        let record = 1 << 32 | 42;
+        let drain = |same_key, force_level_refresh| {
+            hold_for(slot, record, &view, HoldFor::Drain { same_key, force_level_refresh })
+        };
+        let unchanged = |j: Judged| matches!(j, Judged::Unchanged);
+        let make = |j: Judged| matches!(j, Judged::Hold(Hold::Make(..)));
+        with_registry(|r| {
+            insert(r);
+            let found = find(r, &view);
+            r.show(slot, &view, &found, None);
+            r.show(other, &view, &found, None);
+        });
+        let order = || with_registry(|r| collect_slots_showing(&[address], &r.by_address));
+        assert!(unchanged(drain(true, false)));
+        assert_eq!(order(), [slot, other]);
+        assert!(make(drain(true, true)));
+        assert_eq!(order(), [other, slot]);
+        assert!(make(drain(false, false)));
+        // A write or a draw never skips.
+        assert!(make(hold_for(slot, record, &view, HoldFor::Write)));
+        assert!(matches!(hold(slot, record, &view, false), Hold::Make(..)));
+
+        // The same record and resource can resolve to different mip words.
+        with_registry(|r| r.by_handle.get_mut(&slot).unwrap().resolved[4] = 2);
+        assert!(make(drain(true, false)));
+        let hosted = with_registry(|r| r.entries[&address].hosted.clone());
+        hosted.ready.store(false, Relaxed);
+        assert!(make(drain(true, false)));
+        hosted.set_sent(1);
+        held().insert(slot, Held {
+            key: record, hosted, started: 0, frame: 0, due: false, nothing: false,
+        });
+        HOLDING.fetch_add(1, Relaxed);
+        assert!(matches!(drain(true, false), Judged::Hold(Hold::Keep)));
+        held().get_mut(&slot).unwrap().due = true;
+        assert!(make(drain(true, false)));
+        assert!(!held().contains_key(&slot));
+
+        with_registry(|r| {
+            let shown = r.by_handle.remove(&slot).unwrap();
+            let (_, old) = r.by_address.get_mut(&address).unwrap().pop().unwrap();
+            r.lingering.insert(slot, (shown, old));
+        });
+        assert!(make(drain(true, false)));
+        with_registry(|r| {
+            r.remove_entry(address);
+            insert(r);
+        });
+        assert!(make(drain(true, false)));
+        with_registry(|r| {
+            r.forget_slot(slot);
+            r.forget_slot(other);
+            r.remove_entry(address);
+        });
+    }
+
+    #[test]
     fn rebind_updates_the_resource_and_view_without_losing_other_slots() {
         let mut registry = Registry::default();
         let make = || Arc::new(Hosted::described(Default::default(), [0; 14], MIP_HANDLE));
@@ -6683,7 +6947,8 @@ mod registry_tests {
             desc[4] = level;
             let view = View::Placed(false, [0; 14], desc);
             let found = Found { texture: Ok((hosted.clone(), [0; 10])), miss: None, clamped: false };
-            r.show(slot, &view, &found);
+            let position = r.by_address.get(&u64::from(address)).and_then(|v| v.iter().position(|(h, _)| *h == slot));
+            r.show(slot, &view, &found, position);
         };
         show(&mut registry, 1, 4096, 0, &first);
         show(&mut registry, 1, 4096, 1, &second);
@@ -6710,10 +6975,24 @@ mod registry_tests {
 mod slots_showing_batch_tests {
     use std::collections::BTreeMap;
 
-    use super::{collect_slots_showing, distinct_handles};
+    use super::{Remakes, collect_slots_showing, distinct_drain_requests, distinct_handles};
 
     #[test]
     fn drain_requests_are_distinct_in_first_seen_order_only_within_one_drain() {
+        // A forced level refresh takes precedence over a mirror of the same
+        // slot (VODKA v0.7.7 7b81822).
+        let mut mirrors = vec![5, 2, 5, 3];
+        let mut remakes = vec![2, 7, 3, 7];
+        distinct_drain_requests(&mut mirrors, &mut remakes);
+        assert_eq!(mirrors, [5]);
+        assert_eq!(remakes, [2, 7, 3]);
+
+        let mut mirrors = vec![5, 2, 5, 3];
+        let mut none = Vec::new();
+        distinct_drain_requests(&mut mirrors, &mut none);
+        assert_eq!(mirrors, [5, 2, 3]);
+        assert!(none.is_empty());
+
         let mut mirrors = vec![5, 2, 5, 3];
         let mut remakes = vec![2, 7, 3, 7];
         distinct_handles(&mut mirrors, Some(&mut remakes));
@@ -6748,6 +7027,31 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+
+    #[test]
+    fn remakes_iterate_in_order_and_open_a_batch_only_while_iterated() {
+        let _guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = crate::w4::set_placed_srv_cache(true);
+        let remakes = Remakes::new(vec![9, 4, 7], true);
+        assert_eq!((remakes.len(), remakes.is_empty(), remakes.as_slice()), (3, false, &[9, 4, 7][..]));
+        assert_eq!(crate::descriptor::drain_batch_open(), None);
+        let mut iter = remakes.into_iter();
+        assert_eq!(crate::descriptor::drain_batch_open(), Some((true, 3)));
+        assert_eq!(iter.size_hint(), (3, Some(3)));
+        assert_eq!(iter.by_ref().collect::<Vec<_>>(), [9, 4, 7]);
+        drop(iter);
+        assert_eq!(crate::descriptor::drain_batch_open(), None);
+        let empty = Remakes::new(Vec::new(), false);
+        assert!(empty.is_empty());
+        assert_eq!(empty.into_iter().next(), None);
+        assert_eq!(crate::descriptor::drain_batch_open(), None);
+        // The lever off: iterated without a batch.
+        crate::w4::set_placed_srv_cache(false);
+        let iter = Remakes::new(vec![1, 2], false).into_iter();
+        assert_eq!(crate::descriptor::drain_batch_open(), None);
+        assert_eq!(iter.collect::<Vec<_>>(), [1, 2]);
+        crate::w4::set_placed_srv_cache(was);
     }
 }
 

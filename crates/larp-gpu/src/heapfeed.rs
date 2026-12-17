@@ -9,9 +9,10 @@
 //! title-side hooks call [`written`] with each range the title announces:
 //! the bytes are taken from title memory into upload memory at once, on the
 //! caller's thread, and a copy of them into the card buffer is queued.
-//! Ahead of every host submission the copies queued so far go to the copy
-//! queue (`crate::host`, `Host::copy_send`), and the submission's queue
-//! waits for them (`Host::behind_copies`). Nothing comes back from the card
+//! Before each host submission, `Host::heap_send` sends the copies queued
+//! so far in one drain, via graphics scatter (`LARP_HEAP_SCATTER`) or the
+//! copy queue (`Host::copy_send`), and orders the submission behind them
+//! (`Host::behind_copies`). Nothing comes back from the card
 //! and nothing is compared: the card's own writes live in the card buffer
 //! alone, and the ranges the card alone writes (the title's frame heaps 4
 //! and 5, [`cards_own`]) are never a copy's destination.
@@ -377,7 +378,7 @@ fn small_max_from(var: Option<&str>) -> usize {
     var.and_then(|v| v.trim().parse::<usize>().ok()).map_or(MID_MAX, |v| v.clamp(SMALL_MAX, MID_MAX))
 }
 
-/// Default maximum byte gap between two small fed-heap writes that may be
+/// Copy-queue default maximum byte gap between two small fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
 /// sequential staging write and `CopyBufferRegion`.
 /// City-spin `LARP_CARD_TIMES` showed ~2,000–3,100 fed-heap copies/frame with
@@ -396,14 +397,52 @@ const CHUNK_BUDGET: usize = MAX_SPAN_BYTES as usize;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
 
+// Ported from VODKA v0.7.7 d9ea23e ("zero-gap heapfeed, single drain"),
+// GPL-3.0-or-later. Copyright (C) skuzadev and VODKA contributors.
+static HEAP_SCATTER_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Records that the graphics-queue `HeapScatter` could not be made (or was
+/// lost), so [`heap_scatter_enabled`] answers `false` from then on and the
+/// feed goes back to bridging gaps for the copy queue. For `crate::host`'s
+/// scatter setup (VODKA calls it where `HeapScatter::init` fails).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn note_heap_scatter_failed() {
+    HEAP_SCATTER_FAILED.store(true, Ordering::Release);
+}
+
+/// Parses `LARP_HEAP_SCATTER` the way `crate::host` (`heap_scatter_on`)
+/// does. Tequila keeps graphics scatter opt-in (`1`/`on`/`true`/`yes`), so
+/// the switch stays one switch: graphics scatter, drain scheduling and the
+/// coalescing gap default all follow it.
+fn heap_scatter_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// One switch for graphics scatter, drain scheduling and the gap default
+/// (VODKA `heapfeed::heap_scatter_enabled`): on when `LARP_HEAP_SCATTER`
+/// asks for it and the scatter shader has not failed.
+pub(crate) fn heap_scatter_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| heap_scatter_switch(std::env::var("LARP_HEAP_SCATTER").ok().as_deref()));
+    on && !HEAP_SCATTER_FAILED.load(Ordering::Acquire)
+}
+
+/// The gap default: graphics scatter entries are cheap, so with scatter on
+/// the feed bridges nothing (zero-gap: touching and overlapping writes still
+/// merge, but no unwritten title bytes are read or staged). The copy queue
+/// keeps [`COALESCE_GAP`], where fewer `CopyBufferRegion`s win.
+fn default_gap(explicit: Option<u64>, scatter: bool) -> u64 {
+    explicit.unwrap_or(if scatter { 0 } else { COALESCE_GAP })
+}
+
 fn coalesce_gap() -> u64 {
-    static GAP: OnceLock<u64> = OnceLock::new();
-    *GAP.get_or_init(|| {
+    static EXPLICIT: OnceLock<Option<u64>> = OnceLock::new();
+    let explicit = *EXPLICIT.get_or_init(|| {
         std::env::var("LARP_HEAP_GAP")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(COALESCE_GAP)
-    })
+    });
+    default_gap(explicit, heap_scatter_enabled())
 }
 
 fn parallel_direct() -> bool {
@@ -4166,6 +4205,58 @@ mod coalesce_tests {
             vec![192, 224]
         );
         assert_eq!((blocks[2].start, blocks[2].end, blocks[2].has_overlap), (2000, 2016, false));
+    }
+
+    #[test]
+    fn zero_gap_mode_merges_touching_and_overlapping_with_zero_gap_reads() {
+        // Ported from VODKA v0.7.7 d9ea23e (GPL-3.0-or-later).
+        // Capture order differs from address order. The final write wins
+        // across the middle of two touching snapshots, leaving byte 8 alone.
+        let mut writes = [
+            SmallWrite { at: 4, scratch_off: 0, len: 4 },
+            SmallWrite { at: 0, scratch_off: 4, len: 4 },
+            SmallWrite { at: 9, scratch_off: 8, len: 2 },
+            SmallWrite { at: 11, scratch_off: 10, len: 2 },
+            SmallWrite { at: 2, scratch_off: 12, len: 4 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &[], 0, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        let mut bytes = Vec::new();
+        for (block, (start, expected)) in blocks.iter().zip([(0, &b"abWXYZgh"[..]), (9, &b"ijkl"[..])]) {
+            assert_eq!((block.start, block.end), (start, start + expected.len() as u64));
+            assemble_block(
+                block.start,
+                block.end,
+                &mut writes[block.first..block.first + block.count],
+                b"efghabcdijklWXYZ",
+                &mut bytes,
+                |_, _| panic!("zero-gap coalescing must never read heap memory"),
+            );
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    #[test]
+    fn heap_scatter_switch_matches_host_opt_in_and_gap_follows_it() {
+        for on in ["1", "on", " TRUE ", "yes"] {
+            assert!(heap_scatter_switch(Some(on)), "{on}");
+        }
+        for off in ["0", "off", "false", "no", "", "maybe"] {
+            assert!(!heap_scatter_switch(Some(off)), "{off}");
+        }
+        assert!(!heap_scatter_switch(None), "graphics scatter stays opt-in");
+        assert_eq!(default_gap(None, true), 0, "scatter drains are zero-gap");
+        assert_eq!(default_gap(None, false), COALESCE_GAP, "copy queue keeps gap bridging");
+        assert_eq!(default_gap(Some(512), true), 512, "LARP_HEAP_GAP always wins");
+        assert_eq!(default_gap(Some(0), false), 0);
+    }
+
+    #[test]
+    fn heap_scatter_failure_latches_off() {
+        note_heap_scatter_failed();
+        assert!(!heap_scatter_enabled());
+        assert_eq!(coalesce_gap(), std::env::var("LARP_HEAP_GAP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(COALESCE_GAP));
     }
 
     #[test]
