@@ -60,14 +60,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint cbBase;
     ByteAddressBuffer cb = open_cbv(tab0, 3232u, cbBase);
 
-    uint4 dimsRaw  = cb.Load4(cbBase + 2272u);
-    float4 shearRaw = asfloat(cb.Load4(cbBase + 2832u));
+    uint3 dims = cb.Load3(cbBase + 2276u);
+    float2 shear = asfloat(cb.Load2(cbBase + 2840u));
 
-    float3 invDim = 1.0f / float3(max(dimsRaw.yzw, 1u));
+    float3 invDim = 1.0f / float3(max(dims, 1u));
 
     float3 uvw = (float3(dtid) + 0.5f) * invDim;
     float h = uvw.z;
-    float2 baseUV = mad(shearRaw.zw, h, uvw.xy);
+    float2 baseUV = mad(shear, h, uvw.xy);
 
     Texture2D<float4> lutTex  = ResourceDescriptorHeap[min(table_word(tab0, 1984u), NULL_VIEW_SLOT)];
     Texture2D<float4> mapA    = ResourceDescriptorHeap[min(table_word(tab0, 2176u), NULL_VIEW_SLOT)];
@@ -85,7 +85,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     float out1 = (cA.z > 0.0f) ? lutTex.SampleLevel(s1, float2(cA.z, h), 0.0f).z : 0.0f;
 
-    // Per-channel optional 5-tap diagonal box blur (each channel samples ONLY its own inputs).
+    // Per-channel optional 5-tap diagonal box blur.
+    // If the two map A radii match, their four sample coordinates are
+    // identical. Keep just the z taps for the second LUT pass. Preserve
+    // its original accumulation order, including the zero tests.
+    float4 zTaps = 0.0f;
     float r0 = asfloat(cb.Load(cbBase + 3012u));
     [branch]
     if (r0 > 0.0f)
@@ -94,7 +98,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         [unroll]
         for (int i = 0; i < 4; ++i)
         {
-            float2 s = saturate(mapA.SampleLevel(s0, mad(kOffsets[i], stepUV, baseUV), 0.0f).xy);
+            float3 tap = mapA.SampleLevel(s0, mad(kOffsets[i], stepUV, baseUV), 0.0f).xyz;
+            float2 s = saturate(tap.xy);
+            zTaps[i] = tap.z;
             if (max(s.x, s.y) > 0.0f)
             {
                 float l0 = lutTex.SampleLevel(s1, float2(s.x, h), 0.0f).x;
@@ -109,11 +115,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
     [branch]
     if (r1 > 0.0f)
     {
-        float2 stepUV = invDim.xy * r1;
+        [branch]
+        if (asuint(r0) != asuint(r1))
+        {
+            float2 stepUV = invDim.xy * r1;
+            [unroll]
+            for (int j = 0; j < 4; ++j)
+                zTaps[j] = mapA.SampleLevel(s0, mad(kOffsets[j], stepUV, baseUV), 0.0f).z;
+        }
         [unroll]
         for (int i = 0; i < 4; ++i)
         {
-            float sz = saturate(mapA.SampleLevel(s0, mad(kOffsets[i], stepUV, baseUV), 0.0f).z);
+            float sz = saturate(zTaps[i]);
             if (sz > 0.0f)
             {
                 out1 += lutTex.SampleLevel(s1, float2(sz, h), 0.0f).z;
