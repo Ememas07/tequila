@@ -273,14 +273,23 @@ impl WidenTrial {
     }
 
     pub(super) fn finish(self, m: &mut Module) -> bool {
+        self.finish_reporting(m, |_| {})
+    }
+
+    pub(super) fn finish_reporting(self, m: &mut Module, mut reject: impl FnMut(usize)) -> bool {
         let wide = super::load_vec::wide_requested();
         let peak = self.peaks.iter().copied().max().unwrap_or(0);
         if m.ssa_check().is_ok()
             && pressure::widening_peaks(m).is_some_and(|after| {
-                after.iter().enumerate().all(|(b, &p)| {
+                let mut fits = true;
+                for (b, &p) in after.iter().enumerate() {
                     let before = self.peaks.get(b).copied().unwrap_or(peak);
-                    super::load_vec::widening_fits(before, p, wide)
-                })
+                    if !super::load_vec::widening_fits(before, p, wide) {
+                        reject(b);
+                        fits = false;
+                    }
+                }
+                fits
             })
         {
             return true;
@@ -2496,11 +2505,173 @@ impl Module {
             if passes & (IDIOMS | FOLD) != 0 && self.fold_exact_copies() {
                 self.drop_dead();
             }
+            if passes & REUSE != 0
+                && crate::emit::host_nvidia()
+                && (crate::emit::host_uses_wave32() || crate::emit::lower::in_lane_pairs())
+            {
+                self.reuse_late_values(passes & LOADS != 0 && tune.load_vec_span.is_none());
+            }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
         }
+    }
+
+    /// Sinking, rematerialization and load retyping can leave identical masks
+    /// and CBV reads in dominated blocks after the last value-numbering walk.
+    /// Never speculate a read. If a longer lifetime raises the kernel peak,
+    /// retry without extending values live in the offending blocks.
+    fn reuse_late_values(&mut self, rows: bool) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let mut blocked = self.heap_index_kinds();
+        let mut region = vec![0; self.blocks.len()];
+        let (mut repl, mut selects) = self.late_replacements(&tree, &blocked, &region, rows);
+        if (selects.is_empty() && repl.iter().all(Option::is_none)) || self.ssa_check().is_err() {
+            return false;
+        }
+        // The scalar estimate includes predicates. The half-register model
+        // additionally charges for aggregate values carried across edges.
+        let peak = self.compute_liveness_info(&tree).5;
+        let Some(weighted) = pressure::widening_peaks(self).and_then(|p| p.into_iter().max()) else {
+            return false;
+        };
+        let mark = self.mark();
+        for attempt in 0..3 {
+            for (id, op) in selects.drain(..) {
+                self.insts[id as usize].op = op;
+            }
+            for block in &mut self.blocks {
+                block.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+            let (_, _, _, _, scalar, _) = self.compute_liveness_info(&tree);
+            let Some(after) = pressure::widening_peaks(self) else {
+                self.return_to(&mark);
+                return false;
+            };
+            let hot = |b: usize| scalar[b] > peak || after[b] > weighted;
+            if !tree.order.iter().any(|&b| hot(b)) {
+                if self.ssa_check().is_ok() {
+                    self.resolve_md_values(&repl);
+                    self.drop_dead();
+                    return true;
+                }
+                self.return_to(&mark);
+                break;
+            }
+            if attempt == 2 {
+                self.return_to(&mark);
+                break;
+            }
+            let Some(p) = pressure::Pressure::new(self) else {
+                self.return_to(&mark);
+                break;
+            };
+            // Exclude the values carried through the peak and split the
+            // search there. The latter also bounds new lifetimes if another
+            // copy becomes the representative on the retry.
+            let mut cut = 0;
+            for &b in &tree.order {
+                if hot(b) {
+                    region[b] = usize::MAX;
+                    for &i in p.live_in[b].iter().chain(&self.blocks[b].body) {
+                        blocked[i as usize] = 1;
+                    }
+                }
+                if region[b] == usize::MAX {
+                    cut += 1;
+                } else {
+                    region[b] = cut;
+                }
+            }
+            self.return_to(&mark);
+            (repl, selects) = self.late_replacements(&tree, &blocked, &region, rows);
+            if selects.is_empty() && repl.iter().all(Option::is_none) {
+                break;
+            }
+        }
+        false
+    }
+
+    fn late_replacements(
+        &self,
+        tree: &Tree,
+        blocked: &[u8],
+        region: &[usize],
+        rows: bool,
+    ) -> (Vec<Option<V>>, Vec<(u32, Op)>) {
+        let mut repl = vec![None; self.insts.len()];
+        let mut selects = Vec::new();
+        let mut seen = FxHashMap::default();
+        let mut undo = Vec::new();
+        let mut stack = vec![(0usize, None)];
+        while let Some((b, leave)) = stack.pop() {
+            if let Some(mark) = leave {
+                for key in undo.drain(mark..) {
+                    seen.remove(&key);
+                }
+                continue;
+            }
+            stack.push((b, Some(undo.len())));
+            stack.extend(tree.children[b].iter().rev().map(|&child| (child, None)));
+            if region[b] == usize::MAX {
+                continue;
+            }
+            for &id in &self.blocks[b].body {
+                let inst = &self.insts[id as usize];
+                if blocked[id as usize] != 0 {
+                    continue;
+                }
+                match &inst.op {
+                    Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..) | Op::Select(..)
+                        if self.int_bits(inst.ty) == Some(1) => {}
+                    Op::Bin(Bin::And, a, b)
+                        if self.int_k(*a).is_some() || self.int_k(*b).is_some() => {}
+                    Op::Call(f, args) if self.funcs[*f as usize].attr == Some(Attr::ReadNone)
+                        && self.is_bound_handle(id)
+                        && (args.iter().all(|v| matches!(v, V::Const(_)))
+                            || self.singleton_binding(V::Inst(id)).is_some()) => {}
+                    Op::Call(f, args) if rows
+                        && self.funcs[*f as usize].attr == Some(Attr::ReadOnly)
+                        && matches!(self.funcs[*f as usize].name.as_str(),
+                            "dx.op.cbufferLoadLegacy.i32" | "dx.op.cbufferLoadLegacy.f32")
+                        && matches!(args.as_slice(), &[op, h, row]
+                            if self.int_k(op) == Some((32, 59)) && self.int_k(row).is_some()
+                                && self.singleton_binding(h).is_some_and(|(_, _, class)| class == 2)) => {}
+                    &Op::Extract(src, 0..=3) if rows && self.is_const_row_cbuffer(src) => {}
+                    _ => continue,
+                }
+                let mut canonical = inst.clone();
+                map_operands(&mut canonical.op, |v| resolve(&repl, v));
+                let Some(key) = self.key_of(&canonical) else { continue };
+                let key = (region[b], key);
+                if let Some(&first) = seen.get(&key) {
+                    repl[id as usize] = Some(first);
+                } else {
+                    // Reuse the result of a less restrictive lane guard.
+                    // select(a & b, t, f) = select(a, select(b, t, f), f).
+                    // Only use an existing inner select, never build one.
+                    if let Op::Select(c, t, f) = canonical.op
+                        && let Some(&Op::Bin(Bin::And, x, y)) = self.op_of(c)
+                    {
+                        for (a, b_cond) in [(x, y), (y, x)] {
+                            let inner = Key::Select(resolve(&repl, b_cond), t, f);
+                            if let Some(&prior) = seen.get(&(region[b], inner)) {
+                                selects.push((id, Op::Select(a, prior, f)));
+                                break;
+                            }
+                        }
+                    }
+                    undo.push(key.clone());
+                    seen.insert(key, V::Inst(id));
+                }
+            }
+        }
+        (repl, selects)
     }
 
     fn relax_class_products(&mut self) -> bool {
@@ -2541,16 +2712,7 @@ impl Module {
     }
 
     fn barrier_mode(&self, inst_idx: u32) -> Option<u32> {
-        let Op::Call(f, args) = &self.insts[inst_idx as usize].op else {
-            return None;
-        };
-        if self.funcs[*f as usize].name == "dx.op.barrier"
-            && let Some(&mode) = args.get(1)
-            && let Some((_, bits)) = self.int_k(mode)
-        {
-            return Some(bits as u32);
-        }
-        None
+        super::d2::barrier_mode(self, inst_idx)
     }
 
     /// Drops redundant back-to-back `dx.op.barrier` calls within a block when no
@@ -2639,7 +2801,7 @@ impl Module {
                 }
             }
         }
-        if !has_any_uav_barrier {
+        if !has_any_uav_barrier || super::d2::needs_uav_fence(self, &effects) {
             return;
         }
 
@@ -2665,7 +2827,8 @@ impl Module {
                 if let Some(mode) = self.barrier_mode(inst_idx) {
                     if !dirty && (mode & 6) != 0 {
                         let narrowed = mode & !6;
-                        if narrowed != 0 {
+                        // A sync without any memory fence is invalid DXIL.
+                        if narrowed & 8 != 0 {
                             to_narrow.push((inst_idx, narrowed));
                         }
                     }
@@ -14226,6 +14389,154 @@ mod w4_tests {
     }
 
     #[test]
+    fn late_reuse_respects_dominance_binding_and_row() {
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let [left, right, join] = std::array::from_fn(|_| s.m.new_block());
+        let h = s.root_cbv_handle(0);
+        let other = s.root_cbv_handle(1);
+        let ptr = s.m.global("out", s.t.i32, 3);
+        // Leave enough room in the kernel peak for a cross-block payload.
+        let held: Vec<_> = (0..12).map(|_| s.m.load(entry, ptr)).collect();
+        for &v in &held {
+            s.m.store(entry, ptr, v);
+        }
+        let zero = s.m.i32(0);
+        let c = s.m.cmp(entry, pred::NE, held[0], zero);
+        let mut load = |b, handle, k| {
+            let row = s.m.i32(k);
+            let call = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[handle, row]);
+            let value = s.m.extract(b, call, 0);
+            s.m.store(b, ptr, value);
+            (inst(call), inst(value))
+        };
+        let first = load(entry, h, 149);
+        let dup = load(left, h, 149);
+        let sibling = load(left, h, 150);
+        let separate = load(right, h, 150);
+        let different = load(right, other, 149);
+        let at_join = load(join, h, 150);
+        s.m.terminate(entry, Term::CondBr(c, left, right));
+        s.m.terminate(left, Term::Br(join));
+        s.m.terminate(right, Term::Br(join));
+        s.m.terminate(join, Term::Ret);
+        assert!(!s.m.reuse_late_values(false));
+        let peak = s.m.peak_live_scalars();
+        assert!(s.m.reuse_late_values(true));
+        assert!(s.m.peak_live_scalars() <= peak);
+        for (call, value) in [first, sibling, separate, different, at_join] {
+            assert!(block_of(&s.m, V::Inst(call)).is_some());
+            assert!(block_of(&s.m, V::Inst(value)).is_some());
+        }
+        assert_eq!(block_of(&s.m, V::Inst(dup.0)), None);
+        assert_eq!(block_of(&s.m, V::Inst(dup.1)), None);
+        assert_eq!(s.m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn late_reuse_folds_only_identical_bound_handle_pairs() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let h = bound_handle(&mut m, b, 3, false);
+        let dup = bound_handle(&mut m, b, 3, false);
+        let uav = bound_handle(&mut m, b, 3, true);
+        for v in [h, dup, uav] {
+            m.md_value(v);
+        }
+        m.terminate(b, Term::Ret);
+        assert!(m.reuse_late_values(false));
+        assert_eq!(block_of(&m, dup), None);
+        assert_eq!(block_of(&m, h), Some(b));
+        assert_eq!(block_of(&m, uav), Some(b));
+        assert_eq!(m.blocks[b].body.len(), 4);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn late_masks_roll_back_across_a_live_peak() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let ptr = m.global("out", ty, 3);
+        let x = m.load(b, ptr);
+        let mask = m.i32(15);
+        let first = m.bin(b, Bin::And, x, mask);
+        m.store(b, ptr, first);
+        let held: Vec<_> = (0..47).map(|_| m.load(b, ptr)).collect();
+        for v in held {
+            m.store(b, ptr, v);
+        }
+        let second = m.bin(b, Bin::And, mask, x);
+        m.store(b, ptr, second);
+        m.store(b, ptr, x);
+        m.terminate(b, Term::Ret);
+        let before = m.blocks[b].body.clone();
+        assert_eq!(m.peak_live_scalars(), 48);
+        assert!(!m.reuse_late_values(true));
+        assert_eq!(m.blocks[b].body, before);
+        assert_eq!(m.peak_live_scalars(), 48);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn late_retry_keeps_an_independent_mask_after_the_peak() {
+        let mut m = Module::default();
+        let [entry, hot, exit] = std::array::from_fn(|_| m.new_block());
+        let ty = m.int(32);
+        let ptr = m.global("out", ty, 3);
+        let x = m.load(entry, ptr);
+        let mask = m.i32(15);
+        let first = m.bin(entry, Bin::And, x, mask);
+        m.store(entry, ptr, first);
+        m.terminate(entry, Term::Br(hot));
+        let held: Vec<_> = (0..63).map(|_| m.load(hot, ptr)).collect();
+        for v in held {
+            m.store(hot, ptr, v);
+        }
+        m.terminate(hot, Term::Br(exit));
+        let second = m.bin(exit, Bin::And, mask, x);
+        m.store(exit, ptr, second);
+        m.store(exit, ptr, x);
+        let y = m.load(exit, ptr);
+        let keep = m.bin(exit, Bin::And, mask, y);
+        let dup = m.bin(exit, Bin::And, y, mask);
+        m.store(exit, ptr, keep);
+        m.store(exit, ptr, dup);
+        m.terminate(exit, Term::Ret);
+        assert_eq!(m.peak_live_scalars(), 64);
+        assert!(m.reuse_late_values(true));
+        assert_eq!(block_of(&m, second), Some(exit));
+        assert_eq!(block_of(&m, keep), Some(exit));
+        assert_eq!(block_of(&m, dup), None);
+        assert_eq!(m.peak_live_scalars(), 64);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn late_select_reuses_a_weaker_guard_in_both_orders() {
+        for swapped in [false, true] {
+            let mut m = Module::default();
+            let b = m.new_block();
+            let ty = m.int(1);
+            let ptr = m.global("out", ty, 3);
+            let [x, y, t, f] = std::array::from_fn(|_| m.load(b, ptr));
+            let inner = m.select(b, x, t, f);
+            m.store(b, ptr, inner);
+            let guard = if swapped { m.bin(b, Bin::And, y, x) } else { m.bin(b, Bin::And, x, y) };
+            let outer = m.select(b, guard, t, f);
+            m.store(b, ptr, outer);
+            m.terminate(b, Term::Ret);
+            assert!(m.reuse_late_values(true));
+            assert!(matches!(m.op_of(outer), Some(&Op::Select(c, a, z))
+                if (c, a, z) == (y, inner, f)));
+            assert_eq!(block_of(&m, guard), None);
+            assert_eq!(m.ssa_check(), Ok(()));
+        }
+    }
+
+    #[test]
     fn licm_cbuf_levels_parse() {
         assert_eq!(licm_cbuf_from(None), 1);
         assert_eq!(licm_cbuf_from(Some(" ")), 1);
@@ -16578,6 +16889,11 @@ mod tests {
         let out_dir = std::env::var("LARP_AUDIT_OUT").ok();
         if let Ok(wave) = std::env::var("LARP_AUDIT_MAX_WAVE") {
             crate::emit::set_host_max_wave(wave.parse().expect("valid adapter wave size"));
+        }
+        if std::env::var("LARP_AUDIT_ADA").is_ok_and(|v| v == "1") {
+            crate::emit::set_host_max_wave(32);
+            crate::emit::set_host_nvidia(true);
+            crate::emit::set_host_native_16bit(true);
         }
         let val_path = crate::emit::validator::Validator::default_path();
         let mut validator =
