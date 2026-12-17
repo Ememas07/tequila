@@ -642,8 +642,10 @@ pub(crate) fn override_for(hash: u64) -> Option<ShaderTuneVec> {
     table.binary_search_by_key(&hash, |e| e.0).ok().map(|i| table[i].1)
 }
 
-/// Look up the tuning vector for the shader currently being translated on this thread.
-#[allow(dead_code)]
+/// Look up the tuning vector for the shader currently being translated on this thread: read by
+/// the bitcode passes (`sink_lca`, `demand_sink`, `pressure_hoist`), `native_f16`, the root CBV
+/// planner (`promo_cap`), `Shader::finish` (`mesh_fold`, `load_vec_span`) and the W4 switches
+/// (`byte_loop`, `early_counts`).
 pub(crate) fn current_tune() -> Option<ShaderTuneVec> {
     tune_for(super::current_hash())
 }
@@ -1725,5 +1727,46 @@ mod tests {
                 "mode={mode} tune_env={tune_env:?} demand_sink_env={demand_sink_env:?}: stdout={stdout} stderr={stderr}"
             );
         }
+    }
+}
+
+/// Wave 5 audit (larp-more-better v0.6.3, GPL-3.0-or-later): the static table against the
+/// Wave 4 open-world profile, and the knobs this translator reads.
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+
+    fn entry(hash: u64) -> Option<ShaderTuneVec> {
+        STATIC_TUNE_TABLE.iter().find(|e| e.0 == hash).map(|e| e.1)
+    }
+
+    #[test]
+    fn the_top_unreplaced_open_world_program_keeps_its_hoist_off() {
+        // 8bbcbda6008eaa37: Wave 4's most expensive unreplaced program (0.938 ms, 1.553 ms max).
+        assert_eq!(entry(0x8bbc_bda6_008e_aa37), Some(TUNE_NO_PRESSURE_HOIST));
+        assert_eq!(TUNE_NO_PRESSURE_HOIST.pressure_hoist, Some(false));
+        // The rest of Wave 4's top list has no v0.6.3 entry (their profiles are `by_hash::PROFILES`).
+        for hash in [0xdf11_dcd0_12cd_7382, 0x5cf0_0dc3_9042_edaf, 0x6318_f669_e4f1_7d65, 0x48e7_4d16_cbfa_45e3] {
+            assert_eq!(entry(hash), None, "{hash:016x}");
+        }
+    }
+
+    #[test]
+    fn the_knobs_this_translator_reads_have_entries_or_none() {
+        // promo_cap (`lower::plan_promoted_cbvs`) and mesh_fold (`Shader::finish`) are read
+        // now; v0.6.3's packaged table sets neither, so no program's translation moves.
+        assert!(STATIC_TUNE_TABLE.iter().all(|e| e.1.promo_cap.is_none() && e.1.mesh_fold.is_none()));
+        // load_vec_span 0 keeps `LARP_W4_TABLE_SPAN` off for its two programs.
+        let spanless: Vec<u64> =
+            STATIC_TUNE_TABLE.iter().filter(|e| e.1.load_vec_span == Some(0)).map(|e| e.0).collect();
+        assert_eq!(spanless, [0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544]);
+    }
+
+    #[test]
+    fn the_mesh_entries_ask_for_both_w4_experiments() {
+        let mesh: Vec<_> = STATIC_TUNE_TABLE.iter().filter(|e| e.1 == TUNE_MESH_BYTE_EARLY).collect();
+        assert!(!mesh.is_empty());
+        assert_eq!(TUNE_MESH_BYTE_EARLY.byte_loop, Some(true));
+        assert_eq!(TUNE_MESH_BYTE_EARLY.early_counts, Some(true));
     }
 }

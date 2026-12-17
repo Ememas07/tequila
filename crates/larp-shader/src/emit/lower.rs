@@ -1760,6 +1760,15 @@ struct Lower<'a> {
     /// ([`Self::split_join`]); lowering continues across the blocks to gather every such join's
     /// predecessors in one pass before stopping with [`LANE_MASK`].
     split_join_needed: bool,
+    /// `by_hash::SORT_RAY_TILES`: the title's LDS dwords and the values made from the group's
+    /// id ([`group_derived`]); an LDS access at an address made of one stays inside the title's
+    /// dwords (reads past them give zero, writes past them are dropped), so it never reaches
+    /// the dwords this translation adds behind them.
+    lds_bounds: Option<(u32, HashSet<Value>)>,
+    /// `LARP_RR_RT_BLEND` for the opaque RT temporal resolve (`by_hash::rt_temporal_blend_cap_of`):
+    /// the cap of its history weight (0: the current frame alone) and the blends it applies to
+    /// ([`rr_blend_sites`], [`Self::rr_fmad`]). None for every other program, and when unset.
+    rr_blend: Option<RrBlend>,
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
@@ -2271,6 +2280,214 @@ pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(blocks)
+}
+
+/// The values made from the thread group's id (`Input::GroupId`), through scalar and vector
+/// ALU operations and joins (never through EXEC or VCC_HI's lane masks, nor through a load).
+/// An LDS address made of one is no place in the group's own memory the console compiler
+/// meant: the ray-tile radix sorts (CS_SortRayTiles, `by_hash::SORT_RAY_TILES`) index their
+/// histogram scratch by the group's tile and run past the title's dwords at the edge tiles,
+/// where the console's range check drops the writes and reads zero. Ported from
+/// larp-more-better v0.6.3 (GPL-3.0-or-later).
+pub(super) fn group_derived(p: &Program, io: &Io) -> HashSet<Value> {
+    let mut found: HashSet<Value> =
+        io.inputs.iter().filter(|(_, i)| matches!(i, Input::GroupId(_))).map(|&(v, _)| v).collect();
+    let mask = |r: Reg| matches!(r, Reg::S(EXEC) | Reg::S(127));
+    let mut before = 0;
+    while !found.is_empty() && found.len() != before {
+        before = found.len();
+        for blk in &p.blocks {
+            for phi in &blk.phis {
+                if phi.args.iter().any(|a| found.contains(a)) {
+                    found.insert(phi.value);
+                }
+            }
+            for inst in &blk.insts {
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_))
+                    && inst.reads.iter().any(|&(r, v)| !mask(r) && found.contains(&v))
+                {
+                    found.extend(inst.writes.iter().filter(|&&(r, _)| !mask(r)).map(|&(_, v)| v));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// `LARP_RR_RT_BLEND` in the opaque RT reflection temporal resolve
+/// (`by_hash::RT_OPAQUE_TEMPORAL_RESOLVE`, with DLSS Ray Reconstruction on): the cap of the
+/// history weight of its blend and the blends found ([`rr_blend_sites`]).
+pub(super) struct RrBlend {
+    /// 0 (or below): the current frame alone; else the most the history may weigh.
+    cap: f32,
+    /// Per blend, by IR site: which source of its `v_fma_f32`/`v_fmac_f32` is the weight.
+    sites: HashMap<(usize, usize), usize>,
+}
+
+impl RrBlend {
+    fn new(p: &Program, cap: f32) -> Self {
+        Self { cap, sites: rr_blend_sites(p) }
+    }
+}
+
+/// The root CBVs a program promotes for ULDC: the stage's budget (`budget`, within the root
+/// signature, `root_budget_guard`), at most the tune table's `promo_cap` where it names one.
+pub(super) fn promo_cap_for(budget: usize, tune_cap: Option<u8>) -> usize {
+    tune_cap.map_or(budget, |cap| budget.min(usize::from(cap)))
+}
+
+thread_local! {
+    /// [`with_rr_blend_cap`]: the cap taken for every program on this thread (tests).
+    static RR_BLEND_CAP: std::cell::Cell<Option<Option<f32>>> = const { std::cell::Cell::new(None) };
+}
+
+/// The history weight cap of `LARP_RR_RT_BLEND` for the program being lowered: only the
+/// opaque RT temporal resolve, with Ray Reconstruction on (`by_hash::rt_temporal_blend_cap_of`).
+fn rr_blend_cap() -> Option<f32> {
+    if let Some(cap) = RR_BLEND_CAP.get() {
+        return cap;
+    }
+    super::by_hash::rt_temporal_blend_cap_of(super::by_hash::current_hash())
+}
+
+/// Runs `f` with every program lowered on this thread taking `cap` as its
+/// `LARP_RR_RT_BLEND` history weight cap ([`rr_blend_cap`]).
+#[cfg(test)]
+pub(super) fn with_rr_blend_cap<R>(cap: Option<f32>, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&RR_BLEND_CAP, Some(cap), f)
+}
+
+/// The IR value a VALU source reads, when it reads a register as it is (no modifier, no
+/// sub-dword select, no lane move).
+fn plain_src(inst: &Inst, k: usize) -> Option<Value> {
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    if (v.neg | v.abs) >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+        return None;
+    }
+    match *v.src.get(k)? {
+        Operand::Vector { reg, dwords: 1 } => inst.read(Reg::V(reg)),
+        Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code)),
+        _ => None,
+    }
+}
+
+/// The IR value a VALU result writes, when it is written as computed (no output modifier,
+/// no clamp, no sub-dword select, a single VGPR).
+fn plain_dst(inst: &Inst) -> Option<Value> {
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    if v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+        return None;
+    }
+    match v.dst? {
+        Operand::Vector { reg, dwords: 1 } => inst.write(Reg::V(reg)),
+        _ => None,
+    }
+}
+
+/// The temporal blends of the title's opaque RT reflection resolve: `history - current`
+/// times a history weight made by `max(0.25, w)`, plus `current`, as `v_fma_f32` or
+/// `v_fmac_f32` (the console's `lerp(current, history, weight)`). The weights are the plain
+/// results of a `v_max_f32` with the literal 0.25, and joins of only such results; a
+/// difference is the plain result of `v_sub_f32`/`v_subrev_f32`, matched to the `current`
+/// it subtracts by IR value. Keyed by IR site: the source the weight is. Ported from
+/// larp-more-better v0.6.3's `cap_rt_temporal_resolve` (GPL-3.0-or-later), there on the
+/// finished DXIL; here on the console code, where bit casts and register joins do not hide
+/// the operands.
+pub(super) fn rr_blend_sites(p: &Program) -> HashMap<(usize, usize), usize> {
+    const QUARTER: u32 = 0x3E80_0000;
+    let quarter = |inst: &Inst, k: usize| {
+        let Fields::Valu(v) = &inst.fields else {
+            return false;
+        };
+        (v.neg | v.abs) >> k & 1 == 0
+            && match v.src.get(k) {
+                Some(&Operand::Literal(bits)) => bits == QUARTER,
+                Some(&Operand::Const(code)) => crate::resource::inline(code) == Some(QUARTER),
+                _ => false,
+            }
+    };
+    let mut weights: HashSet<Value> = HashSet::new();
+    let mut diffs: HashMap<Value, Value> = HashMap::new();
+    for blk in &p.blocks {
+        for inst in &blk.insts {
+            let Some(dst) = plain_dst(inst) else {
+                continue;
+            };
+            match inst.name() {
+                "v_max_f32" if quarter(inst, 0) || quarter(inst, 1) => {
+                    weights.insert(dst);
+                }
+                "v_sub_f32" => {
+                    if let (Some(_), Some(current)) = (plain_src(inst, 0), plain_src(inst, 1)) {
+                        diffs.insert(dst, current);
+                    }
+                }
+                "v_subrev_f32" => {
+                    if let (Some(current), Some(_)) = (plain_src(inst, 0), plain_src(inst, 1)) {
+                        diffs.insert(dst, current);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if weights.is_empty() || diffs.is_empty() {
+        return HashMap::new();
+    }
+    // a weight moved, or joined only with weights
+    loop {
+        let before = weights.len();
+        for blk in &p.blocks {
+            for phi in &blk.phis {
+                if !phi.args.is_empty() && phi.args.iter().all(|a| weights.contains(a)) {
+                    weights.insert(phi.value);
+                }
+            }
+            for inst in &blk.insts {
+                if inst.name() == "v_mov_b32"
+                    && let (Some(dst), Some(src)) = (plain_dst(inst), plain_src(inst, 0))
+                    && weights.contains(&src)
+                {
+                    weights.insert(dst);
+                }
+            }
+        }
+        if weights.len() == before {
+            break;
+        }
+    }
+    let mut sites = HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let current = match inst.name() {
+                "v_fma_f32" => plain_src(inst, 2),
+                "v_fmac_f32" => match &inst.fields {
+                    Fields::Valu(v) if !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none() => {
+                        match v.dst {
+                            Some(Operand::Vector { reg, dwords: 1 }) => inst.read(Reg::V(reg)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+                _ => continue,
+            };
+            let (Some(current), Some(s0), Some(s1)) = (current, plain_src(inst, 0), plain_src(inst, 1)) else {
+                continue;
+            };
+            let blend = |w: Value, d: Value| weights.contains(&w) && diffs.get(&d) == Some(&current);
+            if blend(s1, s0) {
+                sites.insert((b, i), 1);
+            } else if blend(s0, s1) {
+                sites.insert((b, i), 0);
+            }
+        }
+    }
+    sites
 }
 
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
@@ -4435,6 +4652,8 @@ impl<'a> Lower<'a> {
         let mut batch_bank_stride: Option<u32> = None;
         let mut gone_slot: Option<u32> = None;
         let mut gone_bank_stride: Option<u32> = None;
+        // by hash: the title's LDS dwords that group-indexed accesses stay inside
+        let mut lds_bounds: Option<(u32, HashSet<Value>)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
@@ -4443,6 +4662,13 @@ impl<'a> Lower<'a> {
             let own_barriers = super::by_hash::current_lowering().own_barriers;
             if let Some(own) = own_barriers {
                 s.lds_dwords = s.lds_dwords.min(own);
+            }
+            // (taken before this translation adds its own dwords behind the title's)
+            if super::by_hash::current_lowering().lds_title_bounds && s.lds_dwords > 0 {
+                let derived = group_derived(p, x.io);
+                if !derived.is_empty() {
+                    lds_bounds = Some((s.lds_dwords, derived));
+                }
             }
             // each host wave on its own, with no barrier but the console's ([`super::by_hash::OWN_BARRIERS`])
             let own_barriers = own_barriers.is_some() && LOCAL_WAVES.get();
@@ -4891,6 +5117,8 @@ impl<'a> Lower<'a> {
             },
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: false,
+            lds_bounds,
+            rr_blend: rr_blend_cap().map(|cap| RrBlend::new(p, cap)),
             alike: if exchange.as_ref().is_none_or(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             xuniform,
             snap,
@@ -7194,6 +7422,29 @@ impl<'a> Lower<'a> {
         let sign = self.s.m.bin(c, op, ia, ib);
         let signed = self.as_float(sign);
         self.s.m.select(c, zeros, signed, r)
+    }
+
+    /// [`Self::fmad`] of a `v_fma_f32`/`v_fmac_f32` at IR `site`, but for a temporal blend of
+    /// the opaque RT resolve under `LARP_RR_RT_BLEND` ([`rr_blend_sites`]): with a cap of 0 the
+    /// current frame alone (DLSS Ray Reconstruction denoises it; the title's 4 to 31 frames of
+    /// history smear behind it), else the history weight at most the cap. Off (the default)
+    /// and for every other program and site: the plain `FMad`.
+    fn rr_fmad(&mut self, site: (usize, usize), a: V, b: V, current: V) -> V {
+        let Some((cap, weight)) =
+            self.rr_blend.as_ref().and_then(|rr| rr.sites.get(&site).map(|&k| (rr.cap, k)))
+        else {
+            return self.fmad(a, b, current);
+        };
+        if cap <= 0.0 {
+            return current;
+        }
+        let k = self.s.m.f32(cap.to_bits());
+        let (a, b) = if weight == 1 {
+            (a, self.binary(36, b, k))
+        } else {
+            (self.binary(36, a, k), b)
+        };
+        self.fmad(a, b, current)
     }
 
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
@@ -9795,8 +10046,21 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
-        // (out-of-bounds console accesses read 0 and drop writes).
-        let dword = |l: &mut Self, bytes: u32| -> V {
+        // (out-of-bounds console accesses read 0 and drop writes), but for an address made
+        // of the group's id in the programs named (`lds_bounds`, `by_hash::SORT_RAY_TILES`):
+        // there the index is tested against the title's dwords, a read past them gives zero
+        // and a write past them is dropped, as the console's range check does. (Unchecked,
+        // the radix sorts' edge tiles wrote into the dwords this translation keeps behind the
+        // title's: black bars and blotches in the sky on NVIDIA.)
+        let title = match (&self.lds_bounds, addr) {
+            (Some((title, derived)), Some(Operand::Vector { reg, .. }))
+                if inst.read(Reg::V(*reg)).is_some_and(|v| derived.contains(&v)) =>
+            {
+                Some(*title)
+            }
+            _ => None,
+        };
+        let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
@@ -9806,8 +10070,27 @@ impl<'a> Lower<'a> {
                 let z = l.s.m.i32(0);
                 index = l.s.m.select(c, g, index, z);
             }
+            let inside = title.map(|t| {
+                let (k, z) = (l.s.m.i32(t), l.s.m.i32(0));
+                let inside = l.s.m.cmp(c, pred::IULT, index, k);
+                index = l.s.m.select(c, inside, index, z);
+                inside
+            });
             let lds = l.s.lds();
-            l.s.m.element(c, lds, index)
+            (l.s.m.element(c, lds, index), inside)
+        };
+        // a value read where `inside` says, else zero
+        let kept = |l: &mut Self, x: V, inside: Option<V>| match inside {
+            Some(inside) => {
+                let z = l.s.m.i32(0);
+                l.s.m.select(l.cur, inside, x, z)
+            }
+            None => x,
+        };
+        // the lanes that write: those of `guard` whose address is inside the title's dwords
+        let within = |l: &mut Self, inside: Option<V>| match (guard, inside) {
+            (Some(g), Some(inside)) => Some(l.s.m.bin(l.cur, Bin::And, g, inside)),
+            (g, inside) => g.or(inside),
         };
         let width = |n: &str| match n.rsplit('_').next() {
             Some("b64") => 2,
@@ -9841,7 +10124,7 @@ impl<'a> Lower<'a> {
                 || name.ends_with("_d16_hi")
         });
         if let Some(bits) = sub {
-            let p = dword(self, offset);
+            let (p, inside) = dword(self, offset);
             let o = self.s.m.i32(offset);
             let at = self.s.m.bin(c, Bin::Add, a, o);
             let three = self.s.m.i32(3);
@@ -9851,6 +10134,7 @@ impl<'a> Lower<'a> {
             if name.starts_with("ds_read") {
                 let reg = dst_reg.ok_or("an LDS read result")?;
                 let w = self.s.m.load(c, p);
+                let w = kept(self, w, inside);
                 let x = self.s.m.bin(c, Bin::LShr, w, sh);
                 let x = if base.contains("_i") {
                     let k = self.s.m.i32(32 - bits);
@@ -9893,7 +10177,8 @@ impl<'a> Lower<'a> {
                 let ones = self.s.m.i32(u32::MAX);
                 let keep = self.s.m.bin(c, Bin::Xor, m, ones);
                 use super::bitcode::Rmw;
-                let at = self.begin_guarded(guard);
+                let write = within(self, inside);
+                let at = self.begin_guarded(write);
                 self.s.m.atomic(self.cur, Rmw::And, p, keep);
                 self.s.m.atomic(self.cur, Rmw::Or, p, x);
                 self.end_guarded(at, &[]);
@@ -9912,8 +10197,9 @@ impl<'a> Lower<'a> {
             let mut n = 0;
             for (off, w) in elements {
                 for k in 0..w {
-                    let p = dword(self, off + 4 * k);
+                    let (p, inside) = dword(self, off + 4 * k);
                     let x = self.s.m.load(self.cur, p);
+                    let x = kept(self, x, inside);
                     self.write(inst, Reg::V(reg + n), x, guard);
                     n += 1;
                 }
@@ -9955,9 +10241,20 @@ impl<'a> Lower<'a> {
                     stores.push((off + 4 * k as u32, x));
                 }
             }
+            if title.is_some() {
+                // each dword on its own: an element may run past the title's dwords
+                for (off, x) in stores {
+                    let (p, inside) = dword(self, off);
+                    let write = within(self, inside);
+                    let at = self.begin_guarded(write);
+                    self.s.m.store(self.cur, p, x);
+                    self.end_guarded(at, &[]);
+                }
+                return Ok(());
+            }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
-                let p = dword(self, off);
+                let (p, _) = dword(self, off);
                 self.s.m.store(self.cur, p, x);
             }
             self.end_guarded(at, &[]);
@@ -9993,7 +10290,17 @@ impl<'a> Lower<'a> {
             Some((_, v)) => self.i32_of(v).unwrap_or(self.s.m.i32(0)),
             None => self.s.m.i32(0),
         };
-        let p = dword(self, offset);
+        let (p, inside) = dword(self, offset);
+        // past the title's dwords: no write, and zero for the old value
+        let outside = match (guard, inside) {
+            (Some(g), Some(_)) => {
+                let lost = kept(self, outside, inside);
+                self.s.m.select(self.cur, g, lost, outside)
+            }
+            (None, Some(_)) => kept(self, outside, inside),
+            _ => outside,
+        };
+        let guard = within(self, inside);
         if let Some(max) = match op.as_str() {
             "max_f32" => Some(true),
             "min_f32" => Some(false),
@@ -13753,6 +14060,10 @@ impl<'a> Lower<'a> {
             HwStage::Vs | HwStage::Ms => 3.min((28u32.saturating_sub(base_dw)) / 2) as usize,
             _ => 0,
         };
+        // The tune table's `promo_cap` (larp-more-better v0.6.3, GPL-3.0-or-later): at most so
+        // many root CBVs for this program, never more than its stage's budget allows.
+        let max_promoted =
+            promo_cap_for(max_promoted, super::by_hash::current_tune().and_then(|tv| tv.promo_cap));
         if max_promoted == 0 {
             return BTreeMap::new();
         }
@@ -14873,7 +15184,7 @@ impl<'a> Lower<'a> {
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let r = self.fmad(a, bb, cc);
+                let r = self.rr_fmad(self.cur_site, a, bb, cc);
                 float(self, r)
             }
             "v_div_scale_f32" => {
@@ -15039,7 +15350,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let r = match name {
-                    "v_fmac_f32" => self.fmad(a, bb, acc),
+                    "v_fmac_f32" => self.rr_fmad(self.cur_site, a, bb, acc),
                     // Keep `v_mac_f32` / `v_mac_legacy_f32` unfused (`fmul` + `fadd`),
                     // matching RDNA2 hardware semantics. Turning unfused MAC into DXIL
                     // `FMad` breaks 1-ULP `SV_Position` invariance between depth prepass
@@ -21937,5 +22248,185 @@ mod finite_math_tests {
         assert!(plan(&[J(1), J(1)], 1).is_empty());
         assert!(plan(&[J(1), branch(2, 3), branch(3, 4), J(1), End], 1).is_empty());
         assert!(plan(&[J(1), branch(2, 2), J(1)], 1).is_empty());
+    }
+}
+
+/// Wave 5: the LDS title bounds of the ray-tile sorts, the `LARP_RR_RT_BLEND` temporal cap and
+/// the tune table's `promo_cap` (ported from larp-more-better v0.6.3, GPL-3.0-or-later).
+#[cfg(test)]
+mod wave5_tests {
+    use super::int_image_load_tests::{dxil_names, dxil_records, emit_program, image_program, vop1, vop2};
+    use super::*;
+    use crate::emit::by_hash::{Lowering, SORT_RAY_TILES, enter_lowering};
+    use crate::emit::validator::Validator;
+    use crate::{io, ir};
+
+    const V_MAX_F32: u8 = 0x10;
+    const V_SUB_F32: u8 = 0x04;
+    const V_SUBREV_F32: u8 = 0x05;
+    const V_LSHLREV_B32: u8 = 0x1A;
+    const V_FMAC_F32: u8 = 0x2B;
+    const LITERAL: u16 = 255;
+    const QUARTER: u32 = 0x3E80_0000;
+
+    fn v(reg: u8) -> u16 {
+        256 + u16::from(reg)
+    }
+
+    fn checked(native: &NativeProgram) -> Vec<u8> {
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let mut dxil = emit_program(native, &p);
+        if let Some(path) = Validator::default_path() {
+            Validator::load(Some(&path)).unwrap().validate(&mut dxil).unwrap();
+        }
+        dxil
+    }
+
+    /// `ds_write_b32 addr, data` and `ds_read_b32 vdst, addr` (GFX10 DS encodings).
+    fn ds_write_b32(addr: u8, data: u8) -> [u32; 2] {
+        [0xD834_0000, u32::from(data) << 8 | u32::from(addr)]
+    }
+
+    fn ds_read_b32(vdst: u8, addr: u8) -> [u32; 2] {
+        [0xD8D8_0000, u32::from(vdst) << 24 | u32::from(addr)]
+    }
+
+    /// A compute program of 512 LDS bytes (128 title dwords) whose group id x is in s24: it
+    /// writes v1 to LDS at `addr` (four times the group id, or the thread id) and stores what
+    /// it reads back there.
+    fn lds_program(by_group: bool) -> NativeProgram {
+        let mut body = vec![if by_group { vop1(1, 5, 24) } else { vop1(1, 5, 256) }];
+        body.push(vop2(V_LSHLREV_B32, 5, 5, 130)); // v5 <<= 2
+        body.extend(ds_write_b32(5, 1));
+        body.extend(ds_read_b32(0, 5));
+        let mut native = image_program(&body);
+        native.io = StageIo::Cs(crate::native::ComputeIo { rsrc2: 24 << 1 | 1 << 7 | 1 << 15, threads: [32, 1, 1] });
+        native
+    }
+
+    /// The unsigned less-than compares (`icmp ult`: CMP2 records, predicate 36) of the code.
+    fn title_compares(dxil: &[u8]) -> usize {
+        let mut found = 0;
+        dxil_records(dxil, |block, code, ops| {
+            if (block, code) == (12, 28) && ops.get(2) == Some(&36) {
+                found += 1;
+            }
+        });
+        found
+    }
+
+    #[test]
+    fn group_indexed_lds_of_the_sorts_stays_inside_the_titles_dwords() {
+        let native = lds_program(true);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let stage_io = io::raise(&p, &native).unwrap();
+        let derived = group_derived(&p, &stage_io);
+        assert!(!derived.is_empty(), "the group id and what is made of it");
+        let plain = checked(&native);
+        let bounded = {
+            let _rule = enter_lowering(Lowering { lds_title_bounds: true, ..Lowering::default() });
+            checked(&native)
+        };
+        assert_ne!(plain, bounded);
+        // the index tested against the title's 128 dwords (the write's and the read's test, at
+        // one index, are one compare after the clean-up)
+        assert!(title_compares(&bounded) > title_compares(&plain));
+        let names = dxil_names(&bounded);
+        assert!(names.iter().any(|n| n == "dx.op.rawBufferStore.i32" || n.starts_with("dx.op.bufferStore")));
+    }
+
+    #[test]
+    fn thread_indexed_lds_is_left_as_it_was() {
+        let native = lds_program(false);
+        let plain = checked(&native);
+        let bounded = {
+            let _rule = enter_lowering(Lowering { lds_title_bounds: true, ..Lowering::default() });
+            checked(&native)
+        };
+        assert_eq!(plain, bounded, "an address no group id makes keeps its translation");
+    }
+
+    #[test]
+    fn both_ray_tile_sorts_take_the_title_bounds_and_no_other_program_does() {
+        assert_eq!(SORT_RAY_TILES, [0xa1bf_269d_5b19_f025, 0xb131_7a69_b110_72be]);
+        for h in SORT_RAY_TILES {
+            assert!(crate::emit::by_hash::lowering_of(h).lds_title_bounds, "{h:016x}");
+        }
+        for h in [0u64, 0x8bbc_bda6_008e_aa37, 0x7188_3e40_620a_567a] {
+            assert!(!crate::emit::by_hash::lowering_of(h).lds_title_bounds, "{h:016x}");
+        }
+        assert!(!Lowering::default().lds_title_bounds);
+    }
+
+    /// `v5 = max(0.25, v1)`, `v6 = v2 - v3` (or `v3 - v2` reversed), `v3 = v6 * v5 + v3`, stored
+    /// from v0: the temporal resolve's blend of history v2 and current v3.
+    fn blend_program(weight_literal: u32, subrev: bool) -> NativeProgram {
+        let sub = if subrev { vop2(V_SUBREV_F32, 6, 2, v(3)) } else { vop2(V_SUB_F32, 6, 3, v(2)) };
+        image_program(&[
+            vop2(V_MAX_F32, 5, 1, LITERAL),
+            weight_literal,
+            sub,
+            vop2(V_FMAC_F32, 3, 5, v(6)),
+            vop1(1, 0, v(3)),
+        ])
+    }
+
+    fn sites(native: &NativeProgram) -> HashMap<(usize, usize), usize> {
+        rr_blend_sites(&ir::build(&native.code, native.wave64, native.vgprs).unwrap())
+    }
+
+    #[test]
+    fn the_temporal_blend_is_found_by_its_quarter_weight_and_its_difference() {
+        let found = sites(&blend_program(QUARTER, false));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.values().copied().collect::<Vec<_>>(), [1], "the weight is the fmac's src1");
+        assert_eq!(sites(&blend_program(QUARTER, true)).len(), 1, "v_subrev_f32 makes the same difference");
+        // another weight, or a difference of other values, is no temporal blend
+        assert!(sites(&blend_program(0x3F00_0000, false)).is_empty());
+        let other = image_program(&[
+            vop2(V_MAX_F32, 5, 1, LITERAL),
+            QUARTER,
+            vop2(V_SUB_F32, 6, 4, v(2)), // v2 - v4, blended into v3
+            vop2(V_FMAC_F32, 3, 5, v(6)),
+            vop1(1, 0, v(3)),
+        ]);
+        assert!(sites(&other).is_empty());
+    }
+
+    fn has_fmad(dxil: &[u8]) -> bool {
+        dxil_names(dxil).iter().any(|n| n == "dx.op.tertiary.f32")
+    }
+
+    fn has_float(dxil: &[u8], bits: u32) -> bool {
+        let mut found = false;
+        dxil_records(dxil, |block, code, ops| {
+            found |= (block, code) == (11, 6) && ops[0] == u64::from(bits);
+        });
+        found
+    }
+
+    #[test]
+    fn rr_rt_blend_takes_the_current_frame_or_caps_the_history_weight() {
+        let native = blend_program(QUARTER, false);
+        let off = with_rr_blend_cap(None, || checked(&native));
+        assert!(has_fmad(&off), "unset: the title's blend as it is");
+        let raw = with_rr_blend_cap(Some(0.0), || checked(&native));
+        assert!(!has_fmad(&raw), "0 / raw: the current frame alone");
+        let capped = with_rr_blend_cap(Some(0.5), || checked(&native));
+        assert!(has_fmad(&capped));
+        assert!(has_float(&capped, 0.5f32.to_bits()), "the weight's cap");
+        assert!(!has_float(&off, 0.5f32.to_bits()));
+        // any other program keeps its blend whatever the cap
+        let other = blend_program(0x3F00_0000, false);
+        assert_eq!(with_rr_blend_cap(Some(0.0), || checked(&other)), with_rr_blend_cap(None, || checked(&other)));
+    }
+
+    #[test]
+    fn promo_cap_never_raises_the_stage_budget() {
+        assert_eq!(promo_cap_for(14, None), 14);
+        assert_eq!(promo_cap_for(14, Some(8)), 8);
+        assert_eq!(promo_cap_for(3, Some(8)), 3);
+        assert_eq!(promo_cap_for(8, Some(0)), 0);
+        assert_eq!(promo_cap_for(0, Some(2)), 0);
     }
 }

@@ -738,14 +738,27 @@ pub(super) struct Lowering {
     pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`SORT_RAY_TILES`]: LDS accesses at addresses made of the group's id stay inside the
+    /// title's dwords (`lower::group_derived`).
+    pub lds_title_bounds: bool,
 }
+
+/// The two ray-tile radix sorts (CS_SortRayTiles: a1bf269d5b19f025 without skips, and its
+/// b1317a69b11072be sibling), 640 title LDS dwords each. Their histogram scratch is indexed by
+/// the group's tile, and the edge tiles' indices run past the title's dwords: the console's
+/// range check drops those writes and reads zero, while the native translation keeps its own
+/// dwords behind the title's (the wave halves' exchange slots, `ds_add_rtn_u32` counters), which
+/// such a write then overwrites (black sky bars and blotches on RTX 20/30/40, larp-more-better
+/// v0.6.3's fix, GPL-3.0-or-later). Both also take a replacement shader where `shader-replace/`
+/// ships one; this is for their native translation.
+pub(super) const SORT_RAY_TILES: [u64; 2] = [0xa1bf_269d_5b19_f025, 0xb131_7a69_b110_72be];
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
     lowering_of(hash(c))
 }
 
-fn lowering_of(h: u64) -> Lowering {
+pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -763,6 +776,7 @@ fn lowering_of(h: u64) -> Lowering {
             .find(|e| e.0 == h && local_wave_body())
             .map(|e| (e.1, e.2)),
         uint_buffer: classifier_flags(h, classifier_uint()),
+        lds_title_bounds: SORT_RAY_TILES.contains(&h),
     }
 }
 
@@ -836,6 +850,7 @@ thread_local! {
             bounded_scalar_reads: false,
             local_wave_body: None,
             uint_buffer: None,
+            lds_title_bounds: false,
         }) };
 }
 
@@ -1011,9 +1026,170 @@ pub(crate) fn rt_opaque_enabled() -> bool {
 
 /// Whether `h` is one of the opaque RT reflection denoisers ([`RT_OPAQUE`]) with
 /// `LARP_RT_OPAQUE` on: the set a lowering or host rule for them is keyed by.
-#[allow(dead_code)] // no lowering or host hook consumes the set yet
 pub(crate) fn rt_opaque_of(h: u64) -> bool {
     rt_opaque_enabled() && RT_OPAQUE.contains(&h)
+}
+
+// --- `LARP_RR_RT_BLEND` -----------------------------------------------------------------------
+//
+// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later; rickestrickster/larp v1.3.0-rr-release):
+// with DLSS Ray Reconstruction on, the title's own opaque RT reflection denoiser (its temporal
+// resolve's 4 to 31 frames of history, its PCG spatial blur) runs before RR's, and the two
+// denoise twice: smears and boiling blotches. Opt-in, off by default: unset, native 4K TAA and
+// every program's translation stay exactly as they are.
+
+/// CS_TemporalResolve2_Opaque_FrameStatistics ([`RT_OPAQUE`]'s first).
+pub const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = RT_OPAQUE[0];
+/// SpatialFilter_Std ([`RT_OPAQUE`]'s second).
+pub const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = RT_OPAQUE[1];
+/// SpatialFilter ([`RT_OPAQUE`]'s third).
+pub const RT_OPAQUE_SPATIAL_FILTER: u64 = RT_OPAQUE[2];
+
+/// [`rules_for`] tag of the RR blend's capped temporal resolve.
+const RR_TEMPORAL_TAG: u64 = u64::from_le_bytes(*b"rr_tempo");
+/// [`rules_for`] tag of [`Lowering::lds_title_bounds`].
+const LDS_TITLE_BOUNDS_TAG: u64 = u64::from_le_bytes(*b"lds_titl");
+
+/// `LARP_RR_RT_BLEND`:
+/// - `0`, `raw` or `bypass`: `Some(0.0)`, the current frame alone (and the spatial filters
+///   bypassed);
+/// - a number from 0 to below 0.999 (`0.5`, `0.75`): `Some(cap)`, the history weight at most
+///   that (clamped to 0.99);
+/// - unset, empty, `off`, `1` or anything else: `None`, the title's denoiser as it is.
+pub fn parse_rr_rt_blend(value: Option<&str>) -> Option<f32> {
+    let raw = value?.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    if raw.eq_ignore_ascii_case("raw") || raw.eq_ignore_ascii_case("bypass") {
+        return Some(0.0);
+    }
+    raw.parse::<f32>().ok().filter(|c| c.is_finite() && *c < 0.999).map(|c| c.clamp(0.0, 0.99))
+}
+
+/// Whether DLSS Ray Reconstruction is on for this process, set once by the host
+/// ([`latch_rr_shader_gate`]) before the first translation.
+struct RrShaderGate(std::sync::OnceLock<bool>);
+
+impl RrShaderGate {
+    const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    fn latch(&self, active: bool) -> bool {
+        *self.0.get_or_init(|| active)
+    }
+
+    fn get(&self) -> bool {
+        self.0.get().copied().unwrap_or(false)
+    }
+}
+
+static RR_SHADER_GATE: RrShaderGate = RrShaderGate::new();
+
+/// Records, once, whether DLSS Ray Reconstruction is on (the host calls this before the first
+/// translation); the value that holds from then on comes back. Without it no translation
+/// takes `LARP_RR_RT_BLEND`.
+pub fn latch_rr_shader_gate(active: bool) -> bool {
+    RR_SHADER_GATE.latch(active)
+}
+
+/// Whether Ray Reconstruction was latched on ([`latch_rr_shader_gate`]).
+pub fn rr_shader_gate() -> bool {
+    RR_SHADER_GATE.get()
+}
+
+fn rr_rt_blend_env() -> Option<f32> {
+    static CAP: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| parse_rr_rt_blend(std::env::var("LARP_RR_RT_BLEND").ok().as_deref()))
+}
+
+/// The cap that applies: `LARP_RR_RT_BLEND`'s, only with Ray Reconstruction on.
+pub fn rr_rt_blend_for(env_cap: Option<f32>, rr_on: bool) -> Option<f32> {
+    if rr_on { env_cap } else { None }
+}
+
+fn rr_rt_blend() -> Option<f32> {
+    rr_rt_blend_for(rr_rt_blend_env(), rr_shader_gate())
+}
+
+/// The history weight cap of program `h` (`lower::rr_blend_sites`): the temporal resolve's,
+/// with `LARP_RT_OPAQUE` on.
+pub(super) fn rt_temporal_blend_cap_of(h: u64) -> Option<f32> {
+    rt_temporal_blend_cap_for(h, rr_rt_blend())
+}
+
+fn rt_temporal_blend_cap_for(h: u64, cap: Option<f32>) -> Option<f32> {
+    (h == RT_OPAQUE_TEMPORAL_RESOLVE && rt_opaque_of(h)).then_some(cap).flatten()
+}
+
+/// Whether program `h` is a spatial filter to bypass (`LARP_RR_RT_BLEND=0`). Its rewrite
+/// (the PCG blur's sample count taken as zero, larp-more-better's `bypass_rt_spatial_filter`)
+/// works on the finished DXIL in the bitcode passes, which this port does not reach yet: no
+/// translation reads it, and no cache key takes it ([`feed_rr_rt_blend`]) until one does.
+#[allow(dead_code)] // the bitcode rewrite is not ported (`bitcode/opt.rs`)
+pub(super) fn rt_spatial_filter_bypass_of(h: u64) -> bool {
+    rt_spatial_filter_bypass_for(h, rr_rt_blend())
+}
+
+fn rt_spatial_filter_bypass_for(h: u64, cap: Option<f32>) -> bool {
+    matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER)
+        && rt_opaque_of(h)
+        && cap.is_some_and(|c| c <= 0.0)
+}
+
+/// The `shader-replace/` programs the host must skip for cap `cap`, so that the native
+/// translation (which takes the cap) runs instead of a replacement made without it: the
+/// temporal resolve for any cap. (The spatial filters join it once their bypass is ported,
+/// [`rt_spatial_filter_bypass_of`]; until then their replacements are as good as their
+/// translation.)
+pub fn rr_rt_blend_excluded_hashes_for(cap: Option<f32>) -> &'static [&'static str] {
+    match cap {
+        Some(_) => &RT_OPAQUE_HEX[..1],
+        None => &[],
+    }
+}
+
+/// [`rr_rt_blend_excluded_hashes_for`] the current setting (`LARP_RR_RT_BLEND`, the RR gate).
+pub fn rr_rt_blend_excluded_hashes() -> &'static [&'static str] {
+    rr_rt_blend_excluded_hashes_for(rr_rt_blend())
+}
+
+const fn hex16(h: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        let nibble = ((h >> (60 - 4 * i)) & 0xf) as u8;
+        out[i] = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+        i += 1;
+    }
+    out
+}
+
+const fn ascii(bytes: &'static [u8; 16]) -> &'static str {
+    match core::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => panic!("hex digits are ascii"),
+    }
+}
+
+static RT_OPAQUE_HEX_BYTES: [[u8; 16]; 3] = [hex16(RT_OPAQUE[0]), hex16(RT_OPAQUE[1]), hex16(RT_OPAQUE[2])];
+static RT_OPAQUE_HEX: [&str; 3] = [
+    ascii(&RT_OPAQUE_HEX_BYTES[0]),
+    ascii(&RT_OPAQUE_HEX_BYTES[1]),
+    ascii(&RT_OPAQUE_HEX_BYTES[2]),
+];
+
+/// The RR blend's part of program `h`'s [`rules_for`]: only what its translation takes.
+fn feed_rr_rt_blend(h: u64, cap: Option<f32>, f: &mut Feed) -> bool {
+    match rt_temporal_blend_cap_for(h, cap) {
+        Some(c) => {
+            f.u64(RR_TEMPORAL_TAG);
+            f.u32(c.to_bits());
+            true
+        }
+        None => false,
+    }
 }
 
 /// A switch that is on unless its value is `0`, `off` or `false` (any case, trimmed).
@@ -1206,6 +1382,7 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
+            lds_title_bounds,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1241,8 +1418,12 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
             f.usize(from);
             f.usize(to);
         }
+        if lds_title_bounds {
+            f.u64(LDS_TITLE_BOUNDS_TAG);
+        }
         any = true;
     }
+    any |= feed_rr_rt_blend(h, rr_rt_blend(), &mut f);
     if idle_lds_reads_of(h) {
         f.u64(5);
         any = true;
@@ -1904,5 +2085,92 @@ mod shadow_classifier_tests {
         for h in [0xeae3498e6553afa8, 0x67353810417f6c19] {
             assert!(idle_lds_reads_of(h), "{h:016x}");
         }
+    }
+}
+
+/// `LARP_RR_RT_BLEND` and the ray-tile sorts' LDS bounds (larp-more-better v0.6.3,
+/// GPL-3.0-or-later).
+#[cfg(test)]
+mod wave5_tests {
+    use super::*;
+
+    #[test]
+    fn rr_rt_blend_parses_raw_caps_and_off() {
+        for off in [None, Some(""), Some("  "), Some("off"), Some("OFF"), Some("1"), Some("1.0"), Some("x"), Some("nan"), Some("inf")] {
+            assert_eq!(parse_rr_rt_blend(off), None, "{off:?}");
+        }
+        for raw in ["0", "0.0", " raw ", "Bypass", "-3"] {
+            assert_eq!(parse_rr_rt_blend(Some(raw)), Some(0.0), "{raw:?}");
+        }
+        assert_eq!(parse_rr_rt_blend(Some("0.5")), Some(0.5));
+        assert_eq!(parse_rr_rt_blend(Some("0.75")), Some(0.75));
+        assert_eq!(parse_rr_rt_blend(Some("0.995")), Some(0.99));
+    }
+
+    #[test]
+    fn rr_rt_blend_needs_ray_reconstruction_and_applies_to_the_temporal_resolve_alone() {
+        assert_eq!(rr_rt_blend_for(Some(0.5), false), None, "TAA: the title's denoiser as it is");
+        assert_eq!(rr_rt_blend_for(Some(0.5), true), Some(0.5));
+        assert_eq!(rr_rt_blend_for(None, true), None);
+        assert_eq!(RT_OPAQUE_TEMPORAL_RESOLVE, 0x7188_3e40_620a_567a);
+        assert_eq!(RT_OPAQUE_SPATIAL_FILTER_STD, 0x6338_1c32_50b2_87fa);
+        assert_eq!(RT_OPAQUE_SPATIAL_FILTER, 0xff6f_df23_ce0b_9048);
+        if rt_opaque_enabled() {
+            assert_eq!(rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.25)), Some(0.25));
+            assert!(rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER, Some(0.0)));
+            assert!(rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER_STD, Some(0.0)));
+        }
+        assert_eq!(rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, None), None);
+        for h in [RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, SORT_RAY_TILES[0], 0] {
+            assert_eq!(rt_temporal_blend_cap_for(h, Some(0.0)), None, "{h:016x}");
+        }
+        assert!(!rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER, Some(0.5)));
+        assert!(!rt_spatial_filter_bypass_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0)));
+    }
+
+    #[test]
+    fn rr_rt_blend_excludes_the_temporal_resolves_replacement_only_when_set() {
+        assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
+        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.5)), &["71883e40620a567a"]);
+        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.0)), &["71883e40620a567a"]);
+        assert_eq!(RT_OPAQUE_HEX, ["71883e40620a567a", "63381c3250b287fa", "ff6fdf23ce0b9048"]);
+    }
+
+    fn digest(h: u64, cap: Option<f32>) -> Option<[u8; 32]> {
+        let mut f = Feed(blake3::Hasher::new());
+        feed_rr_rt_blend(h, cap, &mut f).then(|| *f.0.finalize().as_bytes())
+    }
+
+    #[test]
+    fn rr_rt_blend_keys_only_the_temporal_resolve_and_each_cap_apart() {
+        for h in [RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, SORT_RAY_TILES[1], 0x8bbc_bda6_008e_aa37] {
+            for cap in [None, Some(0.0), Some(0.5)] {
+                assert_eq!(digest(h, cap), None, "{h:016x} {cap:?}");
+            }
+        }
+        assert_eq!(digest(RT_OPAQUE_TEMPORAL_RESOLVE, None), None, "unset: the key stays as it was");
+        if rt_opaque_enabled() {
+            let (raw, half) = (digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0)), digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.5)));
+            assert!(raw.is_some() && half.is_some());
+            assert_ne!(raw, half);
+        }
+    }
+
+    #[test]
+    fn the_sorts_title_bounds_join_their_lowering_rules() {
+        for h in SORT_RAY_TILES {
+            let l = lowering_of(h);
+            assert!(l.lds_title_bounds);
+            assert_ne!(l, Lowering::default(), "fed into the sorts' rules_for");
+        }
+        assert_eq!(LDS_TITLE_BOUNDS_TAG, u64::from_le_bytes(*b"lds_titl"));
+        assert_ne!(LDS_TITLE_BOUNDS_TAG, LOOPS_OPEN_TAG);
+        assert_ne!(RR_TEMPORAL_TAG, LOOPS_OPEN_TAG);
+    }
+
+    #[test]
+    fn the_rr_gate_is_off_until_latched() {
+        // (the process-wide gate is latched once by the host; tests never latch it)
+        assert!(!rr_shader_gate());
     }
 }
