@@ -1,8 +1,18 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
 //! disable it for A/B testing without rebuilding.
+//!
+//! Five Wave 4 barrier/heap optimizations are additionally gated on frame
+//! generation ([`set_fg_active`], [`fg_gated`]): `larp-more-better v0.6.3`
+//! (GPL-3.0-or-later) found `LARP_HEAP_PASS_CLAIM`, `LARP_STORE_PROVENANCE`,
+//! `LARP_DEEP_BARRIERS`, `LARP_COPY_BATCH_BARRIERS` and
+//! `LARP_HOST_OFFLOCK_PREP` cause tree / barrier flicker under frame
+//! generation and ships them default-off. Here they stay on while frame
+//! generation is off (native 4K keeps its gains) and step back while it is
+//! on, unless the user forces them with `=1` / `=0`.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
@@ -116,28 +126,107 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &'static str, lab
     })
 }
 
-/// Wave 4: shader store provenance for UAV/depth-twin tracking (default ON; `0`/`off` disables).
+/// Whether frame generation (DLSS-G / MFG, FSR FG, XeFG, Streamline FG)
+/// currently runs: set by the presenters ([`set_fg_active`]) and read by
+/// the FG-gated flags ([`fg_gated`]).
+static FG_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Frame generation turned on (`true`) or off. Cheap to call every present:
+/// only a change is logged. Call it between frames (at a present) so one
+/// list records with one setting of the gated flags. Wired by the
+/// presenters (`crate::dlssfg`, `crate::fsrfg`, `crate::xefg`) in the
+/// post-merge glue.
+#[allow(dead_code)]
+pub(crate) fn set_fg_active(on: bool) {
+    if FG_ACTIVE.swap(on, Ordering::AcqRel) != on {
+        tracing::info!(
+            fg_active = on,
+            "perf: frame generation {}; FG-gated barrier/heap flags {} unless forced \
+             (LARP_HEAP_PASS_CLAIM, LARP_STORE_PROVENANCE, LARP_DEEP_BARRIERS, \
+             LARP_COPY_BATCH_BARRIERS, LARP_HOST_OFFLOCK_PREP)",
+            if on { "on" } else { "off" },
+            if on { "step back" } else { "return" },
+        );
+    }
+}
+
+/// Whether frame generation currently runs ([`set_fg_active`]).
+#[inline]
+pub(crate) fn fg_active() -> bool {
+    FG_ACTIVE.load(Ordering::Acquire)
+}
+
+/// What the user said about an FG-gated flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Explicit {
+    /// `1` / `on` / `true` / `yes`: always on, frame generation or not.
+    On,
+    /// `0` / `off` / `false` / `no`: always off.
+    Off,
+    /// Unset, empty or any other word: on without frame generation, off with it.
+    Auto,
+}
+
+fn explicit(value: Option<&str>) -> Explicit {
+    match value.map(str::trim) {
+        Some(v) if ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)) => Explicit::On,
+        Some(v) if ["0", "off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)) => Explicit::Off,
+        _ => Explicit::Auto,
+    }
+}
+
+/// Whether `var` is explicitly forced on (`1` / `on` / `true` / `yes`).
+/// Reads the environment each call: for cold paths.
+#[allow(dead_code)]
+pub(crate) fn explicit_on(var: &str) -> bool {
+    explicit(std::env::var(var).ok().as_deref()) == Explicit::On
+}
+
+/// An FG-gated flag's value for `choice` with frame generation `fg` on or off.
+#[inline]
+fn resolve(choice: Explicit, fg: bool) -> bool {
+    match choice {
+        Explicit::On => true,
+        Explicit::Off => false,
+        Explicit::Auto => !fg,
+    }
+}
+
+/// An FG-gated optimization flag: the user's choice is read once
+/// ([`Explicit`]), frame generation each call ([`fg_active`]).
+#[inline]
+pub(crate) fn fg_gated(cell: &OnceLock<Explicit>, var: &'static str, label: &str) -> bool {
+    let choice = *cell.get_or_init(|| {
+        let choice = explicit(std::env::var(var).ok().as_deref());
+        tracing::info!(?choice, "perf: {label} ({var}, FG-gated: on unless frame generation runs)");
+        choice
+    });
+    resolve(choice, fg_active())
+}
+
+/// Wave 4: shader store provenance for UAV/depth-twin tracking (FG-gated: default ON
+/// without frame generation, OFF with it; `0`/`1` force, [`fg_gated`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn store_provenance() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    fg_gated(&CHOICE, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
 }
 
-/// Wave 4: narrowed Enhanced Barriers sync/access scopes (default ON; `0`/`off` disables).
+/// Wave 4: narrowed Enhanced Barriers sync/access scopes (FG-gated, [`fg_gated`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn deep_barriers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, "LARP_DEEP_BARRIERS", "narrowed Enhanced Barriers sync/access scopes")
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    fg_gated(&CHOICE, "LARP_DEEP_BARRIERS", "narrowed Enhanced Barriers sync/access scopes")
 }
 
-/// Wave 4: collapsed copy-after batch barriers (default ON; `0`/`off` disables).
+/// Wave 4: collapsed copy-after batch barriers (FG-gated, [`fg_gated`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn copy_batch_barriers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, "LARP_COPY_BATCH_BARRIERS", "collapsed copy-after batch barriers")
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    fg_gated(&CHOICE, "LARP_COPY_BATCH_BARRIERS", "collapsed copy-after batch barriers")
 }
 
 /// Wave 4: batch graphics prelude lists into ExecuteCommandLists (default ON; `0`/`off` disables).
@@ -148,12 +237,12 @@ pub(crate) fn wddm_batch() -> bool {
     env_bool_default_on(&ON, "LARP_WDDM_BATCH", "batch graphics prelude lists into ExecuteCommandLists")
 }
 
-/// Wave 4: immutable submission planning before the host lock (default ON; `0`/`off` disables).
+/// Wave 4: immutable submission planning before the host lock (FG-gated, [`fg_gated`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn host_offlock_prep() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, "LARP_HOST_OFFLOCK_PREP", "immutable submission planning before host lock")
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    fg_gated(&CHOICE, "LARP_HOST_OFFLOCK_PREP", "immutable submission planning before host lock")
 }
 
 /// Wave 4: GPU ordering for queue fence waits (opt-in default OFF; `1`/`on` enables).
@@ -204,18 +293,58 @@ pub(crate) fn rt_fast_read() -> bool {
     env_bool_default_on(&ON, "LARP_RT_FAST_READ", "VEH-protected in-place reads for RT build descriptors")
 }
 
-/// Wave 4: atomic heap-pass frame claim before HEAP_PICKS lock (default ON; `0`/`off` disables).
+/// Wave 4: atomic heap-pass frame claim before HEAP_PICKS lock (FG-gated, [`fg_gated`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn heap_pass_claim() -> bool {
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    fg_gated(&CHOICE, "LARP_HEAP_PASS_CLAIM", "atomic heap-pass frame claim")
+}
+
+/// Spin-poll the memory value a queue stands at for up to 250 us before
+/// falling back to short high-resolution naps (`crate::queue`
+/// `watch_values`, `LARP_FAST_VALUE_WATCH`, default OFF). Ported from
+/// `larp-more-better v0.6.3` (GPL-3.0-or-later).
+#[inline]
+pub(crate) fn fast_value_watch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, "LARP_HEAP_PASS_CLAIM", "atomic heap-pass frame claim")
+    env_bool_default_off(
+        &ON,
+        "LARP_FAST_VALUE_WATCH",
+        "spin-poll the memory value a queue stands at before sleeping",
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{Explicit, explicit, flag_on, resolve};
     use std::ffi::OsStr;
+
+    #[test]
+    fn fg_gate_keeps_flags_on_without_fg_and_steps_back_with_it() {
+        for unset in [None, Some(""), Some("  "), Some("auto"), Some("garbage")] {
+            assert_eq!(explicit(unset), Explicit::Auto, "{unset:?}");
+        }
+        assert!(resolve(Explicit::Auto, false), "native 4K without FG keeps the optimization");
+        assert!(!resolve(Explicit::Auto, true), "FG steps the optimization back");
+    }
+
+    #[test]
+    fn fg_gate_explicit_choices_win_over_fg() {
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert_eq!(explicit(Some(on)), Explicit::On, "{on:?}");
+        }
+        for off in ["0", "0 ", "off", "Off", "false", "no"] {
+            assert_eq!(explicit(Some(off)), Explicit::Off, "{off:?}");
+        }
+        for fg in [false, true] {
+            assert!(resolve(Explicit::On, fg));
+            assert!(!resolve(Explicit::Off, fg));
+        }
+    }
+
+    // `set_fg_active` is not exercised here: FG_ACTIVE is process-global and
+    // other modules' tests read the gated flags concurrently.
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {

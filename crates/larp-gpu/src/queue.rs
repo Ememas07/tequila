@@ -147,37 +147,148 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 /// the gate's wait. With the store after the last look, no frame followed
 /// (five runs, the first frame of the world at a cap of
 /// 60).
+///
+/// `LARP_FAST_VALUE_WATCH=1` (`crate::perf_flags::fast_value_watch`, default
+/// off; ported from `larp-more-better v0.6.3`, GPL-3.0-or-later): while a
+/// queue stands, the memory is spin-polled for [`SPIN_BUDGET`] and then read
+/// every [`VALUE_WATCH`] on a high-resolution timer (`crate::frame`
+/// `sleep_coarse`) rather than `Sleep`, whose 100 us is a whole system tick
+/// (0.5-1 ms+) of cross-queue latency per met value.
 fn watch_values() {
     crate::host::frame_thread();
+    let fast = crate::perf_flags::fast_value_watch();
     loop {
-        {
-            let mut stands = lock(&STANDS_AT_VALUE.0);
-            while !*stands {
-                let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
-                stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
-            }
+        wait_to_stand();
+        if fast {
+            VALUE_WATCH_WAKES.fetch_add(1, Ordering::Relaxed);
+            let watched = watch_stand(
+                value_met_now,
+                || STANDING.load(Ordering::Acquire),
+                value_met_hit,
+                SPIN_BUDGET,
+                VALUE_WATCH,
+                crate::frame::sleep_coarse,
+            );
+            SPIN_HITS.fetch_add(watched.spin_hits, Ordering::Relaxed);
+            SLEEP_HITS.fetch_add(watched.sleep_hits, Ordering::Relaxed);
+            WAIT_US.fetch_add(watched.wait_us, Ordering::Relaxed);
+            continue;
         }
         std::thread::sleep(VALUE_WATCH);
-        // Without a wait for a lock a looker holds: it looks itself.
-        let met = WAITING.try_lock().is_ok_and(|waiting| {
-            waiting.iter().any(|&q| {
-                // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
-                let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
-            })
-        });
-        if met {
-            static SEEN: AtomicU64 = AtomicU64::new(0);
-            let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen <= 4 || seen.is_power_of_two() {
-                tracing::debug!(
-                    times = seen,
-                    "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
-                );
-            }
-            release_held(false, Releaser::Watcher);
+        if value_met_now() {
+            value_met_hit();
         }
     }
+}
+
+/// Blocks the watcher until a queue stands at an unmet memory value.
+fn wait_to_stand() {
+    let mut stands = lock(&STANDS_AT_VALUE.0);
+    while !*stands {
+        let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
+        stands = STANDS_AT_VALUE.1.wait(stands).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Whether the memory value a waiting queue stands at is met now.
+fn value_met_now() -> bool {
+    // Without a wait for a lock a looker holds: it looks itself.
+    WAITING.try_lock().is_ok_and(|waiting| {
+        waiting.iter().any(|&q| {
+            // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
+            let held = unsafe { &(*(q as *const Queue)).held };
+            held.try_lock().is_ok_and(|held| matches!(held.front(), Some(Held::Value(wait)) if wait.met()))
+        })
+    })
+}
+
+/// A met value no call stood behind: the queues are looked at.
+fn value_met_hit() {
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let seen = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if seen <= 4 || seen.is_power_of_two() {
+        tracing::debug!(
+            times = seen,
+            "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
+        );
+    }
+    release_held(false, Releaser::Watcher);
+}
+
+/// Mirror of [`STANDS_AT_VALUE`] the fast watch reads without its lock.
+static STANDING: AtomicBool = AtomicBool::new(false);
+static VALUE_WATCH_WAKES: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static SLEEP_HITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// How long the fast watch spins before it naps ([`watch_stand`]).
+const SPIN_BUDGET: std::time::Duration = std::time::Duration::from_micros(250);
+const SPINS_PER_LOOK: u32 = 32;
+
+/// For the frame-rate line: the fast value watch's wakes, values met while
+/// spinning and after a nap, and microseconds to a hit; zeroed.
+#[allow(dead_code)]
+pub(crate) fn value_watch_counts() -> [u64; 4] {
+    [&VALUE_WATCH_WAKES, &SPIN_HITS, &SLEEP_HITS, &WAIT_US].map(|count| count.swap(0, Ordering::Relaxed))
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Watched {
+    spin_hits: u64,
+    sleep_hits: u64,
+    wait_us: u64,
+}
+
+/// While `standing`: spin-polls `met` for `spin`, then polls it after each
+/// `nap` (slept by `sleep`); each time it is met calls `hit` and then naps
+/// once, so a value that stays met (the queue not yet released) is not
+/// hammered.
+fn watch_stand(
+    mut met: impl FnMut() -> bool,
+    standing: impl Fn() -> bool,
+    mut hit: impl FnMut(),
+    spin: std::time::Duration,
+    nap: std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Watched {
+    let mut watched = Watched::default();
+    let began = std::time::Instant::now();
+    let mut waiting_since = began;
+    let mut slept = false;
+    let mut just_hit = false;
+    while standing() {
+        if met() {
+            if just_hit {
+                sleep(nap);
+                slept = true;
+                just_hit = false;
+                continue;
+            }
+            if slept {
+                watched.sleep_hits += 1;
+            } else {
+                watched.spin_hits += 1;
+            }
+            watched.wait_us += u64::try_from(waiting_since.elapsed().as_micros()).unwrap_or(u64::MAX);
+            hit();
+            just_hit = true;
+            continue;
+        }
+        if just_hit {
+            waiting_since = std::time::Instant::now();
+            just_hit = false;
+        }
+        if began.elapsed() < spin {
+            for _ in 0..SPINS_PER_LOOK {
+                std::hint::spin_loop();
+            }
+        } else {
+            sleep(nap);
+            slept = true;
+        }
+    }
+    watched
 }
 
 /// Says whether a queue stands at an unmet wait for a memory value
@@ -188,6 +299,7 @@ fn stands_at_value(stands: bool) {
         return;
     }
     *now = stands;
+    STANDING.store(stands, Ordering::Release);
     drop(now);
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
@@ -1345,6 +1457,75 @@ static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn watch_until_hit(
+        flips_after: std::time::Duration,
+        nap: std::time::Duration,
+    ) -> (Watched, std::time::Duration, u32) {
+        let start = std::time::Instant::now();
+        let hits = std::cell::Cell::new(0u32);
+        let watched = watch_stand(
+            || start.elapsed() >= flips_after,
+            || hits.get() == 0,
+            || hits.set(hits.get() + 1),
+            SPIN_BUDGET,
+            nap,
+            std::thread::sleep,
+        );
+        (watched, start.elapsed(), hits.get())
+    }
+
+    #[test]
+    fn fast_value_watch_sees_a_value_stored_within_the_spin_budget_without_sleeping() {
+        let (watched, took, hits) =
+            watch_until_hit(std::time::Duration::from_micros(30), std::time::Duration::from_millis(50));
+        assert_eq!(hits, 1);
+        assert!(took < std::time::Duration::from_millis(5), "took {took:?}");
+        assert!(watched.spin_hits >= 1, "{watched:?}");
+        assert_eq!(watched.sleep_hits, 0, "{watched:?}");
+        assert!((20..5000).contains(&watched.wait_us), "{watched:?}");
+    }
+
+    #[test]
+    fn fast_value_watch_falls_back_to_sleeping_once_the_spin_budget_is_spent() {
+        let (watched, took, hits) = watch_until_hit(std::time::Duration::from_millis(3), VALUE_WATCH);
+        assert_eq!(hits, 1);
+        assert!(took >= std::time::Duration::from_millis(3), "took {took:?}");
+        assert_eq!(watched.spin_hits, 0, "{watched:?}");
+        assert_eq!(watched.sleep_hits, 1, "{watched:?}");
+        assert!(watched.wait_us >= 2900, "{watched:?}");
+    }
+
+    #[test]
+    fn fast_value_watch_naps_between_looks_that_stay_met() {
+        let nap = std::time::Duration::from_millis(5);
+        let start = std::time::Instant::now();
+        let hits = std::cell::Cell::new(0u32);
+        let watched =
+            watch_stand(|| true, || hits.get() < 3, || hits.set(hits.get() + 1), SPIN_BUDGET, nap, std::thread::sleep);
+        let took = start.elapsed();
+        assert_eq!(hits.get(), 3);
+        assert!(took >= nap * 2, "took {took:?}");
+        assert_eq!(watched.spin_hits + watched.sleep_hits, 3, "{watched:?}");
+    }
+
+    #[test]
+    fn fast_value_watch_stops_when_no_queue_stands() {
+        let looks = std::cell::Cell::new(0u32);
+        let watched = watch_stand(
+            || {
+                looks.set(looks.get() + 1);
+                false
+            },
+            || looks.get() < 10,
+            || unreachable!(),
+            SPIN_BUDGET,
+            VALUE_WATCH,
+            std::thread::sleep,
+        );
+        assert_eq!(looks.get(), 10);
+        assert_eq!(watched, Watched::default());
+    }
 
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining
