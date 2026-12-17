@@ -41,9 +41,8 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
+ByteAddressBuffer open_cbv(uint w, out uint base_off)
 {
-    uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : 0u;
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
@@ -64,7 +63,8 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 uint raw_off(uint base_off, uint off)
 {
     uint sum = base_off + off;
-    return min((sum < base_off) ? off : sum, RAW_MAX_OFFSET);
+    // A wrapped sum is smaller than either addend.
+    return min(max(off, sum), RAW_MAX_OFFSET);
 }
 
 struct PSInput
@@ -93,9 +93,17 @@ float4 main(PSInput input) : SV_Target0
         return float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
-    // Open DoF constant buffer (table B + 0xc0).
+    // Adjacent DoF and bokeh CBVs occupy one pair of table words.
+    uint cbAddress = tabB + 192u;
+    uint2 cbWords = t_tables.Load2((cbAddress >> 5u) << 2u);
+    [branch]
+    if (cbAddress > 0xffffffdfu)
+    {
+        // Preserve the original wrapped second lookup at the address limit.
+        cbWords.y = table_word(tabB, 224u);
+    }
     uint cb1Base;
-    ByteAddressBuffer cb1 = open_cbv(tabB, 192u, cb1Base);
+    ByteAddressBuffer cb1 = open_cbv(cbWords.x, cb1Base);
 
     float alpha;
     float3 dofParams = float3(0.0f, 0.0f, 0.0f);
@@ -139,22 +147,7 @@ float4 main(PSInput input) : SV_Target0
 
         float coc = 0.0f;
         [branch]
-        if (dofMode != 0u)
-        {
-            float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
-            if (linDepth < ranges.y)
-            {
-                float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
-                float s = mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
-                coc = artisticScale.x * s;
-            }
-            else if (linDepth > ranges.z)
-            {
-                float t = saturate((linDepth - ranges.z) * rcp(ranges.w - ranges.z));
-                coc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
-            }
-        }
-        else
+        if (dofMode == 0u)
         {
             // Load sensorScale (0xa8) and cb_b4 (0xb4) in a single Load4 at +168.
             float4 cb_lens = asfloat(cb1.Load4(min(cb1Base + 168u, RAW_MAX_OFFSET)));
@@ -174,23 +167,25 @@ float4 main(PSInput input) : SV_Target0
                 float cocNorm = clamp(lensGain * ratio, -1.0f, 1.0f);
                 coc = cb_b4 * (0.5f * (cb_dc * cocNorm));
             }
+        }
 
-            [branch]
-            if (!(artisticScale.x <= 0.0f && artisticScale.y <= 0.0f))
+        // Both modes use the same artistic curve. Only physical mode
+        // combines it with the lens result, and can skip a disabled curve.
+        [branch]
+        if (dofMode != 0u || !(artisticScale.x <= 0.0f && artisticScale.y <= 0.0f))
+        {
+            float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET)));
+            if (linDepth < ranges.y)
             {
-                float4 ranges = asfloat(cb1.Load4(min(cb1Base + 80u, RAW_MAX_OFFSET))); // 0x50
-                if (linDepth < ranges.y)
-                {
-                    float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
-                    float nearCoc = artisticScale.x * mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
-                    coc = min(coc, nearCoc);
-                }
-                else if (linDepth > ranges.z)
-                {
-                    float t = saturate((linDepth - ranges.z) * rcp(ranges.w - ranges.z));
-                    float farCoc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
-                    coc = max(coc, farCoc);
-                }
+                float t = saturate((linDepth - ranges.x) * rcp(ranges.y - ranges.x));
+                float nearCoc = artisticScale.x * mad(t * t, mad(-2.0f, t, 3.0f), -1.0f);
+                coc = dofMode != 0u ? nearCoc : min(coc, nearCoc);
+            }
+            else if (linDepth > ranges.z)
+            {
+                float t = saturate((linDepth - ranges.z) * rcp(ranges.w - ranges.z));
+                float farCoc = (artisticScale.y * (t * t)) * mad(-2.0f, t, 3.0f);
+                coc = dofMode != 0u ? farCoc : max(coc, farCoc);
             }
         }
 
@@ -209,11 +204,10 @@ float4 main(PSInput input) : SV_Target0
 
     // Open CBV2 (table B + 0xe0): bokeh dimensions (and jitter params when active).
     uint cb2Base;
-    ByteAddressBuffer cb2 = open_cbv(tabB, 224u, cb2Base);
-    float4 bokehSizeInfo = asfloat(cb2.Load4(min(cb2Base, RAW_MAX_OFFSET))); // .xy = invSize, .zw = size
+    ByteAddressBuffer cb2 = open_cbv(cbWords.y, cb2Base);
 
     // Win 1D: Check uniform jitterScale == 0 before computing maxCoc or touching dofBuf/blue-noise.
-    float jitterScale = asfloat(cb1.Load(min(cb1Base + 252u, RAW_MAX_OFFSET))); // 0xfc
+    float jitterScale = asfloat(WaveReadLaneFirst(cb1.Load(min(cb1Base + 252u, RAW_MAX_OFFSET)))); // 0xfc
     float2 sampleUV = uv;
     [branch]
     if (jitterScale != 0.0f)
@@ -273,6 +267,7 @@ float4 main(PSInput input) : SV_Target0
     }
 
     // 4-tap bilinear B-spline bicubic reconstruction of half-res bokeh texture (table B + 0x40).
+    float4 bokehSizeInfo = asfloat(cb2.Load4(min(cb2Base, RAW_MAX_OFFSET)));
     const float2 invBokehSize = bokehSizeInfo.xy;
     const float2 bokehSize    = bokehSizeInfo.zw;
 

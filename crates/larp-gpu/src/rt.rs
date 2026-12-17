@@ -4979,7 +4979,7 @@ struct PublishedInto<'a> {
     writes: &'a mut Vec<(usize, Arc<Range>)>,
     scratch_len: &'a mut u64,
     build_memory: &'a mut Vec<BuildMemory>,
-    build_resources: &'a mut Vec<ID3D12Resource>,
+    build_resources: Option<&'a mut Vec<ID3D12Resource>>,
     slots: &'a mut u32,
     recording: &'a mut Recordings,
     descs: &'a mut Vec<(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeSlot>)>,
@@ -5039,7 +5039,9 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
                 }
             };
             into.build_memory.push(BuildMemory { scratch, need: b.need, size: b.structure.size });
-            collect_build_resource(into.build_resources, &b.structure.resource);
+            if let Some(resources) = into.build_resources.as_deref_mut() {
+                collect_build_resource(resources, &b.structure.resource);
+            }
             // Its compacted size's qword.
             let slot = b.post.map(|p| {
                 *into.slots += 1;
@@ -5210,8 +5212,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
-    // The distinct destination resources of `descs`, for scoped UAV barriers
-    // around the builds (several builds may share one block resource).
+    // With one global barrier per dependency boundary, skip COM clones and
+    // destination deduplication under the structure map's write lock.
+    let coalesce = coalesce_build_barriers();
     let mut build_resources: Vec<ID3D12Resource> = Vec::new();
     let mut build_memory = Vec::new();
     let mut scratch_len = 0u64;
@@ -5242,7 +5245,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             writes: &mut writes,
             scratch_len: &mut scratch_len,
             build_memory: &mut build_memory,
-            build_resources: &mut build_resources,
+            build_resources: (!coalesce).then_some(&mut build_resources),
             slots: &mut slots,
             recording: &mut recording,
             descs: &mut descs,
@@ -5482,7 +5485,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let builds = descs.iter().zip(&mut build_memory).map(|((desc, k, _), memory)| {
             (jobs[*k].top, desc.DestAccelerationStructureData, memory)
         });
-        parallel_scratch(builds, |bytes| {
+        parallel_scratch(builds, coalesce, |bytes| {
             pooled_scratch(&SCRATCH_POOL, bytes, |size| {
                 buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch")
             })
@@ -5538,23 +5541,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
         written.push(table.out.clone());
     }
-    if !written.is_empty() {
-        let barriers: Vec<_> = written
-            .iter()
-            .map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
-            .collect();
+    // Keep the UAV -> SRV transitions. The post-build query buffer is
+    // independent and can join the same ResourceBarrier call.
+    let mut before = smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 4]>::new();
+    for w in &written {
+        before.push(transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        l.keep(w);
+    }
+    if !coalesce && !before.is_empty() {
         // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
-        }
+        unsafe { l.list.ResourceBarrier(&before) };
+        before.clear();
     }
     // SAFETY: a live buffer.
     let scratch = private_scratch.as_ref().or(parallel.as_deref());
     let base = scratch.map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
-    let mut before = Vec::new();
     if !passes {
         // Unknown title inputs, prior traversals, scratch and position-pool reads.
         before.push(uav_barrier());
@@ -5587,8 +5590,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
-        let title_scratch = build_memory.iter().any(|memory| matches!(memory.scratch, BuildScratch::TitleAddress(_)));
-        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        let title_scratch = !coalesce && build_memory.iter().any(|m| matches!(m.scratch, BuildScratch::TitleAddress(_)));
+        // Most title batches advance through separate result and scratch
+        // arenas. Prove that case in one pass without building two trees.
+        let ranges = descs.iter().zip(&build_memory).map(|((d, k, _), m)| {
+            (jobs[*k].top, d.DestAccelerationStructureData, m)
+        });
+        let independent = coalesce && descs.len() > 1 && ordered_blas(ranges, base);
+        let mut batch = (descs.len() > 1 && !independent).then(BuildBatch::default);
         for ((desc, k, slot), memory) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = memory.scratch.address(base);
             if batch.as_mut().is_some_and(|batch| {
@@ -5600,7 +5609,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     memory.need,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch, title_scratch));
+                // A TLAS may read any BLAS. Order the entire preceding
+                // segment once, including scratch reused by the next one.
+                if coalesce {
+                    l4.ResourceBarrier(&[uav_barrier()]);
+                } else {
+                    l4.ResourceBarrier(&build_barriers(&build_resources, scratch, title_scratch));
+                }
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
@@ -5610,7 +5625,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
-        let mut after = vec![uav_barrier()];
+        let mut after = smallvec::SmallVec::<[D3D12_RESOURCE_BARRIER; 2]>::new();
+        after.push(uav_barrier());
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
@@ -5693,11 +5709,37 @@ fn parallel_builds() -> bool {
     *ENABLED.get_or_init(|| crate::renderopt::enabled_by_default("LARP_RT_PARALLEL"))
 }
 
+fn coalesce_build_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_RT_BARRIER_COALESCE"))
+}
+
 fn ordered_disjoint(memory: &[BuildMemory]) -> bool {
     memory.windows(2).all(|pair| match (pair[0].scratch, pair[1].scratch) {
         (BuildScratch::TitleAddress(a), BuildScratch::TitleAddress(b)) => a.saturating_add(pair[0].need.max(1)) <= b,
         _ => false,
     })
+}
+
+/// Sufficient proof only. Unordered or interleaved ranges, any TLAS and
+/// address overflow go through the full dependency tracker. Use actual
+/// post-redirection GPU addresses, including slab destinations.
+fn ordered_blas<'a>(builds: impl Iterator<Item = (bool, u64, &'a BuildMemory)>, base: u64) -> bool {
+    let (mut first_result, mut first_scratch) = (u64::MAX, u64::MAX);
+    let (mut result_end, mut scratch_end) = (0, 0);
+    for (top, dest, memory) in builds {
+        let scratch = memory.scratch.address(base);
+        if top || dest < result_end || scratch < scratch_end {
+            return false;
+        }
+        first_result = first_result.min(dest);
+        first_scratch = first_scratch.min(scratch);
+        let Some(end) = dest.checked_add(memory.size.max(1)) else { return false };
+        result_end = end;
+        let Some(end) = scratch.checked_add(memory.need.max(1)) else { return false };
+        scratch_end = end;
+    }
+    result_end <= first_scratch || scratch_end <= first_result
 }
 
 const PARALLEL_SCRATCH_LIMIT: u64 = 16 << 20;
@@ -5747,14 +5789,16 @@ fn pooled_scratch<T>(pool: &ScratchPool<T>, bytes: u64, make: impl FnOnce(u64) -
 
 fn parallel_scratch<'a, T>(
     builds: impl Iterator<Item = (bool, u64, &'a mut BuildMemory)>,
+    reuse_after_barrier: bool,
     allocate: impl FnOnce(u64) -> Option<T>,
 ) -> Option<T> {
     let mut batch = BuildBatch::default();
     let mut bytes = 0;
+    let mut peak = 0;
     let mut redirects = Vec::new();
     for (top, dest, memory) in builds {
         let BuildScratch::TitleAddress(title) = memory.scratch else { return None };
-        batch.push_with(top, dest, memory.size, title, memory.need, || {
+        let barrier = batch.push_with(top, dest, memory.size, title, memory.need, || {
             if memory.need.max(1) > PARALLEL_SCRATCH_LIMIT - bytes {
                 return false;
             }
@@ -5762,13 +5806,21 @@ fn parallel_scratch<'a, T>(
             bytes += memory.need.max(1).next_multiple_of(256);
             true
         });
+        // Redirected ranges belong to a separate layer resource. At a
+        // dependency (including scratch exhaustion) this build stays on
+        // title scratch. Recording rechecks the real addresses and orders
+        // that boundary before any later BLAS reuses the layer offsets.
+        peak = peak.max(bytes);
+        if reuse_after_barrier && barrier {
+            bytes = 0;
+        }
     }
-    if bytes == 0 {
+    if peak == 0 {
         return None;
     }
     // Commit offsets only after allocation. Recording checks the actual GPU
     // addresses again, so allocation failure keeps the original barriers.
-    let buffer = allocate(bytes)?;
+    let buffer = allocate(peak)?;
     REDIRECTED_BUILDS.fetch_add(redirects.len() as u64, Ordering::Relaxed);
     for (scratch, offset) in redirects {
         *scratch = BuildScratch::LayerOffset(offset);
@@ -5994,8 +6046,8 @@ mod build_batch_tests {
     use super::BuildScratch::{LayerOffset, TitleAddress};
     use super::{
         BuildBatch, BuildMemory, InstanceBatch, InstanceWait, LastDecode, PARALLEL_SCRATCH_LIMIT,
-        changed_position_views, instance_table, ordered_disjoint, ordered_scratch_addresses, parallel_scratch,
-        scratch_range,
+        changed_position_views, instance_table, ordered_blas, ordered_disjoint, ordered_scratch_addresses,
+        parallel_scratch, scratch_range,
     };
     use std::sync::Arc;
 
@@ -6051,7 +6103,7 @@ mod build_batch_tests {
         builds.reverse();
         assert!(!ordered_disjoint(&builds));
         let plan = builds.iter_mut().enumerate().map(|(i, m)| (false, 256 * i as u64, m));
-        assert_eq!(parallel_scratch(plan, |_| panic!("unexpected allocation")), None::<u64>);
+        assert_eq!(parallel_scratch(plan, false, |_| panic!("unexpected allocation")), None::<u64>);
     }
 
     #[test]
@@ -6065,7 +6117,7 @@ mod build_batch_tests {
             (true, 0x1400, build(256)),
         ];
         let plan = builds.iter_mut().map(|(top, dest, memory)| (*top, *dest, memory));
-        assert_eq!(parallel_scratch(plan, Some), Some(768));
+        assert_eq!(parallel_scratch(plan, false, Some), Some(768));
         let mut batch = BuildBatch::default();
         let barriers = builds.map(|(top, dest, memory)| {
             let scratch = memory.scratch.address(0x10000);
@@ -6078,11 +6130,49 @@ mod build_batch_tests {
     fn parallel_scratch_preserves_title_addresses_on_failure_or_exhaustion() {
         let mut builds = [build(256), build(PARALLEL_SCRATCH_LIMIT), build(0), build(u64::MAX)];
         let plan = builds.iter_mut().enumerate().map(|(i, m)| (false, 256 * i as u64, m));
-        assert_eq!(parallel_scratch(plan, |_| None::<u64>), None);
+        assert_eq!(parallel_scratch(plan, false, |_| None::<u64>), None);
         assert!(builds.iter().all(|m| m.scratch == TitleAddress(0x8000)));
         let plan = builds.iter_mut().enumerate().map(|(i, m)| (false, 256 * i as u64, m));
-        assert_eq!(parallel_scratch(plan, Some), Some(PARALLEL_SCRATCH_LIMIT));
+        assert_eq!(parallel_scratch(plan, false, Some), Some(PARALLEL_SCRATCH_LIMIT));
         assert_eq!(builds.map(|m| m.scratch), [TitleAddress(0x8000), LayerOffset(0), TitleAddress(0x8000), TitleAddress(0x8000)]);
+    }
+
+    #[test]
+    fn ordered_blas_require_separate_arenas_and_disjoint_actual_ranges() {
+        let first = build(256);
+        let second = BuildMemory { scratch: LayerOffset(0), ..build(256) };
+        let ordered = |top, dest, base| {
+            ordered_blas([(false, 0x1000, &first), (top, dest, &second)].into_iter(), base)
+        };
+        assert!(ordered(false, 0x1100, 0x8100));
+        assert!(!ordered(true, 0x1100, 0x8100));
+        assert!(!ordered(false, 0x10ff, 0x8100));
+        assert!(!ordered(false, 0x1100, 0x80ff));
+        assert!(!ordered(false, 0x8000, 0x8100));
+        assert!(!ordered(false, 0x1100, u64::MAX));
+    }
+
+    #[test]
+    fn independent_blas_share_one_barrier_before_tlas_even_after_scratch_reuse() {
+        // Two full segments sharing title scratch. Only a repeated result
+        // separates them. The second segment can reuse the entire redirect.
+        for reuse in [false, true] {
+            let mut builds = [
+                (false, 0x1000, build(256)),
+                (false, 0x1100, build(PARALLEL_SCRATCH_LIMIT)),
+                (false, 0x1000, build(256)),
+                (false, 0x1200, build(PARALLEL_SCRATCH_LIMIT)),
+                (true, 0x1300, build(256)),
+            ];
+            let plan = builds.iter_mut().map(|(top, dest, memory)| (*top, *dest, memory));
+            assert_eq!(parallel_scratch(plan, reuse, Some), Some(PARALLEL_SCRATCH_LIMIT));
+            assert_eq!(builds[3].2.scratch, if reuse { LayerOffset(0) } else { TitleAddress(0x8000) });
+            let mut batch = BuildBatch::default();
+            let barriers = builds.map(|(top, dest, m)| {
+                batch.push(top, dest, m.size, m.scratch.address(0x2000000), m.need)
+            });
+            assert_eq!(barriers, [false, false, true, !reuse, true]);
+        }
     }
 
     #[test]
@@ -8918,7 +9008,7 @@ mod cpu_overhaul_tests {
             writes: &mut writes,
             scratch_len: &mut scratch_len,
             build_memory: &mut build_memory,
-            build_resources: &mut build_resources,
+            build_resources: Some(&mut build_resources),
             slots: &mut slots,
             recording: &mut recording,
             descs: &mut descs,
