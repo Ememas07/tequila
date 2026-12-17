@@ -72,6 +72,11 @@ pub(super) struct Stats {
     /// so `barriers - dropped` is what the program waits at.
     pub(super) barriers: u32,
     pub(super) dropped: u32,
+    /// Lane reads of values the same in every lane of the console wave, given as each lane's
+    /// own copy with no meeting ([`Lower::exchange_ir_uniform`]).
+    pub(super) uniform_reads: u32,
+    /// Lane reads served from LDS snapshots (`lower::with_snapshot_lane_reads`).
+    pub(super) snapshot_reads: u32,
 }
 
 #[cfg(test)]
@@ -854,6 +859,192 @@ impl Lower<'_> {
     }
 }
 
+/// What a console wave64 program run as two host waves keeps per host wave, which the
+/// uniformity proof ([`console_wave_uniform`]) must never take as shared by the console wave.
+pub(super) struct PerHalf<'a> {
+    /// A waterfall loop's first-lane reads: each lane's own value.
+    pub(super) waterfall: &'a [Value],
+    /// The VGPRs of loops over a wave OR's own bits, alike per host wave only (`own_bits`).
+    pub(super) own_alike: &'a HashSet<Value>,
+    /// The wave ORs each host wave takes over its own lanes (`own_bits`).
+    pub(super) own_totals: &'a HashSet<Value>,
+    /// The machine offsets each host wave runs on its own (`by_hash` `local_wave_body`).
+    pub(super) local_body: Option<(usize, usize)>,
+}
+
+/// The IR values every lane (0..63) of a console wave holds alike, as the translation of a
+/// console wave64 program into two host waves of 32 that exchange gives them (ported from
+/// larp-more-better v0.6.3's `console_wave_uniform`, GPL-3.0-or-later, and narrowed): a lane read
+/// (`v_readlane_b32`) of one needs no meeting of the halves, each lane's own copy is the value.
+///
+/// A least fixed point, so only what a rule proves stands. Only blocks every lane runs (`all`)
+/// make such values, and only by instructions with no lane guard: every lane of the console
+/// wave then wrote the value (none kept an older one outside EXEC), in the same round of any
+/// loop around it (a loop lanes leave at different rounds is no block every lane runs). Rules:
+/// - the program's scalar inputs (not EXEC, not a lane mask): the console wave's own;
+/// - a scalar operation or scalar memory load reading only such values (not EXEC, a lane mask,
+///   SCC of a mask, the clock or a hardware register): both halves compute it alike, as the
+///   translation already relies on for every scalar branch;
+/// - a plain vector operation (no DPP, SDWA, lane or mask operand, no EXEC-, VCCZ- or
+///   EXECZ-dependent source) reading only such values, its accumulator too;
+/// - a first-lane or lane read (both halves are given the console lane's value), except a
+///   waterfall loop's, one of a loop over own bits, and any in a body the halves run apart;
+/// - a join in such a block whose ways in all come from such blocks, of such values.
+///
+/// Never: a value of a whole-wave section (`wave::sections`: reductions may be taken per host
+/// wave), a memory load other than a scalar one (another lane, or the other half, may write the
+/// place between the halves' loads), anything in a body the halves run on their own.
+pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], per_half: &PerHalf) -> HashSet<Value> {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let in_all = |b: usize| all.get(b).copied().unwrap_or(false);
+    let n = p.blocks.len().min(st.guards.len());
+    let mut same: HashSet<Value> = HashSet::new();
+    for &(reg, v) in &p.inputs {
+        if matches!(reg, Reg::S(c) if c != EXEC && c != EXEC + 1) && !is_mask(v) {
+            same.insert(v);
+        }
+    }
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    // Per block: the instructions of its whole-wave sections.
+    let in_section: Vec<HashSet<usize>> = (0..n)
+        .map(|b| {
+            if !in_all(b) {
+                return HashSet::new();
+            }
+            super::super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start..sec.end.max(start + 1)).collect()
+        })
+        .collect();
+    let reads_same = |inst: &Inst, same: &HashSet<Value>| -> bool {
+        inst.reads.iter().all(|&(r, v)| is_exec(r) || (!is_mask(v) && same.contains(&v)))
+    };
+    // A vector operation's operands (not the old value of a VGPR it writes whole: with no lane
+    // guard in a block every lane runs, every lane writes it) are all alike.
+    let operands_same = |inst: &Inst, whole: bool, same: &HashSet<Value>| -> bool {
+        let regs = crate::ir::operand_reads(p, inst);
+        inst.reads
+            .iter()
+            .filter(|&&(r, _)| !whole || regs.contains(&r))
+            .all(|&(r, v)| is_exec(r) || (!is_mask(v) && same.contains(&v)))
+    };
+    let shared_out = |w: Value| !is_mask(w) && !per_half.waterfall.contains(&w) && !per_half.own_totals.contains(&w);
+    loop {
+        let before = same.len();
+        for &b in &order {
+            if b >= n || !in_all(b) {
+                continue;
+            }
+            let block = &p.blocks[b];
+            if !block.preds.is_empty() && block.preds.iter().all(|&q| in_all(q)) {
+                for phi in &block.phis {
+                    if !is_exec(phi.reg)
+                        && !is_mask(phi.value)
+                        && phi.args.iter().any(|&a| a != phi.value)
+                        && phi.args.iter().all(|&a| a == phi.value || same.contains(&a))
+                    {
+                        same.insert(phi.value);
+                    }
+                }
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                if in_section[b].contains(&i)
+                    || st.guards[b].get(i).copied().flatten().is_some()
+                    || per_half.local_body.is_some_and(|(from, to)| (from..to).contains(&inst.machine.offset))
+                {
+                    continue;
+                }
+                let name = inst.name();
+                let outs = |same: &mut HashSet<Value>| {
+                    same.extend(inst.writes.iter().filter(|&&(r, w)| !is_exec(r) && shared_out(w)).map(|w| w.1));
+                };
+                match &inst.fields {
+                    Fields::Sop { .. } => {
+                        let touches_mask = inst.writes.iter().any(|&(r, w)| is_exec(r) || is_mask(w))
+                            || inst.reads.iter().any(|&(r, v)| is_exec(r) || is_mask(v))
+                            || reads_mask_as_data(st, inst);
+                        let clock = ["getreg", "setreg", "memtime", "memrealtime", "sendmsg", "getpc", "ttrace"]
+                            .iter()
+                            .any(|k| name.contains(k));
+                        if !touches_mask && !clock && reads_same(inst, &same) {
+                            outs(&mut same);
+                        }
+                    }
+                    Fields::Smem { .. } => {
+                        if !["atomic", "store", "time", "inv", "wb"].iter().any(|k| name.contains(k))
+                            && reads_same(inst, &same)
+                        {
+                            outs(&mut same);
+                        }
+                    }
+                    Fields::Valu(v) => {
+                        let plain = v.dpp.is_none() && v.sdwa.is_none();
+                        if plain && matches!(name, "v_readfirstlane_b32" | "v_readlane_b32") {
+                            let src = match v.src.first() {
+                                Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+                                _ => None,
+                            };
+                            if src.is_some_and(|x| per_half.own_alike.contains(&x)) {
+                                continue;
+                            }
+                            // (a lane read's lane: a scalar of the console wave)
+                            if name == "v_readlane_b32"
+                                && !matches!(v.src.get(1), Some(&Operand::Scalar { code, .. })
+                                    if inst.read(Reg::S(code)).is_some_and(|l| same.contains(&l))
+                                ) && !matches!(v.src.get(1), Some(Operand::Const(_) | Operand::Literal(_)))
+                            {
+                                continue;
+                            }
+                            for &(r, w) in &inst.writes {
+                                if matches!(r, Reg::S(_)) && !is_exec(r) && shared_out(w) {
+                                    same.insert(w);
+                                }
+                            }
+                            continue;
+                        }
+                        if !plain
+                            || name.starts_with("v_mbcnt")
+                            || name.starts_with("v_cmpx")
+                            || name.starts_with("v_div_fmas")
+                            || name.contains("lane")
+                            || name.starts_with("v_swap")
+                            || name.starts_with("v_movrel")
+                        {
+                            continue;
+                        }
+                        // (no source that is EXEC, M0, VCCZ, EXECZ, LDS direct or an attribute)
+                        let lane_state = v.src.iter().any(|op| {
+                            matches!(*op, Operand::Scalar { code, .. } if matches!(code, 124 | 126 | 127))
+                                || matches!(*op, Operand::Const(251 | 252 | 254) | Operand::Attr { .. })
+                        });
+                        // (an operation that may keep part of its destination, a 16-bit one, one
+                        // writing the high half, an accumulator, reads its old value too)
+                        let whole = !name.contains("16") && !name.contains("mac") && v.opsel & 8 == 0;
+                        if !lane_state && operands_same(inst, whole, &same) {
+                            outs(&mut same);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if same.len() == before {
+            break;
+        }
+    }
+    same
+}
+
+impl Lower<'_> {
+    /// Whether IR value `v`, read in the current IR block, is the same in all 64 lanes of the
+    /// console wave ([`console_wave_uniform`], or `alike` where the program asks for it), in a
+    /// block every lane runs: a lane read of it is each lane's own copy, with no LDS meeting of
+    /// the two host waves.
+    pub(super) fn exchange_ir_uniform(&self, v: Value) -> bool {
+        self.all_lanes(self.cur_ir)
+            && (self.xuniform.contains(&v) || self.alike.as_ref().is_some_and(|al| al.holds(v, self.cur_ir)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Gather, Open, Stats, TEST_GATHER, WIDTH_MOST, Wait, clamp_width, stats};
@@ -1059,6 +1250,102 @@ mod tests {
         w.push(vop2(V_ADD_NC_U32, 1, 13, 1));
         w.push(vop2(V_ADD_NC_U32, 1, 14, 1));
         w
+    }
+
+    /// VOP3 `v_readlane_b32`.
+    const V_READLANE: u32 = 0x360;
+    /// VOPC `v_cmpx_eq_u32`.
+    const V_CMPX_EQ_U32: u32 = 0xD2;
+
+    /// [`lowered`] with the console-wave uniformity proof (`LARP_UNIFORM_ANALYSIS`) on or off.
+    fn lowered_uniform(body: &[u32], threads: u32, uniform: bool) -> Result<Stats, ShaderError> {
+        use crate::emit::bitcode::uniform_analysis::FORCE;
+        let was = FORCE.with(|f| f.replace(Some(uniform)));
+        let r = lowered(body, threads, true);
+        FORCE.with(|f| f.set(was));
+        r
+    }
+
+    #[test]
+    fn a_lane_read_of_a_value_alike_in_every_lane_needs_no_meeting() {
+        // v3 = s0 + s1 in every lane (no guard, a block every lane runs); s12 = v3 at lane s2
+        let mut w = lane_number();
+        w.push(vop1(V_MOV, 3, 0));
+        w.push(vop2(V_ADD_NC_U32, 3, 1, 3));
+        w.extend(vop3(V_READLANE, 12, v(3), 2, 0));
+        w.push(vop1(V_MOV, 1, 12));
+        for threads in [64, 128, 256] {
+            let on = lowered_uniform(&w, threads, true).expect("lowered");
+            assert_eq!(on.uniform_reads, 1, "{threads}: {on:?}");
+            let off = lowered_uniform(&w, threads, false).expect("lowered");
+            assert_eq!(off.uniform_reads, 0, "{threads}: {off:?}");
+            assert!(waits(&on) < waits(&off), "{threads}: on {on:?}, off {off:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_read_of_a_value_that_differs_by_lane_still_meets() {
+        // the lane number itself, and a value made from it
+        for src in [2, 3] {
+            let mut w = lane_number();
+            w.push(vop2(V_ADD_NC_U32, 3, 0, 2)); // v3 = s0 + v2
+            w.extend(vop3(V_READLANE, 12, v(src), 1, 0));
+            w.push(vop1(V_MOV, 1, 12));
+            let s = lowered_uniform(&w, 128, true).expect("lowered");
+            assert_eq!(s.uniform_reads, 0, "v{src}: {s:?}");
+        }
+    }
+
+    #[test]
+    fn a_lane_read_of_a_value_some_lanes_did_not_write_still_meets() {
+        // v3 = s0 everywhere, then s1 only where s0 > v0: lanes outside EXEC keep s0
+        let mut w = lane_number();
+        w.push(vop1(V_MOV, 3, 0));
+        w.push(vopc(V_CMP_GT_U32, 0, 0)); // vcc = s0 > v0
+        w.push(0xBE94_246A); // s_and_saveexec_b64 s[20:21], vcc
+        w.push(vop1(V_MOV, 3, 1)); // v3 = s1 (guarded)
+        w.push(sop2(0x11, 126, 126, 20)); // s_or_b64 exec, exec, s[20:21]
+        w.extend(vop3(V_READLANE, 12, v(3), 2, 0));
+        w.push(vop1(V_MOV, 1, 12));
+        let s = lowered_uniform(&w, 128, true).expect("lowered");
+        assert_eq!(s.uniform_reads, 0, "{s:?}");
+    }
+
+    #[test]
+    fn a_lane_read_of_a_lane_read_is_alike_too() {
+        // s12 = v2 at lane s1 (exchanged: the console lane's, alike in both halves); v3 made
+        // of it is alike in every lane, and a lane read of v3 needs no meeting
+        let mut w = lane_number();
+        w.extend(vop3(V_READLANE, 12, v(2), 1, 0));
+        w.push(vop1(V_MOV, 3, 12));
+        w.push(vop2(V_ADD_NC_U32, 3, 0, 3));
+        w.extend(vop3(V_READLANE, 13, v(3), 2, 0));
+        w.push(vop1(V_MOV, 1, 13));
+        let s = lowered_uniform(&w, 128, true).expect("lowered");
+        assert_eq!(s.uniform_reads, 1, "{s:?}");
+    }
+
+    #[test]
+    fn a_waterfall_lane_read_takes_its_value_from_a_snapshot() {
+        // v3 = s0 + lane number (differs by lane), made in the entry block; past a scalar
+        // branch, a waterfall step: s20 = first lane's lane number, EXEC = lanes of that number,
+        // s21 = v3 at lane s20
+        let mut w = lane_number();
+        w.push(vop2(V_ADD_NC_U32, 3, 0, 2));
+        w.push(sopc(S_CMP_LG_U32, 0, 0x80)); // scc = s0 != 0
+        w.push(sopp(S_CBRANCH_SCC1, 1));
+        w.push(vop1(V_MOV, 5, 0x80));
+        w.push(vop1(READ_FIRST, 20, v(2)));
+        w.push(vopc(V_CMPX_EQ_U32, 20, 2));
+        w.extend(vop3(V_READLANE, 21, v(3), 20, 0));
+        w.push(vop1(V_MOV, 1, 21));
+        let on = super::super::with_snapshot_lane_reads(true, || lowered(&w, 64, true)).expect("lowered");
+        assert_eq!(on.snapshot_reads, 1, "{on:?}");
+        let off = lowered(&w, 64, true).expect("lowered");
+        assert_eq!(off.snapshot_reads, 0, "{off:?}");
+        // (a group of two console waves takes no snapshot)
+        let two = super::super::with_snapshot_lane_reads(true, || lowered(&w, 128, true)).expect("lowered");
+        assert_eq!(two.snapshot_reads, 0, "{two:?}");
     }
 
     #[test]

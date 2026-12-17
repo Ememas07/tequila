@@ -45,6 +45,38 @@ fn ray_flags(flags: u32) -> u32 {
     flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES
 }
 
+const RAY_FLAG_CULL_NON_OPAQUE: u32 = 0x80;
+/// The ray flags that force or cull by opacity (`FORCE_OPAQUE`, `FORCE_NON_OPAQUE`,
+/// `CULL_OPAQUE`, `CULL_NON_OPAQUE`): D3D12 allows at most one of them.
+const OPACITY_FLAGS: u32 = 0x1 | 0x2 | 0x40 | RAY_FLAG_CULL_NON_OPAQUE;
+
+/// The constant flags of the query of a site lowered as one query at E ([`Lower::ray_query`]):
+/// [`ray_flags`], and with `cull` (`LARP_RT_OPAQUE`, on by default; ported from larp-more-better
+/// v0.6.3's opaque RT set, GPL-3.0-or-later) `RAY_FLAG_CULL_NON_OPAQUE` where the site has no
+/// candidate body, no flags per lane and no opacity flag of its own.
+///
+/// Exact: such a query proceeds without ever committing a candidate (`while Proceed(q) {}`),
+/// so a non-opaque triangle (by geometry or instance flags) never becomes its committed hit,
+/// culled or not; the opaque ones commit as before. Culling them keeps the traversal in the
+/// hardware instead of returning to the shader once per non-opaque candidate (alpha-tested
+/// foliage, decals), and keeps them out of the 4095-candidate cap. A site that forces opacity
+/// (its body is never reached), keeps a body, or takes flags per lane (which could carry a
+/// conflicting opacity flag at run time) keeps its flags.
+fn opaque_query_flags(site: &sites::Site, cull: bool) -> u32 {
+    query_flags_of(site.flags, site.body.is_some(), site.lane_flags.is_some(), cull)
+}
+
+/// [`opaque_query_flags`] of a site's constant `flags`, whether it has a candidate body and
+/// whether it takes flags per lane.
+fn query_flags_of(flags: u32, body: bool, lane_flags: bool, cull: bool) -> u32 {
+    let flags = ray_flags(flags);
+    if cull && !body && !lane_flags && flags & OPACITY_FLAGS == 0 {
+        flags | RAY_FLAG_CULL_NON_OPAQUE
+    } else {
+        flags
+    }
+}
+
 /// The triangle's corner (in the order of its indices) that each of the corner loads' elements
 /// 0, 3 and 6 ([`sites::Field::TriangleVertex`]) reads: the title's corner order 0x09 puts its
 /// first corner at the second load (element 3), its second at the first, its third at the third,
@@ -188,7 +220,8 @@ impl<'a> Lower<'a> {
         let gate = self.begin_guarded(guard);
         let c = self.cur;
         let (valid, tmin) = emit_ray_valid(&mut self.s, c, tmin, clamp_tmin, tmax, origin, direction);
-        let constant = self.s.m.i32(ray_flags(site.flags));
+        let cull = super::super::by_hash::rt_opaque_enabled();
+        let constant = self.s.m.i32(opaque_query_flags(site, cull));
         let lane_flags = self.trace_flags(c, inst, site, constant)?;
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
@@ -1123,6 +1156,43 @@ mod ray_valid_tests {
             let flags = sites::site(n as u32).unwrap().flags;
             assert_eq!(ray_flags(flags), flags | 0x200);
         }
+    }
+
+    #[test]
+    fn only_bodyless_queries_without_opacity_or_lane_flags_cull_non_opaque_geometry() {
+        // ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES: no opacity flag
+        let plain = 0x4 | 0x10;
+        assert_eq!(query_flags_of(plain, false, false, true), plain | 0x200 | RAY_FLAG_CULL_NON_OPAQUE);
+        assert_eq!(query_flags_of(plain, false, false, false), plain | 0x200);
+        assert_eq!(query_flags_of(plain, true, false, true), plain | 0x200, "a candidate body");
+        assert_eq!(query_flags_of(plain, false, true, true), plain | 0x200, "flags per lane");
+        for opacity in [0x1, 0x2, 0x40, 0x80] {
+            assert_eq!(query_flags_of(plain | opacity, false, false, true), plain | opacity | 0x200, "{opacity:#x}");
+        }
+    }
+
+    #[test]
+    fn bodyless_queries_cull_non_opaque_geometry_without_conflicting_flags() {
+        let mut culled = 0;
+        for n in 0..sites::sites_listed() {
+            let site = sites::site(n as u32).unwrap();
+            assert_eq!(opaque_query_flags(site, false), ray_flags(site.flags));
+            let flags = opaque_query_flags(site, true);
+            // (at most one opacity flag, always)
+            assert!((flags & OPACITY_FLAGS).count_ones() <= 1, "site {n}: {flags:#x}");
+            assert_eq!(flags & !RAY_FLAG_CULL_NON_OPAQUE, ray_flags(site.flags) & !RAY_FLAG_CULL_NON_OPAQUE);
+            if flags != ray_flags(site.flags) {
+                culled += 1;
+                assert!(site.body.is_none() && site.lane_flags.is_none(), "site {n}");
+                assert!(site.opaque_query(), "site {n}");
+            }
+            if site.body.is_some() || site.lane_flags.is_some() {
+                assert_eq!(flags, ray_flags(site.flags), "site {n}");
+            }
+        }
+        // (the table's sites without a body force opacity themselves today; the rule stands
+        // for every site the table gains)
+        let _ = culled;
     }
 
     #[test]
