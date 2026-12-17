@@ -356,6 +356,14 @@ pub fn promote_bindings_enabled() -> bool {
     *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
 }
 
+/// Whether a buffer's size query shares the uniform handle of the view's loads
+/// (`LARP_NV_UNIFORM_SIZE_VIEW`, opt-in, NVIDIA hosts only: AMD's `amdxc64` needs the
+/// dedicated handle, [`Lower::size_view_handle`]). Ported from larp-more-better v0.6.3
+/// (GPL-3.0-or-later).
+fn size_views_share_the_loads_handle() -> bool {
+    host_nvidia() && super::nv_uniform_size_view_enabled()
+}
+
 /// `LARP_ROOT_BUDGET_GUARD` (default on; `0`/`off` disables): a stage whose
 /// root parameters come out past its cap with promoted bindings is lowered
 /// again with a smaller promotion budget, then with none.
@@ -1755,6 +1763,13 @@ struct Lower<'a> {
     /// With `exchange` and `by_hash::ALIKE`: what every lane of the console wave holds
     /// alike and where the wave stands together ([`super::alike`]), instead of `uniform`.
     alike: Option<super::alike::Alike>,
+    /// With `exchange` between two host waves of a console wave (not local): the IR values
+    /// proven the same in all 64 lanes of the console wave ([`exchanges::console_wave_uniform`]),
+    /// whose lane reads need no meeting of the halves ([`Self::exchange_ir_uniform`]).
+    xuniform: HashSet<Value>,
+    /// `by_hash::SNAPSHOT_LANE_READS` ([`with_snapshot_lane_reads`]): the lane reads served from
+    /// snapshots ([`snapshot_reads`]) and the first of their LDS dwords (64 per value).
+    snap: (Snapshots, u32),
     /// With `exchange` and `by_hash::BATCHED_LANE_READS`: LDS dwords for the lane reads of one block
     /// (the first, and how many per console wave), and the reads already fetched with an
     /// earlier one of their block, by IR block and machine offset ([`Self::lane_reads`]).
@@ -2605,6 +2620,180 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
         }
     }
     same
+}
+
+/// Lane reads served from LDS snapshots (`by_hash::SNAPSHOT_LANE_READS`,
+/// [`with_snapshot_lane_reads`]; ported from larp-more-better v0.6.3, GPL-3.0-or-later).
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Snapshots {
+    /// By `(ir_block, inst_index)` of a `v_readlane_b32`: its value's index into `values`.
+    reads: HashMap<(usize, usize), usize>,
+    /// The values snapshot: `(value, the block that makes it, whether that block is in a cycle)`.
+    values: Vec<(Value, usize, bool)>,
+}
+
+/// The waterfall `v_readlane_b32` reads of values made in blocks every lane runs, which one
+/// 64-dword LDS snapshot per value can serve without a meeting of the two host waves inside
+/// the waterfall: a lane read by a `v_readfirstlane_b32` of the lane's index and a
+/// `v_cmpx_eq_u32` of the two in its block (the console compiler's waterfall), whose result is
+/// only read further on in the block under the same EXEC and lane guard, and joined nowhere
+/// that is read. The snapshot holds every lane's register, so a read of it at any lane is
+/// exactly the console's `v_readlane_b32`.
+fn snapshot_reads(p: &Program, st: &Structured, all: &[bool]) -> Snapshots {
+    let mut out = Snapshots::default();
+    let n = p.blocks.len().min(st.exits.len());
+    let mut defs: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut read: HashMap<Value, Vec<(usize, usize)>> = HashMap::new();
+    let mut in_phi: HashMap<Value, Vec<Value>> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        for phi in &block.phis {
+            for &a in &phi.args {
+                in_phi.entry(a).or_default().push(phi.value);
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, w) in &inst.writes {
+                defs.insert(w, (b, i));
+            }
+            for &(_, v) in &inst.reads {
+                read.entry(v).or_default().push((b, i));
+            }
+        }
+    }
+    let writes_exec = |inst: &Inst| inst.writes.iter().any(|&(r, _)| r == Reg::S(EXEC) || r == Reg::S(EXEC + 1));
+    let plain = |inst: &Inst| match &inst.fields {
+        Fields::Valu(v) => v.dpp.is_none() && v.sdwa.is_none() && v.abs == 0 && v.neg == 0 && !v.clamp && v.omod == 0,
+        _ => false,
+    };
+    let vgpr = |inst: &Inst, o: Option<&Operand>| match o {
+        Some(&Operand::Vector { reg, .. }) => inst.read(Reg::V(reg)),
+        _ => None,
+    };
+    let sgpr = |inst: &Inst, o: Option<&Operand>| match o {
+        Some(&Operand::Scalar { code, .. }) if code != NULL => inst.read(Reg::S(code)),
+        _ => None,
+    };
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let cyclic = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = succ(b);
+        while let Some(x) = stack.pop() {
+            if x == b {
+                return true;
+            }
+            if x < n && !std::mem::replace(&mut seen[x], true) {
+                stack.extend(succ(x));
+            }
+        }
+        false
+    };
+    for (b, block) in p.blocks.iter().enumerate().take(n) {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if inst.name() != "v_readlane_b32" || !plain(inst) {
+                continue;
+            }
+            let Fields::Valu(v) = &inst.fields else { continue };
+            let (Some(x), Some(lane)) = (vgpr(inst, v.src.first()), sgpr(inst, v.src.get(1))) else { continue };
+            let Some(&Operand::Scalar { code: dst, .. }) = v.dst.as_ref() else { continue };
+            let Some(t) = inst.write(Reg::S(dst)) else { continue };
+            let Some(&(lb, j)) = defs.get(&lane) else { continue };
+            if lb != b || j >= i {
+                continue;
+            }
+            let first = &block.insts[j];
+            if first.name() != "v_readfirstlane_b32" || !plain(first) {
+                continue;
+            }
+            let Fields::Valu(fv) = &first.fields else { continue };
+            let Some(index) = vgpr(first, fv.src.first()) else { continue };
+            let Some(k) = (j + 1..i).rev().find(|&k| writes_exec(&block.insts[k])) else { continue };
+            let cmpx = &block.insts[k];
+            let Fields::Valu(cv) = &cmpx.fields else { continue };
+            let operands = [
+                (sgpr(cmpx, cv.src.first()), vgpr(cmpx, cv.src.get(1))),
+                (sgpr(cmpx, cv.src.get(1)), vgpr(cmpx, cv.src.first())),
+            ];
+            if cmpx.name() != "v_cmpx_eq_u32"
+                || !plain(cmpx)
+                || cv.src.len() != 2
+                || !operands.contains(&(Some(lane), Some(index)))
+            {
+                continue;
+            }
+            let used = read.get(&t).map_or(&[][..], |u| &u[..]);
+            let guard_at = |at: usize| st.guards.get(b).and_then(|g| g.get(at)).copied();
+            let under = used.iter().all(|&(ub, ui)| {
+                ub == b
+                    && ui > i
+                    && block.insts[ui].name().starts_with("v_")
+                    && !block.insts[i + 1..ui].iter().any(writes_exec)
+                    && guard_at(ui) == guard_at(i)
+            });
+            let dead_joins = in_phi
+                .get(&t)
+                .is_none_or(|phis| phis.iter().all(|ph| !read.contains_key(ph) && !in_phi.contains_key(ph)));
+            if !under || !dead_joins {
+                continue;
+            }
+            let Some(&(vb, _)) = defs.get(&x) else { continue };
+            if vb == b || !all.get(vb).copied().unwrap_or(false) {
+                continue;
+            }
+            let at = match out.values.iter().position(|e| e.0 == x) {
+                Some(at) => at,
+                None => {
+                    out.values.push((x, vb, cyclic(vb)));
+                    out.values.len() - 1
+                }
+            };
+            out.reads.insert((b, i), at);
+        }
+    }
+    out
+}
+
+impl Lower<'_> {
+    /// At the end of IR block `b` (every lane runs it): every thread stores its value of each
+    /// snapshot made in `b` to its console lane's dword, and the group meets; where `b` lies in a
+    /// cycle, the group meets before the stores too, so that no read of the last round's
+    /// snapshot is still to come ([`snapshot_reads`]).
+    fn take_snapshots(&mut self, b: usize) -> Result<(), Why> {
+        let here: Vec<(usize, Value, bool)> = self
+            .snap
+            .0
+            .values
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.1 == b)
+            .map(|(k, e)| (k, e.0, e.2))
+            .collect();
+        if here.is_empty() {
+            return Ok(());
+        }
+        if here.iter().any(|e| e.2) {
+            let c = self.cur;
+            let _ = self.group_sync(c);
+        }
+        let cl = self.console_lane();
+        let lds = self.s.lds();
+        for (k, v, _) in here {
+            let x = self.i32_of(v)?;
+            let c = self.cur;
+            let first = self.s.m.i32(self.snap.1 + 64 * k as u32);
+            let index = self.s.m.bin(c, Bin::Add, first, cl);
+            let ptr = self.s.m.element(c, lds, index);
+            self.s.m.store(c, ptr, x);
+        }
+        let c = self.cur;
+        let _ = self.group_sync(c);
+        Ok(())
+    }
 }
 
 /// VGPR values made of scalars ([`scalar_made`]).
@@ -3735,6 +3924,10 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_idle_lds_reads`].
     static IDLE_LDS_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_idle_raw_loads`].
+    static IDLE_RAW_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_snapshot_lane_reads`].
+    static SNAPSHOT_LANE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_made`].
@@ -3781,6 +3974,24 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&IDLE_LDS_READS, on, f)
+}
+
+/// Runs `f` with (`on`) the raw buffer loads of lanes outside EXEC kept inside their views:
+/// such a lane loads at byte 0 of the view, where it otherwise loads at whatever its address
+/// registers hold (the result is dropped either way). For the programs
+/// [`super::by_hash::idle_raw_loads`] names (larp-more-better v0.6.3, GPL-3.0-or-later), so that
+/// every other program is lowered as before.
+pub(super) fn with_idle_raw_loads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&IDLE_RAW_LOADS, on, f)
+}
+
+/// Runs `f` with (`on`) the waterfall lane reads of a console wave64 group of one console wave
+/// served from LDS snapshots ([`snapshot_reads`]): every thread stores the value read once,
+/// where it is made, and each read takes its lane's dword with no meeting of the two host
+/// waves inside the waterfall. For the programs [`super::by_hash::snapshot_lane_reads`] names
+/// (larp-more-better v0.6.3, GPL-3.0-or-later).
+pub(super) fn with_snapshot_lane_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&SNAPSHOT_LANE_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -4219,6 +4430,8 @@ impl<'a> Lower<'a> {
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
+        // by hash: the waterfall lane reads served from LDS snapshots ([`with_snapshot_lane_reads`])
+        let mut snap: (Snapshots, u32) = (Snapshots::default(), 0);
         let mut batch_bank_stride: Option<u32> = None;
         let mut gone_slot: Option<u32> = None;
         let mut gone_bank_stride: Option<u32> = None;
@@ -4432,6 +4645,23 @@ impl<'a> Lower<'a> {
                                         }
                                     }
                                 }
+                                // by hash: a group of one console wave whose waterfall lane reads
+                                // take their values from LDS snapshots (64 dwords a value), so no
+                                // meeting of the halves stands inside the waterfall
+                                if SNAPSHOT_LANE_READS.get()
+                                    && group == 64
+                                    && !own_barriers
+                                    && !LOCAL_WAVES.get()
+                                    && let Some((_, _, all_once)) = &exchange
+                                {
+                                    let found = snapshot_reads(p, x.st, all_once);
+                                    let dwords = 64 * found.values.len() as u32;
+                                    let extra = 2 * group.div_ceil(32) + 1;
+                                    if dwords > 0 && s.lds_dwords + dwords + extra <= 8000 {
+                                        snap = (found, s.lds_dwords);
+                                        s.lds_dwords += dwords;
+                                    }
+                                }
                             }
                         }
                     }
@@ -4554,6 +4784,25 @@ impl<'a> Lower<'a> {
                 "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
             )
         });
+        // a console wave in two host waves that exchange: the values every lane of it holds
+        // alike, whose lane reads need no meeting (`LARP_UNIFORM_ANALYSIS`, [`exchanges`])
+        let xuniform = match &exchange {
+            Some((_, false, all))
+                if !LOCAL_WAVES.get()
+                    && !LOCAL_ANY.get()
+                    && super::bitcode::uniform_analysis::uniform_analysis_on()
+                    && insts().any(|i| i.name() == "v_readlane_b32") =>
+            {
+                let per_half = exchanges::PerHalf {
+                    waterfall: &x.res.waterfall.reads,
+                    own_alike: &own_bits.alike,
+                    own_totals: &own_bits.totals,
+                    local_body: super::by_hash::current_lowering().local_wave_body,
+                };
+                exchanges::console_wave_uniform(p, x.st, all, &per_half)
+            }
+            _ => HashSet::new(),
+        };
         Lower {
             s,
             x,
@@ -4643,6 +4892,8 @@ impl<'a> Lower<'a> {
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: false,
             alike: if exchange.as_ref().is_none_or(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
+            xuniform,
+            snap,
             batch_slots: if LOCAL_WAVES.get() { None } else { batch_slots },
             batch_bank_stride: if LOCAL_WAVES.get() { None } else { batch_bank_stride },
             batch_bank_adds: HashSet::new(),
@@ -5529,6 +5780,11 @@ impl<'a> Lower<'a> {
                     self.lds_meeting();
                 }
             }
+            if self.snap.0.values.iter().any(|e| e.1 == b) {
+                // (any exchange still open is made before the snapshots' meetings)
+                self.flush();
+                self.take_snapshots(b).map_err(|w| unsupported(0, w))?;
+            }
             self.tail[b] = Some(self.cur);
             if let Err(e) = self.exit(b) {
                 if self.split_join_needed && matches!(e, Stop::Fail(_)) {
@@ -5980,7 +6236,7 @@ impl<'a> Lower<'a> {
             None => {}
         }
         if let Some(&(param, dword)) = self.params.get(&v) {
-            let val = self.user(param, dword);
+            let val = self.user_folded(param, dword);
             self.vals.insert(v, val);
             return Ok(val);
         }
@@ -6074,6 +6330,21 @@ impl<'a> Lower<'a> {
     }
 
     /// A user-data dword: a root parameter's value.
+    /// [`Self::user`]; in a constant folded translation (`const_fold`), a root constant whose
+    /// value the assumptions give is that constant (still read, so the host's user data and
+    /// root signature stay those of the program as it is).
+    fn user_folded(&mut self, param: usize, dword: u32) -> Val {
+        let val = self.user(param, dword);
+        let rp = self.x.native.layout[param];
+        if rp.root != RootType::Constants || !matches!(val, Val::I32(_)) {
+            return val;
+        }
+        match super::const_fold::ud_value(rp.slot, dword) {
+            Some(value) => Val::I32(self.s.m.i32(value)),
+            None => val,
+        }
+    }
+
     fn user(&mut self, param: usize, dword: u32) -> Val {
         let rp = self.x.native.layout[param];
         match rp.root {
@@ -10830,7 +11101,66 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// A scalar memory instruction; in a constant folded translation (`const_fold`), the
+    /// dwords of a statically addressed table constant buffer the assumptions give are those
+    /// constants (the load stays for the host's metadata; the clean-up drops it unread).
     fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
+        self.smem_lowered(inst, site)?;
+        if super::const_fold::active()
+            && let Some((code, folds)) = self.folded_constants(inst, site)
+        {
+            for (k, value) in folds {
+                let x = self.s.m.i32(value);
+                self.write(inst, Reg::S(code + k), x, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// The dwords of the `s_buffer_load_dword*` `inst` at a fixed offset of a constant buffer
+    /// loaded from a fixed place of a root table whose values the constant folding assumes:
+    /// its first SGPR and (dword, value) of each.
+    fn folded_constants(&self, inst: &Inst, site: Site) -> Option<(u8, Vec<(u8, u32)>)> {
+        let Fields::Smem { data, offset, soffset, .. } = &inst.fields else {
+            return None;
+        };
+        let count: u8 = match inst.name().strip_prefix("s_buffer_load_dword")? {
+            "" => 1,
+            "x2" => 2,
+            "x4" => 4,
+            "x8" => 8,
+            "x16" => 16,
+            _ => return None,
+        };
+        let Some(Operand::Scalar { code, .. }) = *data else {
+            return None;
+        };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return None;
+        }
+        let byte = u32::try_from(*offset).ok()?;
+        let Some(&&Source::Loaded { load, first: 0 }) = self.descriptors.get(&(site, false)) else {
+            return None;
+        };
+        let a = self.scalar.get(&load)?;
+        if a.dynamic.is_some() || a.param == CODE || a.param == MEMORY || a.offset % 32 != 0 {
+            return None;
+        }
+        let rp = self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let entry = u16::try_from(a.offset / 32).ok()?;
+        let folds: Vec<(u8, u32)> = (0..count)
+            .filter_map(|k| {
+                let at = byte.checked_add(4 * u32::from(k))?;
+                super::const_fold::cbv_value(rp.slot, entry, at).map(|v| (k, v))
+            })
+            .collect();
+        (!folds.is_empty()).then_some((code, folds))
+    }
+
+    fn smem_lowered(&mut self, inst: &Inst, site: Site) -> Result<(), Why> {
         if self.submerged_volume_columns
             && site.0 == 0
             && self.submerged_pixel_uv.is_none()
@@ -11726,7 +12056,9 @@ impl<'a> Lower<'a> {
         // As larp has it: a buffer's size query only, and not one of a waterfall loop's
         // loads. With every loaded view's size query on a handle of its own, `amdxc64`
         // crashed compiling the ray tracing resolve programs (`+0xe8f875`, RX 7900 XTX).
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        // (`LARP_NV_UNIFORM_SIZE_VIEW`: NVIDIA's compiler takes the shared uniform handle, one
+        // descriptor fetch kept in uniform registers, [`size_views_share_the_loads_handle`])
+        if !buffer || self.x.res.waterfall.loads.contains(&site) || size_views_share_the_loads_handle() {
             return self.handle(site, src, false, props);
         }
         if let Source::Loaded { load, first } = src {
@@ -13471,6 +13803,12 @@ impl<'a> Lower<'a> {
             return false;
         }
         let stage = self.x.native.stage;
+        // A root CBV is what puts the buffer's uniform loads on NVIDIA's uniform datapath
+        // (`ULDC`): `LARP_PROMO_CBV_ULDC`, and for graphics stages `LARP_GFX_ULDC_S3`
+        // ([`super::uldc_promo_for`]). The root budget guard still bounds every stage.
+        if !super::uldc_promo_for(stage) {
+            return false;
+        }
         match mode {
             Mode::Off => false,
             Mode::All => matches!(stage, HwStage::Cs | HwStage::Ps | HwStage::Vs | HwStage::Ms),
@@ -15102,6 +15440,35 @@ impl<'a> Lower<'a> {
                     if self.exchange.as_ref().is_some_and(|e| e.1) {
                         // a group of 32 or fewer: the lane is in this host wave
                         let r = self.read_lane(a, lane);
+                        return int(self, r);
+                    }
+                    // A value every lane of the console wave holds alike, in a block every lane
+                    // runs (a constant, or [`Self::exchange_ir_uniform`]): whichever lane is read,
+                    // it is this lane's own copy. No LDS store, meeting or load of the halves.
+                    if v.dpp.is_none()
+                        && v.sdwa.is_none()
+                        && self.all_lanes(self.cur_ir)
+                        && (matches!(a, V::Const(_))
+                            || matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                                if inst.read(Reg::V(reg)).is_some_and(|x| self.exchange_ir_uniform(x))))
+                    {
+                        #[cfg(test)]
+                        exchanges::stat(|s| s.uniform_reads += 1);
+                        return int(self, a);
+                    }
+                    // A waterfall's read of a snapshot ([`snapshot_reads`]): dword `lane & 63` of
+                    // the value's 64, which every thread stored where the value was made.
+                    if let Some(&k) = self.snap.0.reads.get(&self.cur_site) {
+                        #[cfg(test)]
+                        exchanges::stat(|s| s.snapshot_reads += 1);
+                        let c = self.cur;
+                        let k63 = self.s.m.i32(63);
+                        let l = self.s.m.bin(c, Bin::And, lane, k63);
+                        let first = self.s.m.i32(self.snap.1 + 64 * k as u32);
+                        let index = self.s.m.bin(c, Bin::Add, first, l);
+                        let lds = self.s.lds();
+                        let ptr = self.s.m.element(c, lds, index);
+                        let r = self.s.m.load(c, ptr);
                         return int(self, r);
                     }
                     static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -18246,6 +18613,19 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, element, off);
             index = None;
         }
+        // By hash ([`with_idle_raw_loads`]): a lane outside EXEC loads at byte 0 (and element
+        // 0) of the view, inside it, instead of where its address registers happen to point.
+        // Its result is dropped either way, so only the place read changes.
+        if !typed
+            && !store
+            && atomic.is_none()
+            && IDLE_RAW_LOADS.get()
+            && let Some(g) = guard
+        {
+            let z = self.s.m.i32(0);
+            off = self.s.m.select(c, g, off, z);
+            index = index.map(|i| self.s.m.select(c, g, i, z));
+        }
         // Every access through a raw handle (all but typed ones through a
         // format view) reads and writes at its byte plus the bytes the
         // host's raw view begins before the console's view
@@ -19489,7 +19869,7 @@ impl<'a> Lower<'a> {
                     if !self.vals.contains_key(&arg)
                         && let Some(&(param, dword)) = self.params.get(&arg)
                     {
-                        let val = self.user(param, dword);
+                        let val = self.user_folded(param, dword);
                         self.vals.insert(arg, val);
                     }
                 }
@@ -20703,6 +21083,23 @@ mod worker_unwind {
                 })
             })
         })
+    }
+
+    #[test]
+    fn idle_raw_loads_and_snapshots_are_scoped_settings() {
+        std::thread::spawn(|| {
+            assert!(!IDLE_RAW_LOADS.get() && !SNAPSHOT_LANE_READS.get());
+            with_idle_raw_loads(true, || {
+                with_snapshot_lane_reads(true, || assert!(IDLE_RAW_LOADS.get() && SNAPSHOT_LANE_READS.get()));
+                assert!(IDLE_RAW_LOADS.get() && !SNAPSHOT_LANE_READS.get());
+            });
+            assert!(!IDLE_RAW_LOADS.get() && !SNAPSHOT_LANE_READS.get());
+            let caught = catch_unwind(|| with_idle_raw_loads(true, || panic_any(())));
+            assert!(caught.is_err());
+            assert!(!IDLE_RAW_LOADS.get(), "restored past a panic");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
