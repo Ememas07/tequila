@@ -490,8 +490,18 @@ static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 /// Whether the card is recovering from a spill past its budget ([`Recovery`]).
 /// One relaxed load: cheap enough for every submission.
 pub(crate) fn recovering() -> bool {
-    RECOVERING.load(Relaxed)
+    RECOVERING.load(Relaxed) || SPILL_SPARES.load(Relaxed)
 }
+
+/// Set while the WDDM spill guard sees a sustained spill
+/// ([`WddmSpillAction::spares`]): the pools then give back their idle spares
+/// as in a [`Recovery`]. In particular `texheap::compaction_wanted` compacts
+/// the texture heaps with two blocks of slack, so `crate::mips` empties and
+/// frees the texheap's idle heaps on its own pass, under its own lock. The
+/// spill trim thread never takes the `MIPS` lock (LMB v0.6.3 `cardmem.rs`
+/// `trim_spill_caches`, adapted; GPL-3.0-or-later). The allocator itself drops
+/// an empty heap once past its budget, so no empty texheap heap is kept.
+static SPILL_SPARES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn step_recovery(r: &mut Recovery, card: Option<Figures>) -> bool {
     match r.step(card) {
@@ -561,6 +571,14 @@ struct WddmSpillAction {
     sustained: u32,
 }
 
+impl WddmSpillAction {
+    /// Whether the pools should give back their idle spares (texheap ones
+    /// included) as in a recovery: for as long as the spill is sustained.
+    const fn spares(self) -> bool {
+        self.sustained >= SPILL_SUSTAINED_LOOKS
+    }
+}
+
 #[derive(Debug, Default)]
 struct WddmSpillGuard {
     over_streak: u32,
@@ -609,9 +627,11 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
     let Some(figures) = card else { return };
     let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
     if !spill_guard_eligible(dedicated) {
+        SPILL_SPARES.store(false, Relaxed);
         return;
     }
     let action = WDDM_SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, figures);
+    SPILL_SPARES.store(action.spares(), Relaxed);
     if action.warn {
         tracing::warn!(
             used_mb = figures.used >> 20,
@@ -632,7 +652,10 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
 /// Gives back what the layer holds only as caches: empty small-buffer heaps
 /// past a couple, cold empty card heaps (the pressure sweep's, aimed by the
 /// recovery), idle read buffers and idle detile scratch arenas. Never the
-/// title's memory (required or asked-for classes).
+/// title's memory (required or asked-for classes). The texheap's idle heaps
+/// are left to `crate::mips`' compaction, which [`SPILL_SPARES`] tightens:
+/// nothing here takes the `MIPS` lock, so the trim never waits on a frame's
+/// texture work.
 fn trim_spill_caches() {
     crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
     crate::heaps::trim_idle_card_spare();
@@ -1116,22 +1139,40 @@ fn placement_room() -> u64 {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`). On by default on every
-/// card (W4E): with the Wave 3 `poolheap` delta protection for
-/// `R11G11B10_FLOAT` the shared copies render clean, and a 12 to 16 GB card
-/// saves about 2.5 GiB. Before W4E only cards under [`SHARE_UNDER`] shared.
-/// `LARP_ALIAS_SHARE=0` (or `off`, `false`, `no`) keeps a host copy of its
-/// own for each resource, whatever the card. Read once, for the run: a pool
-/// laid out is not taken apart.
+/// title's resources share pages (`crate::poolheap`): by default only on a
+/// card whose budget is under [`SHARE_UNDER`]. Sharing saves memory and
+/// nothing else (about 2.5 GiB on a 12 to 16 GB card), and the shared copies
+/// alias one another, so a card with room keeps a host copy of its own for
+/// each resource. `LARP_ALIAS_SHARE=1` (or `on`, `true`, `yes`) or `0` (or
+/// `off`, `false`, `no`) says it for the run, whatever the card. Restored
+/// from VODKA v0.7.7 (`cardmem.rs`, `share_pool`), GPL-3.0-or-later.
+///
+/// Until the first figures there are this says no without settling; after
+/// them it holds for the run: the budget moves while the title runs, and a
+/// pool laid out is not taken apart.
 pub(crate) fn share_pool() -> bool {
-    static ON: std::sync::LazyLock<bool> =
+    static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| share_asked(std::env::var("LARP_ALIAS_SHARE").ok().as_deref()));
-    *ON
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+        Some(&share) => share,
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_by_budget(f.budget))),
+    })
 }
 
-/// [`share_pool`]'s reading of `LARP_ALIAS_SHARE`: on unless explicitly off.
-fn share_asked(v: Option<&str>) -> bool {
-    !v.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// [`share_pool`]'s reading of `LARP_ALIAS_SHARE`: `Some` only when it says
+/// on or off explicitly.
+fn share_asked(v: Option<&str>) -> Option<bool> {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// [`share_pool`]'s default for a card with `budget`.
+fn share_by_budget(budget: u64) -> bool {
+    budget < SHARE_UNDER
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -1145,9 +1186,9 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
-/// The budget under which a card counts as tight ([`tight_budget`], and
-/// before W4E the only cards whose alias pool host copies shared memory,
-/// [`share_pool`]): as a Series S, with a host copy each, the layer held
+/// The budget under which a card counts as tight ([`tight_budget`]) and
+/// under which the alias pool's host copies share memory by default
+/// ([`share_pool`]): as a Series S, with a host copy each, the layer held
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
@@ -1406,6 +1447,17 @@ mod tests {
             assert!(!a.trim && !a.warn);
         }
         assert!(g.observe(card, over).trim, "the spill lasts: trim again after the cooldown");
+        // The texheap spares follow the spill: given back while it lasts, kept once it ends.
+        assert!(g.observe(card, over).spares());
+        assert!(!g.observe(card, under).spares());
+        let mut g = WddmSpillGuard::new();
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!g.observe(card, over).spares(), "a brief spike keeps the spares");
+        }
+        assert!(g.observe(card, over).spares());
+        for dedicated in [6 * GIB, 24 * GIB] {
+            assert!(!g.observe(dedicated, over).spares());
+        }
         // A zero system budget is no signal.
         let mut g = WddmSpillGuard::new();
         for _ in 0..100 {
@@ -1544,13 +1596,21 @@ mod tests {
     }
 
     #[test]
-    fn alias_sharing_defaults_on_with_an_explicit_opt_out() {
-        assert!(share_asked(None));
-        assert!(share_asked(Some("1")));
-        assert!(share_asked(Some("")));
-        assert!(share_asked(Some("on")));
+    fn alias_sharing_defaults_on_only_under_ten_gib_and_explicit_values_win() {
+        for unset in [None, Some(""), Some("maybe")] {
+            assert_eq!(share_asked(unset), None, "{unset:?}");
+        }
+        for on in ["1", "on", "ON", " true ", "yes"] {
+            assert_eq!(share_asked(Some(on)), Some(true), "{on:?}");
+        }
         for off in ["0", "off", "OFF", " false ", "no"] {
-            assert!(!share_asked(Some(off)), "{off:?}");
+            assert_eq!(share_asked(Some(off)), Some(false), "{off:?}");
+        }
+        for budget in [EIGHT_GB_BUDGET, 7064 << 20, 9 * GIB, SHARE_UNDER - 1] {
+            assert!(share_by_budget(budget), "budget {} MB shares", budget >> 20);
+        }
+        for budget in [SHARE_UNDER, 11500 << 20, 16 * GIB, 24 * GIB] {
+            assert!(!share_by_budget(budget), "budget {} MB keeps its own copies", budget >> 20);
         }
     }
 
