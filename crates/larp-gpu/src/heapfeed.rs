@@ -59,7 +59,10 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+mod fastcopy;
+mod keep;
+use crate::staging::{Piece, Staging};
+use keep::{Made, Want};
 
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
@@ -898,6 +901,7 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 
 /// Releases idle upload arenas of the feed and of its shards ([`shards`]).
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    keep::sweep();
     let mut released = match FEED.try_lock() {
         Ok(mut feed) => feed.staging.trim(finished, now).len(),
         Err(_) => return,
@@ -984,9 +988,28 @@ fn uploads_made(arena: bool, bytes: u64) {
 /// the run, so it is read where it is; a fault all the same goes to the
 /// kernel's read, and a range the kernel cannot read either is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
+    if len >= 8192 && fastcopy::on() && len >= fastcopy::min_bytes() && fastcopy::shared().has_helpers() {
+        let landed = fastcopy::copy(src, dst, len);
+        #[cfg(feature = "diagnostics")]
+        fastcopy::tally(landed.as_ref().is_some_and(|l| l.helped), len);
+        if let Some(landed) = landed {
+            let _ = landed.helped;
+            if !landed.faulted.contains(&true) {
+                return;
+            }
+            // A single unreadable page invalidates the entire original range.
+            // The helpers are joined before retrying or zeroing that range.
+            return take_faulted(src, dst, len);
+        }
+    }
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
+    take_faulted(src, dst, len);
+}
+
+#[cold]
+fn take_faulted(src: usize, dst: *mut u8, len: usize) {
     count(FAULTED, 1);
     // SAFETY: `dst` is a private staging range or an exclusively owned
     // mapped destination of `len` bytes. Zero-initialize before forming
@@ -1104,7 +1127,7 @@ impl Feed {
         );
         for block in &blocks {
             let block_len = (block.end - block.start) as usize;
-            let piece = match self.staging.cut_from(block_len as u64, made) {
+            let piece = match keep::cut_from(&mut self.staging, block_len as u64, made) {
                 Ok(p) => p,
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
@@ -1269,7 +1292,7 @@ impl Feed {
         let data = if let Some(data) = extend {
             data
         } else {
-            let piece = self.staging.cut_from(len, made)?;
+            let piece = keep::cut_from(&mut self.staging, len, made)?;
             let data = piece.data;
             self.push_queued(piece, at, len);
             data
@@ -1639,7 +1662,7 @@ struct SubmitUploads<'a> {
 impl ChunkStaging for SubmitUploads<'_> {
     fn cut(&mut self, bytes: usize) -> Option<ChunkCut<'_>> {
         let piece = loop {
-            match self.staging.cut_from(bytes as u64, self.made) {
+            match keep::cut_from(self.staging, bytes as u64, self.made) {
                 Ok(piece) => break piece,
                 Err(want) => {
                     drop(self.made.take());
@@ -1919,7 +1942,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                     i += 1;
                     continue;
                 }
-                match s.staging.cut_from(byte_len as u64, &mut made) {
+                match keep::cut_from(&mut s.staging, byte_len as u64, &mut made) {
                     Ok(Piece { buffer, offset, data, arena }) => {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
                         writing[generation].fetch_add(1, Ordering::AcqRel);
@@ -3642,6 +3665,8 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    fastcopy::line(frames);
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -4016,13 +4041,16 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {
-        if q.arena.is_none() && q.pieces > 0 && let Upload::Direct { buffer, .. } = q.source {
-            crate::host::retire(buffer);
+        if q.arena.is_none() && q.pieces > 0 && let Upload::Direct { buffer, data } = q.source {
+            debug_assert_eq!(q.offset, 0);
+            if let Some(buffer) = keep::keep(buffer, data as *mut u8, number) {
+                crate::host::retire(buffer);
+            }
         }
     }
     for chunk in chunks.drain(..) {
-        if chunk.arena.is_none() {
-            crate::host::retire(chunk.buffer);
+        if chunk.arena.is_none() && let Some(buffer) = keep::keep(chunk.buffer, chunk.data, number) {
+            crate::host::retire(buffer);
         }
     }
     CHUNKS.set(chunks);
