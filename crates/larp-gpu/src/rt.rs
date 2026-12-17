@@ -10091,12 +10091,16 @@ fn tl_refit_flags(top: bool, flags: u32, on: bool) -> u32 {
     if top && on { flags | ALLOW_UPDATE } else { flags }
 }
 
-/// `LARP_RT_TL_REFIT` (default on; `0`, `off`, `false` or `no` turns it off):
-/// the builds between full builds, `LARP_RT_TL_REFIT_EVERY` (default 8).
+/// `LARP_RT_TL_REFIT` (on by default under Wine, off on native Windows; `1`, `on`, `true` or
+/// `yes` turns it on, `0`, `off`, `false` or `no` turns it off): the builds between full builds,
+/// `LARP_RT_TL_REFIT_EVERY` (default 8). On native Windows drivers `ALLOW_UPDATE` costs a fast
+/// build about half a millisecond per top level, and a refit from a stale instance snapshot is
+/// not safe, so refits stay opt-in there. Default adapted from larp-more-better v0.6.3
+/// (`rt.rs`, `tl_refit_every`/`refit_on_from`), GPL-3.0-or-later.
 fn tl_refit_every() -> Option<u32> {
     static EVERY: OnceLock<Option<u32>> = OnceLock::new();
     *EVERY.get_or_init(|| {
-        let on = tl_refit_on_from(std::env::var("LARP_RT_TL_REFIT").ok().as_deref());
+        let on = tl_refit_on_from(std::env::var("LARP_RT_TL_REFIT").ok().as_deref(), crate::host::on_wine());
         let every = tl_refit_every_from(std::env::var("LARP_RT_TL_REFIT_EVERY").ok().as_deref());
         tracing::info!(
             on,
@@ -10107,8 +10111,13 @@ fn tl_refit_every() -> Option<u32> {
     })
 }
 
-fn tl_refit_on_from(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+/// `LARP_RT_TL_REFIT`: an explicit on or off wins; anything else falls back to `wine`.
+fn tl_refit_on_from(value: Option<&str>, wine: bool) -> bool {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => wine,
+    }
 }
 
 fn tl_refit_every_from(value: Option<&str>) -> u32 {
@@ -11990,12 +11999,20 @@ mod tl_refit_tests {
     }
 
     #[test]
-    fn settings_default_on_and_turn_off_only_when_asked() {
-        assert!(tl_refit_on_from(None));
-        assert!(tl_refit_on_from(Some("1")));
-        assert!(tl_refit_on_from(Some("on")));
+    fn settings_default_on_only_under_wine_and_explicit_values_win() {
+        // Unset: on under Wine, off on native Windows.
+        assert!(tl_refit_on_from(None, true));
+        assert!(!tl_refit_on_from(None, false));
+        // Unrecognised values fall back to the platform default.
+        assert!(tl_refit_on_from(Some("maybe"), true));
+        assert!(!tl_refit_on_from(Some(""), false));
+        for on in ["1", "on", " ON", "true", "yes"] {
+            assert!(tl_refit_on_from(Some(on), false), "{on}");
+            assert!(tl_refit_on_from(Some(on), true), "{on}");
+        }
         for off in ["0", "off", " OFF", "false", "no"] {
-            assert!(!tl_refit_on_from(Some(off)), "{off}");
+            assert!(!tl_refit_on_from(Some(off), true), "{off}");
+            assert!(!tl_refit_on_from(Some(off), false), "{off}");
         }
         assert_eq!(tl_refit_every_from(None), 8);
         assert_eq!(tl_refit_every_from(Some("0")), 1);
