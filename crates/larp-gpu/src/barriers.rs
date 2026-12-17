@@ -1978,6 +1978,137 @@ pub(crate) fn coalesce_list_barriers() -> bool {
     *ON.get_or_init(|| crate::enabled_by_default("LARP_COALESCE_LIST_BARRIERS"))
 }
 
+/// A default-on runtime switch's raw value (`None`: unset): on unless it is
+/// `0`, `off`, `false` or `no` (trimmed, any case).
+pub(crate) fn runtime_switch_on(raw: Option<&str>) -> bool {
+    !matches!(raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// `LARP_LIST_START_DEDUP` (default on; `0`/`off`/`false`/`no` turns it
+/// off): a title barrier call whose global barriers are all covered by
+/// globals already pending on the list joins the pending batch (one host
+/// `Barrier` call) even when that batch holds texture transitions
+/// ([`Batch::try_merge`]); and the title's legacy UAV-only barrier calls are
+/// deduplicated and joined with the pending enhanced batch
+/// (`crate::list` `barrier`, [`legacy_uav_wait`]). Most of a list's start is
+/// such barrier calls, each its own `Barrier` call before.
+pub(crate) fn list_start_dedup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = runtime_switch_on(std::env::var("LARP_LIST_START_DEDUP").ok().as_deref());
+        tracing::info!(on, "barriers: list-start barrier dedup (LARP_LIST_START_DEDUP)");
+        on
+    })
+}
+
+/// Title barrier calls joined to the pending batch by [`globals_subsumed`]
+/// (`LARP_LIST_START_DEDUP`), and legacy UAV barriers left out or joined to
+/// the enhanced batch, since the start.
+pub(crate) static LIST_START_DEDUPED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether `pending` (the globals of a batch not recorded yet) cover every
+/// one of `incoming` on both sync and both access slots, so a call that
+/// follows the batch with no work between orders nothing the batch does
+/// not: the same work stands before both, and every stage and access the
+/// incoming entries wait for or make available is already waited for and
+/// made available by a pending one ([`sync_covers`], [`access_covers`]).
+/// Split halves, `NO_ACCESS` and `FULL` entries (ordering boundaries) are
+/// never dropped and never cover.
+fn globals_subsumed(pending: &[Global], incoming: &[Global]) -> bool {
+    !incoming.is_empty()
+        && !ordering_boundary(pending, &[])
+        && !ordering_boundary(incoming, &[])
+        && incoming.iter().all(|&g| {
+            pending.iter().any(|&p| {
+                sync_covers(p.sync[0], g.sync[0])
+                    && sync_covers(p.sync[1], g.sync[1])
+                    && access_covers(p.access[0], g.access[0])
+                    && access_covers(p.access[1], g.access[1])
+            })
+        })
+}
+
+/// A legacy `ResourceBarrier` UAV barrier with no resource as the global
+/// barrier the enhanced barriers specification equates it with: every
+/// stage's unordered-access writes before, every stage's unordered access
+/// after.
+pub(crate) const UAV_GLOBAL: Global =
+    Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] };
+
+/// `LARP_LIST_START_DEDUP`: the title's legacy barrier call that holds only
+/// UAV barriers on no resource (or a buffer, which has no host resource),
+/// recorded as [`UAV_GLOBAL`] joined with the enhanced barriers pending on
+/// `list` into one `Barrier` call where they merge ([`Batch::try_merge`]),
+/// and flushed at once: the wait stands exactly where the legacy barrier
+/// stood, ahead of anything recorded after it, whether or not it notes its
+/// work. False (nothing recorded) without coalesced list barriers.
+pub(crate) fn legacy_uav_wait(list: &HostList) -> bool {
+    if !coalesce_list_barriers() {
+        return false;
+    }
+    list.bump_indirect_epoch();
+    list.queue_barriers(&[UAV_GLOBAL], &[]);
+    // Flushes the joined batch now. A UAV wait writes nothing: synced depth
+    // twins stay synced, as at the title's other waits.
+    list.note_gpu_barrier_work();
+    LIST_START_DEDUPED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// `LARP_S3_FAST_CLEAR` (default on; `0`/`off`/`false`/`no` turns it off):
+/// a title clear of a render target or depth view whose rectangles include
+/// one covering the whole view is recorded as a clear of the whole view
+/// (no rectangles), which the card's raster back end clears by its
+/// compression metadata (a fast clear) where a rectangle clear writes every
+/// texel. The texels cleared are the same ([`clear_rects_cover`]).
+///
+/// Adapted under GPL-3.0-or-later from larp-more-better v0.6.1
+/// (`crates/larp-gpu/src/barriers.rs`, `LARP_S3_FAST_CLEAR`). Its other
+/// half there, `KnownZero` birth elision, leaves out the zeroing of a
+/// freshly committed texture discarded into use; this layer zeroes no
+/// discarded texture (a discard keeps what the memory holds, as the title's
+/// own barriers state it), so there is nothing of that kind to leave out,
+/// and no clear of the title's is ever skipped: only its form changes.
+pub(crate) fn s3_fast_clear_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = runtime_switch_on(std::env::var("LARP_S3_FAST_CLEAR").ok().as_deref());
+        tracing::info!(on, "barriers: whole-view fast clears for covering rectangles (LARP_S3_FAST_CLEAR)");
+        on
+    })
+}
+
+/// Title clears recorded as whole-view clears ([`s3_fast_clear_enabled`]),
+/// since the start: render target views, depth views.
+pub(crate) static S3_FAST_CLEARS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether one of `rects` (left, top, right, bottom; D3D12 clips a clear's
+/// rectangles to its view) covers every texel of a view `width` by
+/// `height` texels: the clear of the rectangles then clears what a clear of
+/// the whole view does. An empty list or a zero-sized view never counts
+/// (the caller has no rectangles to drop, or no extent to prove). Only one
+/// rectangle covering by itself counts; a union of several is not proved.
+pub(crate) fn clear_rects_cover(rects: impl IntoIterator<Item = [i32; 4]>, width: u64, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let (width, height) = (i64::try_from(width).unwrap_or(i64::MAX), i64::from(height));
+    rects.into_iter().any(|[left, top, right, bottom]| {
+        left <= 0 && top <= 0 && i64::from(right) >= width && i64::from(bottom) >= height
+    })
+}
+
+/// The extent of mip `mip` of a texture of `width` by `height` texels at mip
+/// zero: each halved per mip, never below one. `None` past the last mip.
+pub(crate) fn mip_extent(width: u64, height: u32, mips: u16, mip: u32) -> Option<(u64, u32)> {
+    if mip >= u32::from(mips.max(1)) || mip >= 64 {
+        return None;
+    }
+    Some(((width >> mip).max(1), (height.checked_shr(mip).unwrap_or(0)).max(1)))
+}
+
 fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
     if a[1] == 0 || b[1] == 0 {
         // Never guess the flattened index of a mip/slice/plane rectangle.
@@ -2019,12 +2150,34 @@ impl Batch {
     /// clear this batch before accepting the new one. Never move a global
     /// wait ahead of a texture transition (record emits the global group first).
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
+        self.try_merge_with(globals, textures, list_start_dedup_enabled())
+    }
+
+    /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` given: `subsume`
+    /// lets a call whose globals the pending globals all cover
+    /// ([`globals_subsumed`]) join a batch that holds textures, its globals
+    /// left out (nothing moves ahead of a pending transition: the pending
+    /// globals are recorded where they stood).
+    pub(crate) fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], subsume: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
+        let mut globals = globals;
         if !self.is_empty() {
             if self.full() && globals == [FULL] && textures.is_empty() {
                 return true;
+            }
+            if subsume
+                && !self.textures.is_empty()
+                && !globals.is_empty()
+                && globals_subsumed(&self.globals, globals)
+                && !ordering_boundary(&[], textures)
+                && !textures.iter().any(|b| {
+                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+                })
+            {
+                LIST_START_DEDUPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                globals = &[];
             }
             if (!self.textures.is_empty() && !globals.is_empty())
                 || ordering_boundary(&self.globals, &self.textures)
@@ -3139,6 +3292,137 @@ mod tests {
         assert_eq!(batch.textures[0].layout, [0, 1]);
         assert_eq!(batch.textures[0].sub, WHOLE);
         assert!(Batch::new(&[FULL], &[]).full());
+    }
+
+    #[test]
+    fn runtime_switches_default_on_and_turn_off_only_by_name() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("auto"), Some(" yes ")] {
+            assert!(runtime_switch_on(on), "{on:?}");
+        }
+        for off in [Some("0"), Some("off"), Some("OFF"), Some("false"), Some("False"), Some(" no "), Some("0 ")] {
+            assert!(!runtime_switch_on(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn s3_fast_clear_takes_only_a_rectangle_that_covers_the_whole_view() {
+        // Exactly the view, and past it (D3D12 clips to the view).
+        assert!(clear_rects_cover([[0, 0, 3840, 2160]], 3840, 2160));
+        assert!(clear_rects_cover([[-8, -8, 4096, 4096]], 3840, 2160));
+        // One covering rectangle among others.
+        assert!(clear_rects_cover([[0, 0, 16, 16], [0, 0, 3840, 2160]], 3840, 2160));
+        // Short by one texel on any side, or offset: rectangles kept.
+        for r in [[1, 0, 3840, 2160], [0, 1, 3840, 2160], [0, 0, 3839, 2160], [0, 0, 3840, 2159]] {
+            assert!(!clear_rects_cover([r], 3840, 2160), "{r:?}");
+        }
+        // Two halves cover the view together, but a union is not proved.
+        assert!(!clear_rects_cover([[0, 0, 1920, 2160], [1920, 0, 3840, 2160]], 3840, 2160));
+        // No rectangles, empty or inverted ones, or a view with no extent.
+        assert!(!clear_rects_cover([], 3840, 2160));
+        assert!(!clear_rects_cover([[0, 0, 0, 0], [3840, 2160, 0, 0]], 3840, 2160));
+        assert!(!clear_rects_cover([[0, 0, 1, 1]], 0, 1));
+        assert!(!clear_rects_cover([[0, 0, 1, 1]], 1, 0));
+        // A width past i32 can never be covered by an i32 rectangle.
+        assert!(!clear_rects_cover([[0, 0, i32::MAX, i32::MAX]], u64::from(u32::MAX) + 1, 1));
+    }
+
+    #[test]
+    fn s3_view_extent_follows_the_views_mip_and_stops_past_the_last() {
+        assert_eq!(mip_extent(3840, 2160, 12, 0), Some((3840, 2160)));
+        assert_eq!(mip_extent(3840, 2160, 12, 1), Some((1920, 1080)));
+        assert_eq!(mip_extent(3840, 2160, 12, 11), Some((1, 1)));
+        assert_eq!(mip_extent(3840, 2160, 12, 12), None);
+        assert_eq!(mip_extent(3840, 1, 12, 3), Some((480, 1)));
+        // MipLevels 0 in a description read back still has mip zero.
+        assert_eq!(mip_extent(64, 64, 0, 0), Some((64, 64)));
+        assert_eq!(mip_extent(64, 64, u16::MAX, 64), None);
+        // A half-size mip's rectangle never clears the full-size view.
+        let (w, h) = mip_extent(3840, 2160, 12, 1).unwrap();
+        assert!(clear_rects_cover([[0, 0, 1920, 1080]], w, h));
+        assert!(!clear_rects_cover([[0, 0, 1920, 1080]], 3840, 2160));
+    }
+
+    fn global(sync: u32, access: u32) -> Global {
+        Global { sync: [sync; 2], access: [access; 2] }
+    }
+
+    fn whole(resource: usize, layout: [u32; 2]) -> Texture {
+        Texture {
+            sync: [SYNC_ALL_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout,
+            resource: resource as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn list_start_dedup_joins_calls_whose_globals_the_pending_ones_cover() {
+        let wide = global(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE);
+        let narrow = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        let (a, b) = (whole(0x1000, [3, 6]), whole(0x2000, [3, 6]));
+        // Off: a call with a global never joins a batch holding textures.
+        let mut pending = Batch::new(&[wide], &[a]);
+        assert!(!pending.try_merge_with(&[narrow], &[b], false));
+        assert_eq!((pending.globals.len(), pending.textures.len()), (1, 1));
+        // On: the covered global is left out, the texture joins, in order.
+        assert!(pending.try_merge_with(&[narrow], &[b], true));
+        assert_eq!(pending.globals, [wide]);
+        assert_eq!(pending.textures.len(), 2);
+        assert_eq!(pending.textures[1].resource, b.resource);
+        // The same global again with no texture adds nothing.
+        assert!(pending.try_merge_with(&[wide], &[], true));
+        assert_eq!((pending.globals.len(), pending.textures.len()), (1, 2));
+    }
+
+    #[test]
+    fn list_start_dedup_never_moves_an_uncovered_or_boundary_global_ahead_of_a_transition() {
+        let narrow = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        let wide = global(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE);
+        let a = whole(0x1000, [3, 6]);
+        let fresh = |g: &[Global]| Batch::new(g, &[a]);
+        // A wider global than the pending one: not covered.
+        assert!(!fresh(&[narrow]).try_merge_with(&[wide], &[], true));
+        // Another stage: not covered.
+        assert!(!fresh(&[narrow]).try_merge_with(&[global(SYNC_PIXEL_SHADING, ACCESS_UNORDERED_ACCESS)], &[], true));
+        // One of two incoming globals uncovered: the call stays apart.
+        assert!(!fresh(&[wide]).try_merge_with(&[narrow, global(SYNC_COPY, ACCESS_COPY_DEST)], &[], true));
+        // FULL, split halves and NO_ACCESS are boundaries on either side.
+        assert!(!fresh(&[FULL]).try_merge_with(&[narrow], &[], true));
+        assert!(!fresh(&[wide]).try_merge_with(&[FULL], &[], true));
+        let split = Global { sync: [SYNC_COMPUTE_SHADING | SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..narrow };
+        assert!(!fresh(&[wide]).try_merge_with(&[split], &[], true));
+        let none = Global { access: [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], ..narrow };
+        assert!(!fresh(&[wide]).try_merge_with(&[none], &[], true));
+        // A covered global whose texture overlaps a pending transition, or
+        // is a boundary itself (discard), keeps both calls apart.
+        let chained = Texture { layout: [6, 3], ..a };
+        assert!(!fresh(&[wide]).try_merge_with(&[narrow], &[chained], true));
+        let discard = Texture { flags: BARRIER_FLAG_DISCARD, ..whole(0x3000, [3, 6]) };
+        assert!(!fresh(&[wide]).try_merge_with(&[narrow], &[discard], true));
+        // A pending batch of globals alone still merges as before.
+        let mut globals_only = Batch::new(&[wide], &[]);
+        assert!(globals_only.try_merge_with(&[narrow], &[a], true));
+        assert_eq!(globals_only.globals, [wide]);
+    }
+
+    #[test]
+    fn list_start_dedup_subsumption_matches_the_spec_coverage_rules() {
+        let uav = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        // ALL_SHADING supersedes compute shading; COMMON access covers a specific one.
+        assert!(globals_subsumed(&[global(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS)], &[uav]));
+        assert!(globals_subsumed(&[global(SYNC_COMPUTE_SHADING, ACCESS_COMMON)], &[uav]));
+        // A specific access never covers COMMON.
+        assert!(!globals_subsumed(&[uav], &[global(SYNC_COMPUTE_SHADING, ACCESS_COMMON)]));
+        // Nothing incoming proves nothing; nothing pending covers nothing.
+        assert!(!globals_subsumed(&[uav], &[]));
+        assert!(!globals_subsumed(&[], &[uav]));
+        // The legacy UAV wait's global is one D3D12 takes, covers itself,
+        // and is no boundary.
+        assert!(UAV_GLOBAL.global_takes());
+        assert!(globals_subsumed(&[UAV_GLOBAL], &[UAV_GLOBAL, uav]));
+        assert!(!ordering_boundary(&[UAV_GLOBAL], &[]));
     }
 
     #[test]

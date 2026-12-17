@@ -13830,14 +13830,18 @@ impl HostList {
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        // Stencil alone cannot prove a pair with a separate depth plane.
-        if copied && twin.plane.is_none()
+        // Stencil alone cannot prove a pair with a separate depth plane,
+        // except behind the copy into the twins (`LARP_TWIN_SKIP_CLEAN`).
+        if copied && twin_proves_after_copy(twin.plane.is_some(), colour, twin_skip_clean())
             && let Some(entry) = known
         {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
             let mut tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             tracker.record(entry);
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
+            if twin.plane.is_some() {
+                TWIN_SKIP_CLEAN_PROVED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         copied
     }
@@ -16729,13 +16733,14 @@ impl Meter {
                  one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
                  depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
                  pairs with a plane pass proved behind the pass (LARP_TWIN_OPT), so far: {}, their copies left out: {}; \
-                 plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}",
+                 plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}; pairs with a plane pass                  proved behind the copy into their twins (LARP_TWIN_SKIP_CLEAN), so far: {}",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
                 TWIN_OPT_PROVED[0].load(Ordering::Relaxed),
                 TWIN_OPT_PROVED[1].load(Ordering::Relaxed),
                 TWIN_FAST_FOLDED.load(Ordering::Relaxed),
+                TWIN_SKIP_CLEAN_PROVED.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
@@ -16746,6 +16751,13 @@ impl Meter {
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
+            );
+            tracing::debug!(
+                "so far: title barrier calls joined to a pending batch whose globals cover theirs {}, legacy UAV                  barriers left out or joined to the enhanced batch {} (LARP_LIST_START_DEDUP); clears of whole                  render target views {} and depth views {} for covering rectangles (LARP_S3_FAST_CLEAR)",
+                crate::barriers::LIST_START_DEDUPED[0].load(Ordering::Relaxed),
+                crate::barriers::LIST_START_DEDUPED[1].load(Ordering::Relaxed),
+                crate::barriers::S3_FAST_CLEARS[0].load(Ordering::Relaxed),
+                crate::barriers::S3_FAST_CLEARS[1].load(Ordering::Relaxed),
             );
             crate::cardzones::report();
             #[cfg(not(feature = "diagnostics"))]
@@ -19152,6 +19164,50 @@ static TWIN_OPT_PROVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// the texture starting there, with no layout change to COMMON between.
 static TWIN_FAST_FOLDED: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_TWIN_SKIP_CLEAN` (default on; `0`/`off`/`false`/`no` turns it
+/// off): a depth texture with a stencil plane and its twins are proved
+/// clean behind the copy of the stencil plane into its twin
+/// ([`HostList::twin_in`]), not only behind the pass that draws the depth
+/// plane's twin back ([`HostList::twin_out`]).
+///
+/// Behind that copy the stencil plane and its twin are equal. The depth
+/// plane's twin is not given the plane (the shortcut of
+/// [`record_twin_copy`]: nothing of the title's writes the plane but the
+/// twin's pass, so the two already hold the same). From there, while
+/// nothing may write the depth texture or either twin (the proof is
+/// dropped, as every proof of the list is, at any command that may: a
+/// draw, a copy, a clear, a dispatch that stores to images, a use that
+/// writes one of the three, a discard), what the texture holds is what the
+/// title's shaders left in it: the next copy out of the twins and its
+/// plane pass would write the texture with what it already holds (or, were
+/// the plane's twin behind, with less), and the next copy into the twins
+/// would copy the stencil plane its twin already holds. Both are left out
+/// ([`TwinSyncTracker::covers`]). Generations are not carried across
+/// lists: lists are recorded on many threads in no order of their run, so
+/// a list proves only what its own commands did.
+fn twin_skip_clean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::barriers::runtime_switch_on(std::env::var("LARP_TWIN_SKIP_CLEAN").ok().as_deref());
+        tracing::info!(on, "host: depth/stencil twins proved clean behind the copy into them (LARP_TWIN_SKIP_CLEAN)");
+        on
+    })
+}
+
+/// [`twin_skip_clean`], since the start: pairs with a plane pass proved
+/// behind the copy of the stencil plane into its twin.
+static TWIN_SKIP_CLEAN_PROVED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a twin copy just recorded (`colour`: into the twins) proves the
+/// pair equal for the list's later copies ([`TwinSync`]): always for a
+/// texture of one plane; for one with a depth plane pass, only behind the
+/// copy into the twins and with `skip_clean` ([`twin_skip_clean`]). Behind
+/// a stencil copy out of the twin the depth plane's pass still follows
+/// ([`HostList::twin_out`] proves the pair behind the pass itself).
+fn twin_proves_after_copy(has_plane: bool, colour: bool, skip_clean: bool) -> bool {
+    !has_plane || (colour && skip_clean)
+}
+
 /// Whether [`HostList::twin_out`] leaves the depth texture in
 /// DEPTH_STENCIL_WRITE behind its plane pass: only where the caller asked
 /// (its next barrier of the texture can start there), the pass drew (with
@@ -20753,6 +20809,88 @@ mod removal_report_tests {
         let written = work_after_command(padded, || tracker.retain_after_write(pair.colour, true));
         assert_eq!(work_after_command(written, || true), GPU_COMMANDS);
         assert!(!tracker.covers(pair));
+    }
+
+    #[test]
+    fn twin_skip_clean_proves_plane_pairs_only_behind_the_copy_into_the_twins() {
+        // One-plane pairs: proved behind a copy either way, switch or not.
+        for (colour, skip) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert!(twin_proves_after_copy(false, colour, skip));
+        }
+        // Pairs with a depth plane pass: only the copy into the twins, and
+        // only with LARP_TWIN_SKIP_CLEAN. Out of the twins the pass follows.
+        assert!(twin_proves_after_copy(true, true, true));
+        assert!(!twin_proves_after_copy(true, true, false));
+        assert!(!twin_proves_after_copy(true, false, true));
+        assert!(!twin_proves_after_copy(true, false, false));
+    }
+
+    #[test]
+    fn twin_skip_clean_skips_the_copy_out_only_while_nothing_writes_the_pair() {
+        const DEPTH: usize = 0x10;
+        const STENCIL_TWIN: usize = 0x20;
+        const PLANE_TWIN: usize = 0x30;
+        // A depth texture with a stencil plane: two planes, one mip, one slice.
+        let pair = TwinSync {
+            plane: PLANE_TWIN,
+            ..TwinSync::for_copy(DEPTH, STENCIL_TWIN, crate::barriers::WHOLE, [1, 1, 2], false).unwrap()
+        };
+        // What `HostList::twin_copy` does at a copy in (`colour`) or out,
+        // returning whether it recorded the copy (and, out, the plane pass).
+        let copy = |tracker: &mut TwinSyncTracker, work: &mut u8, colour: bool, skip: bool| {
+            if *work == GPU_TWIN_SYNCED && tracker.covers(pair) {
+                return false;
+            }
+            if work_after_command(*work, || tracker.retain_after_write(if colour { STENCIL_TWIN } else { DEPTH }, true))
+                != GPU_TWIN_SYNCED
+            {
+                tracker.clear();
+                *work = GPU_COMMANDS;
+            }
+            if twin_proves_after_copy(true, colour, skip) {
+                tracker.record(pair);
+                *work = GPU_TWIN_SYNCED;
+            }
+            true
+        };
+        // In, nothing written, out: the copy out and its pass are left out,
+        // and so is the next copy in.
+        let (mut tracker, mut work) = (TwinSyncTracker::default(), GPU_COMMANDS);
+        assert!(copy(&mut tracker, &mut work, true, true));
+        assert!(!copy(&mut tracker, &mut work, false, true));
+        assert!(!copy(&mut tracker, &mut work, true, true));
+        // A shader's unordered access to the depth texture (its twins),
+        // the plane's twin or the stencil twin written: the copy out runs.
+        for written in [DEPTH, PLANE_TWIN, STENCIL_TWIN] {
+            let (mut tracker, mut work) = (TwinSyncTracker::default(), GPU_COMMANDS);
+            assert!(copy(&mut tracker, &mut work, true, true));
+            work = work_after_command(work, || tracker.retain_after_write(written, true));
+            assert!(copy(&mut tracker, &mut work, false, true), "{written:#x}");
+        }
+        // A draw, a clear or a copy (any command that does not preserve
+        // twins) between: the copy out runs.
+        let (mut tracker, mut work) = (TwinSyncTracker::default(), GPU_COMMANDS);
+        assert!(copy(&mut tracker, &mut work, true, true));
+        work = work_after_command(work, || false);
+        assert_eq!(work, GPU_COMMANDS);
+        assert!(copy(&mut tracker, &mut work, false, true));
+        // A command that cannot write a twin (a buffer-only dispatch, a
+        // barrier) keeps the proof.
+        let (mut tracker, mut work) = (TwinSyncTracker::default(), GPU_COMMANDS);
+        assert!(copy(&mut tracker, &mut work, true, true));
+        work = work_after_command(work, || true);
+        assert!(!copy(&mut tracker, &mut work, false, true));
+        // Off: every copy and pass is recorded, as before.
+        let (mut tracker, mut work) = (TwinSyncTracker::default(), GPU_COMMANDS);
+        assert!(copy(&mut tracker, &mut work, true, false));
+        assert!(copy(&mut tracker, &mut work, false, false));
+        assert!(copy(&mut tracker, &mut work, true, false));
+        // A proof of another pair, or of part of a range, never covers this one.
+        let other = TwinSync { depth: 0x40, ..pair };
+        let mut tracker = TwinSyncTracker::default();
+        tracker.record(other);
+        assert!(!tracker.covers(pair));
+        assert!(!TwinSync { plane: 0, ..pair }.covers(pair));
     }
 
     #[test]
