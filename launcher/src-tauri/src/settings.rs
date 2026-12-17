@@ -67,7 +67,8 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("vehicle_max_texture_quality", "ultra"),
     ("vehicle_hd_count", "2"),
     ("volumetrics_lighting_quality", "medium"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    // Keep the raymarch grid aligned with interior occlusion under DLSS.
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
     ("water_lighting_quality", "high"),
     ("water_simulation_quality", "high"),
     ("water_surface_wave_sim_quality", "high"),
@@ -373,6 +374,8 @@ mod tests {
         let changes = ps5_pro_values();
         assert_eq!(PS5_PRO_PRESET.len(), 59);
         assert_eq!(changes.len(), 59);
+        assert_eq!(changes["draw_scale"], "150%");
+        assert_eq!(changes["volumetrics_raymarch_resolution_unclamped"], "off");
         for &(key, value) in PS5_PRO_PRESET {
             let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
             assert!(
@@ -390,6 +393,7 @@ mod tests {
         let original = concat!(
             "\u{feff}; custom settings\r\n[picture]\r\nhdr = on ; keep this\n",
             "frame_rate = 30\r\n[untested]\r\nalpha_transmission = ultra\r\n",
+            "volumetrics_raymarch_resolution_unclamped = on\r\n",
             "unknown_key = untouched",
         );
         atomic_write(&path(dir), original.as_bytes()).unwrap();

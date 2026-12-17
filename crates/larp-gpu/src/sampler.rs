@@ -2,8 +2,192 @@
 //! description (`CreateSamplerX`), which names the hardware's sampler
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
+//! Secondary bias, live sampler updates and anisotropy adapted from
+//! larp-more-better v0.6.3 (GPL-3.0-or-later).
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
+
+fn parse_aniso16(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|on| v.trim().eq_ignore_ascii_case(on))
+    })
+}
+
+pub(crate) fn aniso16_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_aniso16(std::env::var("LARP_ANISO_16").ok().as_deref()))
+}
+
+/// Keep the filter and reduction mode intact. Only existing anisotropic
+/// filters have the anisotropic bit set, including comparison filters.
+pub(crate) fn promote(mut desc: D3D12_SAMPLER_DESC, enabled: bool) -> D3D12_SAMPLER_DESC {
+    if enabled && desc.Filter.0 & 0x40 != 0 {
+        desc.MaxAnisotropy = 16;
+    }
+    desc
+}
+
+/// Signed 2.4 fixed-point secondary bias, already decoded by the title.
+pub(crate) fn secondary(words: &[u32; 27]) -> f32 {
+    let bias = f32::from_bits(words[12]);
+    if bias.is_finite() {
+        bias.clamp(-2.0, 31.0 / 16.0)
+    } else {
+        0.0
+    }
+}
+
+const QUALITY_OFFSET: f32 = 0.58;
+
+/// Soften the negative secondary bias without crossing zero. Before the
+/// first scale observation infer the ratio from the title's log2(r) - 1.
+fn auto_offset_for_scale(scale: f32, second: f32) -> f32 {
+    let x = if scale > 0.2 && scale <= 1.0 {
+        -scale.log2()
+    } else {
+        (-(second + 1.0)).max(0.0)
+    };
+    let offset = if x <= 1.0 {
+        x
+    } else {
+        1.0 + (x - 1.0) * (0.25 / 0.585)
+    };
+    ((offset * 100.0).round() / 100.0).max(QUALITY_OFFSET)
+}
+
+pub(crate) fn softened(second: f32, ratio: Option<f32>) -> f32 {
+    if second < 0.0 {
+        (second + auto_offset_for_scale(ratio.unwrap_or_default(), second)).min(0.0)
+    } else {
+        second
+    }
+}
+
+/// Keep the original words, never a previously adjusted descriptor.
+#[derive(Default)]
+struct Marked(HashMap<usize, [u32; 27]>);
+
+impl Marked {
+    fn written(&mut self, at: usize, words: Option<&[u32; 27]>) {
+        if let Some(words) = words.filter(|w| secondary(w) < 0.0) {
+            self.0.insert(at, *words);
+        } else {
+            self.0.remove(&at);
+        }
+    }
+}
+
+/// One registration owned by the sampler heap. The registry holds only
+/// weak references so retiring a heap also retires its slot addresses.
+pub(crate) struct LiveHeap {
+    device: ID3D12Device,
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: usize,
+    count: usize,
+    marked: Mutex<Marked>,
+    #[cfg(test)]
+    rewrites: std::sync::atomic::AtomicUsize,
+}
+
+static HEAPS: Mutex<Vec<Weak<LiveHeap>>> = Mutex::new(Vec::new());
+
+#[allow(dead_code)]
+pub(crate) fn note_heap(heap: &ID3D12DescriptorHeap) -> Option<Arc<LiveHeap>> {
+    // SAFETY: query the live heap and its owning device, retaining both.
+    let (desc, start, device, step) = unsafe {
+        let desc = heap.GetDesc();
+        if desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER {
+            return None;
+        }
+        let mut device: Option<ID3D12Device> = None;
+        heap.GetDevice(&mut device).ok()?;
+        let device = device?;
+        let step = device.GetDescriptorHandleIncrementSize(desc.Type) as usize;
+        (
+            desc,
+            heap.GetCPUDescriptorHandleForHeapStart().ptr,
+            device,
+            step,
+        )
+    };
+    let live = Arc::new(LiveHeap {
+        device,
+        _heap: heap.clone(),
+        start,
+        step,
+        count: desc.NumDescriptors as usize,
+        marked: Mutex::default(),
+        #[cfg(test)]
+        rewrites: Default::default(),
+    });
+    let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps.retain(|h| h.strong_count() > 0);
+    heaps.push(Arc::downgrade(&live));
+    Some(live)
+}
+
+impl LiveHeap {
+    #[cfg(test)]
+    pub(crate) fn rewrites(&self) -> usize {
+        self.rewrites.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Serialize the initial write and slot reuse with scale changes.
+    /// Pass None for native descriptors so an old mark cannot survive reuse.
+    #[allow(dead_code)]
+    pub(crate) fn write(
+        &self,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        words: Option<&[u32; 27]>,
+        create: impl FnOnce(),
+    ) {
+        let mut marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        create();
+        if contains_slot(self.start, self.step, self.count, at.ptr) {
+            marked.written(at.ptr, words);
+        }
+    }
+
+    fn remake(&self) {
+        let marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        for (&ptr, words) in &marked.0 {
+            let desc = crate::mip_bias::adjust_console(words);
+            // SAFETY: write recorded only aligned slots in this retained
+            // sampler heap. Slot overwrites take the same lock.
+            unsafe {
+                self.device
+                    .CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr })
+            };
+            #[cfg(test)]
+            self.rewrites
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+fn contains_slot(start: usize, step: usize, count: usize, ptr: usize) -> bool {
+    step != 0
+        && ptr
+            .checked_sub(start)
+            .is_some_and(|n| n.is_multiple_of(step) && n / step < count)
+}
+
+pub(crate) fn render_scale_changed() {
+    let live: Vec<_> = HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for heap in live {
+        heap.remake();
+    }
+}
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,7 +262,7 @@ impl Fields {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    Fields {
+    let desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -91,12 +275,83 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host();
+    promote(desc, aniso16_enabled())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::console;
+    use super::*;
+
+    #[test]
+    fn quality_floor_stabilizes_dlaa_and_softens_lower_scales() {
+        for (scale, expected) in [
+            (1.0, 0.58),
+            (2.0 / 3.0, 0.58),
+            (0.58, 0.79),
+            (0.5, 1.0),
+            (1.0 / 3.0, 1.25),
+        ] {
+            assert_eq!(auto_offset_for_scale(scale, -2.0), expected);
+        }
+        for scale in [1.0f32, 0.77, 0.7, 2.0 / 3.0] {
+            let on_screen = softened(scale.log2() - 1.0, Some(scale)) - scale.log2();
+            assert!((on_screen + 0.42).abs() < 0.001);
+        }
+        assert_eq!(softened(-0.25, Some(0.5)), 0.0);
+        assert_eq!(softened(-2.0, None), -1.0);
+        assert_eq!(softened(0.5, Some(0.5)), 0.5);
+    }
+
+    #[test]
+    fn slot_reuse_forgets_old_marks_and_validates_the_heap_stride() {
+        assert!(contains_slot(64, 16, 2, 64));
+        assert!(contains_slot(64, 16, 2, 80));
+        for ptr in [0, 63, 65, 96, usize::MAX] {
+            assert!(!contains_slot(64, 16, 2, ptr));
+        }
+        assert!(!contains_slot(64, 0, 2, 64));
+        let mut marked = Marked::default();
+        let mut w = [0; 27];
+        w[12] = (-2.585f32).to_bits();
+        assert_eq!(secondary(&w), -2.0);
+        marked.written(64, Some(&w));
+        marked.written(80, Some(&w));
+        marked.written(64, None);
+        assert_eq!(marked.0.len(), 1);
+        assert_eq!(marked.0[&80], w);
+        for value in [0.0f32, -0.0, f32::NAN, f32::NEG_INFINITY, 3.0] {
+            w[12] = value.to_bits();
+            marked.written(80, Some(&w));
+            assert!(marked.0.is_empty());
+        }
+        assert_eq!(secondary(&w), 31.0 / 16.0);
+    }
+
+    #[test]
+    fn aniso16_is_explicit_and_only_promotes_anisotropic_filters() {
+        for raw in [None, Some("0"), Some("off"), Some(""), Some("invalid")] {
+            assert!(!parse_aniso16(raw));
+        }
+        for raw in ["1", " ON ", "true", "Yes"] {
+            assert!(parse_aniso16(Some(raw)));
+        }
+        for (filter, expected) in [
+            (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 4),
+            (D3D12_FILTER_MIN_MAG_MIP_POINT, 4),
+            (D3D12_FILTER_ANISOTROPIC, 16),
+            (D3D12_FILTER_COMPARISON_ANISOTROPIC, 16),
+        ] {
+            let d = D3D12_SAMPLER_DESC {
+                Filter: filter,
+                MaxAnisotropy: 4,
+                ..Default::default()
+            };
+            assert_eq!(promote(d, false).MaxAnisotropy, 4);
+            assert_eq!(promote(d, true).MaxAnisotropy, expected);
+            assert_eq!(promote(d, true).Filter, filter);
+        }
+    }
 
     #[test]
     fn console_passes_title_bias_to_the_shared_policy_unchanged() {

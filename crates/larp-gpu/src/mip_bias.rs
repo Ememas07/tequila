@@ -1,7 +1,6 @@
 //! `LARP_MIP_BIAS`: a texture LOD bias added to the samplers the title makes
 //! (`CreateSampler` and `CreateSamplerX`). Unset or empty: `stable` (below),
-//! which is exactly 0 at native resolution (1.0x, DLAA, the title's own
-//! TAAU), so a native picture's samplers are untouched, and sharpens
+//! which adds zero to ordinary samplers at native resolution and sharpens
 //! textures the upscalers would otherwise leave at the render size's mips.
 //! `off` (or any value that is not a mode or a number): the title's own
 //! bias, the descriptor untouched.
@@ -24,13 +23,12 @@
 //! `min_lod >= max_lod`), and point samplers (point minification and
 //! magnification, not anisotropic).
 //!
-//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
-//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
-//! or 256 samplers, a second logs the histogram of incoming title biases and
-//! changed/kept counts, after which the enabled path is lock-free.
+//! Console samplers marked by a negative secondary bias already contain
+//! upscaler compensation. Use their softened bias instead of stacking a
+//! second automatic offset. Registered slots are rebuilt on scale changes
+//! from their original words (larp-more-better v0.6.3, GPL-3.0-or-later).
+//! Static samplers in root signatures are untouched. After 30 s or 256
+//! samplers we log the incoming bias histogram and stop collecting stats.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -100,12 +98,13 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| configured(std::env::var(SWITCH).ok().as_deref()))
 }
 
-/// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
-/// and `auto-soft`. Pass `Some(render_width / display_width)` while an
-/// upscaler is active, or `None` when off.
+/// Pass `Some(render_width / display_width)` while an upscaler is active,
+/// or `None` when off. Repeated reports from dispatch avoid the heap lock.
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
-    RENDER_RATIO.store(bits, Relaxed);
+    if RENDER_RATIO.swap(bits, Relaxed) != bits && mode() != Mode::Off {
+        crate::sampler::render_scale_changed();
+    }
 }
 
 fn render_ratio() -> Option<f32> {
@@ -234,21 +233,31 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+    adjust_with(mode(), crate::sampler::console(words), crate::sampler::secondary(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off:
-/// `desc` as it came, at the cost of one `OnceLock` read.
+/// Native sampler descriptions have no secondary bias. Anisotropy is
+/// independent of the mip bias switch.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
-    adjust_with(mode(), desc)
+    let desc = crate::sampler::promote(desc, crate::sampler::aniso16_enabled());
+    adjust_with(mode(), desc, 0.0)
 }
 
-fn adjust_with(mode: Mode, desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+fn sampler_offset(mode: Mode, ratio: Option<f32>, own: f32, second: f32) -> f32 {
+    match mode {
+        Mode::Off => 0.0,
+        Mode::Offset(_) => crate::sampler::softened(second, ratio) + offset(mode, ratio, own),
+        _ if second < 0.0 => crate::sampler::softened(second, ratio),
+        _ => second + offset(mode, ratio, own + second),
+    }
+}
+
+fn adjust_with(mode: Mode, desc: D3D12_SAMPLER_DESC, second: f32) -> D3D12_SAMPLER_DESC {
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let delta = offset(mode, ratio, desc.MipLODBias);
+    let delta = sampler_offset(mode, ratio, desc.MipLODBias, second);
     let (out, verdict) = apply(desc, delta);
     if SUMMARISED.load(Relaxed) {
         return out;
@@ -360,6 +369,27 @@ mod tests {
     }
 
     #[test]
+    fn marked_console_bias_tracks_scale_without_stacking_or_accumulating() {
+        let original = desc(|w| w[11] = 0.25f32.to_bits());
+        let at = |mode, ratio, second| {
+            let delta = sampler_offset(mode, ratio, original.MipLODBias, second);
+            apply(original, delta).0.MipLODBias
+        };
+        for mode in [Mode::Stable, Mode::Auto, Mode::AutoSoft] {
+            assert!((at(mode, Some(1.0), -1.0) - (-0.17)).abs() < 1e-5);
+            assert!((at(mode, Some(2.0 / 3.0), -1.585) - (-0.755)).abs() < 1e-5);
+            assert_eq!(at(mode, Some(0.5), -2.0), -0.75);
+            assert_eq!(at(mode, Some(1.0 / 3.0), -2.0), -0.50);
+            assert_eq!(at(mode, Some(0.5), -2.0), -0.75);
+            assert_eq!(at(mode, Some(0.5), -0.5), 0.25);
+        }
+        assert_eq!(at(Mode::Off, Some(0.5), -2.0), 0.25);
+        assert_eq!(at(Mode::Offset(0.5), Some(0.5), -2.0), -0.25);
+        assert_eq!(at(Mode::Stable, None, 0.5), 0.75);
+        assert_eq!(at(Mode::Stable, None, 0.0), 0.25);
+    }
+
+    #[test]
     fn the_offset_adds_to_the_titles_bias_and_clamps() {
         let own = desc(|w| w[11] = (-0.5f32).to_bits());
         let (d, v) = apply(own, -1.5);
@@ -439,7 +469,7 @@ mod tests {
             desc(|w| w[3] = 0),
             desc(|_| ()),
         ] {
-            assert_eq!(format!("{:?}", adjust_with(Mode::Off, d)), format!("{d:?}"));
+            assert_eq!(format!("{:?}", adjust_with(Mode::Off, d, -2.0)), format!("{d:?}"));
         }
     }
 
@@ -470,8 +500,11 @@ mod tests {
         assert!(s.summary().contains("7 samplers"));
     }
 
+    static SCALE_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn set_scale_updates_and_clears_render_ratio() {
+        let _guard = SCALE_TEST.lock().unwrap();
         set_scale(Some(0.6667));
         assert_eq!(render_ratio(), Some(0.6667));
         set_scale(Some(0.0));
@@ -484,5 +517,63 @@ mod tests {
         assert_eq!(render_ratio(), Some(0.5));
         set_scale(None);
         assert_eq!(render_ratio(), None);
+    }
+
+    #[test]
+    fn sampler_heap_rewrites_only_live_marked_slots_when_scale_changes() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::*;
+
+        let _guard = SCALE_TEST.lock().unwrap();
+        let warp = || -> windows::core::Result<ID3D12Device> {
+            // SAFETY: a standalone software adapter, independent of the gameplay device.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter()?;
+                let mut device = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+                Ok(device.unwrap())
+            }
+        };
+        let Ok(device) = warp() else {
+            eprintln!("WARP unavailable, skipping live descriptor test");
+            return;
+        };
+        // SAFETY: a CPU-only heap with one slot, never used by a GPU queue.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+        }.unwrap();
+        let live = crate::sampler::note_heap(&heap).unwrap();
+        // SAFETY: slot zero is within this live heap.
+        let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let mut words = [0u32; 27];
+        words[1..4].copy_from_slice(&[1, 1, 2]);
+        words[6..9].fill(1);
+        words[10] = 12.0f32.to_bits();
+        words[12] = (-2.0f32).to_bits();
+        set_scale(Some(0.5));
+        live.write(at, Some(&words), || {
+            // SAFETY: the test owns this sampler slot.
+            unsafe { device.CreateSampler(&adjust_console(&words), at) };
+        });
+        set_scale(Some(1.0 / 3.0));
+        let count = usize::from(mode() != Mode::Off);
+        assert_eq!(live.rewrites(), count);
+        set_scale(Some(1.0 / 3.0));
+        assert_eq!(live.rewrites(), count);
+        words[12] = 0;
+        live.write(at, None, || {
+            // SAFETY: replace the marked descriptor in the same live slot.
+            unsafe { device.CreateSampler(&crate::sampler::console(&words), at) };
+        });
+        set_scale(None);
+        assert_eq!(live.rewrites(), count);
+        let weak = std::sync::Arc::downgrade(&live);
+        drop(live);
+        assert!(weak.upgrade().is_none());
     }
 }
