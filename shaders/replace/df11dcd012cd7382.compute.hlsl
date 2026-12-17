@@ -43,6 +43,8 @@ groupshared float tileCo[100];
 groupshared float tileCg[100];
 groupshared float tileAlpha[100];
 groupshared float tileLight[100];
+// One flicker vote per host wave: bit 0 slow, bit 1 non-sky.
+groupshared uint waveVotes[2];
 
 static const float LIMIT = asfloat(0x7f7fffffu);
 static const float NINTH = asfloat(0x3de38e39u);
@@ -504,9 +506,18 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float4 h = history(prev);
     float centreSpeed = saturate(velocity(centreMotion));
 
-    // Both votes cover the full wave. The slow and non-sky lanes can differ.
-    bool slow = WaveActiveAnyTrue(!(centreSpeed >= 1.0f));
-    bool nonSky = WaveActiveAnyTrue(centre != 0.0f);
+    // Both votes cover the console wave, which is the whole 64-lane group. The slow and
+    // non-sky lanes can differ. Host waves are 32 lanes, so each half votes into its own
+    // word and the group ORs the two: both halves then take the same flicker branch, and
+    // neither half's history flickers against the other (as group_any in
+    // water_transmission.hlsli does for its waves).
+    uint vote = (WaveActiveAnyTrue(!(centreSpeed >= 1.0f)) ? 1u : 0u)
+              | (WaveActiveAnyTrue(centre != 0.0f) ? 2u : 0u);
+    if (WaveIsFirstLane()) waveVotes[index >> 5] = vote;
+    GroupMemoryBarrierWithGroupSync();
+    uint votes = waveVotes[0] | waveVotes[1];
+    bool slow = (votes & 1u) != 0u;
+    bool nonSky = (votes & 2u) != 0u;
     blendParams = params[9];
     float3 historyYC;
     float inv;
