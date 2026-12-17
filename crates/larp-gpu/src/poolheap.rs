@@ -920,9 +920,10 @@ fn try_layout(
     // Tiles (module comment, "Tiled"): one heap of any resource, every tile
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
-    // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // (Measured on Windows NVIDIA only: native AMD keeps the placed layout
+    // unless `LARP_ALIAS_TILED=1` opts in, and Wine always does,
+    // CONTRIBUTING.md Rule 2.)
+    let tiled = alias_tiled(alias_tiled_allowed(host.is_amd(), crate::host::on_wine()), one_heap, tier);
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -1714,18 +1715,43 @@ pub(crate) fn report() {
     );
 }
 
-/// Whether the alias pool uses 64 KiB reserved/tiled resources (`#5693`) on
-/// supported GPUs (`LARP_ALIAS_TILED`: default on; `0` falls back to placed).
-fn alias_tiled() -> bool {
+/// Whether the alias pool may use 64 KiB reserved/tiled resources (`#5693`)
+/// (`LARP_ALIAS_TILED`), before the hardware checks in [`alias_tiled`]. Read
+/// once per process; the adapter's vendor does not change under it.
+fn alias_tiled_allowed(amd: bool, wine: bool) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_ALIAS_TILED")
-            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
-        if !on {
-            tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+        let value = std::env::var("LARP_ALIAS_TILED").ok();
+        let on = tiled_allowed_from(value.as_deref(), amd, wine);
+        match value.as_deref().map(str::trim) {
+            Some("0") => tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps"),
+            Some("1") if wine => tracing::info!("alias pool: LARP_ALIAS_TILED=1 ignored under Wine; using placed heaps"),
+            Some("1") if amd => tracing::info!("alias pool: tiled layout opted in on AMD (LARP_ALIAS_TILED=1)"),
+            _ => {}
         }
         on
     })
+}
+
+/// `LARP_ALIAS_TILED` policy: `0` always falls back to placed heaps, `1` opts
+/// native AMD in (Wine stays placed), and unset or anything else is on only
+/// for native NVIDIA and Intel.
+///
+/// Adapted from VODKA v0.7.7 (41441a0, B2) `vendor.rs` tiled alias policy,
+/// GPL-3.0-or-later.
+fn tiled_allowed_from(value: Option<&str>, amd: bool, wine: bool) -> bool {
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("1") => !wine,
+        _ => !amd && !wine,
+    }
+}
+
+/// Even an explicit opt-in needs a mixed heap and Tier 2 tiled resources.
+///
+/// From VODKA v0.7.7 (41441a0, B2) `poolheap.rs`, GPL-3.0-or-later.
+fn alias_tiled(allowed: bool, one_heap: bool, tier: i32) -> bool {
+    allowed && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0
 }
 
 /// Whether the alias pool's heaps are kept at `D3D12_RESIDENCY_PRIORITY_HIGH`
@@ -1884,6 +1910,39 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 #[cfg(test)]
 mod reset_tests {
     use super::*;
+
+    #[test]
+    fn alias_tiled_defaults_off_on_amd_and_wine_and_one_opts_amd_in() {
+        // Unset or unrecognised: native NVIDIA/Intel only.
+        for value in [None, Some(""), Some("yes"), Some(" 2 ")] {
+            assert!(tiled_allowed_from(value, false, false));
+            assert!(!tiled_allowed_from(value, true, false));
+            assert!(!tiled_allowed_from(value, false, true));
+            assert!(!tiled_allowed_from(value, true, true));
+        }
+        // `0` always falls back to placed heaps.
+        for (amd, wine) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert!(!tiled_allowed_from(Some("0"), amd, wine));
+            assert!(!tiled_allowed_from(Some(" 0 "), amd, wine));
+        }
+        // `1` opts native AMD in but never Wine.
+        assert!(tiled_allowed_from(Some("1"), true, false));
+        assert!(tiled_allowed_from(Some(" 1"), false, false));
+        assert!(!tiled_allowed_from(Some("1"), true, true));
+        assert!(!tiled_allowed_from(Some("1"), false, true));
+    }
+
+    #[test]
+    fn tiled_opt_in_never_bypasses_hardware_requirements() {
+        let tier = D3D12_TILED_RESOURCES_TIER_2.0;
+        assert!(!alias_tiled(false, true, tier));
+        assert!(!alias_tiled(true, false, tier));
+        assert!(!alias_tiled(true, true, tier - 1));
+        assert!(alias_tiled(true, true, tier));
+        assert!(alias_tiled(true, true, D3D12_TILED_RESOURCES_TIER_3.0));
+        // An AMD opt-in still needs the hardware.
+        assert!(!alias_tiled(tiled_allowed_from(Some("1"), true, false), true, tier - 1));
+    }
 
     /// Wave 5L: freed layouts' heaps go back four times as often while the
     /// card recovers from a spill, and exactly as before otherwise.
