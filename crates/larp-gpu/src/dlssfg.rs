@@ -1263,6 +1263,14 @@ fn preflight(
     }
 }
 
+/// 75/25 EMA of the title's frame interval (`(previous * 3 + step) / 4`):
+/// one long frame moves the generated frame's place a quarter of its
+/// excess, not half (larp-more-better v0.6.3, GPL-3.0-or-later, after AMER
+/// v5.2.3).
+fn smooth_interval(previous: Duration, step: Duration) -> Duration {
+    (previous * 3 + step) / 4
+}
+
 #[derive(Default)]
 struct Cadence {
     arrival: Option<Instant>,
@@ -1283,7 +1291,7 @@ impl Cadence {
             return None;
         }
         let sample = step.max(Duration::from_millis(4));
-        self.interval = Some(self.interval.map_or(sample, |prev| (prev + sample) / 2));
+        self.interval = Some(self.interval.map_or(sample, |prev| smooth_interval(prev, sample)));
         Some(step)
     }
 
@@ -2171,7 +2179,7 @@ pub(crate) fn present(
     }
     p.waiting = Some(due);
     drop(presenting);
-    WAITING.notify_one();
+    wake_pacer();
     true
 }
 
@@ -2182,6 +2190,64 @@ pub(crate) fn present(
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+
+/// Consecutive presents DLSS-G was wanted on and had no tagged inputs for.
+static SL_UNTAGGED: AtomicU32 = AtomicU32::new(0);
+/// Presents held on by the tag-drop grace since the start.
+static SL_GRACE_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_SL_TAG_DROP_GRACE` (0..=8, default 2): consecutive transient
+/// untagged presents (no inputs, no camera, a refused tag) DLSS-G is held on
+/// across, instead of `slDLSSGSetOptions(Off)` and On again (a stall and its
+/// history lost). Each held present arms a reset for the next tagged one, so
+/// nothing is interpolated across the gap. 0 switches off at the first.
+/// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later, `slfg.rs`).
+fn parse_tag_drop_grace(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| n.min(8))
+}
+
+fn tag_drop_grace() -> u32 {
+    static GRACE: OnceLock<u32> = OnceLock::new();
+    *GRACE.get_or_init(|| {
+        let grace = parse_tag_drop_grace(std::env::var("LARP_SL_TAG_DROP_GRACE").ok().as_deref());
+        if grace > 0 {
+            tracing::info!(
+                grace_frames = grace,
+                "Streamline: transient tag-drop grace active (LARP_SL_TAG_DROP_GRACE; history reset on return)"
+            );
+        }
+        grace
+    })
+}
+
+/// What an untagged present does to DLSS-G ([`decide_tag_drop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TagDrop {
+    /// DLSS-G stays on for this present (no `slDLSSGSetOptions`).
+    hold_on: bool,
+    /// The untagged streak after this present.
+    next_streak: u32,
+}
+
+/// An untagged present: DLSS-G, on (`currently_on`) and with a Reflex frame
+/// (`has_frame`), is held on while the streak of untagged presents is
+/// within `grace`; past it, or off, or without a frame, it goes off.
+const fn decide_tag_drop(currently_on: bool, has_frame: bool, untagged_streak: u32, grace: u32) -> TagDrop {
+    if !has_frame {
+        return TagDrop { hold_on: false, next_streak: 0 };
+    }
+    let next_streak = untagged_streak.saturating_add(1);
+    TagDrop { hold_on: currently_on && next_streak <= grace, next_streak }
+}
+
+/// `DLSSG.ColorBuffersHDR` for a picture of `format`: half-float scRGB, or
+/// HDR10 (`R10G10B10A2`) only while the title runs HDR output: SDR RGB10 is
+/// not HDR (larp-more-better v0.6.3, GPL-3.0-or-later). Streamline sets the
+/// flag itself from the back buffer it is tagged with; it is said here so a
+/// status of 4 ("HDR format") names what DLSS-G was given.
+fn color_buffers_hdr(format: DXGI_FORMAT) -> bool {
+    crate::fsrfg::hdr(format)
+}
 
 // The presentation thread keeps the last eight valid Streamline counts, one
 // per byte. F10 can read a single snapshot without another SDK call or lock.
@@ -2329,6 +2395,7 @@ fn streamline_frame(
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
+        SL_UNTAGGED.store(0, Relaxed);
         *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
@@ -2336,12 +2403,36 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         false
     };
+    // A transient untagged present: held on within the grace
+    // (`LARP_SL_TAG_DROP_GRACE`), the next tagged one reset; else off.
+    let untagged = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+        let drop = decide_tag_drop(SL_WAS_ON.load(Relaxed), frame != 0, SL_UNTAGGED.load(Relaxed), tag_drop_grace());
+        if !drop.hold_on {
+            return off(earlier, counter, reason);
+        }
+        SL_UNTAGGED.store(drop.next_streak, Relaxed);
+        counter.fetch_add(1, Relaxed);
+        SL_GRACE_HELD.fetch_add(1, Relaxed);
+        SL_PRESENTS.store(0, Relaxed);
+        // No interpolation across the gap: the next tagged frame resets.
+        *earlier = None;
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                reason,
+                streak = drop.next_streak,
+                grace = tag_drop_grace(),
+                "DLSS frame generation: an untagged present held on by the tag-drop grace (said once; counted)"
+            );
+        }
+        false
+    };
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(inputs) = inputs else { return untagged(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA, "no_camera");
+        return untagged(&mut earlier, &NO_CAMERA, "no_camera");
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -2559,8 +2650,16 @@ fn streamline_frame(
     }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+        if ran && SL_WAS_ON.load(Relaxed) {
+            // This frame's camera went to Streamline before its tags were
+            // refused: say it again as a reset, so a grace-held DLSS-G does
+            // not interpolate from the last frame's inputs.
+            constants.reset = 1;
+            let _ = crate::streamline::set_constants(frame, &constants);
+        }
+        return untagged(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
     }
+    SL_UNTAGGED.store(0, Relaxed);
     *held(&SL_WARPED) = warped_for_present;
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
     const POST_REARM_GRACE: u32 = 5;
@@ -2652,6 +2751,8 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                color_buffers_hdr = color_buffers_hdr(format),
+                grace_held = SL_GRACE_HELD.load(Relaxed),
                 "DLSS frame generation: running"
             );
         }
@@ -2758,9 +2859,117 @@ pub(crate) fn before_resize() {
     }
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// The pacer's wake event (auto-reset, made by the pacer; 0: none), set
+/// with [`WAITING`] whenever [`Presenting::waiting`] changes.
+static PACER_WAKE: OnceLock<usize> = OnceLock::new();
+
+/// Wakes the pacer: a picture waits, or the one waiting changed.
+fn wake_pacer() {
+    WAITING.notify_one();
+    if let Some(&wake) = PACER_WAKE.get().filter(|&&wake| wake != 0) {
+        // SAFETY: a process-lifetime auto-reset event.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(wake as _) };
+    }
+}
+
+const DEFAULT_FG_SPIN_US: u64 = 750;
+const MAX_FG_SPIN_US: u64 = 3000;
+
+/// `LARP_FG_SPIN_US` (0..=3000, default 750): the last microseconds before a
+/// generated picture's time the pacer spins for instead of sleeping.
+fn parse_fg_spin_us(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(DEFAULT_FG_SPIN_US, |us| us.min(MAX_FG_SPIN_US))
+}
+
+fn fg_spin_margin() -> Duration {
+    static MARGIN: OnceLock<Duration> = OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        let raw = std::env::var("LARP_FG_SPIN_US").ok();
+        let us = parse_fg_spin_us(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(spin_us = us, "frame generation pacer: spin tail configured (LARP_FG_SPIN_US)");
+        }
+        Duration::from_micros(us)
+    })
+}
+
+/// What part of a wait of `duration` is slept, the rest spun.
+fn split_wait(duration: Duration, spin: Duration) -> (Duration, Duration) {
+    let sleep = duration.saturating_sub(spin);
+    (sleep, duration - sleep)
+}
+
+/// A high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
+/// ~0.5 ms instead of the 1-15.6 ms scheduler tick a condition variable's
+/// timeout sleeps to). Ported from larp-more-better v0.6.3
+/// (GPL-3.0-or-later, `dlssfg.rs` `PacerTimer`).
+struct PacerTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl PacerTimer {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: an unnamed auto-reset timer without security attributes.
+        let handle = unsafe {
+            CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+        };
+        (!handle.is_null()).then_some(Self(handle))
+    }
+
+    /// Sleeps until `deadline` less the spin tail (or until `wake` is set),
+    /// then spins to it. Returns early, unspun, when woken.
+    fn wait(&self, deadline: Instant, wake: usize) {
+        use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForMultipleObjects};
+        let (sleep, _) = split_wait(deadline.saturating_duration_since(Instant::now()), fg_spin_margin());
+        if !sleep.is_zero() {
+            let ticks = -((sleep.as_nanos() / 100).max(1) as i64);
+            // SAFETY: a relative due time; both handles live for the wait.
+            unsafe {
+                if SetWaitableTimer(self.0, &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                    std::thread::sleep(sleep);
+                } else if WaitForMultipleObjects(2, [self.0, wake as HANDLE].as_ptr(), 0, INFINITE) != WAIT_OBJECT_0 {
+                    // Woken (or failed): the caller looks again.
+                    return;
+                }
+            }
+        }
+        // Instant is QPC on Windows.
+        while Instant::now() < deadline {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+impl Drop for PacerTimer {
+    fn drop(&mut self) {
+        // SAFETY: the timer's only owner.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// The thread that shows the pictures that wait, each at its time: at
+/// `THREAD_PRIORITY_HIGHEST`, sleeping on a high-resolution timer to the
+/// spin tail before each and spinning the rest, so a generated picture is
+/// shown within microseconds of its place rather than a scheduler tick late.
 fn pacer(host: &'static Host) {
     crate::host::frame_thread();
+    // HIGHEST (+2): above the heap-ahead (+1) and the normal or
+    // boosted workers, so background work never jitters the flip.
+    // SAFETY: the current thread's own pseudo handle.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    let wake = *PACER_WAKE.get_or_init(|| {
+        // SAFETY: an unnamed, unsignaled auto-reset event, kept for the process.
+        unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize }
+    });
+    let timer = (wake != 0).then(PacerTimer::new).flatten();
+    if timer.is_none() {
+        tracing::warn!("frame generation pacer: no high-resolution timer; pacing with a condition variable");
+    }
     let mut presenting = held(&PRESENTING);
     loop {
         let due = presenting.as_ref().and_then(|p| p.waiting);
@@ -2769,7 +2978,13 @@ fn pacer(host: &'static Host) {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    let guard = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                    let guard = if let Some(timer) = &timer {
+                        drop(presenting);
+                        timer.wait(at, wake);
+                        held(&PRESENTING)
+                    } else {
+                        WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    };
                     tracing::trace!(due = ?at, wake_and_reacquire = ?Instant::now(), "FSR pacer");
                     guard
                 } else {
@@ -3024,7 +3239,8 @@ mod tests {
         assert_eq!(c.arrive(t, true), None);
         assert_eq!(c.arrive(t + ms(20), true), Some(ms(20)));
         assert_eq!(c.arrive(t + ms(50), true), Some(ms(30)));
-        assert_eq!(c.interval, Some(ms(25)));
+        // 75/25: (20 * 3 + 30) / 4.
+        assert_eq!(c.interval, Some(Duration::from_micros(22_500)));
         assert_eq!(c.arrive(t + ms(151), true), None);
         assert_eq!(c.interval, None);
         assert_eq!(c.arrive(t + ms(152), true), Some(ms(1)));
@@ -3295,5 +3511,68 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn ema_75_25_damps_single_frame_spike_and_settles_quickly() {
+        use super::{Duration, smooth_interval};
+        let steady = Duration::from_micros(33_300);
+        let after_spike = smooth_interval(steady, Duration::from_millis(90));
+        // (33.3 * 3 + 90) / 4 = 47.475 ms (61.65 ms under 50/50).
+        assert!(after_spike >= Duration::from_micros(47_400) && after_spike <= Duration::from_micros(47_600), "{after_spike:?}");
+        let mut cur = after_spike;
+        for _ in 0..8 {
+            cur = smooth_interval(cur, steady);
+        }
+        assert!(cur.abs_diff(steady) < Duration::from_millis(2), "{cur:?}");
+    }
+
+    #[test]
+    fn fg_spin_us_parses_default_and_clamps_range() {
+        use super::{Duration, parse_fg_spin_us, split_wait};
+        assert_eq!(parse_fg_spin_us(None), 750);
+        assert_eq!(parse_fg_spin_us(Some("")), 750);
+        assert_eq!(parse_fg_spin_us(Some("bad")), 750);
+        assert_eq!(parse_fg_spin_us(Some(" 0 ")), 0);
+        assert_eq!(parse_fg_spin_us(Some("1200")), 1200);
+        assert_eq!(parse_fg_spin_us(Some("99999")), 3000);
+        let us = Duration::from_micros;
+        assert_eq!(split_wait(us(8000), us(750)), (us(7250), us(750)));
+        assert_eq!(split_wait(us(500), us(750)), (us(0), us(500)), "a short wait is spun whole");
+        assert_eq!(split_wait(us(8000), us(0)), (us(8000), us(0)));
+    }
+
+    #[test]
+    fn sl_tag_drop_grace_parses_safely_with_a_conservative_default() {
+        use super::parse_tag_drop_grace;
+        assert_eq!(parse_tag_drop_grace(None), 2);
+        assert_eq!(parse_tag_drop_grace(Some("0")), 0);
+        assert_eq!(parse_tag_drop_grace(Some(" 2 ")), 2);
+        assert_eq!(parse_tag_drop_grace(Some("99")), 8);
+        assert_eq!(parse_tag_drop_grace(Some("x")), 2);
+    }
+
+    #[test]
+    fn sl_tag_drop_grace_holds_dlssg_on_across_short_drops_only() {
+        use super::{TagDrop, decide_tag_drop};
+        // Grace 2: the first two untagged presents hold DLSS-G on, the third switches it off.
+        assert_eq!(decide_tag_drop(true, true, 0, 2), TagDrop { hold_on: true, next_streak: 1 });
+        assert_eq!(decide_tag_drop(true, true, 1, 2), TagDrop { hold_on: true, next_streak: 2 });
+        assert_eq!(decide_tag_drop(true, true, 2, 2), TagDrop { hold_on: false, next_streak: 3 });
+        // Grace 0 (legacy): off at the first.
+        assert!(!decide_tag_drop(true, true, 0, 0).hold_on);
+        // Never turned on from off, and never held without a Reflex frame.
+        assert!(!decide_tag_drop(false, true, 0, 8).hold_on);
+        assert_eq!(decide_tag_drop(true, false, 1, 8), TagDrop { hold_on: false, next_streak: 0 });
+        // The streak saturates.
+        assert_eq!(decide_tag_drop(true, true, u32::MAX, 8).next_streak, u32::MAX);
+    }
+
+    #[test]
+    fn color_buffers_hdr_follows_the_picture_format() {
+        use super::color_buffers_hdr;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM};
+        assert!(color_buffers_hdr(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(!color_buffers_hdr(DXGI_FORMAT_R8G8B8A8_UNORM));
     }
 }

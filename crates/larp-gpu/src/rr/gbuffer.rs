@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
 use smallvec::SmallVec;
@@ -30,6 +30,18 @@ pub(crate) struct Bound {
 
 const MAX_CACHED_SIZES: usize = 8;
 
+/// Frames a G-buffer binding stays in the cache: older ones (a menu, a load,
+/// a size the title stopped binding) are dropped as the next is recorded.
+/// The guides' own age limit (`crate::rr`, at most 4 frames) is tighter.
+pub(crate) const FRESH_FRAMES: u64 = 8;
+
+/// Frames the largest G-buffer seen is kept over smaller ones of the same
+/// layout ([`SizeCache::record_guarded`]).
+const REPLACED_AFTER: u64 = 2;
+
+/// Smaller G-buffer binds passed over for the scene's own.
+static SMALLER_PASSED: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Default)]
 struct SizeCache {
     entries: Vec<Bound>,
@@ -47,6 +59,30 @@ impl SizeCache {
             self.entries.swap_remove(oldest);
         }
         self.entries.push(bound);
+    }
+
+    /// Records `bound` unless it is an auxiliary pass: a smaller set of the
+    /// same formats bound while a larger one was bound in the last
+    /// [`REPLACED_AFTER`] frames, and not of the render size the upscaler
+    /// runs at (`render`). Such a pass (a lower-resolution pass of its own)
+    /// would evict the scene's G-buffer from the cache and churn it each
+    /// frame; once the larger one is no longer bound (a smaller scene after
+    /// a mode change) any size is taken. Entries older than
+    /// [`FRESH_FRAMES`] are dropped first. Ported from larp-more-better
+    /// v0.6.3 (GPL-3.0-or-later, `gbuffer.rs`).
+    fn record_guarded(&mut self, bound: Bound, render: Option<[u32; 2]>) -> bool {
+        self.entries.retain(|e| bound.frame.saturating_sub(e.frame) <= FRESH_FRAMES);
+        let auxiliary = Some(bound.size) != render
+            && self.entries.iter().any(|kept| {
+                (bound.size[0] < kept.size[0] || bound.size[1] < kept.size[1])
+                    && bound.frame.saturating_sub(kept.frame) < REPLACED_AFTER
+            });
+        if auxiliary {
+            SMALLER_PASSED.fetch_add(1, Relaxed);
+            return false;
+        }
+        self.record(bound);
+        true
     }
 
     fn reset(&mut self, keep_frame: Option<u64>) {
@@ -308,11 +344,20 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 .collect();
             tracing::info!(pass = %key, ?size, slots = ?slot_desc, "Ray Reconstruction: G-buffer pass matched");
         }
-        LATEST.lock().unwrap_or_else(|e| e.into_inner()).record(Bound {
-            frame,
-            slots: resolved.iter().map(|s| s.resource).collect(),
-            size,
-        });
+        let render = crate::dlss::dispatch_sizes().map(|[w, h, _, _]| [w, h]);
+        let kept = LATEST.lock().unwrap_or_else(|e| e.into_inner()).record_guarded(
+            Bound { frame, slots: resolved.iter().map(|s| s.resource).collect(), size },
+            render,
+        );
+        if !kept {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::info!(
+                    ?size,
+                    "Ray Reconstruction: a smaller G-buffer pass passed over for the scene's own (said once; counted)"
+                );
+            }
+        }
     }
     if let (Some(frames), Some(key)) = (want_probe, &key) {
         record_probe(frame, &resolved, depth_resource, depth_format, key, frames);
@@ -449,6 +494,38 @@ mod tests {
             cache.record(Bound { frame: 20 + i as u64, slots: smallvec::smallvec![i], size: [640 + i as u32, 480] });
         }
         assert!(cache.latest_for([2560, 1440]).is_none(), "oldest size must be evicted when cap is exceeded");
+    }
+
+    #[test]
+    fn a_smaller_auxiliary_pass_never_displaces_the_scenes_gbuffer() {
+        let main = [2560, 1440];
+        let aux = [1024, 576];
+        let mut cache = SizeCache::default();
+        assert!(cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![1], size: main }, Some(main)));
+        // Same frame and the next: passed over.
+        assert!(!cache.record_guarded(Bound { frame: 100, slots: smallvec::smallvec![9], size: aux }, Some(main)));
+        assert!(!cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![9], size: aux }, Some(main)));
+        assert!(cache.latest_for(aux).is_none());
+        assert_eq!(cache.latest().map(|b| b.size), Some(main), "the fallback message names the scene's size");
+        // The render size itself is never passed over (a smaller scene after a mode change).
+        assert!(cache.record_guarded(Bound { frame: 101, slots: smallvec::smallvec![5], size: aux }, Some(aux)));
+        // REPLACED_AFTER frames without the larger one: any size is taken.
+        let other = [1280, 720];
+        assert!(cache.record_guarded(Bound { frame: 100 + REPLACED_AFTER, slots: smallvec::smallvec![6], size: other }, None));
+        // A larger set is always taken.
+        assert!(cache.record_guarded(Bound { frame: 103, slots: smallvec::smallvec![7], size: [3840, 2160] }, None));
+    }
+
+    #[test]
+    fn stale_bindings_leave_the_cache_after_fresh_frames() {
+        let mut cache = SizeCache::default();
+        cache.record(Bound { frame: 10, slots: smallvec::smallvec![1], size: [1920, 1080] });
+        assert!(cache.record_guarded(Bound { frame: 10 + FRESH_FRAMES, slots: smallvec::smallvec![2], size: [3840, 2160] }, None));
+        assert!(cache.latest_for([1920, 1080]).is_some(), "still within FRESH_FRAMES");
+        assert!(cache.record_guarded(Bound { frame: 11 + FRESH_FRAMES, slots: smallvec::smallvec![3], size: [3840, 2160] }, None));
+        assert!(cache.latest_for([1920, 1080]).is_none(), "older than FRESH_FRAMES");
+        assert_eq!(FRESH_FRAMES, 8);
+        assert_eq!(REPLACED_AFTER, 2);
     }
 
     #[test]

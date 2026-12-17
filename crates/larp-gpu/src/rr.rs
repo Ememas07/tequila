@@ -104,26 +104,31 @@ pub fn status() -> String {
     }
 }
 
+/// `LARP_RR_PRESET`: unset, `auto` or `default` (0) lets `crate::dlss`
+/// pick per mode, Preset E on DLAA, Ultra Quality, Quality and Balanced and
+/// Preset F on Performance and Ultra Performance (larp-more-better v0.6.3,
+/// GPL-3.0-or-later); a letter or number forces that preset on every mode.
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => 0,
-            "a" => 1,
-            "b" => 2,
-            "c" => 3,
-            "d" => 4,
-            "e" => 5,
-            "f" => 6,
-            "g" => 7,
-            "j" => 10,
-            "k" => 11,
-            "l" => 12,
-            "m" => 13,
-            _ => 6,
-        }
-    })
+    *PRESET.get_or_init(|| parse_preset(&std::env::var("LARP_RR_PRESET").unwrap_or_default()))
+}
+
+fn parse_preset(raw: &str) -> u32 {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "default" | "0" => 0,
+        "a" => 1,
+        "b" => 2,
+        "c" => 3,
+        "d" => 4,
+        "e" => 5,
+        "f" => 6,
+        "g" => 7,
+        "j" => 10,
+        "k" => 11,
+        "l" => 12,
+        "m" => 13,
+        other => other.parse::<u32>().ok().filter(|n| (1..=15).contains(n)).unwrap_or(0),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +355,65 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
+/// The depth the hit distance filter stops at ([`crate::rrdecode`]): the
+/// evaluation's depth host copy with the planes that linearize it.
+#[derive(Clone)]
+pub(crate) struct DepthGuide {
+    texture: Option<ID3D12Resource>,
+    planes: [f32; 2],
+    inverted: bool,
+}
+
+impl DepthGuide {
+    /// `texture` with the title's planes (in its order); none where the
+    /// planes cannot linearize depth or the texture cannot be read.
+    pub(crate) fn of(texture: Option<&ID3D12Resource>, planes: [f32; 2], inverted: bool) -> DepthGuide {
+        let planes = crate::rrdecode::planes(planes);
+        DepthGuide { texture: texture.filter(|_| planes.is_some()).cloned(), planes: planes.unwrap_or([0.0, 0.0]), inverted }
+    }
+
+    /// The pass's depth input, if the texture is a 2D one of a format a
+    /// compute shader reads, covering `render`.
+    fn input(&self, render: [u32; 2]) -> Option<convert::DepthInput<'_>> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE};
+        let texture = self.texture.as_ref()?;
+        // SAFETY: a live texture's description.
+        let desc = unsafe { texture.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || desc.DepthOrArraySize != 1
+            || desc.SampleDesc.Count != 1
+            || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            || desc.Width < u64::from(render[0])
+            || desc.Height < render[1]
+        {
+            return None;
+        }
+        let format = crate::rrdecode::depth_view_format(desc.Format)?;
+        Some(convert::DepthInput { texture, format, planes: self.planes, inverted: self.inverted })
+    }
+}
+
+/// This frame's hit distance snapshot ([`crate::rrhit`]): one taken at the
+/// reflections' resolve if one was, else one taken now on `list` of the
+/// texture last noted ([`note_hit_distance`]) while fresh.
+fn hit_snapshot(list: &HostList, fresh: &std::ops::RangeInclusive<u64>, held: &mut Vec<crate::resource::Held>) -> Option<crate::rrhit::Snapshot> {
+    if hit_off() || !crate::rrhit::wanted() {
+        return None;
+    }
+    if let Some(snap) = crate::rrhit::newest() {
+        return Some(snap);
+    }
+    let (resource, frame) = (*HIT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !fresh.contains(&frame) {
+        return None;
+    }
+    let pinned = crate::resource::held_texture(resource)?;
+    let this = pinned.get();
+    held.push(pinned);
+    crate::rrhit::snapshot(list, this as usize, None, crate::rrhit::current_frame());
+    crate::rrhit::newest()
+}
+
 pub(crate) fn note_hit_distance(resource: usize) {
     *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
 }
@@ -425,6 +489,9 @@ pub(crate) fn creation_failed() {
 // a camera cut, but discard every address before a target rebuild.
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
+    if keep_frame.is_none() {
+        crate::rrhit::invalidate();
+    }
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
 }
@@ -499,6 +566,7 @@ pub(crate) fn gather(
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
+    depth: DepthGuide,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -528,17 +596,7 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {limit} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && fresh.contains(&frame)
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
-        }
-    }
+    let hit_snap = hit_snapshot(list, &fresh, &mut held);
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
@@ -583,10 +641,25 @@ pub(crate) fn gather(
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view) {
+        let hit_input = hit_snap.as_ref().map(|h| convert::HitInput { texture: &h.texture, size: h.size });
+        let depth_input = depth.input(render);
+        let made = match convert::record(
+            list,
+            render,
+            convert::Kinds::of(map),
+            &inputs,
+            hit_input.as_ref(),
+            color,
+            view,
+            depth_input.as_ref(),
+        ) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
+        // The snapshot's slot stays leased until this list has run.
+        if let Some(snap) = hit_snap {
+            list.hold(Box::new(snap.lease));
+        }
         // The hit distance and reactive mask are made only where their input is.
         let convert::Outputs { albedo, specular, normals, hit, reactive } = made;
         return Some(Guides {
@@ -623,10 +696,12 @@ pub(crate) fn gather(
         },
     };
     let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
-        // SAFETY: live texture.
-        let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
+    // Unconverted guides take the snapshot as it is, where it is one channel
+    // of at least the render size (NGX reads it unfiltered).
+    let hit = hit_snap.filter(|h| h.size[0] >= render[0] && h.size[1] >= render[1] && h.format().0 != 10).map(|h| {
+        list.keep(&h.texture);
+        list.hold(Box::new(h.lease));
+        h.texture
     });
     Some(Guides {
         albedo,
@@ -696,8 +771,27 @@ mod tests {
     }
 
     #[test]
-    fn default_rr_preset_is_f() {
-        assert_eq!(preset(), 6);
+    fn default_rr_preset_is_the_per_mode_e_f_split() {
+        assert_eq!(preset(), 0, "unset: dlss picks E on quality modes and F on performance modes");
+        for auto in ["", " auto ", "DEFAULT", "0"] {
+            assert_eq!(parse_preset(auto), 0, "{auto:?}");
+        }
+        assert_eq!(parse_preset("e"), 5);
+        assert_eq!(parse_preset("F"), 6);
+        assert_eq!(parse_preset("d"), 4);
+        assert_eq!(parse_preset("6"), 6);
+        assert_eq!(parse_preset("99"), 0);
+        assert_eq!(parse_preset("zz"), 0);
+    }
+
+    #[test]
+    fn a_depth_guide_needs_planes_that_linearize() {
+        let none = DepthGuide::of(None, [0.1, 1000.0], true);
+        assert!(none.texture.is_none());
+        assert_eq!((none.planes, none.inverted), ([0.1, 1000.0], true));
+        let bad = DepthGuide::of(None, [f32::NAN, 1000.0], false);
+        assert_eq!(bad.planes, [0.0, 0.0]);
+        assert!(bad.input([1, 1]).is_none());
     }
 
     #[test]
