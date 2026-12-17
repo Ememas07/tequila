@@ -1770,3 +1770,48 @@ mod wave5_tests {
         assert_eq!(TUNE_MESH_BYTE_EARLY.early_counts, Some(true));
     }
 }
+
+/// Wave 6B offline sweep (every `OptProfile` x tune knob, translated for an NVIDIA wave32 host
+/// and measured on the emitted DXIL): what it settled for the top unreplaced open-world programs.
+#[cfg(test)]
+mod wave6b_tests {
+    use super::super::{OptProfile, opt_profile_of};
+    use super::*;
+
+    #[test]
+    fn gather_classified_keeps_auto_and_its_v063_entry() {
+        if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
+            return; // an explicit override wins over the table
+        }
+        // 8bbcbda6008eaa37 resolves Auto -> Balanced (4135 insts, peak live SSA 242, 188 CBV
+        // reads). Its inner march reloads 29 constant-row CBVs per iteration; hoisting them
+        // (Standard / NoFixed / LoopOnlyDesc) takes the peak to 527. No tune knob lowers it:
+        // pressure_hoist true, false or all tuning off emit byte-identical DXIL (the budget only
+        // restrains mega loops or a register cliff), and licm_mode GuaranteedReads raises it to
+        // 268. The v0.6.3 entry stays for parity with the packaged table.
+        assert_eq!(opt_profile_of(0x8bbc_bda6_008e_aa37), OptProfile::Auto);
+        assert_eq!(
+            STATIC_TUNE_TABLE.iter().find(|e| e.0 == 0x8bbc_bda6_008e_aa37).map(|e| e.1),
+            Some(TUNE_NO_PRESSURE_HOIST)
+        );
+        // Its twin (the same program but for one stride, 18 instead of 2) keeps the 4080 winner.
+        assert_eq!(opt_profile_of(0x776d_835d_a5ff_a646), OptProfile::NoHoist);
+    }
+
+    #[test]
+    fn the_measured_winners_add_only_sinking_and_remat() {
+        if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
+            return;
+        }
+        // Each keeps its measured base's CSE, LICM and descriptor placement and adds the
+        // sinking/remat phases, which emitted no more loads and a lower peak.
+        for (hash, profile) in [
+            (0xdf11_dcd0_12cd_7382, OptProfile::AggressiveSinkRemat), // was AggressiveRemat
+            (0x6318_f669_e4f1_7d65, OptProfile::RematOnly),           // was Standard
+            (0x982f_3ccc_d5c0_4294, OptProfile::RematOnly),           // was Standard
+        ] {
+            assert_eq!(opt_profile_of(hash), profile, "{hash:016x}");
+            assert!(STATIC_TUNE_TABLE.iter().all(|e| e.0 != hash), "{hash:016x}");
+        }
+    }
+}

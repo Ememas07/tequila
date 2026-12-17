@@ -17,7 +17,10 @@
     (0x6bb493a39685ddcc, OptProfile::AggressiveRemat),
     (0x919bafe017d59512, OptProfile::NoHoistWide),
     (0xf133e35efed2a48a, OptProfile::AggressiveSinkRemat),
-    (0xdf11dcd012cd7382, OptProfile::AggressiveRemat),   // open-world 4080: 0.575 -> 0.559 ms (-2.7%)
+    // Wave 6B offline (NVIDIA wave32 host): the 4080 winner AggressiveRemat (0.575 -> 0.559 ms vs
+    // BalancedRematWide) plus intra-block sinking. Strictly fewer of everything: 1943 -> 1938 insts,
+    // peak live SSA 112 -> 95, CBV reads 24 -> 22, identical loop bodies. Not yet A/B'd on the 4080.
+    (0xdf11dcd012cd7382, OptProfile::AggressiveSinkRemat),
     (0x0a5ecfee6b79e13b, OptProfile::AggressiveRemat),   // open-world 4080: 0.186 -> 0.165 ms (-11.3%)
     (0xa3d1a26ad0c8c2cd, OptProfile::NoFixed),
     (0x1c8165626a581de4, OptProfile::NoHoist),
@@ -66,9 +69,13 @@
     // --- Explicit Standard Pins (prevent Auto Balanced heuristic from hurting hot-loop shaders) ---
     (0xbad01f53f53248e5, OptProfile::Standard),
     (0x117143a278e9a631, OptProfile::Standard),
-    (0x6318f669e4f17d65, OptProfile::Standard),
+    // Wave 6B offline: Standard + sinking/remat (RematOnly). Loop-free; the same 1617 insts and
+    // loads, only reordered: peak live SSA 72 -> 49. Not yet A/B'd on the 4080.
+    (0x6318f669e4f17d65, OptProfile::RematOnly),
     (0x1af4a50c7fb40c97, OptProfile::Standard),
     (0x8cb27ccf2d50c606, OptProfile::NoHoist),           // open-world 4080: 0.263 -> 0.254 ms
-    (0x982f3cccd5c04294, OptProfile::Standard),
+    // Wave 6B offline: Standard + sinking/remat (RematOnly): 4011 -> 4005 insts, peak live SSA
+    // 127 -> 93, CBV reads 52 -> 41; +8 insts inside loops (+0.5% loop-weighted). Not yet A/B'd.
+    (0x982f3cccd5c04294, OptProfile::RematOnly),
     (0x488b12f581b37bfc, OptProfile::NoHoist),           // open-world 4080: 0.190 -> 0.173 ms (-8.9%)
 ]
