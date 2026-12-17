@@ -385,6 +385,15 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// Updates [`GENERATED_EACH`] and synchronizes the FG-active barrier safety gate
+/// (`perf_flags::set_fg_active`) and pre-UI hudless capture interest (`hudless::update_wanted`).
+#[inline]
+fn set_generated_each(count: u32) {
+    GENERATED_EACH.store(count, Relaxed);
+    crate::perf_flags::set_fg_active(count != 0 || crate::xefg::on());
+    crate::hudless::update_wanted();
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::BOTH.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -1851,7 +1860,7 @@ fn switch(
             // Show the last frame's own picture before the caller presents this one.
             p.catch_up(host);
         }
-        GENERATED_EACH.store(0, Relaxed);
+        set_generated_each(0);
         RUNNING.store(0, Relaxed);
         invalidate_inputs(true);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
@@ -1880,7 +1889,7 @@ fn switch(
         }
     }
     invalidate_inputs(true);
-    GENERATED_EACH.store(wanted, Relaxed);
+    set_generated_each(wanted);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
     tracing::info!(
         generated_each = wanted,
@@ -2300,7 +2309,7 @@ fn streamline_off() {
     crate::streamline::dlssg(false, 1);
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
-    GENERATED_EACH.store(0, Relaxed);
+    set_generated_each(0);
     RUNNING.store(0, Relaxed);
     invalidate_inputs(true);
     *held(&SL_EARLIER) = None;
@@ -2374,7 +2383,7 @@ fn streamline_frame(
     if changed {
         SL_PRESENTS.store(0, Relaxed);
         SL_EACH.store(count, Relaxed);
-        GENERATED_EACH.store(count, Relaxed);
+        set_generated_each(count);
         RUNNING.store(Generator::Dlss.index() as u32 + 1, Relaxed);
         tracing::info!(
             generated_each = count,
@@ -2671,7 +2680,7 @@ fn streamline_frame(
         let result = crate::streamline::dlssg_rearm(requested);
         if let Some(actual) = result {
             SL_EACH.store(actual, Relaxed);
-            GENERATED_EACH.store(actual, Relaxed);
+            set_generated_each(actual);
         }
         // Only allow estimated presentations after a successful off call.
         REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
@@ -2703,7 +2712,7 @@ fn streamline_frame(
     SL_WAS_ON.store(true, Relaxed);
     if active_count != count {
         SL_EACH.store(active_count, Relaxed);
-        GENERATED_EACH.store(active_count, Relaxed);
+        set_generated_each(active_count);
     }
     let continuous = continuous && focused && !changed && active_count == count;
     *earlier = Some(view);
