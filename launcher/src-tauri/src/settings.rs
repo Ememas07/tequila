@@ -25,7 +25,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("first_person", "off"),
     ("motion_blur", "off"),
     ("reflex", "boost"),
-    ("draw_scale", "150%"),
+    ("draw_scale", "125%"),
     ("bvh_quality", "ultra"),
     ("rt_directional_shadows", "low"),
     ("rt_lod_light_shadows", "on"),
@@ -196,6 +196,67 @@ pub fn has_settings_backup(data_dir: &Path) -> Result<bool> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GpuPresetProfile {
+    vendor_id: u32,
+    vram_bytes: u64,
+}
+
+const VENDOR_NVIDIA: u32 = 0x10de;
+const VENDOR_AMD: u32 = 0x1002;
+const VENDOR_INTEL: u32 = 0x8086;
+/// Minimum dedicated VRAM before the PS5 Pro preset enables DLSS Ray Reconstruction
+/// automatically (~11 GiB floor to cover 12 GB-class cards with WDDM/GiB rounding
+/// while keeping 8–10 GB cards protected from NGX RR weight + guide VRAM pressure).
+const RR_PRESET_MIN_VRAM_BYTES: u64 = 11 * 1024 * 1024 * 1024;
+
+#[cfg(windows)]
+fn detect_gpu() -> Option<GpuPresetProfile> {
+    use windows::{
+        Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+        },
+        core::Interface,
+    };
+
+    // SAFETY: plain DXGI adapter enumeration; descriptors are filled by DXGI.
+    unsafe {
+        let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
+        let preferred = factory.cast::<IDXGIFactory6>().ok();
+        (0..)
+            .map_while(|index| {
+                preferred
+                    .as_ref()
+                    .map_or_else(
+                        || factory.EnumAdapters1(index),
+                        |f6| {
+                            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                                index,
+                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                            )
+                        },
+                    )
+                    .ok()
+            })
+            .filter_map(|adapter| adapter.GetDesc1().ok())
+            .filter(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            .find(|desc| {
+                desc.DedicatedVideoMemory > 0
+                    || matches!(desc.VendorId, VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL)
+            })
+            .map(|desc| GpuPresetProfile {
+                vendor_id: desc.VendorId,
+                vram_bytes: desc.DedicatedVideoMemory as u64,
+            })
+    }
+}
+
+#[cfg(not(windows))]
+fn detect_gpu() -> Option<GpuPresetProfile> {
+    None
+}
+
 fn ps5_pro_values() -> Values {
     PS5_PRO_PRESET
         .iter()
@@ -203,9 +264,43 @@ fn ps5_pro_values() -> Values {
         .collect()
 }
 
-pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
+/// Adapts the PS5 Pro preset to the detected GPU vendor and VRAM so non-NVIDIA
+/// GPUs get native upscalers (`fsr` / `xess`) and `ray_reconstruction = on` is
+/// only enabled on NVIDIA GPUs with >= 12 GB class VRAM.
+fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
+    let mut values = ps5_pro_values();
+    match gpu {
+        Some(GpuPresetProfile {
+            vendor_id: VENDOR_NVIDIA,
+            vram_bytes,
+        }) => {
+            if vram_bytes < RR_PRESET_MIN_VRAM_BYTES {
+                values.insert("ray_reconstruction".into(), "off".into());
+            }
+        }
+        Some(GpuPresetProfile {
+            vendor_id: VENDOR_INTEL,
+            ..
+        }) => {
+            values.insert("upscaler".into(), "xess".into());
+            values.insert("frame_generator".into(), "xess".into());
+            values.insert("ray_reconstruction".into(), "off".into());
+        }
+        Some(_) => {
+            values.insert("upscaler".into(), "fsr".into());
+            values.insert("frame_generator".into(), "fsr".into());
+            values.insert("ray_reconstruction".into(), "off".into());
+        }
+        None => {
+            values.insert("ray_reconstruction".into(), "off".into());
+        }
+    }
+    values
+}
+
+fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
     let current = path(data_dir);
-    let after = rewrite("", &ps5_pro_values())?;
+    let after = rewrite("", &ps5_pro_values_for(gpu))?;
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -214,6 +309,10 @@ pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
+}
+
+pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
+    apply_ps5_pro_preset_for(data_dir, detect_gpu())
 }
 
 pub fn restore_settings_backup(data_dir: &Path) -> Result<Values> {
@@ -374,7 +473,7 @@ mod tests {
         let changes = ps5_pro_values();
         assert_eq!(PS5_PRO_PRESET.len(), 59);
         assert_eq!(changes.len(), 59);
-        assert_eq!(changes["draw_scale"], "150%");
+        assert_eq!(changes["draw_scale"], "125%");
         assert_eq!(changes["volumetrics_raymarch_resolution_unclamped"], "off");
         for &(key, value) in PS5_PRO_PRESET {
             let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
@@ -384,6 +483,52 @@ mod tests {
             );
         }
         assert_eq!(parse(&rewrite("", &changes).unwrap()), changes);
+    }
+
+    #[test]
+    fn ps5_pro_preset_guards_upscaler_and_ray_reconstruction_by_gpu_and_vram() {
+        let gib = 1024 * 1024 * 1024u64;
+        // 16 GB NVIDIA keeps DLSS + Ray Reconstruction
+        let nv16 = ps5_pro_values_for(Some(GpuPresetProfile {
+            vendor_id: VENDOR_NVIDIA,
+            vram_bytes: 16 * gib,
+        }));
+        assert_eq!(nv16["draw_scale"], "125%");
+        assert_eq!(nv16["upscaler"], "dlss");
+        assert_eq!(nv16["frame_generator"], "dlss");
+        assert_eq!(nv16["ray_reconstruction"], "on");
+
+        // 8 GB NVIDIA keeps DLSS but turns Ray Reconstruction off
+        let nv8 = ps5_pro_values_for(Some(GpuPresetProfile {
+            vendor_id: VENDOR_NVIDIA,
+            vram_bytes: 8 * gib,
+        }));
+        assert_eq!(nv8["upscaler"], "dlss");
+        assert_eq!(nv8["frame_generator"], "dlss");
+        assert_eq!(nv8["ray_reconstruction"], "off");
+
+        // AMD switches to FSR and turns Ray Reconstruction off
+        let amd16 = ps5_pro_values_for(Some(GpuPresetProfile {
+            vendor_id: VENDOR_AMD,
+            vram_bytes: 16 * gib,
+        }));
+        assert_eq!(amd16["upscaler"], "fsr");
+        assert_eq!(amd16["frame_generator"], "fsr");
+        assert_eq!(amd16["ray_reconstruction"], "off");
+
+        // Intel switches to XeSS and turns Ray Reconstruction off
+        let intel12 = ps5_pro_values_for(Some(GpuPresetProfile {
+            vendor_id: VENDOR_INTEL,
+            vram_bytes: 12 * gib,
+        }));
+        assert_eq!(intel12["upscaler"], "xess");
+        assert_eq!(intel12["frame_generator"], "xess");
+        assert_eq!(intel12["ray_reconstruction"], "off");
+
+        // Unknown / undetected GPU never forces Ray Reconstruction on blindly
+        let unknown = ps5_pro_values_for(None);
+        assert_eq!(unknown["ray_reconstruction"], "off");
+        assert_eq!(parse(&rewrite("", &unknown).unwrap()), unknown);
     }
 
     #[test]
@@ -399,7 +544,11 @@ mod tests {
         atomic_write(&path(dir), original.as_bytes()).unwrap();
         let backup = dir.join("7952987A/settings-old.ini");
         atomic_write(&backup, b"older backup").unwrap();
-        assert_eq!(apply_ps5_pro_preset(dir).unwrap(), ps5_pro_values());
+        let nv16 = Some(GpuPresetProfile {
+            vendor_id: VENDOR_NVIDIA,
+            vram_bytes: 16 * 1024 * 1024 * 1024,
+        });
+        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), ps5_pro_values());
         assert!(has_settings_backup(dir).unwrap());
         assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
 

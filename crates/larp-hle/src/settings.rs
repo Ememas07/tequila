@@ -30,7 +30,7 @@ mod file;
 mod menu;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
@@ -894,17 +894,197 @@ fn is_draw_scale_controlled(key: &str) -> bool {
     matches!(key, "lod_scale" | "grass_lod" | "small_cull_threshold")
 }
 
-/// Tequila's draw distance scale when neither the settings file nor
-/// `LARP_DRAW_SCALE` picks one: 150%. `100%` gives the title's own distances.
-const DEFAULT_DRAW_SCALE: f64 = 1.5;
+/// Tequila's default draw distance scale (`1.0` = `100%`, the title's own distances,
+/// matching VODKA v0.7.7, LMB v0.6.3, and Tequila 0.2). Users and presets can still
+/// raise it to `125%` or `150%` explicitly via `settings.ini`, F10, or `LARP_DRAW_SCALE`.
+const DEFAULT_DRAW_SCALE: f64 = 1.0;
 
 fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
-    Some(
-        opts.iter()
-            .find(|o| o.def.target == Target::DrawScale)
-            .and_then(Opt::written)
-            .unwrap_or(DEFAULT_DRAW_SCALE),
+    opts.iter()
+        .find(|o| o.def.target == Target::DrawScale)
+        .and_then(Opt::written)
+        .filter(|&s| (s - DEFAULT_DRAW_SCALE).abs() > 1e-4)
+}
+
+// Visual safety clamps adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
+
+fn gi_ultra_allowed(opt_in: Option<&str>) -> bool {
+    opt_in.is_some_and(|v| v.trim() == "1")
+}
+
+/// Holds `global_illumination_quality` Ultra at High unless `LARP_RT_GI_ULTRA=1`
+/// is explicitly set (prevents outdoor white fog at Ultra GI).
+fn clamp_gi_ultra(
+    written: Option<f64>,
+    title: Option<f64>,
+    gi_ultra_free: bool,
+) -> Option<f64> {
+    if !gi_ultra_free && written.or(title).is_some_and(|v| v >= 3.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       global_illumination_quality Ultra held at High: above it outdoor white fog appears (LARP_RT_GI_ULTRA=1 overrides)");
+        });
+        return Some(2.0);
+    }
+    written
+}
+
+fn env_flag_on(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn env_flag_off(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Opt-in clamp for `directional_shadow_quality`: default passes through;
+/// `LARP_SUN_SHADOWS_MEDIUM=1` (or legacy `LARP_SUN_SHADOWS_ABOVE_MEDIUM=0`) holds at Medium.
+fn sun_shadows_clamped(hold_medium: Option<&str>, above_medium: Option<&str>) -> bool {
+    env_flag_on(hold_medium) || env_flag_off(above_medium)
+}
+
+/// Opt-in clamp for `shadow_soft_shadows`: default passes through;
+/// `LARP_SOFT_SHADOWS_LOW=1` (or legacy `LARP_SOFT_SHADOWS_ABOVE_LOW=0`) holds at Low.
+fn soft_shadows_clamped(hold_low: Option<&str>, above_low: Option<&str>) -> bool {
+    env_flag_on(hold_low) || env_flag_off(above_low)
+}
+
+/// Safety clamps preventing broken retail Ultra settings from corrupting visuals (glowing hair,
+/// vanishing trees, magenta face noise, blocky lamp tiles, white GI fog), plus opt-in shadow
+/// clamps (`LARP_SOFT_SHADOWS_LOW=1`, `LARP_SUN_SHADOWS_MEDIUM=1`).
+#[allow(clippy::too_many_arguments)]
+fn clamp_ultra_setting(
+    key: &str,
+    written: Option<f64>,
+    title: Option<f64>,
+    sun_free: bool,
+    sun_shadows_clamp: bool,
+    soft_shadows_clamp: bool,
+    trees_free: bool,
+    thin_free: bool,
+    local_free: bool,
+    gi_ultra_free: bool,
+) -> Option<f64> {
+    if !sun_free && key == "rt_directional_shadows" && written.or(title).is_some_and(|v| v > 0.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       rt_directional_shadows held at Low: above it hair glows in sunlight (LARP_RT_SUN_ABOVE_LOW=1 lets it run)");
+        });
+        return Some(0.0);
+    }
+    if sun_shadows_clamp && key == "directional_shadow_quality" && written.or(title).is_some_and(|v| v > 1.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       directional_shadow_quality held at Medium (LARP_SUN_SHADOWS_MEDIUM=1 / LARP_SUN_SHADOWS_ABOVE_MEDIUM=0)");
+        });
+        return Some(1.0);
+    }
+    if key == "global_illumination_quality" {
+        return clamp_gi_ultra(written, title, gi_ultra_free);
+    }
+    if soft_shadows_clamp && key == "shadow_soft_shadows" && written.or(title).is_some_and(|v| v > 0.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       shadow_soft_shadows held at Low (LARP_SOFT_SHADOWS_LOW=1 / LARP_SOFT_SHADOWS_ABOVE_LOW=0)");
+        });
+        return Some(0.0);
+    }
+    if !trees_free
+        && matches!(key, "tree_quality" | "imposter_quality")
+        && let (Some(w), Some(t)) = (written, title)
+        && w > t
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       {key} held at the title's own ({t}): trees vanish above it (LARP_TREES_ABOVE_RETAIL=1 lets it run)");
+        });
+        return Some(t);
+    }
+    if !thin_free
+        && key == "alpha_transmission"
+        && let (Some(w), Some(t)) = (written, title)
+        && w > t
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       alpha_transmission held at the title's own ({t}): faces fill with coloured noise above it (LARP_THIN_LIGHT_ABOVE_RETAIL=1 lets it run)");
+        });
+        return Some(t);
+    }
+    if !local_free
+        && key == "rt_local_shadows"
+        && let (Some(w), Some(t)) = (written, title)
+        && w > t
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!("settings       rt_local_shadows held at the title's own ({t}): local lights cast blocky tiles above it (LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1 lets it run)");
+        });
+        return Some(t);
+    }
+    written
+}
+
+fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
+    static SUN_FREE: OnceLock<bool> = OnceLock::new();
+    static SUN_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
+    static SOFT_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
+    static TREES_FREE: OnceLock<bool> = OnceLock::new();
+    static THIN_FREE: OnceLock<bool> = OnceLock::new();
+    static LOCAL_FREE: OnceLock<bool> = OnceLock::new();
+    static GI_ULTRA_FREE: OnceLock<bool> = OnceLock::new();
+    let sun_free = *SUN_FREE.get_or_init(|| std::env::var("LARP_RT_SUN_ABOVE_LOW").is_ok_and(|v| v.trim() == "1"));
+    let sun_shadows_clamp = *SUN_SHADOWS_CLAMP.get_or_init(|| {
+        sun_shadows_clamped(
+            std::env::var("LARP_SUN_SHADOWS_MEDIUM").ok().as_deref(),
+            std::env::var("LARP_SUN_SHADOWS_ABOVE_MEDIUM").ok().as_deref(),
+        )
+    });
+    let soft_shadows_clamp = *SOFT_SHADOWS_CLAMP.get_or_init(|| {
+        soft_shadows_clamped(
+            std::env::var("LARP_SOFT_SHADOWS_LOW").ok().as_deref(),
+            std::env::var("LARP_SOFT_SHADOWS_ABOVE_LOW").ok().as_deref(),
+        )
+    });
+    let trees_free = *TREES_FREE.get_or_init(|| std::env::var("LARP_TREES_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+    let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+    let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
+    let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
+    clamp_ultra_setting(
+        key,
+        written,
+        title,
+        sun_free,
+        sun_shadows_clamp,
+        soft_shadows_clamp,
+        trees_free,
+        thin_free,
+        local_free,
+        gi_ultra_free,
     )
+}
+
+fn effective_block_value(key: &str, explicit: Option<f64>, title: Option<f64>) -> Option<f64> {
+    if key == "tree_tessellation_enabled" && explicit.is_none() {
+        static NOTE: std::sync::Once = std::sync::Once::new();
+        NOTE.call_once(|| {
+            println!(
+                "settings       tree_tessellation_enabled defaulted to off (can cause flickering trees; set tree_tessellation_enabled = on in settings.ini or F10 to enable)"
+            );
+        });
+        return Some(0.0);
+    }
+    floor(key, explicit, title)
 }
 
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
@@ -990,34 +1170,30 @@ pub unsafe fn applying(block: *mut u8) {
         } else {
             was
         };
-        match o.written() {
-            None => {
-                if first
-                    || o.title.is_none()
-                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
-                {
-                    o.title = Some(was);
-                }
+        let explicit = o.written();
+        let update_title = first
+            || o.title.is_none()
+            || (explicit.is_none()
+                && !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                && effective_block_value(o.def.key, None, o.title).is_none());
+        if update_title {
+            o.title = Some(was);
+        }
+        if let Some(v) = effective_block_value(o.def.key, explicit, o.title) {
+            // SAFETY: as above, and writable (the caller).
+            unsafe { put(block, o.def.target, v) };
+            if first {
+                ours.push(format!(
+                    "{} {} (the title's {})",
+                    o.def.key,
+                    o.number(v),
+                    o.number(was)
+                ));
             }
-            Some(v) => {
-                if first {
-                    o.title = Some(was);
-                }
-                // SAFETY: as above, and writable (the caller).
-                unsafe { put(block, o.def.target, v) };
-                if first {
-                    ours.push(format!(
-                        "{} {} (the title's {})",
-                        o.def.key,
-                        o.number(v),
-                        o.number(was)
-                    ));
-                }
-                if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
-                    println!(
-                        "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
-                    );
-                }
+            if o.def.env == Some("LARP_FRAME_RATE") && o.env.is_some() && was != v {
+                println!(
+                    "frame rate     the title's settings held a cap of {was} frames a second: made {v} (LARP_FRAME_RATE)"
+                );
             }
         }
     }
@@ -1296,14 +1472,15 @@ pub unsafe fn asking(manager: usize) {
                 "draw_scale={}",
                 pick.map_or("default", |i| o.def.choices[i].text)
             ));
-        } else if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
-        {
-            // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
-            if is_draw_scale_controlled(o.def.key) && pick.is_none() {
-                recalc_draw_scale = true;
+        } else if o.def.target.in_block() {
+            let explicit = pick.map(|i| o.def.choices[i].value);
+            if let Some(v) = effective_block_value(o.def.key, explicit, o.title).or(o.title) {
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+                if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                    recalc_draw_scale = true;
+                }
             }
         }
     }
@@ -2113,5 +2290,90 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+
+    #[test]
+    fn draw_scale_defaults_to_100_percent_and_allows_explicit_overrides() {
+        assert_eq!(DEFAULT_DRAW_SCALE, 1.0);
+        let read = |text: &str| {
+            let mut opts = options(Path::new("settings.ini"), &file::File::parse(text));
+            if let Some(opt) = opts.iter_mut().find(|o| o.def.target == Target::DrawScale) {
+                opt.env = None;
+            }
+            draw_scale_value(&opts)
+        };
+        assert_eq!(read(""), None);
+        assert_eq!(read("draw_scale = default\n"), None);
+        assert_eq!(read("draw_scale = 100%\n"), None);
+        assert_eq!(read("draw_scale = 125%\n"), Some(1.25));
+        assert_eq!(read("draw_scale = 150%\n"), Some(1.50));
+        assert_eq!(read("draw_scale = 80%\n"), Some(0.80));
+    }
+
+    #[test]
+    fn ultra_safety_clamps_hold_broken_tiers_and_honor_opt_outs() {
+        // rt_directional_shadows held at Low (0.0) by default
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", None, Some(2.0), false, false, false, false, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("rt_directional_shadows", Some(3.0), Some(0.0), true, false, false, false, false, false, false), Some(3.0));
+        // shadow_soft_shadows and directional_shadow_quality pass through by default
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, false, false, false, false, false), None);
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, false, false, false, false, false, false), None);
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(3.0));
+        // Opt-in clamps hold shadow_soft_shadows at Low (0.0) and directional_shadow_quality at Medium (1.0)
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", None, Some(2.0), false, false, true, false, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("shadow_soft_shadows", Some(3.0), Some(0.0), false, false, true, false, false, false, false), Some(0.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", None, Some(2.0), false, true, false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("directional_shadow_quality", Some(3.0), Some(1.0), false, true, false, false, false, false, false), Some(1.0));
+        // tree_quality, imposter_quality, alpha_transmission, rt_local_shadows held at retail title value
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, false, false, false, false), Some(1.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, false, false), Some(0.0));
+        // Opt-outs release each clamp
+        assert_eq!(clamp_ultra_setting("tree_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("imposter_quality", Some(3.0), Some(1.0), false, false, false, true, false, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("alpha_transmission", Some(3.0), Some(2.0), false, false, false, false, true, false, false), Some(3.0));
+        assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), false, false, false, false, false, true, false), Some(3.0));
+    }
+
+    #[test]
+    fn shadow_clamp_env_helpers_default_pass_through_and_honor_opt_ins() {
+        assert!(!soft_shadows_clamped(None, None));
+        assert!(!soft_shadows_clamped(Some("0"), Some("1")));
+        assert!(soft_shadows_clamped(Some("1"), None));
+        assert!(soft_shadows_clamped(Some(" true "), None));
+        assert!(soft_shadows_clamped(None, Some("0")));
+        assert!(soft_shadows_clamped(None, Some(" off ")));
+
+        assert!(!sun_shadows_clamped(None, None));
+        assert!(!sun_shadows_clamped(Some("0"), Some("1")));
+        assert!(sun_shadows_clamped(Some("1"), None));
+        assert!(sun_shadows_clamped(Some("on"), None));
+        assert!(sun_shadows_clamped(None, Some("0")));
+        assert!(sun_shadows_clamped(None, Some("false")));
+    }
+
+    #[test]
+    fn gi_ultra_clamps_to_high_unless_opted_in() {
+        assert!(!gi_ultra_allowed(None));
+        assert!(!gi_ultra_allowed(Some("0")));
+        assert!(!gi_ultra_allowed(Some("false")));
+        assert!(gi_ultra_allowed(Some("1")));
+        assert!(gi_ultra_allowed(Some(" 1 ")));
+        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), false), Some(2.0));
+        assert_eq!(clamp_gi_ultra(None, Some(3.0), false), Some(2.0));
+        assert_eq!(clamp_gi_ultra(Some(2.0), Some(2.0), false), Some(2.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, false), Some(2.0));
+        assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true), Some(3.0));
+        assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, false, true), Some(3.0));
+    }
+
+    #[test]
+    fn tree_tessellation_defaults_off_but_respects_explicit_user_choice() {
+        assert_eq!(effective_block_value("tree_tessellation_enabled", None, Some(1.0)), Some(0.0));
+        assert_eq!(effective_block_value("tree_tessellation_enabled", Some(1.0), Some(1.0)), Some(1.0));
+        assert_eq!(effective_block_value("tree_tessellation_enabled", Some(0.0), Some(1.0)), Some(0.0));
     }
 }

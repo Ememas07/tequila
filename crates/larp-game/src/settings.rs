@@ -127,8 +127,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
-            Target::DrawScale => Some("150%"),
-            Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
     }
 
@@ -779,7 +778,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "draw_scale",
         page: Page::Picture,
         label: "Draw distance scale",
-        about: "Scales object and grass detail distances (Tequila default 150%; 100% is the title's own) and raises small-object culling below 100% to cut CPU draw calls live.",
+        about: "Scales object and grass detail distances (default 100%, title's own); above 100% raises CPU/VRAM load, below 100% cuts draw calls live.",
         target: Target::DrawScale,
         choices: DRAW_SCALE,
         when: When::Now,
@@ -1246,6 +1245,20 @@ mod tests {
                 assert!(SETTINGS[n + 1..].iter().all(|o| o.env != Some(env)), "{env}");
             }
         }
+    }
+
+    #[test]
+    fn draw_scale_defaults_to_100_percent_and_fits_the_menu() {
+        let def = SETTINGS.iter().find(|s| s.key == "draw_scale").unwrap();
+        assert_eq!(def.page, Page::Picture);
+        assert_eq!(def.target, Target::DrawScale);
+        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.when, When::Now);
+        assert_eq!(def.env, Some("LARP_DRAW_SCALE"));
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{}", def.about);
+        assert!(def.choices.iter().any(|c| c.text == "100%" && c.value == 1.0));
+        assert!(def.choices.iter().any(|c| c.text == "125%" && c.value == 1.25));
+        assert!(def.choices.iter().any(|c| c.text == "150%" && c.value == 1.50));
     }
 
     #[test]
