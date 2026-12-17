@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.7.7 (f87f5a6), GPL-3.0-or-later.
 //! Local, opt-in model discovery and ownership for both Feature 18 backends.
 mod caller;
 mod digest;
@@ -28,85 +29,9 @@ pub(super) const UPDATE: &str = "Update the NVIDIA driver to 610.88 or newer";
 pub(super) const OUT_OF_DATE: u32 = 0xBAD0_000C;
 const MIN_DRIVER: u32 = 61088;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Card {
-    Legacy,
-    Blackwell,
-}
-
-// Keep in sync with neuralRenderingGpu in launcher/src/render.ts. Workstation
-// numbers overlap across architectures, so require the full family branding.
-fn workstation_card(model: &[&str]) -> Option<Card> {
-    match model {
-        ["PRO", "6000", "BLACKWELL", "WORKSTATION", "EDITION"]
-        | [
-            "PRO",
-            "6000",
-            "BLACKWELL",
-            "MAX-Q",
-            "WORKSTATION",
-            "EDITION",
-        ]
-        | ["PRO", "4000", "BLACKWELL", "SFF", "EDITION"] => return Some(Card::Blackwell),
-        _ => {}
-    }
-    let model = match model {
-        [base @ .., "LAPTOP" | "MOBILE", "GPU"] | [base @ .., "LAPTOP" | "MOBILE"] => base,
-        _ => model,
-    };
-    match model {
-        [
-            "A400" | "A500" | "A1000" | "A2000" | "A3000" | "A4000" | "A4500" | "A5000" | "A5500"
-            | "A6000",
-        ]
-        | ["A1000", "6GB"]
-        | ["A2000", "8GB" | "12GB"]
-        | ["A3000", "12GB"] => Some(Card::Legacy),
-        [
-            "2000" | "3000" | "3500" | "4000" | "5000" | "6000",
-            "ADA",
-            tail @ ..,
-        ]
-        | ["4000", "SFF", "ADA", tail @ ..]
-            if matches!(tail, [] | ["GENERATION"]) =>
-        {
-            Some(Card::Legacy)
-        }
-        [
-            "PRO",
-            "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "6000",
-            "BLACKWELL",
-            tail @ ..,
-        ] if matches!(tail, [] | ["GENERATION"]) => Some(Card::Blackwell),
-        _ => None,
-    }
-}
-
-fn card(vendor: u32, wine: bool, name: &str) -> Option<Card> {
-    if vendor != 0x10de || wine {
-        return None;
-    }
-    let name = name.to_ascii_uppercase();
-    let mut parts = name.trim_end_matches('\0').split_ascii_whitespace();
-    let mut workstation = parts.clone();
-    let first = workstation.next()?;
-    if first == "RTX" || (first == "NVIDIA" && workstation.next() == Some("RTX")) {
-        return workstation_card(&workstation.collect::<Vec<_>>());
-    }
-    if !parts.any(|word| word == "GEFORCE") || parts.next() != Some("RTX") {
-        return None;
-    }
-    let model = parts.next()?;
-    let digits = model
-        .strip_suffix("TI")
-        .or_else(|| model.strip_suffix('D'))
-        .unwrap_or(model);
-    match digits.as_bytes() {
-        [b'2'..=b'4', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(Card::Legacy),
-        [b'5', b'0', b'1'..=b'9', b'0'..=b'9'] => Some(Card::Blackwell),
-        _ => None,
-    }
-}
+#[path = "../../vendor.rs"]
+mod vendor;
+use vendor::{Card, card};
 
 fn drive_letter(path: &Path) -> Option<u8> {
     let Some(Component::Prefix(prefix)) = path.components().next() else {
@@ -440,7 +365,41 @@ impl Drop for Parameters {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct Evidence {
+    model: String,
+    card: Card,
+    driver: Option<u32>,
+    route: Route,
+}
+
+impl Evidence {
+    pub(super) fn describe(&self) -> String {
+        format!(
+            "model={:?} card={:?} driver={:?} route={:?}",
+            self.model, self.card, self.driver, self.route
+        )
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        super::guardrails() && self.conflict(
+            super::DIRECT_LEGACY.load(std::sync::atomic::Ordering::Relaxed),
+            crate::streamline::mfg_unlocker_resident(),
+            || dlss_fg(crate::dlssfg::dlss_wanted(), crate::dlssfg::running()),
+        )
+    }
+
+    fn conflict(&self, allow: bool, resident: bool, fg: impl FnOnce() -> bool) -> bool {
+        self.card == Card::Legacy && self.route == Route::OpenNrDirect && !allow && resident && fg()
+    }
+}
+
+fn dlss_fg(wanted: bool, running: Option<crate::dlssfg::Generator>) -> bool {
+    wanted || matches!(running, Some(crate::dlssfg::Generator::Dlss))
+}
+
 struct Selection {
+    evidence: Evidence,
     _signed: Vec<LocalCopy>,
     compat: Option<Compatibility>,
     ngx: &'static Ngx,
@@ -470,12 +429,11 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let desc = host
         .nr_adapter()
         .ok_or("Cannot identify the selected GPU")?;
-    let card = card(
-        desc.VendorId,
-        crate::host::on_wine(),
-        &String::from_utf16_lossy(&desc.Description),
-    )
-    .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
+    let model = String::from_utf16_lossy(&desc.Description)
+        .trim_end_matches('\0')
+        .to_owned();
+    let card = card(desc.VendorId, crate::host::on_wine(), &model)
+        .ok_or("Requires an eligible NVIDIA RTX GPU on native Windows")?;
     let ngx = crate::dlss::ngx().ok_or(NO_NGX)?;
     let exe = std::env::current_exe().map_err(|_| "Cannot locate the program folder")?;
     let program = exe.parent().ok_or("Cannot locate the program folder")?;
@@ -499,6 +457,12 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     };
     tracing::info!(?route, ?driver, "DLSS neural rendering: selected runtime");
     Ok(Selection {
+        evidence: Evidence {
+            model,
+            card,
+            driver,
+            route,
+        },
         _signed: copies,
         compat,
         ngx,
@@ -515,8 +479,8 @@ fn selection(host: &Host) -> Result<&'static Selection, &'static str> {
         .map_err(|e| *e)
 }
 
-pub(super) fn check(host: &Host) -> Result<(), &'static str> {
-    selection(host).map(|_| ())
+pub(super) fn check(host: &Host) -> Result<&'static Evidence, &'static str> {
+    selection(host).map(|s| &s.evidence)
 }
 
 pub(super) struct Calls {
@@ -542,18 +506,22 @@ impl<Owner> Backend<Owner> {
 }
 
 impl Backend {
-    pub(super) fn open(host: &Host) -> Result<Self, String> {
+    // A change of FG while arming the marker is a reversible pause.
+    pub(super) fn open(host: &Host) -> Result<Option<Self>, String> {
         let selection = selection(host)?;
         let ngx = selection.ngx;
         match &selection.compat {
-            None => Ok(Self::SignedNgx(Calls {
+            None => Ok(Some(Self::SignedNgx(Calls {
                 create: ngx.create,
                 evaluate: ngx.evaluate,
                 release: ngx.release,
-            })),
+            }))),
             Some(compat) => {
+                if selection.evidence.blocked() {
+                    return Ok(None);
+                }
                 let (calls, session) = direct::Session::open(compat, &host.device, ngx)?;
-                Ok(Self::OpenNrDirect(calls, session))
+                Ok(Some(Self::OpenNrDirect(calls, session)))
             }
         }
     }
@@ -743,6 +711,39 @@ mod tests {
         assert_eq!(check_component(0x20, false, true), Err(NOT_LOCAL));
         assert_eq!(check_component(0x10, true, true), Ok(()));
         assert_eq!(check_component(0x20, false, false), Ok(()));
+    }
+
+    #[test]
+    fn direct_conflict_tracks_live_dlss_fg_and_residency_only() {
+        use crate::dlssfg::Generator::{Dlss, Fsr};
+        let mut evidence = Evidence {
+            model: "RTX A4500".into(),
+            card: Card::Legacy,
+            driver: Some(MIN_DRIVER),
+            route: Route::OpenNrDirect,
+        };
+        for (wanted, running, blocked) in [
+            (false, None, false), // FG off or XeSS
+            (true, None, true),
+            (false, Some(Dlss), true),
+            (true, Some(Fsr), true),
+            (false, Some(Fsr), false),
+            (false, None, false),
+        ] {
+            let fg = || dlss_fg(wanted, running);
+            assert_eq!(evidence.conflict(false, true, fg), blocked);
+            assert!(!evidence.conflict(false, false, fg));
+            assert!(!evidence.conflict(true, true, fg));
+        }
+        let description = evidence.describe();
+        for field in ["RTX A4500", "Legacy", "61088", "OpenNrDirect"] {
+            assert!(description.contains(field));
+        }
+        evidence.route = Route::SignedNgx;
+        assert!(!evidence.conflict(false, true, || true));
+        evidence.route = Route::OpenNrDirect;
+        evidence.card = Card::Blackwell;
+        assert!(!evidence.conflict(false, true, || true));
     }
 
     #[test]
