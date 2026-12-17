@@ -13,8 +13,8 @@
 // - OSG1: SV_Target0 (xyzw), SV_Target1 (xyzw), SV_Target2 (xy).
 //
 // Optimizations vs translated DXIL (1,762 IR insts, live_quad_kills=2, 31 quadReadLaneAt):
-// - Carry the alpha test through the last quad derivative. Rejected pixels and helper lanes
-//   skip the voxel volume loop and 27-tap bitfield reads, then rejoin for normal/spec samples.
+// - Finish quad derivatives before alpha discard. Only surviving pixels fetch object metadata,
+//   test voxel volumes and dither. Defer shading and motion until both tests pass.
 // - Native `ddx_coarse`/`ddy_coarse` eliminates all 31 manual `quadReadLaneAt` swizzles.
 // - Skips grazing-angle derivative/cross/normalize/pow completely when `grazingExp == 0`.
 // - Hoists voxel volume descriptor handle + `maxDist` out of the volume loop and vectorizes the
@@ -64,7 +64,8 @@ ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
 uint raw_off(uint base_off, uint off)
 {
     uint sum = base_off + off;
-    return min((sum < base_off) ? off : sum, RAW_MAX_OFFSET);
+    // A wrapped sum is smaller than either addend.
+    return min(max(off, sum), RAW_MAX_OFFSET);
 }
 
 uint title_slot(uint idx)
@@ -133,10 +134,23 @@ PSOutput main(PSInput inp)
     // Open material CBV (table C + 0x000) and check Kill #1 (grazing-angle / alpha cutoff).
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    float2 grazingParams = asfloat(cbC.Load2(min(cbCBase + 160u, RAW_MAX_OFFSET))); // 0xa0: (exp, maxCutoff)
-    const float grazingExp = grazingParams.x;
-    const float maxCutoff  = grazingParams.y;
-    float baseCutoff = asfloat(cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET))); // 0x9c
+    // Fade enable and the three cutoff words are contiguous in a valid
+    // material. Keep the original per-load clamp on exceptional CBV bases.
+    uint4 cutoff;
+    [branch]
+    if (cbCBase <= RAW_MAX_OFFSET - 160u)
+    {
+        cutoff = cbC.Load4(cbCBase + 152u);
+    }
+    else
+    {
+        cutoff.x = cbC.Load(min(cbCBase + 152u, RAW_MAX_OFFSET));
+        cutoff.y = cbC.Load(min(cbCBase + 156u, RAW_MAX_OFFSET));
+        cutoff.zw = cbC.Load2(min(cbCBase + 160u, RAW_MAX_OFFSET));
+    }
+    const float baseCutoff = asfloat(cutoff.y);
+    const float grazingExp = asfloat(cutoff.z);
+    const float maxCutoff  = asfloat(cutoff.w);
     bool alphaRejected = false;
 
     [branch]
@@ -154,6 +168,43 @@ PSOutput main(PSInput inp)
     {
         alphaRejected = min(maxCutoff, baseCutoff) > saturate(albedo.a);
     }
+
+    // Sample normal & spec/rough/tint maps (implicit derivatives valid for whole 2x2 quad).
+    Texture2D<float4> normTex = ResourceDescriptorHeap[normSlot];
+    Texture2D<float4> specTex = ResourceDescriptorHeap[specSlot];
+    SamplerState sampNorm = SamplerDescriptorHeap[75];
+    SamplerState sampSpec = SamplerDescriptorHeap[67];
+
+    float2 normRG = normTex.Sample(sampNorm, uv).xy;
+    float4 specSample = specTex.Sample(sampSpec, uv);
+
+    // Specular AA differentiates the transformed normal, including rejected lanes.
+    float3 c84 = asfloat(cbC.Load3(min(cbCBase + 132u, RAW_MAX_OFFSET))); // 0x84: normalScale, grazingRoughScale, alphaScale
+
+    // Tangent-space normal -> world-space normal.
+    float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
+    float nTS_z = sqrt(max(asfloat(0x38d1b717u), mad(-nTS_xy.x, nTS_xy.x, mad(-nTS_xy.y, nTS_xy.y, 1.0f))));
+    if (c84.x != 1.0f)
+    {
+        nTS_xy *= c84.x;
+    }
+
+    float3 vtxN = inp.tc1 * faceSign;
+    float3 N_ws = safe_normalize(inp.tc2 * nTS_xy.x + inp.tc3 * nTS_xy.y + vtxN * nTS_z);
+
+    // Specular anti-aliasing from coarse normal derivatives + grazing roughness boost.
+    float3 dNdx = ddx_coarse(N_ws);
+    float3 dNdy = ddy_coarse(N_ws);
+    // Kill #1: all implicit LOD samples and coarse derivatives have consumed the full quad.
+    [branch]
+    if (alphaRejected || IsHelperLane())
+    {
+        discard;
+        return (PSOutput)0;
+    }
+
+    // Reduce six derivative components to one scalar before the voxel loop.
+    float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
 
     // Object metadata lookup: table B + 0x60 -> table A + 0xb20 -> table A + 0x320.
     uint propBase;
@@ -173,20 +224,21 @@ PSOutput main(PSInput inp)
     ByteAddressBuffer objVoxBuf = open_raw(tabA, 800u, objVoxBase);
     uint objFlags = objVoxBuf.Load(raw_off(objVoxBase, objOff + 72u));
 
-    // Only the final dither test consumes voxOcc. Its helper value cannot affect a neighbour.
+    // Only the final dither test consumes voxOcc.
     float voxOcc = 1.0f;
     [branch]
-    if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u && !alphaRejected && !IsHelperLane())
+    if ((voxGlobalFlags & 1u) == 1u && (objFlags & 16u) == 0u)
     {
-        uint camBase;
-        ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
-        float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
-        float3 relPos = inp.tc4 - camOrigin;
-
-        uint volCount = min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u);
+        // Both object lookup keys come from draw constants. No quad operations remain.
+        uint volCount = WaveReadLaneFirst(min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u));
         [branch]
         if (volCount > 0u)
         {
+            uint camBase;
+            ByteAddressBuffer camCb = open_cbv(tabB, FOLIAGE_CAM_CBV_TABLE_B_OFF, camBase);
+            float3 camOrigin = asfloat(camCb.Load3(min(camBase + 192u, RAW_MAX_OFFSET)));
+            float3 relPos = inp.tc4 - camOrigin;
+
             uint voxDescBase;
             ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
             float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
@@ -357,86 +409,21 @@ PSOutput main(PSInput inp)
         }
     }
 
-    // Sample normal & spec/rough/tint maps (implicit derivatives valid for whole 2x2 quad).
-    Texture2D<float4> normTex = ResourceDescriptorHeap[normSlot];
-    Texture2D<float4> specTex = ResourceDescriptorHeap[specSlot];
-    SamplerState sampNorm = SamplerDescriptorHeap[75];
-    SamplerState sampSpec = SamplerDescriptorHeap[67];
-
-    float2 normRG = normTex.Sample(sampNorm, uv).xy;
-    float4 specSample = specTex.Sample(sampSpec, uv);
-
-    // Material constants from cbC.
-    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
-    float3 c84 = asfloat(cbC.Load3(min(cbCBase + 132u, RAW_MAX_OFFSET))); // 0x84: normalScale, grazingRoughScale, alphaScale
-
-    // Tangent-space normal -> world-space normal.
-    float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
-    float nTS_z = sqrt(max(asfloat(0x38d1b717u), mad(-nTS_xy.x, nTS_xy.x, mad(-nTS_xy.y, nTS_xy.y, 1.0f))));
-    if (c84.x != 1.0f)
-    {
-        nTS_xy *= c84.x;
-    }
-
-    float3 vtxN = inp.tc1 * faceSign;
-    float3 N_ws = safe_normalize(inp.tc2 * nTS_xy.x + inp.tc3 * nTS_xy.y + vtxN * nTS_z);
-
-    // Specular anti-aliasing from coarse normal derivatives + grazing roughness boost.
-    float3 dNdx = ddx_coarse(N_ws);
-    float3 dNdy = ddy_coarse(N_ws);
-    // Kill #1: all implicit LOD samples and coarse derivatives have consumed the full quad.
-    if (alphaRejected)
-    {
-        discard;
-    }
-    float normVar = dot(dNdy, dNdy) + dot(dNdx, dNdx);
-
     uint frmBase;
     ByteAddressBuffer frmBuf = open_raw(tabA, 1760u, frmBase); // 0x6e0
-    float roughMipBias = asfloat(frmBuf.Load(raw_off(frmBase, 1568u))); // 0x620
-
-    const float INV_TWO_PI = asfloat(0x3e22f983u);
-    float specAA = sqrt(min(asfloat(0x3e3851ecu), (INV_TWO_PI * normVar) * (roughMipBias + 1.0f)));
-
-    float3 viewDir = safe_normalize(inp.tc4);
-    float fres1 = saturate(1.0f + dot(N_ws, viewDir));
-    float fres2 = fres1 * fres1;
-    float fres4 = fres2 * fres2;
-    float fres10 = (fres4 * fres4) * fres2;
-    float baseRough = mad(fres10, mad(c84.y + 1.0f, specSample.g, -specSample.g), specSample.g);
-    float roughness = saturate(baseRough + specAA);
-
-    // Albedo vertex tinting.
-    float luma = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
-    float tintLuma = c20.y * luma;
-    float tintMask = c20.x * (specSample.a * inp.color1.w);
-    float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
-
-    // Motion vectors & distance fade.
-    uint jitterBase;
-    ByteAddressBuffer jitterBuf = open_raw(tabB, FOLIAGE_JITTER_TABLE_B_OFF, jitterBase);
-    float2 jitterDelta = asfloat(jitterBuf.Load2(raw_off(jitterBase, 68u))); // 0x44, 0x48
-
-    float invPrevW = rcp(inp.tc6.w);
-    float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy));
-
+    float motionFade = 1.0f;
     int uvInt = int(10.0f * uv.y);
     float opacity = voxOcc * inp.color3;
 
     [branch]
-    if ((objFlags & 2u) == 0u)
+    if ((objFlags & 2u) == 0u && cutoff.x != 0u)
     {
-        uint fadeEnable = cbC.Load(min(cbCBase + 152u, RAW_MAX_OFFSET)); // 0x98
-        [branch]
-        if (fadeEnable != 0u)
-        {
-            float2 fadeRange = asfloat(frmBuf.Load2(raw_off(frmBase, 1512u))); // 0x5e8, 0x5ec
-            float fadeT = saturate(fadeRange.y * (inp.svPos.w - fadeRange.x));
-            float fadeT3 = (fadeT * fadeT) * fadeT;
-            opacity *= fadeT;
-            mv *= fadeT3;
-            uvInt = int(fadeT3 * float(uvInt));
-        }
+        float2 fadeRange = asfloat(frmBuf.Load2(raw_off(frmBase, 1512u))); // 0x5e8, 0x5ec
+        float fadeT = saturate(fadeRange.y * (inp.svPos.w - fadeRange.x));
+        float fadeT3 = (fadeT * fadeT) * fadeT;
+        opacity *= fadeT;
+        motionFade = fadeT3;
+        uvInt = int(fadeT3 * float(uvInt));
     }
 
     // Interleaved Gradient Noise dither test (Kill #2).
@@ -458,10 +445,41 @@ PSOutput main(PSInput inp)
     float invOp = 1.0f - opacity;
     float fadeFactor = (ditherInv != 0u) ? (ditherFadeW * invOp) : mad(-ditherFadeW, invOp, 1.0f);
     float alphaVal = saturate((c84.z * albedo.a) * alphaMul);
+    [branch]
     if (ign > alphaVal * fadeFactor)
     {
         discard;
+        return (PSOutput)0;
     }
+
+    float roughMipBias = asfloat(frmBuf.Load(raw_off(frmBase, 1568u))); // 0x620
+
+    const float INV_TWO_PI = asfloat(0x3e22f983u);
+    float specAA = sqrt(min(asfloat(0x3e3851ecu), (INV_TWO_PI * normVar) * (roughMipBias + 1.0f)));
+
+    float3 viewDir = safe_normalize(inp.tc4);
+    float fres1 = saturate(1.0f + dot(N_ws, viewDir));
+    float fres2 = fres1 * fres1;
+    float fres4 = fres2 * fres2;
+    float fres10 = (fres4 * fres4) * fres2;
+    float baseRough = mad(fres10, mad(c84.y + 1.0f, specSample.g, -specSample.g), specSample.g);
+    float roughness = saturate(baseRough + specAA);
+
+    // Albedo vertex tinting.
+    float2 c20 = asfloat(cbC.Load2(min(cbCBase + 32u, RAW_MAX_OFFSET)));  // 0x20: tintStrength, lumaScale
+    float luma = mad(asfloat(0x3d93a92au), albedo.b, mad(asfloat(0x3e59999au), albedo.r, asfloat(0x3f372474u) * albedo.g));
+    float tintLuma = c20.y * luma;
+    float tintMask = c20.x * (specSample.a * inp.color1.w);
+    float3 tintedAlbedo = mad(mad(tintLuma, inp.color1.rgb, -albedo.rgb), tintMask, albedo.rgb);
+
+    // Motion vectors and the same cubic distance fade used for the dither seed.
+    uint jitterBase;
+    ByteAddressBuffer jitterBuf = open_raw(tabB, FOLIAGE_JITTER_TABLE_B_OFF, jitterBase);
+    float2 jitterDelta = asfloat(jitterBuf.Load2(raw_off(jitterBase, 68u))); // 0x44, 0x48
+
+    float invPrevW = rcp(inp.tc6.w);
+    float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy));
+    mv *= motionFade;
 
     // Octahedral normal encoding.
     float invL1 = rcp(abs(N_ws.y) + abs(N_ws.x) + abs(N_ws.z));
