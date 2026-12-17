@@ -125,6 +125,13 @@ pub(in crate::emit::bitcode) fn widening_peaks(m: &Module) -> Option<Vec<usize>>
     Pressure::analyze(m, true).map(|p| p.peaks)
 }
 
+/// The most SSA values live at once, one per value whatever its type
+/// (predicates and aggregates included): the scalar estimate the late
+/// passes and the offline audits read beside the half-register peak.
+pub(in crate::emit::bitcode) fn scalar_peak(m: &Module) -> Option<usize> {
+    Pressure::analyze_with(m, false, true).map(|p| p.peak)
+}
+
 pub(super) const HOT_WINDOW: usize = 24 * HALF_REG;
 
 #[derive(Clone, Copy)]
@@ -154,6 +161,11 @@ impl Pressure {
     }
 
     fn analyze(m: &Module, scalarize_loads: bool) -> Option<Self> {
+        Self::analyze_with(m, scalarize_loads, false)
+    }
+
+    /// `units`: weigh every value 1 (see [`scalar_peak`]).
+    fn analyze_with(m: &Module, scalarize_loads: bool, units: bool) -> Option<Self> {
         if m.blocks.is_empty() {
             return None;
         }
@@ -228,7 +240,15 @@ impl Pressure {
             }
         }
 
-        let mut weights: Vec<_> = m.insts.iter().map(|i| weight(m, i.ty)).collect();
+        let mut weights: Vec<_> = m
+            .insts
+            .iter()
+            .map(|i| match &m.types[i.ty.0 as usize] {
+                TypeDef::Void | TypeDef::Func(..) if units => 0,
+                _ if units => 1,
+                _ => weight(m, i.ty),
+            })
+            .collect();
         // DXIL ResRet is four payload fields plus status even for Load1.
         // For local payload-only extracts, charge each demanded scalar from
         // the call through its last use, instead of keeping all five fields
@@ -615,4 +635,22 @@ fn phi_uses_end_on_the_corresponding_edge() {
     assert_eq!(p.uses[x as usize][0].block, left);
     assert!(p.uses[x as usize][0].instruction.is_none());
     assert!(p.points[dead].is_empty());
+}
+
+#[test]
+fn scalar_peak_counts_predicates_the_register_peak_leaves_out() {
+    let mut m = Module::default();
+    let [root, next] = std::array::from_fn(|_| m.new_block());
+    let ty = m.int(32);
+    let one = m.i32(1);
+    let x = m.bin(root, Bin::Add, one, one);
+    let c = m.cmp(root, pred::NE, x, one);
+    m.terminate(root, Term::Br(next));
+    let picked = m.select(next, c, x, one);
+    let sink = m.private_global("out", ty);
+    m.store(next, sink, picked);
+    m.terminate(next, Term::Ret);
+    // `x` and `c` cross into `next`: one register, two values.
+    assert_eq!(Pressure::new(&m).unwrap().peak, HALF_REG);
+    assert_eq!(scalar_peak(&m), Some(2));
 }

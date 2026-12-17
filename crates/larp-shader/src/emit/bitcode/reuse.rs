@@ -25,11 +25,13 @@
 //! The module also holds [`Cfg`], a self-contained dominator and loop helper
 //! that `d2` shares.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::OnceLock;
 
 use super::opt::{Effect, map_operands};
-use super::{Bin, Cast, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, successors};
+use super::{
+    Bin, Cast, Const, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, successors,
+};
 
 /// `LARP_REUSE_OPT` (default on; `0`, `off` or `false` turns it off).
 pub(crate) fn reuse_opt() -> bool {
@@ -690,10 +692,14 @@ fn drop_unread(m: &mut Module, candidates: &[u32]) {
     }
 }
 
-/// [`reuse_descriptors`] when `LARP_REUSE_OPT` is on.
+/// [`reuse_fixed_reads`], then [`reuse_descriptors`], when `LARP_REUSE_OPT` is on.
 #[allow(dead_code)]
 pub(crate) fn descriptors(m: &mut Module) -> bool {
-    reuse_opt() && reuse_descriptors(m)
+    if !reuse_opt() {
+        return false;
+    }
+    let reads = reuse_fixed_reads(m);
+    reuse_descriptors(m) | reads
 }
 
 /// Reuses structurally identical handle pairs on disjoint paths. At the new
@@ -915,6 +921,349 @@ pub(super) fn reuse_descriptors(m: &mut Module) -> bool {
     candidates.dedup();
     drop_unread(m, &candidates);
     changed
+}
+
+// ---------------------------------------------------------------------------
+// Host table reads within a low-pressure window.
+// ---------------------------------------------------------------------------
+
+/// A read of a host table ([`is_host_table_handle`]) at a structurally
+/// equal offset: the same bytes wherever it runs.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FixedRead {
+    func: u32,
+    handle: V,
+    offset: Index,
+    element: V,
+    mask: V,
+    alignment: V,
+}
+
+/// The most windows [`reuse_fixed_reads`] measures in one module.
+const MOST_WINDOWS: usize = 48;
+
+/// Reuses a host table read in the blocks it dominates. A program whose
+/// pressure profile keeps reads block-local (`Balanced` and narrower) reads
+/// the same table word again in each dominated block; each such read joins
+/// the first one only when the register peak ([`super::opt::pressure`])
+/// stays where it was, so a value is never stretched across a hot region or
+/// loop that would move the program past an occupancy step. Nothing moves:
+/// the dominated readers take the dominating read's lanes, and the bytes
+/// are ones no shader writes, so no store or barrier can stand between.
+pub(super) fn reuse_fixed_reads(m: &mut Module) -> bool {
+    if m.blocks.is_empty() {
+        return false;
+    }
+    let cfg = Cfg::new(m);
+    if cfg.malformed {
+        return false;
+    }
+    let pinned = pinned_values(m);
+    let mut groups = BTreeMap::<FixedRead, Vec<(usize, u32)>>::new();
+    for &b in &cfg.order {
+        for &i in &m.blocks[b].body {
+            let Op::Call(f, args) = &m.insts[i as usize].op else {
+                continue;
+            };
+            let [_, handle, offset, element, mask, alignment] = args[..] else {
+                continue;
+            };
+            if !is_raw_load(m, *f) || !is_host_table_handle(m, handle) || pinned.contains(&i) {
+                continue;
+            }
+            let key = FixedRead {
+                func: *f,
+                handle,
+                offset: Index::parse(m, offset, 8),
+                element,
+                mask,
+                alignment,
+            };
+            groups.entry(key).or_default().push((b, i));
+        }
+    }
+    // Per dominating read, the later reads it covers (reverse postorder, so
+    // a representative is always the first read on its dominator path).
+    let mut windows = BTreeMap::<u32, Vec<u32>>::new();
+    for reads in groups.values() {
+        for (k, &(b, i)) in reads.iter().enumerate() {
+            if let Some(&(_, first)) = reads[..k]
+                .iter()
+                .find(|&&(rb, _)| rb != b && cfg.dominates(rb, b))
+            {
+                windows.entry(first).or_default().push(i);
+            }
+        }
+    }
+    if windows.is_empty() {
+        return false;
+    }
+    // Both estimates: the half-register peak the occupancy steps are taken
+    // from, and one value per SSA value (predicates included).
+    let peaks = |m: &Module| {
+        let regs = super::opt::pressure::block_register_peaks(m)?
+            .into_iter()
+            .max()?;
+        Some((regs, super::opt::pressure::scalar_peak(m)?))
+    };
+    let Some(mut limit) = peaks(m) else {
+        return false;
+    };
+    let mut changed = false;
+    for (first, later) in windows.into_iter().take(MOST_WINDOWS) {
+        let kept = m.checked_rewrite(|m| {
+            join_fixed_reads(m, &cfg, &pinned, first, &later)
+                && peaks(m).is_some_and(|(regs, values)| regs <= limit.0 && values <= limit.1)
+        });
+        if kept {
+            limit = peaks(m).unwrap_or(limit);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Points the readers of each of `later` at `first`: an extract takes the
+/// matching extract of `first` (made just after it when there is none), any
+/// other reader the read itself. Then drops `later`, its unread extracts and
+/// the offset arithmetic only they read.
+fn join_fixed_reads(
+    m: &mut Module,
+    cfg: &Cfg,
+    pinned: &BTreeSet<u32>,
+    first: u32,
+    later: &[u32],
+) -> bool {
+    let home = cfg.owner[first as usize];
+    if home == usize::MAX {
+        return false;
+    }
+    let mut lanes = BTreeMap::<u32, V>::new();
+    for &i in &m.blocks[home].body {
+        if let Op::Extract(V::Inst(src), k) = m.insts[i as usize].op
+            && src == first
+        {
+            lanes.entry(k).or_insert(V::Inst(i));
+        }
+    }
+    let joined: BTreeSet<u32> = later.iter().copied().collect();
+    let mut wanted = BTreeSet::new();
+    let mut readers = Vec::new();
+    for blk in &m.blocks {
+        for &i in blk.phis.iter().chain(&blk.body) {
+            if let Op::Extract(V::Inst(src), k) = m.insts[i as usize].op
+                && joined.contains(&src)
+            {
+                if pinned.contains(&i) {
+                    return false;
+                }
+                if !lanes.contains_key(&k) {
+                    wanted.insert(k);
+                }
+                readers.push(i);
+            }
+        }
+    }
+    // New lanes of `first`, in order, directly after it.
+    let mut made = Vec::new();
+    for k in wanted {
+        let at = m.blocks[home].body.len();
+        let v = m.extract(home, V::Inst(first), k);
+        m.blocks[home].body.truncate(at);
+        if let V::Inst(e) = v {
+            made.push(e);
+        }
+        lanes.insert(k, v);
+    }
+    if !made.is_empty() {
+        let Some(pos) = m.blocks[home].body.iter().position(|&i| i == first) else {
+            return false;
+        };
+        let tail = m.blocks[home].body.split_off(pos + 1);
+        m.blocks[home].body.extend(made);
+        m.blocks[home].body.extend(tail);
+    }
+    let mut replacements = BTreeMap::new();
+    for &i in &readers {
+        if let Op::Extract(_, k) = m.insts[i as usize].op {
+            replacements.insert(V::Inst(i), lanes[&k]);
+        }
+    }
+    for &i in later {
+        replacements.insert(V::Inst(i), V::Inst(first));
+    }
+    substitute(m, &replacements);
+    readers.extend_from_slice(later);
+    drop_unread_chains(m, &readers);
+    // What the next value-numbering walk would now join across blocks is
+    // joined here, so the window's measurement includes it.
+    let seeds: Vec<V> = lanes.values().copied().chain([V::Inst(first)]).collect();
+    merge_dominated_users(m, pinned, seeds);
+    true
+}
+
+/// The instructions metadata names: never joined or dropped here.
+fn pinned_values(m: &Module) -> BTreeSet<u32> {
+    m.mds
+        .iter()
+        .filter_map(|md| match md {
+            MdDef::Value(_, V::Inst(i)) => Some(*i),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Joins each instruction without effects that reads a value of `seeds`
+/// (transitively, through what it joins) into an equal one that dominates
+/// it. A derivative never joins (it reads its quad), and an index the
+/// heap reads as uniform never joins one it reads as non-uniform (the
+/// separation [`super::opt`]'s value numbering keeps for AMD's compiler).
+fn merge_dominated_users(m: &mut Module, pinned: &BTreeSet<u32>, seeds: Vec<V>) {
+    let effects = m.effects();
+    let mut kinds = heap_index_kinds(m);
+    let mut frontier: BTreeSet<V> = seeds.into_iter().collect();
+    let mut joined = Vec::new();
+    for _ in 0..16 {
+        if frontier.is_empty() {
+            break;
+        }
+        let cfg = Cfg::new(m);
+        let mut keyed = BTreeMap::<String, Vec<(usize, usize, u32)>>::new();
+        for &b in &cfg.order {
+            for (pos, &i) in m.blocks[b].body.iter().enumerate() {
+                let inst = &m.insts[i as usize];
+                let mut reads_seed = false;
+                for_each_operand(&inst.op, |v| reads_seed |= frontier.contains(&v));
+                if reads_seed && !pinned.contains(&i) && joinable(m, &effects, i) {
+                    keyed
+                        .entry(format!("{:?}|{:?}", inst.ty, inst.op))
+                        .or_default()
+                        .push((cfg.rank[b], pos, i));
+                }
+            }
+        }
+        let mut replacements = BTreeMap::new();
+        let mut next = BTreeSet::new();
+        for mut members in keyed.into_values() {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_unstable();
+            let block = |i: u32| cfg.owner[i as usize];
+            for k in 1..members.len() {
+                let (_, _, x) = members[k];
+                let Some(&(_, _, y)) = members[..k].iter().find(|&&(_, _, y)| {
+                    !replacements.contains_key(&V::Inst(y))
+                        && (block(y) == block(x) || cfg.dominates(block(y), block(x)))
+                }) else {
+                    continue;
+                };
+                let (kx, ky) = (kinds[x as usize], kinds[y as usize]);
+                if kx != 0 && ky != 0 && kx != ky {
+                    continue;
+                }
+                kinds[y as usize] |= kx;
+                replacements.insert(V::Inst(x), V::Inst(y));
+                next.insert(V::Inst(y));
+                joined.push(x);
+            }
+        }
+        substitute(m, &replacements);
+        frontier = next;
+    }
+    drop_unread_chains(m, &joined);
+}
+
+/// Whether [`merge_dominated_users`] may join `i`: arithmetic, a selection,
+/// a conversion, an extract, or a call without effects other than a
+/// derivative.
+fn joinable(m: &Module, effects: &[Effect], i: u32) -> bool {
+    match &m.insts[i as usize].op {
+        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+        Op::Call(f, args) => {
+            let Some(func) = m.funcs.get(*f as usize) else {
+                return false;
+            };
+            effects.get(*f as usize) == Some(&Effect::Pure)
+                && !(func.name.starts_with("dx.op.unary.")
+                    && args
+                        .first()
+                        .and_then(|&code| m.int_k(code))
+                        .is_none_or(|(_, code)| (83..=86).contains(&code)))
+        }
+        _ => false,
+    }
+}
+
+/// Per instruction: how `createHandleFromHeap` takes it as an index (`1`
+/// uniform, `2` non-uniform, `0` not at all).
+fn heap_index_kinds(m: &Module) -> Vec<u8> {
+    let mut kinds = vec![0u8; m.insts.len()];
+    for blk in &m.blocks {
+        for &i in &blk.body {
+            let Op::Call(f, args) = &m.insts[i as usize].op else {
+                continue;
+            };
+            if m.funcs
+                .get(*f as usize)
+                .is_none_or(|f| f.name != "dx.op.createHandleFromHeap")
+            {
+                continue;
+            }
+            if let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) {
+                kinds[index as usize] |= if m.int_k(flag) == Some((1, 0)) { 1 } else { 2 };
+            }
+        }
+    }
+    kinds
+}
+
+/// Drops `roots` once nothing reads them, then the instructions without
+/// effects only they read (offset arithmetic, extracts), transitively.
+fn drop_unread_chains(m: &mut Module, roots: &[u32]) {
+    let effects = m.effects();
+    let mut uses = vec![0u32; m.insts.len()];
+    for blk in &m.blocks {
+        if let Some(Term::CondBr(V::Inst(c), ..)) = blk.term {
+            uses[c as usize] += 1;
+        }
+        for &i in blk.phis.iter().chain(&blk.body) {
+            for_each_operand(&m.insts[i as usize].op, |v| {
+                if let V::Inst(d) = v
+                    && let Some(u) = uses.get_mut(d as usize)
+                {
+                    *u += 1;
+                }
+            });
+        }
+    }
+    let removable = |m: &Module, i: usize| match &m.insts[i].op {
+        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+        Op::Call(f, _) => {
+            matches!(effects.get(*f as usize), Some(Effect::Pure)) || is_raw_load(m, *f)
+        }
+        _ => false,
+    };
+    let mut dead = vec![false; m.insts.len()];
+    let mut work = roots.to_vec();
+    while let Some(i) = work.pop() {
+        let iu = i as usize;
+        if dead[iu] || uses[iu] != 0 || !removable(m, iu) {
+            continue;
+        }
+        dead[iu] = true;
+        for_each_operand(&m.insts[iu].op, |v| {
+            if let V::Inst(d) = v {
+                uses[d as usize] -= 1;
+                if uses[d as usize] == 0 {
+                    work.push(d);
+                }
+            }
+        });
+    }
+    for blk in &mut m.blocks {
+        blk.body.retain(|&i| !dead[i as usize]);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,5 +2323,151 @@ mod tests {
         let cfg = Cfg::new(&bad);
         assert!(cfg.malformed);
         assert!(!reuse_descriptors(&mut bad));
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Shape {
+        /// `entry -> first -> later -> exit`: the first read dominates.
+        Chain,
+        /// `entry -> first | later -> exit`: neither dominates.
+        Siblings,
+        /// [`Self::Chain`] with a crowded block between the two reads.
+        Crowded,
+    }
+
+    /// Two reads of one table word, each with its own offset arithmetic and
+    /// readers, as a `Balanced` program keeps them. Returns the module and
+    /// the second read's block.
+    fn table_reads(slot: u8, shape: Shape) -> (crate::emit::shader::Shader, usize) {
+        use crate::emit::bitcode::pred;
+        let mut s = crate::emit::shader::Shader::new(false);
+        let e = s.entry;
+        let [first, hot, later, exit] = std::array::from_fn(|_| s.m.new_block());
+        let z = s.m.i32(0);
+        let group = s.op(e, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[z]);
+        let sink = s.m.private_global("sink", s.t.i32);
+        let read = |s: &mut crate::emit::shader::Shader, b: usize| {
+            let handle = s.root_srv_handle(slot);
+            let two = s.m.i32(2);
+            let at = s.m.bin(b, Bin::Shl, group, two);
+            let (none, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+            let ty = s.t.res_ret;
+            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ty, 139, &[handle, at, none, mask, align]);
+            let x = s.m.extract(b, r, 0);
+            let w = s.m.cast(b, Cast::Bitcast, x, s.t.i32);
+            let k = s.m.i32(268_435_455);
+            let index = s.m.bin(b, Bin::And, w, k);
+            s.m.store(b, sink, index);
+            r
+        };
+        match shape {
+            Shape::Siblings => {
+                let c = s.m.cmp(e, pred::EQ, group, z);
+                s.m.terminate(e, Term::CondBr(c, first, later));
+                s.m.terminate(first, Term::Br(exit));
+            }
+            Shape::Chain => {
+                s.m.terminate(e, Term::Br(first));
+                s.m.terminate(first, Term::Br(later));
+            }
+            Shape::Crowded => {
+                s.m.terminate(e, Term::Br(first));
+                s.m.terminate(first, Term::Br(hot));
+                let mut values = Vec::new();
+                for k in 0..64 {
+                    let c = s.m.i32(k);
+                    values.push(s.m.bin(hot, Bin::Add, group, c));
+                }
+                for v in values {
+                    s.m.store(hot, sink, v);
+                }
+                s.m.terminate(hot, Term::Br(later));
+            }
+        }
+        read(&mut s, first);
+        read(&mut s, later);
+        if shape == Shape::Crowded {
+            // A read of another word keeps the view live across the window,
+            // so joining can only add the first read's lane there.
+            let handle = s.root_srv_handle(slot);
+            let (none, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+            let ty = s.t.res_ret;
+            let other = s.op(later, "rawBufferLoad.f32", Attr::ReadOnly, ty, 139, &[handle, group, none, mask, align]);
+            let x = s.m.extract(later, other, 0);
+            let w = s.m.cast(later, Cast::Bitcast, x, s.t.i32);
+            s.m.store(later, sink, w);
+        }
+        s.m.terminate(later, Term::Br(exit));
+        s.m.terminate(exit, Term::Ret);
+        (s, later)
+    }
+
+    fn raw_reads(m: &Module) -> usize {
+        let cfg = Cfg::new(m);
+        cfg.order
+            .iter()
+            .flat_map(|&b| &m.blocks[b].body)
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Call(f, _) if is_raw_load(m, f)))
+            .count()
+    }
+
+    #[test]
+    fn a_dominated_table_read_takes_the_first_reads_lanes() {
+        use crate::emit::shader::SLOT_TABLES;
+        let (mut s, later) = table_reads(SLOT_TABLES, Shape::Chain);
+        assert_eq!(raw_reads(&s.m), 2);
+        let peak = super::super::opt::pressure::scalar_peak(&s.m);
+        assert!(reuse_fixed_reads(&mut s.m));
+        assert_eq!(raw_reads(&s.m), 1);
+        assert_eq!(s.m.ssa_check(), Ok(()));
+        // The dominated block keeps only its store: the read, its offset and
+        // the mask it took all join the first block's.
+        assert_eq!(s.m.blocks[later].body.len(), 1);
+        assert!(super::super::opt::pressure::scalar_peak(&s.m) <= peak);
+        assert!(!reuse_fixed_reads(&mut s.m));
+    }
+
+    #[test]
+    fn table_reads_on_disjoint_paths_or_across_a_crowded_window_stay() {
+        use crate::emit::shader::{SLOT_MEMORY, SLOT_TABLES};
+        for (slot, shape) in [
+            (SLOT_TABLES, Shape::Siblings),
+            (SLOT_TABLES, Shape::Crowded),
+            // Title memory is not a host table: a store may change it.
+            (SLOT_MEMORY, Shape::Chain),
+        ] {
+            let (mut s, later) = table_reads(slot, shape);
+            let (body, reads) = (s.m.blocks[later].body.clone(), raw_reads(&s.m));
+            assert!(!reuse_fixed_reads(&mut s.m));
+            assert_eq!(s.m.blocks[later].body, body);
+            assert_eq!(raw_reads(&s.m), reads);
+            assert_eq!(s.m.ssa_check(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn joined_indices_keep_uniform_and_non_uniform_heap_reads_apart() {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let i1t = m.int(1);
+        let create = function(&mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false);
+        let sink = function(&mut m, "sink", vec![i32t], true);
+        let [e, later, exit] = std::array::from_fn(|_| m.new_block());
+        let seed = m.call(e, sink, vec![]);
+        let k = m.i32(15);
+        let (code, no, yes) = (m.i32(218), m.bool(false), m.bool(true));
+        let a = m.bin(e, Bin::And, seed, k);
+        let ha = m.call(e, create, vec![code, a, no, no]);
+        m.call(e, sink, vec![ha]);
+        m.terminate(e, Term::Br(later));
+        let b = m.bin(later, Bin::And, seed, k);
+        let hb = m.call(later, create, vec![code, b, no, yes]);
+        m.call(later, sink, vec![hb]);
+        m.terminate(later, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        merge_dominated_users(&mut m, &BTreeSet::new(), vec![seed]);
+        // `b` feeds a non-uniform index, `a` a uniform one: both stay.
+        assert!(m.blocks[later].body.iter().any(|&i| V::Inst(i) == b));
+        assert_eq!(m.ssa_check(), Ok(()));
     }
 }
