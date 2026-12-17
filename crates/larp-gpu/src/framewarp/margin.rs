@@ -562,6 +562,7 @@ impl Margin {
                 inputs.depth_inverted,
                 &layout.camera(target),
                 &layout.camera(&inputs.view),
+                None, // Keep the four-matrix gather for mirrored margins.
             );
         if ok {
             targets.crop(list, output);
