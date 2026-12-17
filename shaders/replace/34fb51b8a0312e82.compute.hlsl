@@ -131,6 +131,15 @@ float2 encode_oct_unorm(float3 n)
     return oct * 0.5f + 0.5f;
 }
 
+float3 unpack_655(uint word)
+{
+    // Saturate each endpoint before lerp. Otherwise DXC can factor out the
+    // reciprocal and change the final 5-bit truncation by one.
+    return saturate(float3((float)(word & 63u) * 0.0158730168f,
+                           (float)((word >> 6u) & 31u) * 0.0322580636f,
+                           (float)((word >> 11u) & 31u) * 0.0322580636f));
+}
+
 uint pack_rgb9e5(float3 rgb)
 {
     float3 c = min(max(rgb, 0.0f), 65408.0f);
@@ -268,11 +277,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 octRaw = mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f);
     float3 N = decode_oct(octRaw);
 
-    // Decode the material surface class (branchless). The roughness fields and the other material
-    // tests are decoded from roughWord / matFlags where they are used, so only the words are carried.
+    // Consume the material flags before reprojection.
     uint surfaceClass = select((matFlags & 3u) == 1u, 1u,
         select((matFlags & 7u) == 2u, 2u,
         select(((matFlags & 7u) == 3u) | ((matFlags & 64u) != 0u), 3u, 0u)));
+
+    // Bit 7 disables roughness rejection. Fold the two material exclusions
+    // into that bit before the gathers. Only bits 0..6 are used for roughness.
+    roughWord |= select(((matFlags & 23u) == 3u) | ((matFlags & 7u) == 5u), 128u, 0u);
 
     // Reconstruct linear depth and view/world-relative position.
     float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
@@ -302,12 +314,36 @@ void main(uint3 dtid : SV_DispatchThreadID)
         (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
         (abs(mad(prevUV.y, -2.0f, 1.0f)) < 1.0f);
 
+    uint history = 0xc0c0c0c0u; // four invalid taps
+    float4 gPrevDepth = 0.0f;
     [branch]
     if (reprojInBounds)
     {
-        float4 gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
+        gPrevDepth = abs(prevDepthTex.GatherRed(s0, gatherUV));
         uint4  gPrevMeta  = asuint(prevMetaTex.GatherRed(s0, gatherUV));
 
+        // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
+        // A negative tap wraps above any nonnegative signed limit. Add the
+        // neighbor offset in uint so a base of -1 still admits tap zero.
+        uint2 basePos = asuint(int2(prevPixF));
+        uint2 limit = uint2(max(int2(maxCoord), 0));
+        bool2 lo = basePos < limit;
+        bool2 hi = (basePos + 1u) < limit;
+        bool4 tapValid = and(bool4(lo.x & hi.y, hi.x & hi.y, hi.x & lo.y, lo.x & lo.y), (gPrevDepth != 0.0f));
+
+        // Matching taps retain their six payload bits. A class mismatch
+        // sets bit 6. Invalid taps also set bit 7, since only those must
+        // be excluded from normal confidence. Clamp before packing so
+        // arbitrary high metadata bits cannot alias a matching class.
+        uint4 classified = min(gPrevMeta ^ (surfaceClass << 6u), 64u);
+        history = pack_u8(select(tapValid, classified, 192u));
+    }
+
+    // No matching tap means exactly zero history weight. Skip the previous
+    // projection, both normal gathers and the depth filter together.
+    [branch]
+    if ((history & 0x40404040u) != 0x40404040u)
+    {
         // Reproject current position through previous view-projection to gauge parallax speed.
         float4 r0 = asfloat(cbPrevVP_d[26]);
         float4 r1 = asfloat(cbPrevVP_d[27]);
@@ -321,24 +357,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float uvDiff = sqrt(du * du + dv * dv);
         float normalRejParam = asfloat(cbMain_d[8].w);
 
-        // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
-        // A negative tap wraps above any nonnegative signed limit. Add the
-        // neighbor offset in uint so a base of -1 still admits tap zero.
-        uint2 basePos = asuint(int2(prevPixF));
-        uint2 limit = uint2(max(int2(maxCoord), 0));
-        bool2 lo = basePos < limit;
-        bool2 hi = (basePos + 1u) < limit;
-        bool4 tapValid = and(bool4(lo.x & hi.y, hi.x & hi.y, hi.x & lo.y, lo.x & lo.y), (gPrevDepth != 0.0f));
-
-        bool4 sameClass = (gPrevMeta >> 6u) == surfaceClass;
         bool4 rejectNormal = false;
         float accNormalConf = 0.0f;
 
-        // Normal rejection only removes taps. Waves with no valid depth/class
-        // match skip both normal gathers and all four decodes. In mixed waves
-        // the lane test also preserves the original confidence of surviving taps.
         [branch]
-        if (normalRejParam > 0.0f && any(and(tapValid, sameClass)))
+        if (normalRejParam > 0.0f)
         {
             float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
             float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
@@ -354,7 +377,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             float normalMotionTerm = saturate(250.0f * uvDiff);
             float normalMotionScale = normalRejParam * normalMotionTerm;
-            float4 nConf = select(tapValid, saturate(100.0f * ((0.00999999978f - normalMotionScale) + ndot)), 0.0f);
+            bool4 valid = (history & uint4(0x80u, 0x8000u, 0x800000u, 0x80000000u)) == 0u;
+            float4 nConf = select(valid, saturate(100.0f * ((0.00999999978f - normalMotionScale) + ndot)), 0.0f);
             float maxNConf = max(max(nConf.x, nConf.y), max(nConf.z, nConf.w));
             accNormalConf = select((surfaceClass - 1u) < 2u, maxNConf, 1.0f);
         }
@@ -370,12 +394,18 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 dz = gPrevDepth - linearZ;
         float4 relDz = min(abs(dz), abs(dz + depthBias)) * invSafeZ;
 
-        float4 disocc = select(and(sameClass, !rejectNormal), saturate(relDz * depthRejScale), 1.0f);
+        float4 dzScaled = saturate(relDz * depthRejScale);
+        bool4 matching = (history & uint4(0x40u, 0x4000u, 0x400000u, 0x40000000u)) == 0u;
+        bool4 accepted = and(matching, !rejectNormal);
+        float4 disocc = select(accepted, dzScaled, 1.0f);
 
         float2 f = frac(prevPixF);
         float2 omf = 1.0f - f;
         float4 bilinW = float4(omf.x * f.y, f.x * f.y, f.x * omf.y, omf.x * omf.y);
-        reprojW = select(tapValid, bilinW * (1.0f - disocc), 0.0f);
+        float4 tapWeights = bilinW * (1.0f - disocc);
+        uint4 tapMeta = unpack_u8u32(history);
+        bool4 validDepth = tapMeta < 128u;
+        reprojW = select(validDepth, tapWeights, 0.0f);
 
         float wSum = reprojW.x + reprojW.y + reprojW.z + reprojW.w;
         [branch]
@@ -384,7 +414,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float invWSum = 1.0f / wSum;
             reprojW *= invWSum;
 
-            float4 tapHist = (float4)(gPrevMeta & 15u);
+            // Rejected taps have zero weight, so the two sentinels can
+            // contribute zero payload to both history and roughness.
+            float4 tapHist = (float4)(tapMeta & 15u);
             float histSum = dot(reprojW, tapHist);
             int histCount = (int)mad(histSum, 1.0f, 0.5f) + 1;
 
@@ -396,7 +428,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float  specHistScale  = asfloat(cbMain_d[30].z); // +480 .z
 
             float conf = reprojConf;
-            if (((matFlags & 23u) != 3u) & (useRoughDisocc > 0.0f) & (((roughWord >> 7u) & 1u) == 0u) & ((matFlags & 7u) != 5u))
+            if ((useRoughDisocc > 0.0f) & ((roughWord & 128u) == 0u))
             {
                 float4 gHalfZ = halfDepthAoTex.GatherGreen(s1, uv);
                 float2 halfF = frac(mad(cbMain512.xy, uv, -0.5f));
@@ -420,7 +452,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float ao1 = saturate(halfAo);
                 float ao2 = ao1 * ao1;
                 float ao4 = ao2 * ao2;
-                float4 tapRough2 = (float4)((gPrevMeta >> 4u) & 3u) * 0.333333343f;
+                float4 tapRough2 = (float4)((tapMeta >> 4u) & 3u) * 0.333333343f;
                 float rough3 = (float)((roughWord >> 4u) & 7u) * 0.142857149f;
                 float prevRough2 = dot(reprojW, tapRough2);
                 float2 cbMain176 = asfloat(cbMain_d[11].zw); // +176 .zw
@@ -609,21 +641,15 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         uint2 halfPix = pix >> 1u;
         uint cur16 = asuint(curHalfTex.Load(int3(halfPix, 0)).x);
-        float3 c = float3(
-            saturate((float)(cur16 & 63u) * 0.0158730168f),
-            saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
-            saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
+        float3 c = unpack_655(cur16);
 
-        // Both unpacked endpoints are finite, so a zero blend needs no history read.
+        // A nonzero blend requires the strict previous-UV bounds test above.
         [branch]
-        if ((blendFactor != 0.0f) & (saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
+        if (blendFactor != 0.0f)
         {
             uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
             uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
-            float3 p = float3(
-                saturate((float)(prev16 & 63u) * 0.0158730168f),
-                saturate((float)((prev16 >> 6u) & 31u) * 0.0322580636f),
-                saturate((float)((prev16 >> 11u) & 31u) * 0.0322580636f));
+            float3 p = unpack_655(prev16);
             c = lerp(c, p, blendFactor);
         }
 
