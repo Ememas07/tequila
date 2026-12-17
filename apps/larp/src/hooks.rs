@@ -1358,9 +1358,14 @@ extern "system" fn mip_job_alloc_clamped(free_bytes: u64, rdx: u64, r8: u64, r9:
 /// Places the `0x20CF700` clamp (larp-more-better v0.6.3) after the pager's
 /// replacements: entry bytes compared first, and the result published either
 /// way, so the pager refuses its unlock when the clamp is missing.
+fn set_mip_clamp(installed: bool) {
+    larp_core::phase::set_mip_clamp_installed(installed);
+    larp_gpu::pager::set_mip_clamp_installed(installed);
+}
+
 fn mip_job_clamp(p: &larp_game::hooks::StreamPager, base: usize) {
     if !stream_pool_12g_requested(std::env::var("LARP_STREAM_POOL_12G").ok().as_deref()) {
-        larp_core::phase::set_mip_clamp_installed(false);
+        set_mip_clamp(false);
         return;
     }
     let f = p.mip_job_alloc;
@@ -1372,7 +1377,7 @@ fn mip_job_clamp(p: &larp_game::hooks::StreamPager, base: usize) {
              stream pool keeps the title's budget (LARP_STREAM_POOL_12G)",
             f.rva
         );
-        larp_core::phase::set_mip_clamp_installed(false);
+        set_mip_clamp(false);
         return;
     }
     // SAFETY: exact image hash and entry bytes compared above; no title code runs yet.
@@ -1380,11 +1385,11 @@ fn mip_job_clamp(p: &larp_game::hooks::StreamPager, base: usize) {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, mip_job_alloc_clamped as *const () as usize, &MIP_JOB_ALLOC_ORIG)
     } {
         Ok(()) => {
-            larp_core::phase::set_mip_clamp_installed(true);
+            set_mip_clamp(true);
             tracing::info!("hook: mip_job_alloc at title+{:#x} detoured with the 0x7FFF free-page clamp (LARP_STREAM_POOL_12G)", f.rva);
         }
         Err(e) => {
-            larp_core::phase::set_mip_clamp_installed(false);
+            set_mip_clamp(false);
             tracing::warn!("hook: mip_job_alloc at title+{:#x} not detoured ({e}); the stream pool keeps the title's budget", f.rva);
         }
     }
