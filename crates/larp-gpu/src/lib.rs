@@ -40,10 +40,20 @@ pub(crate) mod directslab;
 #[allow(dead_code)]
 pub(crate) mod heapahead;
 #[allow(dead_code)]
+pub(crate) mod hudless;
+#[allow(dead_code)]
 pub(crate) mod nvapi;
 pub mod nvprofile;
 #[allow(dead_code)]
+pub(crate) mod pacing;
+#[allow(dead_code)]
+pub(crate) mod present_queue;
+#[allow(dead_code)]
 pub(crate) mod ramtrim;
+#[allow(dead_code)]
+pub(crate) mod rrdecode;
+#[allow(dead_code)]
+pub(crate) mod rrhit;
 mod pix;
 mod made;
 mod heaps;

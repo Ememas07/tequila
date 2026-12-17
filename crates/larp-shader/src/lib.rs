@@ -282,6 +282,13 @@ pub const SWITCHES: &[&str] = &[
     "LARP_CS_CANON_ROOT",
     "LARP_CS_SINGLE_ROOT",
     "LARP_CS_S23_SINGLE_BANK",
+    // Native 4K FPS Wave 5 (LMB v0.6.3 RR RT blend, W4 byte/early/span, E3 load_vec_wide/uniform_viewid)
+    "LARP_RR_RT_BLEND",
+    "LARP_W4_BYTE_LOOP",
+    "LARP_W4_EARLY_COUNTS",
+    "LARP_W4_TABLE_SPAN",
+    "LARP_E3_LOAD_VEC_WIDE",
+    "LARP_E3_UNIFORM_VIEWID",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes

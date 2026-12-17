@@ -29,6 +29,8 @@ mod sweepfree;
 pub(crate) mod sendprep;
 mod submit_batch;
 mod submit_workers;
+#[allow(dead_code)]
+pub(crate) mod vblanks;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.

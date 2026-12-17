@@ -406,6 +406,17 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RAM_TRIM",
     "LARP_GPU_UNTILE_SW4KB",
     "LARP_CVV",
+    // Native 4K FPS Wave 5 (LMB PresentQueue, HUDLess, RRHit, Pacing, SL tag grace, inline copyback)
+    "LARP_PRESENT_QUEUE",
+    "LARP_SL_TAG_DROP_GRACE",
+    "LARP_FRAME_CAP",
+    "LARP_UNFOCUSED_FPS",
+    "LARP_ANISO_16",
+    "LARP_FSR_AUTO_EXPOSURE",
+    "LARP_FSR_PRE_EXPOSURE",
+    "LARP_COPYBACK_INLINE",
+    "LARP_FG_SPIN_US",
+    "LARP_FG_PACE_MADE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
