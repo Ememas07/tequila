@@ -12,13 +12,19 @@
 //! location; each command counts the value found there (the eight most
 //! common kept, the rest as overflow). The file is rewritten whole, one
 //! `larp-w11-v1` JSON line per location, by a background thread every
-//! [`FLUSH_EVERY`] and by [`flush`].
+//! [`FLUSH_EVERY`] (started by the first observation) and by [`flush`].
+//!
+//! The draw path observes each bound command (`crate::draw::State::bind`):
+//! a program's watched words are found once a thread ([`stage_words`]),
+//! each constant view once a command, and a command's counts are added
+//! under one lock.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::pipeline::host::Stage;
@@ -34,7 +40,8 @@ pub(crate) const VIEW_DWORDS: u32 = 64;
 pub(crate) const STAGE_WORDS: usize = 256;
 /// Locations kept in all: past this a new location is not watched.
 pub(crate) const LOCATIONS: usize = 1 << 18;
-const FLUSH_EVERY: Duration = Duration::from_secs(30);
+/// Short enough that a one-minute run is written several times over.
+const FLUSH_EVERY: Duration = Duration::from_secs(10);
 
 /// The program stages a profile admits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -234,14 +241,78 @@ fn words_of(host: &larp_shader::emit::HostShader) -> Vec<Word> {
     words
 }
 
-/// Counts what one command of `stage` (guest hash `hash`) found at `word`.
-pub(crate) fn observe(hash: &str, stage: &'static str, word: Word, seen: Seen) {
+/// Counts what one command of `stage` (guest hash `hash`) found at each of
+/// `seen`'s words, under one lock.
+pub(crate) fn observe_all(hash: &str, stage: &'static str, seen: &[(Word, Seen)]) {
     let (Some(stage), Ok(hash)) = (ProgramStage::of(stage), u64::from_str_radix(hash, 16)) else {
         return;
     };
+    if seen.is_empty() {
+        return;
+    }
     start_flusher();
     let mut observed = OBSERVED.lock().unwrap_or_else(|e| e.into_inner());
-    observed.get_or_insert_with(Observed::default).add(Location { hash, stage, word }, seen);
+    let observed = observed.get_or_insert_with(Observed::default);
+    for &(word, seen) in seen {
+        observed.add(Location { hash, stage, word }, seen);
+    }
+}
+
+/// [`words`] of `stage`, found once a thread per program and variant.
+fn stage_words(stage: &Stage) -> Arc<[Word]> {
+    type Key = (u64, &'static str, u8);
+    thread_local! {
+        static WORDS: RefCell<HashMap<Key, Arc<[Word]>>> = RefCell::new(HashMap::new());
+    }
+    let Ok(hash) = u64::from_str_radix(&stage.shader.hash, 16) else {
+        return Arc::from(words(stage));
+    };
+    let key = (hash, stage.shader.stage, u8::from(stage.quad) | u8::from(stage.lean) << 1 | u8::from(stage.fallback) << 2);
+    if let Some(words) = WORDS.with_borrow(|w| w.get(&key).cloned()) {
+        return words;
+    }
+    let found: Arc<[Word]> = Arc::from(words(stage));
+    WORDS.with_borrow_mut(|w| {
+        if w.len() >= 1 << 14 {
+            w.clear();
+        }
+        w.insert(key, Arc::clone(&found));
+    });
+    found
+}
+
+/// What one command found at each of `words`: root constants from
+/// `constants`, view dwords read through `cbv` (each table entry resolved
+/// once: the words come sorted by slot and entry) as
+/// [`crate::uber_guard::read_word`] allows under `hazards`.
+fn resolve_words<'a, V>(
+    words: &[Word],
+    mut constants: impl FnMut(u8) -> Option<&'a [u32]>,
+    mut cbv: impl FnMut(u8, u16) -> Option<V>,
+    mut read: impl FnMut(&V, u32) -> Seen,
+) -> Vec<(Word, Seen)> {
+    let mut view: Option<((u8, u16), Option<V>)> = None;
+    words
+        .iter()
+        .map(|&word| {
+            let seen = match word.kind {
+                ConstKind::Ud => constants(word.table_slot)
+                    .and_then(|w| w.get(word.byte_off as usize))
+                    .map_or(Seen::Unmapped, |&v| Seen::Value(v)),
+                ConstKind::Cbv => {
+                    let at = (word.table_slot, word.entry_idx);
+                    if view.as_ref().is_none_or(|(of, _)| *of != at) {
+                        view = Some((at, cbv(at.0, at.1)));
+                    }
+                    match view.as_ref().and_then(|(_, v)| v.as_ref()) {
+                        Some(v) => read(v, word.byte_off),
+                        None => Seen::Unmapped,
+                    }
+                }
+            };
+            (word, seen)
+        })
+        .collect()
 }
 
 /// Observes one command of `stage`: each of its [`words`], root constants
@@ -254,24 +325,24 @@ pub(crate) fn observe_stage<'a>(
     mut cbv: impl FnMut(u8, u16) -> Option<BoundCbv>,
     hazards: &Hazards<'_>,
 ) {
-    if !enabled() {
+    if !enabled() || ProgramStage::of(stage.shader.stage).is_none() {
         return;
     }
-    let words = words(stage);
+    let words = stage_words(stage);
     if words.is_empty() {
         return;
     }
     COMMANDS.fetch_add(1, Relaxed);
-    for word in words {
-        let seen = match word.kind {
-            ConstKind::Ud => constants(word.table_slot)
-                .and_then(|w| w.get(word.byte_off as usize))
-                .map_or(Seen::Unmapped, |&v| Seen::Value(v)),
-            ConstKind::Cbv => cbv(word.table_slot, word.entry_idx)
-                .map_or(Seen::Unmapped, |view| crate::uber_guard::read_word(view, word.byte_off, hazards).into()),
+    let seen = resolve_words(&words, &mut constants, &mut cbv, |v: &BoundCbv, byte_off| {
+        let view = BoundCbv {
+            shadow: Arc::clone(&v.shadow),
+            title_address: v.title_address,
+            byte_len: v.byte_len,
+            bound_gpu_va: v.bound_gpu_va,
         };
-        observe(&stage.shader.hash, stage.shader.stage, word, seen);
-    }
+        crate::uber_guard::read_word(view, byte_off, hazards).into()
+    });
+    observe_all(&stage.shader.hash, stage.shader.stage, &seen);
 }
 
 fn start_flusher() {
@@ -437,5 +508,44 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no partial file left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_command_resolves_each_constant_view_once_and_reads_roots_directly() {
+        let ud = Word { kind: ConstKind::Ud, table_slot: 3, ud_index: 4, entry_idx: 0, byte_off: 1 };
+        let missing_root = Word { byte_off: 5, ..ud };
+        let mut words = vec![ud, missing_root, cbv(0), cbv(4), cbv(8), Word { entry_idx: 2, ..cbv(0) }];
+        words.sort_unstable();
+        let mut asked = Vec::new();
+        let seen = resolve_words(
+            &words,
+            |slot| (slot == 3).then_some(&[10u32, 11][..]),
+            |slot, entry| {
+                asked.push((slot, entry));
+                // Entry 2 is not bound: its words are unmapped.
+                (entry == 1).then_some(100u64)
+            },
+            // A word the guard refuses (the GPU writes it) is never valued.
+            |base, off| if off == 8 { Seen::GpuWritten } else { Seen::Value((*base + u64::from(off)) as u32) },
+        );
+        assert_eq!(asked, [(2, 1), (2, 2)], "one resolution per bound view");
+        let at = |w: Word| seen.iter().find(|(x, _)| *x == w).map(|(_, s)| *s).unwrap();
+        assert_eq!(at(ud), Seen::Value(11));
+        assert_eq!(at(missing_root), Seen::Unmapped);
+        assert_eq!(at(cbv(0)), Seen::Value(100));
+        assert_eq!(at(cbv(4)), Seen::Value(104));
+        assert_eq!(at(cbv(8)), Seen::GpuWritten);
+        assert_eq!(at(Word { entry_idx: 2, ..cbv(0) }), Seen::Unmapped);
+        assert_eq!(seen.len(), words.len());
+    }
+
+    #[test]
+    fn a_minute_long_run_is_written_several_times() {
+        assert!(FLUSH_EVERY <= Duration::from_secs(15));
+        // Nothing observed of an unknown stage or a hash that is not one.
+        observe_all("0123456789abcdef", "vertex", &[(cbv(0), Seen::Value(1))]);
+        observe_all("not hex", "compute", &[(cbv(0), Seen::Value(1))]);
+        observe_all("0123456789abcdef", "compute", &[]);
+        assert!(OBSERVED.lock().unwrap().is_none());
     }
 }
