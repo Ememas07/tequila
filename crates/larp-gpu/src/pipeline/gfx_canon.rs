@@ -6,7 +6,7 @@
 //! flags, shader bytecode, formats, sample mask and fixed-function state.
 
 use super::{
-    cs_canon::{Layout, Refusal},
+    cs_canon::{Counters, Layout, Refusal},
     host::Stage,
 };
 use larp_shader::{
@@ -18,18 +18,39 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) const GFX_UNIFIED_ROOT_ENV: &str = "LARP_GFX_UNIFIED_ROOT";
 
+/// Opt-in in Tequila (`LARP_GFX_UNIFIED_ROOT=1`); LMB v0.6.3 has it on by
+/// default. Here the canonical layout leaves the root constants past a
+/// stage's own and the unused promoted CBV slots unset (LMB's draw path
+/// zero-fills them), and turning it on renames every graphics pipeline's
+/// blob, so the first run with it compiles them all again.
 pub(crate) fn unified_root() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| unified_root_from(std::env::var(GFX_UNIFIED_ROOT_ENV).ok().as_deref()))
+    *ON.get_or_init(|| {
+        let on = unified_root_from(std::env::var(GFX_UNIFIED_ROOT_ENV).ok().as_deref());
+        if on {
+            tracing::info!("canonical graphics root signatures: on ({GFX_UNIFIED_ROOT_ENV})");
+        }
+        on
+    })
 }
 
 fn unified_root_from(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+static COUNTERS: Counters = Counters::new();
+
+/// Logs how many graphics pipelines took a canonical root.
+pub(crate) fn report() {
+    if unified_root() {
+        COUNTERS.report("graphics pipelines");
+    }
+}
+
+/// The pipeline refused a canonical root at its creation: it is made again
+/// with its own (counted as a failure).
+pub(crate) fn pipeline_refused() {
+    COUNTERS.failed();
 }
 
 fn try_map(up: &HostShader, ps: Option<&HostShader>, stores: bool) -> Result<Layout, Refusal> {
@@ -78,8 +99,16 @@ pub(crate) fn try_create<T>(
         _ => return None,
     };
     let stores = up.translated().stores || bound.get(1).is_some_and(|s| s.translated().stores);
-    let root = try_map(&up.translated().host, ps, stores).ok()?;
-    root.create(bound, create)
+    let root = match try_map(&up.translated().host, ps, stores) {
+        Ok(root) => root,
+        Err(reason) => {
+            COUNTERS.refused(reason);
+            return None;
+        }
+    };
+    let made = root.create(bound, create);
+    if made.is_some() { COUNTERS.taken() } else { COUNTERS.failed() }
+    made
 }
 
 #[cfg(test)]
@@ -163,10 +192,14 @@ mod tests {
     }
 
     #[test]
-    fn unified_root_is_reversible() {
-        assert!(unified_root_from(None));
+    fn unified_root_is_opt_in() {
+        assert!(!unified_root_from(None));
+        assert!(!unified_root_from(Some("")));
         for s in ["0", "OFF", " false ", "No"] {
             assert!(!unified_root_from(Some(s)));
+        }
+        for s in ["1", " on ", "TRUE", "yes"] {
+            assert!(unified_root_from(Some(s)));
         }
     }
 }

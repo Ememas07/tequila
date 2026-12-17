@@ -85,12 +85,30 @@ impl ConstAssumptions {
     }
 }
 
-/// Explicit opt-in. Without a valid profile the caller can only use the base.
+pub(crate) const PREDICATE_CBV_ENV: &str = "LARP_UBER_PREDICATE_CBV";
+
+/// Explicit opt-in: `LARP_UBER_PREDICATE_CBV=1`, or a W11 profile named by
+/// `LARP_UBER_CONSTS_SPEC` without `LARP_UBER_PREDICATE_CBV=0`. Without a
+/// valid profile the caller can only use the base.
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        parse_predicate_cbv_env(std::env::var("LARP_UBER_PREDICATE_CBV").ok().as_deref())
+        let on = enabled_from(
+            std::env::var(PREDICATE_CBV_ENV).ok().as_deref(),
+            std::env::var_os(crate::uber_spec::SPEC_ENV).is_some_and(|p| !p.is_empty()),
+        );
+        if on {
+            tracing::info!("W11 guarded twins: on ({PREDICATE_CBV_ENV}, {})", crate::uber_spec::SPEC_ENV);
+        }
+        on
     })
+}
+
+fn enabled_from(predicate_cbv: Option<&str>, spec: bool) -> bool {
+    let off = predicate_cbv.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    parse_predicate_cbv_env(predicate_cbv) || (spec && !off)
 }
 
 pub(crate) fn parse_predicate_cbv_env(raw: Option<&str>) -> bool {
@@ -175,6 +193,36 @@ fn word_address(base: u64, len: u64, byte: u32) -> Option<u64> {
     }
     base.checked_add(len)?;
     base.checked_add(offset)
+}
+
+/// Rejects a source the GPU may write, or whose bytes are not the title's
+/// own CPU-written ones, before anything is read from it.
+fn check_source(s: &Source, hazards: &Hazards<'_>) -> Result<(), Outcome> {
+    // Includes GPU-owned, uploaded, piece and fed copies.
+    if s.shadow.only_held() || s.shadow.readback().is_some() || s.shadow.carded() || s.shadow.writes_pending() {
+        return Err(Outcome::GpuWritten);
+    }
+    hazards.check(s.word_addr)
+}
+
+/// One dword at `byte_off` of the bound constant view `view`, read under the
+/// same rules as a guard's source: unmapped, misaligned, out-of-view or
+/// GPU-written words are refused with the reason, never read.
+pub(crate) fn read_word(view: BoundCbv, byte_off: u32, hazards: &Hazards<'_>) -> Result<u32, Outcome> {
+    let word = ConstAssumption {
+        kind: ConstKind::Cbv,
+        table_slot: 0,
+        ud_index: 0,
+        entry_idx: 0,
+        byte_off,
+        value: 0,
+    };
+    let source = Source::resolve(view, &word).ok_or(Outcome::Unmapped)?;
+    if hazards.repeated {
+        return Err(Outcome::Repeat);
+    }
+    check_source(&source, hazards)?;
+    source.read().ok_or(Outcome::Unmapped)
 }
 
 impl Source {
@@ -361,17 +409,7 @@ impl Predicate {
         evaluate(
             &self.sources,
             hazards,
-            |s| {
-                // Includes GPU-owned, uploaded, piece and fed copies.
-                if s.shadow.only_held()
-                    || s.shadow.readback().is_some()
-                    || s.shadow.carded()
-                    || s.shadow.writes_pending()
-                {
-                    return Err(Outcome::GpuWritten);
-                }
-                hazards.check(s.word_addr)
-            },
+            |s| check_source(s, hazards),
             |s| (s.read(), s.expected),
         )
     }
@@ -521,6 +559,37 @@ mod tests {
         ] {
             assert_eq!(word_address(base, len, off), None);
         }
+    }
+
+    #[test]
+    fn a_profile_enables_the_guard_unless_it_is_turned_off() {
+        assert!(!enabled_from(None, false));
+        assert!(enabled_from(None, true));
+        assert!(enabled_from(Some(" on "), false));
+        assert!(enabled_from(Some("1"), true));
+        for off in ["0", "OFF", " false ", "no"] {
+            assert!(!enabled_from(Some(off), true), "{off}");
+            assert!(!enabled_from(Some(off), false), "{off}");
+        }
+        // Unrecognised values neither force it on nor veto a profile.
+        assert!(!enabled_from(Some("maybe"), false));
+        assert!(enabled_from(Some("maybe"), true));
+    }
+
+    #[test]
+    fn gpu_written_words_are_rejected_before_any_read() {
+        let a = words();
+        let sources = capture(&a, |_| Some(&[0, 9]), |w| Some((100 + u64::from(w.byte_off), w.value))).unwrap();
+        let written: [(u64, u64); 1] = [(104, 4)];
+        let h = Hazards { repeated: false, unknown_writes: false, gpu_writes: &written, copies: &[] };
+        assert_eq!(
+            evaluate(&sources, &h, |s| h.check(s.0), |_| panic!("a GPU-written word is never read")),
+            Outcome::GpuWritten
+        );
+        // A write ending right before the word leaves it readable.
+        let before: [(u64, u64); 1] = [(96, 8)];
+        let h = Hazards { gpu_writes: &before, ..h };
+        assert_eq!(evaluate(&sources, &h, |s| h.check(s.0), |s| (Some(s.1), s.1)), Outcome::Hit);
     }
 
     #[test]
