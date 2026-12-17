@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod tile_alloc;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -75,15 +76,30 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/abi.rs"),
         include_str!("emit/alike.rs"),
         include_str!("emit/bitcode.rs"),
+        include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/lds_preload.rs"),
+        include_str!("emit/bitcode/load_vec.rs"),
         include_str!("emit/bitcode/loops.rs"),
+        include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/cbv_remat.rs"),
+        include_str!("emit/bitcode/opt/finite_legacy_mul.rs"),
+        include_str!("emit/bitcode/opt/flm3.rs"),
+        include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/gfx_flow.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/half_lanes.rs"),
         include_str!("emit/bitcode/opt/lanes.rs"),
+        include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
+        include_str!("emit/bitcode/opt/pressure.rs"),
         include_str!("emit/bitcode/opt/widen.rs"),
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/reuse.rs"),
+        include_str!("emit/bitcode/structural.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/by_hash/rounded_point_samples.rs"),
         include_str!("emit/container.rs"),
@@ -107,6 +123,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
+        include_str!("emit/tile_balance.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),
         include_str!("gfx10/fields.rs"),
@@ -120,6 +137,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("tile_alloc.rs"),
     ]
 }
 
@@ -200,6 +218,19 @@ pub const SWITCHES: &[&str] = &[
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
     "LARP_WIDEN_32_GROUPS",
+    // Native 4K FPS Wave 1 compiler passes (ports from larp-more-better v0.6.1, GPL-3.0-or-later)
+    "LARP_BOUNDED_LOOPS",
+    "LARP_D2_OPT",
+    "LARP_FLM3",
+    "LARP_GFX_FLOW",
+    "LARP_HALF_LANES",
+    "LARP_LDS_PRELOAD",
+    "LARP_LOAD_VEC_ALIGN",
+    "LARP_MESH_FOLD",
+    "LARP_REUSE_OPT",
+    "LARP_T253_BYPASS",
+    "LARP_TILE_BALANCE_CLAMP",
+    "LARP_W32_CBV_REMAT",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes
@@ -254,6 +285,7 @@ mod sources_completeness_tests {
             // Excluded per sources() contract: per-hash rule tables and test-only files.
             if rel.starts_with("emit/by_hash/")
                 || rel == "emit/sites/table.rs"
+                || rel.starts_with("emit/sites/table/")
                 || rel.ends_with("_tests.rs")
                 || rel.ends_with("/tests.rs")
             {

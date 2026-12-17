@@ -81,8 +81,17 @@ use crate::emit::shader::{
 };
 
 mod amd_branches;
+pub(crate) mod bounded_loops;
+pub(crate) mod cbv_remat;
+pub(crate) mod finite_legacy_mul;
+pub(crate) mod flm3;
+pub(crate) mod flm_bounds;
+pub(crate) mod gfx_flow;
 mod guarded;
+pub(crate) mod half_lanes;
 mod lanes;
+pub(crate) mod mesh_fold_v2;
+pub(crate) mod pressure;
 mod widen;
 use amd_branches::AmdBranches;
 

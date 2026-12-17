@@ -309,6 +309,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
     "LARP_DSTORAGE_LOW_IO_PRIO",
     "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+    // Native 4K FPS Wave 1 runtime GPU queue/barrier/allocator optimizations
+    "LARP_S3_FAST_CLEAR",
+    "LARP_ALLOCATOR_POOL_OPT",
+    "LARP_ALLOCATOR_AFFINE",
+    "LARP_TWIN_SKIP_CLEAN",
+    "LARP_RT_BARRIER_COALESCE",
+    "LARP_LIST_START_DEDUP",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1109,6 +1116,8 @@ mod tests {
             "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
             "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
             "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+            "LARP_S3_FAST_CLEAR", "LARP_ALLOCATOR_POOL_OPT", "LARP_ALLOCATOR_AFFINE",
+            "LARP_TWIN_SKIP_CLEAN", "LARP_RT_BARRIER_COALESCE", "LARP_LIST_START_DEDUP",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1154,6 +1163,8 @@ mod tests {
             "LARP_HOST_BOUNDED_REAP", "LARP_RESIDENCY_PRIORITY",
             "LARP_DSTORAGE_FAST_EMPTY_PROBE", "LARP_DSTORAGE_SKIP_EMPTY_WAKE",
             "LARP_DSTORAGE_LOW_IO_PRIO", "LARP_DSTORAGE_MIP_NORMAL_PRIO",
+            "LARP_S3_FAST_CLEAR", "LARP_ALLOCATOR_POOL_OPT", "LARP_ALLOCATOR_AFFINE",
+            "LARP_TWIN_SKIP_CLEAN", "LARP_RT_BARRIER_COALESCE", "LARP_LIST_START_DEDUP",
         ] {
             assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }

@@ -8,9 +8,15 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
+pub(crate) mod d2;
+pub(crate) mod lds_preload;
+pub(crate) mod load_vec;
 pub mod loops;
+pub(crate) mod mesh_fold;
 pub mod opt;
 mod pairs;
+pub(crate) mod reuse;
+pub(crate) mod structural;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

@@ -123,6 +123,7 @@ mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
+pub(crate) mod tile_balance;
 mod shader;
 mod threading;
 pub mod validator;
