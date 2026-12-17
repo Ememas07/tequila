@@ -911,6 +911,8 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
         l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(1, 1, 1);
     }
+    // Its atomics promote a primed budget (`crate::bubbles`).
+    list.budget_charged();
     true
 }
 
@@ -937,6 +939,9 @@ fn clamp_into_at(
     if !input.record(c, &list.list, dst, budget) {
         return false;
     }
+    // The clamp's dispatch charges the budget: a primed one, left `COMMON`
+    // at the recording's start, is promoted by it (`crate::bubbles`).
+    list.budget_charged();
     list.note_gpu_work();
     crate::barriers::clamp_after(list, dst.0);
     true

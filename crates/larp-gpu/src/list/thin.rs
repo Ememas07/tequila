@@ -2103,6 +2103,24 @@ fn largest_first() -> bool {
     })
 }
 
+/// `LARP_BURST_PROMOTE` (default on; `0`/`off`/`false`/`no` turns it off):
+/// a submission of at least [`BURST_MIN`] pending lists promotes them with
+/// one pass over [`READY`] instead of a scan of it per list
+/// ([`promote_burst`]). Adapted from VODKA v0.7.7 `f226c2b` (#2737,
+/// GPL-3.0-or-later).
+fn burst_promote() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = default_on_flag(std::env::var("LARP_BURST_PROMOTE").ok().as_deref());
+        tracing::info!(on, "perf: one-pass promotion of a burst of pending translations (LARP_BURST_PROMOTE)");
+        on
+    })
+}
+
+/// The fewest pending lists [`promote_burst`] takes: below it, the scan per
+/// list is as quick as building the ranks.
+const BURST_MIN: usize = 16;
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -2112,6 +2130,9 @@ fn promote_pending(
 ) -> (Option<Arc<Recording>>, usize) {
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+    }
+    if pending.len() >= BURST_MIN && burst_promote() {
+        return promote_burst(pending, queue);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
@@ -2134,6 +2155,41 @@ fn promote_pending(
     }
     let wake = remaining.min(ready.idle);
     (first, wake)
+}
+
+/// [`promote_pending`]'s promotion of `pending` (in promotion order) in one
+/// pass over `queue`: each still-queued, unfinished recording is taken out
+/// once, by the first place it has in `pending`; the first is returned to
+/// the submitter, the rest go to the front of the queue in order, and the
+/// queue's other entries keep theirs. The same result as the scan per list.
+fn promote_burst(pending: &[Arc<Recording>], queue: &Mutex<ReadyQueue>) -> (Option<Arc<Recording>>, usize) {
+    // Pending holds the pointers live. Rank duplicates by their first slot.
+    let mut ranks = crate::host::FastMap::default();
+    ranks.reserve(pending.len());
+    for (rank, rec) in pending.iter().enumerate() {
+        ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
+    }
+    let mut slots: Vec<Option<Arc<Recording>>> = vec![None; pending.len()];
+    let mut ready = held(queue);
+    for _ in 0..ready.queue.len() {
+        let Some(rec) = ready.queue.pop_front() else { break };
+        if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+            && !rec.done()
+            && slots[rank].is_none()
+        {
+            slots[rank] = Some(rec);
+        } else {
+            ready.queue.push_back(rec);
+        }
+    }
+    let mut ordered = slots.iter_mut().filter_map(Option::take);
+    let first = ordered.next();
+    let mut remaining = 0;
+    for rec in ordered.rev() {
+        ready.queue.push_front(rec);
+        remaining += 1;
+    }
+    (first, remaining.min(ready.idle))
 }
 
 /// Whether the submitter scans [`READY`] for its pending lists again after
@@ -3466,6 +3522,80 @@ mod scheduler_tests {
         let r = Arc::new(Recording::new(0));
         r.required.store(required, Release);
         r
+    }
+
+    /// The scan per list [`promote_pending`] makes below [`BURST_MIN`].
+    fn promote_scalar(pending: &[Arc<Recording>], queue: &Mutex<ReadyQueue>) -> (Option<Arc<Recording>>, usize) {
+        let mut promoted = Vec::new();
+        let mut ready = held(queue);
+        for rec in pending {
+            if !rec.done()
+                && let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec))
+                && let Some(r) = ready.queue.remove(pos)
+            {
+                promoted.push(r);
+            }
+        }
+        let mut ordered = promoted.into_iter();
+        let first = ordered.next();
+        let remaining = ordered.len();
+        for r in ordered.rev() {
+            ready.queue.push_front(r);
+        }
+        (first, remaining.min(ready.idle))
+    }
+
+    #[test]
+    fn burst_promotion_matches_scalar_order_and_wake_count() {
+        let mut seed = 17usize;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 12
+        };
+        for n in [0, 1, 15, 16, 17, 64] {
+            for idle in 0..=6 {
+                let jobs: Vec<_> = (0..70)
+                    .map(|i| {
+                        let r = Arc::new(Recording::new(if i % 5 == 0 { 2 } else { 0 }));
+                        r.handed_words.store((random() % 5) as u64, Release);
+                        r.done.store(i % 7 == 0, Release);
+                        r
+                    })
+                    .collect();
+                let pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
+                let mut order = VecDeque::from(jobs[8..].to_vec());
+                order.rotate_left(random() % 60);
+                let burst = Mutex::new(ReadyQueue { queue: order.clone(), idle });
+                let scalar = Mutex::new(ReadyQueue { queue: order, idle });
+                let (a, wake_a) = promote_burst(&pending, &burst);
+                let (b, wake_b) = promote_scalar(&pending, &scalar);
+                assert_eq!(a.as_ref().map(Arc::as_ptr), b.as_ref().map(Arc::as_ptr), "n {n} idle {idle}");
+                assert_eq!(wake_a, wake_b);
+                assert!(held(&burst).queue.iter().map(Arc::as_ptr).eq(held(&scalar).queue.iter().map(Arc::as_ptr)));
+            }
+        }
+    }
+
+    #[test]
+    fn racing_burst_promotions_and_worker_claim_each_entry_once() {
+        let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let gate = std::sync::Barrier::new(3);
+        let mut claims = std::thread::scope(|scope| {
+            let submit = || {
+                let pending = jobs.clone();
+                gate.wait();
+                promote_burst(&pending, &queue).0.unwrap()
+            };
+            let a = scope.spawn(submit);
+            let b = scope.spawn(submit);
+            gate.wait();
+            let worker = held(&queue).queue.pop_front().unwrap();
+            vec![worker, a.join().unwrap(), b.join().unwrap()]
+        });
+        claims.extend(held(&queue).queue.drain(..));
+        assert_eq!(claims.len(), jobs.len());
+        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
     }
 
     #[test]

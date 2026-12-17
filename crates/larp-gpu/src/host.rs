@@ -26,6 +26,7 @@ use crate::hostmem::Pool;
 mod cardwait;
 mod sweepfree;
 pub(crate) mod sendprep;
+mod submit_batch;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -2526,6 +2527,73 @@ fn indirect_budget_only_maps_counters_for_diagnostics() {
 }
 
 #[test]
+#[ignore = "requires a D3D12 device with WriteBufferImmediate"]
+fn indirect_budget_zeroed_at_close_primes_a_barrier_free_next_recording() {
+    use crate::bubbles::{BUDGET_WORDS, STATE_COMMON, STATE_UAV};
+    crate::bubbles::with_budget_zero_at_close(true, || {
+        let device = host().expect("D3D12 host");
+        let list = device.new_list().expect("open list");
+        let (probe, data) = device.shared_buffer(Pool::Bind, 256).expect("probe buffer");
+        // First use: zeroed at the start, as without the switch.
+        let address = list.budget_with_notes(false).expect("GPU budget");
+        let card = list.card_budget.get().cloned().flatten().expect("card budget");
+        assert_eq!(list.deferred().budget_state, STATE_UAV);
+        // A clamp's charge: something in every word.
+        let charge: [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; BUDGET_WORDS] =
+            std::array::from_fn(|word| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+                Dest: address + (word * size_of::<u32>()) as u64,
+                Value: 0xBAD0_0000 | word as u32,
+            });
+        let list2 = list.list.cast::<ID3D12GraphicsCommandList2>().expect("WriteBufferImmediate");
+        // SAFETY: an open list; the list's own budget buffer.
+        unsafe {
+            let (uav, dest) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            list.list.ResourceBarrier(&[transition(&card, uav, dest)]);
+            list2.WriteBufferImmediate(charge.len() as u32, charge.as_ptr(), None);
+            list.list.ResourceBarrier(&[transition(&card, dest, uav)]);
+        }
+        list.note_gpu_work();
+        list.budget_charged();
+        list.close();
+        assert!(list.card_budget_zero_at_close.load(Ordering::Relaxed));
+        device.execute(&[&list]);
+        assert!(list.card_budget_primed.load(Ordering::Relaxed));
+        // The next recording records no zeroing: the words are as the close left them.
+        list.reset();
+        assert_eq!(list.budget_with_notes(false), Some(address));
+        assert!(list.deferred().budget_zeroed);
+        assert_eq!(list.deferred().budget_state, STATE_COMMON);
+        // SAFETY: an open list; both buffers live and promoted from common.
+        unsafe { list.list.CopyBufferRegion(&probe, 0, &card, 0, (BUDGET_WORDS * size_of::<u32>()) as u64) };
+        list.note_gpu_work();
+        list.close();
+        device.execute(&[&list]);
+        // SAFETY: the mapped probe, written by the finished submission.
+        let words: Vec<u32> = (0..BUDGET_WORDS).map(|w| unsafe { data.cast::<u32>().add(w).read_volatile() }).collect();
+        assert_eq!(words, [0; BUDGET_WORDS]);
+        // An uncharged primed recording keeps the list primed.
+        assert!(list.card_budget_primed.load(Ordering::Relaxed));
+    });
+}
+
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn open_side_joins_a_parked_close_and_reopens() {
+    let list = host().expect("D3D12 host").new_list().expect("open list");
+    list.prepare_close();
+    PENDING_CLOSES.fetch_add(1, Ordering::Relaxed);
+    *list.close_state() = closing::State::Parked;
+    assert!(list.pending_close());
+    list.close_parked_async();
+    assert!(!list.pending_close());
+    list.open_side(LEASE_LIST, &list.list).expect("reopen");
+    assert!(matches!(*list.close_state(), closing::State::Open));
+    list.close();
+    assert!(matches!(*list.close_state(), closing::State::Closed));
+    list.release();
+}
+
+#[test]
 fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
     let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x1002, ..Default::default() };
     assert!(hardware_adapter(&desc));
@@ -3033,6 +3101,15 @@ pub(crate) struct HostList {
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` only for diagnostics.
     card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// The close of this recording left [`HostList::card_budget`] zeroed and
+    /// `COMMON` (`crate::bubbles`, `LARP_BUDGET_ZERO_AT_CLOSE`).
+    card_budget_zero_at_close: std::sync::atomic::AtomicBool,
+    /// The list's last submitted recording left its card budget zeroed: the
+    /// next recording records no zeroing (and no barrier) at its first clamp.
+    card_budget_primed: std::sync::atomic::AtomicBool,
+    /// The queue and fence of that submission, for a later one on the other
+    /// queue to go behind (its close wrote the zeros there).
+    card_budget_submission: Mutex<Option<(usize, u64)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -3093,9 +3170,10 @@ pub(crate) struct HostList {
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
     pending_barriers: Mutex<crate::barriers::Batch>,
-    /// A logically closed title recording whose worker left the native list
-    /// open. Only the submitter can append commands after that handoff.
-    pending_close: std::sync::atomic::AtomicBool,
+    /// Where the native recording stands ([`closing::State`]): a logically
+    /// closed title recording whose worker left the native list open is
+    /// parked; only the submitter can append commands after that handoff.
+    close_state: Mutex<closing::State>,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -3194,6 +3272,363 @@ fn defer_close() -> bool {
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
     })
+}
+
+// A parked list stays appendable until the submitter has recorded its last
+// maintenance command. Only the native Close crosses threads: with
+// `LARP_ASYNC_CLOSE=1` (opt-in) a `larp-close` worker runs it while the
+// submitter prepares the rest of the submission, and the submitter joins
+// every close before its lists go to a queue. The lease and pending count
+// stay with the list until the submitter observes completion. Adapted from
+// VODKA v0.7.7 `f226c2b` (GPL-3.0-or-later).
+mod closing {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, AtomicU8};
+    use std::sync::{Arc, Condvar};
+
+    const QUEUED: u8 = 0;
+    const RUNNING: u8 = 1;
+    const DONE: u8 = 2;
+    const CAP: usize = 128;
+    const UNEXPECTED: i32 = 0x8000ffffu32 as i32;
+
+    /// Where a host list's native recording stands.
+    pub(super) enum State<T = ID3D12GraphicsCommandList> {
+        /// Recording.
+        Open,
+        /// Logically closed by the title's worker, natively open for the
+        /// submitter's maintenance ([`HostList::close_title`]).
+        Parked,
+        /// Its native close is queued or running on the close worker.
+        Closing(Arc<Ticket<T>>),
+        /// Natively closed.
+        Closed,
+    }
+
+    impl<T> State<T> {
+        /// Completes a parked or closing list once: `parked` closes it here,
+        /// `join` waits for the worker's close; then `retired` accounts for
+        /// it. The caller holds the list's state lock across all of it.
+        pub(super) fn finish(&mut self, parked: impl FnOnce(), join: impl FnOnce(&Ticket<T>), retired: impl FnOnce()) {
+            match self {
+                Self::Open | Self::Closed => return,
+                Self::Parked => parked(),
+                Self::Closing(ticket) => join(ticket),
+            }
+            retired();
+            *self = Self::Closed;
+        }
+    }
+
+    pub(super) struct Ticket<T> {
+        state: AtomicU8,
+        hr: AtomicI32,
+        list: T,
+    }
+
+    struct Closer<T> {
+        queue: Mutex<std::collections::VecDeque<Arc<Ticket<T>>>>,
+        work: Condvar,
+        done_lock: Mutex<()>,
+        done: Condvar,
+        alive: AtomicBool,
+        #[cfg(test)]
+        waiting: AtomicBool,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Joined {
+        Ready,
+        Stolen,
+        Waited,
+    }
+
+    impl<T> Closer<T> {
+        fn new() -> Self {
+            Self {
+                queue: Mutex::new(std::collections::VecDeque::with_capacity(CAP)),
+                work: Condvar::new(),
+                done_lock: Mutex::new(()),
+                done: Condvar::new(),
+                alive: AtomicBool::new(true),
+                #[cfg(test)]
+                waiting: AtomicBool::new(false),
+            }
+        }
+
+        fn enqueue(&self, list: &T) -> Option<Arc<Ticket<T>>>
+        where
+            T: Clone,
+        {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.alive.load(Ordering::Acquire) || queue.len() >= CAP {
+                return None;
+            }
+            let ticket = Arc::new(Ticket { state: AtomicU8::new(QUEUED), hr: AtomicI32::new(UNEXPECTED), list: list.clone() });
+            queue.push_back(ticket.clone());
+            drop(queue);
+            self.work.notify_one();
+            Some(ticket)
+        }
+
+        fn run(&self, ticket: &Ticket<T>, close: impl FnOnce(&T) -> i32) -> bool {
+            if ticket.state.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                return false;
+            }
+            // Publish before dropping even a panic payload with a custom destructor.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close(&ticket.list)));
+            ticket.hr.store(result.as_ref().copied().unwrap_or(UNEXPECTED), Ordering::Relaxed);
+            {
+                let _lock = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                ticket.state.store(DONE, Ordering::Release);
+            }
+            self.done.notify_all();
+            true
+        }
+
+        fn join(&self, ticket: &Ticket<T>, close: impl FnOnce(&T) -> i32) -> (Joined, i32) {
+            let path = if ticket.state.load(Ordering::Acquire) == DONE {
+                Joined::Ready
+            } else if self.run(ticket, close) {
+                Joined::Stolen
+            } else {
+                let lock = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                #[cfg(test)]
+                self.waiting.store(true, Ordering::Release);
+                drop(
+                    self.done
+                        .wait_while(lock, |_| ticket.state.load(Ordering::Acquire) != DONE)
+                        .unwrap_or_else(|e| e.into_inner()),
+                );
+                Joined::Waited
+            };
+            (path, ticket.hr.load(Ordering::Relaxed))
+        }
+
+        fn worker(&self, close: impl Fn(&T) -> i32) {
+            struct Exit<'a>(&'a AtomicBool);
+            impl Drop for Exit<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _exit = Exit(&self.alive);
+            loop {
+                let ticket = {
+                    let queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut queue = self
+                        .work
+                        .wait_while(queue, |q| q.is_empty() && self.alive.load(Ordering::Acquire))
+                        .unwrap_or_else(|e| e.into_inner());
+                    let Some(ticket) = queue.pop_front() else { return };
+                    ticket
+                };
+                self.run(&ticket, &close);
+            }
+        }
+    }
+
+    fn native(list: &ID3D12GraphicsCommandList) -> i32 {
+        // SAFETY: the CAS winner exclusively owns native recording until DONE.
+        // The joiner retains the recording lease and cannot reset or send before then.
+        unsafe { list.Close() }.err().map_or(0, |e| e.code().0)
+    }
+
+    /// Whether a value of `LARP_ASYNC_CLOSE` turns the worker on: `1` only.
+    fn opted_in(value: Option<&str>) -> bool {
+        value.is_some_and(|v| v.trim() == "1")
+    }
+
+    fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
+        static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
+        CLOSER
+            .get_or_init(|| {
+                // Opt-in until matched route benchmarks and the visual gate confirm it.
+                let on = opted_in(std::env::var("LARP_ASYNC_CLOSE").ok().as_deref());
+                tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
+                if !on {
+                    return None;
+                }
+                let closer = Arc::new(Closer::new());
+                let worker = closer.clone();
+                std::thread::Builder::new().name("larp-close".into()).spawn(move || worker.worker(native)).ok()?;
+                Some(closer)
+            })
+            .as_deref()
+    }
+
+    static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// The native close of `list` queued for the worker; `None` with the
+    /// worker off or its queue full (the caller closes it itself).
+    pub(super) fn enqueue(list: &ID3D12GraphicsCommandList) -> Option<Arc<Ticket<ID3D12GraphicsCommandList>>> {
+        closer()?.enqueue(list)
+    }
+
+    pub(super) fn join(ticket: &Ticket<ID3D12GraphicsCommandList>) {
+        let started = std::time::Instant::now();
+        let Some(closer) = closer() else {
+            // Unreachable: a ticket only comes from the worker.
+            return;
+        };
+        let (path, hr) = closer.join(ticket, native);
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        if path != Joined::Ready {
+            STATS[if path == Joined::Stolen { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+        STATS[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if hr < 0 {
+            let e = windows::core::HRESULT(hr);
+            fail(format_args!("a host command list did not close ({e:?}): a command recorded into it was invalid"));
+        }
+    }
+
+    /// The frame line's closes, per frame.
+    pub(super) fn line(frames: f64) {
+        let [count, stolen, waited, ns] = STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
+        if count > 0.0 {
+            tracing::info!("closes a frame: async {count:.2}, stolen {stolen:.2}, waited {waited:.2}, join {:.1} us", ns / 1000.0);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn shutdown<T>(closer: &Closer<T>) {
+            let _lock = closer.queue.lock().unwrap();
+            closer.alive.store(false, Ordering::Release);
+            closer.work.notify_all();
+        }
+
+        #[test]
+        fn the_worker_is_opt_in() {
+            for off in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("2")] {
+                assert!(!opted_in(off), "{off:?}");
+            }
+            assert!(opted_in(Some("1")));
+            assert!(opted_in(Some(" 1 ")));
+        }
+
+        #[test]
+        fn pipelined_close_done_steal_and_wait() {
+            let c = Closer::new();
+            let ticket = c.enqueue(&()).unwrap();
+            assert_eq!(c.join(&ticket, |_| 0), (Joined::Stolen, 0));
+            assert!(!c.run(&ticket, |_| unreachable!()));
+            assert_eq!(c.join(&ticket, |_| unreachable!()), (Joined::Ready, 0));
+            let pending = c.enqueue(&()).unwrap();
+            let gate = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    c.run(&pending, |_| {
+                        gate.wait();
+                        while !c.waiting.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                        0
+                    })
+                });
+                gate.wait();
+                assert_eq!(c.join(&pending, |_| unreachable!()), (Joined::Waited, 0));
+            });
+        }
+
+        #[test]
+        fn close_ticket_panic_marks_done_and_thread_survives() {
+            let c = Closer::new();
+            let first = c.enqueue(&1).unwrap();
+            let second = c.enqueue(&2).unwrap();
+            shutdown(&c);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    c.worker(|&n| {
+                        if n == 1 {
+                            panic!("test close panic");
+                        }
+                        0
+                    })
+                });
+            });
+            assert_eq!(c.join(&first, |_| unreachable!()), (Joined::Ready, UNEXPECTED));
+            assert_eq!(c.join(&second, |_| unreachable!()), (Joined::Ready, 0));
+            assert!(c.enqueue(&3).is_none());
+        }
+
+        #[test]
+        fn close_failure_reported_by_joiner() {
+            let c = Closer::new();
+            let t = c.enqueue(&()).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| c.run(&t, |_| -42));
+            });
+            assert_eq!(c.join(&t, |_| unreachable!()), (Joined::Ready, -42));
+        }
+
+        #[test]
+        fn close_join_runs_bookkeeping_once() {
+            let c = Closer::new();
+            for mut state in [State::Parked, State::Closing(c.enqueue(&()).unwrap())] {
+                let closed = std::cell::Cell::new(0);
+                let mut retired = 0;
+                for _ in 0..4 {
+                    state.finish(
+                        || closed.set(closed.get() + 1),
+                        |t| {
+                            assert_eq!(c.join(t, |_| 0).1, 0);
+                            closed.set(closed.get() + 1);
+                        },
+                        || retired += 1,
+                    );
+                }
+                assert_eq!((closed.get(), retired), (1, 1));
+                assert!(matches!(state, State::Closed));
+            }
+            // Open and closed lists have nothing to finish.
+            for mut state in [State::<()>::Open, State::Closed] {
+                state.finish(|| unreachable!(), |_| unreachable!(), || unreachable!());
+            }
+        }
+
+        #[test]
+        fn bounded_queue_and_concurrent_steals_run_each_close_once() {
+            let c = Closer::new();
+            let counts = (0..10_000).map(|_| AtomicU32::new(0)).collect::<Vec<_>>();
+            for i in 0..CAP {
+                c.enqueue(&i).unwrap();
+            }
+            assert!(c.enqueue(&CAP).is_none());
+            let close = |&i: &usize| {
+                counts[i].fetch_add(1, Ordering::Relaxed);
+                0
+            };
+            std::thread::scope(|s| {
+                let worker = s.spawn(|| c.worker(close));
+                std::thread::scope(|submitters| {
+                    for lane in 0..8 {
+                        let c = &c;
+                        submitters.spawn(move || {
+                            let mut seed = lane + 1usize;
+                            for i in (CAP + lane..10_000).step_by(8) {
+                                let Some(t) = c.enqueue(&i) else {
+                                    close(&i);
+                                    continue;
+                                };
+                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                if seed & 4 != 0 {
+                                    std::thread::yield_now();
+                                }
+                                assert_eq!(c.join(&t, close).1, 0);
+                            }
+                        });
+                    }
+                });
+                shutdown(&c);
+                worker.join().unwrap();
+            });
+            assert!(counts.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        }
+    }
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -3750,6 +4185,20 @@ static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// late, as [`MESH_GROUPS`]): the most one list's run spent, and the runs
 /// that spent all of it (their later records ran empty).
 static BUDGET_SPENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Recordings whose card budget was zeroed at their previous close and so
+/// recorded no zeroing at their first clamp, and closes that zeroed it
+/// (`crate::bubbles`, `LARP_BUDGET_ZERO_AT_CLOSE`), since the last report.
+static BUDGET_BEGINS_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static BUDGET_CLOSE_ZEROS: AtomicU64 = AtomicU64::new(0);
+
+/// `WriteBufferImmediate` parameters zeroing the budget's words at `at`.
+fn budget_immediate_zeros(at: u64) -> [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; crate::bubbles::BUDGET_WORDS] {
+    std::array::from_fn(|word| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+        Dest: at + (word * size_of::<u32>()) as u64,
+        Value: 0,
+    })
+}
 
 /// Budget words 3 and 4, a run late. Largest 1D FinalGather request and
 /// number beyond the split capacity, before clamping or budget exhaustion.
@@ -5405,6 +5854,11 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// The state of [`HostList::card_budget`] in this recording
+    /// (`crate::bubbles::STATE_*`): a primed recording leaves it `COMMON`
+    /// until a clamp charges it, so its close never transitions from a
+    /// state the buffer is not in.
+    budget_state: u8,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -5523,6 +5977,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            budget_state,
             indirect_used,
             open_uses,
             at_close,
@@ -5551,6 +6006,7 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        *budget_state = crate::bubbles::STATE_COMMON;
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -8635,11 +9091,8 @@ fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut Vec<usi
         return false;
     }
     let split = split && !target.is_empty();
-    prefix.append(target);
+    submit_batch::prepend(prefix, target, ends);
     std::mem::swap(prefix, target);
-    for end in ends.iter_mut() {
-        *end += n;
-    }
     if split {
         ends.insert(0, n);
     }
@@ -8901,6 +9354,9 @@ impl Host {
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
+                card_budget_zero_at_close: std::sync::atomic::AtomicBool::new(false),
+                card_budget_primed: std::sync::atomic::AtomicBool::new(false),
+                card_budget_submission: Mutex::new(None),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -8919,7 +9375,7 @@ impl Host {
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
-                pending_close: std::sync::atomic::AtomicBool::new(false),
+                close_state: Mutex::new(if open { closing::State::Open } else { closing::State::Closed }),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -12266,7 +12722,18 @@ impl Host {
         // Coalesce pre-submission `GRAPHICS` helper lists into the submission's
         // `ExecuteCommandLists` batch when submitting title work asynchronously
         // on `GRAPHICS` (never mix helper sends into `execute_own` present copies).
-        let mut prelude_sends = (late && !own && queue == crate::queues::GRAPHICS && coalesce_sends()).then(PreludeSends::default);
+        // Present copies' own submissions and compute queue submissions
+        // cannot take them into their lists: with `LARP_SUBMIT_PRELUDE_MERGE`
+        // theirs are gathered too and sent in one call ahead of the lists
+        // (`submit_batch`).
+        let batching = submit_batch::batching(
+            late,
+            own,
+            queue == crate::queues::GRAPHICS,
+            coalesce_sends(),
+            submit_batch::merge_enabled(),
+        );
+        let mut prelude_sends = batching.gathers().then(PreludeSends::default);
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -12296,6 +12763,9 @@ impl Host {
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
+        // Lists whose card budget this submission's run leaves as their
+        // close left it ([`HostList::card_budget_submitted`]).
+        let mut budget_primes: Vec<&HostList> = Vec::new();
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
@@ -12426,6 +12896,11 @@ impl Host {
                     settled += waited;
                 }
             }
+            // A repeated slot can name a list whose close was queued
+            // earlier in this loop (`LARP_ASYNC_CLOSE`): joined first.
+            if !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
+                list.finish_pending_close();
+            }
             list.run_deferred(&mut batch);
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
@@ -12460,7 +12935,7 @@ impl Host {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
-                    title.finish_pending_close();
+                    title.close_parked_async();
                 }
                 standalone
             } else {
@@ -12482,11 +12957,25 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
+                // Its close leaves the card budget zeroed for the next
+                // recording or not (`crate::bubbles`); a zeroing close that
+                // ran on the other queue goes ahead of this run of it.
+                if (crate::bubbles::budget_zero_at_close() || list.card_budget_primed.load(Ordering::Relaxed))
+                    && list.card_budget_used()
+                {
+                    let prior = *list.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((prior_queue, fence)) = prior
+                        && prior_queue != queue
+                    {
+                        self.order(queue, fence, crate::queues::WHY_SHARED);
+                    }
+                    budget_primes.push(*list);
+                }
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
             } else {
-                list.finish_pending_close();
+                list.close_parked_async();
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -12644,6 +13133,15 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // Helpers this submission's lists cannot take: one call, ahead of
+        // them and of the signal the compute queue goes behind.
+        if batching == submit_batch::Batching::Flush
+            && let Some(prelude) = &mut prelude_sends
+            && !prelude.is_empty()
+        {
+            submit_batch::merged(prelude.lists.len());
+            self.flush_prelude_sends(&mut submitted, prelude);
+        }
         // Keep the batch's copy wait ahead of the uploads when signalling them separately.
         if let Some(prelude) = &mut prelude_sends
             && split_sends(
@@ -12663,6 +13161,11 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        // Every close queued above is joined before a list goes to a queue;
+        // from the back while the close worker drains the front.
+        for list in runs.iter().rev() {
+            list.finish_pending_close();
+        }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -12718,7 +13221,13 @@ impl Host {
                 });
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group end indices accordingly.
-                if let Some(ref mut prelude) = prelude_sends {
+                // (A flushed batch was sent above and takes no more lists.)
+                debug_assert!(
+                    batching != submit_batch::Batching::Flush || prelude_sends.as_ref().is_none_or(PreludeSends::is_empty)
+                );
+                if batching == submit_batch::Batching::Prepend
+                    && let Some(ref mut prelude) = prelude_sends
+                {
                     split_prelude = prepend_batch(
                         &mut prelude.lists, &mut lists, &mut ends,
                         defer_sends_signal && split_async_prelude(),
@@ -12751,6 +13260,9 @@ impl Host {
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             self.card_sent_at(queue, fence);
+            for list in budget_primes.drain(..) {
+                list.card_budget_submitted(queue, fence);
+            }
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(mark);
@@ -12921,6 +13433,9 @@ impl Host {
             let _ = (i, started);
         }
         cut_executed.fire();
+        for list in budget_primes.drain(..) {
+            list.card_budget_submitted(crate::queues::GRAPHICS, submitted[crate::queues::GRAPHICS]);
+        }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
@@ -13442,22 +13957,57 @@ impl HostList {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
                 .is_ok()
         {
-            self.pending_close.store(true, Ordering::Release);
+            *self.close_state() = closing::State::Parked;
         } else {
             self.close_native();
         }
     }
 
-    fn pending_close(&self) -> bool {
-        self.pending_close.load(Ordering::Acquire)
+    fn close_state(&self) -> std::sync::MutexGuard<'_, closing::State> {
+        self.close_state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn finish_pending_close(&self) {
-        if self.pending_close() {
-            self.close_native();
-            self.pending_close.store(false, Ordering::Relaxed);
-            PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+    fn pending_close(&self) -> bool {
+        matches!(*self.close_state(), closing::State::Parked)
+    }
+
+    /// The submitter is done appending to a parked list: its native close
+    /// goes to the close worker (`LARP_ASYNC_CLOSE=1`), or is done here.
+    /// Joined by [`HostList::finish_pending_close`] before the list is sent.
+    fn close_parked_async(&self) {
+        let mut state = self.close_state();
+        if !matches!(*state, closing::State::Parked) {
+            if matches!(*state, closing::State::Closing(_)) {
+                drop(state);
+                self.finish_pending_close();
+            }
+            return;
         }
+        self.record_close();
+        if let Some(ticket) = closing::enqueue(&self.list) {
+            *state = closing::State::Closing(ticket);
+        } else {
+            self.close_inline();
+            PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+            *state = closing::State::Closed;
+        }
+    }
+
+    /// A parked list closed here, or a queued close joined.
+    fn finish_pending_close(&self) {
+        self.close_state().finish(
+            || {
+                self.record_close();
+                self.close_inline();
+            },
+            |ticket| {
+                closing::join(ticket);
+                self.closed_side(LEASE_LIST);
+            },
+            || {
+                PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
+            },
+        );
     }
 
     fn prepare_close(&self) {
@@ -13472,6 +14022,13 @@ impl HostList {
     }
 
     fn close_native(&self) {
+        self.record_close();
+        self.close_inline();
+        *self.close_state() = closing::State::Closed;
+    }
+
+    /// What the list records last, ahead of its native close.
+    fn record_close(&self) {
         self.flush_pending_barriers();
         if self.has_gpu_work() {
             crate::cardzones::close(self);
@@ -13487,7 +14044,11 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
-        // SAFETY: our list.
+    }
+
+    /// The native close, on this thread.
+    fn close_inline(&self) {
+        // SAFETY: this recording was never handed to the close worker.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
@@ -13542,11 +14103,18 @@ impl HostList {
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        if side == LEASE_LIST {
+            self.finish_pending_close();
+        }
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        drop(leases);
+        if side == LEASE_LIST {
+            *self.close_state() = closing::State::Open;
+        }
         Ok(())
     }
 
@@ -14852,7 +15420,7 @@ impl HostList {
             if !deferred.budget_zeroed {
                 deferred.budget_zeroed = true;
                 drop(deferred);
-                self.zero_card_budget(card);
+                self.begin_card_budget(card);
             }
             // SAFETY: the card buffer lives for the lifetime of this list.
             return Some(unsafe { card.GetGPUVirtualAddress() });
@@ -14898,13 +15466,13 @@ impl HostList {
                     asked[1].fetch_max(u64::from(words.add(8).read_volatile()), Ordering::Relaxed);
                     asked[2].fetch_max(u64::from(words.add(9).read_volatile()), Ordering::Relaxed);
                 }
-                for k in 0..10 {
+                for k in 0..crate::bubbles::BUDGET_WORDS {
                     words.add(k).write_volatile(0);
                 }
             })));
             drop(deferred);
             if let Some(card) = card {
-                self.zero_card_budget(card);
+                self.begin_card_budget(card);
             }
         }
         // SAFETY: a live buffer.
@@ -14922,6 +15490,46 @@ impl HostList {
         Some(buffer)
     }
 
+    /// At the recording's first use of the card's copy of the budget: zeroed
+    /// here ([`HostList::zero_card_budget`]), or, when the list's last
+    /// submitted recording zeroed it at its close (`crate::bubbles`), left
+    /// `COMMON` with nothing recorded: the first clamp's dispatch promotes
+    /// it ([`HostList::budget_charged`]), and no barrier stands ahead of the
+    /// list's first draw or dispatch.
+    fn begin_card_budget(&self, card: &ID3D12Resource) {
+        let primed = self.card_budget_primed.load(Ordering::Relaxed);
+        if crate::bubbles::zero_at_begin(crate::bubbles::budget_zero_at_close(), primed) {
+            self.zero_card_budget(card);
+            self.deferred().budget_state = crate::bubbles::STATE_UAV;
+        } else {
+            BUDGET_BEGINS_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A clamp (or the diagnostics' record check) recorded a dispatch that
+    /// writes the budget ([`HostList::budget`]): a primed card budget was
+    /// promoted from `COMMON` to unordered access by it.
+    pub(crate) fn budget_charged(&self) {
+        let mut deferred = self.deferred();
+        if deferred.budget_state != crate::bubbles::STATE_UAV {
+            deferred.budget_state = crate::bubbles::STATE_UAV;
+        }
+    }
+
+    /// The list's recording was submitted to `queue`, signalled at `fence`:
+    /// whether its close left the card budget zeroed is what the next
+    /// recording goes by ([`HostList::begin_card_budget`]).
+    fn card_budget_submitted(&self, queue: usize, fence: u64) {
+        self.card_budget_primed.store(self.card_budget_zero_at_close.load(Ordering::Relaxed), Ordering::Relaxed);
+        *self.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner()) = Some((queue, fence));
+    }
+
+    /// Whether this recording used the card budget, so its submission
+    /// decides what the next recording finds there.
+    fn card_budget_used(&self) -> bool {
+        matches!(self.card_budget.get(), Some(Some(_))) && self.deferred().budget_zeroed
+    }
+
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
@@ -14932,10 +15540,7 @@ impl HostList {
         };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
+        let zeros = budget_immediate_zeros(at);
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -14956,38 +15561,69 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget, return it to common for reuse. Only a list collecting
     /// diagnostics needs to stage the counters for the next submission.
+    /// With `LARP_BUDGET_ZERO_AT_CLOSE` the words are zeroed here, behind the
+    /// list's last clamp, so the next recording needs no zeroing at its start
+    /// (`crate::bubbles`); a primed recording no clamp charged records
+    /// nothing at all.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
-            return;
-        }
+        let (zeroed, state) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.budget_state)
+        };
         let Some(Some(card)) = self.card_budget.get() else {
             return;
         };
+        let zero_at_close = crate::bubbles::budget_zero_at_close();
+        let close = crate::bubbles::at_close(zeroed, state, zero_at_close);
+        let primed = self.card_budget_primed.load(Ordering::Relaxed);
+        self.card_budget_zero_at_close
+            .store(crate::bubbles::leaves_zeroed(close, zero_at_close, primed), Ordering::Relaxed);
+        let crate::bubbles::Close::Out { zero } = close else {
+            return;
+        };
         self.note_gpu_work();
+        let mapped = match self.budget.get() {
+            Some(Some((mapped, _))) => Some(mapped),
+            _ => None,
+        };
+        let mut state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            let Some(Some((mapped, _))) = self.budget.get() else {
-                self.list.ResourceBarrier(&[transition(
-                    card,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
-                return;
-            };
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
+            if let Some(mapped) = mapped {
+                self.list.ResourceBarrier(&[transition(card, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                // The budget spent too, for the frame line (`BUDGET_SPENT`).
+                let size = (crate::bubbles::BUDGET_WORDS * size_of::<u32>()) as u64;
+                self.list.CopyBufferRegion(mapped, 0, card, 0, size);
+            }
+            if zero && let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() {
+                self.list.ResourceBarrier(&[transition(card, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                state = D3D12_RESOURCE_STATE_COPY_DEST;
+                let zeros = budget_immediate_zeros(card.GetGPUVirtualAddress());
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                BUDGET_CLOSE_ZEROS.fetch_add(1, Ordering::Relaxed);
+            } else if zero {
+                // No `WriteBufferImmediate`: the next recording zeroes at its start.
+                self.card_budget_zero_at_close.store(false, Ordering::Relaxed);
+            }
+            self.list.ResourceBarrier(&[transition(card, state, D3D12_RESOURCE_STATE_COMMON)]);
         }
+    }
+
+    /// The bytes of the list's indirect scratch buffer
+    /// ([`HostList::indirect_scratch`]), none if it has none.
+    pub(crate) fn indirect_bytes(&self) -> u64 {
+        self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |(_, cap)| *cap)
+    }
+
+    /// For an idle list (its last submission finished): its indirect
+    /// scratch buffer, taken out if it is larger than `keep_max` bytes, with
+    /// its size. The caller drops it outside every pool lock; the next
+    /// clamp makes one as large as it needs.
+    pub(crate) fn take_oversized_indirect(&self, keep_max: u64) -> Option<(ID3D12Resource, u64)> {
+        let mut slot = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref()?.1 > keep_max { slot.take() } else { None }
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -16730,6 +17366,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        closing::line(frames);
         let prep = PREPARING.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         let back = COPY_BACK.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
         if thresh != 0 {
@@ -16765,6 +17402,33 @@ impl Meter {
              {full} runs spent all of it (their later records ran empty)",
             spent as f64 * 100.0 / f64::from(crate::indirect::budget()),
         );
+        let (skipped, close_zeros) =
+            (BUDGET_BEGINS_SKIPPED.swap(0, Ordering::Relaxed), BUDGET_CLOSE_ZEROS.swap(0, Ordering::Relaxed));
+        if skipped != 0 || close_zeros != 0 {
+            tracing::debug!(
+                "indirect budgets a frame: {:.1} zeroed at close, {:.1} recordings began with no zeroing barrier (LARP_BUDGET_ZERO_AT_CLOSE)",
+                close_zeros as f64 / frames,
+                skipped as f64 / frames,
+            );
+        }
+        crate::t4::report();
+        let ([graphics_indirect, compute_indirect], shed) = crate::list::idle_indirect_report();
+        if shed != 0 {
+            tracing::debug!(
+                shed,
+                graphics_indirect,
+                compute_indirect,
+                "idle host lists' indirect scratch let go past LARP_IDLE_INDIRECT_CAP_MB (bytes)"
+            );
+        }
+        let [batches, saved] = submit_batch::take_merged();
+        if batches != 0 {
+            tracing::debug!(
+                "prelude helper lists a frame: {:.1} batches sent in one call, {:.1} ExecuteCommandLists saved (LARP_SUBMIT_PRELUDE_MERGE)",
+                batches as f64 / frames,
+                saved as f64 / frames,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         {
             let [largest, over] = GATHER_ASKED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
