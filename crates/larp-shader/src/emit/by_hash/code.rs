@@ -157,6 +157,75 @@ const fn material_flags(id: u32, dst: u32, tmp: u32) -> [u32; 83] {
     words
 }
 
+// CS_ShadowRenderTiledCascades{Alpha,}CB, after material_flags. The
+// preceding gates exclude flags & 0x2480. For the other IDs the nested
+// EXEC tests have just two outputs: bit 4 of flags and a channel value.
+// IDs 18..20 (flags & 12 == 12 or flags & 10 == 10) set the bit for
+// x > 0 but copy x unconditionally. ID 5 also copies x, with bit 4
+// already set. ID 27 alone has both 0x20000 and 0x10 under the 0x1000
+// gate. The earlier test for 27 on the other side of that gate is dead.
+//
+// Keep the ordered comparison and select the original bits of x (even
+// -0 or NaN) for unconditional copies. Only ID 27 runs the original
+// nibble conversion, including the legacy multiplies in the second copy.
+// The saved channel (v53/52 or v45/46) equals x on entry and is written
+// from out at 0x105c/1064 or 0xbc9c/9934. The other arm of the 0x2400
+// gate still sees its original registers. s26:27 and the outer EXEC
+// restores stay in place. The inner EXEC saves and VCC are dead there.
+const SET_IF_POSITIVE: u32 = 0x101c_189c;
+const ALWAYS_COPY: u32 = 0x001c_0020;
+
+const fn cascade_channel(id: u32, flags: u32, x: u32, out: u32, tmp: u32, legacy: bool) -> [u32; 24] {
+    let bit = 0x0206_00ff | (id << 9);
+    let mul = (if legacy { 0x0e00_00ff } else { 0x1000_00ff }) | (out << 17);
+    [
+        0xD548_0000 | tmp, bit, SET_IF_POSITIVE, // v_bfe_u32 tmp, mask, id, 1
+        0x7C02_0080 | (x << 9), // v_cmp_lt_f32 vcc, 0, x
+        0x0200_0080 | (tmp << 17) | (tmp << 9), // v_cndmask_b32 tmp, 0, tmp, vcc
+        0xD76F_0000 | flags, 0x0401_0900 | (flags << 18) | tmp, // flags |= tmp << 4
+        0xD548_0000 | out, bit, ALWAYS_COPY,
+        0x3800_0100 | (out << 17) | (out << 9) | tmp, // out |= tmp
+        0x7D8A_0080 | (out << 9), // v_cmp_ne_u32 vcc, 0, out
+        0x0200_0080 | (out << 17) | (x << 9), // out = vcc ? x : 0
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0x7DA4_009B | (id << 9), // v_cmpx_eq_u32 exec, 27, id
+        mul | (x << 9), 0x437f_0000,
+        0x7E00_0F00 | (out << 17) | out, // v_cvt_u32_f32
+        0xD548_0000 | out, 0x0211_0900 | out, // v_bfe_u32 out, out, 4, 4
+        0x7E00_2300 | (out << 17) | out, // v_cvt_f32_ubyte0
+        mul | (out << 9), 0x3d88_8889,
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+    ]
+}
+
+// Both counts fit 1..=128 iff their decremented values have no bits
+// above bit 6. A zero wraps to UINT_MAX. Test both scalars together
+// and select the allocation counts directly. Keep the original masks
+// for the null export and for the two guarded output sections.
+const fn mesh_counts(vertices: u32, primitives: u32) -> [u32; 9] {
+    [
+        0x8106_C100 | vertices, // s_add_i32 s6, vertices, -1
+        0x8107_C100 | primitives,
+        0x8806_0706, // s_or_b32 s6, s6, s7
+        0xB586_007F, // s_cmpk_gt_u32 s6, 127
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0x8582_807E, // s_cselect_b64 s[2:3], exec, 0
+        0x8506_0081 | (vertices << 8), // s_cselect_b32 s6, 1, vertices
+        0x8507_0081 | (primitives << 8),
+        0x8984_C102, // s_xor_b64 s[4:5], s[2:3], -1
+    ]
+}
+
+// Reject a primitive iff its largest unsigned ten-bit index is out of
+// range. All three index temporaries die here. Keep the original packed
+// word, invalid sentinel, export and enclosing lane mask.
+const fn mesh_bounds(count: u32, a: u32, b: u32, c: u32) -> [u32; 4] {
+    [
+        0xD556_0000 | a, 0x0402_0100 | (c << 18) | (b << 9) | a, // v_max3_u32
+        0xD4C3_0000, 0x0002_0000 | (a << 9) | count, // v_cmp_le_u32 s[0:1], count, max
+    ]
+}
+
 // This file is included as a const expression, so run the table tests
 // at compile time in test builds. Check the encoded fields as well as
 // the values: a wrong VGPR or shift also changes a material's flags.
@@ -191,6 +260,41 @@ const _: () = {
     check_flags(44, 26, 9);
     check_flags(34, 28, 29);
     check_flags(34, 28, 18);
+
+    // Replay the post-switch gates for both outcomes of the ordered
+    // comparison. Compare the source of the value, so even an input
+    // of -0 or NaN must take the copy path when the original did.
+    let mut i = 0;
+    while i < MATERIAL_FLAGS.len() {
+        let f = MATERIAL_FLAGS[i];
+        if f & 0x2480 == 0 {
+            let mut positive = 0;
+            while positive <= 1 {
+                let (set, copy, nibble) = if f & 5 == 5 || f & 0x8001 == 0x8001
+                    || f & 3 == 3 || f & 0x1001 == 0x1001
+                {
+                    (false, false, false)
+                } else if f & 12 == 12 || f & 10 == 10 {
+                    (positive != 0, true, false)
+                } else if f & 0x8040 == 0x8040 {
+                    (false, false, false)
+                } else if f & 0x1000 != 0 {
+                    (false, false, f & 0x20010 == 0x20010)
+                } else if f & 16 != 0 {
+                    (false, i != 27, i == 27)
+                } else {
+                    let take = f & 0x4201 == 0 && f != 0 && positive != 0;
+                    (take, take, false)
+                };
+                let bit = (SET_IF_POSITIVE >> i) & positive;
+                assert!(set == (bit != 0));
+                assert!(copy == (bit | ((ALWAYS_COPY >> i) & 1) != 0));
+                assert!(nibble == (i == 27));
+                positive += 1;
+            }
+        }
+        i += 1;
+    }
 
     // Interpret just the cmp/cselect/mov tails against the nine pairs
     // at 0x17a8, expressed in half units. Check both components in order.
@@ -229,6 +333,101 @@ const _: () = {
 };
 
 &[
+    // MSNC_VS_PropFoliageSkinDeferred (89a622617919c92a) and
+    // MS_VS_TransformTerrainNormalTint (df4b2c7798c14c90).
+    Code { len: 32576, fnv: 0x54cd_7ebf_a450_65d9, every_host: false, from: 0x7c88, to: 0x7cf0,
+        words: &mesh_counts(78, 79) },
+    Code { len: 32576, fnv: 0x54cd_7ebf_a450_65d9, every_host: false, from: 0x7d60, to: 0x7d7c,
+        words: &mesh_bounds(78, 1, 2, 3) },
+    Code { len: 22080, fnv: 0xa18d_c6bb_2ddb_3ff6, every_host: false, from: 0x5430, to: 0x5498,
+        words: &mesh_counts(88, 89) },
+    Code { len: 22080, fnv: 0xa18d_c6bb_2ddb_3ff6, every_host: false, from: 0x5508, to: 0x5524,
+        words: &mesh_bounds(88, 1, 2, 3) },
+
+    // MST_DS_TerrainTransform (56a84ca73fca9a9c): same count for both.
+    Code { len: 10752, fnv: 0x760e_080e_e1ab_c87d, every_host: false, from: 0x27dc, to: 0x2824,
+        words: &mesh_counts(8, 8) },
+    Code { len: 10752, fnv: 0x760e_080e_e1ab_c87d, every_host: false, from: 0x2898, to: 0x28b4,
+        words: &mesh_bounds(8, 1, 2, 20) },
+
+    // MS_VS_BreakableGlassNoCrack (a56a584996afb040). s42 and s44
+    // are seven-bit fields (0x194, 0x1a0) plus one (0x1ac, 0xaf4),
+    // so the null allocation is impossible.
+    Code { len: 3392, fnv: 0x67b3_087a_e493_748b, every_host: false, from: 0xb50, to: 0xbb8,
+        words: &[0xBE80_047E, 0xBE82_0480, 0xBE84_04C1, 0xBE86_032A, 0xBE87_032C] },
+    Code { len: 3392, fnv: 0x67b3_087a_e493_748b, every_host: false, from: 0xc28, to: 0xc44,
+        words: &mesh_bounds(42, 6, 7, 13) },
+
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0x898, to: 0xa58,
+        words: &cascade_channel(44, 26, 37, 7, 8, false) },
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0xb4e4, to: 0xb6a4,
+        words: &cascade_channel(34, 28, 33, 31, 22, true) },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x8a0, to: 0xa60,
+        words: &cascade_channel(44, 26, 51, 7, 8, false) },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x917c, to: 0x933c,
+        words: &cascade_channel(34, 28, 33, 31, 15, true) },
+
+    // Both mesh prologues read dword zero, then unconditionally read
+    // dwords 0 and 1 of the same header through the unchanged s[0:3].
+    // Load that pair once into s[34:35], unused across the intervening
+    // branches. The low 17 bits still feed the division and both words
+    // still feed the index base. The original waits precede both uses.
+    Code { len: 32576, fnv: 0x54cd_7ebf_a450_65d9, every_host: false, from: 0xc8, to: 0xd0,
+        words: &[0xF424_0880, 0xFA00_0000] },
+    Code { len: 32576, fnv: 0x54cd_7ebf_a450_65d9, every_host: false, from: 0x1e4, to: 0x1ec,
+        words: &[0x8704_FF22, 0x0001_FFFF] },
+    Code { len: 32576, fnv: 0x54cd_7ebf_a450_65d9, every_host: false, from: 0x2ac, to: 0x2b4,
+        words: &[0xBE84_0322, 0xBE85_0323] },
+    Code { len: 22080, fnv: 0xa18d_c6bb_2ddb_3ff6, every_host: false, from: 0xa0, to: 0xa8,
+        words: &[0xF424_0880, 0xFA00_0000] },
+    Code { len: 22080, fnv: 0xa18d_c6bb_2ddb_3ff6, every_host: false, from: 0x1e8, to: 0x1f0,
+        words: &[0x8704_FF22, 0x0001_FFFF] },
+    Code { len: 22080, fnv: 0xa18d_c6bb_2ddb_3ff6, every_host: false, from: 0x2b8, to: 0x2c0,
+        words: &[0xBE84_0322, 0xBE85_0323] },
+
+    // TerrainTransform selects the triangle corner (v2 & 3, with 3
+    // mapped to 0 at 0x228). Extract only that seven-bit field. VCC
+    // is next set at 0x338, v6 and v7 at 0x398 and 0x488.
+    Code { len: 10752, fnv: 0x760e_080e_e1ab_c87d, every_host: false, from: 0x234, to: 0x238, words: &[] },
+    Code { len: 10752, fnv: 0x760e_080e_e1ab_c87d, every_host: false, from: 0x2e0, to: 0x304,
+        words: &[
+            0x1608_0A87, // v_mul_u32_u24 v4, 7, v5
+            0xD548_0004, 0x021E_0906, // v_bfe_u32 v4, v6, v4, 7
+        ] },
+
+    // PS_BreakableGlassNoCrack (5630e9f88a7bf24d). Within one light
+    // iteration s98 and s[40:43] stay fixed. Save the dword read at
+    // +24 (0x1fd4) across the clipping loop. Then keep the +16 load
+    // in the same unused s100 across the two nested shading paths.
+    // Each reuse is dominated by the identical scalar load and wait.
+    // Keep these separate from the wider read at +0 (different bounds).
+    Code { len: 25920, fnv: 0x0ec8_5304_869e_2e06, every_host: false, from: 0x202c, to: 0x2030,
+        words: &[0xBEE4_0306] }, // s100 = s6
+    Code { len: 25920, fnv: 0x0ec8_5304_869e_2e06, every_host: false, from: 0x20d8, to: 0x20e0,
+        words: &[0xBE84_0364] }, // s4 = s100
+    Code { len: 25920, fnv: 0x0ec8_5304_869e_2e06, every_host: false, from: 0x215c, to: 0x2164,
+        words: &[0xF420_1914, 0x0800_0000] }, // s_buffer_load_dword s100, s[40:43], s4
+    Code { len: 25920, fnv: 0x0ec8_5304_869e_2e06, every_host: false, from: 0x216c, to: 0x2170,
+        words: &[0x938A_0664] }, // s_bfe_u32 s10, s100, s6
+    Code { len: 25920, fnv: 0x0ec8_5304_869e_2e06, every_host: false, from: 0x27b8, to: 0x27c0,
+        words: &[0xBE84_0364] },
+    Code { len: 25920, fnv: 0x0ec8_5304_869e_2e06, every_host: false, from: 0x4080, to: 0x4088,
+        words: &[0xBE95_0364] }, // s21 = s100
+
+    // Cascade coordinates: an eight-bit tile component << 4 plus a
+    // four-bit intra-tile offset (0x128..0x144). Flipping bit 0 for
+    // the other checkerboard sample stays within the tile. All three
+    // i32 -> f32 -> u32 round trips are identities on 0..4095. Keep
+    // the float conversions for the arithmetic that also consumes them.
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0x198, to: 0x1a0,
+        words: &[0x7E44_0301, 0x7E0A_0300] }, // v34 = v1, v5 = v0
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x198, to: 0x1a0,
+        words: &[0x7E48_0301, 0x7E0A_0300] }, // v36 = v1, v5 = v0
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0xaec4, to: 0xaec8,
+        words: &[0x7E3C_0314] }, // v30 = v20
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x8b5c, to: 0x8b60,
+        words: &[0x7E3C_0310] }, // v30 = v16
+
     // CS_GenerateShadowMasks_Checkerboard_NoHair (5cf00dc39042edaf).
     // v35 = v8 & 31 at 0x29c. Keep the short paths for IDs 0..3. 0x5cc
     // restores EXEC from s1, then v14 and VCC are overwritten.
