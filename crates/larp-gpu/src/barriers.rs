@@ -476,10 +476,16 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 }
 
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
+/// Opt-in (default off, matching VODKA 0.7.7 and LMB 0.6.3 conservative sync
+/// defaults to prevent FG flicker and rare barrier-removal artifacts).
 /// Keep the experiment outside the pipeline manifest's LARP_/VKD3D_ inputs.
 pub(crate) fn scoped_barriers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("VODKA_SCOPED_BARRIERS"))
+    *ON.get_or_init(|| {
+        std::env::var("VODKA_SCOPED_BARRIERS").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
 }
 
 /// Append only the required layout transitions. In particular, layouts()
@@ -653,21 +659,21 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
-/// `LARP_TWIN_FAST` (default on; `=0` off): where the title's own barrier
-/// that takes a whole depth texture out of UNORDERED_ACCESS follows the
-/// pass that draws its depth plane's twin into the plane, in the same
-/// `Barrier` call, the pass leaves the texture in DEPTH_STENCIL_WRITE and
+/// `LARP_TWIN_FAST` (opt-in, default off; `=1` / `on` enables): where the
+/// title's own barrier that takes a whole depth texture out of UNORDERED_ACCESS
+/// follows the pass that draws its depth plane's twin into the plane, in the
+/// same `Barrier` call, the pass leaves the texture in DEPTH_STENCIL_WRITE and
 /// the title's barrier starts from there ([`plane_pass_exit_entry`],
-/// [`fold_plane_pass_exit`]): DEPTH_STENCIL_WRITE to the title's layout,
-/// where it was DEPTH_STENCIL_WRITE to COMMON ([`depth_written`]'s second
-/// barrier) and COMMON to the title's layout. The texture's bytes are
-/// the same either way; one layout change of the whole texture (on the
-/// card, a decompression of the depth plane the pass just wrote into the
-/// common layout's form) is left out. Off, the pass always ends in the
-/// common layout.
+/// [`fold_plane_pass_exit`]). Kept opt-in to match VODKA 0.7.7 / LMB 0.6.3
+/// conservative barrier defaults; barrier-exact `LARP_TWIN_BATCH_BARRIERS` and
+/// `LARP_TWIN_COALESCE` remain on by default.
 fn twin_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_TWIN_FAST"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TWIN_FAST").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
 }
 
 /// The place in `textures` (one title `Barrier` call's texture barriers)
@@ -5127,14 +5133,17 @@ mod copy_source_layout_tests {
     }
 
     #[test]
-    fn scoped_barriers_default_on_and_follow_runtime_override() {
+    fn scoped_barriers_default_off_and_follow_runtime_override() {
         let value = std::env::var("VODKA_SCOPED_BARRIERS").unwrap_or_default();
-        assert_eq!(scoped_barriers(), !matches!(value.trim().to_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        assert_eq!(
+            scoped_barriers(),
+            matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        );
     }
 
     #[test]
-    fn twin_scoping_defaults_on_and_keeps_its_opt_outs() {
-        // Unset: the wider switch decides (on by default).
+    fn twin_scoping_defaults_off_and_keeps_its_overrides() {
+        // Unset: the wider switch decides (off by default).
         assert!(twin_scoped_for(None, || true));
         assert!(!twin_scoped_for(None, || false));
         // Asked by name: the wider switch is not consulted.
@@ -5148,7 +5157,7 @@ mod copy_source_layout_tests {
         let asked = std::env::var("LARP_TWIN_SCOPED").ok();
         assert_eq!(scoped_twins(), twin_scoped_for(asked.as_deref(), scoped_barriers));
         if asked.is_none() && std::env::var_os("VODKA_SCOPED_BARRIERS").is_none() {
-            assert!(scoped_twins(), "both unset: on");
+            assert!(!scoped_twins(), "both unset: off");
         }
     }
 

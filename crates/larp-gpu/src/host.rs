@@ -21343,15 +21343,19 @@ fn opt_flag(name: &str) -> bool {
     })
 }
 
-/// `LARP_TWIN_OPT` (default on; `=0` off): a depth texture with a stencil
-/// plane and its twins are proved equal behind the pass that draws the
-/// depth plane's twin into the plane ([`HostList::twin_out`]), so
-/// the pair's next copies either way in the same list, with nothing that
-/// may write recorded between, are left out. Off, such a pair is never
-/// proved: each of its copies and passes is recorded.
+/// `LARP_TWIN_OPT` (opt-in, default off; `=1` / `on` enables): a depth texture
+/// with a stencil plane and its twins are proved equal behind the pass that
+/// draws the depth plane's twin into the plane ([`HostList::twin_out`]), so the
+/// pair's next copies either way in the same list, with nothing that may write
+/// recorded between, are left out. Kept opt-in to match VODKA 0.7.7 / LMB 0.6.3
+/// conservative sync defaults.
 fn twin_opt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_TWIN_OPT"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_TWIN_OPT").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
 }
 
 /// `LARP_TWIN_OPT`, since the start: proofs recorded behind a depth plane
