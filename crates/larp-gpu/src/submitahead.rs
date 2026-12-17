@@ -40,6 +40,14 @@
 //!
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
 //! Logs a periodic summary line alongside the frame line ([`line`]).
+//!
+//! Coalesced calls (`LARP_WDDM_BATCH`, default on): a run of queue `Signal`
+//! / `Wait` calls queued back to back is taken from the line at once and
+//! finished at once ([`take_group`]), one lock round trip and one drain
+//! broadcast for the run instead of one each, so the title submission
+//! behind them starts sooner. A title submission is never grouped: each
+//! still goes to the host as its own submission, in order, finished (and its
+//! drains woken) as soon as it has run.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -49,6 +57,8 @@ use std::time::Instant;
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
+/// Most queue calls taken and finished together ([`take_group`]).
+const CALL_GROUP_MOST: usize = 16;
 
 /// Whether a switch value turns a default-on feature off (`0`, `off`,
 /// `false`, `no`; any case, surrounding blanks ignored).
@@ -198,7 +208,9 @@ const RUNS: usize = 10;
 const DRAINS: usize = 11;
 /// Runs begun more than [`LATE_US`] after enqueue.
 const LATE: usize = DRAINS + 8;
-const N: usize = LATE + 1;
+/// Queue calls run in a group behind another ([`take_group`]).
+const GROUPED: usize = LATE + 1;
+const N: usize = GROUPED + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -303,6 +315,19 @@ fn run(work: Work) {
     }
 }
 
+/// The front of the line, and with `coalesce` the queue calls queued right
+/// behind a queue call (at most [`CALL_GROUP_MOST`] in all): they run and
+/// finish together. A title submission is never taken behind another item,
+/// and nothing is taken past one.
+fn take_group<T>(queue: &mut VecDeque<T>, coalesce: bool, is_call: impl Fn(&T) -> bool, group: &mut Vec<T>) {
+    let Some(first) = queue.pop_front() else { return };
+    let calls = coalesce && is_call(&first);
+    group.push(first);
+    while calls && group.len() < CALL_GROUP_MOST && queue.front().is_some_and(&is_call) {
+        group.extend(queue.pop_front());
+    }
+}
+
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
     WORKER.set(true);
@@ -318,35 +343,49 @@ fn worker() {
             tracing::warn!(%error, "submit ahead: could not raise worker priority");
         }
     }
+    let coalesce = crate::perf_flags::wddm_batch();
+    let mut group: Vec<(Work, Instant)> = Vec::with_capacity(CALL_GROUP_MOST);
     let mut line = lock();
     loop {
-        let Some((work, at)) = line.queue.pop_front() else {
+        take_group(&mut line.queue, coalesce, |(w, _)| matches!(w, Work::Call(_)), &mut group);
+        if group.is_empty() {
             line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             continue;
-        };
+        }
         let needs_room = line.blocked_producers != 0;
         drop(line);
         if needs_room {
-            ROOM.notify_one();
+            if group.len() > 1 {
+                ROOM.notify_all();
+            } else {
+                ROOM.notify_one();
+            }
         }
-        let delay = at.elapsed().as_micros() as u64;
-        add(RUNS, 1);
-        add(DELAY_US, delay);
-        STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
-        if delay > LATE_US {
-            add(LATE, 1);
+        let taken = group.len();
+        add(GROUPED, taken as u64 - 1);
+        for (work, at) in group.drain(..) {
+            let delay = at.elapsed().as_micros() as u64;
+            add(RUNS, 1);
+            add(DELAY_US, delay);
+            STATS[DELAY_MOST_US].fetch_max(delay, Relaxed);
+            if delay > LATE_US {
+                add(LATE, 1);
+            }
+            let began = Instant::now();
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+                // Mirror the title-thread FFI boundary where unwinding is impossible.
+                tracing::error!(
+                    "submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting"
+                );
+                std::process::abort();
+            }
+            add(RUN_US, began.elapsed().as_micros() as u64);
         }
-        let began = Instant::now();
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
-            // Mirror the title-thread FFI boundary where unwinding is impossible.
-            tracing::error!(
-                "submit ahead (LARP_SUBMIT_AHEAD): a queued title call panicked on larp-submit-ahead; aborting"
-            );
-            std::process::abort();
-        }
-        add(RUN_US, began.elapsed().as_micros() as u64);
         line = lock();
-        let wake_drains = line.finish();
+        let mut wake_drains = false;
+        for _ in 0..taken {
+            wake_drains |= line.finish();
+        }
         DONE.store(line.done, SeqCst);
         if wake_drains {
             RAN.notify_all();
@@ -380,7 +419,8 @@ pub(crate) fn line(frames: f64) {
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting",
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.1} queue calls \
+         taken behind another (LARP_WDDM_BATCH)",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -400,13 +440,61 @@ pub(crate) fn line(frames: f64) {
         s[DELAY_MOST_US] as f64 / 1e3,
         s[LATE],
         s[QUEUED_MOST],
+        per(s[GROUPED]),
     );
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Drain, Line, Work, default_on, opted_out, push, wait_all};
+    use super::{CALL_GROUP_MOST, Drain, Line, Work, default_on, opted_out, push, take_group, wait_all};
+    use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
+
+    /// Calls (even numbers here) group behind a call up to the limit; a
+    /// submission (odd) is taken alone and stops a group; off, one at a time.
+    #[test]
+    fn queue_calls_group_but_submissions_stay_alone() {
+        let is_call = |n: &u32| n % 2 == 0;
+        let mut queue: VecDeque<u32> = [0, 2, 4, 5, 6, 8, 7, 9].into_iter().collect();
+        let mut group = Vec::new();
+        take_group(&mut queue, true, is_call, &mut group);
+        assert_eq!(group, [0, 2, 4]);
+        group.clear();
+        take_group(&mut queue, true, is_call, &mut group);
+        assert_eq!(group, [5], "a submission is never grouped");
+        group.clear();
+        take_group(&mut queue, true, is_call, &mut group);
+        assert_eq!(group, [6, 8]);
+        group.clear();
+        take_group(&mut queue, true, is_call, &mut group);
+        assert_eq!(group, [7]);
+        group.clear();
+        take_group(&mut queue, false, is_call, &mut group);
+        assert_eq!(group, [9]);
+        group.clear();
+        take_group(&mut queue, true, is_call, &mut group);
+        assert!(group.is_empty());
+
+        let mut calls: VecDeque<u32> = (0..2 * CALL_GROUP_MOST as u32).map(|n| n * 2).collect();
+        take_group(&mut calls, true, is_call, &mut group);
+        assert_eq!(group.len(), CALL_GROUP_MOST);
+        group.clear();
+        take_group(&mut calls, false, is_call, &mut group);
+        assert_eq!(group.len(), 1);
+    }
+
+    /// Finishing a group counts each call, and wakes a drain whose target
+    /// lies inside it.
+    #[test]
+    fn a_finished_group_wakes_drains_inside_it() {
+        let mut line = Line::new();
+        line.pushed = 5;
+        line.register_drain(2);
+        let woke = (0..3).fold(false, |woke, _| line.finish() | woke);
+        assert!(woke);
+        assert_eq!(line.done, 3);
+        assert_eq!(line.next_drain, None);
+    }
 
     #[test]
     fn opt_out_parsing_accepts_expected_values() {
