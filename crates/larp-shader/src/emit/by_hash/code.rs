@@ -43,7 +43,233 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0xBF8E_FFFF, // +0x84 s_sleep 0xffff
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
+
+// CS_ShadowRenderTiledCascades{Alpha,}CB. Each 8x16 group starts two
+// full 64-lane waves. No earlier instruction narrows EXEC, so ff1(EXEC)
+// at 0x58 is zero and mbcnt(-1) is the lane number. The compare at 0x70
+// always elects just lane zero and the branch at 0x74 never fires.
+const CASCADE_ELECT: &[u32] = &[0xBEFE_0481]; // s_mov_b64 exec, 1
+
+// Keep the masked tile load at 0xc0. Read its one lane explicitly and
+// unpack straight to the destinations of the three readfirstlanes after
+// the EXEC restore at 0xfc. Keep the masked write to v4. v6 and v5 are
+// overwritten at 0x11c and 0x12c before any other use.
+const CASCADE_TILE: &[u32] = &[
+    0xD760_0007, 0x0001_0104, // v_readlane_b32 s7, v4, 0
+    0x93D6_FF07, 0x0008_0000, // s_bfe_u32 s86, s7, 0, 8
+    0x93D7_FF07, 0x0008_0008, // s_bfe_u32 s87, s7, 8, 8
+    0x93D4_FF07, 0x0010_0010, // s_bfe_u32 s84, s7, 16, 16
+    0x8F57_8457, // s_lshl_b32 s87, s87, 4
+    0x8F56_8456, // s_lshl_b32 s86, s86, 4
+    0x7E08_0254, // v_mov_b32 v4, s84
+];
+const CASCADE_SHIFT: &[u32] = &[0xBF80_0000, 0xBF80_0000, 0x340C_0081]; // v6 = v0 << 1
+
+// CS_ApplyCombinedDeferred. Both fallback loops address the same nine
+// float2s at 0x17a8 (0x6cc + 0x10dc and 0x121c + 0x58c). The base index
+// starts at zero, advances by three and exits above eight or earlier.
+// For each column below, select the exact result of doubling the table
+// entry (+0, +/-0.5) before the original coordinate FMAs:
+//
+//     base       tap 0       tap 1       tap 2
+//       0       (-1, 1)     ( 1, 1)     ( 1,-1)
+//       3       (-1,-1)     (-1, 0)     ( 0, 1)
+//       6       ( 1, 0)     ( 0,-1)     ( 0, 0)
+//
+// Reuse the table pointer s6:s7 as base index and temporary. Each tap
+// retains its s0:3 sampler setup. SCC dies at the following mask update,
+// and the tap-2 index in s72 / s64 still feeds the original increment.
+const DEFERRED_FIRST: &[u32] = &[
+    0xB000_0092, 0xBE81_03FF, 0x00C0_0000, 0xBE82_0BA8, 0xBE83_0380,
+    0xBF06_8606, // s_cmp_eq_u32 s6, 6
+    0x8507_F3F2, // s7 = 6 == base ? 1.0 : -1.0
+    0x7E22_0207, // v17 = s7
+    0x8507_F380, // s7 = 6 == base ? 0 : -1.0
+    0xBF06_8006, // s_cmp_eq_u32 s6, 0
+    0x8507_07F2, // s7 = 0 == base ? 1.0 : s7
+    0x7E24_0207, // v18 = s7
+];
+const DEFERRED_SECOND: &[u32] = &[
+    0xB000_0092, 0xBE81_03FF, 0x00C0_0000, 0xBE82_0BA8, 0xBE83_0380,
+    0xBF06_8306, // s_cmp_eq_u32 s6, 3
+    0x8507_80F3, // s7 = 3 == base ? -1.0 : 0
+    0xBF06_8006, // s_cmp_eq_u32 s6, 0
+    0x8507_07F2, // s7 = 0 == base ? 1.0 : s7
+    0x7E22_0207, // v17 = s7
+    0x8507_F3F2, // s7 = 0 == base ? 1.0 : -1.0
+    0xBF06_8306, // s_cmp_eq_u32 s6, 3
+    0x8507_0780, // s7 = 3 == base ? 0 : s7
+    0x7E24_0207, // v18 = s7
+];
+const DEFERRED_THIRD: &[u32] = &[
+    0xBE81_03FF, 0x00C0_0000, 0xBE82_0BA8, 0xBE83_0380, // s0 set before the second index add
+    0xBF06_8006, // s_cmp_eq_u32 s6, 0
+    0x8507_80F2, // s7 = 0 == base ? 1.0 : 0
+    0x7E22_0207, // v17 = s7
+    0x8507_80F3, // s7 = 0 == base ? -1.0 : 0
+    0xBF06_8306, // s_cmp_eq_u32 s6, 3
+    0x8507_07F2, // s7 = 3 == base ? 1.0 : s7
+    0x7E24_0207, // v18 = s7
+];
+
+// The two cascade builds (twice each) and GenerateShadowMasks all
+// map a five-bit material ID to the same flags. These are the original
+// cases in ID order, including 28/29 (tested before 13) and the default.
+const MATERIAL_FLAGS: [u32; 32] = [
+    0, 1, 4, 2, 64, 16, 128, 8,
+    0x1000, 0x200, 0x4000, 0x8000, 0x18000, 5, 0x8001, 0x18001,
+    3, 0x1001, 12, 44, 10, 0x422, 0x622, 0x240,
+    0x8040, 0x8200, 0x21000, 0x21010, 0x40000, 0x2020, 0, 0,
+];
+
+// Transpose the table at compile time. Bit i of each literal is the
+// corresponding flag of material i. Extract it with v_bfe_u32 and
+// append it with v_lshl_or_b32, skipping the two empty columns (11, 8).
+// The first bit goes straight to dst. No memory or wave operations.
+const fn material_flags(id: u32, dst: u32, tmp: u32) -> [u32; 83] {
+    let mut words = [0; 3 + 16 * 5];
+    let mut at = 0;
+    let mut prev = 18;
+    let mut bit = 19;
+    while bit > 0 {
+        bit -= 1;
+        let mut column = 0;
+        let mut i = 0;
+        while i < MATERIAL_FLAGS.len() {
+            column |= ((MATERIAL_FLAGS[i] >> bit) & 1) << i;
+            i += 1;
+        }
+        if column == 0 {
+            continue;
+        }
+        words[at] = 0xD548_0000 | if at == 0 { dst } else { tmp };
+        words[at + 1] = 0x0206_00FF | (id << 9); // lit, v[id], 1
+        words[at + 2] = column;
+        at += 3;
+        if bit != 18 {
+            words[at] = 0xD76F_0000 | dst;
+            words[at + 1] = 0x0401_0100 | (tmp << 18) | ((prev - bit) << 9) | dst;
+            at += 2;
+        }
+        prev = bit;
+    }
+    assert!(at == words.len() && prev == 0);
+    words
+}
+
+// This file is included as a const expression, so run the table tests
+// at compile time in test builds. Check the encoded fields as well as
+// the values: a wrong VGPR or shift also changes a material's flags.
+#[cfg(test)]
+const _: () = {
+    const fn check_flags(id: u32, dst: u32, tmp: u32) {
+        let words = material_flags(id, dst, tmp);
+        let mut i = 0;
+        while i < MATERIAL_FLAGS.len() {
+            let mut flags = 0;
+            let mut at = 0;
+            while at < words.len() {
+                assert!(words[at] == 0xD548_0000 + if at == 0 { dst } else { tmp });
+                assert!(words[at + 1] == 255 + ((256 + id) << 9) + (129 << 18));
+                let bit = (words[at + 2] >> i) & 1;
+                if at == 0 {
+                    flags = bit;
+                    at += 3;
+                } else {
+                    assert!(words[at + 3] == 0xD76F_0000 + dst);
+                    let args = words[at + 4];
+                    assert!(args & 511 == 256 + dst && args >> 18 == 256 + tmp);
+                    flags = (flags << (((args >> 9) & 511) - 128)) | bit;
+                    at += 5;
+                }
+            }
+            assert!(flags == MATERIAL_FLAGS[i]);
+            i += 1;
+        }
+    }
+    check_flags(35, 27, 14);
+    check_flags(44, 26, 9);
+    check_flags(34, 28, 29);
+    check_flags(34, 28, 18);
+
+    // Interpret just the cmp/cselect/mov tails against the nine pairs
+    // at 0x17a8, expressed in half units. Check both components in order.
+    let taps = [DEFERRED_FIRST, DEFERRED_SECOND, DEFERRED_THIRD];
+    let expected = [[-1, 1], [1, 1], [1, -1], [-1, -1], [-1, 0], [0, 1], [1, 0], [0, -1], [0, 0]];
+    let mut i = 0;
+    while i < expected.len() {
+        let words = taps[i % 3];
+        let mut at = if i % 3 == 2 { 4 } else { 5 };
+        let mut scc = false;
+        let mut s7 = 2;
+        let mut component = 0;
+        while at < words.len() {
+            let w = words[at];
+            match w >> 16 {
+                0xBF06 => {
+                    assert!(w & 255 == 6);
+                    scc = (w >> 8) & 255 == 128 + (i / 3 * 3) as u32;
+                }
+                0x8507 => {
+                    s7 = match (if scc { w } else { w >> 8 }) & 255 {
+                        7 => s7, 128 => 0, 242 => 1, 243 => -1, _ => panic!("unexpected tap operand"),
+                    };
+                }
+                _ => {
+                    assert!(w == 0x7E22_0207 + (component << 17));
+                    assert!(s7 == expected[i][component as usize]);
+                    component += 1;
+                }
+            }
+            at += 1;
+        }
+        assert!(component == 2);
+        i += 1;
+    }
+};
+
 &[
+    // CS_GenerateShadowMasks_Checkerboard_NoHair (5cf00dc39042edaf).
+    // v35 = v8 & 31 at 0x29c. Keep the short paths for IDs 0..3. 0x5cc
+    // restores EXEC from s1, then v14 and VCC are overwritten.
+    Code { len: 35712, fnv: 0xb6e6_48d7_6401_6f9a, every_host: false, from: 0x3f8, to: 0x5cc,
+        words: &material_flags(35, 27, 14) },
+
+    // The cascade switches otherwise need a wave vote for each case
+    // across both halves. v44 is masked at 0x350, v34 at 0xb0b8 /
+    // 0x8d48. Each switch rejoins at the restore of EXEC from s[0:1].
+    // Its intermediate EXEC saves are dead, as are VCC and the scratch
+    // VGPR (next written at 0x650 / 0x62c, 0xb2fc / 0x8f94).
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0x41c, to: 0x628,
+        words: &material_flags(44, 26, 9) },
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0xb0ec, to: 0xb2f8,
+        words: &material_flags(34, 28, 29) },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x41c, to: 0x628,
+        words: &material_flags(44, 26, 9) },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x8d84, to: 0x8f90,
+        words: &material_flags(34, 28, 18) },
+
+    // CS_ShadowRenderTiledCascadesAlphaCB (922e1d0ee1e19a85) and
+    // CS_ShadowRenderTiledCascadesCB (be6ce5d849d51127).
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0x70, to: 0x78, words: CASCADE_ELECT },
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0xcc, to: 0xfc, words: CASCADE_TILE },
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: false, from: 0x114, to: 0x124, words: CASCADE_SHIFT },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x70, to: 0x78, words: CASCADE_ELECT },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0xcc, to: 0xfc, words: CASCADE_TILE },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: false, from: 0x114, to: 0x124, words: CASCADE_SHIFT },
+
+    // CS_ApplyCombinedDeferred (577248728544d74b). Drop the PC-relative
+    // pointer setup. Copy the loop index at each back-edge target.
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x6c8, to: 0x6d8, words: &[] },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x6f0, to: 0x6f4, words: &[0xBE86_034A] },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x6f4, to: 0x734, words: DEFERRED_FIRST },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x7d4, to: 0x818, words: DEFERRED_SECOND },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x8c8, to: 0x908, words: DEFERRED_THIRD },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x1218, to: 0x1228, words: &[] },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x1240, to: 0x1244, words: &[0xBE86_0342] },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x1244, to: 0x1284, words: DEFERRED_FIRST },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x1324, to: 0x1368, words: DEFERRED_SECOND },
+    Code { len: 6272, fnv: 0x548e_8f85_db5f_8d19, every_host: false, from: 0x1418, to: 0x1458, words: DEFERRED_THIRD },
     // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr/larp-nerr
     // f73e22b, via aqu1nex (VODKA #533). Full resolution dispatches
     // four groups per tile. Half resolution still doubles coordinates.
