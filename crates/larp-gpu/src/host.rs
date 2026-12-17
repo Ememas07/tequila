@@ -4326,13 +4326,27 @@ fn record_plane_pass(
 /// write it: textures of one size in one format family, which the host
 /// copies as they are; or, for the twin of a stencil plane, that plane
 /// alone and whole, through the twin's buffer.
+///
+/// `carry`: transitions due before the copy's first command (the twin's
+/// move, `LARP_TWIN_BATCH_BARRIERS`), recorded with the buffer's first
+/// transition in one call, or alone ahead of a copy with none; emptied on
+/// every path. With `batch` the buffer's move back to the common state
+/// behind the copy is left in it for the caller ([`HostList::record_carried`]).
 fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
     sub: [u32; 6],
     colour: bool,
+    batch: bool,
+    carry: &mut Vec<D3D12_RESOURCE_BARRIER>,
 ) -> bool {
+    // The carried transitions, alone, where no barrier of the copy's own
+    // goes first. (Its callers made the list's pending barriers recorded.)
+    let lead_alone = |carry: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+        // SAFETY: an open list; transitions of live resources.
+        TWIN_BATCHED.fetch_add(drain_carried(carry, |b| unsafe { list.ResourceBarrier(b) }) as u64, Ordering::Relaxed);
+    };
     let whole = sub == crate::barriers::WHOLE;
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
@@ -4360,6 +4374,7 @@ fn record_twin_copy(
         },
     };
     let Some(through) = &twin.through else {
+        lead_alone(carry);
         // SAFETY: an open list and two live textures of one shape.
         unsafe {
             if whole {
@@ -4382,7 +4397,10 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let Some(host) = host() else { return false };
+    let Some(host) = host() else {
+        lead_alone(carry);
+        return false;
+    };
     // SAFETY: a live texture.
     let of = unsafe { depth.GetDesc() };
     let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
@@ -4407,7 +4425,10 @@ fn record_twin_copy(
             None,
         );
     }
-    let Some(range) = plane_range(sub, [mips, slices, 2]) else { return false };
+    let Some(range) = plane_range(sub, [mips, slices, 2]) else {
+        lead_alone(carry);
+        return false;
+    };
     let selected = |i: usize| {
         let mip = i as u32 % mips;
         let slice = i as u32 / mips;
@@ -4428,26 +4449,80 @@ fn record_twin_copy(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    // SAFETY: an open list and live resources; the buffer was made as big
-    // as these footprints, and rests in the common state between copies.
-    unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
-        for (i, row) in rows.iter().enumerate() {
-            if selected(i) {
-                let index = first_from + i as u32;
-                list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+    // SAFETY (each closure): an open list and live resources; the buffer
+    // was made as big as these footprints, and rests in the common state
+    // between copies.
+    let saved = through_sequence(
+        carry,
+        batch,
+        [transition(through, common, dest), transition(through, dest, source), transition(through, source, common)],
+        |barriers| unsafe { list.ResourceBarrier(barriers) },
+        || {
+            for (i, row) in rows.iter().enumerate() {
+                if selected(i) {
+                    let index = first_from + i as u32;
+                    unsafe { list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None) };
+                }
             }
-        }
-        list.ResourceBarrier(&[transition(through, dest, source)]);
-        for (i, row) in rows.iter().enumerate() {
-            if selected(i) {
-                let index = first_to + i as u32;
-                list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+        },
+        || {
+            for (i, row) in rows.iter().enumerate() {
+                if selected(i) {
+                    let index = first_to + i as u32;
+                    unsafe { list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None) };
+                }
             }
-        }
-        list.ResourceBarrier(&[transition(through, source, common)]);
-    }
+        },
+    );
+    TWIN_BATCHED.fetch_add(saved as u64, Ordering::Relaxed);
     true
+}
+
+/// The commands of a copy through a stencil plane's buffer
+/// ([`record_twin_copy`]), in order: the buffer's transitions `[to_dest,
+/// to_source, to_common]` (`barriers`: one `ResourceBarrier` call), the
+/// copy into the buffer (`copy_out`) and out of it (`copy_in`). What
+/// `carry` holds (due before the first copy) is recorded in one call with
+/// `to_dest`; with `batch` (`LARP_TWIN_BATCH_BARRIERS`) `to_common` is left
+/// in `carry` for the caller, to be recorded with what is due behind the
+/// copy, else recorded at once. Without `batch` `carry` is empty here
+/// ([`HostList::own_use_carried`]): one call per transition, as before.
+/// The calls left out against one each: what `carry` held.
+fn through_sequence<B>(
+    carry: &mut Vec<B>,
+    batch: bool,
+    [to_dest, to_source, to_common]: [B; 3],
+    mut barriers: impl FnMut(&[B]),
+    copy_out: impl FnOnce(),
+    copy_in: impl FnOnce(),
+) -> usize {
+    let saved = carry.len();
+    carry.push(to_dest);
+    barriers(carry);
+    carry.clear();
+    copy_out();
+    barriers(std::slice::from_ref(&to_source));
+    copy_in();
+    if batch {
+        carry.push(to_common);
+    } else {
+        barriers(std::slice::from_ref(&to_common));
+    }
+    saved
+}
+
+/// Records what `carry` holds with `record` in one call (none for nothing)
+/// and empties it: [`HostList::record_carried`], [`record_twin_copy`]'s
+/// carried transitions ahead of a copy with no barrier of its own. The
+/// calls this left out against one each.
+fn drain_carried<B>(carry: &mut Vec<B>, record: impl FnOnce(&[B])) -> usize {
+    if carry.is_empty() {
+        return 0;
+    }
+    record(carry);
+    let saved = carry.len() - 1;
+    carry.clear();
+    saved
 }
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
@@ -15161,6 +15236,22 @@ impl HostList {
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
         self.flush_pending_barriers();
+        self.advance_gpu_work(preserves_twin);
+    }
+
+    /// A title barrier call this list's barrier batches do not hold (one
+    /// that names a depth texture with a twin, `crate::barriers`
+    /// `title_groups`) was queued with the list's pending barriers
+    /// (`LARP_TWIN_COALESCE`): as [`HostList::note_gpu_barrier_work`], the
+    /// list is kept from being folded into a barrier prelude (which would
+    /// leave the call out), without recording the pending batch now. It is
+    /// recorded, as every pending batch, before the list's next command.
+    pub(crate) fn note_queued_barrier_work(&self) {
+        self.advance_gpu_work(|| true);
+    }
+
+    #[inline(always)]
+    fn advance_gpu_work(&self, preserves_twin: impl FnOnce() -> bool) {
         let work = self.gpu_work.load(Ordering::Relaxed);
         let next = work_after_command(work, preserves_twin);
         if next != work {
@@ -15424,7 +15515,19 @@ impl HostList {
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
     fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let Some(rest) = copy.rest() else { return };
+        let Some(barrier) = self.own_transition(copy, wanted) else { return };
+        self.note_gpu_barrier_work();
+        // SAFETY: an open list and a live texture.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+    }
+
+    /// [`HostList::own_use`] without the recording: the list's note of the
+    /// texture's state moves as there, and the transition that move needs
+    /// (none where the state holds) is handed back for the caller to record
+    /// before the use, alone or in one `ResourceBarrier` call with others
+    /// ([`HostList::record_carried`], `LARP_TWIN_BATCH_BARRIERS`).
+    fn own_transition(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> Option<D3D12_RESOURCE_BARRIER> {
+        let rest = copy.rest()?;
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
@@ -15433,7 +15536,7 @@ impl HostList {
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
-                _ if from == to => return,
+                _ if from == to => return None,
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => away.push((copy.clone(), to)),
@@ -15449,12 +15552,44 @@ impl HostList {
             (from, to)
         };
         if from == to {
+            return None;
+        }
+        Some(transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32)))
+    }
+
+    /// The move of texture of the layer's own `copy` for a use that needs
+    /// `wanted` ([`HostList::own_use`]): with `LARP_TWIN_BATCH_BARRIERS`
+    /// added to `carry`, the transitions a twin's copy and its plane's pass
+    /// record in one call later ([`HostList::record_carried`]); else
+    /// recorded at once, as before.
+    fn own_use_carried(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        batch: bool,
+        carry: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    ) {
+        if batch {
+            carry.extend(self.own_transition(copy, wanted));
+        } else {
+            self.own_use(copy, wanted);
+        }
+    }
+
+    /// Records the transitions `carry` holds ([`HostList::own_use_carried`],
+    /// [`record_twin_copy`]'s last) in one `ResourceBarrier` call, and
+    /// empties it. Each names another resource and each is due before the
+    /// next command of the list: in one call they order the same work
+    /// before and after them as one call each did.
+    fn record_carried(&self, carry: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        if carry.is_empty() {
             return;
         }
-        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         self.note_gpu_barrier_work();
-        // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        // SAFETY: an open list; transitions of live textures and buffers
+        // (the twin's, held by the list, `HostList::holds_twin`).
+        let saved = drain_carried(carry, |b| unsafe { self.list.ResourceBarrier(b) });
+        TWIN_BATCHED.fetch_add(saved as u64, Ordering::Relaxed);
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -15498,12 +15633,20 @@ impl HostList {
     /// (`crate::barriers`); the twin from its resting state and back.
     /// False if the pair already matches, or for ranges of a texture with
     /// a stencil plane (whose planes are copied whole).
+    ///
+    /// With `LARP_TWIN_BATCH_BARRIERS` the transitions due behind the copy
+    /// (the twin back to its resting state, the buffer a stencil plane is
+    /// copied through back to the common state) are left in `carry`, which
+    /// the caller records before its next command ([`HostList::record_carried`]),
+    /// in one call with any of its own; the twin's move ahead of the copy
+    /// goes in one call with the buffer's.
     fn twin_copy(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
         colour: bool,
+        carry: &mut Vec<D3D12_RESOURCE_BARRIER>,
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
@@ -15559,14 +15702,15 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+        let batch = twin_batch_barriers();
+        self.own_use_carried(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE }, batch, carry);
         let sub = if requested == sub && sync.is_some_and(|range| range.is_whole(depth.shape())) {
             crate::barriers::WHOLE
         } else {
             requested
         };
-        let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        let copied = record_twin_copy(&self.list, depth, twin, sub, colour, batch, carry);
+        self.own_use_carried(&twin.colour, UNORDERED_ACCESS, batch, carry);
         // Stencil alone cannot prove a pair with a separate depth plane,
         // except behind the copy into the twins (`LARP_TWIN_SKIP_CLEAN`).
         if copied && twin_proves_after_copy(twin.plane.is_some(), colour, twin_skip_clean())
@@ -15598,10 +15742,12 @@ impl HostList {
             TWIN_GATED[0].fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if self.twin_copy(depth, twin, sub, true) {
+        let mut carry = Vec::new();
+        if self.twin_copy(depth, twin, sub, true, &mut carry) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
+        self.record_carried(&mut carry);
     }
 
     /// For [`HostList::twin_out`] when only the depth plane's twin was ever
@@ -15652,6 +15798,27 @@ impl HostList {
         sub: [u32; 6],
         keep_written: bool,
     ) -> bool {
+        // What the copy left due (`LARP_TWIN_BATCH_BARRIERS`) and the pass
+        // did not take: recorded before anything else of the list's.
+        let mut carry = Vec::new();
+        let left_written = self.twin_out_carried(depth, twin, sub, keep_written, &mut carry);
+        self.record_carried(&mut carry);
+        left_written
+    }
+
+    /// [`HostList::twin_out`], the transitions due behind the stencil
+    /// plane's copy in `carry` ([`HostList::twin_copy`]): with
+    /// `LARP_TWIN_BATCH_BARRIERS`, the depth plane's twin's move to be read
+    /// by the plane's pass joins them, one `ResourceBarrier` call ahead of
+    /// the pass where there were two (and one more ahead of the copy).
+    fn twin_out_carried(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+        keep_written: bool,
+        carry: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         // `LARP_TWIN_ASKED_GATE`: a twin no unordered view was ever made of
@@ -15666,7 +15833,7 @@ impl HostList {
         }
         let copied = run_colour;
         if copied {
-            if !self.twin_copy(depth, twin, sub, false) {
+            if !self.twin_copy(depth, twin, sub, false, carry) {
                 return false;
             }
             #[cfg(feature = "diagnostics")]
@@ -15698,6 +15865,14 @@ impl HostList {
                 self.keep(&samplers.0);
             }
         }
+        // The plane's twin is no command's between here and the pass: its
+        // move may stand ahead of the query's end and the depth texture's
+        // barrier, in one call with what the copy left due.
+        let batch = twin_batch_barriers();
+        if batch {
+            carry.extend(self.own_transition(plane, PIXEL_SHADER_RESOURCE));
+            self.record_carried(carry);
+        }
         let mut drawn = false;
         crate::query::outside(self, || {
             let [mut write, mut back] = crate::barriers::depth_written(depth);
@@ -15706,7 +15881,9 @@ impl HostList {
                 back.sub = range;
             }
             crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
+            if !batch {
+                self.own_use(plane, PIXEL_SHADER_RESOURCE);
+            }
             drawn = record_plane_pass(range, &self.list, &depth.texture, &plane.texture, heaps.as_ref());
             self.own_use(plane, UNORDERED_ACCESS);
             if !plane_pass_stays_written(keep_written, drawn, sub) {
@@ -18695,7 +18872,7 @@ impl Meter {
                  plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}; pairs with a plane pass \
                  proved behind the copy into their twins (LARP_TWIN_SKIP_CLEAN), so far: {}; twin copies left out as \
                  no unordered view of the twin was made (LARP_TWIN_ASKED_GATE), so far: {} in, {} out; plane passes \
-                 drawn from the title's view heap (LARP_PLANE_MAIN_HEAP), so far: {}, from their own: {}",
+                 drawn from the title's view heap (LARP_PLANE_MAIN_HEAP), so far: {}, from their own: {};                  barrier calls left out by batching twin transitions (LARP_TWIN_BATCH_BARRIERS), so far: {}; title                  barrier calls naming a twin queued with the pending batch (LARP_TWIN_COALESCE), so far: {}",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
@@ -18707,6 +18884,8 @@ impl Meter {
                 TWIN_GATED[1].load(Ordering::Relaxed),
                 PLANE_PASS_HEAPS[0].load(Ordering::Relaxed),
                 PLANE_PASS_HEAPS[1].load(Ordering::Relaxed),
+                TWIN_BATCHED.load(Ordering::Relaxed),
+                crate::barriers::TWIN_CALLS_QUEUED.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
@@ -21180,6 +21359,41 @@ fn twin_skip_clean() -> bool {
 /// behind the copy of the stencil plane into its twin.
 static TWIN_SKIP_CLEAN_PROVED: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_TWIN_BATCH_BARRIERS` (default on; `0`/`off`/`false`/`no` turns it
+/// off): the legacy transitions around a copy between a depth texture and
+/// its twins, and ahead of the pass that draws a depth plane's twin into
+/// the plane, are recorded in as few `ResourceBarrier` calls as their
+/// order allows ([`HostList::record_carried`]), where each was a call of
+/// its own. Under vkd3d-proton each call is a pipeline barrier of its own
+/// (`d3d12_command_list_ResourceBarrier` ends its batch at the call's end),
+/// and on the card each may wait for the work ahead of it to drain and
+/// flush caches again.
+///
+/// What joins (one call each, in order):
+/// - the twin's move to the copy's state, and the stencil plane's buffer's
+///   move to COPY_DEST: both ahead of the first copy;
+/// - the buffer's move back to COMMON, the twin's back to UNORDERED_ACCESS,
+///   and, ahead of a plane pass, the depth plane's twin's move to
+///   PIXEL_SHADER_RESOURCE: all behind the last copy and ahead of the
+///   next command (the query's end and the depth texture's barrier ahead
+///   of the pass touch none of the three).
+///
+/// Every transition is the one recorded before, of the same resource and
+/// states, and none is moved across a command that uses its resource: each
+/// orders the same work before and after it. Off: one call each, as before.
+fn twin_batch_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::barriers::runtime_switch_on(std::env::var("LARP_TWIN_BATCH_BARRIERS").ok().as_deref());
+        tracing::info!(on, "host: depth twin transitions batched into fewer barrier calls (LARP_TWIN_BATCH_BARRIERS)");
+        on
+    })
+}
+
+/// [`twin_batch_barriers`], since the start: `ResourceBarrier` calls left
+/// out by recording a twin's transitions together.
+static TWIN_BATCHED: AtomicU64 = AtomicU64::new(0);
+
 /// `LARP_PLANE_RANGES` (default on): a range of a depth texture with a
 /// stencil plane is copied to and from its twins (and its plane's pass
 /// drawn) range by range, not only whole.
@@ -23172,6 +23386,91 @@ mod wave6f_tests {
         assert_eq!(twin_out_targets(true, (false, true)), (false, true));
         assert_eq!(twin_out_targets(true, (true, true)), (true, true));
         assert_eq!(twin_out_targets(false, (false, false)), (true, true));
+    }
+
+    /// The commands [`through_sequence`] records, in order: a barrier call
+    /// as the transitions it holds, a copy as its name.
+    fn through_commands(carry: &mut Vec<&'static str>, batch: bool) -> (Vec<String>, usize) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let saved = through_sequence(
+            carry,
+            batch,
+            ["buffer->dest", "buffer->source", "buffer->common"],
+            |b| log.borrow_mut().push(format!("barrier[{}]", b.join(","))),
+            || log.borrow_mut().push("copy out".to_owned()),
+            || log.borrow_mut().push("copy in".to_owned()),
+        );
+        (log.into_inner(), saved)
+    }
+
+    #[test]
+    fn twin_barriers_unbatched_are_one_call_each_as_before() {
+        // Off (`LARP_TWIN_BATCH_BARRIERS=0`): the twin's own moves are
+        // recorded by `own_use` around the copy, `carry` stays empty.
+        let mut carry = Vec::new();
+        let (log, saved) = through_commands(&mut carry, false);
+        assert_eq!(
+            log,
+            ["barrier[buffer->dest]", "copy out", "barrier[buffer->source]", "copy in", "barrier[buffer->common]"]
+        );
+        assert_eq!(saved, 0);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn twin_barriers_batched_join_ahead_of_and_behind_the_copy() {
+        // The twin's move to the copy's state rides with the buffer's
+        // first; the buffer's move back is left for the caller.
+        let mut carry = vec!["twin->copy"];
+        let (log, saved) = through_commands(&mut carry, true);
+        assert_eq!(log, ["barrier[twin->copy,buffer->dest]", "copy out", "barrier[buffer->source]", "copy in"]);
+        assert_eq!(saved, 1);
+        assert_eq!(carry, ["buffer->common"]);
+        // twin_copy adds the twin's way back, twin_out the plane's move to
+        // be read by its pass: one call where there were three.
+        carry.push("twin->unordered");
+        carry.push("plane->read");
+        let mut calls = Vec::new();
+        assert_eq!(drain_carried(&mut carry, |b| calls.push(b.to_vec())), 2);
+        assert_eq!(calls, [vec!["buffer->common", "twin->unordered", "plane->read"]]);
+        assert!(carry.is_empty());
+    }
+
+    #[test]
+    fn twin_barriers_keep_every_transition_once_and_none_across_its_copy() {
+        for batch in [false, true] {
+            let mut carry = if batch { vec!["twin->copy"] } else { Vec::new() };
+            let (mut log, _) = through_commands(&mut carry, batch);
+            let mut rest = Vec::new();
+            drain_carried(&mut carry, |b| rest.extend_from_slice(b));
+            if !rest.is_empty() {
+                log.push(format!("barrier[{}]", rest.join(",")));
+            }
+            let at = |what: &str| log.iter().position(|c| c.contains(what)).unwrap();
+            for t in ["buffer->dest", "buffer->source", "buffer->common"] {
+                assert_eq!(log.iter().filter(|c| c.contains(t)).count(), 1, "{batch} {t}");
+            }
+            // Each copy finds its buffer in the state it needs, and the
+            // buffer's last move comes behind the copy that reads it.
+            assert!(at("buffer->dest") < at("copy out"));
+            assert!(at("copy out") < at("buffer->source") && at("buffer->source") < at("copy in"));
+            assert!(at("copy in") < at("buffer->common"));
+            if batch {
+                assert!(at("twin->copy") < at("copy out"));
+            }
+        }
+    }
+
+    #[test]
+    fn carried_transitions_record_nothing_when_empty() {
+        let mut carry: Vec<u8> = Vec::new();
+        let mut calls = 0;
+        assert_eq!(drain_carried(&mut carry, |_| calls += 1), 0);
+        assert_eq!(calls, 0, "no call for nothing");
+        carry.push(7);
+        assert_eq!(drain_carried(&mut carry, |b| { calls += 1; assert_eq!(b, [7]) }), 0, "one alone saves nothing");
+        assert_eq!(calls, 1);
+        assert!(carry.is_empty());
     }
 
     #[test]
