@@ -2688,7 +2688,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !read.twin_steps.is_empty() && crate::perf_flags::store_provenance() {
             with_ledger(list, |l| l.twins.step(&read.twin_steps, &mut read.twin_skip));
         }
-        if !read.twins.is_empty() {
+        // `LARP_TWIN_COALESCE`: the call joins the list's pending barriers
+        // as a call without twins does ([`twin_call_queues`]).
+        let queues = twin_call_queues(
+            !read.twins.is_empty(),
+            zero.is_empty(),
+            twin_coalesce(),
+            coalesce_list_barriers(),
+        );
+        if !read.twins.is_empty() && !twin_call_skips_flush(queues, read.twins.iter().any(|t| !t.0)) {
             list.flush_pending_barriers();
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
@@ -2724,6 +2732,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::passes::by(stats::SITE_TITLE);
             if read.twins.is_empty() && zero.is_empty() {
                 list.note_barriers(&read.kept, &read.textures);
+            } else if queues {
+                // Kept from folding into a barrier prelude; the pending
+                // batch stays open for this call to join.
+                list.note_queued_barrier_work();
+                TWIN_CALLS_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 // Copies of zeros are native work: flush earlier batches
                 // and keep this list from folding into a barrier prelude.
@@ -2732,7 +2745,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.bump_indirect_epoch();
             // (Without the zeros, as the call stands.)
             if zero.is_empty() || !zero_discarded(list, read, zero) {
-                if read.twins.is_empty() && coalesce_list_barriers() {
+                if (read.twins.is_empty() || queues) && coalesce_list_barriers() {
                     list.queue_barriers(&read.kept, &read.textures);
                 } else {
                     record(&list.list7, &read.kept, &read.textures);
@@ -2761,6 +2774,61 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         zero.clear();
         read.orders_indirect
     }))
+}
+
+/// `LARP_TWIN_COALESCE` (default on; `0`/`off`/`false`/`no` turns it off,
+/// and it needs `LARP_COALESCE_LIST_BARRIERS`): a title barrier call that
+/// names a depth texture with a twin is queued with the list's pending
+/// barriers ([`HostList::queue_barriers`]) as a call without one is, where
+/// it was recorded as a `Barrier` call of its own behind the pending batch,
+/// itself recorded as another:
+/// - a call with copies into twins only (the texture entering
+///   UNORDERED_ACCESS) joins the batch the calls before it left pending:
+///   nothing of the layer's is recorded ahead of its entries (the copies
+///   follow them), so the earlier batch is not recorded first;
+/// - any such call stays pending behind the copies out of the twins and
+///   the plane passes recorded ahead of it, for the calls that follow it
+///   with no command between to join.
+///
+/// A pending batch is recorded before the list's next command of any kind
+/// (`HostList::note_gpu_commands`, which every copy into a twin goes
+/// through first), timestamp or close, and joins a call only where
+/// [`Batch::try_merge`] finds no hazard between them; the call's entries
+/// are those it was recorded with, in the same place among the list's
+/// commands. Not with zeros given to discarded textures (native copies
+/// between the call's entries).
+///
+/// [`HostList::queue_barriers`]: crate::host::HostList::queue_barriers
+fn twin_coalesce() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = runtime_switch_on(std::env::var("LARP_TWIN_COALESCE").ok().as_deref());
+        tracing::info!(on, "barriers: title barrier calls naming depth twins join the pending batch (LARP_TWIN_COALESCE)");
+        on
+    })
+}
+
+/// [`twin_coalesce`], since the start: title calls naming a depth texture
+/// with a twin queued with the list's pending barriers.
+pub(crate) static TWIN_CALLS_QUEUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a title barrier call is queued with the list's pending barriers
+/// under [`twin_coalesce`]: one that names a depth texture with a twin
+/// (`twins`), gives no zeros (`no_zeros`), with the switch (`enabled`) and
+/// the list's coalescing (`coalesce`) on. A call without twins is queued by
+/// the rule it always had, not this one.
+fn twin_call_queues(twins: bool, no_zeros: bool, enabled: bool, coalesce: bool) -> bool {
+    twins && no_zeros && enabled && coalesce
+}
+
+/// Whether a queued twin call (`queues`, [`twin_call_queues`]) leaves the
+/// list's pending batch unrecorded ahead of its own entries: only with no
+/// copy out of a twin (`any_out`), the one thing of the layer's recorded
+/// ahead of the entries, which must find the earlier batch recorded (it
+/// may hold the barrier that left the depth texture where the copy writes
+/// it).
+fn twin_call_skips_flush(queues: bool, any_out: bool) -> bool {
+    queues && !any_out
 }
 
 // Store provenance, deep barriers and the twin ledger: Wave 4, adapted
@@ -4693,6 +4761,108 @@ mod tests {
     fn sync_all_is_never_combined_with_other_scopes() {
         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn twin_calls_queue_only_with_both_switches_and_no_zeros() {
+        // (twins, no zeros, LARP_TWIN_COALESCE, LARP_COALESCE_LIST_BARRIERS)
+        assert!(twin_call_queues(true, true, true, true));
+        assert!(!twin_call_queues(false, true, true, true), "a call without twins keeps its own rule");
+        assert!(!twin_call_queues(true, false, true, true), "zeros are native copies between entries");
+        assert!(!twin_call_queues(true, true, false, true), "off: recorded at once, as before");
+        assert!(!twin_call_queues(true, true, true, false), "no list coalescing: nothing is queued");
+        for bits in 0u8..16 {
+            let [a, b, c, d] = [0, 1, 2, 3].map(|i| bits & (1 << i) != 0);
+            assert_eq!(twin_call_queues(a, b, c, d), a && b && c && d, "{bits:04b}");
+        }
+    }
+
+    #[test]
+    fn only_a_queued_call_without_copies_out_keeps_the_earlier_batch_open() {
+        // Copies into the twins only follow the entries: the earlier batch
+        // may wait to be joined.
+        assert!(twin_call_skips_flush(true, false));
+        // A copy out of a twin is recorded ahead of the entries, and may
+        // write where an earlier pending barrier left the texture.
+        assert!(!twin_call_skips_flush(true, true));
+        // Not queued: the earlier batch is recorded first, as before.
+        assert!(!twin_call_skips_flush(false, false));
+        assert!(!twin_call_skips_flush(false, true));
+    }
+
+    /// The textures of a batch as (resource, layouts), in order.
+    fn named(textures: &[Texture]) -> Vec<(usize, [u32; 2])> {
+        textures.iter().map(|t| (t.resource as usize, t.layout)).collect()
+    }
+
+    /// A call into UNORDERED_ACCESS of depth texture `depth` as `title_groups`
+    /// reads it: the texture's entry into the twin's layout and the shaders'
+    /// global ([`twin_barrier_actions`]).
+    fn twin_in_call(depth: usize) -> (Global, Texture) {
+        let entering = Texture {
+            sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            ..whole(depth, [0, 0])
+        };
+        assert_eq!(twin_barrier_actions(entering.layout[0], entering.layout[1], 0), (true, Some(true)));
+        (Global { sync: entering.sync, access: entering.access }, entering)
+    }
+
+    #[test]
+    fn a_queued_twin_call_joins_a_pending_batch_in_order() {
+        let pending_wait = global(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE);
+        let (shaders, depth) = twin_in_call(0x5000);
+        // Earlier pending: a wait alone. The twin call's entries join it:
+        // one call where there were two, the earlier group first.
+        let mut pending = Batch::new(&[pending_wait], &[]);
+        assert!(pending.try_merge_with(&[shaders], &[depth], true));
+        assert_eq!(pending.globals.first(), Some(&pending_wait));
+        assert_eq!(named(&pending.textures), named(&[depth]));
+        // The twin call stays pending: a later call of another texture
+        // with no command between joins behind it.
+        let other = whole(0x6000, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE]);
+        assert!(pending.try_merge_with(&[], &[other], true));
+        assert_eq!(named(&pending.textures), named(&[depth, other]));
+    }
+
+    #[test]
+    fn a_queued_twin_call_never_joins_across_its_own_texture() {
+        let (shaders, depth) = twin_in_call(0x5000);
+        // Pending holds a transition of the same depth texture: the twin
+        // call is recorded apart, behind it (`HostList::queue_barriers`
+        // records the batch, then queues the call).
+        let earlier = whole(0x5000, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE]);
+        let mut pending = Batch::new(&[], &[earlier]);
+        assert!(!pending.try_merge_with(&[shaders], &[depth], true));
+        assert_eq!(named(&pending.textures), named(&[earlier]), "a failed merge leaves the batch intact");
+        // A later call naming the depth texture again (leaving the twin's
+        // layout) after a queued twin call is kept apart the same way.
+        let mut queued = Batch::new(&[shaders], &[depth]);
+        let leaving = Texture { layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE], ..depth };
+        assert!(!queued.try_merge_with(&[], &[leaving], true));
+        // A discard of another texture is an ordering boundary: apart.
+        let discard = Texture { flags: BARRIER_FLAG_DISCARD, ..whole(0x7000, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]) };
+        assert!(!queued.try_merge_with(&[], &[discard], true));
+    }
+
+    #[test]
+    fn a_queued_twin_call_alone_records_as_its_own_call_did() {
+        // Into an empty pending batch the call is the batch: the same
+        // groups in the same order as `record` gave it.
+        let (shaders, depth) = twin_in_call(0x5000);
+        let mut pending = Batch::default();
+        assert!(pending.try_merge_with(&[shaders], &[depth], true));
+        let mut queued = Vec::new();
+        record_ordered(&pending.globals, &pending.textures, pending.prefix, |groups| {
+            queued.extend(groups.iter().map(|g| (g.Type, g.NumBarriers)));
+        });
+        let mut direct = Vec::new();
+        record_ordered(&[shaders], &[depth], 0, |groups| {
+            direct.extend(groups.iter().map(|g| (g.Type, g.NumBarriers)));
+        });
+        assert_eq!(queued, direct);
+        assert_eq!(direct.len(), 2);
     }
 }
 
