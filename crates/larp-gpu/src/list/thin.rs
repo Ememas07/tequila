@@ -2192,6 +2192,68 @@ fn promote_burst(pending: &[Arc<Recording>], queue: &Mutex<ReadyQueue>) -> (Opti
     (first, remaining.min(ready.idle))
 }
 
+/// The places of a submission's pending recordings in their order (the
+/// order [`promote_pending`] left them in), by pointer: looked up for each
+/// entry of [`READY`] by [`claim_ranked`]. A few are looked through; more
+/// are put in a map, made before `READY` is taken.
+enum PendingRanks {
+    Few(smallvec::SmallVec<[usize; PENDING_FEW]>),
+    Many(crate::host::FastMap<usize, usize>),
+}
+
+/// Most pending recordings [`PendingRanks`] looks through without a map.
+const PENDING_FEW: usize = 8;
+
+impl PendingRanks {
+    fn of(pending: &[Arc<Recording>]) -> Self {
+        Self::of_keys(pending.iter().map(|r| Arc::as_ptr(r) as usize), pending.len())
+    }
+
+    fn of_keys(keys: impl Iterator<Item = usize>, len: usize) -> Self {
+        if len <= PENDING_FEW {
+            return Self::Few(keys.collect());
+        }
+        let mut map = crate::host::FastMap::default();
+        map.reserve(len);
+        for (rank, key) in keys.enumerate() {
+            // A recording named twice ranks by its first place.
+            map.entry(key).or_insert(rank);
+        }
+        Self::Many(map)
+    }
+
+    fn rank_of(&self, key: usize) -> Option<usize> {
+        match self {
+            Self::Few(keys) => keys.iter().position(|&k| k == key),
+            Self::Many(map) => map.get(&key).copied(),
+        }
+    }
+
+    fn rank(&self, rec: &Arc<Recording>) -> Option<usize> {
+        self.rank_of(Arc::as_ptr(rec) as usize)
+    }
+}
+
+/// Takes out of `queue`, in one pass, the entry that ranks first (`rank`:
+/// its place among the submitter's pending lists, `None`: not one of them):
+/// the same entry a scan of the queue per pending list in their order finds,
+/// with the queue's lock held for one pass instead of one per list. The
+/// other entries keep their order.
+fn claim_ranked<T>(queue: &mut VecDeque<T>, rank: impl Fn(&T) -> Option<usize>) -> Option<T> {
+    let mut best: Option<(usize, usize)> = None;
+    for (pos, entry) in queue.iter().enumerate() {
+        if let Some(r) = rank(entry)
+            && best.is_none_or(|(b, _)| r < b)
+        {
+            best = Some((r, pos));
+            if r == 0 {
+                break;
+            }
+        }
+    }
+    queue.remove(best?.1)
+}
+
 /// Whether the submitter scans [`READY`] for its pending lists again after
 /// a wait on one of them: after a timeout (a claim can race a worker), or
 /// when any of them may have been put back there. A `required` list never is
@@ -2297,17 +2359,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 break;
             }
             if check_ready {
-                let claimed = {
-                    let mut ready = held(&READY);
-                    let mut found = None;
-                    for rec in &pending {
-                        if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, rec)) {
-                            found = ready.queue.remove(pos);
-                            break;
-                        }
-                    }
-                    found
-                };
+                // The ranks are made before `READY` is taken, and the queue is
+                // looked through once under it ([`claim_ranked`]), not once per
+                // pending list: at 18-25k draws a frame a submission has many
+                // lists pending while every translating thread takes `READY`
+                // at its chunk boundaries.
+                let ranks = PendingRanks::of(&pending);
+                let claimed = claim_ranked(&mut held(&READY).queue, |r| ranks.rank(r));
                 if let Some(rec) = claimed {
                     run_inline(rec);
                     continue;
@@ -5287,5 +5345,52 @@ mod upload_tests {
             assert_eq!(calls, 1);
             assert!(!closed);
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_claim_tests {
+    use super::{PENDING_FEW, PendingRanks, claim_ranked};
+    use std::collections::VecDeque;
+
+    /// What the scan per pending list found: for each in order, its first
+    /// place in the queue.
+    fn per_list(queue: &mut VecDeque<usize>, pending: &[usize]) -> Option<usize> {
+        for p in pending {
+            if let Some(pos) = queue.iter().position(|q| q == p) {
+                return queue.remove(pos);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn one_pass_claim_takes_what_the_scan_per_list_took() {
+        for len in [0, 1, 3, PENDING_FEW, PENDING_FEW + 1, 40] {
+            for seed in 0..64usize {
+                let pending: Vec<usize> = (0..len).map(|i| (i * 7 + seed * 13) % 97 + 1).collect();
+                let mut queue: VecDeque<usize> = (0..30).map(|i| (i * 31 + seed * 5) % 101 + 1).collect();
+                let mut expected = queue.clone();
+                let ranks = PendingRanks::of_keys(pending.iter().copied(), pending.len());
+                assert!(matches!(ranks, PendingRanks::Few(_)) == (len <= PENDING_FEW));
+                let got = claim_ranked(&mut queue, |&q| ranks.rank_of(q));
+                assert_eq!(got, per_list(&mut expected, &pending), "len {len} seed {seed}");
+                assert_eq!(queue, expected, "the rest keep their order");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_list_named_twice_ranks_by_its_first_place() {
+        let pending: Vec<usize> = (1..=PENDING_FEW + 4).chain([3]).collect();
+        let ranks = PendingRanks::of_keys(pending.iter().copied(), pending.len());
+        assert_eq!(ranks.rank_of(3), Some(2));
+        let mut queue: VecDeque<usize> = [50, 9, 3, 2, 60].into_iter().collect();
+        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), Some(2));
+        assert_eq!(queue, [50, 9, 3, 60]);
+        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), Some(3));
+        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), Some(9));
+        assert_eq!(claim_ranked(&mut queue, |&q| ranks.rank_of(q)), None);
+        assert_eq!(queue, [50, 60]);
     }
 }

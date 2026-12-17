@@ -41,13 +41,21 @@
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
 //! Logs a periodic summary line alongside the frame line ([`line`]).
 //!
-//! Coalesced calls (`LARP_WDDM_BATCH`, default on): a run of queue `Signal`
-//! / `Wait` calls queued back to back is taken from the line at once and
-//! finished at once ([`take_group`]), one lock round trip and one drain
-//! broadcast for the run instead of one each, so the title submission
-//! behind them starts sooner. A title submission is never grouped: each
-//! still goes to the host as its own submission, in order, finished (and its
-//! drains woken) as soon as it has run.
+//! Coalesced calls (`LARP_WDDM_BATCH`, default on): the run of calls queued
+//! back to back at the front of the line (queue `Signal` / `Wait` calls and
+//! title submissions alike, at most [`CALL_GROUP_MOST`]) is taken from the
+//! line at once ([`take_group`]) and run back to back, one lock round trip
+//! and one drain broadcast for the run instead of one each, so the
+//! submission behind a call (or behind another submission) goes to the host
+//! queue with no trip through the line's lock between their
+//! `ExecuteCommandLists` (the card's "a submission sent and not begun"
+//! gaps). Each submission still goes to the host as its own submission, in
+//! order: nothing is reordered, merged across a host fence signal, or held
+//! back. A drain registered before the take whose target lies inside the run
+//! is woken as soon as its last call has run ([`finish_early`]); one
+//! registered later waits for everything pushed before it, the whole run
+//! included, as before. Adapted from larp-more-better v0.6.3's
+//! `LARP_WDDM_BATCH` (GPL-3.0-or-later).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -168,6 +176,9 @@ static RAN: Condvar = Condvar::new();
 /// Lock-free mirror of [`Line::pushed`] and [`Line::done`] for [`busy`] (updated under [`LINE`]).
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of [`Line::next_drain`] (0: none; updated under
+/// [`LINE`]): the worker looks at it between the calls of a group.
+static DRAIN_AT: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
@@ -298,6 +309,7 @@ fn wait_all(why: Drain) {
     }
     while line.done < target {
         line.register_drain(target);
+        DRAIN_AT.store(line.next_drain.unwrap_or(0), SeqCst);
         line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
@@ -315,17 +327,22 @@ fn run(work: Work) {
     }
 }
 
-/// The front of the line, and with `coalesce` the queue calls queued right
-/// behind a queue call (at most [`CALL_GROUP_MOST`] in all): they run and
-/// finish together. A title submission is never taken behind another item,
-/// and nothing is taken past one.
-fn take_group<T>(queue: &mut VecDeque<T>, coalesce: bool, is_call: impl Fn(&T) -> bool, group: &mut Vec<T>) {
-    let Some(first) = queue.pop_front() else { return };
-    let calls = coalesce && is_call(&first);
-    group.push(first);
-    while calls && group.len() < CALL_GROUP_MOST && queue.front().is_some_and(&is_call) {
-        group.extend(queue.pop_front());
-    }
+/// The front of the line, and with `coalesce` the calls queued right behind
+/// it, queue calls and title submissions alike (at most
+/// [`CALL_GROUP_MOST`] in all): they run back to back in their order and
+/// finish together, or earlier for a drain ([`finish_early`]).
+fn take_group<T>(queue: &mut VecDeque<T>, coalesce: bool, group: &mut Vec<T>) {
+    let most = if coalesce { CALL_GROUP_MOST } else { 1 };
+    let take = queue.len().min(most);
+    group.extend(queue.drain(..take));
+}
+
+/// Whether the worker, `ran` calls into a group taken when `base` calls were
+/// done, finishes them now: a drain is registered (`drain_at`, 0: none)
+/// whose target they reach, and calls of the group remain (`left`; the
+/// group's end finishes the rest anyway).
+fn finish_early(drain_at: u64, base: u64, ran: u64, left: bool) -> bool {
+    left && drain_at != 0 && drain_at <= base + ran
 }
 
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
@@ -347,12 +364,13 @@ fn worker() {
     let mut group: Vec<(Work, Instant)> = Vec::with_capacity(CALL_GROUP_MOST);
     let mut line = lock();
     loop {
-        take_group(&mut line.queue, coalesce, |(w, _)| matches!(w, Work::Call(_)), &mut group);
+        take_group(&mut line.queue, coalesce, &mut group);
         if group.is_empty() {
             line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
             continue;
         }
         let needs_room = line.blocked_producers != 0;
+        let base = line.done;
         drop(line);
         if needs_room {
             if group.len() > 1 {
@@ -363,7 +381,9 @@ fn worker() {
         }
         let taken = group.len();
         add(GROUPED, taken as u64 - 1);
-        for (work, at) in group.drain(..) {
+        // Calls of the group already finished (for a drain inside it).
+        let mut finished = 0;
+        for (ran, (work, at)) in (1..).zip(group.drain(..)) {
             let delay = at.elapsed().as_micros() as u64;
             add(RUNS, 1);
             add(DELAY_US, delay);
@@ -380,16 +400,41 @@ fn worker() {
                 std::process::abort();
             }
             add(RUN_US, began.elapsed().as_micros() as u64);
+            if finish_early(DRAIN_AT.load(SeqCst), base, ran as u64, ran < taken) {
+                finish(finished..ran);
+                finished = ran;
+            }
         }
+        // The rest under the lock the next take needs anyway.
         line = lock();
         let mut wake_drains = false;
-        for _ in 0..taken {
+        for _ in finished..taken {
             wake_drains |= line.finish();
         }
         DONE.store(line.done, SeqCst);
+        DRAIN_AT.store(line.next_drain.unwrap_or(0), SeqCst);
         if wake_drains {
             RAN.notify_all();
         }
+    }
+}
+
+/// Counts the calls `calls` of the worker's group as done, waking the drains
+/// they reach.
+fn finish(calls: std::ops::Range<usize>) {
+    if calls.is_empty() {
+        return;
+    }
+    let mut line = lock();
+    let mut wake_drains = false;
+    for _ in calls {
+        wake_drains |= line.finish();
+    }
+    DONE.store(line.done, SeqCst);
+    DRAIN_AT.store(line.next_drain.unwrap_or(0), SeqCst);
+    drop(line);
+    if wake_drains {
+        RAN.notify_all();
     }
 }
 
@@ -419,8 +464,8 @@ pub(crate) fn line(frames: f64) {
          and {:.1} signals and waits behind them; on the title's threads {:.3} ms taking the lists, {:.3} ms waiting \
          at present ({:.1}), {:.3} at a fence ({:.1}), {:.3} at queue release ({:.1}), {:.3} elsewhere ({:.1}), \
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
-         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.1} queue calls \
-         taken behind another (LARP_WDDM_BATCH)",
+         enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.1} calls \
+         (signals, waits and title submissions) taken behind another without the line's lock (LARP_WDDM_BATCH)",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -446,41 +491,45 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CALL_GROUP_MOST, Drain, Line, Work, default_on, opted_out, push, take_group, wait_all};
+    use super::{CALL_GROUP_MOST, Drain, Line, Work, default_on, finish_early, opted_out, push, take_group, wait_all};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
-    /// Calls (even numbers here) group behind a call up to the limit; a
-    /// submission (odd) is taken alone and stops a group; off, one at a time.
+    /// Calls and submissions queued back to back are taken together in
+    /// their order, up to the limit; off, one at a time.
     #[test]
-    fn queue_calls_group_but_submissions_stay_alone() {
-        let is_call = |n: &u32| n % 2 == 0;
+    fn queued_calls_and_submissions_group_in_order() {
         let mut queue: VecDeque<u32> = [0, 2, 4, 5, 6, 8, 7, 9].into_iter().collect();
         let mut group = Vec::new();
-        take_group(&mut queue, true, is_call, &mut group);
-        assert_eq!(group, [0, 2, 4]);
+        take_group(&mut queue, false, &mut group);
+        assert_eq!(group, [0], "off: one at a time");
         group.clear();
-        take_group(&mut queue, true, is_call, &mut group);
-        assert_eq!(group, [5], "a submission is never grouped");
+        take_group(&mut queue, true, &mut group);
+        assert_eq!(group, [2, 4, 5, 6, 8, 7, 9], "nothing reordered or left behind");
         group.clear();
-        take_group(&mut queue, true, is_call, &mut group);
-        assert_eq!(group, [6, 8]);
-        group.clear();
-        take_group(&mut queue, true, is_call, &mut group);
-        assert_eq!(group, [7]);
-        group.clear();
-        take_group(&mut queue, false, is_call, &mut group);
-        assert_eq!(group, [9]);
-        group.clear();
-        take_group(&mut queue, true, is_call, &mut group);
+        take_group(&mut queue, true, &mut group);
         assert!(group.is_empty());
 
-        let mut calls: VecDeque<u32> = (0..2 * CALL_GROUP_MOST as u32).map(|n| n * 2).collect();
-        take_group(&mut calls, true, is_call, &mut group);
-        assert_eq!(group.len(), CALL_GROUP_MOST);
+        let mut calls: VecDeque<u32> = (0..2 * CALL_GROUP_MOST as u32).collect();
+        take_group(&mut calls, true, &mut group);
+        assert_eq!(group, (0..CALL_GROUP_MOST as u32).collect::<Vec<_>>());
         group.clear();
-        take_group(&mut calls, false, is_call, &mut group);
-        assert_eq!(group.len(), 1);
+        take_group(&mut calls, true, &mut group);
+        assert_eq!(group, (CALL_GROUP_MOST as u32..2 * CALL_GROUP_MOST as u32).collect::<Vec<_>>());
+        assert!(calls.is_empty());
+    }
+
+    /// A drain whose target lies inside a group is finished as soon as its
+    /// last call has run; none, or one beyond, waits for the group's end.
+    #[test]
+    fn a_drain_inside_a_group_finishes_it_early() {
+        // Group of 4 taken at done = 10: calls 11..=14.
+        assert!(!finish_early(0, 10, 1, true), "no drain");
+        assert!(!finish_early(12, 10, 1, true), "target not reached yet");
+        assert!(finish_early(12, 10, 2, true), "target reached mid-group");
+        assert!(finish_early(11, 10, 3, true), "an earlier target is reached too");
+        assert!(!finish_early(14, 10, 4, false), "the group's end finishes it");
+        assert!(!finish_early(20, 10, 3, true), "a target past the group waits for its end");
     }
 
     /// Finishing a group counts each call, and wakes a drain whose target
