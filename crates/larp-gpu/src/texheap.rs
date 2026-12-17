@@ -317,11 +317,25 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// Wait for three blocks of slack and a quarter of the pool free. Past
 /// the card target the block count alone decides, and tight cards can
 /// reclaim space with two blocks. (LarpCity PR #5691.)
+///
+/// While the card recovers from a spill past its budget
+/// (`crate::cardmem::recovering`, Wave 5L) it counts as past the target
+/// whatever the card, with two blocks of slack: back out of an underground
+/// garage the use falls under the target while the textures that left
+/// stranded heap space behind are still spread over the heaps, and moving
+/// them together is what gives whole heaps back. This takes the place of
+/// VODKA v0.7.7's two blocks past the budget (`7132b81`): a sample past the
+/// budget is what starts a recovery.
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64) -> bool {
+    compaction_wanted_with(heaps, taken, block, card_over, budget, crate::cardmem::recovering())
+}
+
+fn compaction_wanted_with(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64, recovering: bool) -> bool {
     let tight = tight_texture_budget(budget);
     let free = heaps.saturating_sub(taken);
-    let blocks = if tight && card_over { 2 } else { COMPACT_SLACK_BLOCKS };
-    block != 0 && free / blocks >= block && (card_over || free >= heaps.div_ceil(4))
+    let over = card_over || recovering;
+    let blocks = if (tight && card_over) || recovering { 2 } else { COMPACT_SLACK_BLOCKS };
+    block != 0 && free / blocks >= block && (over || free >= heaps.div_ceil(4))
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -513,6 +527,28 @@ mod tests {
         assert!(!compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false, 16 << 30));
         assert!(compaction_wanted(pool, pool - (768 << 20), BLOCK_STREAMING, false, 16 << 30));
         assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true, 16 << 30));
+    }
+
+    #[test]
+    fn a_spill_recovery_compacts_two_blocks_of_slack_on_any_card() {
+        for b in [BLOCK_COMPACT, BLOCK, BLOCK_STREAMING] {
+            for budget in [7 << 30, 10 << 30, 16 << 30] {
+                let wanted = |heaps, taken, over, recovering| compaction_wanted_with(heaps, taken, b, over, budget, recovering);
+                // Back under the target after the garage: two blocks free of
+                // forty are stranded space worth whole heaps.
+                assert!(!wanted(40 * b, 38 * b, false, false));
+                assert!(wanted(40 * b, 38 * b, false, true));
+                assert!(wanted(40 * b, 38 * b, true, true));
+                // Never for less than two blocks, nor for an allocator not made.
+                assert!(!wanted(40 * b, 38 * b + 1, false, true));
+                assert!(!wanted(40 * b, 38 * b + 1, true, true));
+                assert!(!compaction_wanted_with(10 * b, 0, 0, true, budget, true));
+                // Outside a recovery, exactly as before.
+                for (heaps, taken, over) in [(8 * b, 6 * b, false), (12 * b, 9 * b, false), (40 * b, 37 * b, true)] {
+                    assert_eq!(wanted(heaps, taken, over, false), compaction_wanted(heaps, taken, b, over, budget));
+                }
+            }
+        }
     }
 
     #[test]
