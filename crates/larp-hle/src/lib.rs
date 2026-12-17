@@ -11,6 +11,9 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later): guards freed composite child
+// entities against null-vtable dereferences (`LARP_CHILD_GUARD=0` disables).
+pub mod crashguard;
 pub mod firstperson;
 mod host;
 pub mod joinwake;
