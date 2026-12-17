@@ -68,7 +68,12 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+pub(crate) struct Back {
+    buffer: Arc<buffers::Kept>,
+    // An owed first copy need not be referenced by any title list.
+    _source: Arc<HostTexture>,
+    frame: u64,
+}
 
 // ----- Counts -----
 
@@ -241,46 +246,54 @@ pub(crate) fn behind<'a>(
         return;
     };
     let frame = crate::frame::current();
-    // Every host texture copied, once.
-    let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
-    for (_, copy) in &kept {
-        if !sources.iter().any(|s| Arc::ptr_eq(s, copy)) {
-            sources.push(copy);
-        }
-    }
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
-    for copy in &sources {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
+    for (i, (_, copy)) in kept.iter().enumerate() {
+        // Multiple mapped destinations may share one texture. Keep each
+        // copy, but bracket the source only once, including queue evidence.
+        if kept[..i].iter().any(|(_, prior)| Arc::ptr_eq(prior, copy)) {
+            continue;
         }
-        to.extend(there);
-        from.extend(back);
+        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        if there.is_empty() {
+            continue;
+        }
+        moved.push(Arc::as_ptr(copy) as usize);
+        if to.is_empty() {
+            // Reuse the first bracket directly for the common single source.
+            (to, from) = (there, back);
+        } else {
+            to.extend(there);
+            from.extend(back);
+        }
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
     crate::barriers::record_textures(list, &to);
+    // Keep the buffer UAV dependency ahead of both sets of staging copies.
+    // This leaves CopyBufferRegion and CopyTextureRegion contiguous, with
+    // no layout restore or global UAV barrier between them. Both still
+    // complete in the original submission's final fence group.
+    readbacks::record(list, &buffer_copies);
     buffers::record(list, &kept);
     crate::barriers::record_textures(list, &from);
-    readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(kept.into_iter().map(|(buffer, source)| Back { buffer, _source: source, frame }).collect());
     }
 }
 
 /// The copies into textures' readback buffers of a submission that has
 /// run: counted (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
-        buffers::ran(&k, sent);
+    for back in backs {
+        buffers::ran(&back.buffer, back.frame);
     }
 }
 
