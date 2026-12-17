@@ -2195,11 +2195,28 @@ wave4_switch!(
 /// pinned (`SOUND_LEGACY_MULS`, `FINITE_BLOOM`, `DECAL_FINITE_MATH`) never change through it: it
 /// concerns 16-bit operations only, never a legacy multiply or a finite-math guard.
 pub fn native_f16() -> bool {
-    native_f16_requested() && host_native_16bit()
+    if !host_native_16bit() {
+        return false;
+    }
+    if let Some(mode) = by_hash::current_tune().and_then(|tv| tv.native_f16) {
+        return match mode {
+            by_hash::tune_table::NativeF16Mode::Off => false,
+            by_hash::tune_table::NativeF16Mode::Basic6 | by_hash::tune_table::NativeF16Mode::ExpandedFma => {
+                native_f16_requested()
+            }
+        };
+    }
+    native_f16_requested()
 }
 
 /// Whether the expanded native `half` forms are asked for (`LARP_E3_NATIVE_F16_EXT`).
 pub fn native_f16_ext_on() -> bool {
+    if let Some(mode) = by_hash::current_tune().and_then(|tv| tv.native_f16) {
+        return match mode {
+            by_hash::tune_table::NativeF16Mode::ExpandedFma => e3_native_f16_ext_enabled(),
+            by_hash::tune_table::NativeF16Mode::Off | by_hash::tune_table::NativeF16Mode::Basic6 => false,
+        };
+    }
     e3_native_f16_ext_enabled()
 }
 

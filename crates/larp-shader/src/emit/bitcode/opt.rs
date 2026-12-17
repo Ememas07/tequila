@@ -13219,9 +13219,17 @@ impl Module {
 /// `LARP_SHADER_SINK_LCA` (default on): [`Module::sink_to_lca`].
 pub(crate) fn sink_lca_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let global = *ON.get_or_init(|| {
         bitcode_passes::switch_default_on(std::env::var("LARP_SHADER_SINK_LCA").ok().as_deref())
-    })
+    });
+    if let Some(mode) = super::super::by_hash::current_tune().and_then(|tv| tv.sink_lca) {
+        return match mode {
+            super::super::by_hash::tune_table::SinkLcaMode::Off => false,
+            super::super::by_hash::tune_table::SinkLcaMode::CbvOnly
+            | super::super::by_hash::tune_table::SinkLcaMode::Full => global,
+        };
+    }
+    global
 }
 
 /// `LARP_E3_DEMAND_SINK`: `Some(true)` forces [`Module::demand_sink_exit_loads`]
@@ -13229,20 +13237,34 @@ pub(crate) fn sink_lca_enabled() -> bool {
 /// [`DEMAND_SINK_REGS`] registers and under a register cliff.
 fn demand_sink_setting() -> Option<bool> {
     static SETTING: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    *SETTING.get_or_init(|| {
+    let global = *SETTING.get_or_init(|| {
         let value = std::env::var("LARP_E3_DEMAND_SINK").ok();
         let value = value.as_deref().map(str::trim).filter(|v| !v.is_empty());
         value.map(|v| bitcode_passes::switch_opt_in(Some(v)))
-    })
+    });
+    if global == Some(false) {
+        return Some(false);
+    }
+    if let Some(mode) = super::super::by_hash::current_tune().and_then(|tv| tv.demand_sink) {
+        return match mode {
+            super::super::by_hash::tune_table::DemandSinkMode::Off => Some(false),
+            super::super::by_hash::tune_table::DemandSinkMode::ExitLoadsOnly => Some(true),
+        };
+    }
+    global
 }
 
 /// `LARP_W32_PRESSURE_HOIST` (default on): loop hoisting keeps the loop's
 /// live-ins under a budget.
 pub(crate) fn w32_pressure_hoist_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let global = *ON.get_or_init(|| {
         bitcode_passes::switch_default_on(std::env::var("LARP_W32_PRESSURE_HOIST").ok().as_deref())
-    })
+    });
+    if let Some(over) = super::super::by_hash::current_tune().and_then(|tv| tv.pressure_hoist) {
+        return over;
+    }
+    global
 }
 
 /// `LARP_W32_PRESSURE_V2` (default on): the budget only restrains loops of at

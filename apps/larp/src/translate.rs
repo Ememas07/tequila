@@ -232,6 +232,11 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
+    if let Ok(v) = std::env::var("LARP_HOST_NATIVE_16BIT") {
+        let s = v.trim();
+        let on = s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true");
+        larp_shader::emit::set_host_native_16bit(on);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;
