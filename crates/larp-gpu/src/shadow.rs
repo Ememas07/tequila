@@ -4381,6 +4381,136 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+// ---- `LARP_SHADOW_RCU` ----
+//
+// Adapted from larp-more-better v0.6.3 (`crates/larp-gpu/src/shadow.rs`,
+// `BufferIndex` / `shadow_from_index`, GPL-3.0-or-later).
+//
+// An immutable, sorted snapshot of [`BUFFERS`] published per table epoch
+// ([`OPENED`]): a recording thread answers a plain mirrored ask from its own
+// `Arc` of the snapshot with no lock taken, instead of sharing the table's
+// read lock with every other recording thread (and queueing behind each
+// writer of [`buffers_mut`]). Any change to the table bumps the epoch first,
+// so a snapshot of an older epoch is never consulted; an ask the snapshot
+// cannot answer (fed heap, buffer objects, no copy made yet, no holder)
+// falls through to [`lookup`] unchanged.
+
+/// A sorted snapshot that preserves the reverse BTree walk of
+/// [`holding_entry`], including duplicate starts and unmaterialized buffers
+/// that mask older overlapping copies.
+struct BufferIndex<T> {
+    epoch: u64,
+    entries: Vec<(u64, u64, T)>,
+}
+
+impl<T> BufferIndex<T> {
+    /// The value of the buffer that holds `[start, end)`, as
+    /// [`holding_entry`] would pick it.
+    fn holding(&self, start: u64, end: u64) -> Option<&T> {
+        let count = self.entries.partition_point(|&(from, ..)| from <= start);
+        self.entries[..count].iter().rev().take(64).find(|(_, to, _)| *to >= end).map(|(_, _, value)| value)
+    }
+}
+
+/// An idle recorder can keep the index but cannot pin the copies it indexes.
+type ShadowIndex = BufferIndex<Option<std::sync::Weak<Shadow>>>;
+
+/// The newest published snapshot.
+static SHADOW_INDEX: Mutex<Option<Arc<ShadowIndex>>> = Mutex::new(None);
+
+/// Asks that found the published snapshot stale since it was last built:
+/// a rebuild (O(buffers) under the table's read lock) waits until this many
+/// asks have paid for it ([`rcu_rebuild_due`]), so a table that changes at
+/// every ask (an ADS zoom's bursts of buffer creation) never rebuilds more
+/// than a constant factor of the lookups it replaces.
+static SHADOW_INDEX_STALE: AtomicU64 = AtomicU64::new(0);
+/// Snapshots built since the start.
+pub(crate) static SHADOW_INDEX_BUILDS: AtomicU64 = AtomicU64::new(0);
+/// Diagnostics: asks answered from a snapshot (a shared count every
+/// recording thread writes: not kept in a release build).
+#[cfg(feature = "diagnostics")]
+pub(crate) static SHADOW_INDEX_HITS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static LOCAL_SHADOW_INDEX: std::cell::RefCell<Option<Arc<ShadowIndex>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `LARP_SHADOW_RCU` (default on; `0`, `off`, `false` or `no` turns it off).
+fn shadow_rcu_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = shadow_rcu_from(std::env::var("LARP_SHADOW_RCU").ok().as_deref());
+        tracing::info!(on, "shadow: lock-free snapshot lookups (LARP_SHADOW_RCU)");
+        on
+    })
+}
+
+fn shadow_rcu_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether a stale snapshot of `len` entries is worth rebuilding after
+/// `stale` asks found it stale.
+fn rcu_rebuild_due(stale: u64, len: usize) -> bool {
+    stale >= (len as u64 / 8).min(4096)
+}
+
+/// The copy of the buffer holding `[start, end)` from the snapshot of the
+/// table's current epoch, or `None` where the snapshot has no answer (the
+/// caller then asks [`lookup`]).
+fn shadow_from_index(start: u64, end: u64) -> Option<Arc<Shadow>> {
+    LOCAL_SHADOW_INDEX.with_borrow_mut(|local| {
+        let opened = OPENED.load(Ordering::Acquire);
+        if local.as_ref().is_none_or(|index| index.epoch != opened) {
+            let mut published = SHADOW_INDEX.try_lock().ok()?;
+            if published.as_ref().is_none_or(|index| index.epoch != opened) {
+                let len = published.as_ref().map_or(0, |index| index.entries.len());
+                if !rcu_rebuild_due(SHADOW_INDEX_STALE.fetch_add(1, Ordering::Relaxed), len) {
+                    return None;
+                }
+                let map = buffers();
+                // Under the read lock no writer is in [`buffers_mut`]: the
+                // epoch read here is the one the snapshot shows.
+                let index = BufferIndex {
+                    epoch: OPENED.load(Ordering::Acquire),
+                    entries: map
+                        .iter()
+                        .map(|(&(from, _), entry)| {
+                            // The fed heap keeps its own answer ([`Kept`]) in
+                            // lookup; buffer objects are checked there for a
+                            // change of class.
+                            let copy = entry
+                                .shadow
+                                .as_ref()
+                                .filter(|s| entry.object.is_none() && !s.fed)
+                                .map(Arc::downgrade);
+                            (from, entry.end, copy)
+                        })
+                        .collect(),
+                };
+                drop(map);
+                SHADOW_INDEX_STALE.store(0, Ordering::Relaxed);
+                SHADOW_INDEX_BUILDS.fetch_add(1, Ordering::Relaxed);
+                let old = published.replace(Arc::new(index));
+                *local = published.clone();
+                drop(published);
+                drop(old);
+            } else {
+                *local = published.clone();
+            }
+        }
+        let index = local.as_ref()?;
+        if index.epoch != opened {
+            return None;
+        }
+        let copy = index.holding(start, end)?.as_ref()?.upgrade()?;
+        #[cfg(feature = "diagnostics")]
+        SHADOW_INDEX_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(copy)
+    })
+}
+
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
 /// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
@@ -5269,6 +5399,23 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(Found::Kept(copy)));
+    }
+    // A plain mirrored copy, from the snapshot of the table as it is now
+    // (`LARP_SHADOW_RCU`): no lock shared with the other recording threads.
+    if shadow_rcu_enabled()
+        && let Some(copy) = shadow_from_index(address, end)
+    {
+        // As [`lookup`]: kept answers of an older table go with this ask.
+        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+            if kept.first().is_some_and(|k| k.opened != OPENED.load(Ordering::Acquire)) {
+                kept.clear();
+            }
+        });
+        if copy.prefetched.load(Ordering::Acquire) && copy.prefetched.swap(false, Ordering::AcqRel) {
+            crate::bufahead::used(Arc::as_ptr(&copy) as usize);
+        }
+        note_small(&copy);
+        return Ok(Some(Found::Shared(copy)));
     }
     Ok(lookup(address, len, end, None)?.map(Found::Shared))
 }
@@ -8313,4 +8460,131 @@ fn bufahead_uses_a_standing_copyslab_within_its_budget() {
     assert!(!copy.prefetched.load(Ordering::Relaxed));
     unregister_from(buffers_mut, address as usize, address, crate::descriptor::stage::changed, drop);
     assert!(precreate(address, 16, 1 << 20).is_none());
+}
+
+/// `LARP_SHADOW_RCU` (adapted from larp-more-better v0.6.3's `shadow.rs`
+/// tests, GPL-3.0-or-later): the snapshot answers as the table's walk does,
+/// readers see whole snapshots across publication, and an old snapshot
+/// pins no copy.
+#[cfg(test)]
+mod shadow_rcu_tests {
+    use super::*;
+
+    fn index_of(map: &BTreeMap<(u64, usize), Entry<u32>>, epoch: u64) -> BufferIndex<Option<u32>> {
+        BufferIndex { epoch, entries: map.iter().map(|(&(from, _), e)| (from, e.end, e.shadow)).collect() }
+    }
+
+    #[test]
+    fn snapshot_answers_as_holding_entry_over_random_tables() {
+        // A small xorshift: deterministic, no dependency.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..64 {
+            let mut map = BTreeMap::<(u64, usize), Entry<u32>>::new();
+            for id in 0..(next() % 40 + 1) as u32 {
+                let start = (next() % 0x40) << 8;
+                let len = (next() % 0x10 + 1) << 8;
+                // Duplicate starts (another resource) and unmade copies too.
+                let shadow = (next() % 4 != 0).then_some(id);
+                map.insert(
+                    (start, (next() % 3) as usize + id as usize * 4),
+                    Entry { end: start + len, shadow, taken: false, upload: false, object: None },
+                );
+            }
+            let index = index_of(&map, round);
+            for _ in 0..256 {
+                let address = next() % 0x5000;
+                let end = address + next() % 0x800 + 1;
+                let walked = holding_entry(&map, address, end).map(|(_, e, _)| e.shadow);
+                assert_eq!(index.holding(address, end).copied(), walked, "round {round}: {address:#x}..{end:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn unmade_copy_masks_an_older_overlapping_one() {
+        let mut map = BTreeMap::<(u64, usize), Entry<u32>>::new();
+        map.insert((0x1000, 1), Entry { end: 0x4000, shadow: Some(1), taken: false, upload: false, object: None });
+        map.insert((0x2000, 2), Entry { end: 0x3000, shadow: None, taken: false, upload: false, object: None });
+        let index = index_of(&map, 1);
+        // The newer buffer holds the ask but has no copy: no answer here,
+        // the caller asks the table (which makes the copy).
+        assert_eq!(index.holding(0x2100, 0x2200), Some(&None));
+        // Past its end the outer buffer holds it.
+        assert_eq!(index.holding(0x2100, 0x3100), Some(&Some(1)));
+        assert_eq!(index.holding(0x4000, 0x4001), None);
+        assert_eq!(index.holding(0x0, 0x10), None);
+    }
+
+    #[test]
+    fn readers_see_whole_snapshots_across_concurrent_publication() {
+        let make = |epoch| {
+            Arc::new(BufferIndex { epoch, entries: vec![(8, 64, Some(epoch)), (16, 24, Some(2 * epoch)), (16, 23, None)] })
+        };
+        let published = std::sync::RwLock::new(make(1));
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..2000 {
+                        let index = published.read().unwrap().clone();
+                        let epoch = index.epoch;
+                        assert_eq!(index.holding(18, 22), Some(&None));
+                        assert_eq!(index.holding(18, 24), Some(&Some(epoch * 2)));
+                        assert_eq!(index.holding(18, 25), Some(&Some(epoch)));
+                        assert_eq!(index.holding(18, 65), None);
+                    }
+                });
+            }
+            start.wait();
+            for epoch in 2..2000 {
+                *published.write().unwrap() = make(epoch);
+            }
+        });
+    }
+
+    #[test]
+    fn retired_copies_are_not_kept_by_old_snapshots() {
+        let copy = Arc::new(());
+        let index = BufferIndex { epoch: 1, entries: vec![(16, 32, Arc::downgrade(&copy))] };
+        assert!(index.holding(16, 32).unwrap().upgrade().is_some());
+        drop(copy);
+        assert!(index.holding(16, 32).unwrap().upgrade().is_none());
+    }
+
+    #[test]
+    fn a_change_to_the_table_invalidates_the_snapshot() {
+        // Every change goes through `buffers_mut`, which bumps the epoch
+        // before anything changes: a snapshot of the old epoch is stale.
+        let before = OPENED.load(Ordering::Acquire);
+        drop(buffers_mut());
+        let after = OPENED.load(Ordering::Acquire);
+        assert!(after > before);
+        let stale = BufferIndex::<Option<u32>> { epoch: before, entries: vec![] };
+        assert_ne!(stale.epoch, after);
+    }
+
+    #[test]
+    fn setting_and_rebuild_pacing() {
+        assert!(shadow_rcu_from(None));
+        assert!(shadow_rcu_from(Some("1")));
+        assert!(shadow_rcu_from(Some("on")));
+        for off in ["0", "off", "OFF", " false ", "no"] {
+            assert!(!shadow_rcu_from(Some(off)), "{off}");
+        }
+        // The first snapshot is built at once; a large one waits for the
+        // asks that pay for it, at most 4096.
+        assert!(rcu_rebuild_due(0, 0));
+        assert!(rcu_rebuild_due(0, 7));
+        assert!(!rcu_rebuild_due(10, 800));
+        assert!(rcu_rebuild_due(100, 800));
+        assert!(!rcu_rebuild_due(4095, 1 << 20));
+        assert!(rcu_rebuild_due(4096, 1 << 20));
+    }
 }
