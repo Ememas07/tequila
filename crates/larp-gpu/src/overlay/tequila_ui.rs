@@ -14,9 +14,36 @@
 //! Vice Sunset pink & Tequila amber accents, and full adaptation across all
 //! `LARP_OVERLAY_THEME` presets.
 
+use std::sync::OnceLock;
+
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
 use super::theme::{GlassTheme, blend, glass_theme, rgba};
 use super::{Band, Panel, Tone};
+
+/// Embedded high-DPI chrome Tequila script logo (`320×156` premultiplied RGBA,
+/// zlib-compressed from `launcher/src/assets/tequila-logo.png`).
+const TEQUILA_LOGO_W: u32 = 320;
+const TEQUILA_LOGO_H: u32 = 156;
+static TEQUILA_LOGO_ZLIB: &[u8] = include_bytes!("tequila_logo.rgba.zlib");
+
+fn tequila_logo_pixels() -> &'static [[u8; 4]] {
+    static PIXELS: OnceLock<Vec<[u8; 4]>> = OnceLock::new();
+    PIXELS.get_or_init(|| {
+        let count = (TEQUILA_LOGO_W as usize) * (TEQUILA_LOGO_H as usize);
+        let mut raw = vec![0u8; count * 4];
+        let (out, rc) = zlib_rs::decompress_slice(
+            &mut raw,
+            TEQUILA_LOGO_ZLIB,
+            zlib_rs::InflateConfig::default(),
+        );
+        if rc != zlib_rs::ReturnCode::Ok || out.len() != count * 4 {
+            return vec![[0, 0, 0, 0]; count];
+        }
+        raw.chunks_exact(4)
+            .map(|c| [c[0], c[1], c[2], c[3]])
+            .collect()
+    })
+}
 
 /// Logical design size of the floating Tequila F10 menu shell (before outer
 /// drop-shadow padding and resolution scaling).
@@ -984,37 +1011,30 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     let p = &theme.palette;
     let cy = layout.header.center_y() + 1.0 * s;
 
-    // Brand emblem + TEQUILA wordmark + F10 pill.
-    let emblem_size = 34.0 * s;
-    let emblem_rect = Rect::new(
-        layout.shell.x + 22.0 * s,
-        cy - emblem_size * 0.5,
-        emblem_size,
-        emblem_size,
+    // Chrome Tequila script logo + F10 pill.
+    let logo_h = 52.0 * s;
+    let logo_w = logo_h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
+    let logo_rect = Rect::new(
+        layout.shell.x + 20.0 * s,
+        cy - logo_h * 0.5,
+        logo_w,
+        logo_h,
     );
-    canvas.draw_tequila_emblem(emblem_rect, theme);
-
-    let brand_x = emblem_rect.right() + 11.0 * s;
-    let brand_size = 21.5 * s;
-    let (_, brand_h) = Canvas::measure_text(FontStyle::Display, brand_size, "TEQUILA");
-    let brand_w = canvas.draw_text(
-        brand_x,
-        cy - brand_h * 0.5,
-        FontStyle::Display,
-        brand_size,
-        rgba(p.fg, 255),
-        TextAlign::Left,
-        "TEQUILA",
+    canvas.draw_premul_rgba_bilinear(
+        logo_rect,
+        TEQUILA_LOGO_W,
+        TEQUILA_LOGO_H,
+        tequila_logo_pixels(),
     );
 
-    // Compact "IN-GAME" badge pill beside brand wordmark.
+    // Compact "F10" badge pill beside the Tequila logo.
     let badge_text = "F10";
     let badge_font = 10.5 * s;
     let (btw, bth) = Canvas::measure_text(FontStyle::Numeric, badge_font, badge_text);
     let badge_w = btw + 14.0 * s;
     let badge_h = 20.0 * s;
     let badge_rect = Rect::new(
-        brand_x + brand_w + 10.0 * s,
+        logo_rect.right() + 12.0 * s,
         cy - badge_h * 0.5,
         badge_w,
         badge_h,
@@ -3407,6 +3427,34 @@ mod tests {
             assert!(layout.slider_column(w, h, [0.5, 0.02], false).is_none());
             assert!(layout.slider_column(w, h, [0.5, 0.02], true).is_some());
         }
+    }
+
+    #[test]
+    fn tequila_logo_decodes_and_blits_cleanly() {
+        let px = tequila_logo_pixels();
+        assert_eq!(px.len(), (TEQUILA_LOGO_W as usize) * (TEQUILA_LOGO_H as usize));
+        let mut opaque = 0usize;
+        for &[r, g, b, a] in px {
+            assert!(r <= a && g <= a && b <= a, "premultiplied invariant violated: {:?}", [r, g, b, a]);
+            if a > 200 {
+                opaque += 1;
+            }
+        }
+        assert!(opaque > 5000, "logo sprite unexpectedly empty ({opaque} opaque pixels)");
+        // Corner pixel should remain transparent (no white rectangle halo).
+        assert_eq!(px[0][3], 0, "top-left corner must be transparent");
+
+        let mut canvas = Canvas::new(160, 80);
+        canvas.draw_premul_rgba_bilinear(
+            Rect::new(10.0, 10.0, 110.0, 52.0),
+            TEQUILA_LOGO_W,
+            TEQUILA_LOGO_H,
+            px,
+        );
+        assert!(
+            canvas.pixels.iter().any(|p| p[3] > 200 && p[0] > 140),
+            "blitted chrome Tequila logo should paint visible bright pixels"
+        );
     }
 
     /// Generates a crisp 1920x1080 PNG preview of the Tequila F10 In-Game Menu

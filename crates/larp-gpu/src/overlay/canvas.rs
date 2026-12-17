@@ -757,8 +757,123 @@ impl Canvas {
         self.fill_line_aa(cx + dx, cy, cx - dx, cy + dy, thickness, color);
     }
 
+    /// Bilinearly-filtered (2×2 supersampled when downscaling) Porter-Duff
+    /// source-over blit of a premultiplied RGBA sprite into `rect`.
+    pub(crate) fn draw_premul_rgba_bilinear(
+        &mut self,
+        rect: Rect,
+        src_w: u32,
+        src_h: u32,
+        src: &[[u8; 4]],
+    ) {
+        if src_w == 0
+            || src_h == 0
+            || src.len() < (src_w as usize).saturating_mul(src_h as usize)
+            || rect.w <= 0.0
+            || rect.h <= 0.0
+        {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.pixel_bounds(rect, 0.0) else {
+            return;
+        };
+
+        let sw = src_w as f32;
+        let sh = src_h as f32;
+        let max_sx = (src_w - 1) as i32;
+        let max_sy = (src_h - 1) as i32;
+        let sw_usize = src_w as usize;
+
+        let sample = |u: f32, v: f32| -> [f32; 4] {
+            let fx = (u * sw - 0.5).clamp(0.0, max_sx as f32);
+            let fy = (v * sh - 0.5).clamp(0.0, max_sy as f32);
+            let ix0 = fx.floor() as i32;
+            let iy0 = fy.floor() as i32;
+            let ix1 = (ix0 + 1).min(max_sx);
+            let iy1 = (iy0 + 1).min(max_sy);
+            let tx = fx - ix0 as f32;
+            let ty = fy - iy0 as f32;
+            let w00 = (1.0 - tx) * (1.0 - ty);
+            let w10 = tx * (1.0 - ty);
+            let w01 = (1.0 - tx) * ty;
+            let w11 = tx * ty;
+            let p00 = src[iy0 as usize * sw_usize + ix0 as usize];
+            let p10 = src[iy0 as usize * sw_usize + ix1 as usize];
+            let p01 = src[iy1 as usize * sw_usize + ix0 as usize];
+            let p11 = src[iy1 as usize * sw_usize + ix1 as usize];
+            [
+                f32::from(p00[0]) * w00
+                    + f32::from(p10[0]) * w10
+                    + f32::from(p01[0]) * w01
+                    + f32::from(p11[0]) * w11,
+                f32::from(p00[1]) * w00
+                    + f32::from(p10[1]) * w10
+                    + f32::from(p01[1]) * w01
+                    + f32::from(p11[1]) * w11,
+                f32::from(p00[2]) * w00
+                    + f32::from(p10[2]) * w10
+                    + f32::from(p01[2]) * w01
+                    + f32::from(p11[2]) * w11,
+                f32::from(p00[3]) * w00
+                    + f32::from(p10[3]) * w10
+                    + f32::from(p01[3]) * w01
+                    + f32::from(p11[3]) * w11,
+            ]
+        };
+
+        // 2×2 box supersampling when downscaling > 1.5× keeps chrome outlines & sparkles silky.
+        let supersample = (sw / rect.w) > 1.5 || (sh / rect.h) > 1.5;
+        let inv_w = 1.0 / rect.w;
+        let inv_h = 1.0 / rect.h;
+
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            if py < rect.y || py > rect.bottom() {
+                continue;
+            }
+            let row = (y as usize) * (self.width as usize);
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                if px < rect.x || px > rect.right() {
+                    continue;
+                }
+                let s_px = if supersample {
+                    let du = 0.25 * inv_w;
+                    let dv = 0.25 * inv_h;
+                    let u = (px - rect.x) * inv_w;
+                    let v = (py - rect.y) * inv_h;
+                    let a = sample((u - du).clamp(0.0, 1.0), (v - dv).clamp(0.0, 1.0));
+                    let b = sample((u + du).clamp(0.0, 1.0), (v - dv).clamp(0.0, 1.0));
+                    let c = sample((u - du).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0));
+                    let d = sample((u + du).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0));
+                    [
+                        (a[0] + b[0] + c[0] + d[0]) * 0.25,
+                        (a[1] + b[1] + c[1] + d[1]) * 0.25,
+                        (a[2] + b[2] + c[2] + d[2]) * 0.25,
+                        (a[3] + b[3] + c[3] + d[3]) * 0.25,
+                    ]
+                } else {
+                    sample((px - rect.x) * inv_w, (py - rect.y) * inv_h)
+                };
+                if s_px[3] <= 0.5 {
+                    continue;
+                }
+                let sa = (s_px[3] / 255.0).clamp(0.0, 1.0);
+                let inv = 1.0 - sa;
+                let dst = self.pixels[row + x as usize];
+                self.pixels[row + x as usize] = [
+                    (s_px[0] + f32::from(dst[0]) * inv).round().clamp(0.0, 255.0) as u8,
+                    (s_px[1] + f32::from(dst[1]) * inv).round().clamp(0.0, 255.0) as u8,
+                    (s_px[2] + f32::from(dst[2]) * inv).round().clamp(0.0, 255.0) as u8,
+                    (s_px[3] + f32::from(dst[3]) * inv).round().clamp(0.0, 255.0) as u8,
+                ];
+            }
+        }
+    }
+
     /// Original Tequila geometric sunset emblem (rounded square badge with
     /// glowing sunset sun disc sliced by crisp horizon bands).
+    #[cfg(test)]
     pub(crate) fn draw_tequila_emblem(&mut self, rect: Rect, theme: &GlassTheme) {
         let r = rect.h * 0.28;
         // Sunset diagonal gradient badge
