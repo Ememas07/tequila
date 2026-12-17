@@ -1506,11 +1506,17 @@ mod created;
 #[allow(dead_code)]
 pub(crate) mod cs_canon;
 #[allow(dead_code)]
+pub(crate) mod dual;
+#[allow(dead_code)]
 pub(crate) mod gfx_canon;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
 mod manifest;
+#[allow(dead_code)]
+pub(crate) mod replaced;
+#[allow(dead_code)]
+pub(crate) mod roots;
 
 pub use host::compiler_guard::with_offline_shader;
 

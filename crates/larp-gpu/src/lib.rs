@@ -26,10 +26,24 @@ mod texheap;
 mod barriers;
 #[allow(dead_code)]
 mod bubbles;
+#[allow(dead_code)]
+pub(crate) mod bufahead;
 mod byteviews;
+#[allow(dead_code)]
+pub(crate) mod card_pool;
+#[allow(dead_code)]
+pub(crate) mod copyslab;
 mod cullfirst;
 mod culltrace;
+#[allow(dead_code)]
+pub(crate) mod directslab;
+#[allow(dead_code)]
+pub(crate) mod heapahead;
+#[allow(dead_code)]
+pub(crate) mod nvapi;
 pub mod nvprofile;
+#[allow(dead_code)]
+pub(crate) mod ramtrim;
 mod pix;
 mod made;
 mod heaps;
@@ -145,9 +159,13 @@ pub mod streamed;
 mod t4;
 pub mod tablefill;
 #[allow(dead_code)]
+pub(crate) mod uber_dump;
+#[allow(dead_code)]
 pub(crate) mod uber_guard;
 #[allow(dead_code)]
 pub(crate) mod uber_spec;
+#[allow(dead_code)]
+pub(crate) mod untile_sw4kb;
 mod vmcalls;
 #[allow(dead_code)]
 pub(crate) mod w4;
