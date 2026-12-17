@@ -1,5 +1,5 @@
 //! Host large pages adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
-//! Only an opt-in, fully committed mimalloc arena can use MEM_LARGE_PAGES.
+//! Only the fully committed mimalloc arena tries MEM_LARGE_PAGES by default.
 //! Guest write-watch, placeholder and partial-decommit mappings stay untouched.
 //! Unavailable privileges or fragmented physical memory leave the allocator
 //! on its normal pages, without failing startup.
@@ -13,13 +13,16 @@ pub const DEFAULT_LARGE_PAGE_BYTES: usize = 2 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LargePageMode {
-    #[default]
     Off,
+    #[default]
     Auto,
     On,
 }
 
 pub fn parse_mode(value: Option<&OsStr>) -> LargePageMode {
+    if value.is_none() {
+        return LargePageMode::default();
+    }
     const WORDS: [&str; 9] = ["0", "off", "false", "no", "auto", "1", "on", "true", "yes"];
     match crate::switch::word_in(ENV, value, &WORDS) {
         Some("auto") => LargePageMode::Auto,
@@ -219,8 +222,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn off_by_default_and_only_explicit_words_enable() {
-        assert_eq!(parse_mode(None), LargePageMode::Off);
+    fn auto_by_default_with_explicit_overrides_and_invalid_values_off() {
+        assert_eq!(LargePageMode::default(), LargePageMode::Auto);
+        assert_eq!(parse_mode(None), LargePageMode::Auto);
         for value in ["", "0", " OFF ", "no", "false", "unknown"] {
             assert_eq!(parse_mode(Some(OsStr::new(value))), LargePageMode::Off);
         }
