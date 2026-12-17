@@ -67,14 +67,43 @@ pub(crate) fn softened(second: f32, ratio: Option<f32>) -> f32 {
     }
 }
 
-/// Keep the original words, never a previously adjusted descriptor.
+/// Original unadjusted sampler description for live `LARP_MIP_BIAS`
+/// rebuilding when upscaler render scale changes (adapted from
+/// larp-more-better v0.6.3, GPL-3.0-or-later, extended to cover ordinary
+/// `Mode::Stable` console and native `CreateSampler` descriptors).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Tracked {
+    Console([u32; 27]),
+    Native(D3D12_SAMPLER_DESC),
+}
+
+/// Whether `desc` is a mip-filtered linear/anisotropic sampler whose
+/// `MipLODBias` can change with upscaler render scale under `crate::mip_bias`.
+fn trackable_desc(desc: &D3D12_SAMPLER_DESC) -> bool {
+    let filter = desc.Filter.0;
+    let reduction = (filter >> 7) & 3;
+    reduction == 0
+        && desc.ComparisonFunc == D3D12_COMPARISON_FUNC_NEVER
+        && desc.MinLOD < desc.MaxLOD
+        && (filter & 0x40 != 0 || filter & 0x14 != 0)
+}
+
+/// Keep the original descriptors, never a previously adjusted descriptor.
 #[derive(Default)]
-struct Marked(HashMap<usize, [u32; 27]>);
+struct Marked(HashMap<usize, Tracked>);
 
 impl Marked {
     fn written(&mut self, at: usize, words: Option<&[u32; 27]>) {
-        if let Some(words) = words.filter(|w| secondary(w) < 0.0) {
-            self.0.insert(at, *words);
+        if let Some(words) = words.filter(|w| trackable_desc(&console(w))) {
+            self.0.insert(at, Tracked::Console(*words));
+        } else {
+            self.0.remove(&at);
+        }
+    }
+
+    fn written_native(&mut self, at: usize, raw: Option<&D3D12_SAMPLER_DESC>) {
+        if let Some(raw) = raw.filter(|d| trackable_desc(d)) {
+            self.0.insert(at, Tracked::Native(*raw));
         } else {
             self.0.remove(&at);
         }
@@ -96,7 +125,6 @@ pub(crate) struct LiveHeap {
 
 static HEAPS: Mutex<Vec<Weak<LiveHeap>>> = Mutex::new(Vec::new());
 
-#[allow(dead_code)]
 pub(crate) fn note_heap(heap: &ID3D12DescriptorHeap) -> Option<Arc<LiveHeap>> {
     // SAFETY: query the live heap and its owning device, retaining both.
     let (desc, start, device, step) = unsafe {
@@ -138,8 +166,8 @@ impl LiveHeap {
     }
 
     /// Serialize the initial write and slot reuse with scale changes.
-    /// Pass None for native descriptors so an old mark cannot survive reuse.
-    #[allow(dead_code)]
+    /// Pass None to clear any tracked entry when overwriting a slot with a
+    /// plain/untracked sampler.
     pub(crate) fn write(
         &self,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -153,20 +181,87 @@ impl LiveHeap {
         }
     }
 
-    fn remake(&self) {
+    /// Serialize a native `CreateSampler` write with scale changes and track
+    /// its unadjusted descriptor for live `mip_bias` rewriting.
+    pub(crate) fn write_native(
+        &self,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        raw: Option<&D3D12_SAMPLER_DESC>,
+        create: impl FnOnce(),
+    ) {
+        let mut marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
+        create();
+        if contains_slot(self.start, self.step, self.count, at.ptr) {
+            marked.written_native(at.ptr, raw);
+        }
+    }
+
+    fn remake(&self) -> usize {
         let marked = self.marked.lock().unwrap_or_else(|e| e.into_inner());
-        for (&ptr, words) in &marked.0 {
-            let desc = crate::mip_bias::adjust_console(words);
+        let mut made = 0usize;
+        for (&ptr, entry) in &marked.0 {
+            let desc = match entry {
+                Tracked::Console(words) => crate::mip_bias::adjust_console(words),
+                Tracked::Native(raw) => crate::mip_bias::adjust(*raw),
+            };
             // SAFETY: write recorded only aligned slots in this retained
             // sampler heap. Slot overwrites take the same lock.
             unsafe {
                 self.device
                     .CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr })
             };
+            made += 1;
             #[cfg(test)]
             self.rewrites
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        made
+    }
+}
+
+fn find_heap(at: usize) -> Option<Arc<LiveHeap>> {
+    let heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|h| contains_slot(h.start, h.step, h.count, at))
+}
+
+/// Serializes a console sampler write (`CreateSamplerX`) with live scale
+/// rewrites and tracks it for [`render_scale_changed`].
+pub(crate) fn write_console(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    words: &[u32; 27],
+    create: impl FnOnce(),
+) {
+    if let Some(live) = find_heap(at.ptr) {
+        live.write(at, Some(words), create);
+    } else {
+        create();
+    }
+}
+
+/// Serializes a native `CreateSampler` write with live scale rewrites and
+/// tracks its unadjusted descriptor for [`render_scale_changed`].
+pub(crate) fn write_native(
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    raw: &D3D12_SAMPLER_DESC,
+    create: impl FnOnce(),
+) {
+    if let Some(live) = find_heap(at.ptr) {
+        live.write_native(at, Some(raw), create);
+    } else {
+        create();
+    }
+}
+
+/// Clears any tracked sampler entry when a slot is overwritten with a plain
+/// or null sampler.
+pub(crate) fn clear_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE, create: impl FnOnce()) {
+    if let Some(live) = find_heap(at.ptr) {
+        live.write(at, None, create);
+    } else {
+        create();
     }
 }
 
@@ -184,8 +279,15 @@ pub(crate) fn render_scale_changed() {
         .iter()
         .filter_map(Weak::upgrade)
         .collect();
+    let mut rewritten = 0usize;
     for heap in live {
-        heap.remake();
+        rewritten += heap.remake();
+    }
+    if rewritten != 0 {
+        tracing::info!(
+            samplers = rewritten,
+            "samplers: live mip LOD bias updated after render scale change"
+        );
     }
 }
 
@@ -304,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_reuse_forgets_old_marks_and_validates_the_heap_stride() {
+    fn slot_reuse_tracks_stable_console_and_native_samplers_and_validates_heap_stride() {
         assert!(contains_slot(64, 16, 2, 64));
         assert!(contains_slot(64, 16, 2, 80));
         for ptr in [0, 63, 65, 96, usize::MAX] {
@@ -312,19 +414,46 @@ mod tests {
         }
         assert!(!contains_slot(64, 0, 2, 64));
         let mut marked = Marked::default();
-        let mut w = [0; 27];
+        // Mip-filtered linear console sampler (ordinary own=0.0, secondary=0.0 AND negative secondary).
+        let mut w = [0u32; 27];
+        w[1..4].copy_from_slice(&[1, 1, 2]);
+        w[6..9].fill(1);
+        w[10] = 12.0f32.to_bits();
         w[12] = (-2.585f32).to_bits();
         assert_eq!(secondary(&w), -2.0);
         marked.written(64, Some(&w));
         marked.written(80, Some(&w));
         marked.written(64, None);
         assert_eq!(marked.0.len(), 1);
-        assert_eq!(marked.0[&80], w);
-        for value in [0.0f32, -0.0, f32::NAN, f32::NEG_INFINITY, 3.0] {
-            w[12] = value.to_bits();
-            marked.written(80, Some(&w));
-            assert!(marked.0.is_empty());
-        }
+        assert_eq!(marked.0[&80], Tracked::Console(w));
+        // Ordinary Mode::Stable console samplers (secondary == 0.0, own >= 0.0) stay tracked!
+        w[12] = 0.0f32.to_bits();
+        marked.written(80, Some(&w));
+        assert_eq!(marked.0[&80], Tracked::Console(w));
+        // Point or flat-LOD console samplers are not tracked and clear prior marks.
+        let mut point = w;
+        point[1..4].copy_from_slice(&[0, 0, 1]);
+        marked.written(80, Some(&point));
+        assert!(marked.0.is_empty());
+        // Native CreateSampler descriptors (linear/aniso with mip range) are tracked too.
+        let native_linear = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_ANISOTROPIC,
+            MaxAnisotropy: 8,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        marked.written_native(96, Some(&native_linear));
+        assert_eq!(marked.0[&96], Tracked::Native(native_linear));
+        let native_cmp = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            ..native_linear
+        };
+        marked.written_native(96, Some(&native_cmp));
+        assert!(marked.0.is_empty());
+        w[12] = 3.0f32.to_bits();
         assert_eq!(secondary(&w), 31.0 / 16.0);
     }
 

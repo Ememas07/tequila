@@ -112,6 +112,10 @@ pub(crate) struct HostHeap {
     /// Sampler heaps with `LARP_PLANE_MAIN_HEAP`: the heap, for the
     /// depth-plane pass to bind beside a view heap's ring.
     sampler_hold: Option<std::sync::Arc<crate::host::SamplerHeapHold>>,
+    /// Sampler heaps: registration in `crate::sampler` so pre-DLSS samplers
+    /// are rewritten live when upscaler render scale changes (adapted from
+    /// larp-more-better v0.6.3, GPL-3.0-or-later).
+    _live_sampler: Option<std::sync::Arc<crate::sampler::LiveHeap>>,
     /// View heaps with `LARP_ENDED_VIEW_SWEEP`: the title slots each
     /// published key ([`HostHeap::made_ready`]) was made in, so a sweep of
     /// the slots of ended views ([`HostHeap::unmake_reset_views`]) visits
@@ -1250,6 +1254,7 @@ impl HostHeap {
         });
         let sampler_hold = (sampler && crate::perf_flags::plane_main_heap())
             .then(|| crate::host::SamplerHeapHold::new(heap.clone()));
+        let live_sampler = sampler.then(|| crate::sampler::note_heap(&heap)).flatten();
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
@@ -1313,6 +1318,7 @@ impl HostHeap {
                 .collect(),
             plane_ring,
             sampler_hold,
+            _live_sampler: live_sampler,
             ready_slots: (!sampler && crate::perf_flags::ended_view_sweep()).then(ReadySlots::new),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -1406,7 +1412,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ..Default::default()
     };
     // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    crate::sampler::clear_slot(at, || unsafe { host.device.CreateSampler(&desc, at) });
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -5879,19 +5885,27 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::mip_bias::adjust(unsafe {
+            let raw = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
+            };
+            // Serialize creation with live render-scale rewrites and track the
+            // unadjusted descriptor so pre-DLSS samplers get updated when
+            // DLSS/FSR/XeSS initializes.
+            crate::sampler::write_native(at, &raw, || {
+                let desc = crate::mip_bias::adjust(raw);
+                // SAFETY: a slot of our sampler heap.
+                unsafe { device.CreateSampler(&desc, at) };
             });
-            // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, 0, None))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::mip_bias::adjust_console(words);
-            // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            crate::sampler::write_console(at, words, || {
+                let desc = crate::mip_bias::adjust_console(words);
+                // SAFETY: a slot of our sampler heap.
+                unsafe { device.CreateSampler(&desc, at) };
+            });
             Some((None, 0, 0, None))
         }
         View::Placed(unordered, resource, desc) => {
