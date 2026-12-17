@@ -160,6 +160,7 @@ fn locked_recording<'a>(this: This) -> MutexGuard<'a, Recorded> {
 impl Drop for List {
     fn drop(&mut self) {
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+        self.recorded.get_mut().unwrap_or_else(|e| e.into_inner()).discard_hudless();
     }
 }
 
@@ -207,6 +208,8 @@ pub(crate) fn tables_done(lists: &[This]) {
         }
         let mut list = locked_recording(this);
         if !waits_in(&list) {
+            // Like detach, retire a copy if capture stopped before submit.
+            list.discard_hudless();
             list.state.tables_done();
         }
     }
@@ -894,8 +897,31 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 impl Recorded {
+    /// Copies are keyed by the address and id of each host recording.
+    /// Visit the cut parts in order, before reset or detach changes either.
+    fn finish_hudless(&mut self, finish: impl Fn(&crate::host::HostList)) {
+        if !self.state.hudless_candidate {
+            return;
+        }
+        self.state.hudless_candidate = false;
+        for host in self.earlier.iter().map(|part| &part.host).chain(self.host.as_ref()) {
+            finish(host);
+        }
+    }
+
+    fn discard_hudless(&mut self) {
+        // The recording's flag also covers capture switched off since draw.
+        self.finish_hudless(crate::hudless::list_discarded);
+    }
+
     fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
+    }
+}
+
+pub(crate) fn submit_hudless(this: This) {
+    if !this.is_null() {
+        locked_recording(this).finish_hudless(crate::hudless::list_submitted);
     }
 }
 
@@ -907,6 +933,8 @@ fn take_recording(this: This) -> Option<TakenRecording> {
     let mut list = locked_recording(this);
     let compute = list.host.as_ref()?.compute;
     let fresh = HostLease::new(spare_list(compute)?);
+    // Submission skips the HUD pass when capture has since been disabled.
+    list.discard_hudless();
     // A setup list may be resubmitted indefinitely without a reset. Leave
     // its empty placeholder in place on repeats, so even a borrowed one
     // never accumulates another pin per submission.
@@ -1220,6 +1248,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { recording(this) };
+        list.discard_hudless();
         list.uploads.clear();
         list.earlier.clear();
         list.gate.clear();
