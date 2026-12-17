@@ -8,9 +8,19 @@
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
+//!
+//! The coarse part of each wait sleeps on a thread-local high-resolution
+//! waitable timer (`CreateWaitableTimerExW` with
+//! `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, Windows 10 1803+) instead of
+//! `Sleep`'s system tick, then spins the (adaptive, `LARP_ADAPTIVE_SPIN`)
+//! tail to the deadline; `LARP_UNFOCUSED_FPS` caps the rate while the
+//! window is in the background. Both ported from `larp-more-better v0.6.3`
+//! (GPL-3.0-or-later), on top of this tree's per-kind clocks and
+//! `LARP_FLIP_REBASE`.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -61,6 +71,105 @@ fn adaptive_spin() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| default_on(std::env::var("LARP_ADAPTIVE_SPIN").ok().as_deref()));
     *ON
+}
+
+/// Thread-local high-resolution waitable timer (`CreateWaitableTimerExW`
+/// with `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`). `None` where the system
+/// refuses one, and [`sleep_coarse`] falls back to `std::thread::sleep`.
+struct HighResTimer(windows_sys::Win32::Foundation::HANDLE);
+
+impl HighResTimer {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+        };
+        // SAFETY: creating an unnamed, auto-reset high-resolution waitable timer.
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        };
+        if handle.is_null() {
+            tracing::debug!("frame pacing: no high-resolution waitable timer; coarse waits use Sleep");
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    /// Blocks for `dur`; `false` if the timer could not be armed or waited.
+    fn wait(&self, dur: Duration) -> bool {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForSingleObject};
+        // A relative due time is negative, in 100-nanosecond units.
+        let Ok(ticks) = i64::try_from(dur.as_nanos() / 100) else {
+            return false;
+        };
+        if ticks <= 0 {
+            return true;
+        }
+        let due = -ticks;
+        // SAFETY: `self.0` is a live waitable timer owned by this thread.
+        unsafe {
+            if SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0
+        }
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `CreateWaitableTimerExW` and is non-null.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+thread_local! {
+    /// `None`: not tried yet on this thread; `Some(None)`: refused.
+    static WAIT_TIMER: RefCell<Option<Option<HighResTimer>>> = const { RefCell::new(None) };
+}
+
+/// Sleeps about `dur` on this thread's high-resolution waitable timer
+/// (wake jitter ~0.3-0.6 ms instead of a whole system tick), falling back
+/// to `std::thread::sleep`. The deadline-exact part is the caller's spin.
+pub(crate) fn sleep_coarse(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let waited = WAIT_TIMER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.get_or_insert_with(HighResTimer::open).as_ref().is_some_and(|t| t.wait(dur))
+    });
+    if !waited {
+        std::thread::sleep(dur);
+    }
+}
+
+/// Sleeps `dur` with sub-50 us precision: [`sleep_coarse`] up to the last
+/// `tail`, then a spin to the exact deadline. Returns at once on zero.
+pub(crate) fn sleep_precise_tail(dur: Duration, tail: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    let (coarse, _) = sleep_spin_split(dur, tail);
+    sleep_coarse(coarse);
+    while Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+}
+
+/// [`sleep_precise_tail`] with the frame waits' fixed tail ([`SPIN_MARGIN`]).
+#[allow(dead_code)]
+pub(crate) fn sleep_precise(dur: Duration) {
+    sleep_precise_tail(dur, SPIN_MARGIN);
 }
 
 fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
@@ -115,6 +224,76 @@ fn flip_rebase() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| default_on(std::env::var("LARP_FLIP_REBASE").ok().as_deref()));
     *ON
+}
+
+/// Whether the presentation window has the focus (`crate::host`
+/// `WM_ACTIVATE`, [`set_window_focused`]). Starts focused, so headless and
+/// automated runs never throttle.
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+/// The frame interval while unfocused, in microseconds (`LARP_UNFOCUSED_FPS`,
+/// [`apply_unfocused_fps`]); 0: no cap.
+static UNFOCUSED_CAP_US: AtomicU64 = AtomicU64::new(0);
+static UNFOCUSED_CAP_INIT: std::sync::Once = std::sync::Once::new();
+
+fn fps_to_interval_us(fps: u32) -> u64 {
+    let fps = u64::from(fps.max(1));
+    (1_000_000 + fps / 2) / fps
+}
+
+/// `LARP_UNFOCUSED_FPS`: unset / empty / `0` / `off` / `false` / `no` ->
+/// `None` (no cap, the default, so unfocused benchmarks never throttle);
+/// `1..=1000` -> `Some(fps)`.
+fn parse_unfocused_fps(raw: Option<&str>) -> Option<u32> {
+    let s = raw?.trim();
+    if s.is_empty() || ["0", "off", "false", "no"].iter().any(|w| s.eq_ignore_ascii_case(w)) {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|v| (1..=1000).contains(v))
+}
+
+fn unfocused_cap_us() -> u64 {
+    UNFOCUSED_CAP_INIT.call_once(|| {
+        if let Some(fps) = parse_unfocused_fps(std::env::var("LARP_UNFOCUSED_FPS").ok().as_deref()) {
+            let us = fps_to_interval_us(fps);
+            UNFOCUSED_CAP_US.store(us, Ordering::Release);
+            tracing::info!(fps, interval_us = us, "frame interval: unfocused FPS cap armed (LARP_UNFOCUSED_FPS)");
+        }
+    });
+    UNFOCUSED_CAP_US.load(Ordering::Acquire)
+}
+
+/// The interval the clocks run at: `base`, or the unfocused cap's if the
+/// window is unfocused and that is longer.
+fn interval_for_focus(base: Duration, focused: bool, unfocused_cap_us: u64) -> Duration {
+    if focused || unfocused_cap_us == 0 {
+        base
+    } else {
+        base.max(Duration::from_micros(unfocused_cap_us))
+    }
+}
+
+/// Whether frame waits are now held to the unfocused cap: they sleep
+/// without a spin tail then, handing the CPU back.
+pub(crate) fn unfocused_throttled() -> bool {
+    !WINDOW_FOCUSED.load(Ordering::Relaxed) && unfocused_cap_us() != 0
+}
+
+/// Applies an unfocused FPS cap at runtime (`None` or `Some(0)`: none).
+pub fn apply_unfocused_fps(fps: Option<u32>) {
+    unfocused_cap_us();
+    let us = fps.filter(|&f| f > 0).map_or(0, fps_to_interval_us);
+    if UNFOCUSED_CAP_US.swap(us, Ordering::AcqRel) != us {
+        clock().refocus();
+    }
+}
+
+/// The presentation window gained (`true`) or lost the focus
+/// (`crate::host`'s `WM_ACTIVATE`, wired in the post-merge glue).
+#[allow(dead_code)]
+pub(crate) fn set_window_focused(focused: bool) {
+    if WINDOW_FOCUSED.swap(focused, Ordering::AcqRel) != focused && unfocused_cap_us() != 0 {
+        clock().refocus();
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +380,9 @@ static SMOOTH: LazyLock<bool> =
 struct FrameClock {
     /// One clock per event kind (Tequila: per-kind absolute deadlines).
     timer: Option<Clocks>,
+    /// The interval the clocks were last restarted with, before the
+    /// unfocused cap ([`interval_for_focus`]).
+    base: Option<Duration>,
     configured_fps: Option<u32>,
     live: Option<(Duration, u64)>,
     mip_sample: Option<mip_limits::Sample>,
@@ -208,6 +390,7 @@ struct FrameClock {
 
 static CLOCK: Mutex<FrameClock> = Mutex::new(FrameClock {
     timer: None,
+    base: None,
     configured_fps: None,
     live: None,
     mip_sample: None,
@@ -246,12 +429,29 @@ impl FrameClock {
         tracing::info!(fps, ?interval, "frame interval: applied live frame_rate setting");
     }
 
-    fn restart(&mut self, interval: Duration) {
+    fn restart(&mut self, base: Duration) {
+        self.base = Some(base);
+        let interval =
+            interval_for_focus(base, WINDOW_FOCUSED.load(Ordering::Relaxed), unfocused_cap_us());
         // A new interval starts from now, after the last tick handed out.
         let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
         let clock = Clock { start: Instant::now(), interval, first, earliest: None, rebase: flip_rebase() };
         self.timer = Some([clock; LAST.len()]);
         crate::reflex::frame_limit(interval);
+    }
+
+    /// The focus or the unfocused cap changed: running clocks restart at the
+    /// interval for it. Clocks not started yet start right at their first wait.
+    fn refocus(&mut self) {
+        if self.timer.is_some() {
+            let base = self.base.unwrap_or(SIXTIETH);
+            self.restart(base);
+            tracing::info!(
+                focused = WINDOW_FOCUSED.load(Ordering::Relaxed),
+                interval = ?self.timer.as_ref().map(|t| t[0].interval),
+                "frame interval: window focus changed"
+            );
+        }
     }
 
     fn effective_interval_us(&self, asked_us: u32, frame: u64) -> Duration {
@@ -353,11 +553,15 @@ pub(crate) extern "system" fn wait(
     let (wait, poll, planned_at) = {
         let mut clocks = clock();
         let now = Instant::now();
-        let clocks = clocks.timer.get_or_insert_with(|| {
-            crate::reflex::frame_limit(SIXTIETH);
+        let FrameClock { timer, base, .. } = &mut *clocks;
+        let clocks = timer.get_or_insert_with(|| {
+            *base = Some(SIXTIETH);
+            let interval =
+                interval_for_focus(SIXTIETH, WINDOW_FOCUSED.load(Ordering::Relaxed), unfocused_cap_us());
+            crate::reflex::frame_limit(interval);
             [Clock {
                 start: now,
-                interval: SIXTIETH,
+                interval,
                 first: 0,
                 earliest: None,
                 rebase: flip_rebase(),
@@ -375,8 +579,14 @@ pub(crate) extern "system" fn wait(
     let adaptive_us = (wait.smooth || adaptive_spin()).then_some(&SPIN_US[index]);
     let (blocked, _late) = if wait.deadline <= planned_at {
         (Duration::ZERO, Duration::ZERO)
+    } else if unfocused_throttled() {
+        // In the background: no spin tail, the CPU goes back to the system.
+        let start = Instant::now();
+        sleep_coarse(wait.deadline.saturating_duration_since(start));
+        let end = Instant::now();
+        (end - start, end.saturating_duration_since(wait.deadline))
     } else {
-        wait_until(wait.deadline, adaptive_us, Instant::now, std::thread::sleep)
+        wait_until(wait.deadline, adaptive_us, Instant::now, sleep_coarse)
     };
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
@@ -476,6 +686,61 @@ mod tests {
         );
 
         assert_eq!(wait_until(Instant::now(), None, Instant::now, |_| panic!()).0, Duration::ZERO);
+    }
+
+    #[test]
+    fn sleep_precise_zero_returns_immediately() {
+        let t = Instant::now();
+        for _ in 0..1000 {
+            sleep_precise(Duration::ZERO);
+        }
+        assert!(t.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn sleep_precise_reaches_deadline() {
+        for target in [Duration::from_micros(300), Duration::from_millis(3), Duration::from_millis(5)] {
+            let t = Instant::now();
+            sleep_precise(target);
+            let elapsed = t.elapsed();
+            assert!(elapsed >= target, "woke early: {elapsed:?} < {target:?}");
+        }
+        let t = Instant::now();
+        sleep_precise_tail(Duration::from_millis(4), Duration::ZERO);
+        assert!(t.elapsed() >= Duration::from_millis(4), "a zero tail still ends at the deadline");
+    }
+
+    #[test]
+    fn high_resolution_coarse_sleep_waits_at_least_its_time() {
+        let target = Duration::from_millis(2);
+        let t = Instant::now();
+        sleep_coarse(target);
+        // The waitable timer never fires early; the fallback Sleep neither.
+        assert!(t.elapsed() + Duration::from_micros(100) >= target);
+        sleep_coarse(Duration::ZERO);
+    }
+
+    #[test]
+    fn unfocused_fps_parses_off_words_and_bounds() {
+        for off in [None, Some(""), Some(" "), Some("0"), Some("off"), Some("FALSE"), Some("no")] {
+            assert_eq!(parse_unfocused_fps(off), None, "{off:?}");
+        }
+        assert_eq!(parse_unfocused_fps(Some(" 30 ")), Some(30));
+        assert_eq!(parse_unfocused_fps(Some("1000")), Some(1000));
+        assert_eq!(parse_unfocused_fps(Some("1001")), None);
+        assert_eq!(parse_unfocused_fps(Some("abc")), None);
+        assert_eq!(fps_to_interval_us(30), 33_333);
+        assert_eq!(fps_to_interval_us(60), 16_667);
+    }
+
+    #[test]
+    fn unfocused_cap_only_lengthens_the_interval_while_unfocused() {
+        let base = Duration::from_micros(16_667);
+        assert_eq!(interval_for_focus(base, true, 33_333), base, "focused: never throttled");
+        assert_eq!(interval_for_focus(base, false, 0), base, "no cap: never throttled");
+        assert_eq!(interval_for_focus(base, false, 33_333), Duration::from_micros(33_333));
+        // A cap above the title's own rate never speeds it up.
+        assert_eq!(interval_for_focus(Duration::from_micros(40_000), false, 33_333), Duration::from_micros(40_000));
     }
 
     fn test_clock() -> Clock {
