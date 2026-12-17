@@ -1,6 +1,9 @@
 //! Ahead-of-frame view-heap buffer refreshes, adapted from larp-more-better
-//! v0.6.3 (GPL-3.0-or-later). Off by default. `order` records synchronously
-//! into a separate list. `on` pre-records at Present on a dedicated worker.
+//! v0.6.3 (GPL-3.0-or-later). On by default since Wave 6 (`LARP_HEAP_AHEAD`
+//! unset, `1` or `on`): pre-records at Present on a dedicated worker; an RTX
+//! 4080 drive measured 1% lows 28.0 -> 30.7 FPS and stutters 1.50% -> 0.89%.
+//! `0` / `off` turns it off; `order` records synchronously into a separate
+//! list.
 //!
 //! Each recording retains its exact pass across Present and list cuts.
 //! Detachment takes that closed list once, after any waits and immediately
@@ -35,14 +38,17 @@ enum Mode {
     Order,
 }
 
+/// The mode `LARP_HEAP_AHEAD`'s value asks for: [`Mode::Ahead`] when unset
+/// or empty (default on), [`Mode::Off`] for `0` / `off` / `false` / `no`,
+/// [`Mode::Order`] for `order`.
 fn parse_mode(raw: Option<&str>) -> Mode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "0" | "off" | "false" | "no") => Mode::Off,
+        None | Some("" | "1" | "on" | "true" | "yes") => Mode::Ahead,
+        Some("0" | "off" | "false" | "no") => Mode::Off,
         Some("order") => Mode::Order,
-        Some("1" | "on" | "true" | "yes") => Mode::Ahead,
         Some(other) => {
-            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using off");
-            Mode::Off
+            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using the default (on)");
+            Mode::Ahead
         }
     }
 }
@@ -197,7 +203,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Work>> {
     WORKER
         .get_or_init(|| {
             if !crate::host::late() {
-                tracing::warn!("LARP_HEAP_AHEAD=1 needs late submissions; pass stays inline");
+                tracing::warn!("LARP_HEAP_AHEAD (on) needs late submissions; pass stays inline");
                 return None;
             }
             let (tx, rx) = mpsc::sync_channel::<Work>(2);
@@ -227,7 +233,7 @@ fn worker() -> Option<&'static mpsc::SyncSender<Work>> {
                 tracing::warn!(%error, "heap ahead: worker unavailable, keeping inline refresh");
                 return None;
             }
-            tracing::info!("view-heap buffer pass: dedicated worker (LARP_HEAP_AHEAD=1)");
+            tracing::info!("view-heap buffer pass: dedicated worker (LARP_HEAP_AHEAD on; 0 turns it off)");
             Some(tx)
         })
         .as_ref()
@@ -349,15 +355,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bare_exe_defaults_heap_ahead_to_off() {
-        assert_eq!(parse_mode(None), Mode::Off);
-        assert_eq!(parse_mode(Some("")), Mode::Off);
-        assert_eq!(parse_mode(Some("   ")), Mode::Off);
-        assert_eq!(parse_mode(Some("0")), Mode::Off);
+    fn bare_exe_defaults_heap_ahead_to_on() {
+        assert_eq!(parse_mode(None), Mode::Ahead);
+        assert_eq!(parse_mode(Some("")), Mode::Ahead);
+        assert_eq!(parse_mode(Some("   ")), Mode::Ahead);
         assert_eq!(parse_mode(Some("1")), Mode::Ahead);
         assert_eq!(parse_mode(Some("on")), Mode::Ahead);
+        assert_eq!(parse_mode(Some(" ON ")), Mode::Ahead);
+        assert_eq!(parse_mode(Some("bogus")), Mode::Ahead);
+    }
+
+    #[test]
+    fn heap_ahead_keeps_its_opt_out_and_ordered_opt_in() {
+        for off in ["0", "off", "OFF", " 0 ", "false", "no"] {
+            assert_eq!(parse_mode(Some(off)), Mode::Off, "{off:?}");
+        }
         assert_eq!(parse_mode(Some("order")), Mode::Order);
-        assert_eq!(parse_mode(Some("bogus")), Mode::Off);
+        assert_eq!(parse_mode(Some(" Order ")), Mode::Order);
     }
 
     #[test]

@@ -39,8 +39,79 @@ pub(crate) fn bounded_reap() -> bool {
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
-// Allocate the padded locks directly on the heap (256 KiB at most).
+// Allocate the padded locks directly on the heap (1 MiB at most).
+/// The stripes of the original mapping (`LARP_DESCRIPTOR_STRIPES=0`):
+/// `index % 4096`.
 const STRIPES: usize = 4096;
+
+/// How a heap's slots map to their stripe locks, fixed for the heap's life:
+/// every reader, writer and try-lock of a slot picks the same stripe.
+/// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later),
+/// `descriptor/host/stripes.rs`.
+///
+/// `LARP_DESCRIPTOR_STRIPES` (read once): `2` (default) hashes a slot into
+/// at most 16,384 cache-line locks with a Fibonacci multiply
+/// (`index * 0x9e3779b1 >> (32 - bits)`), so the power-of-two strides
+/// texture-view bursts write in (every 4096th slot under `index % 4096`)
+/// spread over the locks instead of piling onto a few across the 5–8
+/// subrender workers; `1` hashes into at most 1,024; `0` keeps the
+/// original `index % 4096`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stripes {
+    bits: u32,
+    hash: bool,
+}
+
+/// The most hashed stripes (`LARP_DESCRIPTOR_STRIPES=2`, default): 2^14.
+const HASHED_BITS: u32 = 14;
+
+impl Stripes {
+    /// The mapping for a heap of `count` slots in mode `mode`.
+    pub(crate) fn new(count: usize, mode: u8) -> Self {
+        let cap = match mode {
+            0 => return Self { bits: STRIPES.trailing_zeros(), hash: false },
+            1 => 10,
+            _ => HASHED_BITS,
+        };
+        let bits = count.clamp(1, 1 << cap).next_power_of_two().trailing_zeros().clamp(6, cap);
+        Self { bits, hash: true }
+    }
+
+    /// The mode `LARP_DESCRIPTOR_STRIPES` asks for (2 when unset or unknown).
+    fn mode() -> u8 {
+        static MODE: OnceLock<u8> = OnceLock::new();
+        *MODE.get_or_init(|| {
+            let mode = parse_stripes_mode(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
+            tracing::info!(mode, "descriptor slot locks: stripe mapping (LARP_DESCRIPTOR_STRIPES; 2 hashed 16384, 1 hashed 1024, 0 index % 4096)");
+            mode
+        })
+    }
+
+    /// How many locks the mapping uses.
+    pub(crate) fn len(&self) -> usize {
+        1 << self.bits
+    }
+
+    /// The stripe of slot `index`.
+    #[inline]
+    pub(crate) fn at(&self, index: u32) -> usize {
+        if self.hash {
+            (index.wrapping_mul(0x9e37_79b1) >> (32 - self.bits)) as usize
+        } else {
+            index as usize % STRIPES
+        }
+    }
+}
+
+/// `LARP_DESCRIPTOR_STRIPES`'s value as a mode: `0`, `1` or `2` (the
+/// default, also for an unset, empty or unknown value).
+fn parse_stripes_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("1") => 1,
+        _ => 2,
+    }
+}
 
 #[repr(align(64))]
 struct Stripe(Mutex<()>);
@@ -48,6 +119,7 @@ struct Stripe(Mutex<()>);
 pub(crate) struct Striped {
     locks: Box<[Stripe]>,
     keys: Box<[AtomicU64]>,
+    map: Stripes,
 }
 
 /// The record keys of a host heap. All changes to a slot go through its
@@ -74,14 +146,22 @@ impl Made {
         let striped = *STRIPED.get_or_init(|| {
             !std::env::var("LARP_VIEW_STRIPES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
         });
-        Self::with_stripes(count, striped)
+        Self::with_mapping(count, striped.then(|| Stripes::new(count, Stripes::mode())))
     }
 
+    #[cfg(test)]
     fn with_stripes(count: usize, striped: bool) -> Self {
-        if striped {
+        Self::with_mapping(count, striped.then(|| Stripes::new(count, 0)))
+    }
+
+    fn with_mapping(count: usize, map: Option<Stripes>) -> Self {
+        if let Some(map) = map {
+            // The original mapping never made more locks than slots.
+            let locks = if map.hash { map.len() } else { count.clamp(1, STRIPES) };
             Self::Striped(Box::new(Striped {
-                locks: (0..count.min(STRIPES)).map(|_| Stripe(Mutex::new(()))).collect(),
+                locks: (0..locks).map(|_| Stripe(Mutex::new(()))).collect(),
                 keys: (0..count).map(|_| AtomicU64::new(0)).collect(),
+                map,
             }))
         } else {
             Self::Single(Mutex::new(vec![0; count]))
@@ -93,7 +173,7 @@ impl Made {
         match self {
             Self::Single(keys) => MadeSlot::Single(lock(keys), index),
             Self::Striped(table) => MadeSlot::Striped {
-                _lock: lock(&table.locks[index % STRIPES].0),
+                _lock: lock(&table.locks[table.map.at(index as u32)].0),
                 key: &table.keys[index],
             },
         }
@@ -104,7 +184,7 @@ impl Made {
         match self {
             Self::Single(keys) => Some(MadeSlot::Single(try_lock(keys)?, index)),
             Self::Striped(table) => Some(MadeSlot::Striped {
-                _lock: try_lock(&table.locks[index % STRIPES].0)?,
+                _lock: try_lock(&table.locks[table.map.at(index as u32)].0)?,
                 key: &table.keys[index],
             }),
         }
@@ -129,7 +209,73 @@ impl MadeSlot<'_> {
 
 #[cfg(test)]
 mod made_tests {
-    use super::{Made, STRIPES};
+    use super::{Made, STRIPES, Stripes, parse_stripes_mode};
+
+    #[test]
+    fn descriptor_stripes_are_bounded_and_spread_regular_strides() {
+        for size in [0, 1, 63, 128, 4096, 1_000_000, u32::MAX as usize] {
+            for mode in [0, 1, 2] {
+                let map = Stripes::new(size, mode);
+                assert!((64..=16_384).contains(&map.len()), "{size} {mode}");
+                for i in 0..10_000 {
+                    assert!(map.at(i) < map.len());
+                }
+            }
+        }
+        // A large view heap gets the full 16,384 hashed stripes by default.
+        let m = Stripes::new(1 << 20, 2);
+        assert_eq!(m.len(), 16_384);
+        assert_eq!(m.at(0), 0);
+        assert_eq!(m.at(1), (0x9e37_79b1u32 >> 18) as usize);
+        // Strides that alias under `% 4096` spread over the hashed stripes.
+        for stride in [64u32, 256, 1024, 4096] {
+            let hit: std::collections::HashSet<_> = (0..256).map(|i| m.at(i * stride)).collect();
+            assert!(hit.len() > 200, "stride {stride}: {} stripes", hit.len());
+        }
+        let legacy = Stripes::new(1 << 20, 0);
+        assert_eq!((0..256).map(|i| legacy.at(i * 4096)).collect::<std::collections::HashSet<_>>().len(), 1);
+        // A small heap needs no more locks than slots (at least 64).
+        assert_eq!(Stripes::new(100, 2).len(), 128);
+        assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
+    }
+
+    #[test]
+    fn stripes_mode_defaults_to_hashed_16384() {
+        assert_eq!(parse_stripes_mode(None), 2);
+        assert_eq!(parse_stripes_mode(Some("")), 2);
+        assert_eq!(parse_stripes_mode(Some("bogus")), 2);
+        assert_eq!(parse_stripes_mode(Some(" 2 ")), 2);
+        assert_eq!(parse_stripes_mode(Some("1")), 1);
+        assert_eq!(parse_stripes_mode(Some(" 0")), 0);
+        let legacy = Stripes::new(1_000_000, 0);
+        assert_eq!(legacy.len(), STRIPES);
+        for i in [0, 1, 4095, 4096, 999_999, u32::MAX] {
+            assert_eq!(legacy.at(i), i as usize % STRIPES);
+        }
+    }
+
+    #[test]
+    fn hashed_stripes_keep_every_slot_on_one_lock() {
+        let map = Stripes::new(1 << 16, 2);
+        let made = Made::with_mapping(1 << 16, Some(map));
+        // Neighbours never share a stripe (the hash spreads them); slots far
+        // apart do.
+        assert!((1..64).all(|b| map.at(b) != map.at(0)));
+        let a = 0;
+        let b = (1..1u32 << 16).find(|&b| map.at(b) == map.at(a)).expect("two slots sharing a stripe");
+        let mut first = made.lock(a);
+        first.set(7);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(made.try_lock(a).is_none());
+                assert!(made.try_lock(b).is_none(), "slots on one stripe share its lock");
+            });
+        });
+        drop(first);
+        made.lock(b).set(9);
+        assert_eq!(made.lock(a).get(), 7);
+        assert_eq!(made.lock(b).get(), 9);
+    }
 
     #[test]
     fn unrelated_slots_can_progress_without_exposing_a_write_in_flight() {
