@@ -33,6 +33,12 @@ mod halves;
 /// A mesh program's own counts (`LARP_MESH_EXACT`, [`super::meshexact`]), a child module likewise.
 #[path = "meshcounts.rs"]
 mod meshcounts;
+#[path = "exchanges.rs"]
+#[allow(dead_code)]
+mod exchanges;
+#[path = "lower/perm.rs"]
+#[allow(dead_code)]
+mod perm;
 use super::meshexact::MeshExact;
 
 type Why = &'static str;

@@ -24,6 +24,8 @@ mod allocators;
 mod askwhy;
 mod texheap;
 mod barriers;
+#[allow(dead_code)]
+mod bubbles;
 mod byteviews;
 mod cullfirst;
 mod culltrace;
@@ -139,8 +141,16 @@ mod stall;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
 pub mod streamed;
+#[allow(dead_code)]
+mod t4;
 pub mod tablefill;
+#[allow(dead_code)]
+pub(crate) mod uber_guard;
+#[allow(dead_code)]
+pub(crate) mod uber_spec;
 mod vmcalls;
+#[allow(dead_code)]
+pub(crate) mod w4;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;

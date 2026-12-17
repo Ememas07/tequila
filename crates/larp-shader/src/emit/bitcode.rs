@@ -17,6 +17,10 @@ pub mod opt;
 mod pairs;
 pub(crate) mod reuse;
 pub(crate) mod structural;
+#[allow(dead_code)]
+pub(crate) mod uniform_analysis;
+#[allow(dead_code)]
+pub(crate) mod uniformity;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).

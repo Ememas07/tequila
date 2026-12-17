@@ -109,6 +109,8 @@ mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
 pub mod sites;
+#[allow(dead_code)]
+pub(crate) mod const_fold;
 mod container;
 mod counted;
 mod f16native;
@@ -123,6 +125,8 @@ mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
 mod rect;
 mod sampler;
+#[allow(dead_code)]
+pub mod store_provenance;
 pub(crate) mod tile_balance;
 mod shader;
 mod threading;

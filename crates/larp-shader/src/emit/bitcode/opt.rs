@@ -88,6 +88,8 @@ pub(crate) mod flm3;
 pub(crate) mod flm_bounds;
 pub(crate) mod gfx_flow;
 mod guarded;
+#[allow(dead_code)]
+pub(crate) mod guarded_facts;
 pub(crate) mod half_lanes;
 mod lanes;
 pub(crate) mod mesh_fold_v2;

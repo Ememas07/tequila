@@ -1503,6 +1503,10 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 mod created;
+#[allow(dead_code)]
+pub(crate) mod cs_canon;
+#[allow(dead_code)]
+pub(crate) mod gfx_canon;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
