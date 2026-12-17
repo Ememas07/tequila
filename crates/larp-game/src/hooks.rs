@@ -717,6 +717,12 @@ pub struct StreamPager {
     /// a copy is wanted, `xmem_new16`, the size of a plain texture.
     pub readback_dest: Function,
     pub readback_calls: ReadbackCalls,
+    /// `0x20CF700(free_bytes)`: stores `(free_bytes >> 16) as i32` free
+    /// 64 KiB pages at `[job + 0x24]`, which `0x43C513D` (`shl eax, 0x10;
+    /// movsxd rcx, eax`) later turns back into bytes. Detoured to clamp it
+    /// to `0x7FFF` pages before a stream pool above 2 GiB free can make
+    /// that product negative (`apps/larp` `hooks.rs` `mip_clamp_installed`).
+    pub mip_job_alloc: Function,
     /// Offsets in the image of `g_xmem_pager_lock` and the functions that
     /// take and give it.
     pub lock: usize,
@@ -1279,6 +1285,40 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    /// The three hottest title CPU functions, replaced with host versions
+    /// that spin politely (`apps/larp` `hooks.rs` `spin_fixes`,
+    /// `LARP_TTAS_SPINFIX`).
+    pub spin_fixes: Option<SpinFixes>,
+}
+
+/// Hot spinlock, MPMC job-queue pop, and transient-heap contention fixes
+/// (`LARP_TTAS_SPINFIX`, default ON), from larp-more-better v0.6.3
+/// (GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct SpinFixes {
+    /// `sysCriticalSectionToken::Lock` (`0x4B40`, 14,586 call sites): the
+    /// global recursive critical section, a raw 1,000-iteration
+    /// `LOCK CMPXCHG` spin loop with no `PAUSE` (each probe takes the line
+    /// for ownership).
+    pub critical_lock: Function,
+    /// Slow waiter helper (`0xA7_C330`) called once the spin budget expires.
+    pub critical_slow_wait: usize,
+    /// `GetCurrentThreadId` IAT thunk (`0x10D_65A0`) and the title's TLS
+    /// cache of it (`0x1454` into its static TLS block).
+    pub get_current_tid: usize,
+    pub tls_tid_at: usize,
+    /// Bounded 2048-slot Vyukov MPMC job-queue pop (`0x4D9_DA60`) with no
+    /// `PAUSE` on its retries.
+    pub mpmc_pop: Function,
+    /// `g_frameheap` bump allocator (`0x3_1E30`): 64-bit `DIV` GCD/modulo
+    /// loops on every allocation.
+    pub frameheap_alloc: Function,
+    pub frameheap_align_table: usize,
+    pub frameheap_bias: usize,
+    pub frameheap_base: usize,
+    pub frameheap_buffers: usize,
+    pub frameheap_buffer_stride: usize,
+    pub frameheap_state: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1443,6 +1483,12 @@ const HOOKS: &[Hooks] = &[Hooks {
             copy_wanted: 0x4F6_68F0,
             new16: 0x4F9_7130,
             plain_size: 0x97_9820,
+        },
+        // `push rsi`, `push rdi`, `sub rsp, 28h`, `mov rdi, rcx` (0x20CF700).
+        mip_job_alloc: Function {
+            rva: 0x20C_F700,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF],
+            rip_relative: &[],
         },
         lock: 0x71B_FAD8,
         lock_fn: 0x4B40,
@@ -2174,6 +2220,38 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    // larp-more-better v0.6.3 (GPL-3.0-or-later), byte-for-byte.
+    spin_fixes: Some(SpinFixes {
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 28h.
+        critical_lock: Function {
+            rva: 0x4B40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        critical_slow_wait: 0xA7_C330,
+        get_current_tid: 0x10D_65A0,
+        tls_tid_at: 0x1454,
+        // mov eax, [rcx+4]; mov r8d, eax; mov edx, eax.
+        mpmc_pop: Function {
+            rva: 0x4D9_DA60,
+            entry: &[0x8B, 0x41, 0x04, 0x41, 0x89, 0xC0, 0x89, 0xC2],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 38h.
+        frameheap_alloc: Function {
+            rva: 0x3_1E30,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
+            ],
+            rip_relative: &[],
+        },
+        frameheap_align_table: 0x620_85C0,
+        frameheap_bias: 0x77A_E2A0,
+        frameheap_base: 0x77A_E310,
+        frameheap_buffers: 0x77A_E1D0,
+        frameheap_buffer_stride: 0x18,
+        frameheap_state: 0x77A_E340,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2460,5 +2538,48 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn spin_fix_sites_match_larp_more_better_v063() {
+        let s = retail().spin_fixes.expect("1.0.2.1 spin_fixes entry");
+        assert_eq!(s.critical_lock.rva, 0x4B40);
+        assert_eq!(s.mpmc_pop.rva, 0x4D9_DA60);
+        assert_eq!(s.frameheap_alloc.rva, 0x3_1E30);
+        assert_eq!((s.critical_slow_wait, s.get_current_tid, s.tls_tid_at), (0xA7_C330, 0x10D_65A0, 0x1454));
+        assert_eq!(
+            [s.frameheap_align_table, s.frameheap_bias, s.frameheap_base, s.frameheap_buffers, s.frameheap_state],
+            [0x620_85C0, 0x77A_E2A0, 0x77A_E310, 0x77A_E1D0, 0x77A_E340]
+        );
+        assert_eq!(s.frameheap_buffer_stride, 0x18);
+        for (name, f) in [("critical_lock", s.critical_lock), ("mpmc_pop", s.mpmc_pop), ("frameheap_alloc", s.frameheap_alloc)] {
+            // `larp_loader::replace` / `detour` take 5..=19 whole bytes.
+            assert!((5..=19).contains(&f.entry.len()), "{name}: {} bytes", f.entry.len());
+            assert!(f.rip_relative.is_empty(), "{name}: no RIP-relative operand is copied");
+        }
+        // The lock's first six bytes are the ones every other caller of it
+        // checks (range allocator, native actions): the spin fix must go in
+        // after them.
+        let r = retail().range_allocator.unwrap();
+        assert_eq!(r.lock.rva, s.critical_lock.rva);
+        assert_eq!(s.critical_lock.entry[..r.lock.entry.len()], *r.lock.entry);
+        // `mov eax, [rcx+4]` reads the dequeue cursor the replacement CASes.
+        assert_eq!(s.mpmc_pop.entry[..3], [0x8B, 0x41, 0x04]);
+        // Prologue ends `sub rsp, imm8` on both pushes-only functions.
+        assert_eq!(s.critical_lock.entry[s.critical_lock.entry.len() - 4..], [0x48, 0x83, 0xEC, 0x28]);
+        assert_eq!(s.frameheap_alloc.entry[s.frameheap_alloc.entry.len() - 4..], [0x48, 0x83, 0xEC, 0x38]);
+        assert!(hooks(&"0".repeat(64)).and_then(|h| h.spin_fixes).is_none());
+    }
+
+    #[test]
+    fn mip_job_alloc_is_its_own_site_with_a_plain_prologue() {
+        let p = retail().stream_pager.unwrap();
+        let f = p.mip_job_alloc;
+        assert_eq!(f.rva, 0x20C_F700);
+        assert_eq!(f.entry, [0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCF]);
+        assert!(f.rip_relative.is_empty());
+        for other in [p.init, p.alloc_map, p.free_map, p.span_encode, p.readback_dest] {
+            assert_ne!(other.rva, f.rva);
+        }
     }
 }
