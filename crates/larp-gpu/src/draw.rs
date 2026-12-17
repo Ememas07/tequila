@@ -259,7 +259,7 @@ fn quad_report(frames: f64) {
 }
 
 /// Default-on runtime optimization flag (mirrors Whiskey's `optimization`).
-fn opt_flag(name: &str) -> bool {
+pub(crate) fn opt_flag(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
         !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
     })
@@ -820,6 +820,11 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// Highest heap pass stamp this list part must observe before close
+    /// ([`State::settle_heap_pass`]).
+    heap_pass_owed: u64,
+    /// View heap handle captured when this list part owed a heap pass.
+    heap_pass_heap: usize,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -4232,6 +4237,199 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+// Heap pass gate: ported from VODKA v0.7.7 976bcc1 ("defer heap-pass wait
+// to list close"), GPL-3.0-or-later; Copyright (C) skuzadev and VODKA
+// contributors.
+
+/// A list may keep recording behind a running pass, but cannot close until
+/// a pass at least as recent has published all its descriptor and refresh
+/// work.
+pub(crate) struct HeapPassGate {
+    completed: AtomicU64,
+    running: std::sync::Mutex<()>,
+}
+
+pub(crate) enum PassTurn<'a> {
+    Done,
+    Owed,
+    Run(PassRun<'a>),
+}
+
+pub(crate) struct PassRun<'a> {
+    gate: &'a HeapPassGate,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl HeapPassGate {
+    const fn new() -> Self {
+        Self { completed: AtomicU64::new(0), running: std::sync::Mutex::new(()) }
+    }
+
+    /// Whose turn the pass of `stamp` is: done already, owed (another
+    /// list part runs one and `wait` is false), or this caller's.
+    fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
+        if self.completed.load(Ordering::Acquire) >= stamp {
+            return PassTurn::Done;
+        }
+        let guard = if wait {
+            self.running.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.running.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return PassTurn::Owed,
+            }
+        };
+        if self.completed.load(Ordering::Relaxed) >= stamp {
+            return PassTurn::Done;
+        }
+        PassTurn::Run(PassRun { gate: self, stamp, _lock: guard })
+    }
+}
+
+impl PassRun<'_> {
+    fn finish(self) {
+        self.gate.completed.store(self.stamp, Ordering::Release);
+    }
+}
+
+static HEAP_PASS: HeapPassGate = HeapPassGate::new();
+/// Heap passes owed instead of waited for, and the settles at list close
+/// that had to wait (with their microseconds).
+pub(crate) static HEAP_PASS_OWED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_PASS_SETTLE_WAITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_PASS_SETTLE_MICROS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_HEAP_PASS_DEFER_WAIT` (default on; `0`/`off`/`false` waits for a
+/// running pass at the bind, as before).
+fn defer_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_HEAP_PASS_DEFER_WAIT"))
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{HeapPassGate, Ordering, PassRun, PassTurn};
+    use std::sync::Barrier;
+
+    fn start(gate: &HeapPassGate, stamp: u64) -> PassRun<'_> {
+        let PassTurn::Run(pass) = gate.turn(stamp, true) else { panic!("pass already complete") };
+        pass
+    }
+
+    #[test]
+    fn a_running_pass_is_owed_not_waited_for() {
+        let gate = HeapPassGate::new();
+        let owner = start(&gate, 1);
+        assert!(matches!(gate.turn(1, false), PassTurn::Owed));
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+        owner.finish();
+    }
+
+    #[test]
+    fn settle_waits_until_the_running_pass_finishes() {
+        let gate = HeapPassGate::new();
+        let ready = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let owner = start(&gate, 7);
+            let waiter = scope.spawn(|| {
+                assert!(matches!(gate.turn(7, false), PassTurn::Owed));
+                ready.wait();
+                assert!(matches!(gate.turn(7, true), PassTurn::Done));
+                assert_eq!(gate.completed.load(Ordering::Acquire), 7);
+            });
+            ready.wait();
+            assert!(!waiter.is_finished());
+            owner.finish();
+        });
+    }
+
+    #[test]
+    fn settle_runs_the_pass_an_unwound_owner_left() {
+        let gate = HeapPassGate::new();
+        let result = std::panic::catch_unwind(|| {
+            let _owner = start(&gate, 5);
+            assert!(matches!(gate.turn(5, false), PassTurn::Owed));
+            panic!("owner unwound");
+        });
+        assert!(result.is_err());
+        assert!(gate.running.is_poisoned());
+        start(&gate, 5).finish();
+        assert!(matches!(gate.turn(5, true), PassTurn::Done));
+    }
+
+    #[test]
+    fn a_finished_stamp_is_never_run_again() {
+        let gate = HeapPassGate::new();
+        start(&gate, 7).finish();
+        let _owner = start(&gate, 8);
+        for stamp in 0..=7 {
+            for wait in [false, true] {
+                assert!(matches!(gate.turn(stamp, wait), PassTurn::Done));
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_running_pass_leaves_the_newer_stamp_to_the_settler() {
+        let gate = HeapPassGate::new();
+        let owner = start(&gate, 3);
+        assert!(matches!(gate.turn(4, false), PassTurn::Owed));
+        owner.finish();
+        start(&gate, 4).finish();
+        assert_eq!(gate.completed.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn an_unfinished_pass_is_not_published_on_drop() {
+        let gate = HeapPassGate::new();
+        drop(start(&gate, 1));
+        let PassTurn::Run(pass) = gate.turn(1, false) else { panic!("unfinished stamp lost") };
+        pass.finish();
+        assert_eq!(gate.completed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn eight_recorders_run_each_stamp_once() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = HeapPassGate::new();
+        let runs: Vec<_> = (0..10_000).map(|_| AtomicUsize::new(0)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for (i, count) in runs.iter().enumerate() {
+                        let stamp = i as u64 + 1;
+                        let turn = match gate.turn(stamp, false) {
+                            PassTurn::Owed => gate.turn(stamp, true),
+                            other => other,
+                        };
+                        match turn {
+                            PassTurn::Run(pass) => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                pass.finish();
+                            }
+                            PassTurn::Done => {}
+                            PassTurn::Owed => panic!("unsettled debt"),
+                        }
+                        assert!(gate.completed.load(Ordering::Acquire) >= stamp);
+                    }
+                });
+            }
+        });
+        assert!(runs.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn an_owing_state_resets_its_debt() {
+        let mut state = Box::<super::State>::default();
+        state.heap_pass_owed = 9;
+        state.heap_pass_heap = 0x1234;
+        state.clear();
+        assert_eq!((state.heap_pass_owed, state.heap_pass_heap), (0, 0));
+    }
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -5506,6 +5704,8 @@ impl State {
             bundle_slots,
             bundle_records,
             promoted_stage_cache,
+            heap_pass_owed,
+            heap_pass_heap,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -5613,11 +5813,25 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_records.clear();
         promoted_stage_cache.invalidate();
+        *heap_pass_owed = 0;
+        *heap_pass_heap = 0;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
-    /// before `list` is checked for `untouched()` or closed.
+    /// before `list` is checked for `untouched()` or closed, and settles a
+    /// heap pass the list part owes ([`State::settle_heap_pass`]): every
+    /// caller (`crate::list`'s cut, end at a write and close) is where
+    /// VODKA v0.7.7 settles before close.
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
+        self.flush_kept_holds(list);
+        if self.heap_pass_owed != 0 {
+            self.settle_heap_pass(list);
+            // The pass may have buffered holds of its own.
+            self.flush_kept_holds(list);
+        }
+    }
+
+    fn flush_kept_holds(&mut self, list: &HostList) {
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
         }
@@ -7559,19 +7773,12 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
-        /// Views of the pass between two looks at whether the device is gone.
-        const HEAP_DEVICE_CHECK: usize = 512;
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
         if let Some(gpu) = self.heap_tables[0].fast(id, self.heaps) {
             return Some(gpu);
         }
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let (heap_handle, heap) = self.view_heap()?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         if self.heap_tables[0].asked(id, gpu) {
@@ -7597,30 +7804,73 @@ impl State {
         // Publish the frame stamp only after all descriptor updates and refresh
         // requests are recorded so concurrent list recorders on the same frame
         // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
-        }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
-                }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+        // A list that finds another list's pass running owes it instead of
+        // waiting here: it keeps recording and settles before it closes
+        // ([`State::settle_before_close`], `LARP_HEAP_PASS_DEFER_WAIT`).
+        let stamp = crate::frame::current().saturating_add(1);
+        match HEAP_PASS.turn(stamp, !defer_wait()) {
+            PassTurn::Done => {}
+            PassTurn::Owed => {
+                self.heap_pass_owed = self.heap_pass_owed.max(stamp);
+                // The view heap itself, not `heaps[0]` (which may be the
+                // sampler heap): a settle runs the pass over this heap.
+                self.heap_pass_heap = heap_handle;
+                HEAP_PASS_OWED.fetch_add(1, Ordering::Relaxed);
             }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
-            }
+            PassTurn::Run(pass) => Self::run_heap_pass(list, heap, host, pass),
         }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            return Some(gpu);
+        Some(gpu)
+    }
+
+    /// Settles the heap pass this list part owes before it closes, is cut
+    /// or ends at a write: a previous owner may have unwound, or finished
+    /// only an earlier frame's pass (larp #5504). Ported from VODKA v0.7.7
+    /// 976bcc1 (GPL-3.0-or-later).
+    fn settle_heap_pass(&mut self, list: &HostList) {
+        let owed = std::mem::take(&mut self.heap_pass_owed);
+        let owed_heap = std::mem::take(&mut self.heap_pass_heap);
+        if owed == 0 || HEAP_PASS.completed.load(Ordering::Acquire) >= owed {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let turn = HEAP_PASS.turn(owed, true);
+        HEAP_PASS_SETTLE_WAITS.fetch_add(1, Ordering::Relaxed);
+        HEAP_PASS_SETTLE_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        // The view heap bound now, else the one bound when the pass was
+        // owed (a heap a list recorded with lives until the list ran).
+        let heap = match self.view_heap() {
+            Some((_, heap)) => Some(heap),
+            None if owed_heap != 0 => Some(crate::descriptor::heap(owed_heap as This)),
+            None => None,
         };
+        if let PassTurn::Run(pass) = turn
+            && let Some(heap) = heap
+            && let Some(host) = heap.host()
+        {
+            Self::run_heap_pass(list, heap, host, pass);
+        }
+    }
+
+    /// The view heap among the bound heaps (not the sampler heap): its
+    /// title handle and the heap.
+    fn view_heap(&self) -> Option<(usize, &'static crate::descriptor::Heap)> {
+        self.heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| (h, crate::descriptor::heap(h as This)))
+            .find(|(_, h)| !h.samplers())
+    }
+
+    /// The heap pass itself ([`State::heap_buffers`]), run once per frame
+    /// by whichever list part takes its turn ([`HeapPassGate`]).
+    fn run_heap_pass(
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        pass: PassRun<'_>,
+    ) {
+        /// Views of the pass between two looks at whether the device is gone.
+        const HEAP_DEVICE_CHECK: usize = 512;
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -7806,16 +8056,17 @@ impl State {
         let needs_owned_use = |shadow: &crate::shadow::Shadow| {
             cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
         };
-        // The held copies that need an owned use, by index: noted after the
-        // batch (outside its lock) without a second walk over every span.
-        let mut held_fallback: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
+        // The held copies that need an owned use, by index: every held copy
+        // is held in the batch (one list lock), and the reads of those that
+        // need noting are noted after it, outside its lock (open-lock and
+        // fed reads may take the list lock themselves; VODKA v0.7.7 976bcc1).
+        let mut notes: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
         list.defer_refresh_batch(|batch| {
             for (i, (shadow, from, to)) in spans.iter().enumerate() {
                 if shadow.only_held() {
+                    batch.hold_plain(shadow);
                     if needs_owned_use(shadow) {
-                        held_fallback.push(i);
-                    } else {
-                        batch.hold_plain(shadow);
+                        notes.push(i);
                     }
                 } else {
                     let len = to - from;
@@ -7823,9 +8074,9 @@ impl State {
                 }
             }
         });
-        for &i in &held_fallback {
+        for &i in &notes {
             let (shadow, from, to) = &spans[i];
-            shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -7847,7 +8098,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -10539,7 +10789,11 @@ impl State {
             let mut rebuilt = None;
             let stood;
             let captured;
+            // `LARP_W4_STAGE_ELIDE` (larp-more-better v0.6.3 w4,
+            // GPL-3.0-or-later): a list that still stands is not taken
+            // through `State::stand` again; off, every bind walks it.
             let built: &Built = if let Some(built) = existing
+                && crate::w4::stage_elide()
                 && !check_constants
                 && built.made
                 && built.part == self.part
@@ -10554,6 +10808,7 @@ impl State {
                     cached_own.is_some()
                 })
             {
+                crate::w4::count(crate::w4::Count::StageStood);
                 stood = Some(());
                 captured = false;
                 built
@@ -10912,6 +11167,7 @@ impl State {
                 if let Some(saved) = self.transient_tables.lookup(hash, layout, count, &built.entries, &snapshot.entries) {
                     hit = true;
                     if matches!(mode, TransientMode::Reuse) {
+                        crate::w4::count(crate::w4::Count::MemoReused);
                         built.copy_standing(saved);
                         built.check_transient_reads(reads, |word, kind, texture| {
                             crate::descriptor::stage::numbered_in(base, slots, word).is_some_and(|n| {
@@ -11051,6 +11307,7 @@ impl State {
                 // Retain the original counts and owed bits. A later hit may
                 // repeat a check, but cannot assume this draw completed it.
                 self.transient_tables.remember(hash, built, region, host.title_null(), &self.seen);
+                crate::w4::count(crate::w4::Count::MemoPlaced);
             }
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);

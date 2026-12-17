@@ -321,7 +321,84 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
+    // In a drain batch on this thread ([`drain_batch`]): one of the batch.
+    if let Some(mut batch) = DRAIN_BATCH.try_with(|open| open.borrow_mut().take()).ok().flatten() {
+        let refresh = (by == host::By::Drain).then_some(batch.force_level_refresh);
+        let was = DRAIN_REFRESH.replace(refresh);
+        with_host_or_pending(handle, |host, index| host.remake_in(index, handle, by, Some(&mut batch.remakes)));
+        DRAIN_REFRESH.set(was);
+        // (Taken out while it is used: a remake inside this one is made alone.)
+        DRAIN_BATCH.with_borrow_mut(|open| *open = Some(batch));
+        return;
+    }
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
+}
+
+// Batched drain remakes: VODKA v0.7.7 7b81822 (B4), GPL-3.0-or-later;
+// Copyright (C) skuzadev and VODKA contributors. `crate::host` makes a
+// drain's slots one [`remake`] at a time; iterating them
+// (`crate::texevents::Remakes`) opens one batch for all of them on that
+// thread, which each [`remake`] then joins.
+
+/// The batch a drain's remakes join on this thread, while one is open.
+struct OpenBatch {
+    remakes: host::RemakeBatch,
+    force_level_refresh: bool,
+    /// Its remakes (read by tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    count: usize,
+}
+
+thread_local! {
+    static DRAIN_BATCH: std::cell::RefCell<Option<OpenBatch>> = const { std::cell::RefCell::new(None) };
+    /// While a batched drain remake judges its slot: the batch's level
+    /// refresh (`crate::texevents::hold`).
+    static DRAIN_REFRESH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether drain remakes are batched: with the SRV reuse lever
+/// (`LARP_W4_PLACED_SRV_CACHE`, default on; `0` makes each slot alone).
+pub(crate) fn remake_batch_on() -> bool {
+    crate::w4::placed_srv_cache()
+}
+
+/// An open drain batch ([`drain_batch`]); closing it (dropping) puts back
+/// the batch open before it, if any.
+pub(crate) struct DrainBatch {
+    outer: Option<OpenBatch>,
+}
+
+impl Drop for DrainBatch {
+    fn drop(&mut self) {
+        let outer = self.outer.take();
+        // The batch's private SRVs and their texture pins go with it.
+        let closed = DRAIN_BATCH.try_with(|open| std::mem::replace(&mut *open.borrow_mut(), outer));
+        drop(closed);
+    }
+}
+
+/// Opens a batch for the next `count` remakes on this thread (a drain's,
+/// `force_level_refresh`: of slots whose texture's first level with bytes
+/// changed). None with batching off.
+pub(crate) fn drain_batch(force_level_refresh: bool, count: usize) -> Option<DrainBatch> {
+    if !remake_batch_on() {
+        return None;
+    }
+    let batch = OpenBatch { remakes: host::RemakeBatch::new(force_level_refresh, count), force_level_refresh, count };
+    let outer = DRAIN_BATCH.try_with(|open| open.borrow_mut().replace(batch)).ok()?;
+    Some(DrainBatch { outer })
+}
+
+/// While a batched drain remake judges its slot on this thread: the
+/// batch's level refresh (`crate::texevents::hold`).
+pub(crate) fn drain_remake_refresh() -> Option<bool> {
+    DRAIN_REFRESH.try_with(std::cell::Cell::get).ok().flatten()
+}
+
+/// Tests: the batch open on this thread (its level refresh and count).
+#[cfg(test)]
+pub(crate) fn drain_batch_open() -> Option<(bool, usize)> {
+    DRAIN_BATCH.with_borrow(|open| open.as_ref().map(|b| (b.force_level_refresh, b.count)))
 }
 
 /// [`remake`] for each of `handles` as one batch (VODKA v0.7.7 B4,
@@ -332,15 +409,12 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 /// waiting for their heap's first bind queue as [`remake`]'s do.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
-    match handles {
-        [] => {}
-        &[handle] => remake(handle, by),
-        _ => {
-            let mut batch = host::RemakeBatch::new(force_level_refresh, handles.len());
-            for &handle in handles {
-                with_host_or_pending(handle, |host, index| host.remake_in(index, handle, by, Some(&mut batch)));
-            }
-        }
+    if handles.is_empty() {
+        return;
+    }
+    let _batch = drain_batch(force_level_refresh, handles.len());
+    for &handle in handles {
+        remake(handle, by);
     }
 }
 
@@ -910,8 +984,12 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPE_CAP * 2] =
 /// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    #[cfg(test)]
+    HASH_CALLS.set(HASH_CALLS.get() + 1);
+    // Two words a step (VODKA v0.7.7 976bcc1).
+    for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
+        let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        h = (h ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
@@ -985,43 +1063,71 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`shape_lookup`] found: the shape's permanent number, or none yet
+/// (with the shape's hash, for [`number_new_shape`]).
+enum ShapeFound {
+    Number(u32),
+    Unnumbered(u64),
+}
+
 /// The number of `shape` ([`number_shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`SHAPE_COUNT`]'s lock
 /// only for a shape that has none yet.
 fn shape_number(shape: Shape) -> Option<u32> {
-    #[cfg(feature = "diagnostics")]
-    let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
+    match shape_lookup(&shape) {
+        ShapeFound::Number(n) => Some(n),
+        ShapeFound::Unnumbered(h) => number_new_shape(shape, h),
+    }
+}
+
+// Only append-only permanent numbers enter the cache. A hit also rules
+// out a ring name, without probing the global index (VODKA v0.7.7 976bcc1,
+// GPL-3.0-or-later).
+fn shape_lookup(shape: &Shape) -> ShapeFound {
+    let h = shape_hash(shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
         let ways = kept.get_mut(set)?;
-        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[0] && c.hash == h && c.shape == *shape {
             return Some(c.number);
         }
-        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[1] && c.hash == h && c.shape == *shape {
             let number = c.number;
             ways.swap(0, 1);
             return Some(number);
         }
         None
     });
-    if known.is_some() {
+    if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
-        had(0);
-        return known;
+        SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return ShapeFound::Number(n);
     }
-    let n = match shape_indexed(&shape, h) {
-        Ok(n) => {
-            #[cfg(feature = "diagnostics")]
-            had(1);
-            n
-        }
-        Err(_) => {
-            #[cfg(feature = "diagnostics")]
-            had(2);
-            number_shape(shape, h)?
-        }
+    let Ok(n) = shape_indexed(shape, h) else {
+        return ShapeFound::Unnumbered(h);
     };
+    #[cfg(feature = "diagnostics")]
+    SHAPES_NUMBERED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cache_shape(*shape, h, n);
+    ShapeFound::Number(n)
+}
+
+/// Numbers `shape` (hash `h`), which had no number when looked up.
+fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
+    #[cfg(feature = "diagnostics")]
+    SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = number_shape(shape, h)?;
+    cache_shape(shape, h, n);
+    Some(n)
+}
+
+fn cache_shape(shape: Shape, h: u64, n: u32) {
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
             kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
@@ -1030,7 +1136,6 @@ fn shape_number(shape: Shape) -> Option<u32> {
         ways[1] = ways[0].take();
         ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
-    Some(n)
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1282,42 +1387,54 @@ fn words_for(mut view: View) -> [u32; 2] {
                 return words;
             }
         }
-        View::Placed(unordered, resource, desc) => {
-            *resource = crate::resource::placed_desc_key(resource);
+        View::Placed(unordered, _, desc) => {
             *desc = normalize_placed_desc(*unordered, desc);
-            let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0 {
-                if !crate::mips::is_handle(address)
-                    && resource[0] == 1
-                    && setnames::enabled()
-                {
-                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                    let hash = shape_hash(&shape);
-                    if shape_indexed(&shape, hash).is_err()
-                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        // Keep transient buffers on the epoch-checked ring
-                        // once no new permanent numbers can be assigned.
-                        && (shape_at(SHAPE_CAP - 1).is_some() || !setnames::recurring(hash))
-                        && let Some(name) = setnames::name(&view)
-                    {
-                        return placed_words(setnames::FRAMED_SHAPE, name);
-                    }
-                }
-                if let Some(shape) = shape_number(shape) {
-                    #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
-                }
-            }
+            return words_for_placed_normalized(&view);
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// [`words_for`] of a placed view whose description is already normalized
+/// ([`normalize_placed_desc`]). Only the record uses the resource key:
+/// staging still sees the original resource description. The shape is
+/// hashed once, and a shape the thread numbered is not looked for in the
+/// global index again (VODKA v0.7.7 976bcc1, GPL-3.0-or-later).
+fn words_for_placed_normalized(view: &View) -> [u32; 2] {
+    let View::Placed(unordered, resource, desc) = view else { unreachable!("a placed view") };
+    let resource = crate::resource::placed_desc_key(resource);
+    let (shape, address) = shape_of(*unordered, &resource, desc);
+    let canonical = || View::Placed(*unordered, resource, *desc);
+    if crate::mips::is_handle(address) {
+        if let Some(n) = shape_number(shape) {
+            return mip_words(n, address);
+        }
+    } else if address >> PLACED_ADDRESS_BITS == 0 {
+        let number = match shape_lookup(&shape) {
+            ShapeFound::Number(n) => Some(n),
+            ShapeFound::Unnumbered(h) => {
+                if resource[0] == 1 && setnames::enabled() {
+                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                    if crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                        // Keep transient buffers on the epoch-checked ring
+                        // once no new permanent numbers can be assigned.
+                        && (shape_at(SHAPE_CAP - 1).is_some() || !setnames::recurring(h))
+                        && let Some(name) = setnames::name(&canonical())
+                    {
+                        return placed_words(setnames::FRAMED_SHAPE, name);
+                    }
+                }
+                number_new_shape(shape, h)
+            }
+        };
+        if let Some(n) = number {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(n, address);
+        }
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(canonical())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -2211,7 +2328,7 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
-        placed_record(handle, view);
+        placed_record(handle, &view);
     }
 }
 
@@ -2294,7 +2411,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        placed_record(handle, View::Placed(true, resource, normalize_placed_desc(true, &desc)));
+        placed_record(handle, &View::Placed(true, resource, normalize_placed_desc(true, &desc)));
     }
 }
 
@@ -2302,13 +2419,14 @@ pub(crate) extern "system" fn create_placed_uav(
 /// its host view made now, by the calling thread, and its record carries
 /// the slot, or it reads bytes of the fed heap and its record carries their
 /// place ([`Record::carried`], `stage::carry`).
-fn placed_record(handle: u64, view: View) {
+fn placed_record(handle: u64, view: &View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    // The description is normalized by both callers: no clone of the view
+    // for its record (VODKA v0.7.7 976bcc1).
+    let [i, generation] = words_for_placed_normalized(view);
+    let carried = stage::carry(view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -2556,6 +2674,130 @@ mod view_backoff_tests {
 mod placed_view_tests {
     use super::*;
 
+    // Reference order before the cache-first lookup (VODKA v0.7.7 976bcc1),
+    // for views no ring name applies to.
+    fn old_placed_words(mut view: View) -> [u32; 2] {
+        let View::Placed(unordered, resource, desc) = &mut view else { unreachable!() };
+        *resource = crate::resource::placed_desc_key(resource);
+        *desc = normalize_placed_desc(*unordered, desc);
+        let (shape, address) = shape_of(*unordered, resource, desc);
+        if crate::mips::is_handle(address)
+            && let Some(shape) = shape_number(shape)
+        {
+            return mip_words(shape, address);
+        }
+        if address >> PLACED_ADDRESS_BITS == 0
+            && let Some(shape) = shape_number(shape)
+        {
+            return placed_words(shape, address);
+        }
+        VIEWS.lock().unwrap().entry(view)
+    }
+
+    fn placed_sample(unordered: bool, buffer: bool, address: u64, format: u32) -> View {
+        let mut resource = [0; 14];
+        resource[0] = if buffer { 1 } else { 3 };
+        resource[1] = 123;
+        resource[4] = 256;
+        resource[13] = 456;
+        let mut desc = [0x1234; 16];
+        desc[0] = format;
+        desc[1] = if buffer { 1 } else { 4 };
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(unordered, resource, desc)
+    }
+
+    #[test]
+    fn normalization_is_idempotent_for_all_view_dimensions() {
+        for unordered in [false, true] {
+            for dimension in (0..=12).chain([u32::MAX]) {
+                let mut desc = std::array::from_fn(|i| 0xa000_0000 + i as u32);
+                desc[1] = dimension;
+                let once = normalize_placed_desc(unordered, &desc);
+                assert_eq!(normalize_placed_desc(unordered, &once), once);
+            }
+        }
+    }
+
+    #[test]
+    fn placed_texture_records_match_the_previous_path() {
+        for uav in [false, true] {
+            for (address, kind) in [(0x3000_0000, PLACED), (crate::mips::HANDLE | 0x100_0012, MIP), (1 << 40, 0)] {
+                let view = placed_sample(uav, false, address, 0x7e10 + kind);
+                let View::Placed(_, resource, desc) = &view else { unreachable!() };
+                let normalized = View::Placed(uav, *resource, normalize_placed_desc(uav, desc));
+                let [i, g] = words_for_placed_normalized(&normalized);
+                assert_eq!(g >> KIND_SHIFT, kind);
+                assert_eq!([i, g], words_for(view.clone()));
+                assert_eq!([i, g], old_placed_words(view.clone()));
+                assert!(view_at(i, g).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn permanent_placed_path_hashes_once() {
+        let mut view = placed_sample(false, false, 0x10000, 0xfef0);
+        let View::Placed(_, _, desc) = &mut view else { unreachable!() };
+        *desc = normalize_placed_desc(false, desc);
+        let words = words_for_placed_normalized(&view);
+        assert_eq!(words[1] >> KIND_SHIFT, PLACED);
+        for cold in [true, false] {
+            if cold {
+                SHAPE_NUMBERS.with_borrow_mut(Vec::clear);
+            }
+            HASH_CALLS.set(0);
+            assert_eq!(words_for_placed_normalized(&view), words);
+            assert_eq!(HASH_CALLS.get(), 1);
+        }
+    }
+
+    #[test]
+    fn simultaneous_inserts_give_one_permanent_number() {
+        let shape = (true, [0xfedc_ba98; 14], [0x89ab_cdef; 10]);
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let insert = || {
+                let found = shape_lookup(&shape);
+                both.wait();
+                let ShapeFound::Unnumbered(h) = found else { panic!("shape already present") };
+                number_new_shape(shape, h).unwrap()
+            };
+            let other = scope.spawn(insert);
+            let n = insert();
+            assert_eq!(other.join().unwrap(), n);
+            assert_eq!(shape_at(n as usize), Some(&shape));
+        });
+    }
+
+    #[test]
+    fn a_drain_batch_is_joined_by_remakes_and_restored_when_closed() {
+        let _guard = crate::w4::TEST_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let was = crate::w4::set_placed_srv_cache(true);
+        assert_eq!(drain_batch_open(), None);
+        assert_eq!(drain_remake_refresh(), None);
+        {
+            let _outer = drain_batch(false, 4).unwrap();
+            assert_eq!(drain_batch_open(), Some((false, 4)));
+            {
+                let _inner = drain_batch(true, 2).unwrap();
+                assert_eq!(drain_batch_open(), Some((true, 2)));
+                // A slot outside every heap: nothing is made, and the batch
+                // is back open after the remake.
+                remake(0x10, host::By::Drain);
+                assert_eq!(drain_batch_open(), Some((true, 2)));
+                assert_eq!(drain_remake_refresh(), None);
+            }
+            assert_eq!(drain_batch_open(), Some((false, 4)));
+        }
+        assert_eq!(drain_batch_open(), None);
+        crate::w4::set_placed_srv_cache(false);
+        assert!(drain_batch(true, 3).is_none());
+        assert_eq!(drain_batch_open(), None);
+        crate::w4::set_placed_srv_cache(was);
+    }
+
     #[test]
     fn permanent_shape_storage_stops_before_the_ring_number() {
         assert_eq!(SHAPE_PAGES.len() * SHAPE_PAGE, SHAPE_CAP);
@@ -2782,6 +3024,30 @@ mod placed_view_tests {
         remake_batch(&[handle, loose_handle, handle], host::By::Drain, true);
         assert_eq!(*heap.pending.lock().unwrap(), [0, 0, 0]);
         shader_heaps_change(|ranges| ranges.retain(|&(_, _, h)| h != at));
+    }
+
+    #[test]
+    fn non_shader_slot_does_not_enqueue_mirror() {
+        // Ported from VODKA v0.7.7 7b81822 (GPL-3.0-or-later).
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 1]);
+        let view = View::Placed(false, resource, desc);
+        event_record(handle, view.clone());
+        assert_eq!(slot[0], VIEW_TAG);
+        assert!(!crate::texevents::take_test_mirror(handle));
+
+        let mut heap = test_view_heap();
+        heap.start = handle;
+        heap.desc.count = 1;
+        let at = std::ptr::from_ref(&*heap) as usize;
+        shader_heaps_change(|ranges| ranges.push((handle, heap.end(), at)));
+        event_record(handle, view);
+        assert!(crate::texevents::take_test_mirror(handle));
+        remake_batch(&[handle], host::By::Drain, false);
+        assert_eq!(*heap.pending.lock().unwrap(), [0]);
     }
 
     #[test]

@@ -925,6 +925,16 @@ pub(crate) fn taken_ranges(at: usize, len: usize) -> Vec<(usize, usize)> {
     OWNED.taken_ranges(at, len)
 }
 
+/// Sample before looking up a [`taken_gap`], then compare on each reuse.
+/// Sampling only after lookup could tag an old gap with a newer generation.
+/// Every ownership change publishes through the same seqlock, including
+/// pool changes, which conservatively invalidate cached gaps too.
+/// (VODKA v0.7.7 75441f2, GPL-3.0-or-later.)
+#[inline]
+pub(crate) fn taken_epoch() -> u64 {
+    OWNED.fast.seq.load(Acquire)
+}
+
 /// The taken-free gap holding `[address, address + len)`, bounded by the
 /// taken buffers around it: `None` if the range itself touches a taken
 /// buffer.
@@ -2275,6 +2285,25 @@ mod tests {
             });
         });
         assert_eq!(snap.copy_u64(), Some(vec![(0x1000, 0x2000), (0x3000, 0x4000)]));
+    }
+
+    #[test]
+    fn taken_epoch_advances_on_take_and_release() {
+        // Ported from VODKA v0.7.7 75441f2 (GPL-3.0-or-later).
+        let base = usize::MAX - 0x40_0000;
+        let mut epoch = taken_epoch();
+        for start in [base, base + 0x2000, base + 0x1000] {
+            assert!(take(start, 0x100));
+            assert_ne!(taken_epoch(), epoch);
+            epoch = taken_epoch();
+        }
+        // Removing the interior range leaves both outer bounds unchanged.
+        // Releasing the last one clears the taken span.
+        for start in [base + 0x1000, base, base + 0x2000] {
+            assert!(untake(start));
+            assert_ne!(taken_epoch(), epoch);
+            epoch = taken_epoch();
+        }
     }
 
     /// `taken_ranges` bounds and `taken_gap` clipping for issue #266:

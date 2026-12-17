@@ -1237,7 +1237,9 @@ struct Entry {
     /// before the view is let go ([`retire`]); null none.
     view: AtomicPtr<Kept>,
     /// Of an entry of [`PLACED_TABLE`]: the generation it is given out at
-    /// (0: never given), moved when it ends ([`left`]).
+    /// (0: never given), moved when it ends ([`left`]). In `TABLE`, the
+    /// current generation after a release seen by this page (0 until then,
+    /// [`forgot`]; VODKA v0.7.7 976bcc1).
     generation: AtomicU32,
 }
 const PAGE: usize = 1 << 12;
@@ -1963,6 +1965,66 @@ fn mark_published(used: &AtomicU64) {
     used.store(now(), Relaxed);
 }
 
+// Bound entry lock (VODKA v0.7.7 976bcc1, GPL-3.0-or-later; Copyright (C)
+// skuzadev and VODKA contributors): a recorder that finds another thread
+// making an entry's kept view spins briefly for its publication instead of
+// queueing behind the making, and past the spins makes the view at a slot
+// of its own list ([`busy_entry`]), as when no staging slot is free.
+const ENTRY_SPINS: usize = 96;
+
+enum EntryTurn<'a> {
+    Held(std::sync::MutexGuard<'a, Option<Arc<Kept>>>),
+    Answered(*const Kept),
+    Busy,
+}
+
+/// `LARP_ENTRY_BUSY_DIRECT` (default on; `0`/`off`/`false` restores the
+/// blocking entry lock).
+fn entry_busy_direct() -> bool {
+    static DIRECT: OnceLock<bool> = OnceLock::new();
+    *DIRECT.get_or_init(|| crate::draw::opt_flag("LARP_ENTRY_BUSY_DIRECT"))
+}
+
+/// Only a live list can use an answer read without the entry lock.
+fn entry_turn(e: &Entry, generation: u32, words: Option<u64>) -> EntryTurn<'_> {
+    if !entry_busy_direct() {
+        return EntryTurn::Held(e.kept.lock().unwrap_or_else(|p| p.into_inner()));
+    }
+    for spin in 0..ENTRY_SPINS {
+        match e.kept.try_lock() {
+            Ok(g) => return EntryTurn::Held(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return EntryTurn::Held(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        // The maker stores the place before publishing the key.
+        if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, words) {
+            return EntryTurn::Answered(kept);
+        }
+        if spin == ENTRY_SPINS / 2 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    EntryTurn::Busy
+}
+
+fn table_answer(e: &Entry, kept: *const Kept) -> Got {
+    touch(&e.used, now());
+    Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
+}
+
+/// A contended maker keeps exclusive publication rights. This list uses
+/// its own slot, just as when there is no free staging slot.
+fn busy_entry(view: Option<View>) -> Got {
+    count(N::EntryBusy);
+    match view {
+        Some(view) if is_other(&view) => Got::Other(view),
+        Some(view) => Got::Direct(view),
+        None => Got::Gone,
+    }
+}
+
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
     let Some((page, e)) = TABLE.entry_with_page(i) else {
@@ -1977,17 +2039,31 @@ fn take_kept(i: u32, generation: u32) -> Got {
         };
     };
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
-        touch(&e.used, now());
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept);
+    }
+    // A generation names one immutable view. Prefetch before taking the
+    // entry lock and keep the release check after publication.
+    let view = view_at(i, generation);
+    let turn = entry_turn(e, generation, None);
+    // Release may have finished retirement while we waited. Never use a
+    // prefetched resource pointer or replace a newer generation in that case.
+    let current = e.generation.load(Acquire);
+    if current != 0 && current != generation {
+        count(N::Gone);
+        return Got::Gone;
     }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match turn {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
         touch(&e.used, now());
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
-    let Some(view) = view_at(i, generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -2053,11 +2129,17 @@ fn take_entry(r: &Record, make: bool) -> Got {
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now());
-        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+        return table_answer(e, kept);
     }
+    // A generation names one immutable view. Prefetch before taking the
+    // entry lock and keep the release check after publication.
+    let view = make.then(|| view_at(r.i, r.generation)).flatten();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
-    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut held = match entry_turn(e, generation, Some(words)) {
+        EntryTurn::Held(held) => held,
+        EntryTurn::Answered(kept) => return table_answer(e, kept),
+        EntryTurn::Busy => return busy_entry(view),
+    };
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
         touch(&e.used, now());
@@ -2073,7 +2155,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
     if !make {
         return Got::Gone;
     }
-    let Some(view) = view_at(r.i, r.generation) else {
+    let Some(view) = view else {
         count(N::Gone);
         return Got::Gone;
     };
@@ -2420,13 +2502,23 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         if !within(&m.heap, range.0, range.1) {
             return [0; 5];
         }
+        let r = Record { i, generation, carried: [0; 5] };
+        // `LARP_W4_PLACED_SRV_CACHE` (larp-more-better v0.6.3 w4,
+        // GPL-3.0-or-later): a view of per-frame memory the thread created
+        // again in its set, unmet by any change since, keeps its slot.
+        let reuse = crate::w4::placed_srv_cache();
+        if reuse && let Some(kept) = m.kept(heap, view) {
+            return carried_words(&r, &kept);
+        }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
             return [0; 5];
         };
         count(N::Carried);
         #[cfg(feature = "diagnostics")]
         count(N::CarriedClass + memory_class(&m.heap, range));
-        let r = Record { i, generation, carried: [0; 5] };
+        if reuse {
+            m.keep(view, &framed, position);
+        }
         carried_words(
             &r,
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
@@ -2450,6 +2542,33 @@ struct Mine {
     /// `heap_told` reservations told.
     heap: Vec<(u64, u64)>,
     heap_told: u64,
+    /// Views of per-frame memory made in `set`, by [`kept_key`]
+    /// (`LARP_W4_PLACED_SRV_CACHE`, [`Mine::kept`]).
+    kept: Option<Box<[KeptView]>>,
+}
+
+/// Ways of [`Mine::kept`] (direct-mapped by key).
+const KEPT_VIEWS: usize = 1 << 11;
+
+#[derive(Clone, Default)]
+struct KeptView {
+    key: u64,
+    serial: u64,
+    slot: u32,
+    position: u32,
+    framed: Option<Arc<Framed>>,
+}
+
+/// The key a view of per-frame memory is kept under ([`Mine::kept`]): a
+/// hash of its words. A hit compares the whole view as well.
+fn kept_key(view: &View) -> u64 {
+    let View::Placed(unordered, resource, desc) = view else { return 0 };
+    let mut h = KeyHasher::default();
+    h.write_u64(u64::from(*unordered));
+    for pair in resource.chunks_exact(2).chain(desc.chunks_exact(2)) {
+        h.write_u64(u64::from(pair[0]) | u64::from(pair[1]) << 32);
+    }
+    h.finish()
 }
 
 // The TLS Arc is the thread's lifetime guard. A registry-only Mine can be
@@ -2467,6 +2586,7 @@ thread_local! {
             made: 0,
             heap: Vec::new(),
             heap_told: u64::MAX,
+            kept: None,
         }));
         MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
@@ -2505,6 +2625,9 @@ impl Mine {
         }
         self.made = 0;
         self.fallback.clear();
+        if let Some(kept) = self.kept.as_mut() {
+            kept.fill(KeptView::default());
+        }
         self.set = FrameSet::new();
         count(N::Sets);
     }
@@ -2564,6 +2687,42 @@ impl Mine {
         Ok((framed, position))
     }
 
+    /// The view of per-frame memory equal to `view` this thread made in
+    /// its current set, if its slot is still the set's (no change met it,
+    /// [`changed`]): its carried words.
+    #[inline(never)]
+    fn kept(&self, heap: &Heap, view: &View) -> Option<Carried> {
+        let key = kept_key(view);
+        let serial = self.set.serial;
+        let at = self.kept.as_deref()?.get((key >> 40) as usize % KEPT_VIEWS)?;
+        if at.key != key || at.serial != serial {
+            return None;
+        }
+        let framed = at.framed.as_deref()?;
+        if framed.slot != at.slot || framed.view != *view {
+            return None;
+        }
+        if heap.owner.get(at.slot as usize)?.load(Acquire) != serial
+            || heap.framed.get(at.slot as usize)?.load(Acquire).cast_const() != std::ptr::from_ref(framed)
+        {
+            return None;
+        }
+        crate::w4::count(crate::w4::Count::PlacedSrvKept);
+        Some(Carried { index: framed.index, slot: at.slot, serial, position: at.position })
+    }
+
+    /// Keeps `framed`, just made for `view` at `position` of the current
+    /// set, for [`Mine::kept`].
+    #[inline(never)]
+    fn keep(&mut self, view: &View, framed: &Arc<Framed>, position: u32) {
+        let key = kept_key(view);
+        let serial = self.set.serial;
+        let kept = self.kept.get_or_insert_with(|| vec![KeptView::default(); KEPT_VIEWS].into_boxed_slice());
+        kept[(key >> 40) as usize % KEPT_VIEWS] =
+            KeptView { key, serial, slot: framed.slot, position, framed: Some(framed.clone()) };
+        crate::w4::count(crate::w4::Count::PlacedSrvMade);
+    }
+
     /// A staging slot: one of the thread's, or of a block newly taken.
     fn slot(&mut self, heap: &Heap) -> Option<u32> {
         if let Some(slot) = self.slots.pop() {
@@ -2601,6 +2760,11 @@ impl Mine {
 pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
     let entry = entry_made(i);
+    // The generation a recorder waiting on the entry lock checks before it
+    // uses a view it read before the release ([`take_kept`]).
+    if let Some(e) = entry {
+        e.generation.store(((generation + 1) & super::GENERATIONS).max(1), Release);
+    }
     clear_answer(entry, generation);
     entry.is_some()
 }
@@ -3162,7 +3326,9 @@ enum N {
     MetPlaced = 41,
     /// Changes of mip handles, tracked separately from SEQ.
     MipChanges = 42,
-    End = 43,
+    /// Entries a maker held past [`ENTRY_SPINS`]: made at the list's own slot.
+    EntryBusy = 43,
+    End = 44,
 }
 
 #[cfg(feature = "diagnostics")]
@@ -3269,7 +3435,7 @@ pub(crate) fn line(frames: f64) {
     tracing::debug!(
         "  staged views per frame: {:.0} kept views made (table entries' buffer views {:.0} and texture views {:.0}, \
          placed buffer views {:.0} and placed texture views {:.0} kept by address, the title's null views {:.0}), {:.0} \
-         made at a single slot (no staging slot), {:.0} refused by their making (shader views of textures {:.0} and of \
+         made at a single slot (no staging slot), {:.1} busy entries, {:.0} refused by their making (shader views of textures {:.0} and of \
          buffers {:.0}, unordered views of textures {:.0} and of buffers {:.0}, placed buffer views {:.0}, placed \
          texture views {:.0}), {:.0} records naming no view; {:.1} changes and {:.1} releases of resources with views \
          told ({:.1} of the changes outside the memory of all views of per-frame memory; the changes searched {:.1} size \
@@ -3287,6 +3453,7 @@ pub(crate) fn line(frames: f64) {
         per(N::Made + 3),
         per(N::Nulls.into()),
         per(N::Direct.into()),
+        per(N::EntryBusy.into()),
         refused as f64 / frames,
         per(N::Refused + 0),
         per(N::Refused + 1),
@@ -3435,6 +3602,76 @@ mod tests {
         assert!(exited.iter().all(|m| m.upgrade().is_none()));
         assert!(live.upgrade().is_some());
         sweep_mines(0, |_| panic!("a block was returned twice"));
+    }
+
+    #[test]
+    fn numbered_in_checks_both_ends_without_overflow() {
+        // Ported from VODKA v0.7.7 976bcc1 (GPL-3.0-or-later).
+        for (base, slots) in [(10, 7), (10, 0), (u32::MAX - 5, 6)] {
+            for index in [0, base - 1, base, base + 1, 16, 17, 18, u32::MAX] {
+                let old = index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize);
+                assert_eq!(numbered_in(base, slots, index), old);
+            }
+        }
+    }
+
+    #[test]
+    fn a_poisoned_entry_lock_is_taken() {
+        let e = Entry::default();
+        assert!(std::panic::catch_unwind(|| {
+            let _held = e.kept.lock().unwrap();
+            panic!("maker unwound");
+        }).is_err());
+        assert!(matches!(entry_turn(&e, 1, None), EntryTurn::Held(_)));
+    }
+
+    #[test]
+    fn a_busy_entry_is_answered_once_published_and_else_made_by_the_list() {
+        if !entry_busy_direct() {
+            return;
+        }
+        let e = Entry::default();
+        let held = e.kept.lock().unwrap();
+        // Held by a maker, nothing published: the list makes its own.
+        assert!(matches!(entry_turn(&e, 3, None), EntryTurn::Busy));
+        // Published while the maker still holds the lock: answered.
+        let kept = fake_kept(3 << 32, None);
+        e.view.store(Arc::as_ptr(&kept).cast_mut(), Release);
+        e.key.store(3 << 32, Release);
+        let EntryTurn::Answered(answer) = entry_turn(&e, 3, None) else { panic!("publication missed") };
+        assert_eq!(answer, Arc::as_ptr(&kept));
+        assert!(matches!(table_answer(&e, answer), Got::Staged(t) if t.index() == 0 && !t.made));
+        // Another generation's record is not answered by it.
+        assert!(matches!(entry_turn(&e, 4, None), EntryTurn::Busy));
+        drop(held);
+        assert!(matches!(entry_turn(&e, 3, None), EntryTurn::Held(_)));
+        e.view.store(std::ptr::null_mut(), Release);
+    }
+
+    #[test]
+    fn a_busy_entry_gives_the_list_its_own_view() {
+        assert!(matches!(busy_entry(Some(View::Shader(5, None))), Got::Direct(View::Shader(5, None))));
+        assert!(matches!(busy_entry(Some(View::Constant(1, 2))), Got::Other(_)));
+        assert!(matches!(busy_entry(None), Got::Gone));
+    }
+
+    #[test]
+    fn kept_view_keys_tell_views_of_per_frame_memory_apart() {
+        let placed = |address: u32, elements: u32| {
+            let resource = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let desc = [42, 1, 0x1688, 0, 0, 0, elements, 0, 0, 0, address, 0, 0, 0, 0, 0];
+            View::Placed(false, resource, desc)
+        };
+        let a = placed(0x1000, 16);
+        assert_eq!(kept_key(&a), kept_key(&a.clone()));
+        assert_ne!(kept_key(&a), kept_key(&placed(0x1100, 16)));
+        assert_ne!(kept_key(&a), kept_key(&placed(0x1000, 8)));
+        let View::Placed(_, resource, desc) = a else { unreachable!() };
+        assert_ne!(kept_key(&View::Placed(false, resource, desc)), kept_key(&View::Placed(true, resource, desc)));
+        assert_eq!(kept_key(&View::Shader(1, None)), 0);
+        // An emptied cache answers nothing.
+        let empty = KeptView::default();
+        assert!(empty.framed.is_none() && empty.key == 0 && empty.serial == 0);
     }
 
     #[test]
