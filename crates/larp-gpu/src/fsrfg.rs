@@ -171,8 +171,9 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
 
 /// The swap chain's colour space is left at DXGI's default, which for a
 /// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
+/// is high dynamic range (or HDR10 PQ where the title runs HDR output).
+/// Also what DLSS-G's `DLSSG.ColorBuffersHDR` means ([`crate::dlssfg`]).
+pub(crate) fn hdr(picture: DXGI_FORMAT) -> bool {
     picture == DXGI_FORMAT_R16G16B16A16_FLOAT
         || (picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active())
 }
@@ -331,21 +332,37 @@ impl Context {
             return Err(format!("the context is not asked for: {why}"));
         }
         let mut backend = ffx::backend().ok_or("no host device")?;
-        let mut version =
-            CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
-        let mut desc = CreateDesc {
-            header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-            flags,
-            display: size,
-            max_render: render,
-            format: ffx::surface_format(format),
-        };
-        let mut handle: ffx::Context = std::ptr::null_mut();
-        // SAFETY: a chain of descriptions that live until the call returns;
-        // no allocation callbacks.
-        let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+        // The runtime's pick first (FSR 4's frame generation where the card
+        // has it), then each FSR 3.x it offers (`ffx::attempts`).
+        let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+        let (result, mut handle, forced) = ffx::create_with_fallback(&offered, None, |over| {
+            // The chain: frame generation -> version -> backend -> [override].
+            backend.header.next = over.map_or(std::ptr::null_mut(), |o| &mut o.header);
+            let mut version = CreateVersion {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header },
+                version: HEADERS_VERSION,
+            };
+            let mut desc = CreateDesc {
+                header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
+                flags,
+                display: size,
+                max_render: render,
+                format: ffx::surface_format(format),
+            };
+            let mut handle: ffx::Context = std::ptr::null_mut();
+            // SAFETY: a chain of descriptions that live until the call returns;
+            // no allocation callbacks.
+            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
+            (result, handle)
+        });
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
+        }
+        if let Some(id) = forced {
+            tracing::info!(
+                version = offered.iter().find(|(v, _)| *v == id).map_or("?", |(_, n)| n.as_str()),
+                "FSR frame generation: the runtime's own pick was refused; made with an FSR 3.x provider instead"
+            );
         }
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();

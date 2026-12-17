@@ -402,6 +402,20 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
             );
         }
     }
+    let capped = lit_scale(width, height, scale);
+    if capped < scale {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked = scale,
+                scale = capped,
+                output = format_args!("{width}x{height}"),
+                "upscaler: the render size is held to {} pixels a side, the most the title's tiled lighting reaches                  (said once)",
+                MAX_TILES * GRID
+            );
+        }
+        scale = capped;
+    }
     let render = scaled_size(width, height, scale, upscaler_of(selected));
     // The size hook can be installed even if the mode hook failed.
     if width > 0 && render.0 > 0 && NOT_USED.get().is_none()
@@ -410,6 +424,21 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
         crate::mip_bias::set_scale(Some(scale));
     }
     render
+}
+
+/// The most tiles of [`GRID`] pixels a side of the render size has. The
+/// title's tiled lighting lists a tile as `y << 8 | x`, nothing of `x`
+/// masked: tile 256 of a row is listed as tile 0 of another, so past pixel
+/// 4096 no tile is lit (ultrawide native/DLAA at 5120 wide lost its right
+/// side's lights). Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+const MAX_TILES: i32 = 256;
+
+/// `scale`, or the largest one that keeps both sides of the render size
+/// within [`MAX_TILES`] tiles: one scale for both, so the picture keeps its
+/// shape.
+fn lit_scale(width: i32, height: i32, scale: f32) -> f32 {
+    let longest = width.max(height).max(1) as f32;
+    scale.min((MAX_TILES * GRID) as f32 / longest)
 }
 
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
@@ -451,9 +480,17 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the transformer model's default
-/// for DLAA, Quality and Balanced.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: DLSS 4's first transformer
+/// model; kept as the fallback where a runtime refuses [`PRESET_M`].
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: DLSS 4.5's second-generation
+/// transformer, the preset requested by default (larp-more-better v0.6.3,
+/// GPL-3.0-or-later). `LARP_DLSS_PRESET` still picks any other.
+const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E` / `_F`: RR's
+/// transformer presets for the quality modes and the performance modes.
+const RR_PRESET_E: u32 = 5;
+const RR_PRESET_F: u32 = 6;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -767,25 +804,77 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else K.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_K,
-                },
-            }
-        }
-        Err(_) => PRESET_K,
+    parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).unwrap_or(PRESET_M)
+}
+
+/// `LARP_DLSS_PRESET` as a preset number: a letter `A`..`O` or the number;
+/// `None` for unset or unreadable (the default, [`PRESET_M`]).
+fn parse_preset(raw: Option<&str>) -> Option<u32> {
+    let v = raw?.trim();
+    match v.parse::<u32>() {
+        Ok(n) => Some(n),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Some(u32::from(c - b'A') + 1),
+            _ => None,
+        },
     }
+}
+
+/// The Super Resolution presets to make a feature with, in turn: the one
+/// asked, then (only for the default M, never an explicit user choice) K,
+/// for a DLSS runtime older than 310.4 that has no preset M.
+fn sr_presets(asked: u32, explicit: bool) -> Vec<u32> {
+    let mut presets = vec![asked];
+    if !explicit && asked == PRESET_M {
+        presets.push(PRESET_K);
+    }
+    presets
+}
+
+fn preset_explicit() -> bool {
+    static EXPLICIT: OnceLock<bool> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()).is_some())
+}
+
+/// RR's preset for one mode: an explicit preset everywhere, else (0, the
+/// default) E for DLAA, Ultra Quality, Quality and Balanced and F for
+/// Performance and Ultra Performance.
+const fn rr_render_preset(preset: u32, performance_mode: bool) -> u32 {
+    match (preset, performance_mode) {
+        (0, false) => RR_PRESET_E,
+        (0, true) => RR_PRESET_F,
+        (preset, _) => preset,
+    }
+}
+
+/// The six Ray Reconstruction render preset hints for `preset`
+/// (`LARP_RR_PRESET`; 0 = default): explicitly E on the quality modes and
+/// F on the performance ones, so `nvngx_dlssd.dll` does not take every mode
+/// to F. Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
+    let hi = rr_render_preset(preset, false);
+    let lo = rr_render_preset(preset, true);
+    [
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", hi),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", hi),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", hi),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", hi),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", lo),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", lo),
+    ]
+}
+
+/// Whether NGX perf-quality value `quality` ([`perf_quality`]) is a
+/// performance mode: MaxPerf (0) or UltraPerformance (3).
+const fn performance_mode(quality: i32) -> bool {
+    matches!(quality, 0 | 3)
 }
 
 fn preset_name(preset: u32) -> String {
     match preset {
+        0 => "default".to_owned(),
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
         n => n.to_string(),
     }
@@ -1196,7 +1285,13 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let mut ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    for slot in [&mut ctx.feature, &mut ctx.rr_feature] {
+        if let Some(feature) = slot.get_mut().unwrap_or_else(|e| e.into_inner()).feature.take() {
+            retire_feature(feature);
+        }
+    }
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1370,39 +1465,33 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let (feature_id, hints, preset_val) = if let Some(is_packed) = packed {
+    // Each preset to try, in turn, with its six hints: RR's split E/F
+    // (one try), or SR's asked preset then K for a runtime without M.
+    let tries: Vec<(u32, [(&'static std::ffi::CStr, u32); 6])> = if let Some(is_packed) = packed {
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_i32(c"DLSS.Roughness.Mode", i32::from(is_packed));
         map.set_i32(c"DLSS.Use.HW.Depth", 1);
-        (
-            NGX_FEATURE_SUPER_SAMPLING_DENOISING,
-            [
-                c"RayReconstruction.Hint.Render.Preset.DLAA",
-                c"RayReconstruction.Hint.Render.Preset.Quality",
-                c"RayReconstruction.Hint.Render.Preset.Balanced",
-                c"RayReconstruction.Hint.Render.Preset.Performance",
-                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
-                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
-            ],
-            crate::rr::preset(),
-        )
+        let preset = crate::rr::preset();
+        vec![(rr_render_preset(preset, performance_mode(quality)), rr_preset_hints(preset))]
     } else {
-        (
-            NGX_FEATURE_SUPER_SAMPLING,
-            [
-                c"DLSS.Hint.Render.Preset.DLAA",
-                c"DLSS.Hint.Render.Preset.Quality",
-                c"DLSS.Hint.Render.Preset.Balanced",
-                c"DLSS.Hint.Render.Preset.Performance",
-                c"DLSS.Hint.Render.Preset.UltraPerformance",
-                c"DLSS.Hint.Render.Preset.UltraQuality",
-            ],
-            ngx.preset,
-        )
+        sr_presets(ngx.preset, preset_explicit())
+            .into_iter()
+            .map(|p| {
+                (
+                    p,
+                    [
+                        (c"DLSS.Hint.Render.Preset.DLAA", p),
+                        (c"DLSS.Hint.Render.Preset.Quality", p),
+                        (c"DLSS.Hint.Render.Preset.Balanced", p),
+                        (c"DLSS.Hint.Render.Preset.Performance", p),
+                        (c"DLSS.Hint.Render.Preset.UltraPerformance", p),
+                        (c"DLSS.Hint.Render.Preset.UltraQuality", p),
+                    ],
+                )
+            })
+            .collect()
     };
-    for hint in hints {
-        map.set_u32(hint, preset_val);
-    }
+    let feature_id = if packed.is_some() { NGX_FEATURE_SUPER_SAMPLING_DENOISING } else { NGX_FEATURE_SUPER_SAMPLING };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
@@ -1416,8 +1505,28 @@ fn make_feature(
     } else {
         "right before the DLSS feature is made"
     });
-    // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    let mut result = 0xBAD0_0000;
+    let mut preset_val = tries.first().map_or(0, |t| t.0);
+    for (i, (preset, hints)) in tries.iter().enumerate() {
+        for (hint, value) in hints {
+            map.set_u32(hint, *value);
+        }
+        handle = std::ptr::null_mut();
+        preset_val = *preset;
+        // SAFETY: an open host list, a map of the core's and its out pointer.
+        result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+        if succeeded(result) && !handle.is_null() {
+            break;
+        }
+        if let Some((next, _)) = tries.get(i + 1) {
+            tracing::warn!(
+                result = format_args!("{result:#x}"),
+                preset = preset_name(*preset),
+                next = preset_name(*next),
+                "DLSS: the runtime refused this preset (a DLSS runtime older than 310.4 has no preset M); trying the next"
+            );
+        }
+    }
     memory(if packed.is_some() {
         "right after the DLSS Ray Reconstruction feature is made"
     } else {
@@ -1537,23 +1646,38 @@ fn ensure_feature(
     };
     slot.refused = feature.is_none().then_some(request);
     let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
+    // Dropping the last share calls NGX and takes its lock: deferred until
+    // the submissions running now have finished, so `ReleaseFeature` never
+    // frees scratch memory a list on the card still reads.
     drop(slot);
-    drop(old);
+    if let Some(old) = old {
+        retire_feature(old);
+    }
     (feature, true)
 }
 
 // Decide and detach under the same lock as ensure_feature. Drop the share
 // outside it: the last share calls NGX, and submitted lists hold their own.
-fn release_idle<T>(slot: &Mutex<FeatureSlot<T>>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
+fn release_idle<T: 'static>(slot: &Mutex<FeatureSlot<T>>, release: impl FnOnce(&mut SrIdle) -> bool) -> bool {
     let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
     if slot.feature.is_none() || !release(&mut slot.idle) {
         return false;
     }
     let feature = slot.feature.take();
     drop(slot);
-    drop(feature);
+    if let Some(feature) = feature {
+        retire_feature(feature);
+    }
     true
+}
+
+/// Lets an NGX feature's share go only once the submissions running now
+/// have finished ([`crate::host::retire`]): the last share's drop calls
+/// `ReleaseFeature`, which frees the feature's scratch memory at once.
+/// Lists still being recorded hold their own share. Ported from
+/// larp-more-better v0.6.3 (GPL-3.0-or-later).
+fn retire_feature<T: 'static>(feature: Arc<T>) {
+    crate::host::retire(feature);
 }
 
 fn sr_override(value: &str) -> Option<bool> {
@@ -1731,6 +1855,28 @@ fn set_eval_common(
     map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
 }
 
+/// A dispatch's scalar inputs as the evaluation takes them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Sanitized {
+    jitter: [f32; 2],
+    scale: [f32; 2],
+    frame_ms: f32,
+    pre_exposure: f32,
+}
+
+/// The title's jitter, motion vector scale, frame time and pre-exposure
+/// with every non-finite value replaced (larp-more-better v0.6.3,
+/// GPL-3.0-or-later): jitter 0, a scale of 0 or non-finite 1, a frame time
+/// below 0 or non-finite 16.667 ms, a pre-exposure not finite and above 0 1.
+fn sanitize_inputs(jitter: [f32; 2], scale: [f32; 2], frame_ms: f32, pre_exposure: f32) -> Sanitized {
+    Sanitized {
+        jitter: jitter.map(|j| if j.is_finite() { j } else { 0.0 }),
+        scale: scale.map(|s| if s.is_finite() && s != 0.0 { s } else { 1.0 }),
+        frame_ms: if frame_ms.is_finite() && frame_ms >= 0.0 { frame_ms } else { 16.667 },
+        pre_exposure: sanitize_pre_exposure(pre_exposure),
+    }
+}
+
 /// The title's pre-exposure where DLSS can use it (finite and above 0),
 /// else 1: a NaN, an infinity, a 0 or a negative one would darken or blank
 /// the picture DLSS hands back.
@@ -1750,7 +1896,7 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
     resolved_input(list, resource, crate::resource::alias_of(resource))
 }
 
-fn resolved_input<'a>(
+pub(crate) fn resolved_input<'a>(
     list: &crate::host::HostList,
     resource: This,
     source: Option<This>,
@@ -1868,11 +2014,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         [read(desc, 0x168), read(desc, 0x16C)],
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
     );
-    let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+    let raw_scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
     let upscale: [u32; 2] = [read(desc, 0x180), read(desc, 0x184)];
-    let frame_ms: f32 = read(desc, 0x190);
-    let pre_exposure: f32 = read(desc, 0x194);
+    let raw_frame_ms: f32 = read(desc, 0x190);
+    let raw_pre_exposure: f32 = read(desc, 0x194);
+    // Sanitize non-finite inputs before any evaluation so a single NaN or
+    // infinity cannot poison temporal history (pink/white blobs).
+    let Sanitized { jitter, scale, frame_ms, pre_exposure } =
+        sanitize_inputs(jitter, raw_scale, raw_frame_ms, raw_pre_exposure);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
@@ -1919,10 +2069,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             resources: [color, depth, vectors, exposure, out].map(|r| r as usize),
             sizes: [render[0], render[1], upscale[0], upscale[1]],
             reset,
-            sound: [pre_exposure.is_finite() && pre_exposure > 0.0, frame_ms.is_finite() && frame_ms > 0.0],
+            sound: [raw_pre_exposure.is_finite() && raw_pre_exposure > 0.0, raw_frame_ms.is_finite() && raw_frame_ms > 0.0],
         },
-        pre_exposure,
-        frame_ms,
+        raw_pre_exposure,
+        raw_frame_ms,
     );
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
@@ -2039,7 +2189,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             r.as_raw()
         });
 
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref()) {
+        let depth_res = crate::resource::host_resource(title_depth);
+        let rr_depth = crate::rr::DepthGuide::of(depth_res, planes, depth_inverted);
+        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth) {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
@@ -2756,5 +2908,80 @@ mod tests {
                 assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
             }
         }
+    }
+
+    #[test]
+    fn default_sr_preset_is_m_with_k_fallback_and_explicit_choices_stand() {
+        use super::{PRESET_K, PRESET_M, parse_preset, preset_name, sr_presets};
+        assert_eq!(PRESET_M, 13);
+        assert_eq!(preset_name(PRESET_M), "M");
+        assert_eq!(parse_preset(None), None);
+        assert_eq!(parse_preset(Some(" m ")), Some(13));
+        assert_eq!(parse_preset(Some("k")), Some(11));
+        assert_eq!(parse_preset(Some("11")), Some(11));
+        assert_eq!(parse_preset(Some("??")), None);
+        // Unset: M, then K for a runtime without M. Explicit: only what was asked.
+        assert_eq!(sr_presets(PRESET_M, false), vec![PRESET_M, PRESET_K]);
+        assert_eq!(sr_presets(PRESET_M, true), vec![PRESET_M]);
+        assert_eq!(sr_presets(PRESET_K, true), vec![PRESET_K]);
+        assert_eq!(sr_presets(6, false), vec![6]);
+    }
+
+    #[test]
+    fn rr_preset_hints_select_e_on_balanced_and_above_and_honor_explicit_override() {
+        use super::{RR_PRESET_E, RR_PRESET_F, perf_quality, performance_mode, rr_preset_hints, rr_render_preset};
+        assert_eq!(
+            rr_preset_hints(0),
+            [
+                (c"RayReconstruction.Hint.Render.Preset.DLAA", 5),
+                (c"RayReconstruction.Hint.Render.Preset.UltraQuality", 5),
+                (c"RayReconstruction.Hint.Render.Preset.Quality", 5),
+                (c"RayReconstruction.Hint.Render.Preset.Balanced", 5),
+                (c"RayReconstruction.Hint.Render.Preset.Performance", 6),
+                (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", 6),
+            ]
+        );
+        for explicit in [4u32, 5, 6] {
+            assert!(rr_preset_hints(explicit).iter().all(|&(_, v)| v == explicit));
+        }
+        // The preset a made feature runs, by the mode NGX is told.
+        for (ratio, expected) in [(1.0, RR_PRESET_E), (0.667, RR_PRESET_E), (0.58, RR_PRESET_E), (0.5, RR_PRESET_F), (0.333, RR_PRESET_F)] {
+            assert_eq!(rr_render_preset(0, performance_mode(perf_quality(ratio))), expected, "{ratio}");
+        }
+        assert_eq!(rr_render_preset(6, false), 6);
+    }
+
+    #[test]
+    fn non_finite_dispatch_inputs_are_sanitized_before_evaluation() {
+        use super::{Sanitized, sanitize_inputs};
+        let sound = sanitize_inputs([0.25, -0.5], [2.0, -3.0], 8.3, 0.7);
+        assert_eq!(sound, Sanitized { jitter: [0.25, -0.5], scale: [2.0, -3.0], frame_ms: 8.3, pre_exposure: 0.7 });
+        let bad = sanitize_inputs([f32::NAN, f32::INFINITY], [f32::NAN, 0.0], f32::NAN, f32::NAN);
+        assert_eq!(bad, Sanitized { jitter: [0.0, 0.0], scale: [1.0, 1.0], frame_ms: 16.667, pre_exposure: 1.0 });
+        let worse = sanitize_inputs([f32::NEG_INFINITY, 0.0], [f32::INFINITY, f32::NEG_INFINITY], -1.0, 0.0);
+        assert_eq!(worse, Sanitized { jitter: [0.0, 0.0], scale: [1.0, 1.0], frame_ms: 16.667, pre_exposure: 1.0 });
+        assert_eq!(sanitize_inputs([0.0; 2], [1.0; 2], 0.0, -2.0).frame_ms, 0.0, "a 0 ms step is sound");
+        assert_eq!(sanitize_inputs([0.0; 2], [1.0; 2], 0.0, f32::INFINITY).pre_exposure, 1.0);
+    }
+
+    #[test]
+    fn native_render_sizes_cap_the_long_side_at_4096() {
+        use super::{DLSS, FSR, lit_scale, scaled_size};
+        let rendered = |w: i32, h: i32, scale: f32, backend: u32| scaled_size(w, h, lit_scale(w, h, scale), backend);
+        for (width, height, expected) in [
+            (5120, 1440, (4096, 1152)),
+            (5120, 2160, (4096, 1728)),
+            (1440, 5120, (1152, 4096)),
+            (5120, 5120, (4096, 4096)),
+            (4096, 1440, (4096, 1440)),
+        ] {
+            let got = rendered(width, height, 1.0, FSR);
+            assert_eq!(got, expected, "{width}x{height}");
+            assert!(rendered(width, height, 1.0, DLSS).0 <= 4096 && rendered(width, height, 1.0, DLSS).1 <= 4096);
+        }
+        assert_eq!(rendered(7680, 2160, 2.0 / 3.0, FSR), (4096, 1152));
+        // Below the cap nothing changes.
+        assert_eq!(lit_scale(3840, 2160, 1.0), 1.0);
+        assert_eq!(lit_scale(3840, 2160, 0.667), 0.667);
     }
 }
