@@ -1918,6 +1918,9 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(split_3way, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(split_4way, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(p11_split, Ordering::Release);
+    // The render half (`larp_core::phase::in_run_phases`): SysDependency
+    // workers then sleep without spinning (`LARP_PHASE_AWARE_SPIN`).
+    larp_core::phase::run_phases_enter();
     let result = original(list, b, c, d);
     // Wake any worker whose start was still deferred before the frame's
     // flags go. Split roles do not depend on these flags (a part is known by
@@ -1930,6 +1933,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     SPLIT_3WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     SPLIT_4WAY_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
     P11_SPLIT_ACTIVE_THIS_FRAME.store(false, Ordering::Release);
+    larp_core::phase::run_phases_exit();
     result
 }
 
@@ -2057,6 +2061,14 @@ const SITE_LOCK: CallSitePatch = CallSitePatch { name: "lpt_lock_and_wake", rva:
 const SITE_WAKE: CallSitePatch = CallSitePatch { name: "lpt_defer_wake", rva: 0x43C_407A, expected: [0xE8, 0xB1, 0x18, 0xC4, 0xFB] };
 const SITE_POP_LOCK: CallSitePatch = CallSitePatch { name: "lpt_worker_lock_and_pick", rva: 0x43C_42AC, expected: [0xE8, 0x8F, 0x73, 0xAD, 0x00] };
 const SITE_EXEC: CallSitePatch = CallSitePatch { name: "lpt_exec_task", rva: 0x43C_430F, expected: [0xE8, 0x5C, 0x00, 0x00, 0x00] };
+/// The two `call 0x4e9b630` (`unlock(queue_mutex)`) that end the flush loop
+/// begun at `SITE_LOCK` (larp-more-better v0.6.3, `LARP_SUBRENDER_UNLOCK_WAKE`).
+const SITE_UNLOCK: CallSitePatch = CallSitePatch { name: "lpt_unlock_and_wake", rva: 0x43C_3B96, expected: [0xE8, 0x95, 0x7A, 0xAD, 0x00] };
+const SITE_UNLOCK_FULL: CallSitePatch =
+    CallSitePatch { name: "lpt_unlock_and_wake (full ring)", rva: 0x43C_3C08, expected: [0xE8, 0x23, 0x7A, 0xAD, 0x00] };
+/// The title's `queue_mutex` lock and unlock functions.
+const QUEUE_LOCK_RVA: usize = 0x4E9_B640;
+const QUEUE_UNLOCK_RVA: usize = 0x4E9_B630;
 
 const FREE_PHASE_RVA: usize = 0x04EA_5B20;
 const FREE_PHASE_ENTRY: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
@@ -2886,7 +2898,7 @@ extern "system" fn lpt_defer_wake(event: usize) -> usize {
 extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
-    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + QUEUE_LOCK_RVA) };
     let res = lock_fn(mutex);
 
     let pending = LPT_PENDING_LEN.load(Ordering::Acquire);
@@ -3028,8 +3040,63 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         }
     }
 
-    lpt_flush_pending_wakes();
+    // With the unlock sites hooked the workers are woken right after
+    // `queue_mutex` is released (`lpt_unlock_and_wake`), so a woken worker
+    // does not run straight into the lock this thread still holds.
+    WakeAfterUnlock::current().at_lock(lpt_flush_pending_wakes);
     res
+}
+
+/// The unlock sites of the flush loop are hooked (`LARP_SUBRENDER_UNLOCK_WAKE`).
+static UNLOCK_WAKE_READY: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_SUBRENDER_UNLOCK_WAKE` (default on; `0`/`off`/`false`/`no` keeps
+/// the wakes under `queue_mutex`): the deferred worker wakes fire after the
+/// flush loop releases `queue_mutex` instead of while it still holds it,
+/// where every woken worker first queued on that lock (from larp-more-better
+/// v0.6.3, GPL-3.0-or-later).
+fn unlock_wake_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_SUBRENDER_UNLOCK_WAKE").ok().as_deref()))
+}
+
+fn default_on_flag(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "false", "off", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+}
+
+/// Where the deferred wakes of a wave fire: at the lock (the unlock hooks
+/// are not in place) or at the unlock (`lpt_unlock_and_wake`). Exactly one
+/// of the two drains each wave.
+#[derive(Clone, Copy)]
+struct WakeAfterUnlock(bool);
+
+impl WakeAfterUnlock {
+    fn current() -> Self {
+        Self(UNLOCK_WAKE_READY.load(Ordering::Acquire))
+    }
+
+    fn at_lock(self, flush: impl FnOnce()) {
+        if !self.0 {
+            flush();
+        }
+    }
+}
+
+fn release_then_flush<R>(release: impl FnOnce() -> R, flush: impl FnOnce()) -> R {
+    let res = release();
+    flush();
+    res
+}
+
+/// Replaces `0x43c3b96` / `0x43c3c08: call 0x4e9b630` (`unlock(queue_mutex)`
+/// at the end of the flush loop): the unlock, then the wakes deferred by
+/// `lpt_defer_wake` (none pending is a no-op).
+extern "system" fn lpt_unlock_and_wake(mutex: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: `base + 0x4e9b630` is the queue mutex unlock function, called
+    // from the site it was called from with its own argument.
+    let unlock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + QUEUE_UNLOCK_RVA) };
+    release_then_flush(|| unlock_fn(mutex), lpt_flush_pending_wakes)
 }
 
 /// Computes the ready status, whether it may be hoisted (`LARP_LPT_HOIST_DEP`
@@ -3086,7 +3153,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
 extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
-    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
+    let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + QUEUE_LOCK_RVA) };
     let res = lock_fn(mutex);
 
     if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
@@ -4993,6 +5060,20 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                 Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
                 Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
             }
+            if unlock_wake_enabled() {
+                // Both unlocks or neither: a wave whose wakes wait for an
+                // unhooked unlock would only be woken at the frame's end.
+                let unlock = lpt_unlock_and_wake as *const () as usize;
+                match install_sites(base, &[(SITE_UNLOCK, call(unlock)), (SITE_UNLOCK_FULL, call(unlock))]) {
+                    Ok(()) => {
+                        UNLOCK_WAKE_READY.store(true, Ordering::Release);
+                        tracing::info!("subrender LPT: worker wakes fire after queue_mutex unlock (LARP_SUBRENDER_UNLOCK_WAKE=1)");
+                    }
+                    Err(e) => tracing::warn!("subrender LPT: unlock hooks not placed ({e}); wakes stay under queue_mutex"),
+                }
+            } else {
+                tracing::info!("subrender LPT: worker wakes fire under queue_mutex (LARP_SUBRENDER_UNLOCK_WAKE=0)");
+            }
         }
 
         // 3. Phase splitting prerequisites: `run_phases` detour, `lpt_exec_task`
@@ -5615,4 +5696,223 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+/// `LARP_SUBRENDER_UNLOCK_WAKE` placement, from larp-more-better v0.6.3: the
+/// recording threads' queue lock under a producer that wakes them while it
+/// still holds it (every wake a convoy) and after it lets go (none).
+#[cfg(test)]
+mod unlock_wake_tests {
+    use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 150;
+    const HOLD: Duration = Duration::from_micros(40);
+    const STRANDED: Duration = Duration::from_secs(5);
+
+    struct Event {
+        set: Mutex<bool>,
+        cv: Condvar,
+    }
+
+    impl Event {
+        fn signal(&self) {
+            *self.set.lock().unwrap() = true;
+            self.cv.notify_one();
+        }
+
+        fn wait(&self) -> bool {
+            let guard = self.set.lock().unwrap();
+            let (mut guard, timeout) = self.cv.wait_timeout_while(guard, STRANDED, |set| !*set).unwrap();
+            *guard = false;
+            !timeout.timed_out()
+        }
+    }
+
+    struct Shared {
+        queue: Mutex<Vec<usize>>,
+        producer_holds: AtomicBool,
+        events: Vec<Event>,
+        popped: AtomicUsize,
+        convoys: AtomicUsize,
+        stranded: AtomicUsize,
+    }
+
+    struct Outcome {
+        convoys: usize,
+        stranded: usize,
+        elapsed: Duration,
+    }
+
+    fn spin_for(d: Duration) {
+        let end = Instant::now() + d;
+        while Instant::now() < end {
+            std::hint::spin_loop();
+        }
+    }
+
+    fn run(placement: WakeAfterUnlock, count: usize) -> Outcome {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(Vec::new()),
+            producer_holds: AtomicBool::new(false),
+            events: (0..count).map(|_| Event { set: Mutex::new(false), cv: Condvar::new() }).collect(),
+            popped: AtomicUsize::new(0),
+            convoys: AtomicUsize::new(0),
+            stranded: AtomicUsize::new(0),
+        });
+        let workers: Vec<_> = (0..count)
+            .map(|i| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    for _ in 0..ROUNDS {
+                        if !shared.events[i].wait() {
+                            shared.stranded.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
+                        let mut queue = match shared.queue.try_lock() {
+                            Ok(queue) => queue,
+                            Err(_) => {
+                                if shared.producer_holds.load(Ordering::SeqCst) {
+                                    shared.convoys.fetch_add(1, Ordering::SeqCst);
+                                }
+                                shared.queue.lock().unwrap()
+                            }
+                        };
+                        queue.pop();
+                        drop(queue);
+                        shared.popped.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+
+        let start = Instant::now();
+        let pending = Mutex::new(Vec::<usize>::new());
+        let flush = || {
+            for i in pending.lock().unwrap().drain(..) {
+                shared.events[i].signal();
+            }
+        };
+        for round in 0..ROUNDS {
+            pending.lock().unwrap().extend(0..count);
+            let mut queue = shared.queue.lock().unwrap();
+            shared.producer_holds.store(true, Ordering::SeqCst);
+            queue.extend(0..count);
+            placement.at_lock(flush);
+            spin_for(HOLD);
+            release_then_flush(
+                || {
+                    shared.producer_holds.store(false, Ordering::SeqCst);
+                    drop(queue);
+                },
+                flush,
+            );
+            let deadline = Instant::now() + STRANDED;
+            while shared.popped.load(Ordering::SeqCst) < (round + 1) * count {
+                if Instant::now() > deadline || shared.stranded.load(Ordering::SeqCst) != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if shared.popped.load(Ordering::SeqCst) < (round + 1) * count {
+                break;
+            }
+        }
+        let elapsed = start.elapsed();
+        for event in &shared.events {
+            event.signal();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        Outcome {
+            convoys: shared.convoys.load(Ordering::SeqCst),
+            stranded: shared.stranded.load(Ordering::SeqCst) + ROUNDS * count - shared.popped.load(Ordering::SeqCst).min(ROUNDS * count),
+            elapsed,
+        }
+    }
+
+    #[test]
+    fn wakes_after_unlock_never_strand_a_worker_or_convoy_on_the_held_queue_lock() {
+        let under = run(WakeAfterUnlock(false), WORKERS);
+        let after = run(WakeAfterUnlock(true), WORKERS);
+        println!(
+            "queue-lock convoys under producer hold: under_lock={} after_unlock={} ({} wakes each); elapsed under_lock={:?} after_unlock={:?}",
+            under.convoys,
+            after.convoys,
+            ROUNDS * WORKERS,
+            under.elapsed,
+            after.elapsed,
+        );
+        assert_eq!(under.stranded, 0, "legacy placement stranded a wake");
+        assert_eq!(after.stranded, 0, "after-unlock placement stranded a wake");
+        assert_eq!(after.convoys, 0, "a woken worker found the producer still holding the queue lock");
+    }
+
+    #[test]
+    fn a_single_recorder_drains_repeated_queue_waves() {
+        for unlock_first in [false, true] {
+            let outcome = run(WakeAfterUnlock(unlock_first), 1);
+            assert_eq!(outcome.stranded, 0);
+        }
+    }
+
+    #[test]
+    fn exactly_one_placement_flushes_each_pending_wake() {
+        for ready in [false, true] {
+            let flushes = std::cell::Cell::new(0);
+            let released = std::cell::Cell::new(false);
+            let flushed_after_release = std::cell::Cell::new(false);
+            let flush = || {
+                flushes.set(flushes.get() + 1);
+                flushed_after_release.set(released.get());
+            };
+            WakeAfterUnlock(ready).at_lock(flush);
+            if !ready {
+                assert_eq!(flushes.get(), 1);
+                assert!(!flushed_after_release.get());
+            }
+            flushes.set(0);
+            release_then_flush(|| released.set(true), flush);
+            assert_eq!(flushes.get(), 1, "unlock hook must always drain");
+            assert!(flushed_after_release.get(), "unlock hook drained before release");
+        }
+    }
+
+    #[test]
+    fn unlock_sites_call_the_queue_unlock_and_lock_site_the_lock() {
+        let target = |site: &CallSitePatch| {
+            assert_eq!(site.expected[0], 0xE8, "{}: call rel32", site.name);
+            let rel = i32::from_le_bytes(site.expected[1..].try_into().unwrap());
+            (site.rva as i64 + 5 + i64::from(rel)) as usize
+        };
+        assert_eq!(target(&SITE_UNLOCK), QUEUE_UNLOCK_RVA);
+        assert_eq!(target(&SITE_UNLOCK_FULL), QUEUE_UNLOCK_RVA);
+        assert_eq!(target(&SITE_LOCK), QUEUE_LOCK_RVA);
+        assert_eq!(target(&SITE_POP_LOCK), QUEUE_LOCK_RVA);
+        // Both unlocks follow the flush loop's lock, inside `run_phases`.
+        const { assert!(SITE_LOCK.rva < SITE_UNLOCK.rva && SITE_UNLOCK.rva < SITE_UNLOCK_FULL.rva) };
+        const { assert!(SITE_UNLOCK_FULL.rva < SITE_WAKE.rva) };
+    }
+
+    #[test]
+    fn unlock_wake_is_default_on_with_the_usual_opt_outs() {
+        for raw in [None, Some(""), Some("1"), Some("on"), Some("typo")] {
+            assert!(default_on_flag(raw), "{raw:?}");
+        }
+        for raw in ["0", " off ", "FALSE", "no"] {
+            assert!(!default_on_flag(Some(raw)), "{raw}");
+        }
+    }
+
+    #[test]
+    fn unlock_wake_is_off_until_its_sites_are_placed() {
+        // No test places the title's sites: the lock keeps draining.
+        assert!(!UNLOCK_WAKE_READY.load(Ordering::Acquire));
+        let flushed = std::cell::Cell::new(false);
+        WakeAfterUnlock::current().at_lock(|| flushed.set(true));
+        assert!(flushed.get());
+    }
 }

@@ -353,6 +353,14 @@ pub fn run(
     crate::hooks::capacities(&hash, image.base());
     // SAFETY: this is the mapped image for this hash, before the title runs.
     unsafe { crate::hooks::range_allocator(&hash, image.base()) };
+    // Pool guards (larp-more-better v0.6.3, Wave 6L): more parallel-for batch
+    // contexts, the long-session record pools, the pool-full trap, and the
+    // vehicle free list's cycle/out-of-bounds checks and lock.
+    crate::jobpool::install();
+    crate::poolfix::install();
+    crate::poolfull::install();
+    crate::vehfree::install();
+    crate::vehlock::install();
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
@@ -360,9 +368,18 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // Task-graph join wake (`LARP_JOIN_WAKE`, `LARP_JOINWAKE_5DF640`): it
+    // compares `Job_PoolWakeWorkers` and `Job_QueuePop` byte for byte, so it
+    // goes in before the SysDependency futex detours the one and the spin
+    // fixes replace the other; at run time its wakes go through the futex.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // SysDependency worker futex (`LARP_JOB_FUTEX`, `LARP_PHASE_AWARE_SPIN`,
+    // `LARP_SYSDEP_EXACT_WAKE`, `LARP_SYSDEP_LINKED_RECHECK`).
+    crate::hooks::sysdep_futex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -388,6 +405,9 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // Last of the hooks: other hooks check the entry bytes of the lock and
+    // the job pop these replace (`LARP_TTAS_SPINFIX`).
+    crate::hooks::spin_fixes(&hash, image.base());
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
