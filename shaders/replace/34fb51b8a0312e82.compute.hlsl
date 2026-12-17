@@ -19,6 +19,14 @@
 //   prevExp 3x->1x, cbTonemap+672 3x->1x, expLut/cbTonemap+144 2x->1x).
 // - Unifies early-clear path and lazily skips view-ray alignment math unless specular/translucent blends.
 //
+// Latency pass (Ada SM 8.9; every output bit-identical to the previous revision: same arithmetic in the
+// same order, only the issue points of read-only fetches move):
+// - The 16x16 tile-skip mask is fetched alongside depth instead of after it.
+// - GI flags and the exposure LUT texel are requested with the G-buffer batch, and the half-res 6-5-5
+//   current/previous texels (even pixels) as soon as their addresses are known, so none of them is a
+//   dependent wait after the reprojection any more.
+// - The half-res AO gather is issued with the half-res depth gather instead of behind the depth test.
+//
 // Group shape. The console group is 8x4 (one wave), and the host dispatches one group per console group
 // (crates/larp-gpu/src/draw.rs `groups_of`, from the console's size). Ada (SM 8.9) keeps at most 24
 // resident thread groups per SM, so one-wave groups cap the SM at 24 of its 48 warps whatever the
@@ -186,19 +194,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     const uint camBias = srv_bias(0u);
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
+    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear. The mask texel (one per
+    //    16x16 tile, so one line per wave) is fetched with depth rather than after it.
     float depth = depthTex.Load(int3(pix, 0)).x;
-    bool doClear = (depth == 0.0f);
-    if (!doClear)
+
+    uint tileSkip = 0u;
+    uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
+    [branch]
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
     {
-        uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
-        if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
-        {
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
-        }
+        tileSkip = asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x);
     }
 
-    if (doClear)
+    if ((depth == 0.0f) | (tileSkip != 0u))
     {
         if (packFlag != 0u)
         {
@@ -236,6 +244,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint   matFlags  = asuint(gbufMatTex.Load(int3(pix, 0)).y);
     float3 curDiff   = curDiffTex.Load(int3(pix, 0)).xyz * expCur.x;
     float2 mv        = mvTex.SampleLevel(s0, uv, 0.0f).xy;
+
+    // Needed only after the reprojection, but addressed by the pixel alone (and a constant texel):
+    // requested with the G-buffer so they land under it instead of being waited on afterwards.
+    uint  giFlags   = asuint(giFlagsTex.Load(int3(pix, 0)).y);
+    float expLut00  = expLutTex.Load(int3(0, 0, 0)).x;
 
     float4 cam8    = asfloat(camBuf.Load4(camBias + 8u));
     float4 cam24   = asfloat(camBuf.Load4(camBias + 24u));
@@ -277,6 +290,22 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 prevUV = mad(mvScale, mv, uv);
     float2 prevPixF = mad(screenParams.xy, prevUV, -0.5f);
     float2 gatherUV = (floor(prevPixF) + 1.0f) * screenParams.zw;
+
+    // Half-res 6-5-5 history inputs (even pixels): both addresses are known here, so both texels are
+    // requested now and land under the reprojection instead of in a dependent wait at the very end.
+    const bool isEvenPix     = ((pix.x | pix.y) & 1u) == 0u;
+    const bool prevHalfValid = (saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y);
+    uint cur16  = 0u;
+    uint prev16 = 0u;
+    [branch]
+    if (isEvenPix)
+    {
+        cur16 = asuint(curHalfTex.Load(int3(pix >> 1u, 0)).x);
+        if (prevHalfValid)
+        {
+            prev16 = asuint(prevHalfTex.Load(int3(uint2(round(prevPixF * 0.5f)), 0)).x);
+        }
+    }
 
     // 5. Temporal reprojection and diffuse GI accumulation.
     float4 reprojW = 0.0f;
@@ -394,7 +423,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float conf = reprojConf;
             if (((matFlags & 23u) != 3u) & (useRoughDisocc > 0.0f) & !roughBit7 & (matId3 != 5u))
             {
-                float4 gHalfZ = halfDepthAoTex.GatherGreen(s1, uv);
+                // Both channels are gathered at once: the AO gather no longer waits on the depth test.
+                float4 gHalfZ  = halfDepthAoTex.GatherGreen(s1, uv);
+                float4 gHalfAo = halfDepthAoTex.GatherRed(s1, uv);
                 float2 halfF = frac(mad(cbMain512.xy, uv, -0.5f));
                 float2 halfOmf = 1.0f - halfF;
                 float invSafeZ2 = 1.0f / max(0.00100000005f, linearZ);
@@ -409,7 +440,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 float halfAo = 1.0f;
                 if (any(hw > 0.0f))
                 {
-                    float4 gHalfAo = halfDepthAoTex.GatherRed(s1, uv);
                     halfAo = dot(gHalfAo, hw) / (hw.x + hw.y + hw.z + hw.w);
                 }
 
@@ -443,7 +473,6 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // 6. Store diffuse GI, signed linear depth, octahedral normal, and packed history metadata.
     float3 diffFinal = diffOut * expCur.y;
-    uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
     bool hasSpec  = ((giFlags >> 2u) & 1u) != 0u;
     bool hasTrans = (giFlags & 8u) != 0u;
 
@@ -476,7 +505,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float viewAlign = 0.0f;
     if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
     {
-        tonemapScale = asfloat(cbTonemap_d[9].x) * expLutTex.Load(int3(0, 0, 0)).x;
+        tonemapScale = asfloat(cbTonemap_d[9].x) * expLut00;
 
         if (blendFactor > 0.0f)
         {
@@ -568,19 +597,16 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 9. Half-resolution 6-5-5 temporal accumulation (even pixels only).
-    if (((pix.x | pix.y) & 1u) == 0u)
+    if (isEvenPix)
     {
         uint2 halfPix = pix >> 1u;
-        uint cur16 = asuint(curHalfTex.Load(int3(halfPix, 0)).x);
         float3 c = float3(
             saturate((float)(cur16 & 63u) * 0.0158730168f),
             saturate((float)((cur16 >> 6u) & 31u) * 0.0322580636f),
             saturate((float)((cur16 >> 11u) & 31u) * 0.0322580636f));
 
-        if ((saturate(prevUV.x) == prevUV.x) & (saturate(prevUV.y) == prevUV.y))
+        if (prevHalfValid)
         {
-            uint2 prevHalfPix = uint2(round(prevPixF * 0.5f));
-            uint prev16 = asuint(prevHalfTex.Load(int3(prevHalfPix, 0)).x);
             float3 p = float3(
                 saturate((float)(prev16 & 63u) * 0.0158730168f),
                 saturate((float)((prev16 >> 6u) & 31u) * 0.0322580636f),

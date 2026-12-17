@@ -24,6 +24,22 @@
 // - Collapses 2x duplicated octahedral specular probe atlas samplers into one [loop] sharing the probe
 //   tangent basis, tile coordinates, and atlas metadata.
 // - Coalesces tab1/tab0 descriptor table loads and buffer loads (camBuf, giBuf, envBuf, cbMain, probeBuf).
+//
+// Latency pass (Ada SM 8.9; every output bit-identical to the previous revision: same arithmetic in the
+// same order, only the issue points of read-only fetches move):
+// - The 16x16 tile-skip mask is fetched alongside depth instead of after it, and the per-pixel G-buffer
+//   fetches the GI path needs (full-res depth, material, normal/roughness, blue noise) are issued before
+//   the early-clear branch, so a live pixel no longer waits on depth before starting them.
+// - Probe reservoir: each 2x2-footprint pass requests the next pass's layer-0 record before walking its own
+//   cell, so that round trip hides under the current pass's weighting (one carried record, ~3 registers;
+//   the walk issues exactly the loads the serial walk issued).
+// - L2 SH: the first probe's 56-byte record is requested together with the 5 bent-normal taps and its
+//   evaluation is peeled out of the loop, so the record is not loop-carried.
+// - GI flags and probe age are requested right after the walk; the probe record, half-res probe colour,
+//   exposure and ambient/sky parameters (sky weight + exponent now one Load3) in one batch right after the
+//   SH loop, replacing a chain of dependent waits through the sky, metadata and specular steps.
+// - Translucent probe radiance: the 4 top-slot RGB9E5 words are fetched together (one wait instead of up
+//   to 4 serial ones); only the rare fallback probe is still fetched on demand.
 
 cbuffer UserData : register(b0, space0)
 {
@@ -178,13 +194,30 @@ struct SHBasis
     float b0, b1, b2, b3, b4, b5, b6, b7, b8;
 };
 
-float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
+// One probe's packed L2 SH record (27 halves in 56 bytes), split so it can be requested ahead of its use.
+struct SHRaw
+{
+    uint4 u0, u1, u2;
+    uint2 u3;
+};
+
+SHRaw load_probe_sh(uint shBase, int probeIdx)
 {
     uint elemOff = asuint(probeIdx) * 56u;
-    uint4 u0 = shBuf.Load4(raw_off(shBase, elemOff));
-    uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
-    uint4 u2 = shBuf.Load4(raw_off(shBase, elemOff + 32u));
-    uint2 u3 = shBuf.Load2(raw_off(shBase, elemOff + 48u));
+    SHRaw r;
+    r.u0 = shBuf.Load4(raw_off(shBase, elemOff));
+    r.u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
+    r.u2 = shBuf.Load4(raw_off(shBase, elemOff + 32u));
+    r.u3 = shBuf.Load2(raw_off(shBase, elemOff + 48u));
+    return r;
+}
+
+float3 eval_probe_sh(SHRaw raw, SHBasis b)
+{
+    uint4 u0 = raw.u0;
+    uint4 u1 = raw.u1;
+    uint4 u2 = raw.u2;
+    uint2 u3 = raw.u3;
 
     float3 r0 = float3(f16tof32(u0.x),        f16tof32(u0.x >> 16u), f16tof32(u0.y));
     float3 r1 = float3(f16tof32(u0.y >> 16u), f16tof32(u0.w >> 16u), f16tof32(u1.y >> 16u));
@@ -248,20 +281,36 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint frameIndex = cbMain32zw.x;
     const uint packFlag   = cbMain32zw.y;
 
-    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear.
+    // 2. Depth == 0 or optional 16x16 tile skip mask -> unified early clear. The mask texel (one per
+    //    16x16 tile, so one line per wave) is fetched with depth rather than after it, and the per-pixel
+    //    fetches below depend only on the pixel, so a live pixel has them in flight before the branch.
     float depth = depthTex.Load(int3(pix, 0)).x;
 
-    bool doClear = (depth == 0.0f);
-    if (!doClear)
+    uint tileSkip = 0u;
+    uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
+    [branch]
+    if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
     {
-        uint2 tileEnable = cbTile_d[157].zw; // +2512 .zw
-        if ((tileEnable.x != 0u) & (tileEnable.y != 0u))
-        {
-            doClear = (asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x) != 0u);
-        }
+        tileSkip = asuint(tileMaskTex.Load(int3(pix >> 4u, 0)).x);
     }
 
-    if (doClear)
+    const float2 uv = saturate((float2(pix) + 0.5f) * screenParams.zw);
+
+    float2 fullPixF = cam68.xy * uv;
+    uint2  fullPix  = uint2(fullPixF);
+
+    bool useAltDepth = (cbMain_d[20].y & 1u) != 0u;
+    float fullDepth = useAltDepth
+        ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
+        : depthTex.Load(int3(fullPix, 0)).x;
+
+    uint   gbufMatY  = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
+    float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
+
+    uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
+    uint noiseWord = asuint(noiseBuf[noiseIdx].x);
+
+    if ((depth == 0.0f) | (tileSkip != 0u))
     {
         if (packFlag != 0u)
         {
@@ -277,24 +326,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 3. Reconstruct camera ray, full-res depth, world position, and G-buffer flags.
-    const float2 uv = saturate((float2(pix) + 0.5f) * screenParams.zw);
-
     float4 cam8  = asfloat(camBuf.Load4(camBias + 8u));
     float4 cam24 = asfloat(camBuf.Load4(camBias + 24u));
     float3 cam40 = asfloat(camBuf.Load3(camBias + 40u));
 
-    float2 fullPixF = cam68.xy * uv;
-    uint2  fullPix  = uint2(fullPixF);
     float2 fullNdc  = float2(
         mad(cam68.z + cam68.z, (float)fullPix.x + 0.5f, -1.0f),
         mad(-(cam68.w + cam68.w), (float)fullPix.y + 0.5f, 1.0f));
     float3 rayDir  = reconstruct_ray(fullNdc, cam8, cam24, cam40);
     float3 viewDir = normalize(rayDir);
-
-    bool useAltDepth = (cbMain_d[20].y & 1u) != 0u;
-    float fullDepth = useAltDepth
-        ? abs(altDepthTex.Load(int3(fullPix, 0)).x)
-        : depthTex.Load(int3(fullPix, 0)).x;
 
     float linearZ    = cam8.x / ((cam8.y + 1.0f) - fullDepth);
     float invLinearZ = 1.0f / linearZ;
@@ -307,7 +347,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint giBias  = srv_bias(1u);
     const uint envBias = srv_bias(2u);
 
-    uint  gbufMatY    = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
     bool  isFoliage   = ((gbufMatY >> 3u) & 1u) != 0u;
     float foliageMask = select(isFoliage, 1.0f, 0.0f);
 
@@ -373,7 +412,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 5. Decode G-buffer normal/roughness, heightfield tint, blue noise, and jittered probe grid pos.
-    float4 normRough = gbufNormRoughTex.Load(int3(pix, 0));
     float3 N = decode_oct24(normRough.xyz);
     float  roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
     float  roughSq  = max(0.00100000005f, roughLin * roughLin);
@@ -404,8 +442,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  tMask  = saturate(hfTex1 * gi1944.w);
     float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
-    uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
-    uint noiseWord = asuint(noiseBuf[noiseIdx].x);
     float2 bnXY    = ((float2(noiseWord & 255u, (noiseWord >> 8u) & 255u) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
     uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
 
@@ -452,6 +488,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const int    stepX    = select(cellDiff.x < 0.0f, -1, select(cellDiff.x > 0.0f, 1, 0));
         const int    stepY    = select(cellDiff.y < 0.0f, -1, select(cellDiff.y > 0.0f, 1, 0));
 
+        // Passes 0..3 walk the 2x2 footprint, cell (base.x + (pass >> 1), base.y + (pass & 1)), and
+        // always read its layer 0. Each of those passes requests the next one's layer-0 record before
+        // walking its own cell, so that fetch lands under this pass's weighting instead of after it
+        // (one record carried; never a load the serial walk would not issue).
+        uint  headCell = (uint)clamp(baseCell.y, 0, maxGridY) * gridW + (uint)clamp(baseCell.x, 0, maxGridX);
+        uint3 headRaw  = probeBuf.Load3(raw_off(probeBase, headCell * 12u));
+
         [loop]
         for (uint pass = 0u; pass < 6u; ++pass)
         {
@@ -460,15 +503,34 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 break;
             }
 
-            int cx = select(pass < 4u, baseCell.x + (int)(pass >> 1u), select(pass == 4u, curCell.x + stepX, curCell.x));
-            int cy = select(pass < 4u, baseCell.y + (int)(pass & 1u),  select(pass == 4u, curCell.y,         curCell.y + stepY));
-            uint cellIdx = (uint)clamp(cy, 0, maxGridY) * gridW + (uint)clamp(cx, 0, maxGridX);
-
-            [loop]
-            for (int layer = 0; layer < layerCap; ++layer)
+            uint  cellIdx;
+            uint3 pRaw;
+            [branch]
+            if (pass < 4u)
             {
-                uint probeIdx = (uint)layer * gridStride + cellIdx;
-                uint3 pRaw = probeBuf.Load3(raw_off(probeBase, probeIdx * 12u));
+                cellIdx = headCell;
+                pRaw    = headRaw;
+                if (pass < 3u)
+                {
+                    const uint np = pass + 1u;
+                    headCell = (uint)clamp(baseCell.y + (int)(np & 1u),  0, maxGridY) * gridW
+                             + (uint)clamp(baseCell.x + (int)(np >> 1u), 0, maxGridX);
+                    headRaw  = probeBuf.Load3(raw_off(probeBase, headCell * 12u));
+                }
+            }
+            else
+            {
+                int cx = select(pass == 4u, curCell.x + stepX, curCell.x);
+                int cy = select(pass == 4u, curCell.y,         curCell.y + stepY);
+                cellIdx = (uint)clamp(cy, 0, maxGridY) * gridW + (uint)clamp(cx, 0, maxGridX);
+                pRaw    = probeBuf.Load3(raw_off(probeBase, cellIdx * 12u));
+            }
+
+            // Layer walk: probeIdx = layer * gridStride + cellIdx (uint wrap, as before).
+            uint probeIdx = cellIdx;
+            [loop]
+            for (int layer = 0; ; )
+            {
                 float pZ = asfloat(pRaw.y);
                 if (pZ < 0.0f)
                 {
@@ -524,12 +586,30 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     break;
                 }
+                if (++layer >= layerCap)
+                {
+                    break;
+                }
+                probeIdx += gridStride;
+                pRaw = probeBuf.Load3(raw_off(probeBase, probeIdx * 12u));
             }
         }
     }
 
     const bool noProbeFound  = (risWeightSum == 0.0f);
     const int  selectedProbe = select(risIdx != -1, risIdx, bestFallbackIdx);
+
+    // The GI flags and the selected probe's age only need the pixel and the walk: request them now so
+    // they land under the bent-normal filter and SH loop instead of after them.
+    const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
+    const uint giFlags      = asuint(giFlagsTex.Load(int3(pix, 0)).y);
+    const uint ageByte      = asuint(probeAgeBuf[probeMetaIdx].y);
+
+    // The first SH record evaluated below (top slot 0 when it is used, else the fallback probe) is
+    // requested together with the 5 bent-normal taps rather than after the basis is built.
+    const bool slot0Active = (topWeight.x > 0.0f) & (topIdx.x != -1);
+    const uint shBase      = tsrv_bias(1u);
+    const SHRaw firstRaw   = load_probe_sh(shBase, select(slot0Active, topIdx.x, selectedProbe));
 
     // 7. 5-tap bent-normal cross filter and cone-clamped L2 SH basis.
     float3 bnR = mad(bentNormTex.Load(int3(pixX + 1u, pixY,      0)).xyz, 2.0f, -1.0f);
@@ -592,28 +672,46 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     shB.b8 = mad(shDir.z * shDir.z, 0.743123889f, -0.247707963f) * z2;
 
     // 8. Unified L2 SH evaluation across top-4 probes (plus single-probe fallback if sum == 0).
-    const uint shBase = tsrv_bias(1u);
-
+    //    The first evaluation is peeled so its prefetched record dies here instead of riding the loop.
+    //    Slot 0 is evaluated first exactly as before (0 + w, fma(c, w, 0) == c * w for c >= 0); with
+    //    slot 0 unused, firstRgb is the fallback probe's irradiance, which the fallback step reuses
+    //    (no slot can add weight before it then, so it runs only if nothing else did).
     float3 shAcc      = 0.0f;
     float  shWSum     = 0.0f;
     float3 fallbackSh = 0.0f;
 
+    const float3 firstRgb = eval_probe_sh(firstRaw, shB);
+    if (slot0Active)
+    {
+        float3 comp = select(firstRgb > 1.0f, sqrt(firstRgb), firstRgb);
+        shAcc  = mad(comp, topWeight.x, shAcc);
+        shWSum += topWeight.x;
+    }
+
     [loop]
-    for (uint k = 0u; k < 5u; ++k)
+    for (uint k = 1u; k < 5u; ++k)
     {
         bool isFallback = (k == 4u);
-        int pid = select(k == 0u, topIdx.x,
-                  select(k == 1u, topIdx.y,
+        int pid = select(k == 1u, topIdx.y,
                   select(k == 2u, topIdx.z,
-                  select(k == 3u, topIdx.w, selectedProbe))));
-        float pw = select(k == 0u, topWeight.x,
-                   select(k == 1u, topWeight.y,
+                  select(k == 3u, topIdx.w, selectedProbe)));
+        float pw = select(k == 1u, topWeight.y,
                    select(k == 2u, topWeight.z,
-                   select(k == 3u, topWeight.w, 0.0f))));
+                   select(k == 3u, topWeight.w, 0.0f)));
         bool active = select(isFallback, shWSum == 0.0f, (pw > 0.0f) & (pid != -1));
         if (active)
         {
-            float3 rgb = eval_probe_sh(shBase, pid, shB);
+            float3 rgb;
+            [branch]
+            if (isFallback & !slot0Active)
+            {
+                rgb = firstRgb;
+            }
+            else
+            {
+                rgb = eval_probe_sh(load_probe_sh(shBase, pid), shB);
+            }
+
             if (isFallback)
             {
                 fallbackSh = rgb;
@@ -627,7 +725,27 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
     }
 
-    float2 expCur = asfloat(expBuf.Load2(srv_bias(3u)));
+    // Probe record for the specular and half-res outputs and the wave-uniform tail parameters, all in
+    // one batch (one wait instead of a chain of them through the sky, metadata and specular steps).
+    const bool doSpec1   = (giFlags & 4u) != 0u;
+    const bool doSpec2   = ((giFlags >> 3u) & 1u) != 0u;
+    const bool isEvenPix = ((pixX | pixY) & 1u) == 0u;
+
+    uint3 selProbeRaw = 0u;
+    uint  p16 = 0u;
+    [branch]
+    if (doSpec1 | doSpec2 | isEvenPix)
+    {
+        selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
+        if (isEvenPix)
+        {
+            p16 = asuint(probeColorBuf[probeMetaIdx].x);
+        }
+    }
+
+    float2 expCur      = asfloat(expBuf.Load2(srv_bias(3u)));
+    float3 ambientTint = asfloat(giBuf.Load3(giBias + 2016u));
+    float3 skyParams   = asfloat(giBuf.Load3(giBias + 1860u)); // .x weight (+1860), .z exponent (+1868)
 
     float3 diffIrr;
     if (shWSum > 0.0f)
@@ -649,6 +767,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float  transWSum = 0.0f;
         float3 transFb   = 0.0f;
 
+        // The top-slot records are single dwords at indices already known, so all four are requested
+        // together instead of one round trip per slot. An unused slot (index -1) clamps to BUF_MAX_INDEX,
+        // the bounds-checked read the fallback already makes for a missing probe; its word is never used.
+        const uint4 transWords = uint4(
+            asuint(transProbeBuf[min(asuint(topIdx.x), BUF_MAX_INDEX)].x),
+            asuint(transProbeBuf[min(asuint(topIdx.y), BUF_MAX_INDEX)].x),
+            asuint(transProbeBuf[min(asuint(topIdx.z), BUF_MAX_INDEX)].x),
+            asuint(transProbeBuf[min(asuint(topIdx.w), BUF_MAX_INDEX)].x));
+
         [loop]
         for (uint k = 0u; k < 5u; ++k)
         {
@@ -664,7 +791,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             bool active = select(isFb, transWSum == 0.0f, pw > 0.0f);
             if (active)
             {
-                float3 rgb = unpack_rgb9e5(asuint(transProbeBuf[min(asuint(pid), BUF_MAX_INDEX)].x));
+                uint word;
+                [branch]
+                if (isFb)
+                {
+                    word = asuint(transProbeBuf[min(asuint(pid), BUF_MAX_INDEX)].x);
+                }
+                else
+                {
+                    word = select(k == 0u, transWords.x,
+                           select(k == 1u, transWords.y,
+                           select(k == 2u, transWords.z, transWords.w)));
+                }
+                float3 rgb = unpack_rgb9e5(word);
                 if (isFb)
                 {
                     transFb = rgb;
@@ -689,14 +828,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         saturate(mad(linearZ, cbMain416.z, cbMain416.w)),
         cbMain464z);
 
-    float3 ambientTint = asfloat(giBuf.Load3(giBias + 2016u));
     diffIrr = mad(ambientTint, distFade * foliageMask, diffIrr);
 
-    float skyWeight = asfloat(giBuf.Load(giBias + 1860u));
+    float skyWeight = skyParams.x;
     if (skyWeight > 0.0f)
     {
         float2 cbMain432  = asfloat(cbMain_d[27].xy);
-        float  skyExp     = asfloat(giBuf.Load(giBias + 1868u));
+        float  skyExp     = skyParams.z;
         float  skyLodMax  = asfloat(cbTile_d[138].w); // +2208 .w
         float4 skyUVXform = asfloat(cbTile_d[139]);
         float3 envSkyTint = asfloat(envBuf.Load3(envBias + 1276u));
@@ -738,8 +876,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     // 11. Store GI roughness/probe-age metadata.
-    const uint probeMetaIdx = min(asuint(selectedProbe), BUF_MAX_INDEX);
-    uint  ageByte = asuint(probeAgeBuf[probeMetaIdx].y);
     float agePow  = asfloat(cbMain_d[8].x);
     float ageVal  = exp2(agePow * log2(mad(-0.00392156886f, (float)ageByte, 1.0f)));
 
@@ -749,21 +885,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     outMetaTex[pix] = float4(asfloat(metaWord), 0.0f, 0.0f, 0.0f);
 
     // 12. Specular octahedral probe atlas lookups (unified [loop] sharing tangent basis & probe header).
-    uint giFlags = asuint(giFlagsTex.Load(int3(pix, 0)).y);
-    const bool doSpec1   = (giFlags & 4u) != 0u;
-    const bool doSpec2   = ((giFlags >> 3u) & 1u) != 0u;
-    const bool isEvenPix = ((pixX | pixY) & 1u) == 0u;
-
     RWTexture2D<float4> outSpec1Tex = uavTab1_384;
     if (!doSpec1)
     {
         outSpec1Tex[pix] = 0.0f;
-    }
-
-    uint3 selProbeRaw = 0u;
-    if (doSpec1 | doSpec2 | isEvenPix)
-    {
-        selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
 
     if (doSpec1 | doSpec2)
@@ -866,7 +991,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), posRel.z);
 
         float invRange = asfloat(cbTile_d[172].w); // +2752 .w
-        uint p16 = asuint(probeColorBuf[probeMetaIdx].x);
 
         float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
         float c1 = saturate((float)((p16 >> 6u) & 31u) * 0.0322580636f);
