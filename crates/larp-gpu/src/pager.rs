@@ -565,6 +565,14 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// present. For an adapter under 10 GiB, otherwise use a third of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
 ///
+/// An 8-10 GB adapter (at least [`TINY_CARD`], under 10 GiB) gets more than a
+/// third: 3/5 of that lesser amount, at most [`EIGHT_GB_AUTO_CEIL`], at least
+/// [`AUTO_FLOOR`] (or half the process budget when that is less), and never
+/// more than two thirds of the process budget. A third starved 8 GB cards of
+/// streaming headroom in dense districts. Adapted from larp-more-better
+/// v0.6.3 (`pager.rs`, `auto_stream_budget`/`cap_eight_gb_budget`),
+/// GPL-3.0-or-later.
+///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
 /// on a card of any size, but at most [`NVIDIA_WINE_MOST`]. There the title's
 /// own budgets stream so much that the NVIDIA kernel driver fails a GPU
@@ -578,18 +586,35 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let avail = process_budget.min(physical);
+    let third = (avail / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
     if physical >= (10 << 30) {
         return 0;
     }
-    third
+    if physical < TINY_CARD || process_budget == 0 {
+        return third;
+    }
+    let floor = AUTO_FLOOR.min(process_budget / 2);
+    let target = (avail * 3 / 5).min(EIGHT_GB_AUTO_CEIL).max(floor);
+    let cap = process_budget - process_budget.div_ceil(3);
+    target.min(cap) & !0xFFFF
 }
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
+
+/// Below this much dedicated memory a card keeps the plain third.
+const TINY_CARD: u64 = 7 << 30;
+
+/// [`auto_category_target`]'s least on an 8-10 GB card (capped at half the
+/// process budget).
+const AUTO_FLOOR: u64 = 2880 << 20;
+
+/// [`auto_category_target`]'s most on an 8-10 GB card.
+const EIGHT_GB_AUTO_CEIL: u64 = 4000 << 20;
 
 /// The target the launch asked for (`larp run --stream-budget`) lowers
 /// the category budgets in its ratio to the console pool. Where the
@@ -1747,11 +1772,12 @@ enum RefusalBackoff {
     Sleep(Duration),
 }
 
-/// Past [`REFUSAL_YIELD_THRESHOLD`] a sustained refusal keeps yielding the
-/// core by default: `Sleep(1ms)` rounds up to the OS timer tick on Windows
-/// (1-15.6 ms) and stalled streaming workers for whole frames during long
-/// night drives (after larp-more-better v0.6.3, GPL-3.0-or-later).
-/// `LARP_REFUSAL_PARK=1` opts back into the 1 ms park.
+/// Past [`REFUSAL_YIELD_THRESHOLD`] a sustained refusal parks the worker for
+/// 1 ms by default, so a pool that stays full does not burn a core per
+/// streaming worker for the whole stall (restored from VODKA `41441a0` A3,
+/// GPL-3.0-or-later). `LARP_REFUSAL_PARK=0` opts out and keeps yielding: the
+/// park rounds up to the OS timer tick on Windows (1-15.6 ms), which can cost
+/// a streaming worker whole frames on long night drives.
 fn refusal_backoff(streak: u32) -> RefusalBackoff {
     refusal_backoff_with(streak, refusal_park())
 }
@@ -1765,18 +1791,19 @@ fn refusal_backoff_with(streak: u32, park: bool) -> RefusalBackoff {
     }
 }
 
+/// `LARP_REFUSAL_PARK`: on unless explicitly `0`/`off`/`false`/`no`.
 fn parse_refusal_park(raw: Option<&str>) -> bool {
-    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
-/// `LARP_REFUSAL_PARK=1`: park 1 ms past the refusal streak instead of
-/// yielding. Read once.
+/// Whether to park 1 ms past the refusal streak instead of yielding
+/// (`LARP_REFUSAL_PARK`, default on). Read once.
 fn refusal_park() -> bool {
     static PARK: OnceLock<bool> = OnceLock::new();
     *PARK.get_or_init(|| {
         let park = parse_refusal_park(std::env::var("LARP_REFUSAL_PARK").ok().as_deref());
-        if park {
-            tracing::info!("streamed memory: sustained refusals park 1 ms (LARP_REFUSAL_PARK=1)");
+        if !park {
+            tracing::info!("streamed memory: sustained refusals keep yielding (LARP_REFUSAL_PARK=0)");
         }
         park
     })
@@ -2884,14 +2911,38 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
+        // Under 7 GiB: a third.
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 4 << 30, 6 << 30, false), ((4 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
         assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 0, 0, false), 0);
         assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+    }
+
+    #[test]
+    fn auto_category_target_lifts_eight_to_ten_gb_cards_above_a_third() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        // A whole 8 GB budget: 3/5 is past the 4000 MiB most.
+        assert_eq!(auto_category_target(0, 8 * GIB, 8 * GIB, false), 4000 * MIB);
+        assert_eq!(auto_category_target(0, 9 * GIB, 9 * GIB, false), 4000 * MIB);
+        assert!(auto_category_target(0, 8 * GIB, 8 * GIB, false) > ((8 * GIB) / 3) & !0xFFFF);
+        // A smaller process budget: 3/5 of it, rounded to 64 KiB.
+        assert_eq!(auto_category_target(0, 6 * GIB, 8 * GIB, false), ((6 * GIB) * 3 / 5) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 4 * GIB, 8 * GIB, false), ((4 * GIB) * 3 / 5) & !0xFFFF);
+        // Never under the floor (or half the budget), never over two thirds.
+        for budget in [512 * MIB, GIB, 2 * GIB, 3 * GIB, 5 * GIB, 7 * GIB, 8 * GIB] {
+            let got = auto_category_target(0, budget, 8 * GIB, false);
+            assert!(got <= budget - budget.div_ceil(3), "{budget}: {got} over two thirds");
+            assert!(got <= EIGHT_GB_AUTO_CEIL);
+            assert!(got >= AUTO_FLOOR.min(budget / 2) & !0xFFFF, "{budget}: {got} under the floor");
+            assert_eq!(got & 0xFFFF, 0);
+        }
+        // No process budget yet: nothing to scale to.
+        assert_eq!(auto_category_target(0, 0, 8 * GIB, false), 0);
     }
 
     #[test]
@@ -3990,7 +4041,7 @@ mod tests {
     }
 
     #[test]
-    fn sustained_refusal_yields_by_default_and_parks_only_when_asked() {
+    fn sustained_refusal_parks_by_default_and_yields_only_when_opted_out() {
         for park in [false, true] {
             assert_eq!(refusal_backoff_with(16, park), RefusalBackoff::Spin);
             for count in [17, 64] {
@@ -3998,14 +4049,16 @@ mod tests {
             }
         }
         for count in [65, 100_000, u32::MAX] {
-            assert_eq!(refusal_backoff_with(count, false), RefusalBackoff::Yield, "no timer-tick sleep by default");
+            assert_eq!(refusal_backoff_with(count, false), RefusalBackoff::Yield, "opted out: keep yielding");
             assert_eq!(refusal_backoff_with(count, true), RefusalBackoff::Sleep(Duration::from_millis(1)));
         }
-        assert!(!parse_refusal_park(None));
-        assert!(!parse_refusal_park(Some("0")));
-        assert!(!parse_refusal_park(Some("off")));
+        assert!(parse_refusal_park(None), "parks by default");
+        assert!(parse_refusal_park(Some("")));
         assert!(parse_refusal_park(Some("1")));
         assert!(parse_refusal_park(Some(" ON ")));
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!parse_refusal_park(Some(off)), "{off:?} opts out");
+        }
     }
 
     #[test]
