@@ -2231,8 +2231,8 @@ fn paint_footer(
     let act_font = 12.0 * s;
     let cap_h = 22.0 * s;
 
-    // Right-aligned Tequila theme tag.
-    let sig = format!("TEQUILA · {theme_name}");
+    // Right-aligned Tequila version & theme tag.
+    let sig = format!("TEQUILA v{} · {theme_name}", env!("CARGO_PKG_VERSION"));
     let (sig_w, sig_h) = Canvas::measure_text(FontStyle::Numeric, 11.0 * s, &sig);
     let sig_x = foot.right() - 22.0 * s;
     canvas.draw_text(

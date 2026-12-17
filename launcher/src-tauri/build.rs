@@ -46,7 +46,8 @@ fn main() {
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
-    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or("0.2.0-dev"));
+    let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
     emit_shipped_shaders();
     tauri_build::build();
 }

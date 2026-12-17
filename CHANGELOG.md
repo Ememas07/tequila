@@ -1,5 +1,28 @@
 # Changelog — Tequila
 
+## v0.4.0 (2026-12-18) — stability, multi-GPU safety, visual guards, and 100% default draw scale
+
+### Changed defaults & presets
+- **Draw distance scale (`draw_scale`)** restored to **`100%`** by default (matching the title's own distances, VODKA v0.7.7, LMB v0.6.3, and Tequila 0.2), preventing 2.25× (up to ~2.95× on 21:9 ultrawide) CPU draw-call and VRAM spikes on 6–8 core CPUs and 8–10 GB GPUs. Explicit `125%` / `150%` overrides remain available via `settings.ini`, F10, and `LARP_DRAW_SCALE`.
+- **PS5 Pro Preset (`launcher/src-tauri/src/settings.rs`):** lowered `draw_scale` from `150%` to `125%` and added GPU vendor/VRAM guarding so AMD gets FSR, Intel gets XeSS, and DLSS Ray Reconstruction is only enabled automatically on NVIDIA GPUs with >= 12 GB class VRAM.
+- **Barrier & fast-path safety:** `VODKA_SCOPED_BARRIERS`, `LARP_TWIN_FAST`, and `LARP_TWIN_OPT` are opt-in (off by default), matching VODKA v0.7.7 and LMB v0.6.3.
+
+### Visual safety clamps & crash guards (adapted from larp-more-better v0.6.3, GPL-3.0-or-later)
+- **Visual safety clamps (`crates/larp-hle/src/settings.rs`):**
+  - `rt_directional_shadows` held at Low by default to prevent sunlight hair glow (`LARP_RT_SUN_ABOVE_LOW=1` overrides).
+  - `global_illumination_quality` Ultra held at High by default to prevent outdoor white fog (`LARP_RT_GI_ULTRA=1` overrides).
+  - `tree_quality` / `imposter_quality` clamped to title default (`LARP_TREES_ABOVE_RETAIL=1` overrides).
+  - `alpha_transmission` clamped to title default to prevent magenta face noise (`LARP_THIN_LIGHT_ABOVE_RETAIL=1` overrides).
+  - `rt_local_shadows` clamped to title default to prevent blocky lamp tiles (`LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` overrides).
+  - `tree_tessellation_enabled` defaults to `off` when unset (explicit user choice still respected).
+  - Opt-in shadow clamps supported via `LARP_SUN_SHADOWS_MEDIUM=1` and `LARP_SOFT_SHADOWS_LOW=1`.
+- **Freed child-entity crash guard (`crates/larp-hle/src/crashguard.rs`, `LARP_CHILD_GUARD`):** ported null-vtable skip guard for freed composite child entities (`0xc0000005` read `0x28`); `LARP_CHILD_GUARD=0` disables.
+
+### Versioning & UI
+- Bumped workspace, engine (`apps/larp`), launcher (`package.json`, `src-tauri/Cargo.toml`, `tauri.conf.json`), and UI fallbacks to **`0.4.0`**.
+- Replaced the stale `"0.2.0-dev"` `TEQUILA_BUILD_ID` fallback in `apps/larp/build.rs` and `launcher/src-tauri/build.rs` with dynamic `concat!(env!("CARGO_PKG_VERSION"), "-dev")`.
+- Added the `v0.4.0` version string to the F10 overlay signature (`TEQUILA v0.4.0 · <theme>`).
+
 ## v0.3.0 (2026-12-16) — smoother frame times, lower memory, DLSS FG cap fix
 
 Full list of changes: `RELEASE_NOTES_FULL.md` (shipped next to this file in the release notes folder).

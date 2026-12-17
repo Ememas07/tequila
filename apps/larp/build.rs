@@ -41,7 +41,7 @@ fn main() {
     build_id();
 }
 
-/// Embeds `TEQUILA_BUILD_ID` (fallback `VODKA_BUILD_ID`, else `0.2.0-dev`)
+/// Embeds `TEQUILA_BUILD_ID` (fallback `VODKA_BUILD_ID`, else `<CARGO_PKG_VERSION>-dev`)
 /// as `BUILD_ID` in `main.rs`.
 fn build_id() {
     println!("cargo:rerun-if-env-changed=TEQUILA_BUILD_ID");
@@ -50,7 +50,8 @@ fn build_id() {
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
-    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or("0.2.0-dev"));
+    let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
+    println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
 }
 
 /// A replacement's stage names and dxc's target profiles.
