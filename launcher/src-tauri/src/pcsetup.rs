@@ -717,7 +717,7 @@ fn only_bundled_members(dir: &Path) -> bool {
 
 fn repair_bundled_sidecars_checked(
     dir: &Path,
-    paired: impl FnOnce() -> bool,
+    check_runtime: impl FnOnce() -> Result<()>,
     expected: &str,
 ) -> Result<usize> {
     use std::io::Write;
@@ -726,10 +726,7 @@ fn repair_bundled_sidecars_checked(
     if missing.is_empty() {
         return Ok(0);
     }
-    anyhow::ensure!(
-        paired(),
-        "Missing declarations were not restored. Select tequila.exe from this launcher's release."
-    );
+    check_runtime()?;
     anyhow::ensure!(
         only_bundled_members(dir),
         "Linked or unexpected shader pack entry."
@@ -758,16 +755,27 @@ fn repair_bundled_sidecars_checked(
 }
 
 pub(crate) fn repair_bundled_sidecars(config: &Config, dir: &Path) -> Result<usize> {
-    let paired = || {
-        crate::updater::installed_build_id(&config.paths.larp_exe).as_deref()
-            == Some(env!("TEQUILA_BUILD_ID"))
+    let check_runtime = || {
+        let path = &config.paths.larp_exe;
+        let id = crate::updater::installed_build_id(path);
+        let reason = match id.as_deref() {
+            Some(env!("TEQUILA_BUILD_ID")) => return Ok(()),
+            Some(_) => "is from an older or different release",
+            None => "has no readable release ID and may be from an older or different release",
+        };
+        anyhow::bail!(
+            "The configured tequila.exe ({}) {reason}. Missing declarations were not restored. \
+             Re-extract the full tequila-win64.zip for this launcher, including shader-replace/, \
+             into a new folder and select the matching tequila.exe from that folder.",
+            path.display()
+        )
     };
     let pin = if dir.join(SHADOW_OD).exists() {
         PACK_OD_SHA256
     } else {
         PACK_SHA256
     };
-    repair_bundled_sidecars_checked(dir, paired, pin)
+    repair_bundled_sidecars_checked(dir, check_runtime, pin)
 }
 
 /// Summary of files inside `shader-replace/` compared against TEQUILA's own shipped list.
@@ -886,12 +894,13 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
     if bundled && !audit.is_source_tree && !audit.missing.is_empty() {
         let missing = audit.missing.len();
         let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
-        let mut detail = format!(
-            "Incomplete TEQUILA shader pack ({missing} missing). Restore shader-replace from the matching release. Missing files: {names}."
-        );
+        let mut detail = format!("Incomplete TEQUILA shader pack ({missing} missing).");
         if let Some(error) = repair_error {
             detail.push_str(&format!(" {error}"));
+        } else {
+            detail.push_str(" Restore shader-replace from the matching release.");
         }
+        detail.push_str(&format!(" Missing files: {names}."));
         if let Some((name, _)) = SIDECARS.iter().find(|(name, _)| {
             dir.join(name).is_file() && !dir.join(name).with_extension("dxil").is_file()
         }) {
@@ -1270,6 +1279,31 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_runtime_explains_how_to_restore_the_matching_release() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shader-replace");
+        fs::create_dir(&dir).unwrap();
+        let missing = dir.join(SIDECARS[0].0);
+        fs::write(missing.with_extension("dxil"), b"fixture").unwrap();
+        let mut cfg = Config::default();
+        cfg.paths.larp_exe = root.path().join("tequila.exe");
+        fs::write(
+            &cfg.paths.larp_exe,
+            b"MZ...TEQUILA-BUILD-ID:000000abcdef-20260101000000;",
+        )
+        .unwrap();
+
+        let check = check_shader_replace(&cfg, root.path());
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.detail.contains(&cfg.paths.larp_exe.display().to_string()));
+        assert!(check.detail.contains("is from an older or different release"));
+        assert!(check.detail.contains("tequila-win64.zip"));
+        assert!(check.detail.contains("including shader-replace/"));
+        assert!(check.detail.contains("select the matching tequila.exe"));
+        assert!(!missing.exists());
+    }
+
+    #[test]
     fn bundled_sidecars_require_a_matching_pack_and_runtime() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("shader-replace");
@@ -1310,10 +1344,10 @@ mod tests {
                     && check.detail.contains("1 missing")
             );
             assert!(!path.exists());
-            assert!(repair_bundled_sidecars_checked(&dir, || true, "wrong").is_err());
+            assert!(repair_bundled_sidecars_checked(&dir, || Ok(()), "wrong").is_err());
             assert!(!path.exists());
             assert_eq!(
-                repair_bundled_sidecars_checked(&dir, || true, &expected).unwrap(),
+                repair_bundled_sidecars_checked(&dir, || Ok(()), &expected).unwrap(),
                 1
             );
             assert_eq!(fs::read(path).unwrap(), bytes);
@@ -1321,7 +1355,7 @@ mod tests {
         assert_eq!(check_shader_replace(&cfg, root.path()).status, Status::Ok);
         fs::remove_file(dir.join(SIDECARS[0].0)).unwrap();
         fs::write(dir.join("notes.txt"), b"user file").unwrap();
-        assert!(repair_bundled_sidecars_checked(&dir, || true, &expected).is_err());
+        assert!(repair_bundled_sidecars_checked(&dir, || Ok(()), &expected).is_err());
         assert!(audit_shader_replace(&dir).foreign_files.is_empty());
         let mut custom = cfg;
         custom.paths.shader_replace = dir;
