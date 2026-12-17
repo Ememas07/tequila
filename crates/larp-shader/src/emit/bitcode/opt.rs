@@ -88,7 +88,6 @@ pub(crate) mod flm3;
 pub(crate) mod flm_bounds;
 pub(crate) mod gfx_flow;
 mod guarded;
-#[allow(dead_code)]
 pub(crate) mod guarded_facts;
 pub(crate) mod half_lanes;
 mod lanes;
@@ -636,16 +635,21 @@ enum UsageCall {
 
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
-struct Tree {
-    order: Vec<usize>,
-    children: Vec<Vec<usize>>,
+pub(super) struct Tree {
+    pub(super) order: Vec<usize>,
+    pub(super) children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
-    preds: Vec<Vec<usize>>,
-    idom: Vec<usize>,
-    depth: Vec<usize>,
+    pub(super) preds: Vec<Vec<usize>>,
+    pub(super) idom: Vec<usize>,
+    pub(super) depth: Vec<usize>,
 }
 
 impl Tree {
+    /// Whether block `a` dominates block `b` (both reached).
+    pub(super) fn dominates(&self, a: usize, b: usize) -> bool {
+        Module::dominates(&self.idom, a, b)
+    }
+
     fn common(&self, mut a: usize, mut b: usize) -> usize {
         while a != b {
             if self.depth[a] >= self.depth[b] {
@@ -875,7 +879,7 @@ fn integer_compare(p: u8, x: u64, y: u64, bits: u32) -> bool {
 }
 
 /// What `v` stands for after the replacements so far.
-fn resolve(repl: &[Option<V>], mut v: V) -> V {
+pub(super) fn resolve(repl: &[Option<V>], mut v: V) -> V {
     while let V::Inst(i) = v {
         match repl[i as usize] {
             Some(r) => v = r,
@@ -2173,6 +2177,11 @@ impl Module {
         }
         let cfg = self.opt_config_for(passes, profile);
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
+        // Wave 3 (LMB v0.6.3, GPL-3.0-or-later): guarded-demand select
+        // simplification and the unified group/wave/divergent analysis.
+        let guarded_facts = guarded_facts::guarded_facts();
+        let uniform_analysis = super::uniform_analysis::uniform_analysis_on();
+        let uniformity_cache = super::uniform_analysis::UniformityCache::default();
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -2189,6 +2198,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
+                    if guarded_facts {
+                        changed |= self.simplify_guarded_uses();
+                    }
                     changed |= self.prune();
                     if branches == AmdBranches::Classifier {
                         changed |= self.branch_on_plain_conditions();
@@ -2217,6 +2229,13 @@ impl Module {
                 }
                 if passes & FOLD != 0 {
                     changed |= self.fold_uniform_wave_reads();
+                    if uniform_analysis {
+                        changed |= self.read_lane_elim();
+                        changed |= self.fold_analysed_wave_ops(
+                            &uniformity_cache,
+                            super::uniform_analysis::Scope::plain(),
+                        );
+                    }
                     changed |= self.collapse_invariant_wave_waterfalls();
                 }
                 if passes & (FOLD | WIDE) == (FOLD | WIDE) {
@@ -2309,6 +2328,9 @@ impl Module {
                 if extra_guards {
                     self.simplify_select_trees();
                 }
+            }
+            if lmul_changed && guarded_facts && !self.blocks.is_empty() && self.simplify_guarded_uses() {
+                self.drop_dead();
             }
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
@@ -3063,7 +3085,7 @@ impl Module {
         seen
     }
 
-    fn dominator_tree(&self) -> Tree {
+    pub(super) fn dominator_tree(&self) -> Tree {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         // Reverse postorder, as `write` lays the blocks out.
