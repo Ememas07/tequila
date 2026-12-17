@@ -727,4 +727,28 @@ mod tests {
         drop(guard);
         assert!(handle.join().unwrap(), "second thread should observe Turn::Waited");
     }
+
+    #[test]
+    fn one_maker_keys_are_independent_and_released_by_the_guard() {
+        // Keys unique to this test: the maker table is process-wide.
+        let a = (0x7_0000_1000, 0x7_0000_2000, 7, false);
+        let b = (0x7_0000_1000, 0x7_0000_2000, 7, true);
+        let Turn::Make(Some(first)) = acquire(a, || panic!("a fresh key never waits")) else {
+            panic!("first caller should make");
+        };
+        // Same buffer, other class: another key, made on another thread at once.
+        let other = std::thread::spawn(move || {
+            let made = matches!(acquire(b, || panic!("a different key never waits")), Turn::Make(Some(_)));
+            // Its guard dropped here releases `b` for the next maker.
+            made
+        });
+        assert!(other.join().unwrap());
+        drop(first);
+        // Both released: a new maker of either makes without waiting.
+        let again = std::thread::spawn(move || {
+            [a, b].map(|k| matches!(acquire(k, || panic!("released key never waits")), Turn::Make(Some(_))))
+        });
+        assert_eq!(again.join().unwrap(), [true, true]);
+        assert!(making().keys.lock().unwrap().keys().all(|k| *k != a && *k != b));
+    }
 }

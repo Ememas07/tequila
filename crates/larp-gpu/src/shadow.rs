@@ -4438,8 +4438,11 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
-const KEPT: usize = 16;
+/// Answers a thread keeps at a time. 32 (was 16; larp-more-better v0.6.3,
+/// GPL-3.0-or-later, keeps 32 per thread): a subrender worker in a dense
+/// gunfight touches more distinct title buffers between two table changes
+/// than 16 answers hold, and every miss takes the table's shared lock.
+const KEPT: usize = 32;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -4500,14 +4503,44 @@ fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)
 fn keep(answer: Kept) {
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
         kept.retain(|k| k.opened == answer.opened);
-        if kept.len() < KEPT {
-            kept.push(answer);
-        } else {
-            *next %= KEPT;
-            kept[*next] = answer;
-            *next = (*next + 1) % KEPT;
-        }
+        keep_in_ring(kept, next, KEPT, answer);
     });
+}
+
+/// Puts `item` in `ring` (at most `most` items): in a free place, else in the
+/// place of the oldest (`next`, the place to take next).
+fn keep_in_ring<T>(ring: &mut Vec<T>, next: &mut usize, most: usize, item: T) {
+    if ring.len() < most {
+        ring.push(item);
+    } else {
+        *next %= most;
+        ring[*next] = item;
+        *next = (*next + 1) % most;
+    }
+}
+
+#[cfg(test)]
+mod kept_ring_tests {
+    use super::{KEPT, keep_in_ring};
+
+    #[test]
+    fn a_thread_keeps_thirty_two_answers_and_replaces_the_oldest() {
+        assert_eq!(KEPT, 32);
+        let (mut ring, mut next) = (Vec::new(), 0);
+        for i in 0..KEPT {
+            keep_in_ring(&mut ring, &mut next, KEPT, i);
+        }
+        assert_eq!(ring, (0..KEPT).collect::<Vec<_>>(), "all 32 kept, none replaced");
+        for i in KEPT..KEPT + 3 {
+            keep_in_ring(&mut ring, &mut next, KEPT, i);
+        }
+        assert_eq!(ring.len(), KEPT);
+        assert_eq!(&ring[..4], &[KEPT, KEPT + 1, KEPT + 2, 3], "the oldest three replaced in order");
+        // A ring cut short by a table change keeps filling before replacing.
+        ring.truncate(5);
+        keep_in_ring(&mut ring, &mut next, KEPT, 99);
+        assert_eq!((ring.len(), ring[5]), (6, 99));
+    }
 }
 
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
