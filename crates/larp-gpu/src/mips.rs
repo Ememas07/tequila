@@ -477,7 +477,10 @@ const POOL_MIN_SHIFT: u32 = 12;
 const POOL_CLASSES: usize = 20;
 /// The most bytes the pool keeps for later buffers.
 const POOL_BYTES: usize = 128 << 20;
-const POOL_WARM_BYTES: usize = 16 << 20;
+/// What an idle sweep leaves in the pool for the next burst. An ADS zoom
+/// asks for a burst of finer levels at once (Tequila 0.3.0 feedback): 16 MiB
+/// went back to the allocator between bursts and was allocated again.
+const POOL_WARM_BYTES: usize = 48 << 20;
 const POOL_IDLE_MS: u64 = 10_000;
 
 /// The class of a buffer of `len` bytes and its block's size; None past
@@ -699,6 +702,7 @@ fn sync_kept_bytes(m: &Mips) {
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
     let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
     let m = g.get_or_insert_with(Mips::default);
+    drain_sent(m);
     let r = f(m);
     sync_kept_bytes(m);
     r
@@ -740,9 +744,46 @@ struct PendingOps {
     required: Vec<usize>,
     /// Deferred ops in queue order, with the drains each has waited.
     held: Vec<(Op, u32)>,
+    /// G3 (VODKA v0.7.7 `c4a948a`): the loaded handles' exchanges by
+    /// serial, in the same critical section as their `Shows`. The host
+    /// passes only handles back to [`sent`]: never reconstruct the
+    /// submitted destination from a possibly newer `Record::shown`. One
+    /// outstanding destination per live loaded handle: maintenance requires
+    /// `readback.on_card(shown)` before another move, and [`free`] cancels an
+    /// unsent destination, so slot reuse cannot grow this queue.
+    loaded: VecDeque<(u64, u64, Arc<Hosted>)>,
+    /// The serial of the last loaded exchange queued.
+    serial: u64,
 }
 
 impl PendingOps {
+    const fn new() -> Self {
+        Self { ops: Vec::new(), required: Vec::new(), held: Vec::new(), loaded: VecDeque::new(), serial: 0 }
+    }
+
+    /// A loaded handle's exchange to `hosted`, queued with its `Shows` in
+    /// this critical section.
+    fn loaded_show(&mut self, handle: u64, hosted: &Arc<Hosted>) {
+        self.serial += 1;
+        self.loaded.push_back((self.serial, handle, hosted.clone()));
+    }
+
+    /// The last serial whose exchange and every earlier one left with a
+    /// drain: a loaded `Shows` pacing held back keeps it and every later
+    /// one from being marked submitted.
+    fn taken_prefix(&self) -> u64 {
+        let mut end = self.serial;
+        for (op, _) in &self.held {
+            let Op::Shows { handle, hosted } = op else { continue };
+            if let Some(&(serial, ..)) =
+                self.loaded.iter().find(|(_, h, shown)| h == handle && Arc::ptr_eq(shown, hosted))
+            {
+                end = end.min(serial - 1);
+            }
+        }
+        end
+    }
+
     fn extend(&mut self, ops: impl IntoIterator<Item = Op>, upgrade: bool) {
         let start = self.ops.len();
         self.ops.extend(ops);
@@ -763,14 +804,17 @@ impl PendingOps {
 struct OpQueue {
     queued: Mutex<PendingOps>,
     pending: AtomicBool,
+    /// The loaded exchanges' prefix the last drain took
+    /// ([`PendingOps::taken_prefix`]). `Host::submit` serializes take
+    /// through either direct execution or `PreludeSends::finish`. These are
+    /// cumulative loaded exchange counts, not GPU fences: an upload queued
+    /// after the take belongs to a later prefix.
+    taken: AtomicU64,
 }
 
 impl OpQueue {
     const fn new() -> Self {
-        Self {
-            queued: Mutex::new(PendingOps { ops: Vec::new(), required: Vec::new(), held: Vec::new() }),
-            pending: AtomicBool::new(false),
-        }
+        Self { queued: Mutex::new(PendingOps::new()), pending: AtomicBool::new(false), taken: AtomicU64::new(0) }
     }
 
     fn publish(&self, publish: impl FnOnce(&mut PendingOps)) {
@@ -788,11 +832,18 @@ impl OpQueue {
         let budget = budget();
         let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
         let now = drain(&mut queued, budget);
+        self.taken.store(queued.taken_prefix(), Relaxed);
         // A paced upload still needs another drain even without new work.
         self.pending.store(!queued.held.is_empty(), Release);
         now
     }
 }
+
+// The prefix of loaded exchanges sent (published after
+// `ExecuteCommandLists`) and the prefix applied to the records under
+// `MIPS.write()` ([`drain_sent`]).
+static SENT: AtomicU64 = AtomicU64::new(0);
+static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 static OPS: OpQueue = OpQueue::new();
 
@@ -1161,6 +1212,19 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    if let Some(r) = &slot.record
+        && let Some(l) = &r.loaded
+        && let Some((_, _, shown)) = &r.shown
+        && l.landing.is_none()
+        && !l.readback.on_card(shown)
+    {
+        // Only a release ahead of its upload or relocation needs a search.
+        // Leave a hole in the serials, never renumber an in-flight prefix.
+        let mut q = OPS.queued.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = q.loaded.iter().position(|&(_, h, _)| h == handle) {
+            q.loaded.remove(i);
+        }
+    }
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -2755,6 +2819,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     OPS.publish(|queued| {
+        if r.loaded.is_some() {
+            queued.loaded_show(handle, &hosted);
+        }
         crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
         queued.extend(ops, optional_upgrade(r.shown.as_ref(), first));
     });
@@ -3064,6 +3131,45 @@ fn kept_limit(f: crate::cardmem::Figures) -> u64 {
     }
 }
 
+/// What the default kept-mip limit leaves free of the target with the
+/// cache full ([`roomy_kept_limit`]).
+const KEPT_ROOMY_FREE: u64 = 3 << 29;
+/// The most the default limit grows to on a card with room.
+const KEPT_ROOMY_MOST: u64 = 2 << 30;
+/// The default limit moves in steps of this, and grows only by two of them
+/// at once, so small swings of the card's use do not churn evictions.
+const KEPT_ROOMY_STEP: u64 = 128 << 20;
+
+/// Tequila 0.3.0 feedback (ADS FOV-zoom mip thrashing): the default limit
+/// scales with the card's free room instead of holding at
+/// [`kept_limit`]'s 512 MiB on a 16 GB card. A zoom asks for finer levels
+/// of everything in view and the zoom out drops them again; with 512 MiB the
+/// same levels were evicted and streamed again on every zoom. With the cache
+/// counted back in (`used` includes it), the limit is the room left above
+/// [`KEPT_ROOMY_FREE`] of the target and the engine's reserves: 1.5 GiB at
+/// 3 GiB free, at most [`KEPT_ROOMY_MOST`], never under [`kept_limit`]. A
+/// drop applies at once (trim under pressure as before); a rise of less than
+/// two steps keeps `previous`.
+fn roomy_kept_limit(f: crate::cardmem::Figures, kept: u64, previous: u64, reserve: u64) -> u64 {
+    let base = kept_limit(f);
+    if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
+        return base;
+    }
+    let room = f
+        .target()
+        .saturating_sub(f.used)
+        .saturating_add(kept)
+        .saturating_sub(f.reserve())
+        .saturating_sub(reserve)
+        .saturating_sub(KEPT_ROOMY_FREE);
+    let next = (room / KEPT_ROOMY_STEP * KEPT_ROOMY_STEP).clamp(base, KEPT_ROOMY_MOST);
+    if next > previous && previous >= base && next - previous < 2 * KEPT_ROOMY_STEP {
+        previous
+    } else {
+        next
+    }
+}
+
 #[derive(Clone, Copy)]
 enum KeptCap {
     Default,
@@ -3101,7 +3207,7 @@ impl KeptCap {
         let Some(f) = figures else { return 0 };
         let base = kept_limit(f);
         let max = match self {
-            Self::Default => return base,
+            Self::Default => return roomy_kept_limit(f, kept, previous, reserve),
             Self::Manual(bytes) => return bytes,
             Self::Auto(_) if f.budget == 0 => return 0,
             Self::Auto(max) => max,
@@ -3170,6 +3276,11 @@ pub(crate) fn kept_bytes() -> u64 {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    // Also service a pending prefix before maintenance if a background
+    // worker could not be started, even on a submission without uploads.
+    if SENT.load(Acquire) != APPLIED.load(Relaxed) {
+        try_drain_sent();
+    }
     SUBMITTING.set(true);
     maintenance::submit(crate::frame::current());
     SUBMITTING.set(false);
@@ -3686,6 +3797,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             } else {
                 // The entry and the inline detile's ops publish together.
                 OPS.publish(|queued| {
+                    queued.loaded_show(handle, &hosted);
                     crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
                     queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]), false);
                 });
@@ -3792,7 +3904,10 @@ fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, re
         {
             loading.readback = readback;
             loading.landing = None;
-            queue(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]), false);
+            OPS.publish(|queued| {
+                queued.loaded_show(handle, &job.hosted);
+                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]), false);
+            });
         }
     });
 }
@@ -4048,23 +4163,74 @@ thread_local! {
         const { std::cell::RefCell::new(VecDeque::new()) };
 }
 
-/// Uploaded levels can be read on the card after their command list
-/// is submitted. Apply the exchanges in order under one lock per batch
-/// (larpcity/larp#5698), without deferring a mark past a later upload.
+/// Only under `MIPS.write()`, including before any CPU read of a loaded
+/// level. Detach the submitted prefix before dropping any D3D resources.
+fn drain_sent(m: &mut Mips) {
+    let end = SENT.load(Acquire);
+    let start = APPLIED.load(Relaxed);
+    if start == end {
+        return;
+    }
+    let ready = {
+        let mut q = OPS.queued.lock().unwrap_or_else(|e| e.into_inner());
+        let n = q.loaded.partition_point(|&(serial, ..)| serial <= end);
+        q.loaded.drain(..n).collect::<Vec<_>>()
+    };
+    for (_, handle, hosted) in ready {
+        if let Ok(r) = record(m, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.readback.submitted(&hosted);
+        }
+    }
+    APPLIED.store(end, Relaxed);
+}
+
+fn try_drain_sent() -> bool {
+    let mut guard = match MIPS.try_write() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    drain_sent(guard.get_or_insert_with(Mips::default));
+    true
+}
+
+/// Uploaded levels can be read on the card after their command list is
+/// submitted (larpcity/larp#5698). G3 (VODKA v0.7.7 `c4a948a`): never wait
+/// for `MIPS` on the submitting thread. Publish the taken prefix, apply it
+/// now if the lock is free, else wake a worker; every `with_mips` applies a
+/// published prefix first. There is no per-submit backlog: the prefix
+/// covers all earlier batches, and the worker needs at most one
+/// outstanding wake, including behind a raw maintenance lock.
 pub(crate) fn sent(handles: &[u64]) {
     if handles.is_empty() {
         return;
     }
-    with_mips(|m| {
-        for &handle in handles {
-            if let Ok(r) = record(m, handle)
-                && let Some(l) = r.loaded.as_mut()
-                && let Some((_, _, shown)) = &r.shown
-            {
-                l.readback.submitted(shown);
-            }
-        }
+    let end = OPS.taken.load(Relaxed);
+    if SENT.load(Relaxed) == end {
+        return;
+    }
+    SENT.store(end, Release);
+    if try_drain_sent() {
+        return;
+    }
+    // Publish before try_write. Clear the wake bit before draining: a
+    // racing publisher either joins this wake (the swap acquires its
+    // prefix), or schedules another, even if the worker is still busy.
+    static DRAIN: OnceLock<Option<Ahead<()>>> = OnceLock::new();
+    static WAKING: AtomicBool = AtomicBool::new(false);
+    let worker = DRAIN.get_or_init(|| {
+        Ahead::start("larp-mip-sent", 1, |()| {
+            WAKING.swap(false, Acquire);
+            with_mips(|_| ());
+        })
     });
+    if let Some(worker) = worker
+        && !WAKING.swap(true, Release)
+    {
+        let _ = worker.give(());
+    }
 }
 
 /// A reader's plain image of title level `level` of loaded handle
@@ -4887,7 +5053,7 @@ mod pace_tests {
         assert!(!optional_upgrade(Some(&shown), 2));
         assert!(!optional_upgrade(Some(&shown), 3));
 
-        let mut pending = PendingOps { ops: vec![], required: vec![], held: vec![] };
+        let mut pending = PendingOps::new();
         let change = |handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(handle) };
         pending.extend([change(1)], optional_upgrade(Some(&shown), 1));
         pending.extend([change(2)], optional_upgrade(None, 0));
@@ -4897,6 +5063,28 @@ mod pace_tests {
         pending.mark_required(&mut ops[1..]);
         assert!(pending.required.is_empty());
         assert_eq!(pace(&ops, 48 * MB), [false, false, true]);
+    }
+
+    /// G3 (VODKA v0.7.7 `c4a948a`): a loaded exchange pacing held back
+    /// keeps it and every later one out of the prefix [`sent`] publishes.
+    #[test]
+    fn a_held_loaded_exchange_bounds_the_taken_prefix() {
+        let mut pending = PendingOps::new();
+        let (a, b, c) = (Hosted::for_compaction_test(1), Hosted::for_compaction_test(2), Hosted::for_compaction_test(3));
+        pending.loaded_show(10, &a);
+        pending.loaded_show(20, &b);
+        pending.loaded_show(30, &c);
+        assert_eq!(pending.taken_prefix(), 3);
+        // The second's Shows held: only the first counts as taken.
+        pending.held.push((Op::Shows { handle: 20, hosted: b.clone() }, 0));
+        assert_eq!(pending.taken_prefix(), 1);
+        // A held Shows of another texture for the same handle is not that exchange.
+        pending.held.clear();
+        pending.held.push((Op::Shows { handle: 20, hosted: a.clone() }, 0));
+        assert_eq!(pending.taken_prefix(), 3);
+        // A non-loaded handle's held Shows does not bound the prefix.
+        pending.held.push((Op::Shows { handle: 99, hosted: c.clone() }, 0));
+        assert_eq!(pending.taken_prefix(), 3);
     }
 
     #[test]
@@ -5284,12 +5472,49 @@ mod kept_limit_tests {
         assert_eq!(default.limit(card(8 * GIB, 0), 0, 0), (7936 << 20) / 48);
         assert_eq!(default.limit(card(10 * GIB, 0), 0, 0), (9920 << 20) / 48);
         for budget in [10 * GIB + 1, 12 * GIB, 15280 << 20, 24 * GIB] {
-            assert_eq!(default.limit(card(budget, 0), 0, 0), 512 << 20);
+            // A card near its target keeps the 512 MiB floor.
+            let mut f = card(budget, 0).unwrap();
+            f.used = f.target();
+            assert_eq!(default.limit(Some(f), 0, 0), 512 << 20);
         }
-        assert_eq!(KeptCap::parse(None, Some("8")).limit(high, 0, 0), 512 << 20);
+        // An unknown automatic setting is the default: roomy on this card.
+        assert_eq!(KeptCap::parse(None, Some("8")).limit(high, 0, 0), KeptCap::Default.limit(high, 0, 0));
+        assert_eq!(KeptCap::Default.limit(high, 0, 0), 2 * GIB);
         assert_eq!(KeptCap::parse(Some("0"), Some("4")).limit(high, 0, 0), 0);
         let manual = KeptCap::parse(Some(" 6144 "), Some("2"));
         assert_eq!(manual.limit(high, 0, 0), 6 * GIB);
+    }
+
+    /// Tequila 0.3.0 feedback: ADS zoom thrashed the 512 MiB cache on 16 GB
+    /// cards with gigabytes free.
+    #[test]
+    fn the_default_limit_grows_with_free_room_and_falls_at_once() {
+        use super::{KEPT_ROOMY_MOST, KEPT_ROOMY_STEP, roomy_kept_limit};
+        let budget = 15280 << 20;
+        let at = |free: u64, kept: u64| {
+            let mut f = card(budget, 0).unwrap();
+            f.used = (f.target() - free) + kept;
+            f
+        };
+        let reserve = at(0, 0).reserve();
+        // 3 GiB free past the reserves: 1.5 GiB; at least 3.5 GiB: 2 GiB.
+        assert_eq!(roomy_kept_limit(at(3 * GIB + reserve, 0), 0, 0, 0), 3 * GIB / 2);
+        assert_eq!(roomy_kept_limit(at(5 * GIB + reserve, 0), 0, 0, 0), KEPT_ROOMY_MOST);
+        // Little room: the 512 MiB floor, as before.
+        assert_eq!(roomy_kept_limit(at(GIB, 0), 0, 0, 0), 512 << 20);
+        // Filling the cache does not lower its own limit.
+        assert_eq!(roomy_kept_limit(at(3 * GIB + reserve, 3 * GIB / 2), 3 * GIB / 2, 3 * GIB / 2, 0), 3 * GIB / 2);
+        // The frame generation reserve is kept free too.
+        assert_eq!(roomy_kept_limit(at(3 * GIB + reserve, 0), 0, 0, GIB / 2), GIB);
+        // A small rise keeps the previous limit; a drop applies at once.
+        let previous = 3 * GIB / 2;
+        let rise = at(3 * GIB + reserve + KEPT_ROOMY_STEP, 0);
+        assert_eq!(roomy_kept_limit(rise, 0, previous, 0), previous);
+        let fall = at(3 * GIB + reserve - KEPT_ROOMY_STEP, 0);
+        assert_eq!(roomy_kept_limit(fall, 0, previous, 0), previous - KEPT_ROOMY_STEP);
+        // Tight budgets keep their own small limit.
+        let small = card(6 * GIB, 0).unwrap();
+        assert_eq!(roomy_kept_limit(small, 0, 0, 0), super::kept_limit(small));
     }
 
     #[test]
@@ -5389,12 +5614,14 @@ mod read_pool_tests {
         assert!(pool.give(small, cap, 4));
         assert!(pool.trim_idle(20_100).is_empty());
         assert!(pool.trim_idle(30_099).is_empty());
-        assert_eq!(pool.trim_idle(30_100), [(big, vec![5]), (cap, vec![3, 4])]);
-        assert_eq!(pool.bytes, 16 << 20);
+        assert_eq!(pool.trim_idle(30_100), [(big, vec![5])]);
+        assert_eq!(pool.bytes, 32 << 20);
+        assert!(pool.bytes <= crate::mips::POOL_WARM_BYTES);
         assert!(pool.trim_idle(u64::MAX).is_empty());
         assert_eq!(pool.take(large, big), None);
-        assert_eq!(pool.take(small, cap), Some(2));
-        assert_eq!(pool.take(small, cap), Some(1));
+        for at in (1..=4).rev() {
+            assert_eq!(pool.take(small, cap), Some(at));
+        }
         assert_eq!(pool.bytes, 0);
         assert!(pool.give(large, big, 6));
         assert!(pool.trim_idle(40_000).is_empty());
