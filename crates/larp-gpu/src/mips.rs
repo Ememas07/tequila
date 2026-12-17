@@ -722,7 +722,15 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload {
+        into: Arc<Hosted>,
+        // CPU uploads name their source. For SW4KB this holds the actual
+        // destination until the host retires it. Its copies are always
+        // empty because the batch records its own texture copies in take().
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        untile: Option<Box<crate::streamed::UntileBatch>>,
+    },
     /// Raw tiled bytes detiled by compute into a copy-ready footprint.
     GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
     /// Levels a change keeps, from the texture the handle showed into the
@@ -891,7 +899,85 @@ fn optional_upgrade(shown: Option<&(u32, Arc<Shape>, Arc<Hosted>)>, first: u32) 
 pub(crate) fn take() -> Vec<Op> {
     static FAST: OnceLock<bool> = OnceLock::new();
     let fast = crate::perf_flags::env_bool(&FAST, "LARP_MIPS_FAST_EMPTY_DRAIN", "skip idle mip drains");
-    OPS.take(fast, pace_budget)
+    let mut ops = OPS.take(fast, pace_budget);
+    if !ops.is_empty() && crate::untile_sw4kb::enabled() && ops.iter().any(is_untile) {
+        send_untiles(&mut ops);
+    }
+    ops
+}
+
+fn is_untile(op: &Op) -> bool {
+    matches!(op, Op::Upload { untile: Some(_), .. })
+}
+
+fn owns_gpu_scratch(op: &Op) -> bool {
+    matches!(op, Op::GpuUpload { .. }) || is_untile(op)
+}
+
+/// A streamed change owns its fresh texture exclusively until Shows.
+/// If two reads supplied the same piece, a later SW4KB write supersedes
+/// the earlier ordinary upload. Keep ordinary writes after it in place.
+/// Retained copies are issued after the landings and target other levels.
+fn discard_superseded_uploads(ops: &mut [Op]) {
+    let mut later = crate::host::FastSet::default();
+    for op in ops.iter_mut().rev() {
+        if let Op::Upload { into, copies, untile, .. } = op {
+            let key = Arc::as_ptr(into) as usize;
+            if let Some(batch) = untile {
+                later.extend(batch.copies().map(|(sub, _)| (key, sub)));
+            } else {
+                copies.retain(|&(sub, _)| !later.contains(&(key, sub)));
+            }
+        }
+    }
+}
+
+/// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later). The local
+/// host accepts only ordinary footprints and single-mip Prepared uploads.
+/// Record the packed dispatches together on a direct list ahead of its
+/// mip list. Keep an empty upload per destination for the host's normal
+/// transitions, publication, compute ordering and retirement. Called only
+/// under Host::submit, after both the MIPS and OPS locks have been released.
+fn send_untiles(ops: &mut [Op]) {
+    let host = crate::host::host().expect("prepared streamed mip device");
+    discard_superseded_uploads(ops);
+    let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &host.device)
+        .unwrap_or_else(|e| crate::host::fail(format_args!("opening streamed untile list ({e})")));
+    let mut holds = Vec::new();
+    static OVERLAP: OnceLock<bool> = OnceLock::new();
+    let mut conflict = !*OVERLAP.get_or_init(|| crate::optimization("LARP_UPLOAD_OVERLAP"));
+    for op in ops {
+        let Op::Upload { into, buffer, untile, .. } = op else { continue };
+        let Some(batch) = untile.take() else { continue };
+        let ready = into.ready();
+        conflict |= ready || into.exposed();
+        let dst = D3D12_RESOURCE_STATE_COPY_DEST;
+        // SAFETY: detile resolved this exact destination before queueing.
+        // Restore a partial landing's rest state so the following host list
+        // sees its expected initial state. Fresh textures start in COPY_DEST.
+        unsafe {
+            if ready {
+                list.ResourceBarrier(&[crate::host::transition(buffer, into.rest(), dst)]);
+            }
+            batch.record_into(&list, buffer);
+            if ready {
+                list.ResourceBarrier(&[crate::host::transition(buffer, dst, into.rest())]);
+            }
+        }
+        holds.push(batch);
+    }
+    // SAFETY: this list is exclusively recorded above. The current host
+    // submission is already counted as started. Its graphics work and
+    // compute dependencies cover the prelude and all referenced resources.
+    unsafe {
+        list.Close().unwrap_or_else(|e| crate::host::fail(format_args!("closing streamed untile list ({e})")));
+        lease.closed();
+        let command: ID3D12CommandList = list.into();
+        // This queue entry point marks a graphics send and, for a shared
+        // destination, orders it after preceding compute and copy work.
+        host.tiles_send(conflict, |queue| crate::residency::execute(queue, &[Some(command.clone())]));
+        crate::host::retire((lease, command, holds));
+    }
 }
 
 fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
@@ -903,7 +989,7 @@ fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
     let prior = queued.held.len();
     let ops: Vec<(Op, u32)> =
         queued.held.drain(..).map(|(op, waited)| (op, waited + 1)).chain(fresh.into_iter().map(|op| (op, 0))).collect();
-    let tight = ops.iter().any(|(op, _)| matches!(op, Op::GpuUpload { .. })) && crate::cardmem::tight_budget();
+    let tight = ops.iter().any(|(op, _)| owns_gpu_scratch(op)) && crate::cardmem::tight_budget();
     let mut paced: Vec<Paced> = ops.iter().map(|(op, waited)| Paced::of(op, *waited, tight)).collect();
     // Only optional upgrades can have survived an earlier drain.
     queued.mark_required(&mut paced[prior..]);
@@ -960,6 +1046,7 @@ fn footprint_bytes(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> u64 {
 /// The bytes an op copies from upload memory (a card-to-card copy: none).
 fn upload_bytes(op: &Op) -> u64 {
     match op {
+        Op::Upload { untile: Some(batch), .. } => batch.copies().map(|(_, f)| footprint_bytes(&f)).sum(),
         Op::Upload { copies, .. } => copies.iter().map(|(_, f)| footprint_bytes(f)).sum(),
         Op::GpuUpload { prepared, .. } => footprint_bytes(&prepared.footprint),
         Op::Copy { .. } | Op::Shows { .. } => 0,
@@ -988,7 +1075,7 @@ impl Paced {
             Op::Shows { handle, hosted } => ([key(hosted), 0], *handle, must(hosted)),
         };
         let mut p = Paced { textures, handle, bytes: upload_bytes(op), must };
-        p.require_if_pinned(waited, tight, matches!(op, Op::GpuUpload { .. }));
+        p.require_if_pinned(waited, tight, owns_gpu_scratch(op));
         p
     }
 
@@ -2416,19 +2503,15 @@ fn detile(
     }
     // Each piece's footprint in the upload memory, from its start.
     let mut parts = Vec::with_capacity(pieces.len());
-    let mut total = 0u64;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((mut f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        let Some((f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
         parts.push((level, slice, sub, f, rows, row_bytes, n));
     }
     if parts.is_empty() {
@@ -2439,37 +2522,65 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
-        let source = (|| {
-            if !gpu || cpu || hashes { return None; }
-            let m = &layout.mips[(level - shift) as usize];
-            if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
-                || f.Footprint.Depth != 1
-            {
-                return None;
+    let streamed = gpu && !cpu && !hashes;
+    let sw4kb = streamed && crate::untile_sw4kb::enabled()
+        && layout.desc.swizzle == larp_formats::texture::Swizzle::SW_4KB_S;
+    if sw4kb
+        && let Some(batch) = crate::streamed::prepare_untile(layout, shift, offset, bytes, &parts, cpu, hashes)
+        && let Some(texture) = hosted.texture(crate::texevents::Maker::Drain)
+    {
+        let mut ready = batch.copies().map(|(sub, _)| sub).peekable();
+        // prepare_untile filters parts without reordering them.
+        parts.retain(|&(level, slice, sub, f, rows, _, _)| {
+            if ready.next_if_eq(&sub).is_none() {
+                return true;
             }
-            let (start, end) = place(layout, level - shift, slice);
-            let start = usize::try_from(start.checked_sub(offset)?).ok()?;
-            let end = usize::try_from(end.checked_sub(offset)?).ok()?;
-            let source = bytes.get(start..end)?;
-            crate::detile_gpu::prepare(layout, level - shift, source, f, n)
-        })();
-        if let Some(prepared) = source {
             d.done.push((level, slice));
-            let upload_bytes =
-                u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
-            add(count, upload_bytes);
-            d.upload_bytes = d.upload_bytes.saturating_add(upload_bytes);
-            d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
-        } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
-        }
+            let size = u64::from(f.Footprint.RowPitch) * u64::from(rows);
+            add(count, size);
+            d.upload_bytes = d.upload_bytes.saturating_add(size);
+            false
+        });
+        debug_assert!(ready.next().is_none());
+        drop(ready);
+        d.gpu.push(Op::Upload {
+            into: hosted.clone(), buffer: texture.clone(), copies: Vec::new(), untile: Some(Box::new(batch)),
+        });
+    }
+    // The packed mode owns streamed detiling when requested. Leave its
+    // declined pieces on the CPU, including incomplete tile ranges.
+    let mut cpu_parts = parts;
+    if streamed && !sw4kb && crate::detile_gpu::enabled() {
+        cpu_parts.retain(|&(level, slice, sub, f, rows, row_bytes, n)| {
+            let source = (|| {
+                let m = &layout.mips[(level - shift) as usize];
+                if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
+                    || f.Footprint.Depth != 1
+                {
+                    return None;
+                }
+                let (start, end) = place(layout, level - shift, slice);
+                let start = usize::try_from(start.checked_sub(offset)?).ok()?;
+                let end = usize::try_from(end.checked_sub(offset)?).ok()?;
+                let source = bytes.get(start..end)?;
+                crate::detile_gpu::prepare(layout, level - shift, source, f, n)
+            })();
+            if let Some(prepared) = source {
+                d.done.push((level, slice));
+                let upload_bytes =
+                    u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+                add(count, upload_bytes);
+                d.upload_bytes = d.upload_bytes.saturating_add(upload_bytes);
+                d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+                return false;
+            }
+            true
+        });
     }
     if cpu_parts.is_empty() {
         return d;
     }
-    total = 0;
+    let mut total = 0u64;
     for p in &mut cpu_parts {
         total = total.next_multiple_of(PLACEMENT);
         p.3.Offset = total;
@@ -2484,14 +2595,20 @@ fn detile(
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
+        let partial;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            partial = relocated(layout, slice, offset, len, &pieces, shift);
+            (&partial, 0)
+        };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let detile_parts: Vec<crate::texture::Part> = these
             .iter()
             .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
             .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -2522,7 +2639,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, untile: None });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -4868,6 +4985,58 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "run alone with LARP_GPU_UNTILE_SW4KB=1 on a D3D12 adapter"]
+fn streamed_sw4kb_mixed_upload_roundtrip() {
+    assert!(crate::untile_sw4kb::enabled());
+    let host = crate::host::host().expect("D3D12 device");
+    let key = [3, 0, 0, 0, 512, 0, 512, 0x30001, 28, 1, 0, 0x105, 0, 0];
+    let shape = crate::texevents::handle_shape(&key, 0).unwrap();
+    // Use a copy-readable rest state for verification through read_now.
+    // The production loaded path always passes gpu=false.
+    let hosted = Hosted::for_loaded(&shape).unwrap();
+    let layout = shape.layout();
+    let mut bytes = vec![0u8; layout.size as usize];
+    for round in 0..2 {
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (i ^ (i >> 9) ^ (i >> 17) ^ round) as u8;
+        }
+        let make = |gpu, hashes| detile(&shape, &hosted, (0, 3), 0, &bytes, false, None, DETILED_BYTES, hashes, gpu);
+        let check = make(true, true);
+        assert!(check.gpu.is_empty() && check.hashes.len() == 3);
+        let d = make(true, false);
+        assert_eq!(d.done.len(), 3);
+        assert_eq!(d.gpu.len(), 1);
+        assert!(is_untile(&d.gpu[0]));
+        assert_eq!(upload_bytes(&d.gpu[0]), 512 * 512 * 4 + 256 * 256 * 4);
+        assert_eq!(upload_bytes(d.upload.as_ref().unwrap()), 128 * 128 * 4);
+        if round == 1 {
+            // An older ordinary upload must not overwrite a newer packed
+            // dispatch when both land before the same drain.
+            let older = vec![0x8d; bytes.len()];
+            let prior = detile(&shape, &hosted, (0, 3), 0, &older, false, None, DETILED_BYTES, false, false);
+            queue(prior.upload, false);
+        }
+        queue(d.upload.into_iter().chain(d.gpu), false);
+        let list = host.new_list().unwrap();
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        assert!(hosted.ready());
+        for level in 0..3 {
+            let plan = plan(&shape, &hosted, level).unwrap();
+            let data = host.read_now(hosted.made().unwrap(), &plan.parts, plan.total).unwrap();
+            // SAFETY: read_now returned the full copyable footprints.
+            let actual = unsafe { tight(data.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
+            let mut expected = vec![0; actual.len()];
+            let len = expected.len();
+            layout.detile(&bytes, level, 0, &mut expected, plan.row_bytes as usize, len).unwrap();
+            assert!(actual == expected, "round {round}, mip {level}");
+        }
     }
 }
 

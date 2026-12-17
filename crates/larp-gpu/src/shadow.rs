@@ -1608,7 +1608,13 @@ fn wide_priced<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
     let workers = workers();
     let batch = Arc::new(WideBatch::new(items, work));
     let task: Arc<dyn WideTask> = batch.clone();
-    workers.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(task.clone());
+    // Take the first FIFO head before waking helpers. Avoid a second trip
+    // through the queue mutex just as every woken worker competes for it.
+    let mut next = {
+        let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
+        batches.push_back(task.clone());
+        peek_batch(&mut batches)
+    };
     if !small || wake == wide_worker_count() {
         workers.more.notify_all();
     } else {
@@ -1617,17 +1623,18 @@ fn wide_priced<T: Send + 'static, F: Fn(T) + Send + Sync + 'static>(
         }
     }
 
-    while batch.remaining.load(Ordering::Acquire) > 0 {
-        let next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
-        let Some(head) = next else {
-            break;
-        };
+    while let Some(head) = next {
         let foreign = !Arc::ptr_eq(&head, &task);
         let _ran = head.run(foreign.then_some(&batch.remaining));
         #[cfg(feature = "diagnostics")]
         if foreign && _ran > 0 {
             WIDE_POOL[6].fetch_add(_ran as u64, Ordering::Relaxed);
         }
+        // run(None) has claimed all available chunks of our own batch.
+        if !foreign || batch.remaining.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        next = peek_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
     #[cfg(feature = "diagnostics")]
@@ -3254,11 +3261,15 @@ impl Shadow {
         if self.owned {
             return 0;
         }
+        let (from, to) = self.inside(address, len);
+        self.compared(from, to);
+        // The parallel comparison already proved there is nothing to merge.
+        if found.is_empty() || from >= to {
+            return 0;
+        }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
-        let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        self.compared(from, to);
         if let Some(before) = &*snapshot
             && from < to
         {
@@ -4852,6 +4863,11 @@ static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// and bytes each, then those that found no upload buffer.
 pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+enum FirstRetry {
+    Busy,
+    Allocate(crate::staging::Want),
+}
+
 /// [`OWNED_SENDS`] taken for a copy's first upload ([`Upload::First`]) by
 /// [`lookup`], with the piece of upload memory cut for it: under the table's
 /// write lock, before the copy is stored in the table and before that lock
@@ -4864,34 +4880,37 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// waits ([`owned_sends_waiting`]): told so here, before the table is let
 /// go.
 ///
-/// The piece is cut here, before anything is stored: `Err` where upload
+/// The piece is cut here, before anything is stored: `Allocate` where upload
 /// memory must be made first. The caller then stores nothing, lets both
 /// locks go, makes it ([`crate::staging::Want::make`]) and tries the store
 /// again with it (`made`), so that the copy is never in the table while its
 /// first upload is not queued and [`OWNED_SENDS`] is free. What of `made`
 /// is not used stays in it, for the caller to drop with no lock held.
 ///
-/// First-use reservations (here and in `objdirect::begin`) nest the two
-/// locks in this order. Nothing done under
-/// [`OWNED_SENDS`] takes the table's lock, waits for a thread that holds
-/// it, or makes memory on the host: the cut from upload memory made
-/// already, the store of the copy with what goes with it (the buffer
-/// object's first use, the readback's note of its copy, the staged views'
-/// change: locks of their own, under which nothing else is taken), the
-/// read of title memory (it does not wait for a change of the mapping,
-/// `crate::safecopy::read`), and the counts' and checks' own locks. Its
-/// cost: the table's write lock, which every recording thread's
-/// find waits for, is held while this waits for an upload under way on
-/// another thread (a cut and a read of title memory), at a copy's first use
-/// only; this copy's own bytes are read with the table let go.
+/// Never wait for another upload's title read with BUFFERS locked.
+/// A contended reservation releases the table before parking, then
+/// revalidates the holder, class and pending upload on the next attempt.
 fn first_sends(
     len: u64,
     made: &mut Option<crate::staging::Made>,
-) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let piece = sends.staging.cut_from(len, made)?;
+) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), FirstRetry> {
+    let mut sends = match OWNED_SENDS.try_lock() {
+        Ok(sends) => sends,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return Err(FirstRetry::Busy),
+    };
+    let piece = sends.staging.cut_from(len, made).map_err(FirstRetry::Allocate)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
+}
+
+#[cfg(test)]
+#[test]
+fn first_upload_contention_defers_the_wait_until_after_map_unlock() {
+    let _busy = OWNED_SENDS.lock().unwrap();
+    let mut made = None;
+    assert!(matches!(first_sends(256, &mut made), Err(FirstRetry::Busy)));
+    assert!(made.is_none());
 }
 
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
@@ -5183,41 +5202,11 @@ pub(crate) fn try_find_with_span(
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(hit));
     }
-    // Fast read-lock lookup returning the full valid span when already materialized.
-    {
-        let map = buffers();
-        if let Some((_, entry, from)) = holding_entry(&map, address, end) {
-            if let Some(shadow) = &entry.shadow {
-                if entry.object.is_none() {
-                    let until = next_start_above(&map, address);
-                    if shadow.fed {
-                        #[cfg(feature = "diagnostics")]
-                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                        keep(Kept {
-                            opened: OPENED.load(Ordering::Acquire),
-                            from,
-                            until,
-                            end: entry.end,
-                            copy: std::rc::Rc::new(shadow.clone()),
-                        });
-                    }
-                    note_small(shadow);
-                    return Ok(Some((shadow.clone(), from, until, entry.end)));
-                }
-                if let Some(object) = &entry.object && object.in_class() {
-                    return Ok(Some((shadow.clone(), address, address.saturating_add(1), end)));
-                }
-            }
-        }
-    }
-    // Cold path: materialize shadow or resolve loose window (exact-only span).
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
-    Ok(lookup(address, len, end)?.map(|s| (s, address, address.saturating_add(1), end)))
+    // Search only once, including materialization and loose-window misses.
+    // Unless an established non-object holder proves a wider span, this
+    // result is valid only for the exact ask.
+    let mut span = (address, address.saturating_add(1), end);
+    Ok(lookup(address, len, end, Some(&mut span))?.map(|s| (s, span.0, span.1, span.2)))
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -5248,15 +5237,7 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(Found::Kept(copy)));
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
-    let opened = OPENED.load(Ordering::Acquire);
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
-        }
-    });
-    Ok(lookup(address, len, end)?.map(Found::Shared))
+    Ok(lookup(address, len, end, None)?.map(Found::Shared))
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5677,8 +5658,17 @@ pub(crate) mod first_upload_tests;
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
-    let copy = lookup_inner(address, len, end, None)?;
+fn lookup(
+    address: u64, len: u64, end: u64, span: Option<&mut (u64, u64, u64)>,
+) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
+    // keep() maintains a single table generation per thread. Drop stale
+    // references outside the map, without scanning the entire cache again.
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        if kept.first().is_some_and(|k| k.opened != OPENED.load(Ordering::Acquire)) {
+            kept.clear();
+        }
+    });
+    let copy = lookup_inner(address, len, end, None, span)?;
     if let Some(copy) = &copy
         && copy.prefetched.load(Ordering::Acquire)
         && copy.prefetched.swap(false, Ordering::AcqRel)
@@ -5691,11 +5681,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
 /// Speculative lookups may never open loose windows or initialize a fed heap.
 /// Recheck the registration and its entire size under the normal lookup lock.
 pub(crate) fn precreate(address: u64, len: u64, budget: u64) -> Option<Arc<Shadow>> {
-    lookup_inner(address, len, address.checked_add(len)?, Some(budget)).ok().flatten()
+    lookup_inner(address, len, address.checked_add(len)?, Some(budget), None).ok().flatten()
 }
 
 #[track_caller]
-fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
+fn lookup_inner(
+    address: u64, len: u64, end: u64, budget: Option<u64>, span: Option<&mut (u64, u64, u64)>,
+) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5716,20 +5708,24 @@ fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result
                 return Ok(None);
             }
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    let until = next_start_above(&map, address);
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
+                if entry.object.is_none() {
+                    let shadow = shadow.clone();
+                    let holder_end = entry.end;
+                    let until = if span.is_some() || shadow.fed { next_start_above(&map, address) } else { 0 };
+                    // Sample the generation under the lock. Cache maintenance,
+                    // allocation and eviction may release resources, so run them outside.
+                    let opened = OPENED.load(Ordering::Acquire);
+                    drop(map);
+                    if let Some(span) = span {
+                        *span = (from, until, holder_end);
+                    }
+                    if shadow.fed {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        keep(Kept { opened, from, until, end: holder_end, copy: std::rc::Rc::new(shadow.clone()) });
+                    }
+                    note_small(&shadow);
+                    return Ok(Some(shadow));
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
@@ -5801,8 +5797,11 @@ fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result
         // On allocation failure, recheck the entry once. Another thread
         // may have won, or a mapped write may now be possible.
         let mut no_memory = false;
-        // Stored under the write lock, the entry found again.
+        // A direct object always needs its first write. Enter the cut
+        // epoch while the candidate is private, before taking BUFFERS.
+        // A lost race drops the reservation without reading title bytes.
         loop {
+            let direct = candidate.as_ref().and_then(|copy| objdirect::begin(copy, crate::bufobj::Sent::First));
             let mut map = buffers_mut();
             let entry = match holding(&map, address, end) {
                 Some(k) if k == key => map.get_mut(&key).filter(|e| seen.holds(e)),
@@ -5810,6 +5809,7 @@ fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result
             };
             let Some(entry) = entry else {
                 drop(map);
+                drop(direct);
                 if let Some(copy) = candidate {
                     lost(copy);
                 }
@@ -5821,6 +5821,7 @@ fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result
             if !stale && let Some(shadow) = &entry.shadow {
                 let shadow = shadow.clone();
                 drop(map);
+                drop(direct);
                 if let Some(copy) = candidate {
                     lost(copy);
                 }
@@ -5833,14 +5834,7 @@ fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result
             // buffer object: their bytes go up once, ahead of the next
             // submission, reserved before another thread can find the copy.
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            // Reserve the first mapped write before publishing the copy.
-            // A close will serialize on its own lock, and the submission
-            // cut waits for the write even when there are no queued sends.
-            let direct = if first && copy.object_direct.is_some() {
-                objdirect::begin(copy, crate::bufobj::Sent::First)
-            } else {
-                None
-            };
+            debug_assert!(direct.is_none() || first);
             let sends = if first && direct.is_none() {
                 if no_memory {
                     // A published owned copy bypasses later refreshes. Keep
@@ -5851,7 +5845,12 @@ fn lookup_inner(address: u64, len: u64, end: u64, budget: Option<u64>) -> Result
                 }
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
-                    Err(want) => {
+                    Err(FirstRetry::Busy) => {
+                        drop(map);
+                        drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+                        continue;
+                    }
+                    Err(FirstRetry::Allocate(want)) => {
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
                         drop(upload.take());
@@ -6189,11 +6188,15 @@ fn overlapping_windows<'a, T>(
     windows.range((from, 0)..(end, 0)).filter(move |(k, _)| k.0 + k.1 > start)
 }
 
-/// Serializes loose-window creation without holding `LOOSE.write()` across
-/// D3D12 heap/resource allocation, so recording threads hitting existing
-/// windows, `let_go_idle`, and taken-buffer registration never stall on
-/// 4 MiB allocations. Lock order: `MAKING_LOOSE` -> `LOOSE`.
-static MAKING_LOOSE: Mutex<()> = Mutex::new(());
+/// Serialize misses on the same grid window without queueing every
+/// recording thread behind an unrelated 4 MiB allocation. Clipping can
+/// move the start only within its original grid cell (it must cover the
+/// ask). Use that cell throughout retries, even when ownership changes.
+/// Each maker takes one stripe, then LOOSE for revalidation only.
+fn window_maker(start: u64) -> &'static Mutex<()> {
+    static MAKERS: [Mutex<()>; 16] = [const { Mutex::new(()) }; 16];
+    &MAKERS[(start / WINDOW) as usize % MAKERS.len()]
+}
 
 /// Shared hits adapted from Jardiim's ka1qux/clancy-larp b51bd24.
 /// Keep the usage update and the handout under the same guard as the lookup
@@ -6378,7 +6381,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let caller = std::panic::Location::caller();
     let (shadow, made) = loose_window(
         &LOOSE,
-        &MAKING_LOOSE,
+        window_maker(start),
         key,
         note,
         |start, len| make_window(start, len, address, end, caller),
@@ -7125,6 +7128,15 @@ mod card_dirty_tests {
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;
+
+    #[test]
+    fn independent_window_misses_do_not_share_the_same_maker() {
+        let maker = window_maker(WINDOW);
+        assert!(std::ptr::eq(maker, window_maker(2 * WINDOW - 1)));
+        for i in 2..=6 {
+            assert!(!std::ptr::eq(maker, window_maker(i * WINDOW)));
+        }
+    }
 
     #[test]
     fn loose_window_hit_shares_the_guard_and_keeps_the_copy_alive() {

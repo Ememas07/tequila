@@ -5765,6 +5765,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // With one global barrier per dependency boundary, skip COM clones and
     // destination deduplication under the structure map's write lock.
     let coalesce = coalesce_build_barriers();
+    // Grow the reusable descriptor storage before entering the shared
+    // structure map. A burst should not reallocate it under the write lock.
+    descs.reserve(jobs.len());
+    build_memory.reserve(jobs.len());
     let mut scratch_len = 0u64;
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
@@ -6031,9 +6035,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if descs.is_empty() {
         return finish_preparation();
     }
+    let pure_level = descs.iter().all(|(_, k, _)| jobs[*k].top == jobs[descs[0].1].top);
+    if scratch_len != 0 && !pure_level && coalesce {
+        scratch_len = pack_level_scratch(descs.iter().zip(build_memory.iter_mut()).map(|((_, k, _), m)| (jobs[*k].top, m)));
+    }
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let private_scratch = if scratch_len != 0 {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        // Reuse the same bounded pool as redirected title scratch. A rounded
+        // allocation may fail where the original exact allocation fits.
+        let make = |bytes| buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch");
+        let pooled = (parallel_rt && parallel_builds() && scratch_len <= PARALLEL_SCRATCH_LIMIT)
+            .then(|| pooled_scratch(&SCRATCH_POOL, scratch_len, make)).flatten();
+        let Some(scratch) = pooled.or_else(|| make(scratch_len).map(Arc::new)) else {
             // Dropping the unattached recording cancels exactly these builds.
             return finish_preparation();
         };
@@ -6041,7 +6054,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     } else {
         None
     };
-    let pure_level = descs.iter().all(|(_, k, _)| jobs[*k].top == jobs[descs[0].1].top);
     let parallel = if private_scratch.is_none() && descs.len() > 1 && parallel_builds() && !ordered_disjoint(build_memory) {
         let builds = descs.iter().zip(build_memory.iter_mut()).map(|((desc, k, _), memory)| {
             (jobs[*k].top, desc.DestAccelerationStructureData, memory)
@@ -6117,7 +6129,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         before.clear();
     }
     // SAFETY: a live buffer.
-    let scratch = private_scratch.as_ref().or(parallel.as_deref());
+    let scratch = private_scratch.as_deref().or(parallel.as_deref());
     let base = scratch.map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
@@ -6178,7 +6190,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }) {
                 // A TLAS may read any BLAS. Order the entire preceding
                 // segment once, including scratch reused by the next one.
-                if coalesce {
+                if coalesce && parallel_rt {
+                    order_build_segment(l);
+                } else if coalesce {
                     l4.ResourceBarrier(&[uav_barrier()]);
                 } else {
                     l4.ResourceBarrier(&build_barriers(build_resources, scratch, title_scratch));
@@ -6218,10 +6232,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, descs);
-    if let Some(scratch) = private_scratch {
-        l.keep(&scratch);
-    }
-    if let Some(lease) = parallel {
+    if let Some(lease) = private_scratch.or(parallel) {
         // The recording, including any replays, owns the exclusive use
         // through the last submission. Never recycle by frame number.
         l.hold(Box::new(lease));
@@ -6258,6 +6269,33 @@ fn prepare_builds(l: &HostList) {
     }
 }
 
+fn order_build_segment(l: &HostList) {
+    let wait = inter_build_wait();
+    // SAFETY: an open recording and a live global barrier for the call.
+    unsafe {
+        l.list7.Barrier(&[D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &wait },
+        }]);
+    }
+}
+
+/// One dependency boundary between build segments, adapted from
+/// larp-more-better v0.6.3 (GPL-3.0-or-later). Order scratch, results
+/// and TLAS reads without stalling unrelated graphics or copy work.
+/// The final consumer wait still covers all stages.
+fn inter_build_wait() -> D3D12_GLOBAL_BARRIER {
+    let stages = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    let writes = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: stages,
+        SyncAfter: stages,
+        AccessBefore: writes,
+        AccessAfter: writes | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
+    }
+}
+
 /// Order AS and scratch writes plus the shared positions and instance UAVs.
 /// The consumer can be graphics, compute, a copy, or another AS operation.
 fn post_build_wait() -> crate::barriers::Global {
@@ -6286,9 +6324,13 @@ fn deferred_rt_wait_orders_scratch_reuse_and_flushes_at_close() {
     let scratch = buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "test scratch").unwrap();
     let list = host.new_list().unwrap();
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().unwrap();
-    for _ in 0..2 {
+    for pass in 0..3 {
         list.note_gpu_work();
-        prepare_builds(&list);
+        if pass == 1 {
+            order_build_segment(&list);
+        } else {
+            prepare_builds(&list);
+        }
         // SAFETY: both allocations live through the synchronous submission.
         unsafe {
             l4.BuildRaytracingAccelerationStructure(&D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -6298,7 +6340,9 @@ fn deferred_rt_wait_orders_scratch_reuse_and_flushes_at_close() {
                 Inputs: inputs.clone(),
             }, None);
         }
-        list.queue_barriers(&[post_build_wait()], &[]);
+        if pass != 0 {
+            list.queue_barriers(&[post_build_wait()], &[]);
+        }
     }
     list.close();
     host.execute(&[&list]);
@@ -6401,6 +6445,24 @@ fn ordered_builds<'a>(builds: impl Iterator<Item = (bool, u64, &'a BuildMemory)>
         scratch_end = end;
     }
     result_end <= first_scratch || scratch_end <= first_result
+}
+
+/// A change of level always orders the entire previous segment, even
+/// when the first build of the new segment uses title scratch. Reuse
+/// private offsets only there. BuildBatch checks the final addresses.
+fn pack_level_scratch<'a>(builds: impl Iterator<Item = (bool, &'a mut BuildMemory)>) -> u64 {
+    let (mut level, mut cursor, mut peak) = (None, 0, 0);
+    for (top, memory) in builds {
+        if level.replace(top) != Some(top) {
+            cursor = 0;
+        }
+        if let BuildScratch::LayerOffset(offset) = &mut memory.scratch {
+            *offset = cursor;
+            cursor += memory.need.max(1).next_multiple_of(256);
+            peak = peak.max(cursor);
+        }
+    }
+    peak
 }
 
 const PARALLEL_SCRATCH_LIMIT: u64 = 16 << 20;
@@ -6779,6 +6841,31 @@ mod build_batch_tests {
             batch.push(top, dest, memory.size, scratch, memory.need)
         });
         assert_eq!(barriers, [false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn private_scratch_restarts_only_at_a_level_barrier() {
+        let private = |need| BuildMemory { scratch: LayerOffset(999), ..build(need) };
+        let mut builds = [
+            (false, private(257)), (false, private(1)), (true, build(256)),
+            (true, private(512)), (false, private(0)),
+        ];
+        let bytes = super::pack_level_scratch(builds.iter_mut().map(|(top, m)| (*top, m)));
+        assert_eq!(bytes, 768);
+        assert_eq!(builds.map(|(_, m)| m.scratch),
+            [LayerOffset(0), LayerOffset(512), TitleAddress(0x8000), LayerOffset(0), LayerOffset(0)]);
+    }
+
+    #[test]
+    fn inter_build_wait_covers_scratch_and_tlas_reads() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let wait = super::inter_build_wait();
+        assert!(wait.SyncBefore.contains(D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE));
+        assert_eq!(wait.SyncAfter, wait.SyncBefore);
+        assert!(wait.AccessBefore.contains(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+        assert!(wait.AccessBefore.contains(D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE));
+        assert!(wait.AccessAfter.contains(D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ));
+        assert!(wait.AccessAfter.contains(wait.AccessBefore));
     }
 
     #[test]
