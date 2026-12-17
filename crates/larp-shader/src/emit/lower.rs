@@ -511,6 +511,246 @@ pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
     }
 }
 
+/// An opt-in switch (`1`, `on`, `true` or `yes`): off unless set. VODKA v0.7.7's
+/// `TranslatorPolicy` reads `LARP_LOOP_EXIT` and `LARP_UNIFORM_FIRST_LANE` so, and leaves
+/// `LARP_JOIN_EDGES` to native AMD hosts (off on NVIDIA).
+pub(crate) fn env_opt_in(name: &str) -> bool {
+    opt_in_value(std::env::var(name).ok().as_deref())
+}
+
+/// [`env_opt_in`] of a variable's value (`None`: not set).
+pub(crate) fn opt_in_value(value: Option<&str>) -> bool {
+    value.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_LOOP_EXIT=1` (VODKA v0.7.7, Aintor's vodka-rdna #159 and cool_fox): a loop latch
+/// reached only through one arm of a branch has its iteration limit folded into that branch
+/// ([`plan_latches`]). A limit exit through the other arm continues with partial state, so
+/// it stays opt-in.
+fn loop_exit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_opt_in("LARP_LOOP_EXIT"))
+}
+
+/// `LARP_UNIFORM_FIRST_LANE=1` (VODKA v0.7.7): a `v_readfirstlane_b32` of a value every
+/// console lane holds alike still reads the host's first lane, so the host compiler sees
+/// the value is uniform.
+fn uniform_first_lane_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_opt_in("LARP_UNIFORM_FIRST_LANE"))
+}
+
+/// `LARP_SOUND_LEGACY_MULS` (on unless `0`, `off` or `false`): the programs of
+/// [`SOUND_LEGACY_MULS`] keep every legacy multiply guard the lowering would strip.
+fn sound_legacy_muls_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_SOUND_LEGACY_MULS"))
+}
+
+/// `LARP_FINITE_BLOOM` (on unless `0`, `off` or `false`): the programs of [`FINITE_BLOOM`]
+/// read their images finite, and those of [`DECAL_FINITE_MATH`] guard their roots and
+/// reciprocals.
+fn finite_bloom_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_FINITE_BLOOM"))
+}
+
+/// Programs whose legacy multiplies (`v_mul_legacy_f32`, `0 × anything = +0`) are translated
+/// soundly: the lowering keeps the zero guard of every one, whatever it can tell of the
+/// factors, and only FLM3's sound proof (`bitcode::opt::flm3`) takes a guard away. The 57
+/// bloom, corona, RT, GI, shadow-mask and decal passes audited by larp-more-better v0.6.1
+/// (`by_hash/sound_legacy_muls.rs`, GPL-3.0-or-later): each multiplies a factor loaded as
+/// zero by an HDR operand that can be infinite, and a stripped guard there turns the
+/// console's `+0` into the NaN that spreads into the night sky and interiors.
+pub(crate) const SOUND_LEGACY_MULS: &[u64] = &[
+    0x488b12f581b37bfc,
+    0xdf5831eb7400953d,
+    0x53f242cb822600f4,
+    0xefb3e6d88a347c60,
+    0xca51795af843817e,
+    0x3e55d5ea47dbcfb1,
+    0xc256ba4a5ae07ebe,
+    0x58eaf4a171102e0a,
+    0x773e5dd5d74eba77,
+    0xe57ca0144ecd8f70,
+    0xb8b848e6fed7f700,
+    0xd101b70715dbf2ce,
+    0xdce085c07b9414b6,
+    0x2d16a9b30ad8b6bb,
+    0xb92705a8d54e0bdc,
+    0x349b369241a4a2c0,
+    0x6fad2980c2774c90,
+    0xff6fdf23ce0b9048,
+    0x63381c3250b287fa,
+    0x6547aeeef562cc81,
+    0x34992f2b65a789a5,
+    0x71883e40620a567a,
+    0x9a33a94e28209a2f,
+    0x81c535cf85fd9fd5,
+    0x4031c6c05fa7ec48,
+    0x1069ceb574bc92ca,
+    0x441c0b3940ddfa2d,
+    0x5964b734c70b91eb,
+    0xac0a990d1e4100f9,
+    0x16a299aaa23d8bfb,
+    0x2f0101814913d7df,
+    0x03546d9c50d82518,
+    0x559fb027c6d5b1db,
+    0x2c3592e9bbad543f,
+    0x5053352ac4370ca1,
+    0x2fc5d11ece80c884,
+    0x8cb27ccf2d50c606,
+    0x51b2cf55e244b3f5,
+    0x24da8a76ee9d2bda,
+    0xa1f08b8b7d514a39,
+    0xaa234683ca380edb,
+    // Additional bloom, spatial-filter and screen-probe passes with
+    // loaded zero factors and potentially infinite HDR operands.
+    0x93cbd0fbe56c13e3,
+    0x78f54f95839e3adf,
+    0x84cab312955c0693,
+    0x0b922bb75dab88ed,
+    0x17e736204a05a105,
+    0x2da4beb386509b77,
+    // Shadow-mask generation, shadow-mask denoising, and RT spatial/temporal
+    // filter passes whose legacy zero products must stay guarded under FLM3.
+    0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
+    0x0ea6fac38d096770, // CS_DenoiseShadowMaskLDSPacked
+    0x27eda70a9b51b1b7, // CS_Primary_SpatialFilter
+    0x34fb51b8a0312e82, // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
+    0x5cf00dc39042edaf, // CS_GenerateShadowMasks_Checkerboard_NoHair
+    0xc89f7bd38af4f529, // CS_SceneColorTemporalResolveDualOutputDOFAware
+    // Global illumination final gather passes.
+    0x2dc364df5d3278b8, // FinalGather_0_1_1_0
+    0x940c2635dc1312f4, // FinalGather_1_1_1_0
+    // Decal classification and evaluation passes whose legacy multiplies must stay finite.
+    0xb96880482a17f632,
+    0xc4183d3cbee28e8e,
+];
+
+/// Bloom passes whose image reads are made finite ([`finite_texel`]): a `NaN` read becomes 0
+/// and `±Inf` the largest half (±65504), before the blur and the legacy multiplies spread
+/// one bad texel over the screen (the blue-night and golden-interior blowouts of Tequila
+/// 0.3.0). Their targets are half-float or R11G11B10, so a finite texel is never clamped.
+pub(crate) const FINITE_BLOOM: &[u64] = &[0x7c64_9c42_2f62_08e4, 0x6318_f669_e4f1_7d65];
+
+/// Decal passes that guard transcendental reciprocals and square roots against non-finite
+/// results (larp-more-better v0.6.1 `by_hash::DECAL_FINITE_MATH`): `1` guards
+/// `v_rsq_f32`/`v_sqrt_f32`, `2` also `v_rcp_f32`.
+pub(crate) const DECAL_FINITE_MATH: &[(u64, u8)] = &[(0xb968_8048_2a17_f632, 1), (0xc418_3d3c_bee2_8e8e, 2)];
+
+/// Whether program `hash` keeps its legacy multiply guards ([`SOUND_LEGACY_MULS`]), with
+/// `LARP_SOUND_LEGACY_MULS` `on`.
+pub(crate) fn sound_legacy_muls_of(hash: u64, on: bool) -> bool {
+    on && hash != 0 && SOUND_LEGACY_MULS.contains(&hash)
+}
+
+/// Whether program `hash` reads its images finite ([`FINITE_BLOOM`]), with
+/// `LARP_FINITE_BLOOM` `on`.
+pub(crate) fn finite_bloom_of(hash: u64, on: bool) -> bool {
+    on && hash != 0 && FINITE_BLOOM.contains(&hash)
+}
+
+/// The decal guard level of program `hash` ([`DECAL_FINITE_MATH`]), with
+/// `LARP_FINITE_BLOOM` `on`: 0 none.
+pub(crate) fn decal_finite_math_of(hash: u64, on: bool) -> u8 {
+    if !on || hash == 0 {
+        return 0;
+    }
+    DECAL_FINITE_MATH.iter().find(|e| e.0 == hash).map_or(0, |e| e.1)
+}
+
+/// The largest finite half: what [`finite_texel`] makes of `+Inf`.
+const FINITE_TEXEL_MAX: f32 = 65504.0;
+
+/// `x` made finite: `NaN` gives 0, and the rest is clamped to ±[`FINITE_TEXEL_MAX`]
+/// (`select(x == x, min(max(x, -M), M), 0)`; `max` and `min` give their other operand for a
+/// NaN, so the clamp alone is finite as well).
+pub(crate) fn finite_texel(s: &mut Shader, c: usize, x: V) -> V {
+    let f32t = s.t.f32;
+    let (lo, hi) = (s.m.f32((-FINITE_TEXEL_MAX).to_bits()), s.m.f32(FINITE_TEXEL_MAX.to_bits()));
+    // (`Shader::op` puts the opcode first itself.)
+    let up = s.op(c, "binary.f32", Attr::ReadNone, f32t, 35, &[x, lo]);
+    let clamped = s.op(c, "binary.f32", Attr::ReadNone, f32t, 36, &[up, hi]);
+    let ordered = s.m.cmp(c, pred::ORD, x, x);
+    let zero = s.m.f32(0);
+    s.m.select(c, ordered, clamped, zero)
+}
+
+/// A loop latch whose back edge's limit is folded into the branch before it
+/// ([`plan_latches`], `LARP_LOOP_EXIT`).
+#[derive(Clone, Copy, Debug)]
+struct FoldedLatch {
+    latch: usize,
+    header: usize,
+    has_body: bool,
+}
+
+/// Walk backwards from *every* reachable back edge, stopping at the
+/// header. Reaching entry without crossing the header proves a bypass:
+/// its counter does not dominate the entire loop. Never fold that loop.
+/// (VODKA v0.7.7.)
+fn natural_loop_nodes(p: &Program, rpo: &[usize], header: usize) -> Option<HashSet<usize>> {
+    let mut nodes = HashSet::from([header]);
+    let mut work = vec![header];
+    while let Some(b) = work.pop() {
+        for &q in &p.blocks[b].preds {
+            if rpo[q] == usize::MAX || (b == header && rpo[q] < rpo[header]) {
+                continue;
+            }
+            if nodes.insert(q) {
+                if q == 0 {
+                    return None;
+                }
+                work.push(q);
+            }
+        }
+    }
+    Some(nodes)
+}
+
+/// Aintor (vodka-rdna #159) and cool_fox, via VODKA v0.7.7. A limit exit through the
+/// other arm continues with partial state, so this remains opt-in (`LARP_LOOP_EXIT`).
+fn plan_latches(
+    p: &Program,
+    exits: &[LaneExit],
+    rpo: &[usize],
+    counted: impl Fn(usize) -> bool,
+) -> HashMap<usize, FoldedLatch> {
+    let mut loops = HashMap::new();
+    let mut guards = HashMap::new();
+    for (latch, block) in p.blocks.iter().enumerate() {
+        let LaneExit::Jump(header) = exits[latch] else { continue };
+        if rpo[latch] == usize::MAX || rpo[header] >= rpo[latch] || !counted(header) {
+            continue;
+        }
+        let mut preds = block.preds.iter().copied().filter(|&q| rpo[q] != usize::MAX);
+        let (Some(pred), None) = (preds.next(), preds.next()) else { continue };
+        // The sole incoming edge must be forward, excluding even uncounted headers.
+        if rpo[header] > rpo[pred] || rpo[pred] >= rpo[latch] || guards.contains_key(&pred) {
+            continue;
+        }
+        let LaneExit::Branch { taken, not_taken, .. } = exits[pred] else { continue };
+        let other = match (taken == latch, not_taken == latch) {
+            (true, false) => not_taken,
+            (false, true) => taken,
+            _ => continue,
+        };
+        if rpo[other] == usize::MAX || rpo[other] <= rpo[pred] {
+            continue;
+        }
+        let Some(nodes) = loops.entry(header).or_insert_with(|| natural_loop_nodes(p, rpo, header)) else {
+            continue;
+        };
+        if !nodes.contains(&pred) || nodes.contains(&other) {
+            continue;
+        }
+        let has_body = block.insts.iter().any(|i| i.name() != "s_branch");
+        guards.insert(pred, FoldedLatch { latch, header, has_body });
+    }
+    guards
+}
+
 pub(crate) struct Parts<'a> {
     pub native: &'a NativeProgram,
     pub p: &'a Program,
@@ -1580,6 +1820,24 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `LARP_LOOP_EXIT`: the branches (by IR block) into a latch whose limit they test
+    /// ([`plan_latches`]), and the next count each such latch carries back.
+    latch_guards: HashMap<usize, FoldedLatch>,
+    latch_next: HashMap<usize, V>,
+    /// [`super::loop_report`] and [`super::loop_limit`] for this lowering.
+    report_loop: bool,
+    loop_limit: u32,
+    /// `LARP_UNIFORM_FIRST_LANE`.
+    uniform_first_lane: bool,
+    /// The discards emitted, by DXIL block and condition (#2512: the same one again
+    /// in the same block discards nothing more).
+    discards: HashSet<(usize, V)>,
+    /// [`SOUND_LEGACY_MULS`] for this program.
+    sound_muls: bool,
+    /// [`FINITE_BLOOM`] for this program.
+    finite_bloom: bool,
+    /// [`DECAL_FINITE_MATH`] for this program.
+    decal_finite_math: u8,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -4385,6 +4643,15 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_guards: HashMap::new(),
+            latch_next: HashMap::new(),
+            report_loop: super::loop_report(),
+            loop_limit: super::loop_limit(),
+            uniform_first_lane: uniform_first_lane_enabled(),
+            discards: HashSet::new(),
+            sound_muls: sound_legacy_muls_of(super::by_hash::current_hash(), sound_legacy_muls_enabled()),
+            finite_bloom: finite_bloom_of(super::by_hash::current_hash(), finite_bloom_enabled()),
+            decal_finite_math: decal_finite_math_of(super::by_hash::current_hash(), finite_bloom_enabled()),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -5072,6 +5339,9 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        if loop_exit_enabled() && !self.counters.is_empty() {
+            self.latch_guards = plan_latches(p, &self.x.st.exits, &self.rpo, |h| self.counters.contains_key(&h));
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -7107,10 +7377,27 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x Ã— x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
+    /// `dx.op.isSpecialFloat.f32` IsFinite (10) of `x`.
+    fn is_finite(&mut self, c: usize, x: V) -> V {
+        self.s.op(c, "isSpecialFloat.f32", Attr::ReadNone, self.s.t.i1, 10, &[x])
+    }
+
+    /// `x` where it is finite, else 0.
+    fn finite_or_zero(&mut self, c: usize, x: V) -> V {
+        let fin = self.is_finite(c, x);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, fin, x, zero)
+    }
+
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
+        }
+        if self.sound_muls {
+            // [`SOUND_LEGACY_MULS`]: the exact form; FLM3's sound proof alone may take the
+            // guard away later.
+            return legacy_product(&mut self.s.m, c, a, b, false);
         }
         let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
         let a_non_fin = self.s.m.may_be_non_finite(a, 3);
@@ -14325,6 +14612,17 @@ impl<'a> Lower<'a> {
                 } else {
                     r
                 };
+                let r = if self.decal_finite_math >= 2 {
+                    // [`DECAL_FINITE_MATH`]: 0 unless `a` is finite and not 0.
+                    let zero = self.s.m.f32(0);
+                    let fin = self.is_finite(c, a);
+                    let r = self.s.m.select(c, fin, r, zero);
+                    let z = self.s.m.cmp(c, pred::OEQ, a, zero);
+                    let r = self.s.m.select(c, z, zero, r);
+                    self.finite_or_zero(c, r)
+                } else {
+                    r
+                };
                 float(self, r)
             }
             "v_rsq_f32" | "v_sqrt_f32" | "v_log_f32" | "v_exp_f32" | "v_fract_f32"
@@ -14344,11 +14642,22 @@ impl<'a> Lower<'a> {
                     "v_sin_f32" => 13,
                     _ => 12,
                 };
-                let r = match op {
+                let mut r = match op {
                     12 | 13 => self.trig_turns(a, op == 12),
                     22 => self.fract(a, 1.0, f32::from_bits(0x3F7F_FFFF)),
                     _ => self.unary(op, a),
                 };
+                if self.decal_finite_math >= 1 && matches!(op, 24 | 25) {
+                    // [`DECAL_FINITE_MATH`]: 0 unless `a` is finite and above 0.
+                    let zero = self.s.m.f32(0);
+                    let pos = self.s.m.cmp(c, pred::OGT, a, zero);
+                    let fin = self.is_finite(c, a);
+                    let ok = self.s.m.bin(c, Bin::And, pos, fin);
+                    r = self.s.m.select(c, ok, r, zero);
+                    if op == 25 {
+                        r = self.finite_or_zero(c, r);
+                    }
+                }
                 float(self, r)
             }
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
@@ -14781,6 +15090,12 @@ impl<'a> Lower<'a> {
                     // Every lane of the console wave holds the same there (`alike`), inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
                     // is asked, so it does not matter which lanes the host runs together.
+                    // `LARP_UNIFORM_FIRST_LANE` keeps that fact visible to the host compiler.
+                    if self.uniform_first_lane {
+                        let (first, _) = self.first_lane(a, None);
+                        let own = self.helper_reads_own(a, first);
+                        return int(self, own);
+                    }
                     return int(self, a);
                 }
                 let (mine, any) = self.first_lane(a, guard);
@@ -15957,13 +16272,17 @@ impl<'a> Lower<'a> {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -15978,7 +16297,12 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if every_lane && self.s.pixel && !self.x.native.wave64 && host_max_wave() > 32 {
+                    // #2573 (popgirl993, VODKA v0.7.7): a wide pixel wave contains two
+                    // console waves. Only literal -1 asks for the local lane number.
+                    lane = m31(self, lane);
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {
@@ -17364,6 +17688,8 @@ impl<'a> Lower<'a> {
             } else {
                 x
             };
+            // [`FINITE_BLOOM`]: a texel read as NaN or ±Inf is made finite before the blur.
+            let x = if self.finite_bloom && !int_load { finite_texel(&mut self.s, c, x) } else { x };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -18181,8 +18507,7 @@ impl<'a> Lower<'a> {
             }
             let t = self.s.m.bool(true);
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
-            self.s
-                .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+            self.discard(c, kill);
         }
         if mesh && e.target == Target::Primitive {
             return self.emit_indices(e, guard);
@@ -18532,9 +18857,16 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if let Some(&next) = self.latch_next.get(&b) {
+                    // `LARP_LOOP_EXIT`: the branch into the latch tested the limit. (A guarded
+                    // instruction in the latch may have split its DXIL block.)
+                    self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -18618,6 +18950,10 @@ impl<'a> Lower<'a> {
                         }
                         if way.to == taken {
                             self.s.m.bin(self.cur, Bin::Or, cond, out)
+                        } else if self.latch_guards.contains_key(&b) {
+                            // Preserve the adjusted way without negating a compare.
+                            let no = self.s.m.bool(false);
+                            self.s.m.select(self.cur, out, no, cond)
                         } else {
                             let t = self.s.m.bool(true);
                             let stay = self.s.m.bin(self.cur, Bin::Xor, out, t);
@@ -18637,6 +18973,14 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(&guard) = self.latch_guards.get(&b) {
+                    // `LARP_LOOP_EXIT`: the normalized branch (including any wide vote or gone
+                    // wave) into the latch also tests the latch's limit.
+                    let on_true = taken == guard.latch;
+                    let (op, test) = if on_true { (Bin::And, pred::IULT) } else { (Bin::Or, pred::IUGE) };
+                    let (check, next) = self.count_ahead(guard.header, test, guard.has_body, Some((cond, on_true)));
+                    self.latch_next.insert(guard.latch, next);
+                    self.s.m.bin(self.cur, op, cond, check)
                 } else {
                     cond
                 };
@@ -18660,15 +19004,14 @@ impl<'a> Lower<'a> {
                 if self.s.pixel && !self.exported[b] && !self.has_done_export(b) {
                     // A lane leaving without its final export was killed.
                     let t = self.s.m.bool(true);
-                    self.s
-                        .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
+                    self.discard(self.cur, t);
                 }
                 Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
         let _ = Exit::End;
-        if super::loop_report() {
+        if self.report_loop {
             // (a back edge with the loop report ends in a later block: `count_iteration`)
             self.tail[b] = Some(self.cur);
         }
@@ -18689,6 +19032,17 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (check, next) = self.count_ahead(to, p, false, None);
+        self.counters.get_mut(&to).expect("header").1.push((next, self.cur));
+        check
+    }
+
+    /// [`Self::count_iteration`] without recording the back edge: the check and the next
+    /// count. With `has_body` the latch's own work is still to come, so the current count is
+    /// tested (a jump-only latch has already done this iteration's work). `branch`: the
+    /// condition of a folded latch's branch and whether its true side enters the latch
+    /// (`LARP_LOOP_EXIT`), so a natural exit at the limit is not reported.
+    fn count_ahead(&mut self, to: usize, p: u8, has_body: bool, branch: Option<(V, bool)>) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
@@ -18704,30 +19058,46 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        let limit = match self.loop_limit {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
         let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
+        let checked = if has_body { phi } else { next };
+        let over = self.s.m.cmp(c, p, checked, limit);
+        if self.report_loop {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
             // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            let at_limit = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, checked, limit) };
+            // A natural exit exactly at the limit is not a report. Avoid
+            // complementing the original compare with XOR on either arm.
+            let stop = if let Some((cond, on_true)) = branch {
+                let no = self.s.m.bool(false);
+                let (yes, no) = if on_true { (at_limit, no) } else { (no, at_limit) };
+                self.s.m.select(c, cond, yes, no)
+            } else {
+                at_limit
+            };
             let at = self.begin_guarded(Some(stop));
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
         }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        (over, next)
+    }
+
+    /// `discard(cond)` in DXIL block `block`, once per condition and block (#2512, VODKA
+    /// v0.7.7): a discard is idempotent for the same SSA predicate, so a repeat in the same
+    /// block (after the first, in order with every side effect) is left out, as is a
+    /// `discard(false)`.
+    fn discard(&mut self, block: usize, cond: V) {
+        if cond == self.s.m.bool(false) || !self.discards.insert((block, cond)) {
+            return;
+        }
+        self.s.op(block, "discard", Attr::NoUnwind, self.s.t.void, 82, &[cond]);
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -18825,6 +19195,8 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // A limit exit need not satisfy the original predicate.
+                    && !self.latch_guards.contains_key(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
@@ -20817,5 +21189,198 @@ mod s_buffer_load_tests {
             loads.iter().all(|l| l.mask != 15),
             "wrapping address must not emit a single mask=15 load: {loads:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod finite_math_tests {
+    use super::int_image_load_tests::{dxil_names, emit_image_load_cs, vop1};
+    use super::*;
+    use crate::emit::by_hash::{OptProfile, enter_hash, opt_profile_of};
+
+    const BLOOM_A: u64 = 0x7c64_9c42_2f62_08e4;
+    const BLOOM_B: u64 = 0x6318_f669_e4f1_7d65;
+    const DECAL_1: u64 = 0xb968_8048_2a17_f632;
+    const DECAL_2: u64 = 0xc418_3d3c_bee2_8e8e;
+
+    /// The DXIL's names, after DXC's validator (where `dxil.dll` is found) accepts it.
+    fn emitted(hash: u64, body: &[u32]) -> Vec<String> {
+        let _hash = enter_hash(hash);
+        let mut dxil = emit_image_load_cs(body);
+        #[cfg(windows)]
+        if let Some(path) = crate::emit::validator::Validator::default_path()
+            && let Ok(mut v) = crate::emit::validator::Validator::load(Some(&path))
+        {
+            v.validate(&mut dxil).unwrap_or_else(|e| panic!("{hash:016x}: {e}"));
+        }
+        dxil_names(&dxil)
+    }
+
+    fn calls(names: &[String], name: &str) -> bool {
+        names.iter().any(|n| n == name)
+    }
+
+    #[test]
+    fn sound_legacy_muls_are_the_57_audited_programs() {
+        assert_eq!(SOUND_LEGACY_MULS.len(), 57);
+        let mut unique = SOUND_LEGACY_MULS.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), SOUND_LEGACY_MULS.len(), "no program twice");
+        for h in [0x488b_12f5_81b3_7bfc, 0x2dc3_64df_5d32_78b8, DECAL_1, DECAL_2] {
+            assert!(sound_legacy_muls_of(h, true), "{h:016x}");
+            assert!(!sound_legacy_muls_of(h, false), "{h:016x} with the switch off");
+        }
+        assert!(!sound_legacy_muls_of(0, true));
+        assert!(!sound_legacy_muls_of(0x488b_12f5_81b3_7bfc ^ 1, true));
+    }
+
+    #[test]
+    fn finite_bloom_and_decal_tables() {
+        for h in [BLOOM_A, BLOOM_B] {
+            assert!(finite_bloom_of(h, true), "{h:016x}");
+            assert!(!finite_bloom_of(h, false), "{h:016x} with the switch off");
+        }
+        assert!(!finite_bloom_of(DECAL_1, true));
+        assert!(!finite_bloom_of(0, true));
+        assert_eq!(decal_finite_math_of(DECAL_1, true), 1);
+        assert_eq!(decal_finite_math_of(DECAL_2, true), 2);
+        assert_eq!(decal_finite_math_of(DECAL_2, false), 0);
+        assert_eq!(decal_finite_math_of(BLOOM_A, true), 0);
+        // The largest half: a finite half-float or R11G11B10 texel is never clamped.
+        assert_eq!(FINITE_TEXEL_MAX, 65504.0);
+        assert_eq!(FINITE_TEXEL_MAX.to_bits(), 0x477f_e000);
+    }
+
+    #[test]
+    fn a_finite_texel_is_proved_finite_whatever_was_read() {
+        let mut s = Shader::new(false);
+        let e = s.entry;
+        let handle = s.m.undef(s.t.handle);
+        let k0 = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let read = s.op(e, "textureLoad.f32", Attr::ReadOnly, s.t.res_ret, 66, &[handle, k0, k0, k0, undef, undef, undef, undef]);
+        let texel = s.m.extract(e, read, 0);
+        assert!(s.m.may_be_non_finite(texel, 4), "a texel read may be NaN or Inf");
+        let finite = finite_texel(&mut s, e, texel);
+        assert_ne!(finite, texel);
+        assert!(!s.m.may_be_non_finite(finite, 4), "NaN gives 0, Inf the largest half");
+        // A legacy multiply of it by a zero factor needs no guard against 0 * Inf.
+        let zero = s.m.f32(0);
+        let product = s.m.bin(e, Bin::Mul, finite, zero);
+        assert!(!s.m.may_be_non_finite(product, 6));
+        // Constant inputs: NaN, +Inf and -Inf all come out finite too.
+        for bits in [f32::NAN.to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits()] {
+            let k = s.m.f32(bits);
+            let r = finite_texel(&mut s, e, k);
+            assert!(!s.m.may_be_non_finite(r, 4), "{bits:#x}");
+        }
+    }
+
+    #[test]
+    fn finite_bloom_clamps_the_image_reads_of_6318f669_and_7c649c42() {
+        // v_mov_b32 v0, v5: the image load's texel goes to the store as it was read.
+        let body = [vop1(0x001, 0, 256 + 5)];
+        let plain = emitted(0, &body);
+        assert!(!calls(&plain, "dx.op.binary.f32"), "{plain:?}");
+        for h in [BLOOM_A, BLOOM_B] {
+            let names = emitted(h, &body);
+            assert!(calls(&names, "dx.op.binary.f32"), "{h:016x}: FMax/FMin clamp of the texel: {names:?}");
+        }
+        // Another program reads its texels as they are.
+        let other = emitted(DECAL_1, &body);
+        assert!(!calls(&other, "dx.op.binary.f32"), "{other:?}");
+    }
+
+    #[test]
+    fn decal_finite_math_guards_roots_and_reciprocals() {
+        // v_rsq_f32 v2, v5; v_sqrt_f32 v4, v2; v_rcp_f32 v0, v4
+        let body = [vop1(0x2e, 2, 256 + 5), vop1(0x33, 4, 256 + 2), vop1(0x2a, 0, 256 + 4)];
+        let special = |names: &[String]| calls(names, "dx.op.isSpecialFloat.f32");
+        assert!(!special(&emitted(0, &body)), "default lowering emits no decal guard");
+        assert!(special(&emitted(DECAL_1, &body)), "level 1 guards rsq and sqrt");
+        assert!(special(&emitted(DECAL_2, &body)), "level 2 guards rcp too");
+        // Only rcp: level 1 leaves it alone, level 2 guards it.
+        let rcp = [vop1(0x2a, 0, 256 + 5)];
+        assert!(!special(&emitted(DECAL_1, &rcp)));
+        assert!(special(&emitted(DECAL_2, &rcp)));
+    }
+
+    #[test]
+    fn lmb_tune_profiles_are_looked_up_by_hash() {
+        if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
+            return; // an explicit override wins over the table
+        }
+        // 8bbcbda6008eaa37: `pressure_hoist: false` (0.69-1.02 ms open-world).
+        assert_eq!(opt_profile_of(0x8bbc_bda6_008e_aa37), OptProfile::NoHoist);
+        for h in [0xb375_6505_5f2f_7d3b, 0xa29e_f015_ff98_409c, 0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544] {
+            assert_eq!(opt_profile_of(h), OptProfile::NoHoist, "{h:016x}");
+        }
+        // The entries already tuned on the 4080 stay as they were.
+        assert_eq!(opt_profile_of(0x922e_1d0e_e1e1_9a85), OptProfile::BalancedRemat);
+        assert_eq!(opt_profile_of(0x9938_c251_a313_fe28), OptProfile::LoopOnlyDescWide);
+        // Programs without an entry keep the heuristic.
+        assert_eq!(opt_profile_of(0x8bbc_bda6_008e_aa36), OptProfile::Auto);
+        assert_eq!(opt_profile_of(0), OptProfile::Auto);
+    }
+
+    #[test]
+    fn opt_in_switches_read_only_yes() {
+        for v in ["1", "on", "TRUE", " yes "] {
+            assert!(opt_in_value(Some(v)), "{v}");
+        }
+        for v in [None, Some("0"), Some("off"), Some(""), Some("2")] {
+            assert!(!opt_in_value(v), "{v:?}");
+        }
+    }
+
+    /// VODKA v0.7.7's `only_a_dominated_natural_exit_can_fold` (`LARP_LOOP_EXIT`).
+    #[test]
+    fn only_a_dominated_natural_exit_can_fold() {
+        use crate::ir::Exit::{End, Jump as J};
+        let branch = |taken, not_taken| crate::ir::Exit::Branch { taken, not_taken };
+        let plan = |edges: &[crate::ir::Exit], header| {
+            let mut p = Program {
+                wave64: false,
+                vgprs: 0,
+                inputs: vec![],
+                blocks: edges
+                    .iter()
+                    .map(|&exit| crate::ir::Block { offset: 0, preds: vec![], phis: vec![], insts: vec![], exit })
+                    .collect(),
+            };
+            let mut exits = Vec::new();
+            for (b, exit) in edges.iter().enumerate() {
+                for t in exit.successors() {
+                    p.blocks[t].preds.push(b);
+                }
+                exits.push(match *exit {
+                    J(t) => LaneExit::Jump(t),
+                    crate::ir::Exit::Branch { taken, not_taken } => {
+                        LaneExit::Branch { when: Bool::TRUE, taken, not_taken }
+                    }
+                    End => LaneExit::End,
+                    crate::ir::Exit::Indirect => unreachable!(),
+                });
+            }
+            let mut rpo = vec![usize::MAX; edges.len()];
+            for (i, b) in crate::ir::reverse_postorder(&p.blocks).into_iter().enumerate() {
+                rpo[b] = i;
+            }
+            plan_latches(&p, &exits, &rpo, |h| h == header)
+        };
+        // Both arms reach the header, via separate back edges.
+        assert!(plan(&[J(1), branch(2, 3), J(1), J(4), J(1)], 1).is_empty());
+        // Entry can bypass H and reach the predecessor despite the RPO order.
+        assert!(plan(&[branch(1, 2), J(2), branch(3, 4), J(1), End], 1).is_empty());
+        // Inner loop exits to an uncounted outer back edge, or a forward block.
+        assert!(plan(&[J(1), J(2), branch(3, 1), J(2)], 2).is_empty());
+        let nested = plan(&[J(1), J(2), branch(3, 4), J(2), J(1)], 2);
+        assert_eq!(nested[&2].latch, 3);
+        assert_eq!(nested[&2].header, 2);
+        assert!(!nested[&2].has_body);
+        assert!(plan(&[J(1), J(1)], 1).is_empty());
+        assert!(plan(&[J(1), branch(2, 3), branch(3, 4), J(1), End], 1).is_empty());
+        assert!(plan(&[J(1), branch(2, 2), J(1)], 1).is_empty());
     }
 }

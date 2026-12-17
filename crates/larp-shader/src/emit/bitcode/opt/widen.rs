@@ -26,9 +26,12 @@
 //!   branch whose condition says `X(d) < B`, where `X(d)` is exactly the
 //!   console's dispatch-thread coordinate `groupId(d) * t(d) + threadIdInGroup(d)`
 //!   (no offset added) and `B` is uniform for the dispatch: built of
-//!   constants, constant-buffer reads (user data, root and promoted CBVs) and
-//!   resource sizes alone, never of a buffer or texture read (a tile list or
-//!   count);
+//!   constants and constant-buffer reads (user data, root and promoted CBVs)
+//!   alone, never of a buffer or texture read (a tile list or count) nor of a
+//!   resource's size (`getDimensions`: under an upscaler the title renders a
+//!   subrect of a full-size target, e.g. 1968x1104 of 2560x1440, and bounds its
+//!   dispatch by the subrect's size from a constant buffer; the allocation's size
+//!   would admit the widened groups past it);
 //! - every read whose address depends on a thread or group id is dominated
 //!   by such a branch too (a raw view has no bounds check), and reads before
 //!   it are of the same address for every thread.
@@ -139,8 +142,11 @@ impl Module {
         }
     }
 
-    /// Whether `v` is one value for the whole dispatch: constants, constant
-    /// buffer reads and resource sizes, and arithmetic of them.
+    /// Whether `v` is one value for the whole dispatch: constants and constant
+    /// buffer reads, and arithmetic of them. A resource's size
+    /// (`dx.op.getDimensions`) is not such a bound: it is the allocation's, which
+    /// under a dynamic-resolution or upscaler subrect is larger than the region the
+    /// dispatch covers (see the module notes).
     fn dispatch_uniform(&self, kinds: &[Kind], v: V, depth: u32) -> bool {
         if depth > 24 {
             return false;
@@ -156,7 +162,7 @@ impl Module {
                 Op::Extract(agg, _) => match self.op_of(*agg) {
                     Some(Op::Call(f, _)) => {
                         let name = self.funcs[*f as usize].name.as_str();
-                        name.starts_with("dx.op.cbufferLoadLegacy.") || name.starts_with("dx.op.getDimensions")
+                        name.starts_with("dx.op.cbufferLoadLegacy.")
                     }
                     _ => false,
                 },
@@ -165,6 +171,7 @@ impl Module {
                     // Pure arithmetic of uniform values (unary, binary, tertiary, ...).
                     self.funcs[*f as usize].attr == Some(Attr::ReadNone)
                         && kinds[*f as usize] == Kind::Other
+                        && !name.starts_with("dx.op.getDimensions")
                         && !name.starts_with("dx.op.createHandle")
                         && !name.starts_with("dx.op.annotateHandle")
                         && args.iter().all(|&a| self.dispatch_uniform(kinds, a, depth + 1))
@@ -451,6 +458,8 @@ mod tests {
     enum Bound {
         /// A constant-buffer dword (the image's height).
         Constant,
+        /// A texture's size (`getDimensions`): the allocation's, not the subrect's.
+        Dimensions,
         /// A dword read from a buffer (a tile list's or a count's).
         Buffer,
         /// None: every thread stores.
@@ -485,6 +494,11 @@ mod tests {
         let height = match bound {
             Bound::Constant | Bound::None => {
                 let read = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[handle, k0]);
+                s.m.extract(e, read, 1)
+            }
+            Bound::Dimensions => {
+                let dims = s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let read = s.op(e, "getDimensions", Attr::ReadOnly, dims, 72, &[handle, k0]);
                 s.m.extract(e, read, 1)
             }
             Bound::Buffer => {
@@ -635,5 +649,27 @@ mod tests {
         let at = s.m.bin(0, Bin::Mul, group_y, group_y);
         read(&mut s, at);
         assert_eq!(s.m.widen_thread_groups([8, 4, 1], false), None);
+    }
+
+    #[test]
+    fn a_texture_size_is_no_bound_under_an_upscaler_subrect() {
+        // `if (y >= tex.GetDimensions().y) return;`: under DLSS the title renders 1968x1104 of
+        // a 2560x1440 target; the size is the allocation's, so the widened second half of the
+        // dispatch would run rows of the subrect's neighbours.
+        let mut s = program(Bound::Dimensions, false).s;
+        assert_eq!(s.m.widen_thread_groups([8, 4, 1], false), None);
+        assert_eq!(super::WIDENED.with(std::cell::Cell::get), None);
+        // Nor through arithmetic of it (`min(size, cb)`, `size - 1`).
+        let Made { mut s, .. } = program(Bound::Dimensions, false);
+        let Some(Term::CondBr(out, exit, body)) = s.m.blocks[0].term else { unreachable!() };
+        let Some(&Op::Cmp(_, y, h)) = s.m.op_of(out) else { unreachable!() };
+        let one = s.m.i32(1);
+        let less = s.m.bin(0, Bin::Sub, h, one);
+        let out = s.m.cmp(0, pred::IUGT, y, less);
+        s.m.terminate(0, Term::CondBr(out, exit, body));
+        assert_eq!(s.m.widen_thread_groups([8, 4, 1], false), None);
+        // The constant-buffer bound of the same program still widens.
+        let mut s = program(Bound::Constant, false).s;
+        assert_eq!(s.m.widen_thread_groups([8, 4, 1], false), Some([8, 8, 1]));
     }
 }
