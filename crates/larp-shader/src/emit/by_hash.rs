@@ -22,10 +22,11 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`STRIPPED_GONE`], [`LOOPS_OPEN`], with [`TILED_SHADOW_PAIRS`] and [`HAIR_SHADOWS`] for
+//!   the tiled shadow switches): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
-//!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
-//!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
+//!   [`lowering`], [`stripped_gone`], [`loops_open`]: the lists' analyses are general, the
+//!   lists say for which programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
 //!   its container, which the saved shaders, the logs and the crash reports name it with.
 //!
 //! Containers that differ only around the code share either of the first two keys, so such a
@@ -770,13 +771,28 @@ pub fn classifier_uint() -> bool {
     asked.unwrap_or_else(super::host_is_amd)
 }
 
+/// The tile classifiers whose packed tile flags (table 0 +0x780, user data 4, dword 480) go
+/// through R32_UINT views under [`classifier_uint`]: the RT shadow-tile classifier
+/// (9991e29feaa26e3e) and the four tiled shadow classifiers larp-more-better v0.6.3
+/// (GPL-3.0-or-later) reads them that way for: CS_CalcRasterClassificationListCounts
+/// (eae3498e6553afa8), CS_CalcRTClassificationListCounts (67353810417f6c19),
+/// CS_WriteRasterClassificationResults (b8f3f7979d6bbc50) and its RT sibling
+/// (4e9b58cc637d9272). (Programs with a replacement shader, eae3... and b8f3..., read the flags
+/// as that shader does; the entry holds for their native translation.)
+const CLASSIFIER_FLAGS: [u64; 5] = [
+    0x9991e29feaa26e3e,
+    0x67353810417f6c19,
+    0x4e9b58cc637d9272,
+    0xeae3498e6553afa8,
+    0xb8f3f7979d6bbc50,
+];
+
 fn classifier_flags(hash: u64, enabled: bool) -> Option<(u8, u32)> {
-    (enabled && matches!(hash, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
-        .then_some((4, 480))
+    (enabled && CLASSIFIER_FLAGS.contains(&hash)).then_some((4, 480))
 }
 
 #[test]
-fn amd_lighting_only_types_the_three_classifier_flag_buffers() {
+fn amd_lighting_only_types_the_five_classifier_flag_buffers() {
     for amd in [false, true] {
         for (value, enabled) in [
             (None, amd),
@@ -788,10 +804,11 @@ fn amd_lighting_only_types_the_three_classifier_flag_buffers() {
             (Some(" On "), true),
         ] {
             let uint = super::lighting_override(value).unwrap_or(amd);
-            for hash in [0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272] {
+            for hash in CLASSIFIER_FLAGS {
                 assert_eq!(classifier_flags(hash, uint), enabled.then_some((4, 480)));
             }
             assert_eq!(classifier_flags(0x9991e29feaa26e3f, uint), None);
+            assert_eq!(classifier_flags(0x6d7fe7745ab9c6d8, uint), None);
         }
     }
 }
@@ -848,26 +865,63 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
-/// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
-/// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
-/// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
-/// of a region for a wave with no lane left. Keyed by hash so that the water program the guard
-/// was written for (CS_TransmissionVolumetrics_Tiled, dark 8 x 8 slabs without it) keeps it.
-pub(super) const LOOPS_OPEN: &[u64] = &[
-    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
-    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
-    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
-    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
-    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
-    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
-    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
-];
+/// Programs of [`STRIPPED_GONE`] whose stripped forms may also leave out the cautious half of
+/// the stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
+/// to the approximate local-waves form with them (5 each in the first three). Their marks already
+/// end every loop of a region for a wave with no lane left. Keyed by hash so that the water
+/// program the guard was written for (CS_TransmissionVolumetrics_Tiled, dark 8 x 8 slabs without
+/// it) keeps it. Which of them leave it out: [`loops_open_of`] (`LARP_TILED_SHADOWS_OPEN`).
+/// Table layout ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+pub(super) const LOOPS_OPEN: &[u64] = include!("by_hash/loops_open.rs");
 
-/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+/// CS_ShadowRenderTiledCascades (larp-rt-ultra 2.0): the tenth tiled shadow program of
+/// [`LOOPS_OPEN`], which keeps the cautious guard unless `LARP_TILED_SHADOWS_OPEN=1` asks
+/// (larp-more-better v0.6.3 opens all ten only on that request).
+const SHADOW_RENDER_TILED_CASCADES: u64 = 0x191e_caed_66ee_a3b1;
+
+/// `LARP_TILED_SHADOWS_OPEN` (read once).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopsOpen {
+    /// Unset (or anything else): the nine tiled shadow programs Tequila has always opened, all
+    /// of [`LOOPS_OPEN`] but [`SHADOW_RENDER_TILED_CASCADES`].
+    Default,
+    /// `0`, `off` or `false`: none; every stripped form keeps the full stall guard
+    /// (larp-more-better v0.6.3's default).
+    Closed,
+    /// `1`, `on` or `true`: all ten (larp-more-better v0.6.3's opt-in).
+    All,
+}
+
+fn loops_open_mode_for(value: Option<&str>) -> LoopsOpen {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false") => LoopsOpen::Closed,
+        Some("1" | "on" | "true") => LoopsOpen::All,
+        _ => LoopsOpen::Default,
+    }
+}
+
+fn loops_open_mode() -> LoopsOpen {
+    static MODE: std::sync::OnceLock<LoopsOpen> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| loops_open_mode_for(std::env::var("LARP_TILED_SHADOWS_OPEN").ok().as_deref()))
+}
+
+/// Whether the program in `c` leaves the cautious stall guard out ([`loops_open_of`]).
 pub(super) fn loops_open(c: &Container) -> bool {
-    LOOPS_OPEN.contains(&hash(c))
+    loops_open_of(hash(c))
+}
+
+fn loops_open_of(h: u64) -> bool {
+    loops_open_with(h, loops_open_mode(), hair_shadows())
+}
+
+fn loops_open_with(h: u64, mode: LoopsOpen, hair: HairShadows) -> bool {
+    let listed = match mode {
+        LoopsOpen::Closed => false,
+        LoopsOpen::Default => h != SHADOW_RENDER_TILED_CASCADES && LOOPS_OPEN.contains(&h),
+        LoopsOpen::All => LOOPS_OPEN.contains(&h),
+    };
+    // `LARP_HAIR_SHADOWS=guarded` keeps the whole guard on the hair programs.
+    listed && !(hair == HairShadows::Guarded && HAIR_SHADOWS.contains(&h))
 }
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
@@ -877,6 +931,112 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 
 fn stripped_gone_of(h: u64) -> bool {
     STRIPPED_GONE.contains(&h)
+}
+
+/// The tiled shadow programs that take lane pairs ([`WHOLE`]: `Rule::LanePairs`, two console
+/// lanes a host thread) by default: no LDS, no `s_barrier`, and their 64-lane ballots are the
+/// whole console wave's with no exchange (the 16 x 16 stair-step blocks of the stripped forms
+/// on NVIDIA). Ported from larp-more-better v0.6.3 (GPL-3.0-or-later), where native Windows
+/// NVIDIA hosts pair them; Tequila pairs them on every host (`whole.rs`).
+const TILED_SHADOW_PAIRS: &[u64] = include!("by_hash/tiled_shadow_pairs.rs");
+
+/// The four tiled hair shadow programs (a subset of [`TILED_SHADOW_PAIRS`]), steered on their
+/// own by `LARP_HAIR_SHADOWS`. Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+const HAIR_SHADOWS: &[u64] = include!("by_hash/hair_shadows.rs");
+
+/// CS_ShadowRenderTiledCascadesAlphaCB: the sun's tiled shadow route larp-more-better v0.6.3
+/// pairs on NVIDIA alone; here, with CS_ShadowRenderTiledCascadesCB, `LARP_PAIRED_SHADOWS`
+/// ([`crate::paired_shadows`]) decides ([`rule_of`]).
+const CASCADES_ALPHA_CB: u64 = include!("by_hash/cascades_alpha_cb.rs");
+const CASCADES_CB: u64 = 0xbe6c_e5d8_49d5_1127;
+/// The constant-cost RT local shadow classifier, wave-wide when the #432 routes are unpaired.
+const RT_LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
+
+/// `LARP_TILED_SHADOWS` (read once): unset, `default`, `pairs` or `all` keep [`WHOLE`]'s lane
+/// pairs for [`TILED_SHADOW_PAIRS`]; `stripped` takes those eleven and
+/// [`SHADOW_RENDER_TILED_CASCADES`] (stripped already) to their stripped forms on every host, as
+/// larp-more-better v0.6.3's switch of the same name does.
+fn tiled_shadows_stripped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| tiled_shadows_stripped_for(std::env::var("LARP_TILED_SHADOWS").ok().as_deref()))
+}
+
+fn tiled_shadows_stripped_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("stripped"))
+}
+
+/// `LARP_HAIR_SHADOWS` (read once), for [`HAIR_SHADOWS`] alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HairShadows {
+    /// Unset (or anything else): as the other tiled shadow programs (`LARP_TILED_SHADOWS`).
+    Default,
+    /// `stripped`: the stripped form (its stall guard as `LARP_TILED_SHADOWS_OPEN` says).
+    Stripped,
+    /// `guarded`: the stripped form with the whole stall guard kept.
+    Guarded,
+    /// `pairs`: two console lanes a host thread (the whole console wave).
+    Pairs,
+}
+
+fn hair_shadows_for(value: Option<&str>) -> HairShadows {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("stripped") => HairShadows::Stripped,
+        Some("guarded") => HairShadows::Guarded,
+        Some("pairs") => HairShadows::Pairs,
+        _ => HairShadows::Default,
+    }
+}
+
+fn hair_shadows() -> HairShadows {
+    static MODE: std::sync::OnceLock<HairShadows> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| hair_shadows_for(std::env::var("LARP_HAIR_SHADOWS").ok().as_deref()))
+}
+
+/// The opaque RT reflection denoisers (larp-more-better v0.6.3, GPL-3.0-or-later, `RT_OPAQUE`):
+/// CS_TemporalResolve2_Opaque_FrameStatistics, SpatialFilter_Std and SpatialFilter.
+const RT_OPAQUE: [u64; 3] = include!("by_hash/rt_opaque.rs");
+
+/// `LARP_RT_OPAQUE` (in [`crate::SWITCHES`], read once): on unless `0`, `off` or `false`.
+#[allow(dead_code)] // no lowering or host hook consumes the set yet
+pub(crate) fn rt_opaque_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("LARP_RT_OPAQUE").ok().as_deref()))
+}
+
+/// Whether `h` is one of the opaque RT reflection denoisers ([`RT_OPAQUE`]) with
+/// `LARP_RT_OPAQUE` on: the set a lowering or host rule for them is keyed by.
+#[allow(dead_code)] // no lowering or host hook consumes the set yet
+pub(crate) fn rt_opaque_of(h: u64) -> bool {
+    rt_opaque_enabled() && RT_OPAQUE.contains(&h)
+}
+
+/// A switch that is on unless its value is `0`, `off` or `false` (any case, trimmed).
+fn switch_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// Programs whose raw buffer loads in lanes outside EXEC stay inside their views
+/// (larp-more-better v0.6.3, GPL-3.0-or-later, `IDLE_RAW_LOADS`, `lower::with_idle_raw_loads`
+/// there). Data and lookup only: this lowering has no such hook yet, so nothing reads it and no
+/// cache key takes it.
+const IDLE_RAW_LOADS: &[u64] = include!("by_hash/idle_raw_loads.rs");
+
+/// Whether the program in `c` is one of [`IDLE_RAW_LOADS`].
+#[allow(dead_code)] // the lowering hook is not ported (`lower.rs`)
+pub(super) fn idle_raw_loads(c: &Container) -> bool {
+    IDLE_RAW_LOADS.contains(&hash(c))
+}
+
+/// Programs of one console wave per group whose waterfall loops read a lane of a value by each
+/// lane's own index (larp-more-better v0.6.3, GPL-3.0-or-later, `SNAPSHOT_LANE_READS`,
+/// `lower::snapshot_reads` there). Data and lookup only: this lowering has no such hook yet, so
+/// nothing reads it and no cache key takes it.
+const SNAPSHOT_LANE_READS: &[u64] = include!("by_hash/snapshot_lane_reads.rs");
+
+/// Whether the program in `c` is one of [`SNAPSHOT_LANE_READS`].
+#[allow(dead_code)] // the lowering hook is not ported (`lower.rs`)
+pub(super) fn snapshot_lane_reads(c: &Container) -> bool {
+    SNAPSHOT_LANE_READS.contains(&hash(c))
 }
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
@@ -891,10 +1051,24 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
-        && !crate::paired_shadows()
-    {
-        return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
+    rule_with(h, crate::paired_shadows(), tiled_shadows_stripped(), hair_shadows())
+}
+
+/// [`rule_of`] under the given `LARP_PAIRED_SHADOWS`, `LARP_TILED_SHADOWS` and
+/// `LARP_HAIR_SHADOWS`.
+fn rule_with(h: u64, paired: bool, stripped: bool, hair: HairShadows) -> Option<Rule> {
+    if matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER) && !paired {
+        return (h == RT_LOCAL_SHADOW_CLASSIFIER).then_some(Rule::WaveWide);
+    }
+    if HAIR_SHADOWS.contains(&h) {
+        match hair {
+            HairShadows::Pairs => return Some(Rule::LanePairs),
+            HairShadows::Stripped | HairShadows::Guarded => return None,
+            HairShadows::Default => {}
+        }
+    }
+    if stripped && (h == SHADOW_RENDER_TILED_CASCADES || TILED_SHADOW_PAIRS.contains(&h)) {
+        return None;
     }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
@@ -955,6 +1129,10 @@ fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
 
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
+
+/// [`rules_for`]'s tag of a program that leaves the cautious stall guard out ([`loops_open_of`]):
+/// a number of its own, apart from every other tag and sub-tag of the digest.
+const LOOPS_OPEN_TAG: u64 = 0x6c6f_6f70_735f_6f70;
 
 /// The rules by hash that apply to the program in `container`, as one digest of their values
 /// (not of their source text, so that a comment or the order of a table's entries changes
@@ -1049,6 +1227,12 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     }
     if stripped_gone_of(h) {
         f.u64(6);
+        any = true;
+    }
+    // [`LOOPS_OPEN`] as `LARP_TILED_SHADOWS_OPEN` / `LARP_HAIR_SHADOWS` leave it (a program that
+    // keeps the cautious guard feeds nothing)
+    if loops_open_of(h) {
+        f.u64(LOOPS_OPEN_TAG);
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
@@ -1232,18 +1416,63 @@ mod loops_open_tests {
     const WATER: u64 = 0x5dc3b25986622949;
 
     #[test]
-    fn the_table_holds_the_nine_shadow_programs_and_nothing_else() {
+    fn the_table_holds_the_ten_shadow_programs_and_nothing_else() {
         let mut table = LOOPS_OPEN.to_vec();
         table.sort_unstable();
         let mut shadows = SHADOWS.to_vec();
+        shadows.push(SHADOW_RENDER_TILED_CASCADES);
         shadows.sort_unstable();
         assert_eq!(table, shadows);
     }
 
     #[test]
+    fn by_default_the_nine_shadow_programs_open_their_loops() {
+        let open = |h| loops_open_with(h, LoopsOpen::Default, HairShadows::Default);
+        for h in SHADOWS {
+            assert!(open(h), "{h:#018x}");
+        }
+        assert!(!open(SHADOW_RENDER_TILED_CASCADES));
+        assert!(!open(WATER));
+    }
+
+    #[test]
+    fn the_switch_closes_every_loop_or_opens_all_ten() {
+        for h in LOOPS_OPEN.iter().copied().chain([WATER]) {
+            assert!(!loops_open_with(h, LoopsOpen::Closed, HairShadows::Default), "{h:#018x}");
+            assert_eq!(
+                loops_open_with(h, LoopsOpen::All, HairShadows::Default),
+                h != WATER,
+                "{h:#018x}"
+            );
+        }
+        assert_eq!(loops_open_mode_for(None), LoopsOpen::Default);
+        assert_eq!(loops_open_mode_for(Some("2")), LoopsOpen::Default);
+        for v in ["0", " off ", "FALSE"] {
+            assert_eq!(loops_open_mode_for(Some(v)), LoopsOpen::Closed, "{v}");
+        }
+        for v in ["1", "On", " true"] {
+            assert_eq!(loops_open_mode_for(Some(v)), LoopsOpen::All, "{v}");
+        }
+    }
+
+    #[test]
+    fn guarded_hair_shadows_keep_the_whole_guard() {
+        for mode in [LoopsOpen::Default, LoopsOpen::All] {
+            for &h in HAIR_SHADOWS {
+                let listed = loops_open_with(h, mode, HairShadows::Default);
+                assert!(!loops_open_with(h, mode, HairShadows::Guarded), "{h:#018x}");
+                assert_eq!(loops_open_with(h, mode, HairShadows::Stripped), listed, "{h:#018x}");
+            }
+            // (the others go as the switch says)
+            let cascades = 0xd7db57731ada919b;
+            assert!(loops_open_with(cascades, mode, HairShadows::Guarded));
+        }
+    }
+
+    #[test]
     fn every_shadow_program_is_also_stripped_gone() {
         // The table only narrows STRIPPED_GONE: a program outside it never reaches the guard.
-        for h in SHADOWS {
+        for &h in LOOPS_OPEN {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
     }
@@ -1271,7 +1500,13 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 16] = [
+        let tables: [(&str, Vec<u64>); 22] = [
+            ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
+            ("HAIR_SHADOWS", HAIR_SHADOWS.to_vec()),
+            ("RT_OPAQUE", RT_OPAQUE.to_vec()),
+            ("IDLE_RAW_LOADS", IDLE_RAW_LOADS.to_vec()),
+            ("SNAPSHOT_LANE_READS", SNAPSHOT_LANE_READS.to_vec()),
+            ("CLASSIFIER_FLAGS", CLASSIFIER_FLAGS.to_vec()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
@@ -1340,6 +1575,75 @@ mod tiled_shadow_tests {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+    }
+
+    #[test]
+    fn the_default_switches_keep_the_routes_of_whole() {
+        use super::{HairShadows, WHOLE, rule_with};
+        let whole = |h: u64| WHOLE.iter().find(|e| e.0 == h).map(|e| e.1);
+        for &h in super::TILED_SHADOW_PAIRS {
+            assert_eq!(whole(h), Some(super::Rule::LanePairs), "{h:016x}");
+            assert_eq!(rule_with(h, true, false, HairShadows::Default), whole(h), "{h:016x}");
+            assert_eq!(rule_with(h, true, false, HairShadows::Pairs), whole(h), "{h:016x}");
+            assert!(stripped_gone_of(h), "{h:016x}");
+        }
+        assert_eq!(rule_with(super::SHADOW_RENDER_TILED_CASCADES, true, false, HairShadows::Default), None);
+        assert!(super::HAIR_SHADOWS.iter().all(|h| super::TILED_SHADOW_PAIRS.contains(h)));
+        assert_eq!(super::TILED_SHADOW_PAIRS.len(), 11);
+        assert_eq!(super::CASCADES_ALPHA_CB, 0x922e1d0ee1e19a85);
+    }
+
+    #[test]
+    fn stripped_tiled_shadows_take_the_twelve_to_their_stripped_forms() {
+        use super::{HairShadows, rule_with, tiled_shadows_stripped_for};
+        for &h in super::TILED_SHADOW_PAIRS.iter().chain(&[super::SHADOW_RENDER_TILED_CASCADES]) {
+            assert_eq!(rule_with(h, true, true, HairShadows::Default), None, "{h:016x}");
+            assert!(stripped_gone_of(h), "{h:016x}");
+        }
+        // (the sun's paired routes stay with LARP_PAIRED_SHADOWS, the rest of WHOLE as it is)
+        for h in [super::CASCADES_ALPHA_CB, super::CASCADES_CB, super::RT_LOCAL_SHADOW_CLASSIFIER] {
+            assert_eq!(rule_with(h, true, true, HairShadows::Default), Some(super::Rule::LanePairs));
+        }
+        assert_eq!(rule_with(super::RT_LOCAL_SHADOW_CLASSIFIER, false, true, HairShadows::Default), Some(super::Rule::WaveWide));
+        assert_eq!(rule_with(super::CASCADES_CB, false, false, HairShadows::Default), None);
+        assert_eq!(rule_with(0xe75ab410050ae3e0, true, true, HairShadows::Default), Some(super::Rule::LanePairs));
+        for (v, on) in [(None, false), (Some("default"), false), (Some("pairs"), false), (Some(" Stripped "), true)] {
+            assert_eq!(tiled_shadows_stripped_for(v), on, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn hair_shadows_steer_the_four_hair_programs_alone() {
+        use super::{HAIR_SHADOWS, HairShadows, rule_with, hair_shadows_for};
+        for &h in HAIR_SHADOWS {
+            for stripped in [false, true] {
+                assert_eq!(rule_with(h, true, stripped, HairShadows::Pairs), Some(super::Rule::LanePairs));
+                assert_eq!(rule_with(h, true, stripped, HairShadows::Stripped), None);
+                assert_eq!(rule_with(h, true, stripped, HairShadows::Guarded), None);
+            }
+            assert_eq!(rule_with(h, true, true, HairShadows::Default), None);
+        }
+        let misc = 0x65de113e23fa4fdd;
+        assert_eq!(rule_with(misc, true, false, HairShadows::Stripped), Some(super::Rule::LanePairs));
+        assert_eq!(hair_shadows_for(None), HairShadows::Default);
+        assert_eq!(hair_shadows_for(Some("other")), HairShadows::Default);
+        assert_eq!(hair_shadows_for(Some(" STRIPPED")), HairShadows::Stripped);
+        assert_eq!(hair_shadows_for(Some("guarded")), HairShadows::Guarded);
+        assert_eq!(hair_shadows_for(Some("Pairs ")), HairShadows::Pairs);
+    }
+
+    #[test]
+    fn rt_opaque_is_on_unless_switched_off() {
+        assert!(super::switch_on(None));
+        assert!(super::switch_on(Some("1")));
+        assert!(super::switch_on(Some("on")));
+        for v in ["0", "off", " FALSE "] {
+            assert!(!super::switch_on(Some(v)), "{v}");
+        }
+        assert_eq!(
+            super::RT_OPAQUE,
+            [0x71883e40620a567a, 0x63381c3250b287fa, 0xff6fdf23ce0b9048]
+        );
     }
 
     #[test]
@@ -1418,5 +1722,161 @@ mod local_wave_body_tests {
             assert_eq!(lowering_of(h).local_wave_body, Some((from, to)), "{h:016x}");
         }
         assert_eq!(lowering_of(0x0a5ecfee6b79e13c).local_wave_body, None);
+    }
+}
+
+// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later): the native fix of the four tiled
+// shadow classifiers in [`CODE`].
+#[cfg(test)]
+mod shadow_classifier_tests {
+    use super::*;
+
+    struct Classifier {
+        hash: u64,
+        len: usize,
+        fnv: u64,
+        endpgm: usize,
+        wave_end: usize,
+        clear_done: usize,
+        sums_skip: usize,
+        counts: bool,
+    }
+
+    const CLASSIFIERS: [Classifier; 4] = [
+        Classifier {
+            hash: 0xeae3498e6553afa8,
+            len: 4864,
+            fnv: 0x42c4_d6d2_d42c_eca5,
+            endpgm: 0x1240,
+            wave_end: 0x138,
+            clear_done: 0xf30,
+            sums_skip: 0x1240,
+            counts: true,
+        },
+        Classifier {
+            hash: 0x67353810417f6c19,
+            len: 4800,
+            fnv: 0xf674_d57a_15df_1e2c,
+            endpgm: 0x1230,
+            wave_end: 0x138,
+            clear_done: 0xf20,
+            sums_skip: 0x1230,
+            counts: true,
+        },
+        Classifier {
+            hash: 0xb8f3f7979d6bbc50,
+            len: 4544,
+            fnv: 0xd906_e19b_df67_973c,
+            endpgm: 0x1110,
+            wave_end: 0x134,
+            clear_done: 0xf2c,
+            sums_skip: 0x1054,
+            counts: false,
+        },
+        Classifier {
+            hash: 0x4e9b58cc637d9272,
+            len: 4544,
+            fnv: 0x4fdb_e2f0_c8d3_ea21,
+            endpgm: 0x1100,
+            wave_end: 0x134,
+            clear_done: 0xf1c,
+            sums_skip: 0x1044,
+            counts: false,
+        },
+    ];
+
+    /// The classifier's patched stretches over a program of `s_nop`s that ends where the
+    /// title's does, as text.
+    fn patched_text(c: &Classifier) -> Vec<(usize, String)> {
+        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), c.len / 4).flatten().collect();
+        code[c.endpgm..c.endpgm + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+        assert!(!rules.is_empty(), "{:016x}", c.hash);
+        for rule in rules {
+            assert!(rule.every_host, "{:016x}", c.hash);
+            assert!(rule.to <= c.endpgm && 4 * rule.words.len() <= rule.to - rule.from);
+            let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+            for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        crate::gfx10::decode(&code).unwrap().iter().map(|i| (i.offset, i.text(true))).collect()
+    }
+
+    fn has_run(text: &[(usize, String)], run: &[&str]) -> bool {
+        text.windows(run.len()).any(|w| w.iter().zip(run).all(|((_, t), want)| t == want))
+    }
+
+    #[test]
+    fn shadow_classifiers_read_tile_flags_through_u32_views_when_asked() {
+        for c in &CLASSIFIERS {
+            assert_eq!(classifier_flags(c.hash, true), Some((4, 480)), "{:016x}", c.hash);
+            assert_eq!(classifier_flags(c.hash, false), None, "{:016x}", c.hash);
+        }
+        assert_eq!(classifier_flags(0x6d7fe7745ab9c6d8, true), None);
+    }
+
+    #[test]
+    fn the_classifier_patches_keep_to_their_programs_and_do_not_overlap() {
+        for c in &CLASSIFIERS {
+            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+            let mut occupied = vec![false; c.len];
+            for r in &rules {
+                assert_eq!((r.from % 4, r.to % 4), (0, 0), "{:016x}", c.hash);
+                // (`words`, then `s_nop` up to `to`: at most one word of padding here)
+                let room = (r.to - r.from) / 4;
+                assert!(r.words.len() <= room && room <= r.words.len() + 1, "{:016x} {:#x}", c.hash, r.from);
+                assert!(!occupied[r.from..r.to].contains(&true), "{:016x} {:#x}", c.hash, r.from);
+                occupied[r.from..r.to].fill(true);
+            }
+            // (no other program of the same length takes them)
+            assert_eq!(code_rules_for(c.len, c.fnv ^ 1).count(), 0, "{:016x}", c.hash);
+            assert_eq!(code_rules_for(c.len, c.fnv).count(), rules.len(), "{:016x}", c.hash);
+        }
+    }
+
+    #[test]
+    fn shadow_classifier_thread_zero_is_chosen_from_every_lane_and_dead_waves_stay() {
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let at = |o: usize| text.iter().find(|(off, _)| *off == o).map(|(_, t)| t.as_str());
+            assert_eq!(at(c.wave_end), Some("s_nop 0x0000"), "{:016x}", c.hash);
+            let clear = format!("s_cbranch_execz label_{:04X}", c.clear_done);
+            let select = ["s_or_saveexec_b64 s[0:1], -1", "v_cmp_eq_u32 vcc, 0, v0", "s_mov_b64 exec, vcc", &clear];
+            assert!(has_run(&text, &select), "{:016x}", c.hash);
+            let sums = format!("s_cbranch_execz label_{:04X}", c.sums_skip);
+            let saved = if c.counts { "s_mov_b64 s[0:1], exec" } else { "s_mov_b64 s[4:5], exec" };
+            assert!(has_run(&text, &[saved, "s_mov_b64 exec, vcc", &sums]), "{:016x}", c.hash);
+            let masks = text.iter().filter(|(_, t)| t.contains("_saveexec_b64")).count();
+            assert_eq!(masks, 1, "{:016x}", c.hash);
+        }
+    }
+
+    #[test]
+    fn shadow_count_kernels_store_only_for_groups_with_a_live_lane() {
+        const FLAG: u32 = 784;
+        assert!((0..25u32).all(|c| (0..16u32).all(|w| c * 32 + w != FLAG)) && FLAG < 800);
+        assert_eq!((64 + 3072, 96 + 3040), (FLAG * 4, FLAG * 4));
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let end = format!("s_cbranch_execz label_{:04X}", c.endpgm);
+            let mark = text.iter().any(|(_, t)| t == "ds_write_b32 v4, v4 offset:3072")
+                && text.iter().any(|(_, t)| t == "v_mov_b32 v4, 64");
+            let gate = has_run(
+                &text,
+                &["ds_read_b32 v0, v1 offset:3040", "s_waitcnt lgkmcnt(0)", "v_cmpx_ne_u32 exec, 0, v0", &end],
+            );
+            assert_eq!((mark, gate), (c.counts, c.counts), "{:016x}", c.hash);
+        }
+    }
+
+    #[test]
+    fn the_classifiers_stay_on_their_lowering_lists() {
+        for h in [0xeae3498e6553afa8, 0xb8f3f7979d6bbc50] {
+            assert!(stripped_gone_of(h), "{h:016x}");
+        }
+        for h in [0xeae3498e6553afa8, 0x67353810417f6c19] {
+            assert!(idle_lds_reads_of(h), "{h:016x}");
+        }
     }
 }

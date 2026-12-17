@@ -11,6 +11,17 @@
 //   (559d9f0184e15fe3.compute.views); the title memory by address (t254, u253) that only they
 //   read is not bound;
 // - group-shared bytes 2036-2051, which only the walk wrote, are set at the start.
+// And two group barriers (single-wave LDS sync, the native fix of larp-more-better v0.6.3,
+// GPL-3.0-or-later: a compute group of one wave waits at the merge point after group-shared
+// writes, so that later reads see them), both marked where they are. The group is one wave, and
+// the console's wave runs both arms of every branch before the code after their join, so there
+// a lane's group-shared read sees every lane's write made before it. A host wave need not: on
+// NVIDIA the lanes of a warp may leave a branch's join one by one, and a lane's group-shared
+// read is ordered after another lane's write only by a barrier. Without them the lanes past the
+// join of `if (_189)` read _67[0] (the tile's count, which lane 0 writes inside it) before lane 0
+// wrote it, and the fill read the neighbours' f16 depths (bytes 2052-2179, each lane's own
+// written in the trace's arm) before their lanes wrote them: whole 8 x 8 tiles took the other
+// path, as blocks in the shadow mask.
 // The rest is the translation as it came: every name is a number of the decompile.
 
 static int _6435;
@@ -2093,6 +2104,9 @@ void comp_main()
             heap_rwtex2d(min(asuint(asfloat(_47.Load<uint>((min((((_96 + 384u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[uint2(_5364, _5365)] = asfloat(_5613).xxxx;
         }
     }
+    // Change: the join of `if (_189)` (lane 0's write of _67[0]) and of the trace's arm (each lane's
+    // f16 depth at byte 2052 + 2 (row + 8 _241)): every lane's write before any lane reads them.
+    GroupMemoryBarrierWithGroupSync();
     uint _5692 = _67[0u];
     if (!(256u > _5692))
     {
@@ -2164,6 +2178,11 @@ void comp_main()
         InterlockedAnd(_67[_5846], ~(65535u << _5849), _5853);
         uint _5854;
         InterlockedOr(_67[_5846], 0u << _5849, _5854);
+        // Change: each lane clears its partner pixel's depth (the other checkerboard half), and
+        // the reads below take the clears of the lanes of the next and previous rows: every lane's
+        // clear before any lane reads. (_5692 is _67[0] read after the barrier above, the same
+        // in every lane, so every lane of the group reaches this barrier.)
+        GroupMemoryBarrierWithGroupSync();
         uint _5856 = _5841 + 2050u;
         uint _5867 = ((((7u < _5802) ? 7u : _5802) | _5820) << 1u) + 2052u;
         uint _5875 = _5841 + 2036u;
