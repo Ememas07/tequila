@@ -799,7 +799,7 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
 // host kept the camera transition smooth even on the initial cache miss.
 fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
     if ecores >= 4 {
-        base.min(ecores)
+        base.min(ecores.min(4))
     } else if parallelism <= 16 {
         base.min(2)
     } else if parallelism <= 24 {
@@ -2506,7 +2506,7 @@ mod queue_tests {
         assert_eq!(streaming_workers(4, 8, 0), 2);
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
-        assert_eq!(streaming_workers(12, 12, 6), 6);
+        assert_eq!(streaming_workers(12, 12, 6), 4);
         assert_eq!(streaming_workers(12, 16, 0), 2);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
@@ -2538,11 +2538,11 @@ mod queue_tests {
         }
         assert_eq!(pool(64, 16, 0), (2, 2));
         assert_eq!(pool(16, 16, 0), (2, 2));
-        assert_eq!(pool(32, 16, 6), (6, 0));
+        assert_eq!(pool(32, 16, 6), (4, 0));
         assert_eq!(pool(32, 17, 0), (4, 2));
         assert_eq!(pool(64, 24, 0), (4, 2));
         assert_eq!(pool(16, 24, 0), (4, 0));
-        assert_eq!(pool(32, 24, 8), (8, 0));
+        assert_eq!(pool(32, 24, 8), (4, 0));
         assert_eq!(pool(32, 25, 0), (12, 0));
     }
 

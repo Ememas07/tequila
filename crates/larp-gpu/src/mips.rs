@@ -1011,7 +1011,7 @@ fn drain(queued: &mut PendingOps, budget: u64) -> Vec<Op> {
 }
 
 /// The upload bytes a drain sends before it holds ops back, by default.
-const PACE_BUDGET_MB: u64 = 48;
+const PACE_BUDGET_MB: u64 = 0;
 /// The most drains an op is held back for.
 const PACE_MOST_DRAINS: u32 = 3;
 
@@ -1893,6 +1893,7 @@ const BURST_MIN_BEFORE: usize = 64;
 /// drain): with fewer than this the drain made each inline on
 /// `larp-submit-ahead`. Was 24.
 const BURST_MIN: usize = 4;
+const BURST_MIN_SMALL: usize = 8;
 
 /// [`prepare_burst`]'s least batch (`LARP_MIPS_BURST_MIN`: a count, at
 /// least 2; `0`/`off`: 64 again, with at most 3 helpers).
@@ -1900,17 +1901,17 @@ fn burst_min() -> usize {
     static MIN: OnceLock<usize> = OnceLock::new();
     *MIN.get_or_init(|| {
         let asked = std::env::var("LARP_MIPS_BURST_MIN").ok();
-        let min = burst_min_of(asked.as_deref());
+        let min = burst_min_of(asked.as_deref(), crate::host::effective_frame_threads());
         tracing::info!(min, "perf: mip handle textures made beside the drain from bursts of (LARP_MIPS_BURST_MIN)");
         min
     })
 }
 
-fn burst_min_of(asked: Option<&str>) -> usize {
+fn burst_min_of(asked: Option<&str>, frame_lps: usize) -> usize {
     match asked.map(str::trim) {
-        None | Some("") => BURST_MIN,
+        None | Some("") => if frame_lps <= 12 { BURST_MIN_SMALL } else { BURST_MIN },
         Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => BURST_MIN_BEFORE,
-        Some(v) => v.parse::<usize>().map_or(BURST_MIN, |n| n.max(2)),
+        Some(v) => v.parse::<usize>().map_or(if frame_lps <= 12 { BURST_MIN_SMALL } else { BURST_MIN }, |n| n.max(2)),
     }
 }
 
@@ -1943,16 +1944,17 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 #[test]
-fn burst_min_defaults_to_4_and_switches_back_to_64() {
+fn burst_min_scales_with_frame_parallelism_and_switches_back_to_64() {
     assert_eq!(BURST_MIN, 4);
-    assert_eq!(burst_min_of(Some("24")), 24);
-    assert_eq!(burst_min_of(None), BURST_MIN);
-    assert_eq!(burst_min_of(Some(" ")), BURST_MIN);
-    assert_eq!(burst_min_of(Some("0")), BURST_MIN_BEFORE);
-    assert_eq!(burst_min_of(Some("OFF ")), BURST_MIN_BEFORE);
-    assert_eq!(burst_min_of(Some("16")), 16);
-    assert_eq!(burst_min_of(Some("1")), 2);
-    assert_eq!(burst_min_of(Some("junk")), BURST_MIN);
+    assert_eq!(BURST_MIN_SMALL, 8);
+    assert_eq!(burst_min_of(Some("24"), 12), 24);
+    assert_eq!(burst_min_of(None, 12), BURST_MIN_SMALL);
+    assert_eq!(burst_min_of(Some(" "), 12), BURST_MIN_SMALL);
+    assert_eq!(burst_min_of(Some("0"), 12), BURST_MIN_BEFORE);
+    assert_eq!(burst_min_of(Some("OFF "), 12), BURST_MIN_BEFORE);
+    assert_eq!(burst_min_of(Some("16"), 12), 16);
+    assert_eq!(burst_min_of(Some("1"), 12), 2);
+    assert_eq!(burst_min_of(Some("junk"), 12), BURST_MIN_SMALL);
 }
 
 enum TextureJob {
@@ -2018,8 +2020,8 @@ fn made_ahead(hosted: &Arc<Hosted>) {
     }
 }
 
-/// After a detile with an upload: with `LARP_MIPS_PRECREATE` on (the
-/// default), makes `hosted`'s host texture right here on the detiling
+/// After a detile with an upload: with `LARP_MIPS_PRECREATE=1`, makes
+/// `hosted`'s host texture right here on the detiling
 /// worker, no locks held, so `Host::mips_send` finds it made even when the
 /// creation pool is full or held back ([`EARLY_MOST`]); a texture being
 /// made early is waited for, one made early is taken. Off: queued on the
@@ -2034,8 +2036,7 @@ fn precreate_or_made_ahead(hosted: &Arc<Hosted>) {
     }
 }
 
-/// `LARP_MIPS_PRECREATE` (read once; default on, `0`/`false`/`off`/`no`:
-/// off): [`precreate_or_made_ahead`].
+/// `LARP_MIPS_PRECREATE` (read once; default off; explicit `1` enables it): [`precreate_or_made_ahead`].
 /// Adapted from LMB (larp-more-better) v0.6.3 (GPL-3.0-or-later).
 fn mips_precreate() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2047,13 +2048,13 @@ fn mips_precreate() -> bool {
 }
 
 fn precreate_of(asked: Option<&str>) -> bool {
-    asked.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    asked.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
 #[test]
-fn mips_precreate_defaults_on_and_switches_off() {
-    assert!(precreate_of(None));
-    assert!(precreate_of(Some("")));
+fn mips_precreate_requires_explicit_opt_in() {
+    assert!(!precreate_of(None));
+    assert!(!precreate_of(Some("")));
     assert!(precreate_of(Some("1")));
     assert!(precreate_of(Some("true")));
     assert!(precreate_of(Some(" on ")));
@@ -2108,10 +2109,10 @@ enum Given {
     Stopped,
 }
 
-/// Keep the three streaming stages to two workers each on <=8C/16T hosts so
+/// Keep the three streaming stages to two workers each on <=16 frame LPS so
 /// texture/detile/event pools do not oversubscribe 8 physical cores.
 pub(crate) fn pool_workers(logical: usize) -> usize {
-    if logical <= 16 { 2 } else { (logical / 6).clamp(3, 4) }
+    if logical <= 16 { 2 } else if logical < 24 { 3 } else { 4 }
 }
 
 struct WorkQueue<T> {
@@ -2177,7 +2178,7 @@ impl<T> Drop for Workers<T> {
 
 impl<T: Send + 'static> Workers<T> {
     fn start(name: &'static str, capacity: usize, work: fn(T)) -> Option<Self> {
-        let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let logical = crate::host::effective_frame_threads();
         let queue = Arc::new(WorkQueue::new(capacity));
         let mut started = false;
         for i in 0..pool_workers(logical) {
@@ -3084,6 +3085,7 @@ struct Store {
     kept_bytes: u64,
     /// Bytes dropped that the system may still count.
     going: PendingDrops,
+    guard: crate::keptagain::Guard,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
@@ -3118,6 +3120,10 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        let now = crate::keptagain::now_ms();
+        if self.guard.active() {
+            self.guard.asked((name.path, name.index, name.first), now, crate::keptagain::limit(self.kept.len()));
+        }
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             return None;
@@ -3134,6 +3140,7 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
+        self.guard.found((name.path, name.index, name.first), now);
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -3151,6 +3158,9 @@ impl Store {
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+        if self.guard.active() {
+            self.guard.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), crate::keptagain::limit(self.kept.len()));
+        }
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -3268,9 +3278,33 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
-        let stored = self.by_name.remove(&name)?;
-        Some(stored.evict(frame, &mut self.kept_bytes, &mut self.going))
+        let now = crate::keptagain::now_ms();
+        let mut skipped = Vec::new();
+        while let Some((since, name)) = self.kept.pop_first() {
+            let protected = self.guard.active() && self.by_name.get(&name).is_some_and(|stored| {
+                self.guard.pass_over((name.path, name.index, name.first), stored.bytes, now)
+            });
+            if protected {
+                skipped.push((since, name));
+                continue;
+            }
+            for (since, name) in skipped.drain(..) {
+                self.tick = self.tick.max(since).wrapping_add(1);
+                self.kept.insert(self.tick, name);
+                if let Some(stored) = self.by_name.get_mut(&name) { stored.since = self.tick; }
+            }
+            let stored = self.by_name.remove(&name)?;
+            if self.guard.active() {
+                self.guard.dropped((name.path, name.index, name.first), now);
+            }
+            return Some(stored.evict(frame, &mut self.kept_bytes, &mut self.going));
+        }
+        for (since, name) in skipped {
+            self.tick = self.tick.max(since).wrapping_add(1);
+            self.kept.insert(self.tick, name);
+            if let Some(stored) = self.by_name.get_mut(&name) { stored.since = self.tick; }
+        }
+        None
     }
 }
 
@@ -5367,7 +5401,7 @@ mod pace_tests {
 
     #[test]
     fn budget_switch_and_footprint_bytes() {
-        assert_eq!(budget_mb(None), 48);
+        assert_eq!(budget_mb(None), 0);
         assert_eq!(budget_mb(Some("0")), 0);
         assert_eq!(budget_mb(Some(" off")), 0);
         assert_eq!(budget_mb(Some("48")), 48);

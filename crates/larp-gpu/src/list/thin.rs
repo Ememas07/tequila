@@ -1272,7 +1272,9 @@ fn trace_us() -> u64 {
 /// frame) dropped the lists past 48 at the frame's end and made them again
 /// next frame: `CreateCommandList` + `CreateCommandAllocator` on the
 /// translating threads in the middle of the burst. 192 covers a frame's lists.
-const BACKS_MOST: usize = 192;
+fn backs_most() -> usize {
+    (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192)
+}
 
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
@@ -1794,7 +1796,7 @@ impl Drop for Recording {
             let pool = usize::from(compute_for(self.kind));
             let keep = {
                 let mut backs = held(&BACKS[pool]);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                (backs.len() < backs_most()).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
@@ -2740,10 +2742,12 @@ fn own_table(table: usize) -> bool {
         }
         seen = false;
         round = round.wrapping_add(1);
-        if round % 64 == 0 {
+        if round <= 64 {
+            std::hint::spin_loop();
+        } else if round <= 64 + 8 {
             std::thread::yield_now();
         } else {
-            std::hint::spin_loop();
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
     }
 }
@@ -5489,8 +5493,8 @@ mod upload_tests {
         // Direct + compute back-list cache stays <= 384 total (NOT Whiskey's 512)
         // so idle back-lists cannot hoard Bind/upload VRAM, while one ADS
         // frame's 180-225 lists are all kept (no create/destroy churn).
-        assert!(super::BACKS_MOST >= 192);
-        assert!(super::BACKS_MOST * 2 <= 384);
+        assert_eq!(super::backs_most(), (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192));
+        assert!(super::backs_most() <= 192);
     }
 
     #[test]

@@ -312,18 +312,29 @@ pub fn start() {
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
+fn l3_covered_mask() -> u64 {
+    const CACHE: u32 = 2;
+    described(CACHE).unwrap_or_default().iter()
+        .filter(|entry| entry.len() >= 56 && entry[8] == 3 && word(entry, 48, 2) == 0)
+        .fold(0, |mask, entry| mask | word(entry, 40, 8))
+}
+
 fn spare_cores(allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
     if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
 }
 
+fn background_ecores_allowed(free: bool, asked: Option<&str>) -> bool {
+    let forced = asked.is_some_and(|v| v.trim() == "1");
+    (forced || !free) && !matches!(asked.map(str::trim), Some("0" | "off" | "false" | "OFF" | "FALSE"))
+}
+
 fn background_ecores_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_BG_ECORES").ok().as_deref().map(str::trim),
-            Some("0" | "off" | "false" | "OFF" | "FALSE")
-        )
+        let asked = std::env::var("LARP_BG_ECORES").ok();
+        let free = std::env::var("LARP_CORES").ok().is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
+        background_ecores_allowed(free, asked.as_deref())
     })
 }
 
@@ -461,7 +472,7 @@ fn chosen() -> Placement {
     };
     // Decoupled from `selected.bound` (larp-more-better B4): spare E-cores
     // take background workers in every mode, bound title threads or not.
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast) & l3_covered_mask(), Relaxed);
     let selected = select_cores(&cores, allowed as u64, better, fast, mode());
     let background = background_ecores_mask().map(|m| listed(m as u64));
     if unbound_mode {
@@ -1319,6 +1330,14 @@ pub(crate) mod tests {
         // Homogeneous: nothing to prefer.
         let (p, _) = run(8, true, 0, Mode::Fast);
         assert_eq!((p.bound, p.frame_threads), (None, None));
+    }
+
+    #[test]
+    fn free_core_mode_leaves_background_workers_unbound_unless_forced() {
+        assert!(!super::background_ecores_allowed(true, None));
+        assert!(!super::background_ecores_allowed(true, Some("0")));
+        assert!(super::background_ecores_allowed(true, Some("1")));
+        assert!(super::background_ecores_allowed(false, None));
     }
 
     #[test]
