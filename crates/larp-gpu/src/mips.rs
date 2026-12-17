@@ -1637,7 +1637,7 @@ pub fn landed(into: Destination, ok: bool) {
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             trace::uploaded(d.upload_bytes);
             if d.upload.is_some() || !d.gpu.is_empty() {
-                made_ahead(&hosted);
+                precreate_or_made_ahead(&hosted);
             }
             (id, d, shape, new, origin)
         }
@@ -1738,8 +1738,10 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
 
 /// Legacy threshold selected by the off switch.
 const BURST_MIN_BEFORE: usize = 64;
-/// Reserve helper launches for substantial texture creation batches.
-const BURST_MIN: usize = 24;
+/// Small bursts too (a scope zoom promotes a few distant textures per
+/// drain): with fewer than this the drain made each inline on
+/// `larp-submit-ahead`. Was 24.
+const BURST_MIN: usize = 4;
 
 /// [`prepare_burst`]'s least batch (`LARP_MIPS_BURST_MIN`: a count, at
 /// least 2; `0`/`off`: 64 again, with at most 3 helpers).
@@ -1790,8 +1792,9 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 #[test]
-fn burst_min_defaults_to_24_and_switches_back_to_64() {
-    assert_eq!(BURST_MIN, 24);
+fn burst_min_defaults_to_4_and_switches_back_to_64() {
+    assert_eq!(BURST_MIN, 4);
+    assert_eq!(burst_min_of(Some("24")), 24);
     assert_eq!(burst_min_of(None), BURST_MIN);
     assert_eq!(burst_min_of(Some(" ")), BURST_MIN);
     assert_eq!(burst_min_of(Some("0")), BURST_MIN_BEFORE);
@@ -1862,6 +1865,51 @@ fn made_ahead(hosted: &Arc<Hosted>) {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
+}
+
+/// After a detile with an upload: with `LARP_MIPS_PRECREATE` on (the
+/// default), makes `hosted`'s host texture right here on the detiling
+/// worker, no locks held, so `Host::mips_send` finds it made even when the
+/// creation pool is full or held back ([`EARLY_MOST`]); a texture being
+/// made early is waited for, one made early is taken. Off: queued on the
+/// creation pool ([`made_ahead`]) as before.
+/// Adapted from LMB (larp-more-better) v0.6.3 `crates/larp-gpu/src/mips.rs`
+/// (GPL-3.0-or-later).
+fn precreate_or_made_ahead(hosted: &Arc<Hosted>) {
+    if !mips_precreate() {
+        made_ahead(hosted);
+    } else if hosted.made().is_none() && !hosted.unmade() {
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
+}
+
+/// `LARP_MIPS_PRECREATE` (read once; default on, `0`/`false`/`off`/`no`:
+/// off): [`precreate_or_made_ahead`].
+/// Adapted from LMB (larp-more-better) v0.6.3 (GPL-3.0-or-later).
+fn mips_precreate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = precreate_of(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref());
+        tracing::info!(on, "perf: mip handle textures made on the detiling worker (LARP_MIPS_PRECREATE)");
+        on
+    })
+}
+
+fn precreate_of(asked: Option<&str>) -> bool {
+    asked.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+#[test]
+fn mips_precreate_defaults_on_and_switches_off() {
+    assert!(precreate_of(None));
+    assert!(precreate_of(Some("")));
+    assert!(precreate_of(Some("1")));
+    assert!(precreate_of(Some("true")));
+    assert!(precreate_of(Some(" on ")));
+    assert!(!precreate_of(Some("0")));
+    assert!(!precreate_of(Some(" false ")));
+    assert!(!precreate_of(Some("OFF")));
+    assert!(!precreate_of(Some("no")));
 }
 
 fn make_early(hosted: Arc<Hosted>) {
@@ -3003,7 +3051,8 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return true };
         let mut free = heaps.saturating_sub(taken) + self.going.bytes;
-        while free < asked && !self.kept.is_empty() {
+        let floor = kept_floor().min(self.limit);
+        while free < asked && !self.kept.is_empty() && (floor == 0 || self.kept_bytes > floor) {
             if remaining == 0 {
                 self.looked = None;
                 return false;
@@ -3153,6 +3202,38 @@ fn kept_cap() -> KeptCap {
             explicit
         }
     })
+}
+
+/// The kept textures' bytes left alone while the card is over its target
+/// (`LARP_KEPT_FLOOR_MB`, read once; default `0`: none, so over-budget
+/// eviction drains the store fully). A floor at or past the kept limit,
+/// as a few hundred MiB is on 8-10 GB cards, would turn that eviction off
+/// and leave kept levels thrashing in and out on every scope zoom.
+/// Adapted from LMB (larp-more-better) v0.6.3 (GPL-3.0-or-later).
+fn kept_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let bytes = kept_floor_of(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
+        if bytes > 0 {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: over-budget retention floor (LARP_KEPT_FLOOR_MB)");
+        }
+        bytes
+    })
+}
+
+fn kept_floor_of(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 20) << 20
+}
+
+#[test]
+fn kept_floor_defaults_to_zero_so_over_budget_eviction_drains() {
+    assert_eq!(kept_floor_of(None), 0);
+    assert_eq!(kept_floor_of(Some("")), 0);
+    assert_eq!(kept_floor_of(Some("0")), 0);
+    assert_eq!(kept_floor_of(Some(" 256 ")), 256 << 20);
+    assert_eq!(kept_floor_of(Some("junk")), 0);
+    assert_eq!(kept_floor_of(Some("-5")), 0);
+    assert_eq!(kept_floor_of(Some("99999999")), 1 << 40);
 }
 
 /// The bytes of the kept textures (`crate::hostmem`'s line), read lock-free.
@@ -3813,7 +3894,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
         });
     }
     let readback = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
-        made_ahead(hosted);
+        precreate_or_made_ahead(hosted);
         let upload = Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() };
         Readback::from_upload(upload, copies, hosted.desc())
     } else {
