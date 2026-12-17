@@ -5039,6 +5039,9 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `spans`. Adding/removing a copy or moving an outer endpoint clears
     /// the cache immediately. A pass already using the old slice owns its own reference.
     published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
+    /// `published` sorted by what the pass does with each copy
+    /// ([`HeldSplit`], `LARP_HEAP_HELD_SNAP`): made anew with it.
+    held_split: Option<std::sync::Arc<HeldSplit<T>>>,
 }
 
 impl<T> Default for Picks<T> {
@@ -5057,6 +5060,7 @@ impl<T> Default for Picks<T> {
             spans: Default::default(),
             views: 0,
             published: None,
+            held_split: None,
         }
     }
 }
@@ -5093,6 +5097,69 @@ pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
 /// [`State::view_shifts`] answer a list that asked about the same bound
 /// heaps before without looking the heaps up. Adapted from
 /// larp-more-better v0.6.1 (`draw.rs`, GPL-3.0-or-later).
+/// Whether an env setting is one of the ways to turn a default-on gate off.
+fn setting_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+/// `LARP_FAST_HEAP_PASS` (default on; `0`, `off`, `false` or `no` turns it
+/// off). Adapted from larp-more-better v0.6.3 (`draw.rs` `fast_heap_pass`,
+/// GPL-3.0-or-later). On: [`State::heap_buffers_pass`] finds the slots a
+/// change of host copies names through the bucketed watch index
+/// ([`Picks::slots_meeting`]) and leaves a slot whose view reads what it
+/// read untouched ([`Picks::update`]). Off: every watch is tested against
+/// the changes ([`Picks::slots_meeting_linear`]) and every looked-at slot
+/// is taken and put again, the pass of before, for comparison.
+fn fast_heap_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !setting_off(std::env::var("LARP_FAST_HEAP_PASS").ok().as_deref()))
+}
+
+/// `LARP_HEAP_HELD_SNAP` (default on; `0`, `off`, `false` or `no` turns it
+/// off). Adapted from larp-more-better v0.6.3 (`draw.rs`
+/// `heap_held_snap_enabled` / `Picks::held_snapshot`, GPL-3.0-or-later; its
+/// list-side `HeapHeldSet` lives in `host.rs` and is not ported here): the
+/// pass's copies sorted once per change of the span set into those a list
+/// only holds (with whether their use is noted) and those it refreshes
+/// ([`HeldSplit`]), a copy-on-write snapshot shared by every pass until the
+/// set changes, instead of classifying 6,000+ copies at every pass.
+fn heap_held_snap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !setting_off(std::env::var("LARP_HEAP_HELD_SNAP").ok().as_deref()))
+}
+
+/// What the heap pass does with one host copy of [`Picks`]' spans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldKind {
+    /// The list only holds it (`Shadow::only_held`); `note`: its use is
+    /// noted after the batch (`Shadow::note_owned_use`).
+    Held { note: bool },
+    /// Brought up to date over its span.
+    Refreshed,
+}
+
+/// [`Picks`]' published spans sorted by [`HoldKind`] (`LARP_HEAP_HELD_SNAP`).
+struct HeldSplit<T> {
+    /// Copies the list only holds, and whether their use is noted.
+    held: Vec<(std::sync::Arc<T>, u64, u64, bool)>,
+    /// Copies brought up to date over `[from, to)`.
+    refreshed: Vec<(std::sync::Arc<T>, u64, u64)>,
+}
+
+impl<T> HeldSplit<T> {
+    fn of(spans: &[(std::sync::Arc<T>, u64, u64)], kind: impl Fn(&T) -> HoldKind) -> Self {
+        let mut held = Vec::new();
+        let mut refreshed = Vec::with_capacity(spans.len());
+        for (copy, from, to) in spans {
+            match kind(copy) {
+                HoldKind::Held { note } => held.push((copy.clone(), *from, *to, note)),
+                HoldKind::Refreshed => refreshed.push((copy.clone(), *from, *to)),
+            }
+        }
+        Self { held, refreshed }
+    }
+}
+
 fn fast_heap_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_OPT_FAST_HEAP_TABLES"))
@@ -5239,6 +5306,16 @@ impl<T> Picks<T> {
         }
     }
 
+    /// [`Picks::slots_meeting`] without the bucket index: every watch is
+    /// tested (`LARP_FAST_HEAP_PASS=0`, and the index's oracle in tests).
+    fn slots_meeting_linear(&self, changes: &[(u64, u64)], out: &mut Vec<u32>) {
+        for (&watch, at) in &self.by_watch {
+            if meets(changes, watch) {
+                at.append_to(out);
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -5334,11 +5411,25 @@ impl<T> Picks<T> {
         &mut self,
         slot: u32,
         mirrored: Mirrored,
+        fast: bool,
         inspect: impl FnOnce(&Self, Option<View>) -> Option<Picked<T>>,
     ) {
         if let Mirrored::Resolved(view) = mirrored {
             let now = inspect(self, view);
-            self.update(slot, now);
+            if fast {
+                self.update(slot, now);
+            } else {
+                self.replace_always(slot, now);
+            }
+        }
+    }
+
+    /// [`Picks::update`] without its shortcut: the slot is taken and put
+    /// again even where nothing changed (`LARP_FAST_HEAP_PASS=0`).
+    fn replace_always(&mut self, slot: u32, now: Option<Picked<T>>) {
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
         }
     }
 
@@ -5360,12 +5451,22 @@ impl<T> Picks<T> {
     /// copy in `spans`, rebuilding only when a span was added, removed, or
     /// changed its outer endpoints.
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
+        if self.published.is_none() {
+            self.held_split = None;
+        }
         let snapshot = self.published.get_or_insert_with(|| {
             let built: Vec<_> =
                 self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
             std::sync::Arc::from(built)
         });
         snapshot.clone()
+    }
+
+    /// The published spans sorted by `kind` ([`HeldSplit`]), made again
+    /// only when the published spans were.
+    fn held_split(&mut self, kind: impl Fn(&T) -> HoldKind) -> std::sync::Arc<HeldSplit<T>> {
+        let spans = self.published_spans();
+        self.held_split.get_or_insert_with(|| std::sync::Arc::new(HeldSplit::of(&spans, kind))).clone()
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -8598,6 +8699,7 @@ impl State {
         // copies of its memory changed (`descriptor::stage::changes_in`).
         // At a heap's first pass, and after more releases or changes than
         // their logs keep, it looks at all of them.
+        let fast = fast_heap_pass();
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
@@ -8621,7 +8723,11 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    picks.slots_meeting(&changes, &mut slots);
+                    if fast {
+                        picks.slots_meeting(&changes, &mut slots);
+                    } else {
+                        picks.slots_meeting_linear(&changes, &mut slots);
+                    }
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -8683,7 +8789,7 @@ impl State {
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
             let mirrored = handle.map_or(Mirrored::Resolved(None), |handle| host.mirror_for_heap_pass(index, handle));
-            picks.refresh(index, mirrored, |_picks, view| {
+            picks.refresh(index, mirrored, fast, |_picks, view| {
                 let now = match (&view, handle) {
                     (Some(view), Some(handle)) => {
                         // Every `HEAP_DEVICE_CHECK` views while the device
@@ -8763,8 +8869,6 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans = picks.published_spans();
-        drop(kept);
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
@@ -8772,6 +8876,52 @@ impl State {
         let needs_owned_use = |shadow: &crate::shadow::Shadow| {
             cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
         };
+        if heap_held_snap_enabled() {
+            // The copies sorted once per change of the span set
+            // (`LARP_HEAP_HELD_SNAP`): the same holds, refreshes and notes as
+            // below, in the same batch.
+            let split = picks.held_split(|shadow| {
+                if shadow.only_held() {
+                    HoldKind::Held { note: needs_owned_use(shadow) }
+                } else {
+                    HoldKind::Refreshed
+                }
+            });
+            drop(kept);
+            list.defer_refresh_batch(|batch| {
+                for (shadow, ..) in &split.held {
+                    batch.hold_plain(shadow);
+                }
+                for (shadow, from, to) in &split.refreshed {
+                    let len = to - from;
+                    batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
+                }
+            });
+            for (shadow, from, to, _) in split.held.iter().filter(|h| h.3) {
+                shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+            }
+            let copies = split.held.len() + split.refreshed.len();
+            HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
+            HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+            HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            static LOGGED_SPLIT: AtomicU64 = AtomicU64::new(0);
+            let seen = LOGGED_SPLIT.load(Ordering::Relaxed);
+            if u64::from(views) > seen + seen / 2 {
+                LOGGED_SPLIT.store(u64::from(views), Ordering::Relaxed);
+                tracing::debug!(
+                    slots = slots.len(),
+                    views,
+                    copies,
+                    held = split.held.len(),
+                    ms = started.elapsed().as_millis(),
+                    "buffer views picked by index: those of the heap made ready (LARP_HEAP_HELD_SNAP)"
+                );
+            }
+            return;
+        }
+        let spans = picks.published_spans();
+        drop(kept);
         // The held copies that need an owned use, by index: every held copy
         // is held in the batch (one list lock), and the reads of those that
         // need noting are noted after it, outside its lock (open-lock and
@@ -16437,7 +16587,7 @@ mod tests {
 mod picks_tests {
     use std::sync::Arc;
 
-    use super::{Mirrored, Picked, Picks, View};
+    use super::{HeldSplit, HoldKind, Mirrored, Picked, Picks, View, WATCH_LARGE, joined, setting_off};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -16639,7 +16789,7 @@ mod picks_tests {
         picks.update(7, Some(Picked { copy: Some((Arc::new(1), 100, 200)), watch: (80, 256), entry: Some(3) }));
         let spans = picks.published_spans();
         for _ in 0..3 {
-            picks.refresh(7, Mirrored::Held, |_, _| panic!("a held slot must skip inspection"));
+            picks.refresh(7, Mirrored::Held, true, |_, _| panic!("a held slot must skip inspection"));
             assert!(Arc::ptr_eq(&spans, &picks.published_spans()));
             assert_eq!(picks.views, 1);
             assert!(picks.by_entry.contains(&(3, 7)));
@@ -16648,7 +16798,7 @@ mod picks_tests {
             assert_eq!(matching, [7]);
         }
 
-        picks.refresh(7, Mirrored::Resolved(None), |_, view| {
+        picks.refresh(7, Mirrored::Resolved(None), true, |_, view| {
             assert!(view.is_none());
             None
         });
@@ -16664,9 +16814,9 @@ mod picks_tests {
     fn held_pick_replaced_when_slot_reused_before_next_pass() {
         let mut picks = Picks::<u32>::default();
         picks.update(7, Some(Picked { copy: Some((Arc::new(1), 100, 200)), watch: (80, 256), entry: Some(3) }));
-        picks.refresh(7, Mirrored::Held, |_, _| panic!("a held slot must skip inspection"));
+        picks.refresh(7, Mirrored::Held, true, |_, _| panic!("a held slot must skip inspection"));
         // The drain and the following write can name the same slot in a single batch.
-        picks.refresh(7, Mirrored::Resolved(Some(View::Constant(512, 64))), |_, view| {
+        picks.refresh(7, Mirrored::Resolved(Some(View::Constant(512, 64))), true, |_, view| {
             assert!(view.is_some());
             Some(Picked { copy: Some((Arc::new(2), 512, 576)), watch: (512, 576), entry: Some(4) })
         });
@@ -16753,6 +16903,144 @@ mod picks_tests {
             };
             picks.update(slot, now);
             assert_eq!(snap_sorted(&mut picks), expected_from_slots(&picks));
+        }
+    }
+
+    /// `LARP_FAST_HEAP_PASS` (adapted from larp-more-better v0.6.3,
+    /// GPL-3.0-or-later): the fast pass (bucket index, unchanged slots left
+    /// alone) and the pass of before (every watch tested, every slot taken
+    /// and put) keep the same slots, spans and named slots across churn.
+    #[test]
+    fn fast_heap_pass_matches_the_linear_pass_across_churn() {
+        let mut fast = Picks::<u32>::default();
+        let mut slow = Picks::<u32>::default();
+        let copies: Vec<Arc<u32>> = (0..12u32).map(Arc::new).collect();
+        let mut state: u64 = 0x0bad_cafe_f00d_1234;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 32
+        };
+        let mut found_fast = Vec::new();
+        let mut found_slow = Vec::new();
+        for round in 0..3_000 {
+            let slot = (next() % 96) as u32;
+            let now = match next() % 6 {
+                0 => None,
+                1 => Some(Picked { copy: None, watch: (0x1000, 0x2000), entry: Some(slot % 16) }),
+                _ => {
+                    let c = &copies[(next() % copies.len() as u64) as usize];
+                    // Watches from 64 bytes to past the bucket index's large
+                    // limit, across 1 MiB buckets.
+                    let from = (next() % 64) << 16;
+                    let len = if next() % 8 == 0 { WATCH_LARGE + (next() % 4 << 20) } else { (next() % 32 + 1) << 12 };
+                    Some(Picked {
+                        copy: Some((c.clone(), from, from + len)),
+                        watch: (from, from + len),
+                        entry: (next() % 2 == 0).then_some(slot % 16),
+                    })
+                }
+            };
+            // The same pick twice in a row exercises the unchanged shortcut.
+            let again = (next() % 3 == 0).then(|| now.as_ref().map(|p| Picked { copy: p.copy.clone(), ..*p }));
+            fast.refresh(slot, Mirrored::Resolved(None), true, |_, _| now.as_ref().map(|p| Picked { copy: p.copy.clone(), ..*p }));
+            slow.refresh(slot, Mirrored::Resolved(None), false, |_, _| now);
+            if let Some(again) = again {
+                fast.refresh(slot, Mirrored::Resolved(None), true, |_, _| again.as_ref().map(|p| Picked { copy: p.copy.clone(), ..*p }));
+                slow.refresh(slot, Mirrored::Resolved(None), false, |_, _| again);
+            }
+            assert_eq!(snap_sorted(&mut fast), snap_sorted(&mut slow), "round {round}");
+            assert_eq!(fast.views, slow.views);
+            assert_eq!(fast.by_entry, slow.by_entry);
+            // Changes named since the last pass: up to 4 random ranges.
+            let changes = joined(
+                (0..next() % 4 + 1)
+                    .map(|_| {
+                        let at = (next() % 80) << 16;
+                        (at, at + ((next() % 64 + 1) << 12))
+                    })
+                    .collect(),
+            );
+            found_fast.clear();
+            found_slow.clear();
+            fast.slots_meeting(&changes, &mut found_fast);
+            fast.slots_meeting_linear(&changes, &mut found_slow);
+            found_fast.sort_unstable();
+            found_fast.dedup();
+            found_slow.sort_unstable();
+            found_slow.dedup();
+            assert_eq!(found_fast, found_slow, "round {round}: {changes:x?}");
+        }
+    }
+
+    /// `LARP_HEAP_HELD_SNAP` (adapted from larp-more-better v0.6.3,
+    /// GPL-3.0-or-later): the split is the per-pass classification of the
+    /// published spans, shared until the span set changes.
+    #[test]
+    fn held_split_matches_classification_and_is_shared_until_spans_change() {
+        let kind = |copy: &u32| match copy % 3 {
+            0 => HoldKind::Held { note: false },
+            1 => HoldKind::Held { note: true },
+            _ => HoldKind::Refreshed,
+        };
+        let mut picks = Picks::<u32>::default();
+        let copies: Vec<Arc<u32>> = (0..9u32).map(Arc::new).collect();
+        for (slot, copy) in copies.iter().enumerate() {
+            let from = slot as u64 * 0x100;
+            picks.update(
+                slot as u32,
+                Some(Picked { copy: Some((copy.clone(), from, from + 0x80)), watch: (from, from + 0x80), entry: None }),
+            );
+        }
+        let check = |picks: &mut Picks<u32>, split: &HeldSplit<u32>| {
+            let spans = picks.published_spans();
+            let mut held: Vec<_> = split.held.iter().map(|(c, f, t, n)| (**c, *f, *t, *n)).collect();
+            let mut refreshed: Vec<_> = split.refreshed.iter().map(|(c, f, t)| (**c, *f, *t)).collect();
+            let mut want_held = Vec::new();
+            let mut want_refreshed = Vec::new();
+            for (c, f, t) in spans.iter() {
+                match kind(c) {
+                    HoldKind::Held { note } => want_held.push((**c, *f, *t, note)),
+                    HoldKind::Refreshed => want_refreshed.push((**c, *f, *t)),
+                }
+            }
+            for v in [&mut held, &mut want_held] {
+                v.sort_unstable();
+            }
+            refreshed.sort_unstable();
+            want_refreshed.sort_unstable();
+            assert_eq!(held, want_held);
+            assert_eq!(refreshed, want_refreshed);
+        };
+        let first = picks.held_split(kind);
+        check(&mut picks, &first);
+        assert_eq!(first.held.len() + first.refreshed.len(), 9);
+        // No change: the same snapshot.
+        assert!(Arc::ptr_eq(&first, &picks.held_split(kind)));
+        // An interior change of a span leaves the set as it was.
+        picks.update(20, Some(Picked { copy: Some((copies[0].clone(), 0x10, 0x20)), watch: (0x10, 0x20), entry: None }));
+        assert!(Arc::ptr_eq(&first, &picks.held_split(kind)));
+        // A copy gone: a new snapshot, and the old one's readers keep theirs.
+        picks.update(4, None);
+        let second = picks.held_split(kind);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.held.len() + first.refreshed.len(), 9);
+        assert_eq!(second.held.len() + second.refreshed.len(), 8);
+        check(&mut picks, &second);
+        // An outer endpoint moved: a new snapshot with the new span.
+        picks.update(21, Some(Picked { copy: Some((copies[2].clone(), 0x180, 0x400)), watch: (0x180, 0x400), entry: None }));
+        let third = picks.held_split(kind);
+        assert!(!Arc::ptr_eq(&second, &third));
+        check(&mut picks, &third);
+        assert!(third.refreshed.iter().any(|(c, f, t)| **c == 2 && *f == 0x180 && *t == 0x400));
+    }
+
+    #[test]
+    fn heap_pass_settings_turn_off_only_when_asked() {
+        assert!(!setting_off(None));
+        assert!(!setting_off(Some("1")));
+        assert!(!setting_off(Some("on")));
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(setting_off(Some(off)), "{off}");
         }
     }
 

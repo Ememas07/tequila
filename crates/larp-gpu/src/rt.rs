@@ -4335,6 +4335,9 @@ struct Job {
     transforms: Vec<(usize, u64, [u32; 12])>,
     /// Top level: the title's instance array (host address, its bias from 16 bytes).
     instances: Option<(u64, u32)>,
+    /// Top level: the title address of its instance array (0: none), read for
+    /// the instances' active set of a refit ([`instance_activity`]).
+    instance_at: u64,
     /// Top level: its instance array's range ([`instance_array`]).
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
@@ -5141,6 +5144,7 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
+        instance_at: 0,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
         geom_sig: 0,
@@ -5167,6 +5171,7 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
             return refuse(Refusal::Alignment);
         }
         job.instances = Some((gpu, (gpu & 15) as u32));
+        job.instance_at = at;
         #[cfg(feature = "diagnostics")]
         {
             let mut d = vec![[0u32; 16]; count.min(1 << 16) as usize];
@@ -5695,6 +5700,9 @@ fn host_inputs(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     instances: u64,
 ) -> D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+    // Top levels built for refits (`LARP_RT_TL_REFIT`) take updates: their
+    // sizes (the title's prebuild answers) and their builds alike.
+    let flags = tl_refit_flags(top, flags, tl_refit_every().is_some());
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: if top {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL
@@ -6118,6 +6126,10 @@ struct AcceptedBuild<'p> {
     post: Option<&'p Arc<PostBuild>>,
     keep_whole: bool,
     updating: bool,
+    /// A top level built for refits (`LARP_RT_TL_REFIT`): its updates since
+    /// its last full build and its instances' active set ([`instance_activity`],
+    /// `None`: unknown), noted at publication ([`tl_refit_note`]).
+    tl_refit: Option<(u32, Option<u64>)>,
     counter: usize,
     desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     /// Its record; `compactable`, `compacted` and `updated` are set at publication from
@@ -6222,6 +6234,10 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             b.structure.compacted = compacted;
             b.structure.updated = updated;
             into.recording.put(m, b.dest, into.list, b.structure);
+            if let Some((updates, activity)) = b.tl_refit {
+                let build = m.get(&b.dest).map(|s| s.build);
+                tl_refit_note(b.dest, build.zip(activity), updates);
+            }
             into.descs.push((b.desc, b.k, at));
             C[b.counter].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -6463,7 +6479,47 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let mut flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
+            // A top level built for refits (`LARP_RT_TL_REFIT`): an update in
+            // place of its last build where that is safe ([`tl_refit_plan`]),
+            // else a full build that later ones can update.
+            // (Taken here, before any refusal below: the cursor only moves on.)
+            let instances = next_indexed(tables, &mut table_cursor, k);
+            let refit_every = if job.top && !rehydrate { tl_refit_every() } else { None };
+            let (job_flags, tl_refit) = match refit_every {
+                Some(every) if job.flags & PERFORM_UPDATE == 0 => {
+                    let flags = tl_refit_flags(true, job.flags, true);
+                    let state = previous.as_ref().and_then(|p| tl_refit_get(job.dest).filter(|r| r.build == p.build));
+                    // Which instances the translation pass leaves active (a
+                    // bottom level it finds): an update must not change it.
+                    let activity = match (job.count, instances) {
+                        (0, _) => Some(instance_activity(&[], &[])),
+                        (_, Some(t)) if job.instance_at != 0 => {
+                            let mut bytes = vec![0u8; job.count as usize * 64];
+                            crate::host::read_title(job.instance_at as *const u8, &mut bytes)
+                                .then(|| instance_activity(&bytes, &t.live.table))
+                        }
+                        _ => None,
+                    };
+                    let candidate = TlRefitCandidate {
+                        state,
+                        activity,
+                        frame: crate::frame::current(),
+                        every,
+                        block: matches!(job.placement, Placement::Block { .. }),
+                        standing: previous.as_ref().map(|p| (p.gpu, p.top, p.updatable, p.list == l.id() || standing_is(job.dest, p.build))),
+                        dest: job.dest,
+                        title_flags: job.flags,
+                        posts: !job.posts.is_empty(),
+                        scratch: (job.scratch_size(false), job.scratch_size(true)),
+                    };
+                    match tl_refit_plan(&candidate) {
+                        Some(updates) => (flags | PERFORM_UPDATE, Some((updates, activity))),
+                        None => (flags, Some((0, activity))),
+                    }
+                }
+                _ => (job.flags, None),
+            };
+            let mut flags = resolved_build_flags(job_flags, source, job.top, geom_sig, amd);
             if !job.reuse_slab && matches!(job.placement, Placement::Slab) {
                 // A later, updatable allocation can reuse this name before
                 // the old copy list resets. A fresh lease requires a full
@@ -6473,6 +6529,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            }
+            // A refit refused by the checks above is a full build: its count
+            // of updates starts again.
+            let tl_refit = tl_refit.map(|(updates, activity)| (if updating { updates } else { 0 }, activity));
+            if tl_refit.is_some() {
+                TL_REFIT_BUILDS[usize::from(updating)].fetch_add(1, Ordering::Relaxed);
             }
             let need = job.scratch_size(updating);
             // The title's scratch (a host address), or `None`: a range of
@@ -6484,7 +6546,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 None => None,
             };
-            let instances = next_indexed(tables, &mut table_cursor, k);
             if job.top {
                 if job.count > 0 && instances.is_none() {
                     Refusal::NoCopy.count();
@@ -6590,6 +6651,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 post: post_for_job,
                 keep_whole,
                 updating,
+                tl_refit,
                 counter,
                 desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -7430,7 +7492,10 @@ mod prebuild_key_tests {
         assert_eq!(k, key_of(true, 0, 64, &[], 0x8000).unwrap());
         assert_ne!(k, key_of(true, 0, 65, &[], 0x1000).unwrap());
         assert_ne!(k, key_of(true, 0, 64, &[], 0).unwrap());
-        assert_ne!(k, key_of(true, 0x1, 64, &[], 0x1000).unwrap());
+        // Flags the build keeps key apart (compaction); `ALLOW_UPDATE` does
+        // only while top levels are not all built for refits (`LARP_RT_TL_REFIT`).
+        assert_ne!(k, key_of(true, super::ALLOW_COMPACTION, 64, &[], 0x1000).unwrap());
+        assert_eq!(k == key_of(true, 0x1, 64, &[], 0x1000).unwrap(), super::tl_refit_every().is_some());
         // A bottom level of the same count is another key.
         assert_ne!(k, key_of(false, 0, 0, &[], 0).unwrap());
     }
@@ -9875,6 +9940,181 @@ pub(crate) fn report(frames: f64) {
     }
 }
 
+// ---- `LARP_RT_TL_REFIT` ----
+//
+// Adapted from larp-more-better v0.6.3 (`crates/larp-gpu/src/rt.rs`: `Refit`,
+// `refit_plan`, `tl_refit_every`, `refit_on_from`, `refit_every_from`;
+// GPL-3.0-or-later), on Tequila's generation map: a top level the title
+// builds again from scratch (some 24 a frame in combat) is built with
+// `ALLOW_UPDATE` and, while nothing else touched it, updated in place
+// (`PERFORM_UPDATE`) instead, with a full build every
+// `LARP_RT_TL_REFIT_EVERY` builds (default 8) so traversal quality never
+// drifts. The update still passes [`resolved_build_flags`]' legality checks
+// ([`update_compatible`]: same level, built with `ALLOW_UPDATE`, same flags
+// and same instance count), and any refusal is a plain full build.
+
+/// A top level built for refits: the generation its last build published at
+/// the destination, its updates since its last full build, and the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TlRefit {
+    build: u64,
+    updates: u32,
+    frame: u64,
+    /// Its instances' active set ([`instance_activity`]).
+    activity: u64,
+}
+
+/// By destination: the top levels built for refits.
+static TL_REFITS: Mutex<Option<HashMap<u64, TlRefit>>> = Mutex::new(None);
+
+/// Top-level builds made for refits since the start: `[full, updates]`.
+pub(crate) static TL_REFIT_BUILDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Destinations kept at most: a title that moves its top levels around
+/// leaves entries no build matches again.
+const TL_REFITS_KEPT: usize = 4096;
+
+fn tl_refit_get(dest: u64) -> Option<TlRefit> {
+    TL_REFITS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&dest).copied())
+}
+
+/// After a top level built for refits is published at `dest` as generation
+/// `build` with the active set `activity` (`None`: either unknown, and no
+/// later build updates it), with `updates` updates since its last full build.
+fn tl_refit_note(dest: u64, built: Option<(u64, u64)>, updates: u32) {
+    let mut m = TL_REFITS.lock().unwrap_or_else(|e| e.into_inner());
+    let m = m.get_or_insert_with(HashMap::new);
+    match built {
+        Some((build, activity)) => {
+            if m.len() >= TL_REFITS_KEPT && !m.contains_key(&dest) {
+                m.clear();
+            }
+            m.insert(dest, TlRefit { build, updates, frame: crate::frame::current(), activity });
+        }
+        None => {
+            m.remove(&dest);
+        }
+    }
+}
+
+/// Whether generation `build` stands at `dest`: submitted, with no pending
+/// writer recorded after it.
+fn standing_is(dest: u64, build: u64) -> bool {
+    map_read().as_ref().and_then(|m| m.get(&dest)).and_then(|v| v.standing()).is_some_and(|g| g.build == build)
+}
+
+/// What [`tl_refit_plan`] decides a top-level build by.
+#[derive(Clone, Copy, Debug)]
+struct TlRefitCandidate {
+    /// The refit state of the destination, only where the generation standing
+    /// there is the one its last build published (nothing else wrote it).
+    state: Option<TlRefit>,
+    /// The new build's instances' active set (`None`: could not be read).
+    activity: Option<u64>,
+    frame: u64,
+    every: u32,
+    /// Built at its destination in the title's structure memory (not a slab).
+    block: bool,
+    /// The structure there: its address, level, whether it takes updates, and
+    /// whether the update is ordered after it (recorded earlier in this list,
+    /// or submitted with nothing pending).
+    standing: Option<(u64, bool, bool, bool)>,
+    dest: u64,
+    /// The title's flags for the build.
+    title_flags: u32,
+    /// The title asks for its compacted size.
+    posts: bool,
+    /// Scratch bytes `(full build, update)`.
+    scratch: (u64, u64),
+}
+
+/// The updates since the last full build the update would make (`Some`), or
+/// `None`: a full build.
+fn tl_refit_plan(c: &TlRefitCandidate) -> Option<u32> {
+    let state = c.state?;
+    let (gpu, top, updatable, ordered) = c.standing?;
+    let fits = c.block
+        && gpu == c.dest
+        && top
+        && updatable
+        && ordered
+        // Built recently: a top level the title left alone for frames may
+        // lie in memory it has reused since.
+        && c.frame <= state.frame.saturating_add(2)
+        && state.updates.saturating_add(1) < c.every
+        // No compaction or its size asked: an update answers neither alike.
+        && c.title_flags & (ALLOW_COMPACTION | PERFORM_UPDATE) == 0
+        && !c.posts
+        // The title sized its scratch for a full build.
+        && c.scratch.1 <= c.scratch.0
+        // D3D12 and Vulkan forbid an update to change which instances are
+        // active (an instance the translation pass finds no bottom level
+        // for is made inactive, its structure null).
+        && c.activity == Some(state.activity);
+    fits.then(|| state.updates + 1)
+}
+
+/// The active set of a top level's instances: a hash of, per instance of
+/// `descs` (the title's 64-byte descriptions), whether the translation pass
+/// ([`INSTANCES`]) leaves it a bottom level: its title address (at +56) is
+/// not null and is in `table` (title, host) pairs sorted by title address.
+fn instance_activity(descs: &[u8], table: &[u64]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let entries = table.len() / 2;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let mut word = 0u64;
+    let mut count = 0usize;
+    for d in descs.chunks_exact(64) {
+        let bottom = u64::from_le_bytes(d[56..64].try_into().unwrap_or_default());
+        let active = bottom != 0 && {
+            let (mut lo, mut hi) = (0, entries);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if table[2 * mid] < bottom { lo = mid + 1 } else { hi = mid }
+            }
+            lo < entries && table[2 * lo] == bottom
+        };
+        word |= u64::from(active) << (count % 64);
+        count += 1;
+        if count.is_multiple_of(64) {
+            word.hash(&mut h);
+            word = 0;
+        }
+    }
+    word.hash(&mut h);
+    count.hash(&mut h);
+    h.finish()
+}
+
+/// `flags` of a top level built for refits: with `ALLOW_UPDATE`.
+fn tl_refit_flags(top: bool, flags: u32, on: bool) -> u32 {
+    if top && on { flags | ALLOW_UPDATE } else { flags }
+}
+
+/// `LARP_RT_TL_REFIT` (default on; `0`, `off`, `false` or `no` turns it off):
+/// the builds between full builds, `LARP_RT_TL_REFIT_EVERY` (default 8).
+fn tl_refit_every() -> Option<u32> {
+    static EVERY: OnceLock<Option<u32>> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let on = tl_refit_on_from(std::env::var("LARP_RT_TL_REFIT").ok().as_deref());
+        let every = tl_refit_every_from(std::env::var("LARP_RT_TL_REFIT_EVERY").ok().as_deref());
+        tracing::info!(
+            on,
+            every,
+            "host ray tracing: top levels refit (LARP_RT_TL_REFIT): updated in place while their description holds,              a full build every {every}"
+        );
+        (on && every > 1).then_some(every)
+    })
+}
+
+fn tl_refit_on_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn tl_refit_every_from(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(8, |n| n.clamp(1, 1000))
+}
+
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
 /// updated in place with `PERFORM_UPDATE` (`flags` and `geom_sig`; larp #5464).
 #[inline]
@@ -11216,6 +11456,7 @@ mod cpu_overhaul_tests {
             post: None,
             keep_whole: false,
             updating: false,
+            tl_refit: None,
             counter: super::C_BUILDS,
             desc: Default::default(),
             structure: structure(resource, dest, false),
@@ -11718,5 +11959,161 @@ mod wave6_rt_tests {
         assert!(out.scoped);
         assert_eq!(out.holds.chunks.len(), 6);
         assert!(!assemble_parts(&kept, Vec::new()).scoped);
+    }
+}
+
+/// `LARP_RT_TL_REFIT` (adapted from larp-more-better v0.6.3's
+/// `tl_refit_plan_and_defaults_behave_conservatively`, GPL-3.0-or-later).
+#[cfg(test)]
+mod tl_refit_tests {
+    use super::{
+        ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, TlRefit, TlRefitCandidate, host_inputs, instance_activity,
+        resolved_build_flags, tl_refit_every, tl_refit_every_from, tl_refit_flags, tl_refit_get, tl_refit_note,
+        tl_refit_on_from, tl_refit_plan, update_compatible,
+    };
+
+    const DEST: u64 = 0x7700_0000;
+
+    fn eligible() -> TlRefitCandidate {
+        TlRefitCandidate {
+            state: Some(TlRefit { build: 41, updates: 0, frame: 100, activity: 0xAC7 }),
+            activity: Some(0xAC7),
+            frame: 101,
+            every: 8,
+            block: true,
+            standing: Some((DEST, true, true, true)),
+            dest: DEST,
+            title_flags: 0x4,
+            posts: false,
+            scratch: (4096, 1024),
+        }
+    }
+
+    #[test]
+    fn settings_default_on_and_turn_off_only_when_asked() {
+        assert!(tl_refit_on_from(None));
+        assert!(tl_refit_on_from(Some("1")));
+        assert!(tl_refit_on_from(Some("on")));
+        for off in ["0", "off", " OFF", "false", "no"] {
+            assert!(!tl_refit_on_from(Some(off)), "{off}");
+        }
+        assert_eq!(tl_refit_every_from(None), 8);
+        assert_eq!(tl_refit_every_from(Some("0")), 1);
+        assert_eq!(tl_refit_every_from(Some("4")), 4);
+        assert_eq!(tl_refit_every_from(Some("100000")), 1000);
+        assert_eq!(tl_refit_every_from(Some("x")), 8);
+    }
+
+    #[test]
+    fn an_eligible_top_level_is_updated_then_rebuilt_every_n() {
+        assert_eq!(tl_refit_plan(&eligible()), Some(1));
+        let at = |updates| {
+            TlRefitCandidate { state: Some(TlRefit { build: 41, updates, frame: 100, activity: 0xAC7 }), ..eligible() }
+        };
+        assert_eq!(tl_refit_plan(&at(6)), Some(7));
+        // The 8th build is a full one again.
+        assert_eq!(tl_refit_plan(&at(7)), None);
+        assert_eq!(tl_refit_plan(&TlRefitCandidate { every: 1, ..eligible() }), None);
+    }
+
+    #[test]
+    fn every_unsafe_case_falls_back_to_a_full_build() {
+        let refused = [
+            ("no state: never built for refits, or another writer since", TlRefitCandidate { state: None, ..eligible() }),
+            ("nothing standing", TlRefitCandidate { standing: None, ..eligible() }),
+            ("in a slab", TlRefitCandidate { block: false, ..eligible() }),
+            ("moved", TlRefitCandidate { standing: Some((DEST + 256, true, true, true)), ..eligible() }),
+            ("a bottom level there", TlRefitCandidate { standing: Some((DEST, false, true, true)), ..eligible() }),
+            ("built without ALLOW_UPDATE", TlRefitCandidate { standing: Some((DEST, true, false, true)), ..eligible() }),
+            ("source not ordered before", TlRefitCandidate { standing: Some((DEST, true, true, false)), ..eligible() }),
+            ("stale", TlRefitCandidate { frame: 103, ..eligible() }),
+            ("compaction", TlRefitCandidate { title_flags: 0x4 | ALLOW_COMPACTION, ..eligible() }),
+            ("the title's own update", TlRefitCandidate { title_flags: 0x4 | PERFORM_UPDATE, ..eligible() }),
+            ("compacted size asked", TlRefitCandidate { posts: true, ..eligible() }),
+            ("update scratch larger", TlRefitCandidate { scratch: (1024, 4096), ..eligible() }),
+            ("instances made active or inactive", TlRefitCandidate { activity: Some(0xAC8), ..eligible() }),
+            ("instances not read", TlRefitCandidate { activity: None, ..eligible() }),
+        ];
+        for (why, c) in refused {
+            assert_eq!(tl_refit_plan(&c), None, "{why}");
+        }
+        // Two frames old is still recent.
+        assert_eq!(tl_refit_plan(&TlRefitCandidate { frame: 102, ..eligible() }), Some(1));
+    }
+
+    #[test]
+    fn a_changed_description_is_never_updated() {
+        // The planned update still passes the legality checks: another
+        // instance count (signature) or other flags make it a full build.
+        let built = tl_refit_flags(true, 0x4, true);
+        assert_eq!(built, 0x4 | ALLOW_UPDATE);
+        let source = Some((true, true, built, 64));
+        let update = built | PERFORM_UPDATE;
+        for amd in [false, true] {
+            assert_eq!(resolved_build_flags(update, source, true, 64, amd), update);
+            assert_eq!(resolved_build_flags(update, source, true, 65, amd) & PERFORM_UPDATE, 0);
+            assert_eq!(resolved_build_flags(update | 0x8, source, true, 64, amd) & PERFORM_UPDATE, 0);
+            assert_eq!(resolved_build_flags(update, Some((true, false, 0x4, 64)), true, 64, amd) & PERFORM_UPDATE, 0);
+            assert_eq!(resolved_build_flags(update, Some((false, true, built, 64)), true, 64, amd) & PERFORM_UPDATE, 0);
+        }
+        assert!(update_compatible((true, true, built, 64), true, update, 64));
+    }
+
+    #[test]
+    fn top_levels_are_sized_and_built_with_allow_update_alike() {
+        assert_eq!(tl_refit_flags(false, 0x4, true), 0x4);
+        assert_eq!(tl_refit_flags(true, 0x4, false), 0x4);
+        let on = tl_refit_every().is_some();
+        let top = host_inputs(true, 0, 4, &[], 0x1000).Flags.0 as u32;
+        assert_eq!(top & ALLOW_UPDATE != 0, on);
+        // The prebuild and the build make the same inputs, so the title's
+        // sizes are the build's.
+        let updated = host_inputs(true, PERFORM_UPDATE, 4, &[], 0x2000).Flags.0 as u32;
+        assert_eq!(updated & !PERFORM_UPDATE, top);
+        assert_eq!(host_inputs(false, 0, 0, &[], 0).Flags.0 as u32 & ALLOW_UPDATE, 0);
+    }
+
+    #[test]
+    fn refit_state_is_kept_per_destination() {
+        let dest = 0xF00D_0000;
+        assert_eq!(tl_refit_get(dest), None);
+        tl_refit_note(dest, Some((9, 77)), 0);
+        assert_eq!(tl_refit_get(dest).map(|r| (r.build, r.updates, r.activity)), Some((9, 0, 77)));
+        tl_refit_note(dest, Some((10, 78)), 3);
+        assert_eq!(tl_refit_get(dest).map(|r| (r.build, r.updates, r.activity)), Some((10, 3, 78)));
+        // An unknown active set: no later build updates it.
+        tl_refit_note(dest, None, 0);
+        assert_eq!(tl_refit_get(dest), None);
+    }
+
+    fn descs(bottoms: &[u64]) -> Vec<u8> {
+        let mut out = vec![0u8; bottoms.len() * 64];
+        for (d, b) in out.chunks_exact_mut(64).zip(bottoms) {
+            d[..56].fill(0x5A);
+            d[56..].copy_from_slice(&b.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn the_active_set_follows_what_the_translation_pass_finds() {
+        // (title, host) pairs sorted by title address.
+        let table = [0x1000, 0xA000, 0x2000, 0xB000, 0x3000, 0xC000];
+        let base = instance_activity(&descs(&[0x1000, 0x2000, 0, 0x9000]), &table);
+        // Other bottom levels of the table, the same set: an update may.
+        assert_eq!(base, instance_activity(&descs(&[0x3000, 0x1000, 0, 0x8000]), &table));
+        // A null made a known bottom level, a known one unknown, the table
+        // losing one: each changes it.
+        assert_ne!(base, instance_activity(&descs(&[0x1000, 0x2000, 0x3000, 0x9000]), &table));
+        assert_ne!(base, instance_activity(&descs(&[0x1000, 0x7000, 0, 0x9000]), &table));
+        assert_ne!(base, instance_activity(&descs(&[0x1000, 0x2000, 0, 0x9000]), &[0x1000, 0xA000, 0x3000, 0xC000]));
+        assert_eq!(base, instance_activity(&descs(&[0x1000, 0x2000, 0, 0x9000]), &table[..4]));
+        // The count is part of it, also for all-inactive sets past 64.
+        assert_ne!(instance_activity(&descs(&[0; 64]), &table), instance_activity(&descs(&[0; 65]), &table));
+        let mut many = vec![0x1000u64; 130];
+        let full = instance_activity(&descs(&many), &table);
+        many[129] = 0;
+        assert_ne!(full, instance_activity(&descs(&many), &table));
+        assert_eq!(instance_activity(&[], &[]), instance_activity(&[], &table));
     }
 }
