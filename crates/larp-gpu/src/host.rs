@@ -2851,6 +2851,32 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
+        // Disable D3D12 / driver background shader recompilation ("D3D Background Thread"s)
+        // by default (ported from larp-more-better v0.6.3, GPL-3.0-or-later): on CPU-bound
+        // frames, NVIDIA's background compiler threads burn 15-35% CPU across 3-6 cores mid-play.
+        // Set `LARP_D3D_BG_WORK=1` to keep driver background work enabled.
+        if !std::env::var_os("LARP_D3D_BG_WORK").is_some_and(|v| v == "1") {
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+            };
+            if let Ok(dev6) = device.cast::<ID3D12Device6>() {
+                match dev6.SetBackgroundProcessingMode(
+                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                    None,
+                    None,
+                ) {
+                    Ok(()) => tracing::info!(
+                        "host device: D3D12 background shader recompilation disabled (SetBackgroundProcessingMode)"
+                    ),
+                    Err(e) => tracing::info!(
+                        error = %e,
+                        "host device: SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) refused (Windows Developer Mode required)"
+                    ),
+                }
+            }
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
