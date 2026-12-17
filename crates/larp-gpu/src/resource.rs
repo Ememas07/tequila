@@ -393,6 +393,52 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+impl Twin {
+    /// Whether a copy of the subresources `sub` between the depth texture
+    /// and this twin, in either direction (`HostList::twin_in`, `twin_out`),
+    /// always leaves the two holding the same there (or finds them already
+    /// the same, `HostList`'s own proof): the twin of a depth texture of
+    /// one plane, for any range (copied directly, `CopyResource` or by
+    /// subresource); the stencil plane's twin of a texture with a stencil
+    /// plane, for the whole texture only (copied through [`Twin::through`],
+    /// where a range may not be copied at all). Only these copies prove a
+    /// pair in sync for the list's twin ledger (`crate::barriers`), which
+    /// leaves out a copy into the twin that would copy what it holds.
+    ///
+    /// The copy into a stencil plane's twin copies the stencil plane alone
+    /// (the depth plane's twin is never given the plane, `record_twin_copy`'s
+    /// shortcut), so the stencil plane is all such a proof needs to cover.
+    pub(crate) fn copies_keep_pair(&self, sub: [u32; 6]) -> bool {
+        copies_keep_pair(self.through.is_some(), sub)
+    }
+}
+
+/// [`Twin::copies_keep_pair`] of a twin copied through a buffer (`through`)
+/// or not.
+fn copies_keep_pair(through: bool, sub: [u32; 6]) -> bool {
+    !through || sub == crate::barriers::WHOLE
+}
+
+/// Whether a dispatch of a pipeline that stores `stores`
+/// (`crate::pipeline::replaced::Stores`, from its store provenance or a
+/// replacement's [`crate::pipeline::replaced::classify_replacement`]) keeps
+/// every depth texture and its twins as they were, so a list's proof that
+/// a pair is in sync survives it (`HostList::note_gpu_commands`): with
+/// `LARP_STORE_PROVENANCE` on, one that stores to no image (buffers only,
+/// or nothing) cannot write a twin, and a dispatch writes no depth
+/// texture. A draw can (its depth target), so this is a dispatch's only.
+/// Off: false, and the caller's own rule stands.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn dispatch_keeps_twins(stores: crate::pipeline::replaced::Stores) -> bool {
+    crate::perf_flags::store_provenance() && !stores.writes_images()
+}
+
+/// Copies into twins the in-list twin ledger left out since the start
+/// (`crate::barriers`, `LARP_STORE_PROVENANCE`): the depth texture went
+/// only through layouts no one writes it in since the list last copied
+/// between it and its twin, and neither changed.
+pub(crate) static TWIN_COPIES_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Drop for Twin {
     fn drop(&mut self) {
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -4272,5 +4318,36 @@ mod placed_mip_tests {
                 (8, (height >> 3).max(1), 4)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod twin_ledger_tests {
+    use super::*;
+    use crate::pipeline::replaced::Stores;
+
+    #[test]
+    fn only_copies_that_always_run_prove_a_pair_in_sync() {
+        let whole = crate::barriers::WHOLE;
+        let mip = [1, 1, 0, 1, 0, 1];
+        let flat = [3, 0, 0, 0, 0, 0];
+        // One plane: any range is copied directly.
+        for sub in [whole, mip, flat] {
+            assert!(copies_keep_pair(false, sub));
+        }
+        // A stencil plane copied through a buffer: whole textures only (a
+        // range may not be copied at all, `LARP_PLANE_RANGES`).
+        assert!(copies_keep_pair(true, whole));
+        assert!(!copies_keep_pair(true, mip));
+        assert!(!copies_keep_pair(true, flat));
+    }
+
+    #[test]
+    fn only_dispatches_storing_no_image_keep_twins() {
+        let on = crate::perf_flags::store_provenance();
+        assert_eq!(dispatch_keeps_twins(Stores::ReadOnly), on);
+        assert_eq!(dispatch_keeps_twins(Stores::Buffer), on);
+        assert!(!dispatch_keeps_twins(Stores::Image));
+        assert!(!dispatch_keeps_twins(Stores::Mixed));
     }
 }
