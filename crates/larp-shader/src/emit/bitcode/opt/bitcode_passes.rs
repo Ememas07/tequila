@@ -506,6 +506,38 @@ impl Module {
         }
     }
 
+    /// A terminal xor with true can swap successors without changing any
+    /// predecessor identities. Only fold single-use inversions so the two
+    /// polarities never become live together at the terminator.
+    fn fold_branch_inversions(&mut self) -> bool {
+        let mut candidates = Vec::new();
+        for (b, block) in self.blocks.iter().enumerate() {
+            if let Some(Term::CondBr(v @ V::Inst(i), t, f)) = block.term
+                && block.body.last() == Some(&i)
+                && let Some(c) = self.bool_not(v)
+            {
+                candidates.push((b, i, Term::CondBr(c, f, t)));
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut uses = self.instruction_uses();
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(id)) = *md {
+                uses[id as usize] += 1;
+            }
+        }
+        let mut changed = false;
+        for (b, id, term) in candidates {
+            if uses[id as usize] == 1 {
+                self.blocks[b].term = Some(term);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Late retyping and widening expose copies after the main CSE walk.
     /// Only reuse earlier expressions in the same block. A trivial phi
     /// must name a single non-self value on every edge.
@@ -516,6 +548,7 @@ impl Module {
         let mut repl = vec![None; self.insts.len()];
         let kinds = self.heap_index_kinds();
         let mut local = FxHashMap::default();
+        let flipped = self.fold_branch_inversions();
         for b in self.dominator_tree().order {
             local.clear();
             for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
@@ -559,7 +592,7 @@ impl Module {
             }
         }
         if repl.iter().all(Option::is_none) {
-            return false;
+            return flipped;
         }
         for blk in &mut self.blocks {
             blk.body.retain(|&i| repl[i as usize].is_none());
@@ -1513,6 +1546,34 @@ mod tests {
             };
             assert_eq!(t, if named { inner } else { y });
             assert!(m.ssa_check().is_ok());
+        }
+    }
+
+    #[test]
+    fn flip_terminal_not_preserves_edge_values_and_other_users() {
+        let _on = on();
+        for shared in [false, true] {
+            let mut m = Module::default();
+            let [entry, yes, no] = std::array::from_fn(|_| m.new_block());
+            let ty = m.int(1);
+            let ptr = m.global("flag", ty, 3);
+            let c = m.load(entry, ptr);
+            let one = m.bool(true);
+            let inv = m.bin(entry, Bin::Xor, one, c);
+            m.terminate(entry, Term::CondBr(inv, yes, no));
+            if shared {
+                m.store(yes, ptr, inv);
+            }
+            m.terminate(yes, Term::Ret);
+            m.terminate(no, Term::Ret);
+            assert_eq!(m.fold_exact_copies(), !shared);
+            m.drop_dead();
+            let expected = if shared { (inv, yes, no) } else { (c, no, yes) };
+            assert!(matches!(m.blocks[entry].term, Some(Term::CondBr(v, t, f))
+                if (v, t, f) == expected));
+            assert_eq!(m.blocks[entry].body.contains(&inst(inv)), shared);
+            assert!(!m.fold_exact_copies());
+            assert_eq!(m.ssa_check(), Ok(()));
         }
     }
 

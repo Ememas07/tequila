@@ -467,11 +467,32 @@ impl Module {
     // the sum if it cannot overflow. Likewise only peel an inactive UMin.
     fn raw_unbounded(&self, v: V, facts: &[Facts]) -> V {
         let max = |x| self.raw_facts(facts, x).max;
-        if let Some((a, b)) = self.raw_binary(v, 40)
-            && let Some((inner, limit)) = self.raw_const_side(a, b)
-            && max(inner) <= limit
+        if let Some((a, b)) = self.raw_binary(v, 40) {
+            for (inner, limit) in [(a, b), (b, a)] {
+                // Bindless views also use min(offset, RAW_LIMIT - bias)
+                // before adding the bias. Require a lower bound on that
+                // particular clamp, even for the last dword of the run.
+                let floor = match self.raw_op(limit) {
+                    Some(&Op::Bin(Bin::Sub, top, bias)) => {
+                        self.raw_k(top).and_then(|k| k.checked_sub(max(bias)))
+                    }
+                    _ => self.raw_k(limit),
+                };
+                if floor.is_some_and(|k| max(inner) <= k) {
+                    return inner;
+                }
+            }
+        }
+        // v0.6.3 match_shifted: the pre-UMax form of the carry guard.
+        // The comparison is false only under the same no-wrap proof.
+        if let Some(&Op::Select(cond, off, sum)) = self.raw_op(v)
+            && let Some(&Op::Cmp(pred::IULT, lhs, bias)) = self.raw_op(cond)
+            && lhs == sum
+            && let Some(&Op::Bin(Bin::Add, x, y)) = self.raw_op(sum)
+            && ((x == off && y == bias) || (x == bias && y == off))
+            && max(x).checked_add(max(y)).is_some()
         {
-            return inner;
+            return sum;
         }
         if let Some((a, b)) = self.raw_binary(v, 39) {
             for (sum, off) in [(a, b), (b, a)] {
@@ -733,8 +754,24 @@ impl Module {
             return 0;
         }
         let trial = WidenTrial::new(self);
+        // One hot block should not veto unrelated Load2/Load4 runs.
+        // Retry once, only for straight-line runs with unchanged CFG IDs.
+        if guarded.is_empty() && runs.iter().any(|r| r.0 != runs[0].0) {
+            self.apply_raw_runs(&runs);
+            let mut rejected = vec![false; self.blocks.len()];
+            if trial.finish_reporting(self, |b| rejected[b] = true) {
+                return count;
+            }
+            runs.retain(|r| !rejected[r.0]);
+            if runs.is_empty() || runs.len() == count {
+                return 0;
+            }
+            let trial = WidenTrial::new(self);
+            self.apply_raw_runs(&runs);
+            return if trial.finish(self) { runs.len() } else { 0 };
+        }
         if !runs.is_empty() {
-            self.apply_raw_runs(runs);
+            self.apply_raw_runs(&runs);
         }
         for (b, first, members) in guarded {
             let start = self.blocks[b]
@@ -747,10 +784,10 @@ impl Module {
         if trial.finish(self) { count } else { 0 }
     }
 
-    fn apply_raw_runs(&mut self, runs: Vec<(usize, Base, Load, Vec<Load>)>) {
+    fn apply_raw_runs(&mut self, runs: &[(usize, Base, Load, Vec<Load>)]) {
         let mut lanes = vec![None; self.insts.len()];
         let mut before = BTreeMap::new();
-        for (b, base, anchor, run) in runs {
+        for &(b, base, anchor, ref run) in runs {
             let mask = self.i8((1 << run.len()) - 1);
             let diff = anchor.delta - run[0].delta;
             let mut addr = self.raw_scalar(anchor.id).unwrap().2;
@@ -1117,6 +1154,65 @@ mod tests {
                 }
             }
             assert_eq!(s.m.vectorize_raw_loads(), case >= 4, "case {case}");
+        }
+    }
+
+    #[test]
+    fn dynamic_view_clamp_must_be_inactive_for_every_lane() {
+        for (width, top, bounded, expected) in [
+            (2, 16, true, &[3][..]),
+            (4, 24, true, &[15]),
+            (2, 12, true, &[1, 1]),
+            // The first three dwords fit. Only the fourth may saturate.
+            (4, 20, true, &[7, 1]),
+            (2, 8, true, &[1, 1]),
+            (2, RAW_LIMIT, false, &[1, 1]),
+        ] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_MEMORY);
+            let x = thread(&mut s);
+            let mask = s.m.i32(12);
+            let bias = if bounded { s.m.bin(b, Bin::And, x, mask) } else { x };
+            let limit = s.m.i32(top);
+            let clamp = s.m.bin(b, Bin::Sub, limit, bias);
+            for lane in 0..width {
+                let at = s.m.i32(lane * 4);
+                let args = if lane == 0 { [clamp, at] } else { [at, clamp] };
+                let clamped = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &args);
+                let addr = s.m.bin(b, Bin::Add, clamped, bias);
+                scalar(&mut s, h, addr);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.vectorize_raw_loads();
+            let masks: Vec<_> = loads(&s.m).into_iter().map(|(mask, _)| mask).collect();
+            assert_eq!(masks, expected, "width={width} top={top}");
+            assert_eq!(s.m.ssa_check(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn carry_select_requires_matching_sum_and_no_wrap() {
+        for (bounded, reversed, merge) in [(true, false, true), (false, false, false), (true, true, false)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_MEMORY);
+            let x = thread(&mut s);
+            let mask = s.m.i32(12);
+            let bias = if bounded { s.m.bin(b, Bin::And, x, mask) } else { x };
+            scalar(&mut s, h, bias);
+            let off = s.m.i32(4);
+            let sum = s.m.bin(b, Bin::Add, bias, off);
+            let carry = s.m.cmp(b, pred::IULT, sum, bias);
+            let addr = if reversed {
+                s.m.select(b, carry, sum, off)
+            } else {
+                s.m.select(b, carry, off, sum)
+            };
+            scalar(&mut s, h, addr);
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.m.vectorize_raw_loads(), merge);
+            assert_eq!(s.m.ssa_check(), Ok(()));
         }
     }
 
@@ -1494,6 +1590,33 @@ mod tests {
         s.m.store(b, ptr, total);
         s.m.terminate(b, Term::Ret);
         s.m
+    }
+
+    #[test]
+    fn a_hot_block_does_not_veto_an_independent_cold_run() {
+        let mut m = overlapping_run(38);
+        let b = m.new_block();
+        m.blocks[0].term = Some(Term::Br(b));
+        // Reuse the first scalar read's view and overload, with both
+        // components demanded at once in the successor.
+        let id = m.blocks[0].body.iter().copied().find(|&i| m.raw_scalar(i).is_some()).unwrap();
+        let Op::Call(f, mut args) = m.insts[id as usize].op.clone() else { unreachable!() };
+        let a = m.call(b, V::Func(f), args.clone());
+        let x = m.extract(b, a, 0);
+        args[2] = m.i32(4);
+        let z = m.call(b, V::Func(f), args);
+        let y = m.extract(b, z, 0);
+        let sum = m.bin(b, Bin::Add, x, y);
+        let ty = m.float();
+        let out = m.private_global("sum", ty);
+        m.store(b, out, sum);
+        m.terminate(b, Term::Ret);
+        let before = super::super::opt::pressure::widening_peaks(&m).unwrap();
+        assert!(m.vectorize_raw_loads());
+        assert_eq!(loads(&m), [(1, 4), (1, 4), (1, 4), (3, 4)]);
+        let after = super::super::opt::pressure::widening_peaks(&m).unwrap();
+        assert!(after.iter().zip(before).all(|(&new, old)| new <= old));
+        assert_eq!(m.ssa_check(), Ok(()));
     }
 
     #[test]

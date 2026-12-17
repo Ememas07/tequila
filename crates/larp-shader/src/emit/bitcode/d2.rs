@@ -212,14 +212,17 @@ fn const_uniform(m: &Module, c: u32, depth: u32) -> bool {
 }
 
 /// The mode of a `dx.op.barrier` with a constant mode of the four DXIL bits.
-fn barrier_mode(m: &Module, i: u32) -> Option<u32> {
+pub(super) fn barrier_mode(m: &Module, i: u32) -> Option<u32> {
     let Op::Call(f, args) = &m.insts.get(i as usize)?.op else {
         return None;
     };
     if m.funcs.get(*f as usize)?.name != "dx.op.barrier" || args.len() != 2 {
         return None;
     }
-    let (_, mode) = m.int_k(args[1])?;
+    if m.int_k(args[0]) != Some((32, 80)) {
+        return None;
+    }
+    let (32, mode) = m.int_k(args[1])? else { return None };
     (mode != 0 && mode & !u64::from(BARRIER_ALL) == 0).then_some(mode as u32)
 }
 
@@ -442,6 +445,15 @@ fn inst_mem_effect(m: &Module, i: u32, effects: &[Effect]) -> InstMemEffect {
         _ => {}
     }
     e
+}
+
+/// The earlier, stage-independent cleanup must preserve the same UAV
+/// read/atomic hazards as D2. It has no group uniformity information.
+pub(super) fn needs_uav_fence(m: &Module, effects: &[Effect]) -> bool {
+    m.blocks.iter().flat_map(|b| &b.body).any(|&id| {
+        let e = inst_mem_effect(m, id, effects);
+        e.uav_read || e.atomic || e.rov
+    })
 }
 
 #[derive(Default, Debug)]
@@ -1044,16 +1056,20 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
     }
 
     // Step 2: barriers with only pure arithmetic between them merge into
-    // the first.
+    // the first. As in v0.6.3 D2-5, a memory-only fence can also pass
+    // operations that touch neither fenced class. Never move a sync that way.
     for &b in &cfg.order {
         let body = m.blocks[b].body.clone();
         let mut prev: Option<(u32, u32)> = None;
+        let mut dirty = 0;
         for i in body {
             if removed[i as usize] {
                 continue;
             }
             if let Some(mode) = barrier_mode(m, i) {
-                if let Some((prev_i, prev_mode)) = prev {
+                if let Some((prev_i, prev_mode)) = prev
+                    && (prev_mode | mode) & dirty == 0
+                {
                     let combined = prev_mode | mode;
                     if combined != prev_mode {
                         set_barrier_mode(m, prev_i, combined);
@@ -1063,6 +1079,7 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
                     changed = true;
                 } else {
                     prev = Some((i, mode));
+                    dirty = 0;
                 }
                 continue;
             }
@@ -1072,8 +1089,19 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
                 Op::Call(f, _) => effects.get(*f as usize) == Some(&Effect::Pure) && !is_barrier_call(m, *f),
                 _ => false,
             };
-            if !pure {
-                prev = None;
+            if !pure && prev.is_some() {
+                let e = inst_mem_effect(m, i, &effects);
+                if e.atomic || e.rov || e.other_write {
+                    prev = None;
+                } else {
+                    dirty |= BARRIER_SYNC;
+                    if e.lds_read || e.lds_write {
+                        dirty |= BARRIER_TGSM;
+                    }
+                    if e.uav_read || e.uav_write {
+                        dirty |= BARRIER_UAV;
+                    }
+                }
             }
         }
     }
@@ -2166,6 +2194,53 @@ mod tests {
         pass_barrier(&mut m, &ctx([64, 1, 1]));
         m.write();
         modes(&m)
+    }
+
+    #[test]
+    fn early_cleanup_preserves_uav_reads_and_never_creates_bare_sync() {
+        for mode in [BARRIER_SYNC | BARRIER_UAV_GLOBAL, BARRIER_TGSM | BARRIER_UAV_GLOBAL] {
+            let (mut m, b) = base_module();
+            let k = kit(&mut m, b);
+            let zero = m.i32(0);
+            k.barrier(&mut m, b, mode);
+            let value = k.load_uav(&mut m, b, zero);
+            k.store_out(&mut m, b, zero, value);
+            m.terminate(b, Term::Ret);
+            m.optimise(super::super::opt::DEAD);
+            assert_eq!(modes(&m), [mode]);
+        }
+        let (mut m, b) = base_module();
+        let k = kit(&mut m, b);
+        let mode = BARRIER_SYNC | BARRIER_UAV_GROUP;
+        k.barrier(&mut m, b, mode);
+        m.terminate(b, Term::Ret);
+        m.optimise(super::super::opt::DEAD);
+        assert_eq!(modes(&m), [mode]);
+    }
+
+    #[test]
+    fn memory_fences_merge_only_across_unrelated_accesses() {
+        for same_class in [false, true] {
+            let (mut m, b) = base_module();
+            let k = kit(&mut m, b);
+            let zero = m.i32(0);
+            let ptr = k.lds_at(&mut m, b, zero);
+            k.store_out(&mut m, b, zero, zero);
+            k.barrier(&mut m, b, BARRIER_UAV_GLOBAL);
+            if same_class {
+                k.load_uav(&mut m, b, zero);
+            } else {
+                m.store(b, ptr, zero);
+            }
+            k.barrier(&mut m, b, BARRIER_UAV_GROUP);
+            m.terminate(b, Term::Ret);
+            pass_barrier(&mut m, &ctx([64, 1, 1]));
+            if same_class {
+                assert_eq!(modes(&m), [BARRIER_UAV_GLOBAL, BARRIER_UAV_GROUP]);
+            } else {
+                assert_eq!(modes(&m), [BARRIER_UAV]);
+            }
+        }
     }
 
     #[test]
