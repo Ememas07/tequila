@@ -18,13 +18,12 @@
 // - Collapses 3x duplicated probe-grid reservoir loops (~900 IR insts) into a single unified 6-pass loop
 //   with loop-invariant grid/depth/shift terms hoisted outside.
 // - Collapses 3x duplicated 27-FMad L2 SH evaluators (~600 IR insts) into a single unified [loop] evaluator.
-// - Batches translucent RGB9E5 reads and skips empty slots and zero transTint.
+// - Skips empty translucent RGB9E5 slots and zero transTint.
 // - Collapses 2x duplicated octahedral specular probe atlas samplers into one [loop] sharing the probe
 //   tangent basis, tile coordinates, and atlas metadata.
 // - Coalesces tab1/tab0 descriptor table loads and buffer loads (camBuf, giBuf, envBuf, cbMain, probeBuf).
 //
-// Keep NDC and the G-buffer normal. Reload just the nine ray coefficients
-// after the metadata store. Defer translation, environment and specular AO until use.
+// Reuse the view ray and camera coefficients. Defer translation, environment and specular AO until use.
 // The layer loop loads one record per iteration. Fallback neighbors are computed on demand.
 // Decode SH in coefficient order, with the last two loads close to their first use.
 //
@@ -341,7 +340,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     // Load GI grid dimensions.
     const uint giBias = srv_bias(1u);
-    uint3  gridMeta = giBuf.Load3(giBias + 1796u); // gridW, gridH, cellSize
+    const uint probeBase = tsrv_bias(0u);
+    uint3  gridMeta = WaveReadLaneFirst(giBuf.Load3(giBias + 1796u)); // gridW, gridH, cellSize
     const uint  gridW = gridMeta.x;
     const uint  gridH = gridMeta.y;
     const float cellSizeF = (float)gridMeta.z;
@@ -365,8 +365,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 gridPos  = mad(jitAtten, jitterDir, fullPixF / cellSizeF);
 
     // 4. Unified 6-pass probe-grid reservoir sampling (2x2 footprint + 2 fallback neighbors).
-    const uint probeBase = tsrv_bias(0u);
-
     int4   topIdx    = int4(-1, -1, -1, -1);
     float4 topWeight = 0.0f;
     int    bestFallbackIdx   = -1;
@@ -408,7 +406,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             uint2 bounded = uint2(clamp(cell, 0, int2(maxGridX, maxGridY)));
             uint probeIdx = bounded.y * gridW + bounded.x;
             [loop]
-            for (int layer = 0; ; ++layer, probeIdx += gridStride)
+            for (int remaining = layerCap; ; --remaining, probeIdx += gridStride)
             {
                 uint3 pRaw = probeBuf.Load3(raw_off(probeBase, probeIdx * 12u));
                 float pZ = asfloat(pRaw.y);
@@ -418,7 +416,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
 
                 uint pWord0 = pRaw.x;
-                bool lastLayer = ((pWord0 & 0x80000000u) == 0u) | (layer + 1 >= layerCap);
+                bool lastLayer = ((pWord0 & 0x80000000u) == 0u) | (remaining == 1);
                 float ndot = max(0.0f, dot(decode_norm8x3(pRaw.z), N));
                 float absDz = abs(pZ - linearZ);
                 float fbScore = max(0.5f, ndot) / (absDz + 1.0f);
@@ -428,37 +426,42 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     bestFallbackIdx   = (int)probeIdx;
                 }
 
-                // Keep the depth factor last. Hoisting it before the spatial
-                // term changes DXC's multiplication order and the diffuse result.
-                float2 pUV = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam.cam68.zw;
-                float2 dGrid = mad(gridSizeF, pUV, -gridPos);
-                float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
-                float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
-                float3 pPos = reconstruct_ray(pNdc, cam.cam8.zw, cam.cam24, cam.cam40) * pZ;
-                float pPlaneD = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
-                float wPlane = exp2(-500000.0f * (pPlaneD * pPlaneD));
-                float wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
-                if (w > 0.0f)
+                // Backfaces and relative depths >= 1 can still win fallback
+                // but never have positive weight. Keep the per-lane test and
+                // the depth mad last below to preserve DXC's multiply order.
+                [branch]
+                if (WaveActiveAnyTrue((ndot > 0.0f) & (absDz * invSafeZ < 1.0f)))
                 {
-                    risWeightSum += w;
-                    float u = hash24_to_unit(probeIdx + bnZBits);
-                    if (u < (w / risWeightSum))
+                    float2 pUV = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam.cam68.zw;
+                    float2 dGrid = mad(gridSizeF, pUV, -gridPos);
+                    float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
+                    float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
+                    float3 pPos = reconstruct_ray(pNdc, cam.cam8.zw, cam.cam24, cam.cam40) * pZ;
+                    float pPlaneD = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
+                    float wPlane = exp2(-500000.0f * (pPlaneD * pPlaneD));
+                    float wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
+                    float w = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                    if (w > 0.0f)
                     {
-                        risIdx = (int)probeIdx;
-                    }
+                        risWeightSum += w;
+                        float u = hash24_to_unit(probeIdx + bnZBits);
+                        if (u < (w / risWeightSum))
+                        {
+                            risIdx = (int)probeIdx;
+                        }
 
-                    // Only choose a slot when the key beats the minimum.
-                    // Weights are nonnegative. Ties go to the first slot.
-                    float key = exp2(log2(u) / w);
-                    float minW = min(min(topWeight.x, topWeight.y), min(topWeight.z, topWeight.w));
-                    if (key > minW)
-                    {
-                        uint minSlot = select(topWeight.x == minW, 0u,
-                                       select(topWeight.y == minW, 1u,
-                                       select(topWeight.z == minW, 2u, 3u)));
-                        topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
-                        topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        // Only choose a slot when the key beats the minimum.
+                        float key = exp2(log2(u) / w);
+                        float minW = min(min(topWeight.x, topWeight.y), min(topWeight.z, topWeight.w));
+                        if (key > minW)
+                        {
+                            // Compare pairs in slot order so equal minima still choose the first.
+                            bool left = min(topWeight.x, topWeight.y) == minW;
+                            bool4 take = bool4(topWeight.x == minW, left & (topWeight.x != minW),
+                                               !left & (topWeight.z == minW), !left & (topWeight.z != minW));
+                            topIdx    = select(take, (int)probeIdx, topIdx);
+                            topWeight = select(take, w, topWeight);
+                        }
                     }
                 }
 
@@ -477,9 +480,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     // 5. Compact material/SSS translucency decode (verified bit-exact across all 32 matIds), after the
     //    walk so its results do not ride it. Only what the cone needs is built here (hasTrans, sssThick,
-    //    and for matId 19 which of the 2 profile slots applies); the tint is built after the SH loop.
+    //    and for matId 19 which of the 2 profile slots applies). Consume the original slots before SH.
     // bit 0: hasTrans, bit 1: isSub3 (hasTrans & class 3), bit 2: matId 19, bit 3: profile slot +1504
-    // (else +1508). The profile index is a wave-uniform word at one of two offsets, read where used.
+    // (else +1508). Resolve the profile pair only on the material 19 path.
     uint  gbufMatY  = asuint(gbufMatTex.Load(int3(fullPix, 0)).y);
     bool  isFoliage = ((gbufMatY >> 3u) & 1u) != 0u;
 
@@ -579,6 +582,75 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     RWTexture2D<float4> outMetaTex = uavTab1_352;
     outMetaTex[pix] = float4(asfloat(metaWord), 0.0f, 0.0f, 0.0f);
 
+    const uint envBias = srv_bias(2u);
+
+    // Resolve back-lighting before building the SH basis so the original
+    // eight reservoir values do not have to survive the SH loop.
+    float3 transTint = 0.0f;
+    [branch]
+    if (hasTrans)
+    {
+        if ((transBits & 4u) != 0u)
+        {
+            // Both slots fit in the 1792-byte view even at the maximum
+            // 12-byte bias. The pair is uniform, the choice is per pixel.
+            uint2 profiles = envBuf.Load2(envBias + 1504u);
+            uint profIdx = select((transBits & 8u) != 0u, profiles.x, profiles.y);
+            uint sssBase = tsrv_bias(2u);
+            uint profOff = profIdx * 48u;
+            float3 sssRGB = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 16u))) * 0.00100000005f;
+            if (any(sssRGB > 0.0f))
+            {
+                float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
+                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
+                float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
+                transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
+            }
+        }
+        else
+        {
+            float s = 0.200000003f * sssThick;
+            if (s > 0.0f)
+            {
+                float a = saturate(sssThick + sssThick);
+                float e = exp2(mad(a * a, 0.0913706869f, -0.0961796716f) / max(9.99999975e-05f, s));
+                float v = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
+                transTint = v.xxx;
+            }
+        }
+    }
+
+    float3 transLight = 0.0f;
+    bool addTrans = hasTrans & any(transTint > 0.0f);
+    [branch]
+    if (addTrans)
+    {
+        // Use the first empty slot as a terminator. Fetch the selected
+        // probe only for an empty prefix. A positive weight with a
+        // clamped index still contributes here, unlike the SH path.
+        float3 transAcc = 0.0f;
+        float transWSum = 0.0f;
+        int4 transIds = topIdx;
+        float4 transWeights = topWeight;
+        [loop]
+        do
+        {
+            uint idx = asuint(transWeights.x == 0.0f ? selectedProbe : transIds.x);
+            float3 rgb = unpack_rgb9e5(asuint(transProbeBuf[min(idx, BUF_MAX_INDEX)].x));
+            if (transWeights.x == 0.0f)
+            {
+                transAcc = rgb;
+                break;
+            }
+            transAcc = mad(rgb, transWeights.x, transAcc);
+            transWSum += transWeights.x;
+            transIds = int4(transIds.yzw, -1);
+            transWeights = float4(transWeights.yzw, 0.0f);
+        } while (transWeights.x > 0.0f);
+        float3 transIrr = transWSum > 0.0f ? transAcc / transWSum : transAcc;
+        transLight = transIrr * transTint;
+    }
+
     float c2 = coneCos * coneCos;
     float oneMinusC2 = 1.0f - c2;
     float z1 = 0.488602519f * mad(-c2, coneCos, 1.0f);
@@ -630,7 +702,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         weights = float4(weights.yzw, 0.0f);
     }
 
-    const uint envBias = srv_bias(2u);
     float2 expCur = asfloat(expBuf.Load2(srv_bias(3u)));
 
     float3 diffIrr;
@@ -645,80 +716,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         diffIrr = (shAcc * INV_PI) * expCur.x;
     }
 
-    // 9. Translucent back-lit RGB9E5 probe radiance (only when hasTrans && non-zero transTint). The
-    //    tint is built here from the decode's scalars (same arithmetic as the decode had).
-    float3 transTint = 0.0f;
-    [branch]
-    if (hasTrans)
+    // 9. Apply back-lighting in the original exposure and accumulation order.
+    if (addTrans)
     {
-        if ((transBits & 4u) != 0u)
-        {
-            uint profIdx = envBuf.Load(envBias + select((transBits & 8u) != 0u, 1504u, 1508u));
-            uint sssBase = tsrv_bias(2u);
-            uint profOff = profIdx * 48u;
-            float3 sssRGB = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 16u))) * 0.00100000005f;
-            if (any(sssRGB > 0.0f))
-            {
-                float3 p36 = asfloat(sssBuf.Load3(raw_off(sssBase, profOff + 36u)));
-                float d = lerp(p36.y, p36.z, exp2(p36.x * log2(1.0f - sssThick)));
-                float3 e = exp2((-0.48089835f * d) / max(9.99999975e-05f, sssRGB));
-                transTint = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
-            }
-        }
-        else
-        {
-            float s = 0.200000003f * sssThick;
-            if (s > 0.0f)
-            {
-                float a = saturate(sssThick + sssThick);
-                float e = exp2(mad(a * a, 0.0913706869f, -0.0961796716f) / max(9.99999975e-05f, s));
-                float v = (0.25f * e * mad(e, e, 3.0f)) * THREE_BY_PI;
-                transTint = v.xxx;
-            }
-        }
+        diffIrr = mad(transLight, expCur.x, diffIrr);
     }
 
-    [branch]
-    if (hasTrans & any(transTint > 0.0f))
-    {
-        // The same dense prefix applies here, but this path accepts
-        // every positive weight, including a clamped buffer index.
-        float3 transIrr;
-        [branch]
-        if (topWeight.x == 0.0f)
-        {
-            transIrr = unpack_rgb9e5(asuint(transProbeBuf[min(asuint(selectedProbe), BUF_MAX_INDEX)].x));
-        }
-        else
-        {
-            // Issue the four independent reads together. Empty slots clamp
-            // to BUF_MAX_INDEX as before and never enter the sum.
-            uint4 words = uint4(
-                asuint(transProbeBuf[min(asuint(topIdx.x), BUF_MAX_INDEX)].x),
-                asuint(transProbeBuf[min(asuint(topIdx.y), BUF_MAX_INDEX)].x),
-                asuint(transProbeBuf[min(asuint(topIdx.z), BUF_MAX_INDEX)].x),
-                asuint(transProbeBuf[min(asuint(topIdx.w), BUF_MAX_INDEX)].x));
-            float3 transAcc = 0.0f;
-            float transWSum = 0.0f;
-            [loop]
-            while (topWeight.x > 0.0f)
-            {
-                transAcc = mad(unpack_rgb9e5(words.x), topWeight.x, transAcc);
-                transWSum += topWeight.x;
-                words = uint4(words.yzw, 0u);
-                topWeight = float4(topWeight.yzw, 0.0f);
-            }
-            transIrr = transAcc / transWSum;
-        }
-        diffIrr = mad(transIrr * transTint, expCur.x, diffIrr);
-    }
-
-    // The nine ray coefficients are contiguous at +16. Depth parameters are dead.
-    float4 cam16 = asfloat(camBuf.Load4(camBias + 16u));
-    float4 cam32 = asfloat(camBuf.Load4(camBias + 32u));
-    float3 camZ = float3(cam32.zw, asfloat(camBuf.Load(camBias + 48u)));
-    float3 tailRay = reconstruct_ray(fullNdc, cam16.xy, float4(cam16.zw, cam32.xy), camZ);
-    float3 worldPos = tailRay * linearZ - asfloat(cbCam_d[12].xyz);
+    // Reuse the current ray for tint, reflection, and half-resolution depth.
+    float3 worldPos = posRel - asfloat(cbCam_d[12].xyz);
 
     // Heightfield tint (sampled here rather than carried; its waits overlap the sky step).
     float  hfMinZ = asfloat(envBuf.Load(envBias + 1744u));
@@ -818,7 +823,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     if (doSpec1 | doSpec2)
     {
-        float3 viewDir      = normalize(tailRay);
+        float3 viewDir      = normalize(rayDir);
         float2 invAtlasSize = asfloat(giBuf.Load2(giBias + 1812u));
         float  mipScale     = asfloat(cbMain_d[16].y); // +256 .y
         float3 pN           = decode_norm8x3(selProbeRaw.z);
@@ -833,17 +838,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float3 basisY  = float3(ab, mad(a, pN.y, -s), pN.y);
         float2 tileXY  = float2((float)((asuint(selectedProbe) << 3u) & 2040u), (float)((asuint(selectedProbe) >> 5u) & 134217720u));
 
+        // Run the first requested lobe together, even when the wave
+        // mixes primary-only and secondary-only pixels. Only dual-lobe
+        // pixels need another atlas lookup.
+        bool primary = doSpec1;
         [loop]
-        for (uint sp = 0u; sp < 2u; ++sp)
+        for (;;)
         {
-            if (select(sp == 0u, !doSpec1, !doSpec2))
-            {
-                continue;
-            }
-
             float3 surfN = N;
             float  rSq   = 0.0f;
-            if (sp != 0u)
+            if (!primary)
             {
                 float roughLin = (float)(((uint)(255.0f * normRough.w)) & 127u) * 0.00787401572f;
                 rSq = max(0.00100000005f, roughLin * roughLin);
@@ -892,7 +896,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
-            if (sp == 0u)
+            if (primary)
             {
                 float4 cbMain224 = asfloat(cbMain_d[14]);
                 float x     = min(10.0f, 0.0199999996f * linearZ);
@@ -911,18 +915,24 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 RWTexture2D<float4> outSpec2Tex = uavTab1_416;
                 outSpec2Tex[pix] = float4(finite_radiance(specRGB), 0.0f);
             }
+            if (!primary || !doSpec2)
+            {
+                break;
+            }
+            primary = false;
         }
     }
 
     // 12. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
     if (isEvenPix)
     {
-        float2 invSize = asfloat(camBuf.Load2(camBias + 76u));
+        float2 invSize = cam.cam68.zw;
+        float3 camZ = cam.cam40;
         float2 pNdc = float2(
             mad(invSize.x + invSize.x, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
             mad(-(invSize.y + invSize.y), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
         float pRayZ = mad(camZ.x, pNdc.x, mad(camZ.y, pNdc.y, camZ.z));
-        float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), tailRay.z * linearZ);
+        float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), posRel.z);
 
         float invRange = asfloat(cbTile_d[172].w); // +2752 .w
         // min(selectedProbe, BUF_MAX_INDEX) in select form, so the index is rebuilt here, not carried.
