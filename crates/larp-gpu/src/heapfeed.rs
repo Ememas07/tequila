@@ -967,8 +967,63 @@ impl FeedTimer {
     }
 }
 
+/// This thread's share of [`COUNTS`] not yet added to it
+/// (`LARP_HEAPFEED_FAST`), and the counts since it last was.
+struct LocalCounts {
+    counts: [std::cell::Cell<u64>; 2 * EVENTS + 6],
+    adds: std::cell::Cell<u32>,
+}
+
+thread_local! {
+    static LOCAL_COUNTS: LocalCounts = const {
+        LocalCounts {
+            counts: [const { std::cell::Cell::new(0) }; 2 * EVENTS + 6],
+            adds: std::cell::Cell::new(0),
+        }
+    };
+}
+
+/// Counts a thread keeps before it adds them to [`COUNTS`].
+const LOCAL_COUNT_FLUSH: u32 = 256;
+
+/// Adds `n` to [`COUNTS`]`[at]`. With `LARP_HEAPFEED_FAST` (default on,
+/// adapted from larp-more-better v0.6.3, GPL-3.0-or-later) into this
+/// thread's [`LOCAL_COUNTS`], added to the shared line every
+/// [`LOCAL_COUNT_FLUSH`] counts and at the frame line: the subrender
+/// workers no longer bounce one cache line of counters between them at each
+/// lock hold timed or range refused.
 fn count(at: usize, n: u64) {
-    COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    if !crate::perf_flags::heapfeed_fast() {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+        return;
+    }
+    // A thread being torn down counts straight into the shared line.
+    if LOCAL_COUNTS
+        .try_with(|local| {
+            let c = &local.counts[at];
+            c.set(c.get().wrapping_add(n));
+            let adds = local.adds.get() + 1;
+            if adds >= LOCAL_COUNT_FLUSH {
+                flush_local_counts(local);
+            } else {
+                local.adds.set(adds);
+            }
+        })
+        .is_err()
+    {
+        COUNTS[at].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Adds this thread's [`LocalCounts`] to [`COUNTS`].
+fn flush_local_counts(local: &LocalCounts) {
+    local.adds.set(0);
+    for (total, mine) in COUNTS.iter().zip(&local.counts) {
+        let v = mine.replace(0);
+        if v != 0 {
+            total.fetch_add(v, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Upload buffers made for the feed since the start: arenas, buffers of
@@ -1393,6 +1448,25 @@ fn merge_if_next<T>(queue: &mut [T], seq: u64, seq_of: impl Fn(&T) -> u64, merge
 // ---------------------------------------------------------------------------
 const SHARDS_MADE: usize = 8;
 
+/// Shards made with `LARP_HEAPFEED_SHARD_INFLIGHT` (default on, adapted
+/// from larp-more-better v0.6.3, GPL-3.0-or-later): each with its own
+/// cache-line-padded writers-in-flight counter ([`SHARD_WRITING`]), so the
+/// title's 5–8 subrender workers plus the layer's own announcing threads
+/// (heap ahead, texture events, the submission thread) each get a shard and
+/// counter of their own instead of two threads sharing one line (round
+/// robin over 8 put the 9th announcing thread on the 1st's).
+const SHARDS_WIDE: usize = 16;
+
+/// How many shards the feed makes: [`SHARDS_WIDE`], or [`SHARDS_MADE`] with
+/// `LARP_HEAPFEED_SHARD_INFLIGHT=0`.
+fn shards_made() -> usize {
+    shard_count(crate::perf_flags::heapfeed_shard_inflight())
+}
+
+fn shard_count(wide: bool) -> usize {
+    if wide { SHARDS_WIDE } else { SHARDS_MADE }.min(MAX_SHARDS)
+}
+
 struct Shard {
     staging: Staging,
     queued: Vec<Queued>,
@@ -1807,7 +1881,7 @@ static CARDS_OWN_ANY: AtomicBool = AtomicBool::new(false);
 fn shards() -> &'static [Mutex<Shard>] {
     static SHARDS: OnceLock<Box<[Mutex<Shard>]>> = OnceLock::new();
     SHARDS.get_or_init(|| {
-        let n = SHARDS_MADE.min(MAX_SHARDS);
+        let n = shards_made();
         tracing::info!(shards = n, "the fed graphics heap: announcements through shards of their own");
         (0..n)
             .map(|_| {
@@ -2235,7 +2309,7 @@ fn writers_done(writers: BatchWriters) {
 }
 
 fn wait_all_writers(generation: usize) -> Option<std::time::Instant> {
-    let active_shards = &SHARD_WRITING[..SHARDS_MADE.min(MAX_SHARDS)];
+    let active_shards = &SHARD_WRITING[..shards_made()];
     let mut spins = 0u32;
     let busy = || {
         WRITING[generation].load(Ordering::Acquire) != 0
@@ -3667,6 +3741,7 @@ pub(crate) fn report(frames: f64) {
 pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     fastcopy::line(frames);
+    let _ = LOCAL_COUNTS.try_with(flush_local_counts);
     let mut c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     for shard in shards() {
         let mut s = shard.lock().unwrap_or_else(|e| e.into_inner());
@@ -4055,6 +4130,68 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     CHUNKS.set(chunks);
     SPARE.set(queued);
+}
+
+#[cfg(test)]
+mod shard_inflight_tests {
+    use super::*;
+
+    #[test]
+    fn sixteen_padded_in_flight_shards_by_default_eight_without() {
+        assert_eq!(shard_count(true), 16);
+        assert_eq!(shard_count(false), 8);
+        assert!(shard_count(true) <= MAX_SHARDS && SHARD_WRITING.len() >= shard_count(true));
+        // One shard's counters never share a cache line with another's.
+        assert!(std::mem::align_of::<ShardWriting>() >= 64);
+        assert!(std::mem::size_of::<ShardWriting>() >= 64);
+        let a = std::ptr::from_ref(&SHARD_WRITING[0]) as usize;
+        let b = std::ptr::from_ref(&SHARD_WRITING[1]) as usize;
+        assert!(b - a >= 64);
+        // The batch mask has a bit for every shard.
+        assert!(shard_count(true) <= u32::BITS as usize);
+    }
+
+    #[test]
+    fn sixteen_threads_take_sixteen_distinct_shards() {
+        let counters: Vec<std::sync::atomic::AtomicUsize> =
+            (0..shard_count(true)).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        // The assignment rule of `my_shard`: round robin at first use.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..shard_count(true) {
+                s.spawn(|| {
+                    let mine = next.fetch_add(1, Ordering::Relaxed) % shard_count(true);
+                    counters[mine].fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+        assert!(counters.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+    }
+
+    #[test]
+    fn local_counts_reach_the_shared_line_when_flushed() {
+        let local = LocalCounts {
+            counts: [const { std::cell::Cell::new(0) }; 2 * EVENTS + 6],
+            adds: std::cell::Cell::new(17),
+        };
+        local.counts[FAULTED].set(3);
+        let before = COUNTS[FAULTED].load(Ordering::Relaxed);
+        flush_local_counts(&local);
+        assert!(COUNTS[FAULTED].load(Ordering::Relaxed) >= before + 3);
+        assert_eq!(local.counts[FAULTED].get(), 0);
+        assert_eq!(local.adds.get(), 0);
+        // A thread's counts are all in the shared line at its 256th.
+        std::thread::spawn(|| {
+            let before = COUNTS[DROPPED + 1].load(Ordering::Relaxed);
+            for _ in 0..LOCAL_COUNT_FLUSH {
+                count(DROPPED + 1, 1);
+            }
+            assert!(COUNTS[DROPPED + 1].load(Ordering::Relaxed) >= before + u64::from(LOCAL_COUNT_FLUSH));
+            LOCAL_COUNTS.with(|l| assert_eq!(l.counts[DROPPED + 1].get(), 0));
+        })
+        .join()
+        .unwrap();
+    }
 }
 
 #[cfg(test)]

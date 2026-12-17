@@ -581,6 +581,28 @@ impl CopyBatch {
         host.signal_copies();
     }
 
+    /// Puts what is recorded from here behind what the batch holds: separate
+    /// drains may write the same bytes. With `LARP_OPT_COPY_BATCH` (default
+    /// on; adapted from larp-more-better v0.6.3, GPL-3.0-or-later) and a
+    /// host that takes enhanced barriers on its copy queue
+    /// ([`copy_queue_barriers`]), a COPY_DEST to COPY_DEST global barrier in
+    /// the open list: one list and one `ExecuteCommandLists` for the
+    /// submission's drains instead of one per drain. Else the batch is sent
+    /// ([`CopyBatch::flush`]), as before.
+    fn phase(&mut self, host: &Host, number: u64) {
+        if crate::perf_flags::opt_copy_batch()
+            && copy_queue_barriers()
+            && let Some((_, list)) = &self.open
+            && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+        {
+            // SAFETY: the batch's open copy list, on its own lease.
+            unsafe { list7.Barrier(&[copy_phase_barrier_group(&COPY_PHASE_BARRIER)]) };
+            COPY_PHASES_JOINED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.flush(host, number);
+    }
+
     fn flush(&mut self, host: &Host, number: u64) {
         self.flush_with(|(lease, list), behind_tiles, counts| {
             // Include mappings made by both sparse and poolheap in one wait.
@@ -607,6 +629,50 @@ impl CopyBatch {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         });
+    }
+}
+
+/// The barrier between two drains of one copy batch ([`CopyBatch::phase`]):
+/// every copy before it has written before any copy after it writes.
+const COPY_PHASE_BARRIER: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COPY,
+    SyncAfter: D3D12_BARRIER_SYNC_COPY,
+    AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+    AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+};
+
+fn copy_phase_barrier_group(global: &D3D12_GLOBAL_BARRIER) -> D3D12_BARRIER_GROUP {
+    D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: global },
+    }
+}
+
+/// Since the start: drains of a copy batch joined behind a barrier in its
+/// open list instead of a list of their own ([`CopyBatch::phase`]).
+static COPY_PHASES_JOINED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the copy queue takes enhanced global barriers between drains
+/// (`LARP_COPY_ENHANCED_BARRIER`: `1` / `0` force; unset, every host but
+/// AMD's, whose SDMA queues hung on them, 0x887A0006, in larp-more-better).
+fn copy_queue_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = copy_barriers_for(
+            larp_shader::emit::host_is_amd(),
+            std::env::var("LARP_COPY_ENHANCED_BARRIER").ok().as_deref(),
+        );
+        tracing::info!(on, "copy queue: drains of one batch behind a barrier in one list (LARP_COPY_ENHANCED_BARRIER)");
+        on
+    })
+}
+
+fn copy_barriers_for(amd: bool, value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v) if ["1", "on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)) => true,
+        Some(v) if ["0", "off", "false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)) => false,
+        _ => !amd,
     }
 }
 
@@ -780,7 +846,8 @@ mod copy_span_tests {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] {
+    let joined = COPY_PHASES_JOINED.swap(0, Ordering::Relaxed);
+    if c.iter().all(|&v| v == 0) && waits == [0, 0] && joined == 0 {
         return;
     }
     let n = |v: u64| v as f64 / frames;
@@ -790,7 +857,8 @@ pub(crate) fn copy_line(frames: f64) {
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         signals, {:.1} drains joined behind a barrier (LARP_OPT_COPY_BATCH); host submissions put behind it \
+         {:.1}, of them {:.1} it had not reached",
         h.0,
         h.1,
         o.0,
@@ -801,6 +869,7 @@ pub(crate) fn copy_line(frames: f64) {
         w.1,
         n(c[COPY_LIST_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
+        n(joined),
         n(waits[0]),
         n(waits[1]),
     );
@@ -3852,6 +3921,107 @@ unsafe impl Send for PlanePass {}
 // SAFETY: as above.
 unsafe impl Sync for PlanePass {}
 
+/// The slots at the end of every host view heap's single slots that the
+/// depth-plane pass writes its views of twins into (`LARP_PLANE_MAIN_HEAP`,
+/// `crate::descriptor::host::HostHeap::new`): as many as the pass's own
+/// heap holds, used the same way, as a ring.
+pub(crate) const PLANE_RING_SLOTS: u32 = PLANE_VIEWS;
+
+/// `LARP_PLANE_MAIN_HEAP` (default on; `0` / `off` turns it off), adapted
+/// from larp-more-better v0.6.3 (GPL-3.0-or-later): the depth-plane pass
+/// ([`record_plane_pass`]) writes its view of the twin into a ring of
+/// [`PLANE_RING_SLOTS`] slots of the title's own view heap and binds that
+/// heap (with the title's sampler heap) instead of a heap of its own. The
+/// title's draws behind the pass find the heaps they bind already bound:
+/// two descriptor-heap changes less per pass, each of which may drain the
+/// card's pipeline. Off: the pass's own heap ([`PlanePass`]).
+pub(crate) struct PlaneRing {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+}
+
+// SAFETY: D3D12 descriptor heaps are free-threaded; the handles are plain
+// numbers and the ring's position an atomic.
+unsafe impl Send for PlaneRing {}
+// SAFETY: as above.
+unsafe impl Sync for PlaneRing {}
+
+impl PlaneRing {
+    /// The ring of [`PLANE_RING_SLOTS`] slots of `heap` from the CPU handle
+    /// `cpu` and GPU handle `gpu` on, `step` bytes apart.
+    pub(crate) fn new(heap: ID3D12DescriptorHeap, cpu: usize, gpu: u64, step: u32) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { heap, cpu, gpu, step, next: AtomicU32::new(0) })
+    }
+
+    /// The next slot of the ring: its CPU and GPU handles. A view must
+    /// last until its list has run; with a pass for each command that
+    /// writes a twin of a depth plane (a handful a frame) the ring is far
+    /// from coming round, as with the pass's own heap.
+    fn take(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE) {
+        let (cpu, gpu) = ring_handles(self.cpu, self.gpu, self.step, self.next.fetch_add(1, Ordering::Relaxed));
+        (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu })
+    }
+}
+
+/// The ring position `n` as a slot of a [`PlaneRing`].
+fn ring_slot(n: u32) -> u32 {
+    n % PLANE_RING_SLOTS
+}
+
+/// The CPU and GPU handles of ring position `n` of a [`PlaneRing`] starting
+/// at `cpu` and `gpu`, `step` bytes a slot.
+fn ring_handles(cpu: usize, gpu: u64, step: u32, n: u32) -> (usize, u64) {
+    let at = u64::from(ring_slot(n)) * u64::from(step);
+    (cpu + at as usize, gpu + at)
+}
+
+/// A host sampler heap, held so the depth-plane pass can bind it beside a
+/// [`PlaneRing`]'s view heap: the title's draws bind both.
+pub(crate) struct SamplerHeapHold(ID3D12DescriptorHeap);
+
+// SAFETY: as for [`PlaneRing`].
+unsafe impl Send for SamplerHeapHold {}
+// SAFETY: as above.
+unsafe impl Sync for SamplerHeapHold {}
+
+impl SamplerHeapHold {
+    pub(crate) fn new(heap: ID3D12DescriptorHeap) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(heap))
+    }
+}
+
+/// The view heap's ring and the sampler heap the title's host heaps made
+/// last (the title binds one of each for the run; host heaps are made at
+/// their first bind). Weak: a heap the title released is not kept.
+static MAIN_PLANE_HEAPS: Mutex<(std::sync::Weak<PlaneRing>, std::sync::Weak<SamplerHeapHold>)> =
+    Mutex::new((std::sync::Weak::new(), std::sync::Weak::new()));
+
+/// A host view heap was made with `ring` (`LARP_PLANE_MAIN_HEAP`).
+pub(crate) fn note_plane_ring(ring: &std::sync::Arc<PlaneRing>) {
+    MAIN_PLANE_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).0 = std::sync::Arc::downgrade(ring);
+}
+
+/// A host sampler heap was made (`LARP_PLANE_MAIN_HEAP`).
+pub(crate) fn note_sampler_heap(heap: &std::sync::Arc<SamplerHeapHold>) {
+    MAIN_PLANE_HEAPS.lock().unwrap_or_else(|e| e.into_inner()).1 = std::sync::Arc::downgrade(heap);
+}
+
+/// What the depth-plane pass binds under `LARP_PLANE_MAIN_HEAP`: the title's
+/// view heap's ring and its sampler heap, if they are alive.
+type PlaneHeaps = (std::sync::Arc<PlaneRing>, Option<std::sync::Arc<SamplerHeapHold>>);
+
+fn main_plane_heaps() -> Option<PlaneHeaps> {
+    let heaps = MAIN_PLANE_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    Some((heaps.0.upgrade()?, heaps.1.upgrade()))
+}
+
+/// Since the start: depth-plane passes drawn from the title's view heap
+/// (`LARP_PLANE_MAIN_HEAP`), and from the pass's own.
+static PLANE_PASS_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn plane_pass() -> Option<&'static PlanePass> {
     static PASS: OnceLock<Option<PlanePass>> = OnceLock::new();
     PASS.get_or_init(|| {
@@ -4022,12 +4192,15 @@ impl PlanePass {
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
+/// (`HostList::pass_state_left`). With `heaps` (`LARP_PLANE_MAIN_HEAP`,
+/// [`PlaneRing`]) its views are in the title's view heap, bound with the
+/// title's sampler heap; the caller keeps both for the list.
 fn record_plane_pass(
     range: [u32; 6],
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
+    heaps: Option<&PlaneHeaps>,
 ) -> bool {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
         return false;
@@ -4052,19 +4225,30 @@ fn record_plane_pass(
         return false;
     }
     // Hoist invariant heap/root/pipeline/topology setup outside the slice*mip loop.
-    // SAFETY: an open list and live pass objects (alive for the process).
+    // SAFETY: an open list and live pass objects (alive for the process),
+    // or the title's live heaps (held by the list, the caller's).
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        match heaps {
+            Some((ring, samplers)) => {
+                let samplers = samplers.as_ref().map(|s| s.0.clone());
+                if samplers.is_some() {
+                    list.SetDescriptorHeaps(&[Some(ring.heap.clone()), samplers]);
+                } else {
+                    list.SetDescriptorHeaps(&[Some(ring.heap.clone())]);
+                }
+            }
+            None => list.SetDescriptorHeaps(&[Some(pass.views.clone())]),
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
+    PLANE_PASS_HEAPS[usize::from(heaps.is_none())].fetch_add(1, Ordering::Relaxed);
     let mut last_dims: (u32, u32) = (0, 0);
     for slice in range[2]..range[2] + range[3] {
         for mip in range[0]..range[0] + range[1] {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -4093,11 +4277,15 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
-            };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
+            let (cpu, gpu) = match heaps {
+                Some((ring, _)) => ring.take(),
+                None => {
+                    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+                    (
+                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize },
+                        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) },
+                    )
+                }
             };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
@@ -6076,7 +6264,12 @@ struct Deferred {
     /// bindings can check these without scanning every refresh and fill.
     gpu_writes: Vec<(usize, usize)>,
     uploads: Vec<ID3D12Resource>,
-    /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
+    /// Upload buffers of the bucket sizes of [`UPLOAD_POOL`]
+    /// (`LARP_UPLOAD_POOL`): each with its mapping and bytes, given to the
+    /// pool when the list is reset (its last submission has run).
+    pool_uploads: Vec<(ID3D12Resource, usize, u64)>,
+    /// The bytes of `uploads` and `pool_uploads` (counted in [`ALIVE`]
+    /// while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
@@ -6094,6 +6287,12 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: FastSet<(usize, usize, usize)>,
+    /// Table constants filled into the list's scratch memory since its last
+    /// step that writes title memory (`LARP_CONSTANTS_ONCE`,
+    /// [`HostList::table_constants_once`]): `(title address, bytes)` to the
+    /// scratch buffer (its interface pointer, held by the list until its
+    /// reset) and offset the bytes are filled at.
+    table_constants: FastMap<(usize, usize), (usize, u64)>,
     /// Textures the list has used ([`HostList::first_use`]).
     textures: FastSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -6204,6 +6403,142 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    /// As [`Deferred::hold_upload`], for a buffer of a bucket of
+    /// [`UPLOAD_POOL`] mapped at `mapped`: given to the pool at the reset.
+    fn hold_pooled_upload(&mut self, buffer: ID3D12Resource, mapped: usize, cap: u64) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(cap, Ordering::Relaxed);
+        self.upload_bytes += cap;
+        self.pool_uploads.push((buffer, mapped, cap));
+    }
+}
+
+/// `LARP_UPLOAD_POOL` (default on, `crate::perf_flags::upload_pool`;
+/// adapted from larp-more-better v0.6.3's Loom C60, GPL-3.0-or-later): the
+/// lists' upload buffers ([`HostList::upload`]) of 64 KiB to 32 MiB, in
+/// power-of-two buckets, are kept when the list is reset (its submissions
+/// have run, so the card reads them no more) and taken by the next list
+/// that asks for that bucket, instead of one buffer made and released per
+/// copy (a run made 42,607 upload buffers, 77.9 GB, in five minutes).
+/// At most [`UPLOAD_POOL_PER_BUCKET`] a bucket and [`UPLOAD_POOL_CAP_BYTES`]
+/// in all are kept; one left in the pool [`UPLOAD_POOL_IDLE`] is let go.
+/// A buffer under 64 KiB takes a bucket of 64 KiB: a committed buffer takes
+/// that much of the card's address space anyway.
+const UPLOAD_POOL_MIN: u64 = 64 << 10;
+const UPLOAD_POOL_MAX: u64 = 32 << 20;
+const UPLOAD_POOL_BUCKETS: usize = 10;
+const UPLOAD_POOL_CAP_BYTES: u64 = 128 << 20;
+const UPLOAD_POOL_PER_BUCKET: usize = 16;
+const UPLOAD_POOL_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+const _: () = assert!(UPLOAD_POOL_MIN << (UPLOAD_POOL_BUCKETS - 1) == UPLOAD_POOL_MAX);
+
+/// A buffer in an [`UploadPool`]: its mapping, its bytes, and when it came
+/// in.
+struct PoolEntry<T> {
+    buffer: T,
+    mapped: usize,
+    cap: u64,
+    returned: std::time::Instant,
+}
+
+/// An upload buffer in [`UPLOAD_POOL`].
+struct PooledBuffer(ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded; the mapping kept beside it
+// lives as long as the buffer, and only the list that takes it writes it.
+unsafe impl Send for PooledBuffer {}
+
+/// Buffers kept by bucket ([`upload_bucket`]), oldest first in each.
+struct UploadPool<T> {
+    buckets: [Mutex<Vec<PoolEntry<T>>>; UPLOAD_POOL_BUCKETS],
+    /// The bytes of the buffers in the pool.
+    bytes: AtomicU64,
+    /// Since the start: buffers taken from the pool, made for a bucket
+    /// (none in the pool), given to it, and let go by it (idle or past its
+    /// bounds).
+    stats: [AtomicU64; 4],
+}
+
+impl<T> UploadPool<T> {
+    const fn new() -> Self {
+        Self {
+            buckets: [const { Mutex::new(Vec::new()) }; UPLOAD_POOL_BUCKETS],
+            bytes: AtomicU64::new(0),
+            stats: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+
+    /// The newest buffer of bucket `index`, if any; buffers left there past
+    /// [`UPLOAD_POOL_IDLE`] at `now` are let go on the way (dropped with the
+    /// bucket's lock let go).
+    fn take(&self, index: usize, now: std::time::Instant) -> Option<PoolEntry<T>> {
+        let (taken, idle) = {
+            let mut bucket = self.buckets[index].lock().unwrap_or_else(|e| e.into_inner());
+            let taken = bucket.pop();
+            let stale = bucket.partition_point(|e| now.saturating_duration_since(e.returned) > UPLOAD_POOL_IDLE);
+            (taken, bucket.drain(..stale).collect::<Vec<_>>())
+        };
+        let gone: u64 = idle.iter().chain(taken.iter()).map(|e| e.cap).sum();
+        self.bytes.fetch_sub(gone, Ordering::Relaxed);
+        if !idle.is_empty() {
+            self.stats[3].fetch_add(idle.len() as u64, Ordering::Relaxed);
+        }
+        drop(idle);
+        if taken.is_some() {
+            self.stats[0].fetch_add(1, Ordering::Relaxed);
+        }
+        taken
+    }
+
+    /// Gives `buffer` (bucket bytes `cap`, mapped at `mapped`) to the pool
+    /// unless the pool is full or it is no bucket's: then it comes back, for
+    /// the caller to drop.
+    fn give(&self, buffer: T, mapped: usize, cap: u64, now: std::time::Instant) -> Option<T> {
+        let Some((index, bucket_cap)) = upload_bucket(cap) else { return Some(buffer) };
+        if bucket_cap != cap || mapped == 0 {
+            return Some(buffer);
+        }
+        let mut bucket = self.buckets[index].lock().unwrap_or_else(|e| e.into_inner());
+        // (Buckets given to at once may pass the bound by a buffer each.)
+        if bucket.len() >= UPLOAD_POOL_PER_BUCKET || self.bytes.load(Ordering::Relaxed) + cap > UPLOAD_POOL_CAP_BYTES {
+            self.stats[3].fetch_add(1, Ordering::Relaxed);
+            return Some(buffer);
+        }
+        self.bytes.fetch_add(cap, Ordering::Relaxed);
+        bucket.push(PoolEntry { buffer, mapped, cap, returned: now });
+        self.stats[2].fetch_add(1, Ordering::Relaxed);
+        None
+    }
+}
+
+/// The lists' pooled upload buffers (`LARP_UPLOAD_POOL`).
+static UPLOAD_POOL: UploadPool<PooledBuffer> = UploadPool::new();
+
+/// The bucket of an [`UploadPool`] a buffer of `size` bytes takes, and the
+/// bucket's bytes; `None` for 0 bytes or more than 32 MiB.
+fn upload_bucket(size: u64) -> Option<(usize, u64)> {
+    if size == 0 || size > UPLOAD_POOL_MAX {
+        return None;
+    }
+    let cap = size.max(UPLOAD_POOL_MIN).next_power_of_two();
+    let index = (cap.trailing_zeros() - UPLOAD_POOL_MIN.trailing_zeros()) as usize;
+    (index < UPLOAD_POOL_BUCKETS).then_some((index, cap))
+}
+
+/// Gives a list's pooled uploads back at its reset ([`Deferred::clear`]).
+fn give_pool_uploads(uploads: &mut Vec<(ID3D12Resource, usize, u64)>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    // Those the pool refuses are released together, after its locks.
+    let refused: Vec<PooledBuffer> = uploads
+        .drain(..)
+        .filter_map(|(buffer, mapped, cap)| UPLOAD_POOL.give(PooledBuffer(buffer), mapped, cap, now))
+        .collect();
+    drop(refused);
 }
 
 impl Deferred {
@@ -6231,12 +6566,14 @@ impl Deferred {
             copies,
             gpu_writes,
             uploads,
+            pool_uploads,
             upload_bytes,
             kept,
             kept_ids,
             copies_held,
             held,
             refreshed,
+            table_constants,
             textures,
             writes,
             backs,
@@ -6256,17 +6593,20 @@ impl Deferred {
             ends_at_write,
             span_prep,
         } = self;
-        ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((uploads.len() + pool_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
         gpu_writes.reuse();
         uploads.reuse();
+        // Only after the list's last submission has run (`HostList::clear`).
+        give_pool_uploads(pool_uploads);
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
         refreshed.reuse();
+        table_constants.reuse();
         textures.reuse();
         writes.reuse();
         backs.reuse();
@@ -6348,7 +6688,7 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub((self.uploads.len() + self.pool_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -10056,10 +10396,11 @@ impl Host {
         // Separate owned drains can overwrite the same bytes, and a vendor
         // mapping-after-copy policy must see earlier tiled writes on the
         // copy queue before new alias-pool mappings go out.
-        if (!up.is_empty() && (batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)))
-            || (batch.needs_tiles_wait && self.tiles_after_copies())
-        {
+        if batch.needs_tiles_wait && self.tiles_after_copies() {
+            // The mappings below must find these copies sent.
             batch.flush(self, number);
+        } else if !up.is_empty() && (batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)) {
+            batch.phase(self, number);
         }
         crate::poolheap::send(self);
         if !up.is_empty() {
@@ -10195,7 +10536,7 @@ impl Host {
             // Separate drains can overwrite the same bytes. Preserve their
             // execution boundary and share the final signal.
             if batch.contains(CopyClass::Heap) {
-                batch.flush(self, number);
+                batch.phase(self, number);
             }
             batch.record(self, copies, false);
         });
@@ -15168,8 +15509,7 @@ impl HostList {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         if twin.through.is_some() {
-            static PARTIAL: OnceLock<bool> = OnceLock::new();
-            if sub != crate::barriers::WHOLE && !*PARTIAL.get_or_init(|| opt_flag("LARP_PLANE_RANGES")) {
+            if sub != crate::barriers::WHOLE && !plane_ranges() {
                 return false;
             }
             let Some(range) = plane_range(sub, depth.shape()) else { return false };
@@ -15252,10 +15592,47 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        // `LARP_TWIN_ASKED_GATE`: no unordered view of the twin was ever
+        // made, so no shader reads what the copy would give it.
+        if !twin_in_should_copy(crate::perf_flags::twin_asked_gate(), twin_asked(twin).0) {
+            TWIN_GATED[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.twin_copy(depth, twin, sub, true) {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
+    }
+
+    /// For [`HostList::twin_out`] when only the depth plane's twin was ever
+    /// asked for (`LARP_TWIN_ASKED_GATE`): what [`HostList::twin_copy`]
+    /// notes for the depth texture written, without the stencil plane's
+    /// copy. False where `twin_copy` would refuse the range or finds the
+    /// pair already proved equal (its plane pass is left out with it).
+    fn twin_plane_only(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> bool {
+        if twin.through.is_some() && sub != crate::barriers::WHOLE && !plane_ranges() {
+            return false;
+        }
+        if let Some(next) = TwinSync::for_twin(depth, twin, sub)
+            && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
+            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).covers(next)
+        {
+            TWIN_OPT_PROVED[1].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.note_twin_write(depth.texture.as_raw() as usize);
+        self.holds_twin(twin);
+        self.mark_dirty(DIRTY_NAMED);
+        self.named.lock().unwrap_or_else(|e| e.into_inner())
+            .entry(std::sync::Arc::as_ptr(depth) as usize)
+            .or_insert_with(|| Named::of(depth)).write = true;
+        crate::cardzones::own(self, "layer: depth textures and their twins");
+        true
     }
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
@@ -15277,11 +15654,32 @@ impl HostList {
     ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        // `LARP_TWIN_ASKED_GATE`: a twin no unordered view was ever made of
+        // holds nothing a shader wrote; neither its copy nor its plane's
+        // pass gives the depth texture anything.
+        let (run_colour, run_plane) =
+            twin_out_targets(crate::perf_flags::twin_asked_gate(), twin_asked(twin));
+        let run_plane = run_plane && twin.plane.is_some();
+        if !run_colour && !run_plane {
+            TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        let copied = run_colour;
+        if copied {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        } else {
+            TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
+            if !self.twin_plane_only(depth, twin, sub) {
+                return false;
+            }
+        }
+        if !run_plane {
+            return false;
+        }
         let Some(plane) = &twin.plane else { return false };
         let Some(range) = plane_range(sub, depth.shape()) else { return false };
         if range[4] != 0 { return false; }
@@ -15292,6 +15690,14 @@ impl HostList {
             });
             return false;
         }
+        let heaps = if crate::perf_flags::plane_main_heap() { main_plane_heaps() } else { None };
+        if let Some((ring, samplers)) = &heaps {
+            // Named by the pass's commands: held until the list is reset.
+            self.keep(&ring.heap);
+            if let Some(samplers) = samplers {
+                self.keep(&samplers.0);
+            }
+        }
         let mut drawn = false;
         crate::query::outside(self, || {
             let [mut write, mut back] = crate::barriers::depth_written(depth);
@@ -15301,7 +15707,7 @@ impl HostList {
             }
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            drawn = record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
+            drawn = record_plane_pass(range, &self.list, &depth.texture, &plane.texture, heaps.as_ref());
             self.own_use(plane, UNORDERED_ACCESS);
             if !plane_pass_stays_written(keep_written, drawn, sub) {
                 crate::barriers::record_textures(&self.list, &[back]);
@@ -15309,8 +15715,10 @@ impl HostList {
         });
         self.pass_state.store(true, Ordering::Relaxed);
         // A whole pass follows a whole stencil copy. A partial pass, a
-        // skipped draw or a stencil-only copy cannot establish this proof.
-        if drawn && sub == crate::barriers::WHOLE
+        // skipped draw, a stencil-only copy or a pass with the stencil
+        // plane's copy gated out (`LARP_TWIN_ASKED_GATE`: its twin may be
+        // stale) cannot establish this proof.
+        if copied && drawn && sub == crate::barriers::WHOLE
             && let Some(entry) = TwinSync::for_twin(depth, twin, sub)
         {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
@@ -15437,6 +15845,7 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pool_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
@@ -15484,7 +15893,44 @@ impl HostList {
             .copies
             .push(Step::Copy(dst as usize, src as usize, len, from));
         deferred.refreshed.clear();
+        deferred.table_constants.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `len` bytes of table constants at title address `src` in this list's
+    /// scratch memory, filled from title memory at its submission
+    /// (`StepFrom::FillTable`): the buffer and offset to view them at, and
+    /// whether they were filled for an earlier ask. `LARP_CONSTANTS_ONCE`
+    /// (default on; adapted from larp-more-better v0.6.3, GPL-3.0-or-later):
+    /// the same `(src, len)` asked again before the list records a step that
+    /// writes title memory ([`HostList::defer_copy`], [`HostList::defer`])
+    /// takes the place filled for the first ask: one scratch allocation and
+    /// one fill at submission instead of one per bind. Its caller is the
+    /// draw's fill of a table's constants (`crate::draw`'s
+    /// `table_constants`: `scratch_view` and `defer_fill` there).
+    #[allow(clippy::type_complexity, dead_code)]
+    pub(crate) fn table_constants_once(
+        &self,
+        src: *const u8,
+        len: usize,
+    ) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, bool)> {
+        let once = crate::perf_flags::constants_once();
+        let key = (src as usize, len);
+        if once
+            && let Some(&(raw, offset)) = self.deferred().table_constants.get(&key)
+            && let Some(raw) = std::ptr::NonNull::new(raw as *mut std::ffi::c_void)
+        {
+            // SAFETY: a scratch chunk of this list, held until its reset
+            // (`HostList::clear`), as `scratch_view` lends it.
+            let buffer = unsafe { windows::core::InterfaceRef::from_raw(raw) };
+            return Some((buffer, offset, true));
+        }
+        let (buffer, offset, _, to) = self.scratch_view(len as u64)?;
+        self.defer_fill(to, src, len, StepFrom::FillTable);
+        if once {
+            self.deferred().table_constants.insert(key, (buffer.as_raw() as usize, offset));
+        }
+        Some((buffer, offset, false))
     }
 
     /// `len` bytes of the host copy `shadow` from title
@@ -15844,11 +16290,30 @@ impl HostList {
         self.deferred().ends_at_write
     }
 
-    /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// A mapped upload buffer of at least `size` bytes, alive until the
+    /// list is reset. With `LARP_UPLOAD_POOL` (default on) one of a bucket's
+    /// size, taken from [`UPLOAD_POOL`] if one is there, and given to it at
+    /// the reset.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if crate::perf_flags::upload_pool()
+            && let Some((index, cap)) = upload_bucket(size)
+        {
+            let (buffer, data) = match UPLOAD_POOL.take(index, std::time::Instant::now()) {
+                Some(entry) => (entry.buffer.0, entry.mapped as *mut u8),
+                None => {
+                    UPLOAD_POOL.stats[1].fetch_add(1, Ordering::Relaxed);
+                    let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
+                    name(&buffer, || format!("list upload (pooled) {cap:#x}"));
+                    (buffer, data)
+                }
+            };
+            if !data.is_null() {
+                self.deferred().hold_pooled_upload(buffer.clone(), data as usize, cap);
+                return Some((buffer, data));
+            }
+            self.deferred().hold_upload(buffer.clone(), cap);
+            return Some((buffer, data));
+        }
         let (buffer, data) = host.upload_buffer(Pool::Upload, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
@@ -16380,6 +16845,7 @@ impl HostList {
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Run(Box::new(work)));
         deferred.refreshed.clear();
+        deferred.table_constants.clear();
         self.refresh_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -18226,7 +18692,10 @@ impl Meter {
                  one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
                  depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
                  pairs with a plane pass proved behind the pass (LARP_TWIN_OPT), so far: {}, their copies left out: {}; \
-                 plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}; pairs with a plane pass                  proved behind the copy into their twins (LARP_TWIN_SKIP_CLEAN), so far: {}",
+                 plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}; pairs with a plane pass \
+                 proved behind the copy into their twins (LARP_TWIN_SKIP_CLEAN), so far: {}; twin copies left out as \
+                 no unordered view of the twin was made (LARP_TWIN_ASKED_GATE), so far: {} in, {} out; plane passes \
+                 drawn from the title's view heap (LARP_PLANE_MAIN_HEAP), so far: {}, from their own: {}",
                 crate::resource::TWINS[0].load(Ordering::Relaxed),
                 crate::resource::TWINS[1].load(Ordering::Relaxed),
                 crate::resource::PLANES[1].load(Ordering::Relaxed),
@@ -18234,10 +18703,23 @@ impl Meter {
                 TWIN_OPT_PROVED[1].load(Ordering::Relaxed),
                 TWIN_FAST_FOLDED.load(Ordering::Relaxed),
                 TWIN_SKIP_CLEAN_PROVED.load(Ordering::Relaxed),
+                TWIN_GATED[0].load(Ordering::Relaxed),
+                TWIN_GATED[1].load(Ordering::Relaxed),
+                PLANE_PASS_HEAPS[0].load(Ordering::Relaxed),
+                PLANE_PASS_HEAPS[1].load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+            );
+            tracing::debug!(
+                "list upload buffers (LARP_UPLOAD_POOL), so far: {} taken from the pool, {} made for it, {} given \
+                 back, {} let go; {:.1} MB in the pool",
+                UPLOAD_POOL.stats[0].load(Ordering::Relaxed),
+                UPLOAD_POOL.stats[1].load(Ordering::Relaxed),
+                UPLOAD_POOL.stats[2].load(Ordering::Relaxed),
+                UPLOAD_POOL.stats[3].load(Ordering::Relaxed),
+                UPLOAD_POOL.bytes.load(Ordering::Relaxed) as f64 / 1e6,
             );
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
@@ -20698,6 +21180,106 @@ fn twin_skip_clean() -> bool {
 /// behind the copy of the stencil plane into its twin.
 static TWIN_SKIP_CLEAN_PROVED: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_PLANE_RANGES` (default on): a range of a depth texture with a
+/// stencil plane is copied to and from its twins (and its plane's pass
+/// drawn) range by range, not only whole.
+fn plane_ranges() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_PLANE_RANGES"))
+}
+
+/// `LARP_TWIN_ASKED_GATE` (`crate::perf_flags::twin_asked_gate`), since the
+/// start: copies into twins left out, and copies out of them (or plane
+/// passes) left out, as no unordered view of the twin was ever made.
+static TWIN_GATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Twin textures (a colour twin, or a depth plane's twin) an unordered
+/// access view was made of, by interface pointer: what shaders write a twin
+/// through. An insert-only open-addressed set, read by every barrier that
+/// takes a depth texture with a twin into or out of UNORDERED_ACCESS.
+/// A pointer the host reuses for another twin stays in: that twin's copies
+/// run as without the gate. Full, every twin counts as asked for.
+struct AskedSet {
+    slots: [std::sync::atomic::AtomicUsize; ASKED_SLOTS],
+    full: AtomicBool,
+}
+
+const ASKED_SLOTS: usize = 4096;
+/// The most slots an insert or a lookup probes.
+const ASKED_PROBES: usize = 64;
+
+impl AskedSet {
+    const fn new() -> Self {
+        Self { slots: [const { std::sync::atomic::AtomicUsize::new(0) }; ASKED_SLOTS], full: AtomicBool::new(false) }
+    }
+
+    fn home(key: usize) -> usize {
+        ((key as u64 >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - ASKED_SLOTS.trailing_zeros())) as usize
+    }
+
+    fn insert(&self, key: usize) {
+        if key == 0 {
+            return;
+        }
+        let home = Self::home(key);
+        for probe in 0..ASKED_PROBES {
+            let slot = &self.slots[(home + probe) % ASKED_SLOTS];
+            match slot.compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(held) if held == key => return,
+                Err(_) => {}
+            }
+        }
+        self.full.store(true, Ordering::Release);
+    }
+
+    fn contains(&self, key: usize) -> bool {
+        if self.full.load(Ordering::Acquire) {
+            return true;
+        }
+        let home = Self::home(key);
+        for probe in 0..ASKED_PROBES {
+            match self.slots[(home + probe) % ASKED_SLOTS].load(Ordering::Acquire) {
+                0 => return false,
+                held if held == key => return true,
+                _ => {}
+            }
+        }
+        // Not found within the probes: only a set past full hides a key.
+        true
+    }
+}
+
+static TWINS_ASKED: AskedSet = AskedSet::new();
+
+/// An unordered access view of twin texture `texture` (a colour twin, or a
+/// depth plane's twin) was made (`crate::descriptor::host`): shaders may
+/// write it from here on ([`HostList::twin_in`], [`HostList::twin_out`]).
+pub(crate) fn note_twin_asked(texture: usize) {
+    TWINS_ASKED.insert(texture);
+}
+
+/// Whether an unordered access view was ever made of `twin`'s colour twin
+/// and of its depth plane's twin ([`note_twin_asked`]).
+fn twin_asked(twin: &crate::resource::Twin) -> (bool, bool) {
+    (
+        TWINS_ASKED.contains(twin.colour.texture.as_raw() as usize),
+        twin.plane.as_ref().is_some_and(|p| TWINS_ASKED.contains(p.texture.as_raw() as usize)),
+    )
+}
+
+/// Whether [`HostList::twin_in`] copies into the colour twin: always with
+/// the gate off, else only for a twin asked for.
+fn twin_in_should_copy(gate: bool, asked_colour: bool) -> bool {
+    !gate || asked_colour
+}
+
+/// What [`HostList::twin_out`] gives the depth texture: the colour twin's
+/// copy, and the depth plane's pass.
+fn twin_out_targets(gate: bool, asked: (bool, bool)) -> (bool, bool) {
+    (!gate || asked.0, !gate || asked.1)
+}
+
 /// Whether a twin copy just recorded (`colour`: into the twins) proves the
 /// pair equal for the list's later copies ([`TwinSync`]): always for a
 /// texture of one plane; for one with a depth plane pass, only behind the
@@ -22525,5 +23107,163 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+}
+
+#[cfg(test)]
+mod wave6f_tests {
+    use super::*;
+
+    #[test]
+    fn plane_ring_wraps_inside_its_256_slots() {
+        assert_eq!(PLANE_RING_SLOTS, 256);
+        assert_eq!(ring_slot(0), 0);
+        assert_eq!(ring_slot(255), 255);
+        assert_eq!(ring_slot(256), 0);
+        assert_eq!(ring_slot(u32::MAX), u32::MAX % 256);
+        let (cpu, gpu, step) = (0x1000_0000usize, 0x2_0000_0000u64, 32u32);
+        assert_eq!(ring_handles(cpu, gpu, step, 0), (cpu, gpu));
+        assert_eq!(ring_handles(cpu, gpu, step, 3), (cpu + 96, gpu + 96));
+        assert_eq!(ring_handles(cpu, gpu, step, 256 + 3), (cpu + 96, gpu + 96));
+        // Every position stays below the ring's end: the staged views past
+        // it are never written by the pass.
+        for n in [0, 1, 255, 256, 1000, u32::MAX] {
+            let (c, g) = ring_handles(cpu, gpu, step, n);
+            assert!(c < cpu + 256 * step as usize && g < gpu + 256 * u64::from(step));
+        }
+    }
+
+    #[test]
+    fn asked_set_finds_what_it_was_told_and_only_that() {
+        let set = AskedSet::new();
+        assert!(!set.contains(0x1234_5670));
+        set.insert(0x1234_5670);
+        set.insert(0x1234_5670);
+        set.insert(0);
+        assert!(set.contains(0x1234_5670));
+        assert!(!set.contains(0x1234_5680));
+        assert!(!set.full.load(Ordering::Relaxed));
+        // Twin textures are 64 KiB-aligned COM objects or heap pointers:
+        // a run of neighbours all fit.
+        for i in 1..=2048usize {
+            set.insert(i << 16);
+        }
+        assert!((1..=2048usize).all(|i| set.contains(i << 16)));
+        assert!(!set.contains(4097 << 16));
+    }
+
+    #[test]
+    fn a_full_asked_set_counts_every_twin_as_asked() {
+        let set = AskedSet::new();
+        for i in 1..=(2 * ASKED_SLOTS) {
+            set.insert(i * 16);
+        }
+        assert!(set.full.load(Ordering::Relaxed));
+        assert!(set.contains(0xdead_0000), "past full, copies run as without the gate");
+    }
+
+    #[test]
+    fn twin_gate_skips_only_twins_never_asked_for() {
+        assert!(!twin_in_should_copy(true, false));
+        assert!(twin_in_should_copy(true, true));
+        assert!(twin_in_should_copy(false, false));
+        assert_eq!(twin_out_targets(true, (false, false)), (false, false));
+        assert_eq!(twin_out_targets(true, (true, false)), (true, false));
+        assert_eq!(twin_out_targets(true, (false, true)), (false, true));
+        assert_eq!(twin_out_targets(true, (true, true)), (true, true));
+        assert_eq!(twin_out_targets(false, (false, false)), (true, true));
+    }
+
+    #[test]
+    fn upload_buckets_are_powers_of_two_from_64_kib_to_32_mib() {
+        assert_eq!(upload_bucket(0), None);
+        assert_eq!(upload_bucket(1), Some((0, 64 << 10)));
+        assert_eq!(upload_bucket(64 << 10), Some((0, 64 << 10)));
+        assert_eq!(upload_bucket((64 << 10) + 1), Some((1, 128 << 10)));
+        assert_eq!(upload_bucket(3 << 20), Some((6, 4 << 20)));
+        assert_eq!(upload_bucket(32 << 20), Some((9, 32 << 20)));
+        assert_eq!(upload_bucket((32 << 20) + 1), None);
+        for size in [1u64, 4095, 65_536, 100_000, 1 << 20, 33_554_432] {
+            let (index, cap) = upload_bucket(size).unwrap();
+            assert!(cap >= size && cap.is_power_of_two() && index < UPLOAD_POOL_BUCKETS);
+        }
+    }
+
+    #[test]
+    fn upload_pool_reuses_the_newest_buffer_of_a_bucket() {
+        let pool = UploadPool::<u32>::new();
+        let now = std::time::Instant::now();
+        let (index, cap) = upload_bucket(100_000).unwrap();
+        assert!(pool.take(index, now).is_none());
+        assert_eq!(pool.give(1, 0x1000, cap, now), None);
+        assert_eq!(pool.give(2, 0x2000, cap, now), None);
+        assert_eq!(pool.bytes.load(Ordering::Relaxed), 2 * cap);
+        let entry = pool.take(index, now).unwrap();
+        assert_eq!((entry.buffer, entry.mapped, entry.cap), (2, 0x2000, cap));
+        assert_eq!(pool.take(index, now).unwrap().buffer, 1);
+        assert!(pool.take(index, now).is_none());
+        assert_eq!(pool.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(pool.stats[0].load(Ordering::Relaxed), 2);
+        assert_eq!(pool.stats[2].load(Ordering::Relaxed), 2);
+        // Another bucket's buffers are not handed out for this one.
+        assert_eq!(pool.give(3, 0x3000, 1 << 20, now), None);
+        assert!(pool.take(index, now).is_none());
+    }
+
+    #[test]
+    fn upload_pool_refuses_what_it_cannot_keep() {
+        let pool = UploadPool::<u32>::new();
+        let now = std::time::Instant::now();
+        // Not a bucket's size, unmapped, or past 32 MiB: given back.
+        assert_eq!(pool.give(1, 0x1000, 100_000, now), Some(1));
+        assert_eq!(pool.give(2, 0, 64 << 10, now), Some(2));
+        assert_eq!(pool.give(3, 0x1000, 64 << 20, now), Some(3));
+        // At most 16 a bucket.
+        for i in 0..UPLOAD_POOL_PER_BUCKET as u32 {
+            assert_eq!(pool.give(i, 0x1000, 64 << 10, now), None);
+        }
+        assert_eq!(pool.give(99, 0x1000, 64 << 10, now), Some(99));
+        // At most 128 MiB in all: four 32 MiB buffers, then no more.
+        let big = UploadPool::<u32>::new();
+        for i in 0..4 {
+            assert_eq!(big.give(i, 0x1000, 32 << 20, now), None);
+        }
+        assert_eq!(big.give(4, 0x1000, 32 << 20, now), Some(4));
+        assert_eq!(big.give(5, 0x1000, 64 << 10, now), Some(5));
+        assert_eq!(big.bytes.load(Ordering::Relaxed), UPLOAD_POOL_CAP_BYTES);
+    }
+
+    #[test]
+    fn upload_pool_lets_idle_buffers_go() {
+        let pool = UploadPool::<u32>::new();
+        let then = std::time::Instant::now();
+        let later = then + UPLOAD_POOL_IDLE + std::time::Duration::from_secs(1);
+        for i in 0..3 {
+            assert_eq!(pool.give(i, 0x1000, 64 << 10, then), None);
+        }
+        assert_eq!(pool.give(9, 0x1000, 64 << 10, later), None);
+        // The newest is taken; the three idle ones are let go with it.
+        assert_eq!(pool.take(0, later).unwrap().buffer, 9);
+        assert_eq!(pool.stats[3].load(Ordering::Relaxed), 3);
+        assert!(pool.take(0, later).is_none());
+        assert_eq!(pool.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn copy_drains_join_behind_a_barrier_except_on_amd() {
+        assert!(copy_barriers_for(false, None));
+        assert!(!copy_barriers_for(true, None));
+        assert!(!copy_barriers_for(true, Some("auto")));
+        assert!(copy_barriers_for(true, Some(" 1 ")));
+        assert!(copy_barriers_for(true, Some("on")));
+        assert!(!copy_barriers_for(false, Some("0")));
+        assert!(!copy_barriers_for(false, Some("off")));
+        let group = copy_phase_barrier_group(&COPY_PHASE_BARRIER);
+        assert_eq!(group.Type, D3D12_BARRIER_TYPE_GLOBAL);
+        assert_eq!(group.NumBarriers, 1);
+        assert_eq!(COPY_PHASE_BARRIER.SyncBefore, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(COPY_PHASE_BARRIER.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+        assert_eq!(COPY_PHASE_BARRIER.AccessBefore, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!(COPY_PHASE_BARRIER.AccessAfter, D3D12_BARRIER_ACCESS_COPY_DEST);
     }
 }

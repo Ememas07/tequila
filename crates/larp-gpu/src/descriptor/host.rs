@@ -104,6 +104,19 @@ pub(crate) struct HostHeap {
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
     #[cfg(feature = "diagnostics")]
     null_why: Vec<std::sync::atomic::AtomicU8>,
+    /// View heaps with `LARP_PLANE_MAIN_HEAP`: the ring of slots past the
+    /// lists' single slots ([`singles_for_lists`]) the depth-plane pass
+    /// writes its views into (`crate::host::PlaneRing`), so it draws with
+    /// this heap bound.
+    plane_ring: Option<std::sync::Arc<crate::host::PlaneRing>>,
+    /// Sampler heaps with `LARP_PLANE_MAIN_HEAP`: the heap, for the
+    /// depth-plane pass to bind beside a view heap's ring.
+    sampler_hold: Option<std::sync::Arc<crate::host::SamplerHeapHold>>,
+    /// View heaps with `LARP_ENDED_VIEW_SWEEP`: the title slots each
+    /// published key ([`HostHeap::made_ready`]) was made in, so a sweep of
+    /// the slots of ended views ([`HostHeap::unmake_reset_views`]) visits
+    /// those slots, not the whole heap.
+    ready_slots: Option<ReadySlots>,
 }
 
 /// The key in `made` of a slot that shows a view made from its record while
@@ -564,6 +577,134 @@ fn queue_buffer_change(changed: &AtomicChangeSet, index: u32, buffer: Option<By>
     }
 }
 
+/// The title slots each published key of a view heap ([`HostHeap::made_ready`],
+/// `generation << 32 | view index`) was made in (`LARP_ENDED_VIEW_SWEEP`,
+/// default on; adapted from larp-more-better v0.6.3's O(ended) sweep,
+/// GPL-3.0-or-later): a sweep of the slots of views that ended
+/// ([`HostHeap::unmake_reset_views`]) looks up the ended keys instead of
+/// reading all of the heap's million slots under the submission lock.
+///
+/// Slots are added before their key is published and never taken out when
+/// it is replaced: a sweep checks each slot's key again under its lock, as
+/// the whole-heap sweep does. A shard whose map has grown past its bound
+/// drops the slots that no longer show the key they are listed under.
+struct ReadySlots {
+    shards: Box<[Mutex<ReadyShard>]>,
+}
+
+/// One shard of [`ReadySlots`]: listed slots by key, and the size past
+/// which it is pruned next.
+struct ReadyShard {
+    by_key: crate::host::FastMap<u64, ReadyList>,
+    listed: usize,
+    prune_at: usize,
+}
+
+/// The slots listed under a key: almost always one.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyList {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+const READY_SHARDS: usize = 64;
+/// The fewest slots a shard lists before its first pruning.
+const READY_PRUNE_MIN: usize = 4096;
+
+impl ReadySlots {
+    fn new() -> Self {
+        Self {
+            shards: (0..READY_SHARDS)
+                .map(|_| Mutex::new(ReadyShard { by_key: Default::default(), listed: 0, prune_at: READY_PRUNE_MIN }))
+                .collect(),
+        }
+    }
+
+    fn shard(&self, key: u64) -> std::sync::MutexGuard<'_, ReadyShard> {
+        // The view index's low bits: consecutive views spread over the shards.
+        self.shards[key as usize % READY_SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Slot `index` is about to show `key`. `shows`: what a slot shows now,
+    /// for pruning.
+    fn note(&self, key: u64, index: u32, shows: impl Fn(u32) -> u64) {
+        let mut shard = self.shard(key);
+        let added = match shard.by_key.entry(key) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(ReadyList::One(index));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(mut o) => match o.get_mut() {
+                ReadyList::One(at) if *at == index => false,
+                ReadyList::One(at) => {
+                    let first = *at;
+                    *o.get_mut() = ReadyList::Many(vec![first, index]);
+                    true
+                }
+                ReadyList::Many(slots) if slots.contains(&index) => false,
+                ReadyList::Many(slots) => {
+                    slots.push(index);
+                    true
+                }
+            },
+        };
+        if added {
+            shard.listed += 1;
+            if shard.listed > shard.prune_at {
+                shard.prune(key, &shows);
+            }
+        }
+    }
+
+    /// The slots listed under `key`, each with the key.
+    fn slots_of(&self, key: u64, out: &mut Vec<(u32, u64)>) {
+        match self.shard(key).by_key.get(&key) {
+            Some(ReadyList::One(at)) => out.push((*at, key)),
+            Some(ReadyList::Many(slots)) => out.extend(slots.iter().map(|&at| (at, key))),
+            None => {}
+        }
+    }
+}
+
+impl ReadyShard {
+    /// Drops the slots that show another key than the one they are listed
+    /// under, keeping `keep` (being published) whatever its slot shows now.
+    fn prune(&mut self, keep: u64, shows: &impl Fn(u32) -> u64) {
+        let mut listed = 0;
+        self.by_key.retain(|&key, list| {
+            if key == keep {
+                listed += match list {
+                    ReadyList::One(_) => 1,
+                    ReadyList::Many(slots) => slots.len(),
+                };
+                return true;
+            }
+            match list {
+                ReadyList::One(at) => {
+                    let alive = shows(*at) == key;
+                    listed += usize::from(alive);
+                    alive
+                }
+                ReadyList::Many(slots) => {
+                    slots.retain(|&at| shows(at) == key);
+                    listed += slots.len();
+                    match slots.as_slice() {
+                        [] => false,
+                        [one] => {
+                            *list = ReadyList::One(*one);
+                            true
+                        }
+                        _ => true,
+                    }
+                }
+            }
+        });
+        self.listed = listed;
+        // Amortized: the shard grows to twice what is still shown first.
+        self.prune_at = (2 * listed).max(READY_PRUNE_MIN);
+    }
+}
+
 /// Commit under the slot lock after replacing the descriptor and its hold.
 /// The writer cleared `ready` before touching either. A failed upload leaves
 /// both keys clear, even when the same record was previously ready.
@@ -867,6 +1008,19 @@ const STAGED: u32 = LIST_SLOTS - SINGLES;
 
 const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
 
+/// The single slots of a view heap the lists take, and where the depth-plane
+/// pass's ring ([`crate::host::PlaneRing`], `LARP_PLANE_MAIN_HEAP`) starts
+/// among them: with the ring, its [`crate::host::PLANE_RING_SLOTS`] slots
+/// are the last of the [`SINGLES`], never handed to a list.
+fn singles_for_lists(plane_ring: bool) -> (u32, Option<u32>) {
+    if plane_ring {
+        let lists = SINGLES - crate::host::PLANE_RING_SLOTS;
+        (lists, Some(lists))
+    } else {
+        (SINGLES, None)
+    }
+}
+
 /// The most single slots any view heap had taken at once since the start
 /// (fixed slots included), for headroom reports.
 static SINGLES_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1076,13 +1230,26 @@ impl HostHeap {
         let shifts = table("raw view shifts by view heap slot")
             .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
-        // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
+        // slots (the depth-plane pass's ring last), the staged views, null to
+        // the end.
+        let (dynamic, dynamic_base, ring_at) = if sampler {
+            (0, count, None)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            let (dynamic, ring) = singles_for_lists(crate::perf_flags::plane_main_heap());
+            (dynamic, end + 1, ring)
         };
+        let plane_ring = ring_at.map(|at| {
+            let first = dynamic_base + at;
+            crate::host::PlaneRing::new(
+                heap.clone(),
+                cpu + first as usize * step as usize,
+                gpu + u64::from(first) * u64::from(step),
+                step,
+            )
+        });
+        let sampler_hold = (sampler && crate::perf_flags::plane_main_heap())
+            .then(|| crate::host::SamplerHeapHold::new(heap.clone()));
         #[cfg(feature = "diagnostics")]
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // `kept` covers title slots, `title_null`, and dynamic `SINGLES`; the
@@ -1144,6 +1311,9 @@ impl HostHeap {
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            plane_ring,
+            sampler_hold,
+            ready_slots: (!sampler && crate::perf_flags::ended_view_sweep()).then(ReadySlots::new),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1165,6 +1335,12 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+        }
+        if let Some(ring) = &h.plane_ring {
+            crate::host::note_plane_ring(ring);
+        }
+        if let Some(hold) = &h.sampler_hold {
+            crate::host::note_sampler_heap(hold);
         }
         Some(h)
     }
@@ -2347,16 +2523,49 @@ impl HostHeap {
     /// Only a published title slot made from an expired object view can
     /// qualify. Dynamic slots, address-only records and registry holds have
     /// independent lifetimes. The caller has drained the host queues.
+    /// With `LARP_ENDED_VIEW_SWEEP` (default on) only the slots listed
+    /// under the keys ([`ReadySlots`]) are visited; off, every title slot.
     pub(super) fn unmake_reset_views(&self, start: u64, step: u64, keys: &std::collections::HashSet<u64>) -> u32 {
+        match &self.ready_slots {
+            Some(slots) => {
+                let mut candidates = Vec::with_capacity(keys.len());
+                for &key in keys {
+                    slots.slots_of(key, &mut candidates);
+                }
+                self.unmake_reset_slots(start, step, keys, candidates.into_iter())
+            }
+            None => self.unmake_reset_slots(
+                start,
+                step,
+                keys,
+                self.made_ready
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ready)| (i as u32, ready.load(std::sync::atomic::Ordering::Acquire))),
+            ),
+        }
+    }
+
+    /// [`HostHeap::unmake_reset_views`] over `candidates`: title slots, each
+    /// with the key it may show.
+    fn unmake_reset_slots(
+        &self,
+        start: u64,
+        step: u64,
+        keys: &std::collections::HashSet<u64>,
+        candidates: impl Iterator<Item = (u32, u64)>,
+    ) -> u32 {
         let mut cleared = 0;
-        for (i, ready) in self.made_ready.iter().enumerate() {
-            let key = ready.load(std::sync::atomic::Ordering::Acquire);
+        for (index, key) in candidates {
             if key == 0 || !keys.contains(&key) {
+                continue;
+            }
+            let Some(ready) = self.made_ready.get(index as usize) else { continue };
+            if ready.load(std::sync::atomic::Ordering::Acquire) != key {
                 continue;
             }
             // A recording thread could have remade this slot after the
             // fast check. The title handle here is only a registry key.
-            let index = i as u32;
             let mut made = self.made.lock(index);
             if made.get() == key
                 && view_at(key as u32, (key >> 32) as u32).is_none()
@@ -3609,6 +3818,17 @@ impl HostHeap {
                 // write-combined mappings.
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 self.note_buffer(index, Some((&view, by)));
+            }
+            if let (Some(slots), Ok(key)) = (&self.ready_slots, &publication)
+                && *key != 0
+                && *key != REMADE_AWAY
+            {
+                // Listed before it is published: a sweep that finds the key
+                // published finds the slot listed.
+                let made_ready = &self.made_ready;
+                slots.note(*key, index, |at| {
+                    made_ready.get(at as usize).map_or(0, |r| r.load(std::sync::atomic::Ordering::Relaxed))
+                });
             }
             publish_mirror_key(&mut made, ready, &self.changed, index, publication);
             match paging {
@@ -5623,6 +5843,9 @@ fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> MakeResult<MadeVi
                 });
             let texture = match twin {
                 Some((twin, view)) => {
+                    // Shaders may write the twin from here on
+                    // (`LARP_TWIN_ASKED_GATE`).
+                    crate::host::note_twin_asked(windows::core::Interface::as_raw(twin) as usize);
                     desc = Some(view);
                     twin
                 }
@@ -7846,5 +8069,90 @@ mod buffer_ahead_tests {
         assert!(ahead_is_new(page + (1 << super::AHEAD_PAGE), 11));
         // On another thread nothing is shared.
         std::thread::spawn(move || assert!(ahead_is_new(page + 0x40, 11))).join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod wave6f_tests {
+    use super::*;
+
+    #[test]
+    fn plane_ring_takes_the_last_singles_and_leaves_the_staged_views() {
+        let ring = crate::host::PLANE_RING_SLOTS;
+        assert_eq!(singles_for_lists(false), (SINGLES, None));
+        let (lists, at) = singles_for_lists(true);
+        assert_eq!(lists, SINGLES - ring);
+        assert_eq!(at, Some(lists));
+        // The ring ends exactly where the staged views begin.
+        assert_eq!(at.unwrap() + ring, SINGLES);
+        // Plenty of single slots stay with the lists.
+        assert!(lists > SINGLES - SINGLES / 256);
+    }
+
+    fn ready(keys: &[(u32, u64)]) -> Vec<std::sync::atomic::AtomicU64> {
+        let mut slots: Vec<_> = (0..64).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+        for &(at, key) in keys {
+            slots[at as usize] = std::sync::atomic::AtomicU64::new(key);
+        }
+        slots
+    }
+
+    fn looked_up(index: &ReadySlots, key: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        index.slots_of(key, &mut out);
+        assert!(out.iter().all(|&(_, k)| k == key));
+        let mut slots: Vec<u32> = out.into_iter().map(|(at, _)| at).collect();
+        slots.sort_unstable();
+        slots
+    }
+
+    #[test]
+    fn ended_view_sweep_finds_every_slot_a_key_was_published_in() {
+        let index = ReadySlots::new();
+        let shows = ready(&[]);
+        let shows = |at: u32| shows[at as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let (a, b) = ((7u64 << 32) | 5, (9u64 << 32) | 6);
+        index.note(a, 3, shows);
+        index.note(a, 3, shows);
+        index.note(a, 11, shows);
+        index.note(b, 4, shows);
+        assert_eq!(looked_up(&index, a), [3, 11]);
+        assert_eq!(looked_up(&index, b), [4]);
+        assert!(looked_up(&index, (7u64 << 32) | 6).is_empty());
+        let listed: usize = index.shards.iter().map(|s| s.lock().unwrap().listed).sum();
+        assert_eq!(listed, 3);
+    }
+
+    #[test]
+    fn ended_view_sweep_prunes_slots_shown_again_with_other_keys() {
+        let index = ReadySlots::new();
+        // Keys of one shard (the view index's low bits are its shard).
+        let key = |i: u64| (i << 32) | 64;
+        // Slot 1 still shows key(1); the others were made again since.
+        let slots = ready(&[(1, key(1))]);
+        let shows = |at: u32| slots[at as usize].load(std::sync::atomic::Ordering::Relaxed);
+        for i in 0..=READY_PRUNE_MIN as u64 {
+            index.note(key(i), (i % 64) as u32, shows);
+        }
+        let shard = index.shards[64 % READY_SHARDS].lock().unwrap();
+        // The pruning kept the key just published and the slot still shown.
+        assert!(shard.listed <= 2, "{} still listed", shard.listed);
+        assert!(shard.by_key.contains_key(&key(1)));
+        assert!(shard.by_key.contains_key(&key(READY_PRUNE_MIN as u64)));
+        assert_eq!(shard.prune_at, READY_PRUNE_MIN);
+    }
+
+    #[test]
+    fn ended_view_sweep_keeps_shared_keys_as_one_list() {
+        let mut shard = ReadyShard { by_key: Default::default(), listed: 3, prune_at: 1 };
+        let k = 42u64;
+        shard.by_key.insert(k, ReadyList::Many(vec![1, 2, 3]));
+        // Only slot 2 still shows the key.
+        shard.prune(0, &|at| if at == 2 { k } else { 0 });
+        assert_eq!(shard.by_key.get(&k), Some(&ReadyList::One(2)));
+        assert_eq!(shard.listed, 1);
+        shard.prune(0, &|_| 0);
+        assert!(shard.by_key.is_empty());
+        assert_eq!(shard.listed, 0);
     }
 }
