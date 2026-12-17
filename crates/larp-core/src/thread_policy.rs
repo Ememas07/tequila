@@ -3,7 +3,7 @@
 //! threads at the tick and frame-token hooks. Never mark a parallel recorder
 //! as the sole driver. Restore the previous owner when a role moves.
 //!
-//! LARP_SMT_POLICY defaults to prio. Auto/hybrid adds soft placement on
+//! LARP_SMT_POLICY defaults to auto. Auto/hybrid adds soft placement on
 //! hybrid CPUs, full also partitions homogeneous SMT and multi-CCD hosts.
 //! Off leaves existing host placement alone. No hard affinity is set here.
 
@@ -88,7 +88,7 @@ pub enum SmtPolicyMode {
     /// Priority hints only (`ABOVE_NORMAL` for critical serial, `BELOW_NORMAL`
     /// for background helpers); never calls `SetThreadSelectedCpuSets`.
     Prio,
-    /// Opt in to soft CPU sets and priority tiering on hybrid CPUs.
+    /// Default to soft CPU sets and priority tiering on hybrid CPUs.
     /// Homogeneous CPUs use priority tiering only.
     HybridAuto,
     /// Full SMT tiering: priority hints + `SetThreadSelectedCpuSets`.
@@ -109,12 +109,12 @@ impl SmtPolicyMode {
 
 /// Parse `LARP_SMT_POLICY`. Returns `(mode, unrecognized)`.
 ///
-/// Unset selects [`SmtPolicyMode::Prio`]. Empty selects [`SmtPolicyMode::Off`].
+/// Unset selects [`SmtPolicyMode::HybridAuto`]. Empty selects [`SmtPolicyMode::Off`].
 /// Unrecognized values fall back to [`SmtPolicyMode::Off`] with `unrecognized = true`.
 #[must_use]
 pub fn parse_smt_policy_mode(raw: Option<&str>) -> (SmtPolicyMode, bool) {
     let Some(val) = raw else {
-        return (SmtPolicyMode::Prio, false);
+        return (SmtPolicyMode::HybridAuto, false);
     };
     match val.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" | "false" | "no" => (SmtPolicyMode::Off, false),
@@ -1983,8 +1983,8 @@ mod tests {
     }
 
     #[test]
-    fn env_parsing_handles_all_modes_and_defaults_to_prio() {
-        assert_eq!(parse_smt_policy_mode(None), (SmtPolicyMode::Prio, false));
+    fn env_parsing_handles_all_modes_and_defaults_to_auto() {
+        assert_eq!(parse_smt_policy_mode(None), (SmtPolicyMode::HybridAuto, false));
         for v in ["auto", "hybrid", "hybrid-auto", "HYBRID_AUTO"] {
             assert_eq!(
                 parse_smt_policy_mode(Some(v)),
