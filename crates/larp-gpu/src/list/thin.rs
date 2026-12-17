@@ -1267,9 +1267,12 @@ fn trace_us() -> u64 {
 
 
 /// Maximum cached back-lists per host list type (`[0]` direct, `[1]` compute):
-/// `BACKS_MOST * 2 <= 96` total (NOT Whiskey's 512) so idle lists never hoard
-/// `Pool::Bind` / allocator VRAM.
-const BACKS_MOST: usize = 48;
+/// `BACKS_MOST * 2 <= 384` total (NOT Whiskey's 512) so idle lists never hoard
+/// much `Pool::Bind` / allocator VRAM. At 48 an ADS burst (180-225 lists a
+/// frame) dropped the lists past 48 at the frame's end and made them again
+/// next frame: `CreateCommandList` + `CreateCommandAllocator` on the
+/// translating threads in the middle of the burst. 192 covers a frame's lists.
+const BACKS_MOST: usize = 192;
 
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
@@ -1687,7 +1690,7 @@ impl Recording {
                         if worker
                             && self.takeover.load(Acquire)
                             && inner.pending_chunks() >= TAKEOVER_MIN_CHUNKS
-                            && takeover_mode().give(on_slow_core())
+                            && give_takeover()
                         {
                             inner.yielded = true;
                             // Given up and not taken yet: the submitter looks
@@ -1919,7 +1922,37 @@ fn ask_takeover() -> bool {
     if SLOW_CORE.get().is_some() {
         return mode.ask(true, on_slow_core());
     }
-    mode.ask(cores::classes().is_some_and(|c| c.hybrid()), on_slow_core())
+    mode.ask(hybrid_host(), on_slow_core())
+}
+
+fn hybrid_host() -> bool {
+    static HYBRID: OnceLock<bool> = OnceLock::new();
+    *HYBRID.get_or_init(|| cores::classes().is_some_and(|c| c.hybrid()))
+}
+
+/// On a host whose cores are all alike (a 9800X3D) `auto` never moves a list
+/// for speed, but a submitter left with one list to wait for (the batch's
+/// serial tail) still asks for it: it would otherwise sleep in condvar waits
+/// while that list's thread (often descheduled behind the title's busiest
+/// threads) finishes it. The thread gives it up at its next chunk and is free
+/// for the next frame's lists; the submitter runs the rest inline to the end,
+/// so a list moves at most once (no ping-pong). `LARP_THIN_TAKEOVER=0` keeps
+/// it off.
+fn alike_cores_tail(mode: cores::TakeoverMode, hybrid: bool, pending: usize) -> bool {
+    mode == cores::TakeoverMode::Auto && !hybrid && pending == 1
+}
+
+/// Whether a thread of ours asked for its list gives it up
+/// ([`cores::TakeoverMode::give`], and on alike cores [`alike_cores_tail`]).
+fn give_takeover() -> bool {
+    let mode = takeover_mode();
+    // (Tests decide the cores; the host's kind is left out of them.)
+    if cfg!(test) {
+        return mode.give(on_slow_core());
+    }
+    // The flag a submitter sets is only set on alike cores for its last
+    // list ([`alike_cores_tail`] with its pending count), so give it up.
+    mode.give(on_slow_core()) || alike_cores_tail(mode, hybrid_host(), 1)
 }
 
 static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
@@ -2353,7 +2386,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let mut check_ready = true;
-        let take_over = ask_takeover();
+        let asks = ask_takeover();
+        // On alike cores only the serial tail is asked for; `pending` only
+        // shrinks, so once on this stays on (no stale `asked`).
+        let mode = takeover_mode();
+        let alike = !cfg!(test) && !hybrid_host();
         // The recording asked for last (`takeover` set on it).
         let mut asked: Option<Arc<Recording>> = None;
         loop {
@@ -2361,6 +2398,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if pending.is_empty() {
                 break;
             }
+            let take_over = asks || (alike && alike_cores_tail(mode, false, pending.len()));
             if check_ready {
                 // The ranks are made before `READY` is taken, and the queue is
                 // looked through once under it ([`claim_ranked`]), not once per
@@ -2541,8 +2579,16 @@ impl Rewriting {
 impl Drop for Rewriting {
     fn drop(&mut self) {
         REWRITING.set(false);
-        LOCKED.set(0);
         HELD.with_borrow_mut(Vec::clear);
+        // Lanes first, then the tables' ownership: a rewrite waiting for one
+        // finds its lanes free once it owns it.
+        let me = rewriter_cell();
+        let mut locked = LOCKED.replace(0);
+        while locked != 0 {
+            let table = locked.trailing_zeros() as usize;
+            locked &= locked - 1;
+            let _ = OWNER[table].compare_exchange(me, std::ptr::null_mut(), AcqRel, Relaxed);
+        }
         #[cfg(windows)]
         if let Some(previous) = REWRITE_PREV_PRIO.take() {
             set_rewrite_priority(previous);
@@ -2590,6 +2636,12 @@ pub(crate) fn table_writing(i: u32) {
     if LOCKED.get() == 0 && priority_mode().peak_priority() > 0 {
         elevate_writer();
     }
+    // Marked either way: a table given up is not asked for again.
+    let owned = own_table(table);
+    LOCKED.set(LOCKED.get() | 1 << table);
+    if !owned {
+        return;
+    }
     HELD.with_borrow_mut(|held| {
         let shards = &LOCKS[table][..lanes()];
         // Grow before taking the first lane so allocation never stalls
@@ -2597,7 +2649,103 @@ pub(crate) fn table_writing(i: u32) {
         held.reserve(shards.len());
         held.extend(shards.iter().map(|s| s.0.write().unwrap_or_else(|e| e.into_inner())));
     });
-    LOCKED.set(LOCKED.get() | 1 << table);
+}
+
+/// Per persistent table, the rewrite that holds its locks: that thread's
+/// [`rewriter_cell`], or null.
+///
+/// Rewrites of different global blocks may run at once (the front end's
+/// sharded bind lock, `LARP_LOCK_SHARD`), and a rewrite takes tables in the
+/// order it writes them, so two rewrites can each want a table the other
+/// holds. A rewrite waits for a table's owner only while that owner does not
+/// (through the owners it waits for) wait for this rewrite; where it would,
+/// the waiting rewrite goes on without that table's lock, as the title itself
+/// does (no wait cycle ever forms, [`own_table`]). Draws hold one table's lane
+/// at a time and wait for no other lock, so an owner always gets its lanes.
+static OWNER: [std::sync::atomic::AtomicPtr<AtomicUsize>; TABLES] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; TABLES];
+
+/// Rewrites that went on without a table's lock to break a wait cycle.
+static OWNER_GAVE_UP: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// What this thread's rewrite waits for: a table + 1, or 0. Leaked once
+    /// per rewriting thread so that other rewrites can follow it.
+    static REWRITER: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+}
+
+fn rewriter_cell() -> *mut AtomicUsize {
+    REWRITER.with(|c| std::ptr::from_ref::<AtomicUsize>(c).cast_mut())
+}
+
+/// Whether the owners `table` waits on lead back to `me` (a wait cycle).
+fn waits_on(table: usize, me: *mut AtomicUsize) -> bool {
+    let mut table = table;
+    // A chain visits each table at most once unless it cycles elsewhere.
+    for _ in 0..=TABLES {
+        let owner = OWNER[table].load(SeqCst);
+        if owner.is_null() {
+            return false;
+        }
+        if owner == me {
+            return true;
+        }
+        // SAFETY: cells are leaked, never freed.
+        let waiting = unsafe { &*owner }.load(SeqCst);
+        if waiting == 0 {
+            return false;
+        }
+        table = waiting - 1;
+    }
+    false
+}
+
+/// Makes this thread's rewrite the owner of `table`, waiting for another
+/// owner's rewrite to end, unless that one waits (through others) for this
+/// one: then `false`, and this rewrite writes the table unlocked. A cycle is
+/// stable (each in it waits), so one of its rewrites sees it and goes on; a
+/// chain seen once may be torn (an owner ending and waiting anew between
+/// reads), so it must be seen twice, a yield apart.
+fn own_table(table: usize) -> bool {
+    let me = rewriter_cell();
+    // SAFETY: this thread's leaked cell.
+    let cell = unsafe { &*me };
+    let mut round = 0u32;
+    let mut seen = false;
+    loop {
+        match OWNER[table].compare_exchange(std::ptr::null_mut(), me, SeqCst, SeqCst) {
+            Ok(_) => {
+                cell.store(0, SeqCst);
+                return true;
+            }
+            Err(owner) if owner == me => {
+                cell.store(0, SeqCst);
+                return true;
+            }
+            Err(_) => {}
+        }
+        cell.store(table + 1, SeqCst);
+        if waits_on(table, me) {
+            if seen {
+                cell.store(0, SeqCst);
+                let gave_up = OWNER_GAVE_UP.fetch_add(1, Relaxed) + 1;
+                if gave_up.is_power_of_two() {
+                    tracing::debug!(table, gave_up, "deferred lists: two rewrites wanted each other's table; one went on without its lock");
+                }
+                return false;
+            }
+            seen = true;
+            std::thread::yield_now();
+            continue;
+        }
+        seen = false;
+        round = round.wrapping_add(1);
+        if round % 64 == 0 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
 }
 
 /// Protect a draw's snapshot of table `i` and its write count. Descriptor
@@ -5067,6 +5215,141 @@ mod table_lock_tests {
         drop(rewrite);
         assert!(free(6) && free(9) && !rewriting());
     }
+
+    /// Runs `f` on its own thread; a hang past `secs` fails the test.
+    fn within(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+            Ok(()) => t.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => t.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("rewrites deadlocked"),
+        }
+    }
+
+    /// Two concurrent rewrites (sharded global blocks under
+    /// `LARP_DEFER_LISTS`), each holding a table and then writing the
+    /// other's: a lock cycle with blocking table locks. One goes on without
+    /// the other's lock; both end and every lock is given back.
+    #[test]
+    fn crossed_rewrites_of_two_tables_never_deadlock() {
+        const A: usize = 40;
+        const B: usize = 41;
+        within(30, || {
+            let gave_up = OWNER_GAVE_UP.load(Relaxed);
+            let both = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = [(A, B), (B, A)]
+                .into_iter()
+                .map(|(first, second)| {
+                    let both = Arc::clone(&both);
+                    std::thread::spawn(move || {
+                        let rewrite = Rewriting::begin();
+                        table_writing(first as u32);
+                        assert!(!free(first));
+                        both.wait();
+                        table_writing(second as u32);
+                        drop(rewrite);
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert!(OWNER_GAVE_UP.load(Relaxed) > gave_up, "the cycle was broken");
+            assert!(free(A) && free(B));
+            assert!(OWNER[A].load(SeqCst).is_null() && OWNER[B].load(SeqCst).is_null());
+        });
+    }
+
+    /// Eight rewrites taking random overlapping sets of tables in random
+    /// order while draws read them: no deadlock; a table owned by a rewrite
+    /// is written by it alone and read by no draw meanwhile.
+    #[test]
+    fn concurrent_rewrites_in_any_table_order_stress() {
+        const BASE: usize = 64;
+        const SPAN: usize = 8;
+        static WRITERS: [AtomicUsize; SPAN] = [const { AtomicUsize::new(0) }; SPAN];
+        static VIOLATIONS: AtomicUsize = AtomicUsize::new(0);
+        static OWNED: AtomicUsize = AtomicUsize::new(0);
+        static STOP: AtomicBool = AtomicBool::new(false);
+        within(60, || {
+            let writers: Vec<_> = (0..8u64)
+                .map(|t| {
+                    std::thread::spawn(move || {
+                        let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (t + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        let mut next = move || {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            x
+                        };
+                        for _ in 0..300 {
+                            let rewrite = Rewriting::begin();
+                            let mut mine = Vec::new();
+                            for _ in 0..(2 + next() % 4) {
+                                let k = (next() % SPAN as u64) as usize;
+                                table_writing((BASE + k) as u32);
+                                if OWNER[BASE + k].load(SeqCst) == rewriter_cell() && !mine.contains(&k) {
+                                    if WRITERS[k].fetch_add(1, SeqCst) != 0 {
+                                        VIOLATIONS.fetch_add(1, SeqCst);
+                                    }
+                                    OWNED.fetch_add(1, Relaxed);
+                                    mine.push(k);
+                                }
+                                if next() % 4 == 0 {
+                                    std::thread::yield_now();
+                                }
+                            }
+                            for &k in &mine {
+                                WRITERS[k].fetch_sub(1, SeqCst);
+                            }
+                            drop(rewrite);
+                        }
+                    })
+                })
+                .collect();
+            let readers: Vec<_> = (0..4usize)
+                .map(|r| {
+                    std::thread::spawn(move || {
+                        let mut k = r;
+                        while !STOP.load(Relaxed) {
+                            k = (k + 3) % SPAN;
+                            let lane = r % lanes();
+                            let _read = LOCKS[BASE + k][lane].0.read().unwrap_or_else(|e| e.into_inner());
+                            if WRITERS[k].load(SeqCst) != 0 {
+                                VIOLATIONS.fetch_add(1, SeqCst);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for t in writers {
+                t.join().unwrap();
+            }
+            STOP.store(true, Relaxed);
+            for t in readers {
+                t.join().unwrap();
+            }
+            assert_eq!(VIOLATIONS.load(SeqCst), 0, "an owned table was written or read alongside its rewrite");
+            assert!(OWNED.load(Relaxed) > 1000, "rewrites owned their tables");
+            for k in 0..SPAN {
+                assert!(free(BASE + k));
+                assert!(OWNER[BASE + k].load(SeqCst).is_null());
+            }
+        });
+    }
+
+    #[test]
+    fn alike_cores_ask_only_for_the_serial_tail() {
+        use cores::TakeoverMode::*;
+        assert!(alike_cores_tail(Auto, false, 1));
+        assert!(!alike_cores_tail(Auto, false, 2), "parallel lists keep their threads");
+        assert!(!alike_cores_tail(Auto, true, 1), "hybrid hosts: by core speed");
+        assert!(!alike_cores_tail(Off, false, 1), "LARP_THIN_TAKEOVER=0");
+    }
 }
 
 #[cfg(test)]
@@ -5203,10 +5486,11 @@ mod upload_tests {
 
     #[test]
     fn backs_cache_is_tightly_bounded_well_below_whiskey() {
-        // Direct + compute back-list cache stays <= 96 total (NOT Whiskey's 512)
-        // so idle back-lists cannot hoard Bind/upload VRAM.
-        assert!(super::BACKS_MOST <= 48);
-        assert!(super::BACKS_MOST * 2 <= 96);
+        // Direct + compute back-list cache stays <= 384 total (NOT Whiskey's 512)
+        // so idle back-lists cannot hoard Bind/upload VRAM, while one ADS
+        // frame's 180-225 lists are all kept (no create/destroy churn).
+        assert!(super::BACKS_MOST >= 192);
+        assert!(super::BACKS_MOST * 2 <= 384);
     }
 
     #[test]

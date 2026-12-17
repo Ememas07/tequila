@@ -2023,6 +2023,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, started.elapsed().as_micros() as u64);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -2933,6 +2934,10 @@ fn wait(p: &Pending, frame: u64) {
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
+    // Inline makes and waits here stall the title's recording thread like
+    // any other pipeline wait: attributed to `pso_wait` in `hitch:` lines
+    // rather than left inside `thin_wait`/`prep` with `pso_wait_ms=0.0`.
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, started.elapsed().as_micros() as u64);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
