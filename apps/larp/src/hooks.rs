@@ -1895,9 +1895,14 @@ enum BindPlan {
 
 /// Picks the plan. Sharded only where it cannot deadlock or break the
 /// deferred lists: switched on, at most 64 blocks (a block per shard, no
-/// two blocks on one), and list calls not written down (their table locks
-/// are taken in any order and so need one rewrite at a time; until the
-/// first serialized rewrite has asked, that is not known).
+/// two blocks on one), and once the first serialized rewrite has learnt
+/// whether list calls are written down. With them written down
+/// (`LARP_DEFER_LISTS`) sharded rewrites run at once too: each takes the
+/// tables it writes through `larp_gpu` `thin::table_writing`, which owns a
+/// table per rewrite and never lets two rewrites wait on each other (one
+/// that would goes on without that table's lock, as the title does). Before
+/// that ownership every rewrite stood in one queue behind the exclusive
+/// lock, holding up the translating threads that wait on its tables.
 fn bind_plan(sharded: bool, index: usize, block_count: usize, thin: u8, inside: bool, held: u64) -> BindPlan {
     if inside {
         return BindPlan::Through;
@@ -1908,7 +1913,7 @@ fn bind_plan(sharded: bool, index: usize, block_count: usize, thin: u8, inside: 
         // holds it shared), never a blocking wait for another shard.
         return if shardable && held & (1u64 << index) == 0 { BindPlan::ShardNested } else { BindPlan::Through };
     }
-    if shardable && thin == THIN_OFF { BindPlan::ShardOuter } else { BindPlan::Serialized }
+    if shardable && thin != THIN_UNKNOWN { BindPlan::ShardOuter } else { BindPlan::Serialized }
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1924,7 +1929,9 @@ fn bind_plan(sharded: bool, index: usize, block_count: usize, thin: u8, inside: 
 /// larp-more-better v0.6.3): 64 cache-line locks, one per block, so threads
 /// rewriting different blocks no longer queue on one lock ([`bind_plan`]).
 /// While list calls are written down (`LARP_DEFER_LISTS`, whose table locks
-/// a rewrite takes in any order) every rewrite stays under the one lock.
+/// a rewrite takes in any order) the deferred lists own each table for one
+/// rewrite at a time and break any wait cycle between rewrites, so sharded
+/// rewrites run then too (only the first, which learns that, is serialized).
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -2018,7 +2025,14 @@ fn global_table_bound_with<D>(
             let bit = 1u64 << index;
             HELD_GLOBAL_SHARDS.set(HELD_GLOBAL_SHARDS.get() | bit);
             let mask = ShardMaskGuard(bit);
+            // Lists written down: this rewrite's tables are kept from the
+            // draws being translated until it ends. Rewrites of other
+            // blocks run alongside; the tables are owned one rewrite at a
+            // time, with no wait cycle between rewrites (`thin::own_table`).
+            // Only the outermost bind opens it (nested ones are inside it).
+            let drained = drain();
             let result = original(context, block);
+            drop(drained);
             drop(mask);
             drop(held);
             drop(shared);
@@ -4630,7 +4644,8 @@ mod wave6i_tests {
         // First binds.
         assert_eq!(bind_plan(true, 7, 62, THIN_OFF, false, 0), ShardOuter);
         assert_eq!(bind_plan(true, 7, 62, THIN_UNKNOWN, false, 0), Serialized, "lists not known yet");
-        assert_eq!(bind_plan(true, 7, 62, THIN_ON, false, 0), Serialized, "deferred lists: one rewrite at a time");
+        assert_eq!(bind_plan(true, 7, 62, THIN_ON, false, 0), ShardOuter, "deferred lists: tables owned per rewrite");
+        assert_eq!(bind_plan(false, 7, 62, THIN_ON, false, 0), Serialized, "LARP_LOCK_SHARD=0 with deferred lists");
         assert_eq!(bind_plan(false, 7, 62, THIN_OFF, false, 0), Serialized, "LARP_LOCK_SHARD=0");
         assert_eq!(bind_plan(true, 7, 65, THIN_OFF, false, 0), Serialized, "more blocks than shards");
         assert_eq!(bind_plan(true, 64, 62, THIN_OFF, false, 0), Serialized);
@@ -4675,9 +4690,22 @@ mod wave6i_tests {
             let _tables = Tables::new(62, THIN_UNKNOWN);
             global_table_bound_with(true, 3, 0, 3, leaf, some_drain);
             assert_eq!(GLOBAL_TABLE_THIN.load(Ordering::Acquire), THIN_ON);
-            // Stays serialized from then on.
-            global_table_bound_with(true, 4, 0, 4, leaf, no_drain);
+            // Sharded from then on, each outer rewrite opening the deferred
+            // lists' table ownership (`drain`).
+            static DRAINS: AtomicU32 = AtomicU32::new(0);
+            fn counted_drain() -> Option<()> {
+                DRAINS.fetch_add(1, Ordering::SeqCst);
+                Some(())
+            }
+            extern "system" fn sharded(_c: u64, b: u64) -> u64 {
+                assert!(!GLOBAL_TABLE_INSIDE.get(), "not serialized");
+                assert_eq!(HELD_GLOBAL_SHARDS.get(), 1 << b);
+                assert_eq!(DRAINS.load(Ordering::SeqCst), 1, "opened before the rewrite");
+                b
+            }
+            global_table_bound_with(true, 4, 0, 4, sharded, counted_drain);
             assert_eq!(GLOBAL_TABLE_THIN.load(Ordering::Acquire), THIN_ON);
+            assert_eq!(HELD_GLOBAL_SHARDS.get(), 0);
         }
         {
             let _tables = Tables::new(62, THIN_UNKNOWN);
