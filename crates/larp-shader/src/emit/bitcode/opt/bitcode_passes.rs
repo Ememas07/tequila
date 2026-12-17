@@ -144,6 +144,50 @@ impl Demand {
 }
 
 impl Module {
+    /// Mesh hash sequences repeatedly truncate both the inputs and output
+    /// of an unsigned multiply-add to 24 bits. Reduction modulo 2^24
+    /// commutes with both operations, including a wrapping 32-bit UMad.
+    /// Only bypass a mask when the next reduction is its sole observer.
+    pub(super) fn late_umad_masks(&self, blocked: &[u8], repl: &mut [Option<V>]) {
+        const LOW: u32 = 0x00ff_ffff;
+        let mut uses = None;
+        for block in &self.blocks {
+            for &id in &block.body {
+                let Some(result @ V::Inst(mad)) = self.and_mask(V::Inst(id), LOW) else {
+                    continue;
+                };
+                let Some(&[op, x, y, z]) = self.call_args(result, "dx.op.tertiary.i32") else {
+                    continue;
+                };
+                if self.int_k(op) != Some((32, 49)) {
+                    continue;
+                }
+                let counts = uses.get_or_insert_with(|| {
+                    let mut counts = self.instruction_uses();
+                    for md in &self.mds {
+                        if let MdDef::Value(_, V::Inst(i)) = *md {
+                            counts[i as usize] += 1;
+                        }
+                    }
+                    counts
+                });
+                if counts[mad as usize] != 1 {
+                    continue;
+                }
+                for arg in [x, y, z] {
+                    if let V::Inst(i) = arg
+                        && counts[i as usize] == 1
+                        && blocked[i as usize] == 0
+                        && let Some(src @ V::Inst(j)) = self.and_mask(arg, LOW)
+                        && blocked[j as usize] == 0
+                    {
+                        repl[i as usize] = Some(src);
+                    }
+                }
+            }
+        }
+    }
+
     /// Operations whose output depends only on the operands of this lane.
     /// Memory, handles and operations that observe other lanes end the walk.
     pub(super) fn propagates_demand(&self, op: &Op) -> bool {
@@ -1277,6 +1321,38 @@ mod tests {
         match &m.insts[inst(v) as usize].op {
             Op::Call(_, args) => args.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn late_umad_only_drops_masks_hidden_by_the_final_reduction() {
+        let _on = on();
+        for case in ["low", "wider", "input", "result", "metadata", "other_opcode"] {
+            let mut s = Shader::new(false);
+            let b = s.m.new_block();
+            let ty = s.t.i32;
+            let ptr = s.m.global("out", ty, 3);
+            let x = s.m.load(b, ptr);
+            let low = s.m.i32(0x00ff_ffff);
+            let input = s.m.bin(b, Bin::And, x, low);
+            let k = s.m.i32(12_616_645);
+            let add = s.m.i32(1_013_904_223);
+            let code = if case == "other_opcode" { 52 } else { 49 };
+            let mad = s.op(b, "tertiary.i32", Attr::ReadNone, ty, code, &[k, input, add]);
+            let mask = if case == "wider" { s.m.i32(0x0fff_ffff) } else { low };
+            let output = s.m.bin(b, Bin::And, mask, mad);
+            s.m.store(b, ptr, output);
+            match case {
+                "input" => s.m.store(b, ptr, input),
+                "result" => s.m.store(b, ptr, mad),
+                "metadata" => { s.m.md_value(mad); }
+                _ => {}
+            }
+            s.m.terminate(b, Term::Ret);
+            let mut repl = vec![None; s.m.insts.len()];
+            s.m.late_umad_masks(&s.m.heap_index_kinds(), &mut repl);
+            assert_eq!(repl[inst(input) as usize], (case == "low").then_some(x), "{case}");
+            assert_eq!(repl[inst(output) as usize], None);
         }
     }
 

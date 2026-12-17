@@ -329,6 +329,12 @@ enum SinkRematMode {
     CrossBlockRematAndIntraBlock,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LateReuse {
+    Guards { rows: bool },
+    Copies,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OptConfig {
     cse: CseScope,
@@ -2509,7 +2515,9 @@ impl Module {
                 && crate::emit::host_nvidia()
                 && (crate::emit::host_uses_wave32() || crate::emit::lower::in_lane_pairs())
             {
-                self.reuse_late_values(passes & LOADS != 0 && tune.load_vec_span.is_none());
+                let rows = passes & LOADS != 0 && tune.load_vec_span.is_none();
+                self.reuse_late_values(rows);
+                self.try_late_reuse(LateReuse::Copies);
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
@@ -2523,24 +2531,53 @@ impl Module {
     /// Never speculate a read. If a longer lifetime raises the kernel peak,
     /// retry without extending values live in the offending blocks.
     fn reuse_late_values(&mut self, rows: bool) -> bool {
+        self.try_late_reuse(LateReuse::Guards { rows })
+    }
+
+    fn try_late_reuse(&mut self, mode: LateReuse) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let tree = self.dominator_tree();
         let mut blocked = self.heap_index_kinds();
         let mut region = vec![0; self.blocks.len()];
-        let (mut repl, mut selects) = self.late_replacements(&tree, &blocked, &region, rows);
-        if (selects.is_empty() && repl.iter().all(Option::is_none)) || self.ssa_check().is_err() {
+        let (mut repl, mut selects) = self.late_replacements(&tree, &blocked, &region, mode);
+        if selects.is_empty() && repl.iter().all(Option::is_none) {
             return false;
+        }
+        let mark = self.mark();
+        // DCE empties unreachable blocks but can leave edges to live phis.
+        // The writer omits these blocks. Discard only stale terminators
+        // inside the trial and require the full SSA check to pass again.
+        let mut stale = Vec::new();
+        match self.ssa_check() {
+            Ok(()) => {}
+            Err(trial::Malformed::Predecessors) if mode == LateReuse::Copies => {
+                for (b, block) in self.blocks.iter_mut().enumerate() {
+                    if tree.idom[b] == usize::MAX && block.body.is_empty() && block.phis.is_empty() {
+                        stale.push(b);
+                        block.term = Some(Term::Ret);
+                    }
+                }
+                if self.ssa_check().is_err() {
+                    self.return_to(&mark);
+                    return false;
+                }
+            }
+            Err(_) => return false,
         }
         // The scalar estimate includes predicates. The half-register model
         // additionally charges for aggregate values carried across edges.
         let peak = self.compute_liveness_info(&tree).5;
         let Some(weighted) = pressure::widening_peaks(self).and_then(|p| p.into_iter().max()) else {
+            self.return_to(&mark);
             return false;
         };
-        let mark = self.mark();
-        for attempt in 0..3 {
+        let retries = if mode == LateReuse::Copies { 3 } else { 2 };
+        for attempt in 0..=retries {
+            for &b in &stale {
+                self.blocks[b].term = Some(Term::Ret);
+            }
             for (id, op) in selects.drain(..) {
                 self.insts[id as usize].op = op;
             }
@@ -2563,7 +2600,7 @@ impl Module {
                 self.return_to(&mark);
                 break;
             }
-            if attempt == 2 {
+            if attempt == retries {
                 self.return_to(&mark);
                 break;
             }
@@ -2571,15 +2608,30 @@ impl Module {
                 self.return_to(&mark);
                 break;
             };
-            // Exclude the values carried through the peak and split the
-            // search there. The latter also bounds new lifetimes if another
-            // copy becomes the representative on the retry.
+            // Split the search at each hot block. In the copy round keep
+            // local runs either side of its busiest point: only the values
+            // live there need to be excluded on the first retry. Check both
+            // peaks again, retiring the whole block if it is still too hot.
             let mut cut = 0;
             for &b in &tree.order {
                 if hot(b) {
+                    let spike = if mode == LateReuse::Copies && region[b] != usize::MAX {
+                        p.points[b].iter().position(|&n| n == p.peaks[b])
+                    } else {
+                        None
+                    };
                     region[b] = usize::MAX;
-                    for &i in p.live_in[b].iter().chain(&self.blocks[b].body) {
+                    for &i in &p.live_in[b] {
                         blocked[i as usize] = 1;
+                    }
+                    for &i in &self.blocks[b].body {
+                        if spike.is_none_or(|at| {
+                            p.spans[i as usize]
+                                .iter()
+                                .any(|(block, span)| *block == b && span.contains(&at))
+                        }) {
+                            blocked[i as usize] = 1;
+                        }
                     }
                 }
                 if region[b] == usize::MAX {
@@ -2588,8 +2640,17 @@ impl Module {
                     region[b] = cut;
                 }
             }
+            if mode == LateReuse::Copies && attempt != 0 {
+                // In loops a different copy can take over the same long
+                // lifetime on each retry. Retire the whole group together.
+                for (id, v) in repl.iter().enumerate() {
+                    if let Some(V::Inst(i)) = *v && blocked[i as usize] != 0 {
+                        blocked[id] = 1;
+                    }
+                }
+            }
             self.return_to(&mark);
-            (repl, selects) = self.late_replacements(&tree, &blocked, &region, rows);
+            (repl, selects) = self.late_replacements(&tree, &blocked, &region, mode);
             if selects.is_empty() && repl.iter().all(Option::is_none) {
                 break;
             }
@@ -2602,9 +2663,14 @@ impl Module {
         tree: &Tree,
         blocked: &[u8],
         region: &[usize],
-        rows: bool,
+        mode: LateReuse,
     ) -> (Vec<Option<V>>, Vec<(u32, Op)>) {
+        let copies = mode == LateReuse::Copies;
+        let rows = matches!(mode, LateReuse::Guards { rows: true });
         let mut repl = vec![None; self.insts.len()];
+        if copies && bitcode_passes::bitcode_passes_enabled() {
+            self.late_umad_masks(blocked, &mut repl);
+        }
         let mut selects = Vec::new();
         let mut seen = FxHashMap::default();
         let mut undo = Vec::new();
@@ -2618,15 +2684,33 @@ impl Module {
             }
             stack.push((b, Some(undo.len())));
             stack.extend(tree.children[b].iter().rev().map(|&child| (child, None)));
-            if region[b] == usize::MAX {
-                continue;
-            }
+            // Hot blocks have a private numbering table. Other regions
+            // use at most blocks.len() consecutive numbers starting at 0.
+            let scope = if region[b] == usize::MAX {
+                if !copies {
+                    continue;
+                }
+                self.blocks.len() + b
+            } else {
+                region[b]
+            };
             for &id in &self.blocks[b].body {
                 let inst = &self.insts[id as usize];
-                if blocked[id as usize] != 0 {
+                if blocked[id as usize] != 0 || repl[id as usize].is_some() {
                     continue;
                 }
                 match &inst.op {
+                    // Give rematerialized address arithmetic and register
+                    // copies a separate pressure trial. An expensive shift
+                    // lifetime must never displace a successful CBV reuse.
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, ..)
+                        if copies && self.int_bits(inst.ty).is_some() => {}
+                    Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, _, shift)
+                        if copies && self.int_k(*shift)
+                            .is_some_and(|(bits, k)| k < u64::from(bits)) => {}
+                    Op::Cast(Cast::Bitcast | Cast::Trunc | Cast::ZExt | Cast::SExt, _)
+                    | Op::Cmp(..) | Op::Select(..) if copies => {}
+                    _ if copies => continue,
                     Op::Bin(Bin::And | Bin::Or | Bin::Xor, ..) | Op::Select(..)
                         if self.int_bits(inst.ty) == Some(1) => {}
                     Op::Bin(Bin::And, a, b)
@@ -2648,19 +2732,20 @@ impl Module {
                 let mut canonical = inst.clone();
                 map_operands(&mut canonical.op, |v| resolve(&repl, v));
                 let Some(key) = self.key_of(&canonical) else { continue };
-                let key = (region[b], key);
+                let key = (scope, key);
                 if let Some(&first) = seen.get(&key) {
                     repl[id as usize] = Some(first);
                 } else {
                     // Reuse the result of a less restrictive lane guard.
                     // select(a & b, t, f) = select(a, select(b, t, f), f).
                     // Only use an existing inner select, never build one.
-                    if let Op::Select(c, t, f) = canonical.op
+                    if !copies
+                        && let Op::Select(c, t, f) = canonical.op
                         && let Some(&Op::Bin(Bin::And, x, y)) = self.op_of(c)
                     {
                         for (a, b_cond) in [(x, y), (y, x)] {
                             let inner = Key::Select(resolve(&repl, b_cond), t, f);
-                            if let Some(&prior) = seen.get(&(region[b], inner)) {
+                            if let Some(&prior) = seen.get(&(scope, inner)) {
                                 selects.push((id, Op::Select(a, prior, f)));
                                 break;
                             }
@@ -14511,6 +14596,90 @@ mod w4_tests {
         assert_eq!(block_of(&m, keep), Some(exit));
         assert_eq!(block_of(&m, dup), None);
         assert_eq!(m.peak_live_scalars(), 64);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn late_copies_can_retire_only_unreachable_predecessors() {
+        for reachable in [false, true] {
+            let mut m = Module::default();
+            let [entry, extra, join] = std::array::from_fn(|_| m.new_block());
+            let ty = m.int(32);
+            let ptr = m.global("out", ty, 3);
+            let x = m.load(entry, ptr);
+            let five = m.i32(5);
+            let first = m.bin(entry, Bin::LShr, x, five);
+            let cond = m.cmp(entry, pred::EQ, x, five);
+            let br = if reachable { Term::CondBr(cond, extra, join) } else { Term::Br(join) };
+            m.terminate(entry, br);
+            m.terminate(extra, Term::Br(join));
+            let phi = m.phi(join, ty);
+            m.set_phi(phi, vec![(first, entry)]);
+            let dup = m.bin(join, Bin::LShr, x, five);
+            m.store(join, ptr, dup);
+            m.store(join, ptr, phi);
+            m.terminate(join, Term::Ret);
+            assert_eq!(m.ssa_check(), Err(trial::Malformed::Predecessors));
+            assert_eq!(m.try_late_reuse(LateReuse::Copies), !reachable);
+            assert_eq!(block_of(&m, dup), reachable.then_some(join));
+            assert_eq!(m.ssa_check().is_ok(), !reachable);
+        }
+    }
+
+    #[test]
+    fn late_copies_keep_independent_shifts_in_a_peak_block() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let ptr = m.global("out", ty, 3);
+        let x = m.load(b, ptr);
+        let shift = m.i32(26);
+        let first = m.bin(b, Bin::LShr, x, shift);
+        m.store(b, ptr, first);
+        let held: Vec<_> = (0..47).map(|_| m.load(b, ptr)).collect();
+        for v in held {
+            m.store(b, ptr, v);
+        }
+        let second = m.bin(b, Bin::LShr, x, shift);
+        m.store(b, ptr, second);
+        m.store(b, ptr, x);
+        let y = m.load(b, ptr);
+        let a = m.bin(b, Bin::LShr, y, shift);
+        let dup = m.bin(b, Bin::LShr, y, shift);
+        m.store(b, ptr, a);
+        m.store(b, ptr, dup);
+        m.terminate(b, Term::Ret);
+        assert_eq!(m.peak_live_scalars(), 48);
+        assert!(m.try_late_reuse(LateReuse::Copies));
+        assert_eq!(block_of(&m, second), Some(b));
+        assert_eq!(block_of(&m, dup), None);
+        assert_eq!(m.peak_live_scalars(), 48);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn late_copies_share_bit_patterns_without_changing_float_math() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let float = m.float();
+        let ptr = m.global("out", ty, 3);
+        let bits = m.load(b, ptr);
+        let a = m.cast(b, Cast::Bitcast, bits, float);
+        let dup = m.cast(b, Cast::Bitcast, bits, float);
+        let x = m.bin(b, Bin::Mul, a, a);
+        let y = m.bin(b, Bin::Mul, dup, dup);
+        for product in [x, y] {
+            let v = m.cast(b, Cast::Bitcast, product, ty);
+            m.store(b, ptr, v);
+        }
+        m.terminate(b, Term::Ret);
+        assert!(m.try_late_reuse(LateReuse::Copies));
+        assert_eq!(block_of(&m, dup), None);
+        for product in [x, y] {
+            assert_eq!(block_of(&m, product), Some(b));
+            assert!(matches!(m.op_of(product), Some(&Op::Bin(Bin::Mul, l, r)) if (l, r) == (a, a)));
+        }
         assert_eq!(m.ssa_check(), Ok(()));
     }
 
