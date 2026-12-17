@@ -3596,6 +3596,189 @@ pub(crate) mod stats {
     }
 }
 
+// ---- sorted ray-tracing address ranges (`LARP_BARRIERS_SORTED_RT`) ----
+//
+// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later). A build batch
+// asks, for each build, whether its result or scratch range meets one an
+// earlier build of the batch wrote; a list of half-open `[start, end)` GPU
+// ranges kept sorted by start and coalesced answers in O(log K) and grows
+// without the node allocations of a tree.
+
+/// True if any non-empty half-open range of `incoming` meets one of `sorted`
+/// (sorted ascending by start and coalesced, as [`merge_sorted_ranges`]
+/// keeps it). O(M log K).
+pub(crate) fn ranges_overlap_sorted(sorted: &[(u64, u64)], incoming: &[(u64, u64)]) -> bool {
+    let (Some(first), Some(last)) = (sorted.first(), sorted.last()) else { return false };
+    let (min_start, max_end) = (first.0, last.1);
+    incoming.iter().any(|&(s, e)| {
+        if e <= s || e <= min_start || s >= max_end {
+            return false;
+        }
+        // The last range starting before `e`: coalesced ranges end in the
+        // order they start, so it is the only one that can reach past `s`.
+        let i = sorted.partition_point(|&(start, _)| start < e);
+        i > 0 && sorted[i - 1].1 > s
+    })
+}
+
+/// Adds `incoming` to `dst`, keeping it sorted ascending by start and
+/// coalesced (overlapping or touching ranges joined; empty ones dropped).
+/// The batch form of [`insert_sorted_range`] (the build batch inserts one
+/// range a build), and its reference in the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn merge_sorted_ranges(dst: &mut Vec<(u64, u64)>, incoming: &[(u64, u64)]) {
+    let before = dst.len();
+    dst.extend(incoming.iter().copied().filter(|&(s, e)| s < e));
+    if dst.len() == before || dst.len() <= 1 {
+        return;
+    }
+    dst.sort_unstable_by_key(|&(s, _)| s);
+    let mut write = 0usize;
+    for read in 1..dst.len() {
+        let (s, e) = dst[read];
+        if s <= dst[write].1 {
+            dst[write].1 = dst[write].1.max(e);
+        } else {
+            write += 1;
+            dst[write] = (s, e);
+        }
+    }
+    dst.truncate(write + 1);
+}
+
+/// Adds the one range `[s, e)` to sorted, coalesced `dst` in O(log K) plus a
+/// move of the tail: the per-build insert of a batch.
+pub(crate) fn insert_sorted_range(dst: &mut Vec<(u64, u64)>, s: u64, e: u64) {
+    if e <= s {
+        return;
+    }
+    // The first range ending at or after `s` (touching joins), and the first
+    // starting after `e`: those between them join the new one.
+    let lo = dst.partition_point(|&(_, end)| end < s);
+    let hi = dst.partition_point(|&(start, _)| start <= e);
+    if lo == hi {
+        dst.insert(lo, (s, e));
+        return;
+    }
+    let joined = (dst[lo].0.min(s), dst[hi - 1].1.max(e));
+    dst[lo] = joined;
+    dst.drain(lo + 1..hi);
+}
+
+/// The ranges written so far in a ray-tracing build batch: a sorted,
+/// coalesced list ([`ranges_overlap_sorted`], `LARP_BARRIERS_SORTED_RT`,
+/// on by default), or a tree of ranges by start (switch off).
+pub(crate) enum RtRanges {
+    Sorted(Vec<(u64, u64)>),
+    Tree(std::collections::BTreeMap<u64, u64>),
+}
+
+impl Default for RtRanges {
+    fn default() -> Self {
+        Self::new(crate::perf_flags::barriers_sorted_rt())
+    }
+}
+
+impl RtRanges {
+    pub(crate) fn new(sorted: bool) -> Self {
+        if sorted { Self::Sorted(Vec::new()) } else { Self::Tree(std::collections::BTreeMap::new()) }
+    }
+
+    /// Whether `[at, end)` meets a range added since the last clear.
+    pub(crate) fn overlaps(&self, at: u64, end: u64) -> bool {
+        match self {
+            Self::Sorted(v) => ranges_overlap_sorted(v, &[(at, end)]),
+            // Ranges added to the tree are disjoint (an overlap is a
+            // dependency that clears it), so the last one starting before
+            // `end` is the only one that can reach past `at`.
+            Self::Tree(t) => t.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end),
+        }
+    }
+
+    pub(crate) fn insert(&mut self, at: u64, end: u64) {
+        match self {
+            Self::Sorted(v) => insert_sorted_range(v, at, end),
+            Self::Tree(t) => {
+                t.insert(at, end);
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match self {
+            Self::Sorted(v) => v.clear(),
+            Self::Tree(t) => t.clear(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod sorted_rt_range_tests {
+    use super::*;
+
+    #[test]
+    fn merge_sorted_ranges_sorts_coalesces_and_drops_empty() {
+        let mut merged = Vec::new();
+        merge_sorted_ranges(&mut merged, &[(0x3000, 0x4000), (0x1000, 0x2000), (0x2000, 0x2800), (0x5000, 0x5000)]);
+        assert_eq!(merged, [(0x1000, 0x2800), (0x3000, 0x4000)]);
+        assert!(!ranges_overlap_sorted(&merged, &[(0x2800, 0x3000), (0x4000, 0x5000)]));
+        assert!(ranges_overlap_sorted(&merged, &[(0x27ff, 0x3000)]));
+        assert!(ranges_overlap_sorted(&merged, &[(0x0, 0x1001)]));
+        assert!(ranges_overlap_sorted(&merged, &[(0x3500, 0x3600)]));
+        assert!(!ranges_overlap_sorted(&merged, &[(0x3500, 0x3500)]), "an empty range meets nothing");
+        merge_sorted_ranges(&mut merged, &[(0x2800, 0x3000)]);
+        assert_eq!(merged, [(0x1000, 0x4000)]);
+        assert!(!ranges_overlap_sorted(&[], &[(0, u64::MAX)]));
+    }
+
+    #[test]
+    fn insert_sorted_range_matches_merge_and_a_brute_force_overlap() {
+        // A small deterministic generator: no extra dependency.
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let mut inserted = Vec::new();
+            let mut merged = Vec::new();
+            let mut all: Vec<(u64, u64)> = Vec::new();
+            for _ in 0..24 {
+                let s = next(64) * 16;
+                let e = s + next(8) * 16;
+                insert_sorted_range(&mut inserted, s, e);
+                merge_sorted_ranges(&mut merged, &[(s, e)]);
+                all.push((s, e));
+                assert_eq!(inserted, merged);
+                assert!(inserted.windows(2).all(|w| w[0].1 < w[1].0), "sorted, coalesced: {inserted:?}");
+                let qs = next(64) * 16;
+                let qe = qs + next(16) * 16 + 8;
+                let brute = all.iter().any(|&(s, e)| s < e && qs < e && s < qe);
+                assert_eq!(ranges_overlap_sorted(&inserted, &[(qs, qe)]), brute, "{qs:#x}..{qe:#x} in {inserted:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rt_ranges_answer_alike_sorted_or_tree_for_disjoint_inserts() {
+        for sorted in [true, false] {
+            let mut r = RtRanges::new(sorted);
+            assert!(!r.overlaps(0, u64::MAX));
+            r.insert(0x1000, 0x2000);
+            r.insert(0x4000, 0x4100);
+            assert!(r.overlaps(0x1fff, 0x3000));
+            assert!(!r.overlaps(0x2000, 0x4000), "half-open: touching is not meeting");
+            assert!(r.overlaps(0x0, 0x1001));
+            assert!(r.overlaps(0x40ff, 0x5000));
+            assert!(!r.overlaps(0x4100, 0x5000));
+            r.clear();
+            assert!(!r.overlaps(0x1000, 0x2000));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
