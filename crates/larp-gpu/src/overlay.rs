@@ -17,11 +17,18 @@
 //! uploaded by its own worker, so a present only records the copy.
 
 pub mod advisor;
+mod canvas;
 mod font;
 pub mod perf;
+mod tequila_ui;
+mod theme;
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use theme::palette;
+#[cfg(test)]
+use theme::OverlayPalette;
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +160,17 @@ pub fn show(panel: Panel) {
 
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
+    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     take_away(Place::Middle);
+}
+
+/// Cached Tequila F10 layout for exact pointer / FOV slider hit-testing.
+static LAST_MENU_LAYOUT: Mutex<Option<((u32, u32), tequila_ui::MenuLayout)>> = Mutex::new(None);
+
+/// Opt-out switch (`LARP_OVERLAY_LEGACY=1`) to fall back to the classic grid F10 menu.
+fn legacy_menu_forced() -> bool {
+    static LEGACY: OnceLock<bool> = OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("LARP_OVERLAY_LEGACY").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Shows `panel` in the top left corner from the next present on, in place
@@ -253,224 +270,6 @@ impl Look {
     }
 }
 
-/// Theme palette for all in-game overlays (F9 performance HUD, F10 settings
-/// menu, and pipeline compilation banner). Mirrors the Tequila launcher's CSS
-/// design tokens (`launcher/src/theme.css`), defaulting to **Sunset** (deep
-/// navy & neon pink, the launcher's default theme) and overridable via
-/// `LARP_OVERLAY_THEME`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct OverlayPalette {
-    bg: [u8; 3],
-    bg_elevated: [u8; 3],
-    surface: [u8; 3],
-    surface_hover: [u8; 3],
-    border: [u8; 3],
-    border_strong: [u8; 3],
-    fg: [u8; 3],
-    fg_muted: [u8; 3],
-    fg_subtle: [u8; 3],
-    accent: [u8; 3],
-    ok: [u8; 3],
-    warn: [u8; 3],
-    danger: [u8; 3],
-}
-
-fn blend(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
-    std::array::from_fn(|i| (f32::from(a[i]) + (f32::from(b[i]) - f32::from(a[i])) * t).round().clamp(0.0, 255.0) as u8)
-}
-
-fn parse_hex_rgb(value: &str) -> Option<[u8; 3]> {
-    let hex = value.trim().strip_prefix('#').unwrap_or(value.trim());
-    if hex.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some([r, g, b])
-}
-
-impl OverlayPalette {
-    /// The Tequila launcher's default theme ("sunset").
-    const SUNSET: Self = Self {
-        bg: [0x07, 0x14, 0x2b],
-        bg_elevated: [0x0b, 0x1d, 0x3d],
-        surface: [0x11, 0x29, 0x54],
-        surface_hover: [0x17, 0x37, 0x6e],
-        border: [0x1e, 0x3e, 0x78],
-        border_strong: [0x39, 0x68, 0xb8],
-        fg: [0xf3, 0xf7, 0xff],
-        fg_muted: [0xa9, 0xc2, 0xe8],
-        fg_subtle: [0x6d, 0x8c, 0xc0],
-        accent: [0xff, 0x74, 0xbe],
-        ok: [0x5e, 0xea, 0xd4],
-        warn: [0xfb, 0xbf, 0x24],
-        danger: [0xfb, 0x71, 0x85],
-    };
-
-    const EMBER: Self = Self {
-        bg: [0x0c, 0x0b, 0x0a],
-        bg_elevated: [0x14, 0x12, 0x10],
-        surface: [0x1c, 0x19, 0x17],
-        surface_hover: [0x26, 0x22, 0x1f],
-        border: [0x2a, 0x25, 0x22],
-        border_strong: [0x43, 0x3b, 0x35],
-        fg: [0xf5, 0xf2, 0xee],
-        fg_muted: [0xa8, 0x9f, 0x96],
-        fg_subtle: [0x73, 0x6a, 0x62],
-        accent: [0xf9, 0x73, 0x16],
-        ok: [0x4a, 0xde, 0x80],
-        warn: [0xfb, 0xbf, 0x24],
-        danger: [0xf8, 0x71, 0x71],
-    };
-
-    const OBSIDIAN: Self = Self {
-        bg: [0x0c, 0x0c, 0x0c],
-        bg_elevated: [0x12, 0x12, 0x12],
-        surface: [0x18, 0x18, 0x18],
-        surface_hover: [0x22, 0x22, 0x22],
-        border: [0x26, 0x26, 0x26],
-        border_strong: [0x3e, 0x3e, 0x3e],
-        fg: [0xf2, 0xf2, 0xf2],
-        fg_muted: [0xa3, 0xa3, 0xa3],
-        fg_subtle: [0x6e, 0x6e, 0x6e],
-        accent: [0xf5, 0xf5, 0xf5],
-        ok: [0x7f, 0xa6, 0x8a],
-        warn: [0xbf, 0xa0, 0x6c],
-        danger: [0xbf, 0x75, 0x75],
-    };
-
-    const PAPER: Self = Self {
-        bg: [0xf7, 0xf6, 0xf3],
-        bg_elevated: [0xfd, 0xfd, 0xfc],
-        surface: [0xef, 0xed, 0xe8],
-        surface_hover: [0xe5, 0xe2, 0xdb],
-        border: [0xde, 0xdb, 0xd4],
-        border_strong: [0xb5, 0xb0, 0xa6],
-        fg: [0x14, 0x14, 0x13],
-        fg_muted: [0x52, 0x50, 0x4c],
-        fg_subtle: [0x82, 0x7f, 0x78],
-        accent: [0x14, 0x14, 0x13],
-        ok: [0x3f, 0x6b, 0x4b],
-        warn: [0x8f, 0x6c, 0x2e],
-        danger: [0x94, 0x3d, 0x3d],
-    };
-
-    const ZINC: Self = Self {
-        bg: [0x18, 0x18, 0x1b],
-        bg_elevated: [0x1f, 0x1f, 0x23],
-        surface: [0x27, 0x27, 0x2c],
-        surface_hover: [0x31, 0x31, 0x38],
-        border: [0x32, 0x32, 0x3a],
-        border_strong: [0x4d, 0x4d, 0x59],
-        fg: [0xf4, 0xf4, 0xf6],
-        fg_muted: [0xa1, 0xa1, 0xaa],
-        fg_subtle: [0x71, 0x71, 0x7a],
-        accent: [0xf4, 0xf4, 0xf6],
-        ok: [0x7e, 0xa6, 0x8d],
-        warn: [0xc2, 0xa4, 0x6e],
-        danger: [0xc2, 0x78, 0x7c],
-    };
-
-    const CHALK: Self = Self {
-        bg: [0xe6, 0xe6, 0xe4],
-        bg_elevated: [0xf0, 0xf0, 0xee],
-        surface: [0xdc, 0xdc, 0xd9],
-        surface_hover: [0xd0, 0xd0, 0xcc],
-        border: [0xc4, 0xc4, 0xc0],
-        border_strong: [0x92, 0x92, 0x8d],
-        fg: [0x17, 0x17, 0x17],
-        fg_muted: [0x4a, 0x4a, 0x48],
-        fg_subtle: [0x72, 0x72, 0x6f],
-        accent: [0x1a, 0x1a, 0x1a],
-        ok: [0x38, 0x61, 0x44],
-        warn: [0x87, 0x64, 0x28],
-        danger: [0x8c, 0x38, 0x38],
-    };
-
-    const INK: Self = Self {
-        bg: [0x00, 0x00, 0x00],
-        bg_elevated: [0x08, 0x08, 0x08],
-        surface: [0x11, 0x11, 0x11],
-        surface_hover: [0x1d, 0x1d, 0x1d],
-        border: [0x2c, 0x2c, 0x2c],
-        border_strong: [0x68, 0x68, 0x68],
-        fg: [0xff, 0xff, 0xff],
-        fg_muted: [0xc2, 0xc2, 0xc2],
-        fg_subtle: [0x80, 0x80, 0x80],
-        accent: [0xff, 0xff, 0xff],
-        ok: [0xff, 0xff, 0xff],
-        warn: [0xb8, 0xb8, 0xb8],
-        danger: [0xff, 0xff, 0xff],
-    };
-
-    fn from_preset(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "sunset" | "tequila" => Some(Self::SUNSET),
-            "ember" => Some(Self::EMBER),
-            "obsidian" => Some(Self::OBSIDIAN),
-            "paper" => Some(Self::PAPER),
-            "zinc" => Some(Self::ZINC),
-            "chalk" => Some(Self::CHALK),
-            "ink" => Some(Self::INK),
-            _ => None,
-        }
-    }
-
-    fn parse(spec: &str) -> Self {
-        let mut p = Self::SUNSET;
-        for part in spec.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((key, val)) = part.split_once('=') {
-                if key.eq_ignore_ascii_case("preset") {
-                    if let Some(preset) = Self::from_preset(val) {
-                        p = preset;
-                    }
-                    continue;
-                }
-                let Some(rgb) = parse_hex_rgb(val) else { continue };
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "bg" => p.bg = rgb,
-                    "bg-elevated" => p.bg_elevated = rgb,
-                    "surface" => p.surface = rgb,
-                    "surface-hover" => p.surface_hover = rgb,
-                    "border" => p.border = rgb,
-                    "border-strong" => p.border_strong = rgb,
-                    "fg" => p.fg = rgb,
-                    "fg-muted" => p.fg_muted = rgb,
-                    "fg-subtle" => p.fg_subtle = rgb,
-                    "accent" => p.accent = rgb,
-                    "ok" => p.ok = rgb,
-                    "warn" => p.warn = rgb,
-                    "danger" => p.danger = rgb,
-                    _ => {}
-                }
-            } else if let Some(preset) = Self::from_preset(part) {
-                p = preset;
-            }
-        }
-        p
-    }
-
-    fn selected_band(&self) -> [u8; 3] {
-        blend(self.surface, self.accent, 0.20)
-    }
-
-    fn text(&self) -> [u8; 3] {
-        blend(self.fg, self.fg_muted, 0.12)
-    }
-}
-
-fn palette() -> &'static OverlayPalette {
-    static PALETTE: OnceLock<OverlayPalette> = OnceLock::new();
-    PALETTE.get_or_init(|| {
-        std::env::var("LARP_OVERLAY_THEME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| OverlayPalette::parse(&s))
-            .unwrap_or(OverlayPalette::SUNSET)
-    })
-}
-
 pub(crate) fn accent_rgb() -> [u8; 3] {
     palette().accent
 }
@@ -556,7 +355,20 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
         return None;
     }
     let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
-    slider_column(&guard.as_ref()?.1, output, cursor, dragging)
+    let panel = &guard.as_ref()?.1;
+    if !legacy_menu_forced() && tequila_ui::is_settings_menu(panel) {
+        let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((size, layout)) = cached.as_ref()
+            && *size == output
+        {
+            return layout.slider_column(output.0, output.1, cursor, dragging);
+        }
+        drop(cached);
+        let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
+        let layout = tequila_ui::MenuLayout::compute(&model, output.0, output.1)?;
+        return layout.slider_column(output.0, output.1, cursor, dragging);
+    }
+    slider_column(panel, output, cursor, dragging)
 }
 
 fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], dragging: bool) -> Option<f32> {
@@ -846,6 +658,242 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
 pub(crate) use copy::record;
 use copy::{Output as CornerOutput, Prepared, prepare_corner};
 
+/// Hardware alpha-blending pass for translucent Tequila glassmorphism panels:
+/// draws a single scissor-clipped fullscreen triangle reading tightly-packed
+/// straight-alpha RGBA pixels from an upload buffer, supporting SDR UNORM,
+/// linear/scRGB RGBA16F, and HDR10 BT.2020 PQ R10G10B10A2 back buffers.
+mod blend {
+    use std::sync::{Mutex, OnceLock};
+
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::s;
+
+    use crate::host::{Host, transition};
+
+    const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
+cbuffer Set : register(b0) {
+    uint left;
+    uint top;
+    uint pitch;
+    uint linear_light;
+    uint wide;
+    uint high;
+    uint pq;
+    float paper_white;
+};
+ByteAddressBuffer picture : register(t0);
+static const float PQ_M1 = 0.1593017578125;
+static const float PQ_M2 = 78.84375;
+static const float PQ_C1 = 0.8359375;
+static const float PQ_C2 = 18.8515625;
+static const float PQ_C3 = 18.6875;
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+[RootSignature(RS)]
+float4 corner(uint i : SV_VertexID) : SV_Position {
+    return float4(float(i & 1) * 4.0 - 1.0, float(i >> 1) * 4.0 - 1.0, 0.0, 1.0);
+}
+[RootSignature(RS)]
+float4 shade(float4 at : SV_Position) : SV_Target {
+    uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
+    uint word = picture.Load(p.y * pitch + p.x * 4);
+    float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    if (linear_light != 0) {
+        float3 lo = c.rgb / 12.92;
+        float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
+        c.rgb = lerp(hi, lo, step(c.rgb, 0.04045));
+        if (linear_light == 2) {
+            c.rgb *= paper_white / 80.0;
+        }
+    }
+    if (pq != 0) {
+        c.rgb = mul(BT709_TO_BT2020, pow(c.rgb, 2.2)) * (paper_white / 10000.0);
+        float3 q = pow(saturate(c.rgb), PQ_M1);
+        c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1.0 + PQ_C3 * q), PQ_M2);
+    }
+    return c;
+}
+"#;
+
+    struct Pass {
+        root: ID3D12RootSignature,
+        vs: Vec<u8>,
+        ps: Vec<u8>,
+        made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    }
+    unsafe impl Send for Pass {}
+    unsafe impl Sync for Pass {}
+
+    fn pass(host: &Host) -> Option<&'static Pass> {
+        static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+        PASS.get_or_init(|| {
+            let made = || -> windows::core::Result<Pass> {
+                let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
+                let ps = crate::host::compile(SOURCE, s!("shade"), s!("ps_5_1"))?;
+                let root: ID3D12RootSignature = unsafe { host.device.CreateRootSignature(0, &ps[..])? };
+                Ok(Pass {
+                    root,
+                    vs,
+                    ps,
+                    made: Mutex::default(),
+                })
+            };
+            made()
+                .inspect_err(|e| tracing::warn!(error = %e, "overlay: no blend pass, drawing Tequila menu solid"))
+                .ok()
+        })
+        .as_ref()
+    }
+
+    fn pipeline(host: &Host, pass: &Pass, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+        let mut made = pass.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, p)) = made.iter().find(|m| m.0 == format.0) {
+            return p.clone();
+        }
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_SRC_ALPHA,
+            DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ZERO,
+            DestBlendAlpha: D3D12_BLEND_ONE,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            RenderTargetWriteMask: 0x7,
+            ..Default::default()
+        };
+        let mut formats = [DXGI_FORMAT(0); 8];
+        formats[0] = format;
+        let p = unsafe {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&pass.root),
+                VS: code(&pass.vs[..]),
+                PS: code(&pass.ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&desc)
+        }
+        .inspect_err(|e| tracing::warn!(error = %e, format = format.0, "overlay: no blend pipeline for format"))
+        .ok();
+        made.push((format.0, p.clone()));
+        p
+    }
+
+    pub(super) fn hdr_blend_modes(format: DXGI_FORMAT, hdr_active: bool) -> (u32, u32) {
+        let linear = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            if hdr_active { 2 } else { 1 }
+        } else {
+            0
+        };
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active);
+        (linear, pq)
+    }
+
+    fn takes(format: DXGI_FORMAT) -> bool {
+        [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ]
+        .contains(&format)
+    }
+
+    pub(super) fn ready(host: &Host, format: DXGI_FORMAT) -> bool {
+        takes(format) && pass(host).is_some_and(|p| pipeline(host, p, format).is_some())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        picture: &ID3D12Resource,
+        pitch: u32,
+        at: (u32, u32),
+        size: (u32, u32),
+    ) -> bool {
+        if !takes(format) || at.0 >= width || at.1 >= height {
+            return false;
+        }
+        let Some(pass) = pass(host) else { return false };
+        let Some(pipeline) = pipeline(host, pass, format) else { return false };
+        let rtv = host.rtv(0, Some(back), None);
+        let (linear, pq) = hdr_blend_modes(format, crate::hdr::hdr_active());
+        let words = [
+            at.0,
+            at.1,
+            pitch,
+            linear,
+            size.0.max(1),
+            size.1.max(1),
+            pq,
+            crate::hdr::paper_white().to_bits(),
+        ];
+        let rect = RECT {
+            left: at.0 as i32,
+            top: at.1 as i32,
+            right: (at.0 + size.0).min(width) as i32,
+            bottom: (at.1 + size.1).min(height) as i32,
+        };
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            list.SetGraphicsRootSignature(&pass.root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[rect]);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+            );
+            list.DrawInstanced(3, 1, 0, 0);
+            list.ResourceBarrier(&[transition(
+                back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+        true
+    }
+}
+
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
     use std::sync::Mutex;
@@ -853,7 +901,11 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode_with_white, perf, raster, scale, size};
+    use super::{
+        LAST_MENU_LAYOUT, Look, PLACES, Panel, Picture, Place, SLOTS, Texel, advisor, blend,
+        changed_panel, encode_with_white, legacy_menu_forced, perf, raster, scale, size,
+        tequila_ui,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -873,6 +925,8 @@ mod copy {
         /// Kept, so a panel that fits nowhere costs nothing at each present
         /// until it, the output or its room changes.
         look: Option<Look>,
+        /// Last telemetry epoch painted onto the Tequila F10 menu header.
+        telemetry_epoch: u64,
     }
 
     /// What the advisor's panel keeps clear of, in the output's pixels,
@@ -918,6 +972,7 @@ mod copy {
         buffer: ID3D12Resource,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
+        blend: bool,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1080,7 +1135,37 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
-        Some(Prepared { buffer, footprint, inset })
+        Some(Prepared { buffer, footprint, inset, blend: false })
+    }
+
+    fn prepare_blended_rgba(
+        host: &crate::host::Host,
+        width: u32,
+        height: u32,
+        rgba: &[[u8; 4]],
+    ) -> Option<Prepared> {
+        let pitch = u64::from(width) * 4;
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(height))?;
+        // SAFETY: the new mapped buffer holds `rgba.len() * 4` bytes; nothing reads it yet.
+        unsafe {
+            std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4);
+        }
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        Some(Prepared {
+            buffer,
+            footprint,
+            inset: 0,
+            blend: true,
+        })
     }
 
     pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
@@ -1150,20 +1235,39 @@ mod copy {
         let Output { width, height, .. } = output;
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
-            return record_prepared(list, back, width, height, place, room, &ready);
+            return record_prepared(host, list, back, output.format, width, height, place, room, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
+        let use_tequila = place == Place::Middle && !legacy_menu_forced() && tequila_ui::is_settings_menu(&d.source);
+        if use_tequila {
+            let epoch = advisor::telemetry_epoch();
+            if d.telemetry_epoch != epoch {
+                d.panel = None;
+                d.telemetry_epoch = epoch;
+            }
+        }
         if d.panel.is_none() {
             // A panel that fits nowhere returns here until it, the output
             // or its room changes. A failed upload is tried again at the
             // next present.
             let look = d.look?;
-            let picture = raster(&d.source, look);
-            let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
-            d.panel = Some(prepare(host, &picture, output, texel, inset)?);
+            if use_tequila {
+                let (pw, ph, rgba, rgb, layout) = tequila_ui::paint_settings_panel(&d.source, width, height)?;
+                *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
+                d.panel = Some(if blend::ready(host, output.format) {
+                    prepare_blended_rgba(host, pw, ph, &rgba)?
+                } else {
+                    let picture = Picture { width: pw, height: ph, pixels: rgb };
+                    prepare(host, &picture, output, texel, 0)?
+                });
+            } else {
+                let picture = raster(&d.source, look);
+                let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+                d.panel = Some(prepare(host, &picture, output, texel, inset)?);
+            }
         }
-        record_prepared(list, back, width, height, place, room, d.panel.as_ref()?)
+        record_prepared(host, list, back, output.format, width, height, place, room, d.panel.as_ref()?)
     }
 
     /// Cache the generation even when it cannot fit. Changing output or
@@ -1179,15 +1283,27 @@ mod copy {
         let number = drawn.as_ref().map_or(0, |d| d.number);
         if let Some((number, source)) = changed(number) {
             // Even an unrenderable replacement invalidates the old upload.
-            *drawn = Some(Drawn { output, panel: None, number, source, room, look: None });
+            *drawn = Some(Drawn {
+                output,
+                panel: None,
+                number,
+                source,
+                room,
+                look: None,
+                telemetry_epoch: advisor::telemetry_epoch(),
+            });
         } else if drawn.as_ref().is_some_and(|d| d.output == output && d.room == room) {
             return drawn.as_mut();
         }
         let d = drawn.as_mut()?;
         let look = match place {
             Place::Middle => {
-                let s = scale(&d.source, output.width, output.height);
-                (s > 0).then(|| Look::menu(s))
+                if !legacy_menu_forced() && tequila_ui::is_settings_menu(&d.source) {
+                    (output.width >= 640 && output.height >= 360).then(|| Look::menu(1))
+                } else {
+                    let s = scale(&d.source, output.width, output.height);
+                    (s > 0).then(|| Look::menu(s))
+                }
             }
             Place::Corner | Place::Top => corner_look(&d.source, output),
             Place::Alert => {
@@ -1205,18 +1321,21 @@ mod copy {
         Some(d)
     }
 
-    /// Records the copy of `panel` at `place`; the buffer copied from, and
-    /// where it went: x, y, width and height.
+    /// Records the copy (or alpha-blend) of `panel` at `place`; the buffer
+    /// read from, and where it went: x, y, width and height.
+    #[allow(clippy::too_many_arguments)]
     fn record_prepared(
+        host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
+        format: DXGI_FORMAT,
         width: u32,
         height: u32,
         place: Place,
         room: Room,
         panel: &Prepared,
     ) -> Option<(ID3D12Resource, [u32; 4])> {
-        let Prepared { buffer, footprint, inset } = panel;
+        let Prepared { buffer, footprint, inset, blend: is_blend } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1228,6 +1347,10 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
+        if *is_blend {
+            return blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, (x, y), (f.Width, f.Height))
+                .then(|| (buffer.clone(), [x, y, f.Width, f.Height]));
+        }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
@@ -1564,5 +1687,19 @@ mod theme_tests {
         assert_eq!(custom.accent, [0xff, 0x55, 0x00]);
         assert_eq!(custom.ok, [0x00, 0xff, 0x88]);
         assert_eq!(custom.fg, OverlayPalette::OBSIDIAN.fg);
+    }
+
+    #[test]
+    fn blend_shader_selects_exact_sdr_scrgb_and_hdr10_pq_modes() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R8G8B8A8_UNORM, false), (0, 0));
+        assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_B8G8R8A8_UNORM, false), (0, 0));
+        assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R10G10B10A2_UNORM, false), (0, 0));
+        assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R10G10B10A2_UNORM, true), (0, 1));
+        assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (1, 0));
+        assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (2, 0));
     }
 }

@@ -76,6 +76,7 @@ pub fn toggle() {
         Size::Off => {
             *held = None;
             sampler::clear();
+            LATEST_RATE.store(0, Ordering::Relaxed);
             super::hide_corner();
         }
         Size::Simple | Size::Full => {
@@ -108,6 +109,20 @@ pub(crate) fn presented_more(n: u64) {
 /// memory a frame copied.
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Latest smoothed `(fps, frame_ms)` published by the F9 sampler as packed f32
+/// bits (`(fps << 32) | ms`), `0` while unknown or F9 hidden.
+static LATEST_RATE: AtomicU64 = AtomicU64::new(0);
+
+/// Latest smoothed `(fps, frame_ms)` from the F9 sampler when active.
+pub(super) fn latest_rate() -> Option<(f32, f32)> {
+    let bits = LATEST_RATE.load(Ordering::Relaxed);
+    if bits == 0 {
+        return None;
+    }
+    let fps = f32::from_bits((bits >> 32) as u32);
+    let ms = f32::from_bits(bits as u32);
+    (fps.is_finite() && ms.is_finite() && fps > 0.0).then_some((fps, ms))
+}
 
 /// The frame line's figures of the second just counted (`host`'s meter).
 /// Starts the advisor's worker the first time.
@@ -833,6 +848,11 @@ mod sampler {
             }
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let title_rate = if n > 0 { f64::from(n) * 1000.0 / f64::from(sum) } else { 0.0 };
+            if n > 0 && sum > 0.0 {
+                let fps = (n as f32 * 1000.0 / sum).to_bits();
+                let ms = (sum / n as f32).to_bits();
+                super::LATEST_RATE.store((u64::from(fps) << 32) | u64::from(ms), Ordering::Relaxed);
+            }
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);

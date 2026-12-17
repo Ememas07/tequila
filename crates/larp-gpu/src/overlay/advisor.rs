@@ -858,9 +858,24 @@ fn bar_panel(diagnosis: &Diagnosis) -> Panel {
     Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }] }
 }
 
-/// The latest diagnosis, and a number that changes with its summary.
+/// The latest diagnosis, the raw sample it came from, and a generation number
+/// that changes with its summary.
 static LATEST: Mutex<Option<Diagnosis>> = Mutex::new(None);
+static LATEST_SAMPLE: Mutex<Option<AdvisorSample>> = Mutex::new(None);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static TELEMETRY_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Latest raw advisor sample (live FPS, GPU busy %, VRAM usage, feature flags)
+/// for the Tequila F10 header telemetry strip.
+pub(super) fn latest_sample() -> Option<AdvisorSample> {
+    *LATEST_SAMPLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Incremented every advisor tick (at most 2 Hz) while F10 is open so the
+/// painted menu refreshes its live telemetry pills without repainting every frame.
+pub(super) fn telemetry_epoch() -> u64 {
+    TELEMETRY_EPOCH.load(Ordering::Relaxed)
+}
 
 fn publish(diagnosis: Option<Diagnosis>) {
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -934,6 +949,7 @@ fn reset() {
         super::hide_alert();
     }
     publish(None);
+    *LATEST_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     FRAMES.store(0, Ordering::Relaxed);
 }
 
@@ -999,6 +1015,10 @@ fn tick(now: Instant, fps: Option<f32>) {
         return;
     }
     let sample = gather(fps);
+    *LATEST_SAMPLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample);
+    if super::menu_shown() {
+        TELEMETRY_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
     let diagnosis = diagnose(&sample);
     publish(Some(diagnosis));
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
