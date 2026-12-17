@@ -1,5 +1,5 @@
-//! More recording threads than the title's build has: six to eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is), plus
+//! Five recording threads with active async compute. When it is off,
+//! `LARP_SUBRENDER_WORKERS` can request up to eight. Also installs
 //! a Dynamic LPT render-phase scheduler, 4-way Lighting phase split, phase 11
 //! split, and critical-path thread priority boost (Lighting & RT phase 78) on
 //! byte-verified retail `1.0.2.1`.
@@ -333,11 +333,15 @@ mod tests {
         assert_eq!(asked_with(8, None, Some("0"), None, None), Some(8));
         assert_eq!(asked_with(8, None, Some("off"), None, None), Some(8));
         assert_eq!(asked_with(8, None, None, Some("1"), None), Some(8));
-        // Explicit worker counts always take precedence.
-        assert_eq!(asked_with(8, Some("5"), Some("0"), None, None), None);
-        assert_eq!(asked_with(8, Some("6"), Some("1"), None, None), Some(6));
-        assert_eq!(asked_with(8, Some("8"), Some("1"), None, None), Some(8));
-        assert_eq!(asked_with(8, Some("12"), None, None, None), Some(8));
+        // An explicit count or invalid override must not consume async slots.
+        for text in ["5", "6", "8", "12", "invalid"] {
+            assert_eq!(asked_with(8, Some(text), Some("1"), None, None), None);
+            assert_eq!(asked_with(8, Some(text), None, None, Some(true)), None);
+        }
+        assert_eq!(asked_with(8, Some("6"), None, Some("true"), None), None);
+        assert_eq!(asked_with(8, Some("6"), Some("Off"), None, None), None);
+        assert_eq!(asked_with(8, Some("6"), Some("0"), None, None), Some(6));
+        assert_eq!(asked_with(8, Some("12"), None, Some("1"), None), Some(8));
     }
 
     #[test]
@@ -445,6 +449,21 @@ mod tests {
     }
 
     #[test]
+    fn bounded_wave_matches_stable_heavy_sort_across_the_full_ring() {
+        let tasks: Vec<_> = (0..128).map(|i| (i, ((i * 13) % 17) as u32 * 500, i as u8)).collect();
+        for limit in [0, 1, 4, 7, 128] {
+            let mut expected: Vec<_> = tasks.iter().filter(|t| t.1 >= LPT_HEAVY_US).map(|t| t.0).collect();
+            expected.sort_by_key(|&i| std::cmp::Reverse(tasks[i].1));
+            expected.truncate(limit);
+            let mut out = [0; 128];
+            assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, limit, &mut out), expected.len());
+            let rest: Vec<_> = (0..128).filter(|i| !expected.contains(i)).collect();
+            expected.extend(rest);
+            assert_eq!(out.as_slice(), expected);
+        }
+    }
+
+    #[test]
     fn ema_timing_update_and_cold_start_weight_fallback() {
         // Cold start seeds directly with clamped sample.
         assert_eq!(ema_blend(0, 6_400), 6_400);
@@ -461,7 +480,14 @@ mod tests {
         assert!(ema <= 4_050 && ema >= 4_000);
 
         // Extreme spike is clamped to 50 ms before blending.
-        assert_eq!(ema_blend(8_000, u32::MAX), ((8_000u64 * 7 + 50_000) >> 3) as u32);
+        assert_eq!(ema_blend(8_000, u32::MAX), 29_000);
+        assert_eq!(ema_blend(2_000, 3_999), 2_249);
+        let burst = ema_blend(400, 8_000);
+        assert!(burst >= DYN_HEAVY_US);
+        let mut out = [0; 3];
+        let tasks = [(1, 0, 0), (2, 3_500, 1), (3, burst, 2)];
+        assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 1, &mut out), 1);
+        assert_eq!(out, [3, 1, 2]);
 
         // Cold-start fallback weights (ema == 0).
         assert_eq!(lpt_resolve_weight(0, PhaseSeedKind::Normal, false, false, false, 1, 0x015b_4aa0), 23_000);
@@ -2581,66 +2607,43 @@ fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {
 fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, out: &mut [usize]) -> usize {
     let count = tasks.len();
     debug_assert!(count <= 128 && out.len() >= count);
-    match mode {
-        LptMode::Off => {
-            for j in 0..count {
-                out[j] = tasks[j].0;
+    let threshold = match mode {
+        LptMode::Off => u32::MAX,
+        LptMode::TopN(_) => 1,
+        LptMode::Dynamic | LptMode::All => LPT_HEAVY_US,
+    };
+    // Under the title's queue mutex. Keep just the winning indices (normally
+    // four), not a sorted copy of every ready phase. Insert after ties.
+    let limit = if mode == LptMode::Off { 0 } else { limit.min(count) };
+    let mut winners = [0u8; 128];
+    let mut n = 0;
+    if limit != 0 {
+        for (j, &(_, weight, _)) in tasks.iter().enumerate() {
+            if weight < threshold || (n == limit && weight <= tasks[winners[n - 1] as usize].1) {
+                continue;
             }
-            0
-        }
-        LptMode::Dynamic | LptMode::All => {
-            let mut heavy: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
-            let mut heavy_n = 0usize;
-            for j in 0..count {
-                if tasks[j].1 >= LPT_HEAVY_US {
-                    heavy[heavy_n] = tasks[j];
-                    heavy_n += 1;
-                }
+            n = (n + 1).min(limit);
+            let mut at = n - 1;
+            while at > 0 && tasks[winners[at - 1] as usize].1 < weight {
+                winners[at] = winners[at - 1];
+                at -= 1;
             }
-            heavy[..heavy_n].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-            let take_n = heavy_n.min(limit);
-            let mut chosen = [false; 128];
-            let mut out_len = 0usize;
-            for j in 0..take_n {
-                chosen[heavy[j].2 as usize] = true;
-                out[out_len] = heavy[j].0;
-                out_len += 1;
-            }
-            for j in 0..count {
-                if !chosen[j] {
-                    out[out_len] = tasks[j].0;
-                    out_len += 1;
-                }
-            }
-            take_n
-        }
-        LptMode::TopN(_) => {
-            let mut chosen = [false; 128];
-            let mut out_len = 0usize;
-            for _ in 0..limit.min(count) {
-                let mut best_j: Option<usize> = None;
-                let mut best_w = 0u32;
-                for j in 0..count {
-                    if !chosen[j] && tasks[j].1 > best_w {
-                        best_w = tasks[j].1;
-                        best_j = Some(j);
-                    }
-                }
-                let Some(bj) = best_j else { break };
-                chosen[bj] = true;
-                out[out_len] = tasks[bj].0;
-                out_len += 1;
-            }
-            let initial = out_len;
-            for j in 0..count {
-                if !chosen[j] {
-                    out[out_len] = tasks[j].0;
-                    out_len += 1;
-                }
-            }
-            initial
+            winners[at] = j as u8;
         }
     }
+    let mut chosen = 0u128;
+    for (dst, &j) in out.iter_mut().zip(&winners[..n]) {
+        *dst = tasks[j as usize].0;
+        chosen |= 1u128 << j;
+    }
+    let mut rest = n;
+    for (j, task) in tasks.iter().enumerate() {
+        if chosen & (1u128 << j) == 0 {
+            out[rest] = task.0;
+            rest += 1;
+        }
+    }
+    n
 }
 
 thread_local! {
@@ -2661,13 +2664,17 @@ fn lpt_dynamic_pop_enabled() -> bool {
     })
 }
 
-/// Computes the next 7/8-smoothed EMA duration (microseconds), clamped to 50 ms.
+/// Track a sudden heavy phase on its next occurrence. Only accelerate
+/// upward steps of at least 2x and 1.2 ms. Keep the 7/8 filter for
+/// ordinary jitter and decay, including after a scope view disappears.
 /// Cold start (`old == 0`) seeds directly with the clamped sample.
 #[inline]
 fn ema_blend(old: u32, dt_us: u32) -> u32 {
     let clamped = dt_us.min(LPT_EMA_CLAMP_US);
     if old == 0 {
         clamped
+    } else if clamped >= DYN_HEAVY_US && clamped.saturating_sub(old) >= old.max(LPT_HEAVY_US) {
+        old.midpoint(clamped)
     } else {
         ((old as u64 * 7 + clamped as u64) >> 3) as u32
     }
@@ -2886,7 +2893,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     if pending == 0 || base == 0 {
         return res;
     }
-    let previous_pops = LPT_WAVE_POPS.swap(0, Ordering::AcqRel);
+    // This counter is touched only under the same title queue mutex.
+    let previous_pops = LPT_WAVE_POPS.load(Ordering::Relaxed);
+    LPT_WAVE_POPS.store(0, Ordering::Relaxed);
     let credit_tracking = CREDIT_HOOKS_READY.load(Ordering::Relaxed);
     let fast = fast_pop_enabled() && lpt_dynamic_pop_enabled();
     let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
@@ -3099,7 +3108,8 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             return res;
         }
 
-        let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+        let pop_idx = LPT_WAVE_POPS.load(Ordering::Relaxed);
+        LPT_WAVE_POPS.store(pop_idx.wrapping_add(1), Ordering::Relaxed);
         match pop_credit(
             pop_idx,
             INITIAL_HOISTS.load(Ordering::Relaxed),
@@ -5371,26 +5381,22 @@ fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
     Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
 }
 
-fn env_truthy(val: Option<&str>) -> bool {
-    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-}
-
-fn env_falsy(val: Option<&str>) -> bool {
-    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-}
-
 /// Whether the title's async compute queue does work this run: the host queue is not turned
 /// off (`LARP_ASYNC_COMPUTE`, `LARP_ONE_QUEUE`) and the title's own `async_compute_enabled`
 /// is not off (Tequila: with it off, nothing needs the context slots 5 workers keep free).
 fn async_compute_active(async_compute_env: Option<&str>, one_queue_env: Option<&str>, title: Option<bool>) -> bool {
-    !env_truthy(one_queue_env) && !env_falsy(async_compute_env) && title != Some(false)
+    // Match queues::one and queues::async_compute exactly. For example,
+    // "true" does not force one queue and "Off" does not disable compute.
+    one_queue_env != Some("1")
+        && !matches!(async_compute_env.map(str::trim), Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"))
+        && title != Some(false)
 }
 
 /// Worker-count resolver (`None` keeps the title's built-in 5 workers and its async compute
 /// queue). Ported from Whiskey (338eca2 and the 0.1.1 snapshot, GPL-3.0): beyond 5 workers the
 /// title's async compute contexts collide with the added graphics slots
 /// (`1 render + 5*2 = 11 <= 12` context slots, `1 + 6*2 = 13 > 12`), so the title's async
-/// queue is switched off.
+/// queue must be off before any override can add workers.
 fn asked_with(
     most: usize,
     workers: Option<&str>,
@@ -5398,33 +5404,13 @@ fn asked_with(
     one_queue_env: Option<&str>,
     title_async: Option<bool>,
 ) -> Option<usize> {
-    // W4E default: unset behaves as `auto`. Hardware async compute is on by default
-    // (`larp_gpu::queues::async_compute`), so keep the title's 5 workers and its async
-    // queue unless async compute is off (`LARP_ASYNC_COMPUTE=0`, `LARP_ONE_QUEUE=1`, or
-    // the title's own setting), in which case take every worker.
-    let Some(raw) = workers else {
-        if async_compute_active(async_compute_env, one_queue_env, title_async) {
-            tracing::info!(
-                "recording threads: LARP_SUBRENDER_WORKERS unset (auto); keeping {BUILT} workers so hardware \
-                 async compute stays active (1 render + 5*2 = 11 <= 12 context slots)"
-            );
-            return None;
-        }
+    if async_compute_active(async_compute_env, one_queue_env, title_async) {
+        tracing::info!("recording threads: keeping {BUILT} workers for hardware async compute (11 of 12 context slots)");
+        return None;
+    }
+    let Some(text) = workers.map(str::trim).filter(|w| !w.eq_ignore_ascii_case("auto")) else {
         return (most > BUILT).then_some(most);
     };
-    let text = raw.trim();
-    if text.eq_ignore_ascii_case("auto") {
-        if async_compute_active(async_compute_env, one_queue_env, title_async) {
-            tracing::info!(
-                "recording threads: LARP_SUBRENDER_WORKERS=auto selected {BUILT} workers to keep async compute active"
-            );
-            return None;
-        }
-        tracing::info!(
-            "recording threads: LARP_SUBRENDER_WORKERS=auto selected {most} workers (the title's async compute is off)"
-        );
-        return (most > BUILT).then_some(most);
-    }
     match text.parse::<usize>() {
         Ok(n) if n <= BUILT => {
             if n < BUILT {
@@ -5460,17 +5446,7 @@ fn asked(most: usize) -> Option<usize> {
     } else {
         default_workers(most, larp_hle::modules::placement::effective_frame_threads()).unwrap_or(most)
     };
-    let chosen = asked_with(cap, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title);
-    if let Some(n) = chosen
-        && async_compute_active(async_env.as_deref(), one_q.as_deref(), title)
-    {
-        tracing::warn!(
-            workers = n,
-            "recording threads: {n} workers forces the title's async compute queue OFF (1 + {n}*2 > 12 title context slots); \
-             set LARP_SUBRENDER_WORKERS=5 or auto to keep hardware async compute active"
-        );
-    }
-    chosen
+    asked_with(cap, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title)
 }
 
 /// Gives the title in the image at `base` the recording threads
