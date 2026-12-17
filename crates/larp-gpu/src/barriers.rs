@@ -894,6 +894,13 @@ pub(crate) struct Read {
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
     /// Pure UAV dependencies on the legacy colour and optional plane twin.
     twin_waits: Vec<std::sync::Arc<crate::resource::Twin>>,
+    /// Every entry naming a depth texture with a twin, in the title's
+    /// order ([`TwinStep`]): what the call does to the list's twin ledger.
+    twin_steps: Vec<TwinStep>,
+    /// For each of `twins`: its copy into the twin is left out, the list's
+    /// twin ledger proving the twin already holds what it would copy
+    /// ([`TwinLedger::step`], `LARP_STORE_PROVENANCE`).
+    twin_skip: Vec<bool>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -923,6 +930,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
+    read.twin_steps.clear();
+    read.twin_skip.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -1323,6 +1332,14 @@ impl Read {
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
             }
+            self.twin_steps.push(TwinStep {
+                depth: resource as usize,
+                eligible: twin.copies_keep_pair(r.sub),
+                layout: r.layout,
+                sub: r.sub,
+                flags: r.flags,
+                twin: copy.map(|into_twin| (into_twin, self.twins.len())),
+            });
             if let Some(into_twin) = copy {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
@@ -2663,6 +2680,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
+        // `LARP_STORE_PROVENANCE`: the copies into twins that would copy
+        // what the twins already hold are left out (the list's twin
+        // ledger, [`TwinLedger`]); decided before any copy of the call.
+        read.twin_skip.clear();
+        read.twin_skip.resize(read.twins.len(), false);
+        if !read.twin_steps.is_empty() && crate::perf_flags::store_provenance() {
+            with_ledger(list, |l| l.twins.step(&read.twin_steps, &mut read.twin_skip));
+        }
         if !read.twins.is_empty() {
             list.flush_pending_barriers();
         }
@@ -2687,6 +2712,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             crate::host::order_scoped_uavs(&list.list, read.twin_waits.iter().flat_map(|twin| {
                 std::iter::once(&twin.colour.texture).chain(twin.plane.iter().map(|plane| &plane.texture))
             }));
+        }
+        // `LARP_DEEP_BARRIERS` / `LARP_COPY_BATCH_BARRIERS`: entries that
+        // order nothing are left out ([`refine_call`]). Not where zeros are
+        // given: those keep the places of the call's entries.
+        if zero.is_empty() {
+            refine_call(&mut read.kept, &mut read.textures, crate::perf_flags::deep_barriers(), crate::perf_flags::copy_batch_barriers());
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             #[cfg(feature = "diagnostics")]
@@ -2713,7 +2744,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if invalidates_twin {
             list.invalidate_twin_contents();
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+        for (i, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| t.0) {
+            if read.twin_skip.get(i).copied().unwrap_or(false) {
+                twin_copy_left_out();
+                continue;
+            }
             list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
@@ -2721,9 +2756,282 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.copies.clear();
         read.twins.clear();
         read.twin_waits.clear();
+        read.twin_steps.clear();
+        read.twin_skip.clear();
         zero.clear();
         read.orders_indirect
     }))
+}
+
+// Store provenance, deep barriers and the twin ledger: Wave 4, adapted
+// from larp-more-better v0.6.3 (`barriers.rs` `elides_deep_read_barrier`,
+// `refine_textures`, GPL-3.0-or-later) to the host's own list state, which
+// this module keeps beside the list ([`with_ledger`]).
+//
+// Not taken from LMB, each for want of a proof on this host:
+// - Its compute UAV wait left out behind dispatches that touch nothing
+//   (`exact_compute_uav`, `store_prov_compute_uav_clean`): LMB clears that
+//   proof at every command its host records. Here the layer's own compute
+//   work (DLSS, ray reconstruction, XeSS, the frame warp, ray tracing
+//   builds, the indirect clamp) is recorded without moving the list's
+//   indirect epoch, and a title's wait behind an upscaler pass the layer
+//   replaced may be what orders that work: nothing here could tell.
+// - Its narrowed SyncBefore of render target and depth writes
+//   (`refine_textures`) and of buffer copies (`Wait::BufferCopyBefore`):
+//   a layout does not tell the SyncAfter of the barrier before
+//   ([`around`]'s rule), and buffers have writers whose scope is not a
+//   shading stage (`WriteBufferImmediate`, post-build information).
+
+/// One title entry naming a depth texture with a twin, as the list's twin
+/// ledger reads it ([`TwinLedger::step`]): the host texture, whether a copy
+/// between it and its twin of `sub` proves the pair in sync
+/// (`crate::resource::Twin::copies_keep_pair`), the title's layouts,
+/// range and flags, and the copy the entry stands for, if any (into the
+/// twin, true, or out of it) with its place in [`Read::twins`].
+#[derive(Clone, Copy, Debug)]
+struct TwinStep {
+    depth: usize,
+    eligible: bool,
+    layout: [u32; 2],
+    sub: [u32; 6],
+    flags: u32,
+    twin: Option<(bool, usize)>,
+}
+
+impl TwinStep {
+    /// Whether the texture's contents are not kept across the entry.
+    fn discards(&self) -> bool {
+        self.flags & BARRIER_FLAG_DISCARD != 0 || self.layout.contains(&LAYOUT_UNDEFINED)
+    }
+}
+
+/// The title layouts in which nothing writes a depth texture or its twin:
+/// reads of shaders, of the depth test, of copies and resolves, of the
+/// shading rate, including the queue-specific variants. Not COMMON, which
+/// holds copies' writes and (queue-specific) unordered access, nor any
+/// layout not named here.
+fn twin_read_only_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | LAYOUT_DIRECT_GENERIC_READ
+            | 21
+            | 22
+            | 25
+            | 27
+            | 28
+    )
+}
+
+/// The most pairs one list's ledger keeps: past it the ledger starts over
+/// (forgetting proves nothing, so only copies come back).
+const LEDGER_PAIRS: usize = 64;
+
+/// The ranges of depth textures that hold what their twins hold at this
+/// point of one host list's recording, as the list's own commands made
+/// them (a copy between the two, `HostList::twin_out`), kept through the
+/// title's entries that take the texture only to layouts nothing writes
+/// it or its twin in ([`twin_read_only_layout`]). An entry that takes it
+/// anywhere else, discards it, names it twice in one call, or names a
+/// range no copy proves, forgets every range of the texture.
+///
+/// Behind such a proof the copy into the twin as the title takes the
+/// range back into UNORDERED_ACCESS (`HostList::twin_in`) would copy what
+/// the twin already holds: it is left out. Only one list's commands count
+/// (they run in the order recorded, nothing of another list's between
+/// them), as with the host's own proofs (`HostList::twin_copy`). The copy
+/// out of the twin is never left out here: shaders write the twin while
+/// the texture is in UNORDERED_ACCESS.
+#[derive(Default, Debug)]
+struct TwinLedger {
+    clean: Vec<(usize, [u32; 6])>,
+}
+
+impl TwinLedger {
+    /// Whether the range `sub` of depth texture `depth` is known to hold
+    /// what its twin holds: that range, or the whole texture, proved.
+    fn covers(&self, depth: usize, sub: [u32; 6]) -> bool {
+        self.clean.iter().any(|&(d, s)| d == depth && (s == sub || s == WHOLE))
+    }
+
+    fn forget(&mut self, depth: usize) {
+        self.clean.retain(|&(d, _)| d != depth);
+    }
+
+    fn synced(&mut self, depth: usize, sub: [u32; 6]) {
+        if self.covers(depth, sub) {
+            return;
+        }
+        if self.clean.len() >= LEDGER_PAIRS {
+            self.clean.clear();
+        }
+        self.clean.push((depth, sub));
+    }
+
+    /// The title call's entries `steps`, in its order: `skip[i]` set for
+    /// each copy into a twin (its place `i` in [`Read::twins`]) that the
+    /// ledger proves would copy what the twin holds; the ledger left as
+    /// the call leaves the textures (the copies out of twins it names
+    /// recorded ahead of it, as `title_groups` records them).
+    fn step(&mut self, steps: &[TwinStep], skip: &mut [bool]) {
+        for s in steps {
+            let alone = steps.iter().filter(|o| o.depth == s.depth).nth(1).is_none();
+            if !(alone && s.eligible) {
+                self.forget(s.depth);
+                continue;
+            }
+            let kept = !s.discards() && twin_read_only_layout(s.layout[1]);
+            match s.twin {
+                Some((true, at)) => {
+                    if let Some(slot) = skip.get_mut(at) {
+                        *slot = self.covers(s.depth, s.sub);
+                    }
+                    // Into UNORDERED_ACCESS: the shaders write the twin.
+                    self.forget(s.depth);
+                }
+                Some((false, _)) if kept => self.synced(s.depth, s.sub),
+                _ if kept => {}
+                _ => self.forget(s.depth),
+            }
+        }
+    }
+}
+
+/// What this module keeps of one host list's recording beside the list
+/// ([`with_ledger`]): the list's number ([`HostList::id`], new at each
+/// reset) and its twin ledger.
+#[derive(Default)]
+struct ListLedger {
+    id: u64,
+    twins: TwinLedger,
+}
+
+/// The most lists kept beside: past it they all start over (forgetting
+/// proves nothing).
+const LEDGER_LISTS: usize = 4096;
+
+/// `f` on the ledger of `list`'s recording now (a new one where the list
+/// was reset since). Called only where a call names a depth texture with a
+/// twin: never on the path of every call.
+fn with_ledger<R>(list: &HostList, f: impl FnOnce(&mut ListLedger) -> R) -> R {
+    static LEDGERS: std::sync::Mutex<Option<std::collections::HashMap<usize, ListLedger>>> = std::sync::Mutex::new(None);
+    let key = list.list7.as_raw() as usize;
+    let id = list.id();
+    let mut ledgers = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
+    let ledgers = ledgers.get_or_insert_with(std::collections::HashMap::new);
+    if ledgers.len() >= LEDGER_LISTS && !ledgers.contains_key(&key) {
+        ledgers.clear();
+    }
+    let ledger = ledgers.entry(key).or_default();
+    if ledger.id != id {
+        *ledger = ListLedger { id, ..ListLedger::default() };
+    }
+    f(ledger)
+}
+
+/// A copy into a twin left out by the ledger: counted, said once.
+fn twin_copy_left_out() {
+    if crate::resource::TWIN_COPIES_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "depth twins: copies into a twin left out where the list proved the depth texture unchanged since it \
+             last copied the pair (LARP_STORE_PROVENANCE)"
+        );
+    }
+}
+
+/// `LARP_DEEP_BARRIERS`: same-layout read-to-read texture barriers and
+/// read-to-read global barriers left out ([`orders_nothing`]).
+static IDENTITY_READS_ELIDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `LARP_COPY_BATCH_BARRIERS`: exact repeats of a texture barrier that
+/// changes no layout, in one call, left out ([`repeats_earlier`]).
+static REPEATS_COLLAPSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A sync scope of one stage: one bit, not an aggregate (ALL, DRAW,
+/// ALL_SHADING, NON_PIXEL_SHADING), not SPLIT. Any scope that overlaps it
+/// contains it (the aggregates expand to their stages).
+fn single_stage(sync: u32) -> bool {
+    const AGGREGATES: u32 = SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING | 0x2000 | SYNC_SPLIT;
+    sync.is_power_of_two() && sync & AGGREGATES == 0
+}
+
+/// Accesses that write nothing: vertex, constant and index buffers, depth
+/// reads, shader resources, indirect arguments, copy and resolve sources,
+/// ray tracing structure reads, the shading rate. Not COMMON (any) nor
+/// NO_ACCESS.
+const READ_ACCESSES: u32 = 0x1 | ACCESS_CONSTANT_BUFFER | 0x4 | ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE
+    | ACCESS_INDIRECT_ARGUMENT | ACCESS_COPY_SOURCE | ACCESS_RESOLVE_SOURCE | 0x4000 | 0x10000;
+
+fn reads_only(access: u32) -> bool {
+    access != ACCESS_COMMON && access != ACCESS_NO_ACCESS && access & !READ_ACCESSES == 0
+}
+
+/// Whether a barrier of sync `sync`, accesses `access` (and, for a
+/// texture, one layout on both sides, no flags) orders nothing: reads
+/// before and after (no write to make visible, no hazard between reads), in
+/// one stage the same on both sides. It changes no layout. What it would
+/// add for a later barrier is the work before it in its stage, which any
+/// later barrier whose SyncBefore reaches that stage waits for anyway
+/// ([`single_stage`]); so leaving it out changes no ordering. A barrier
+/// between two stages, or of an aggregate scope, chains one stage's work to
+/// another's (LMB's wider `elides_deep_read_barrier` would drop those): kept.
+fn orders_nothing(sync: [u32; 2], access: [u32; 2]) -> bool {
+    sync[0] == sync[1] && single_stage(sync[0]) && reads_only(access[0]) && reads_only(access[1])
+}
+
+fn texture_orders_nothing(t: &Texture) -> bool {
+    t.layout[0] == t.layout[1] && t.layout[0] != LAYOUT_UNDEFINED && t.flags == 0 && orders_nothing(t.sync, t.access)
+}
+
+fn same_texture_barrier(a: &Texture, b: &Texture) -> bool {
+    a.resource == b.resource && a.sub == b.sub && a.sync == b.sync && a.access == b.access && a.layout == b.layout
+        && a.flags == b.flags
+}
+
+/// Whether `textures[at]` changes no layout and repeats an earlier barrier
+/// of the call exactly, with no barrier between them changing the layout of
+/// its texture: one `Barrier` call applies both at one point.
+fn repeats_earlier(textures: &[Texture], at: usize) -> bool {
+    let t = &textures[at];
+    t.layout[0] == t.layout[1]
+        && t.flags == 0
+        && textures[..at].iter().any(|e| same_texture_barrier(e, t))
+        && textures[..at].iter().filter(|e| e.resource == t.resource).all(|e| e.layout == t.layout && e.flags == 0)
+}
+
+/// One title call's barriers, finalized ([`Read::prepare_for_list`]), less
+/// those that order nothing ([`orders_nothing`], `deep`) and the exact
+/// repeats ([`repeats_earlier`], `collapse`). Returns how many of each
+/// were left out.
+fn refine_call(globals: &mut Vec<Global>, textures: &mut Vec<Texture>, deep: bool, collapse: bool) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    if deep {
+        let before = globals.len() + textures.len();
+        globals.retain(|g| !orders_nothing(g.sync, g.access));
+        textures.retain(|t| !texture_orders_nothing(t));
+        out[0] = (before - globals.len() - textures.len()) as u64;
+    }
+    if collapse && textures.len() > 1 {
+        let mut at = 1;
+        while at < textures.len() {
+            if repeats_earlier(textures, at) {
+                textures.remove(at);
+                out[1] += 1;
+            } else {
+                at += 1;
+            }
+        }
+    }
+    if out[0] != 0 {
+        IDENTITY_READS_ELIDED.fetch_add(out[0], std::sync::atomic::Ordering::Relaxed);
+    }
+    if out[1] != 0 {
+        REPEATS_COLLAPSED.fetch_add(out[1], std::sync::atomic::Ordering::Relaxed);
+    }
+    out
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -3276,6 +3584,14 @@ pub(crate) mod stats {
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
+        );
+        let ever = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
+        tracing::debug!(
+            "  since the start: {} read-to-read barriers left out (LARP_DEEP_BARRIERS), {} repeated texture barriers \
+             collapsed (LARP_COPY_BATCH_BARRIERS), {} copies into depth twins left out (LARP_STORE_PROVENANCE)",
+            ever(&super::IDENTITY_READS_ELIDED),
+            ever(&super::REPEATS_COLLAPSED),
+            ever(&crate::resource::TWIN_COPIES_LEFT_OUT),
         );
     }
 }
@@ -4643,6 +4959,236 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].resource, dst);
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::*;
+
+    const DEPTH: usize = 0x1000;
+    const OTHER: usize = 0x2000;
+    const MIP1: [u32; 6] = [1, 1, 0, 1, 0, 1];
+
+    /// One title call's twin entries, each from `from` to `to`, as
+    /// [`Read::texture`] reads them; then the ledger's step and the copies
+    /// into twins it leaves out.
+    fn call(ledger: &mut TwinLedger, entries: &[(usize, u32, u32, [u32; 6], u32, bool)]) -> Vec<bool> {
+        let mut twins = 0;
+        let steps: Vec<TwinStep> = entries
+            .iter()
+            .map(|&(depth, from, to, sub, flags, eligible)| {
+                let twin = twin_barrier_actions(from, to, flags).1.map(|into| {
+                    twins += 1;
+                    (into, twins - 1)
+                });
+                TwinStep { depth, eligible, layout: [from, to], sub, flags, twin }
+            })
+            .collect();
+        let mut skip = vec![false; twins];
+        ledger.step(&steps, &mut skip);
+        skip
+    }
+
+    fn one(ledger: &mut TwinLedger, from: u32, to: u32) -> Vec<bool> {
+        call(ledger, &[(DEPTH, from, to, WHOLE, 0, true)])
+    }
+
+    const UAV: u32 = LAYOUT_UNORDERED_ACCESS;
+    const SRV: u32 = LAYOUT_SHADER_RESOURCE;
+    const DSR: u32 = LAYOUT_DEPTH_STENCIL_READ;
+    const DSW: u32 = LAYOUT_DEPTH_STENCIL_WRITE;
+
+    #[test]
+    fn copy_into_twin_left_out_only_behind_read_only_layouts_since_the_copy_out() {
+        let mut ledger = TwinLedger::default();
+        // The first copy in: nothing proved.
+        assert_eq!(one(&mut ledger, DSW, UAV), [false]);
+        // Out of UAV into a read layout: the copy out (never left out)
+        // proves the pair.
+        assert_eq!(one(&mut ledger, UAV, SRV), [false]);
+        assert!(ledger.covers(DEPTH, WHOLE));
+        // Read layouts only (a depth test that reads, copies out): kept.
+        assert!(one(&mut ledger, SRV, DSR).is_empty());
+        assert!(one(&mut ledger, DSR, LAYOUT_COPY_SOURCE).is_empty());
+        assert!(one(&mut ledger, LAYOUT_COPY_SOURCE, 21).is_empty());
+        // Back into UAV: the copy in would copy what the twin holds.
+        assert_eq!(one(&mut ledger, 21, UAV), [true]);
+        // In UAV the shaders write the twin: forgotten.
+        assert!(!ledger.covers(DEPTH, WHOLE));
+        // Out (copied, proved), written as depth, back in: copied.
+        assert_eq!(one(&mut ledger, UAV, SRV), [false]);
+        assert!(one(&mut ledger, SRV, DSW).is_empty());
+        assert_eq!(one(&mut ledger, DSW, UAV), [false]);
+    }
+
+    #[test]
+    fn any_layout_that_may_write_or_discard_forgets_the_texture() {
+        for (from, to, flags) in [
+            (SRV, DSW, 0),
+            (SRV, LAYOUT_COMMON, 0),
+            (SRV, 18, 0),
+            (SRV, 24, 0),
+            (SRV, LAYOUT_COPY_DEST, 0),
+            (SRV, LAYOUT_RENDER_TARGET, 0),
+            (SRV, LAYOUT_RESOLVE_DEST, 0),
+            (SRV, LAYOUT_UNDEFINED, 0),
+            (LAYOUT_UNDEFINED, SRV, 0),
+            (SRV, DSR, BARRIER_FLAG_DISCARD),
+            (SRV, 0x7777, 0),
+        ] {
+            let mut ledger = TwinLedger::default();
+            one(&mut ledger, UAV, SRV);
+            assert!(ledger.covers(DEPTH, WHOLE));
+            call(&mut ledger, &[(DEPTH, from, to, WHOLE, flags, true)]);
+            assert!(!ledger.covers(DEPTH, WHOLE), "{from} -> {to} flags {flags} must forget");
+            assert_eq!(one(&mut ledger, SRV, UAV), [false]);
+        }
+        // A copy out into a layout that writes proves nothing.
+        let mut ledger = TwinLedger::default();
+        one(&mut ledger, UAV, DSW);
+        assert_eq!(one(&mut ledger, DSW, UAV), [false]);
+        // A discarded copy out is no copy, and forgets.
+        let mut ledger = TwinLedger::default();
+        one(&mut ledger, UAV, SRV);
+        call(&mut ledger, &[(DEPTH, UAV, SRV, WHOLE, BARRIER_FLAG_DISCARD, true)]);
+        assert_eq!(one(&mut ledger, SRV, UAV), [false]);
+    }
+
+    #[test]
+    fn ranges_twice_named_and_unproved_twins_never_skip() {
+        // A range is covered by itself or by the whole texture, not the
+        // other way; other textures are their own.
+        let mut ledger = TwinLedger::default();
+        call(&mut ledger, &[(DEPTH, UAV, SRV, MIP1, 0, true)]);
+        assert_eq!(one(&mut ledger, SRV, UAV), [false]);
+        let mut ledger = TwinLedger::default();
+        one(&mut ledger, UAV, SRV);
+        call(&mut ledger, &[(OTHER, SRV, DSW, WHOLE, 0, true)]);
+        assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, true)]), [true]);
+        // The texture named twice in one call: no skip, forgotten.
+        let mut ledger = TwinLedger::default();
+        one(&mut ledger, UAV, SRV);
+        let skip = call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, true), (DEPTH, SRV, DSR, [0, 1, 0, 1, 0, 1], 0, true)]);
+        assert_eq!(skip, [false]);
+        assert!(!ledger.covers(DEPTH, MIP1));
+        // A twin whose copies of the range may not run (a stencil plane's
+        // range) proves nothing and forgets.
+        let mut ledger = TwinLedger::default();
+        call(&mut ledger, &[(DEPTH, UAV, SRV, MIP1, 0, false)]);
+        assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, false)]), [false]);
+        one(&mut ledger, UAV, SRV);
+        call(&mut ledger, &[(DEPTH, SRV, DSR, MIP1, 0, false)]);
+        assert_eq!(one(&mut ledger, DSR, UAV), [false]);
+    }
+
+    #[test]
+    fn the_ledger_starts_over_past_its_pairs() {
+        let mut ledger = TwinLedger::default();
+        for depth in 0..LEDGER_PAIRS {
+            ledger.synced(depth, WHOLE);
+        }
+        assert!(ledger.covers(0, WHOLE));
+        ledger.synced(LEDGER_PAIRS, WHOLE);
+        assert!(!ledger.covers(0, WHOLE));
+        assert!(ledger.covers(LEDGER_PAIRS, WHOLE));
+        ledger.synced(LEDGER_PAIRS, MIP1);
+        assert_eq!(ledger.clean.len(), 1, "a covered range adds nothing");
+    }
+
+    fn texture(sync: [u32; 2], access: [u32; 2], layout: [u32; 2], flags: u32) -> Texture {
+        Texture { sync, access, layout, resource: 0x40 as *mut _, sub: WHOLE, flags }
+    }
+
+    #[test]
+    fn only_one_stage_read_to_read_barriers_order_nothing() {
+        let read = [ACCESS_SHADER_RESOURCE; 2];
+        let generic = [LAYOUT_GENERIC_READ; 2];
+        for stage in [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_VERTEX_SHADING] {
+            assert!(texture_orders_nothing(&texture([stage; 2], read, generic, 0)));
+            assert!(orders_nothing([stage; 2], [ACCESS_CONSTANT_BUFFER, ACCESS_SHADER_RESOURCE]));
+        }
+        assert!(texture_orders_nothing(&texture([SYNC_DEPTH_STENCIL; 2], [ACCESS_DEPTH_STENCIL_READ; 2], [DSR; 2], 0)));
+        // Two stages chain one's work to the other's; aggregates and
+        // several stages may be reached by a later wait in part.
+        for sync in [
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            [SYNC_PIXEL_SHADING | SYNC_COPY; 2],
+            [SYNC_ALL_SHADING; 2],
+            [SYNC_ALL; 2],
+            [SYNC_DRAW; 2],
+            [0x2000; 2],
+            [SYNC_NONE; 2],
+            [SYNC_PIXEL_SHADING | SYNC_SPLIT; 2],
+        ] {
+            assert!(!orders_nothing(sync, read), "{sync:?}");
+        }
+        // Writes, any access and no access order.
+        for access in [
+            [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            [ACCESS_UNORDERED_ACCESS; 2],
+            [ACCESS_COMMON; 2],
+            [ACCESS_NO_ACCESS; 2],
+            [ACCESS_COPY_DEST; 2],
+            [ACCESS_SHADER_RESOURCE, ACCESS_DEPTH_STENCIL_WRITE],
+        ] {
+            assert!(!orders_nothing([SYNC_PIXEL_SHADING; 2], access), "{access:?}");
+        }
+        // A layout change, UNDEFINED, a discard: kept.
+        assert!(!texture_orders_nothing(&texture([SYNC_PIXEL_SHADING; 2], read, [LAYOUT_GENERIC_READ, SRV], 0)));
+        assert!(!texture_orders_nothing(&texture([SYNC_PIXEL_SHADING; 2], read, [LAYOUT_UNDEFINED; 2], 0)));
+        assert!(!texture_orders_nothing(&texture([SYNC_PIXEL_SHADING; 2], read, generic, BARRIER_FLAG_DISCARD)));
+    }
+
+    #[test]
+    fn refining_a_call_leaves_out_only_no_ops_and_exact_repeats() {
+        let noop = texture([SYNC_COPY; 2], [ACCESS_COPY_SOURCE; 2], [LAYOUT_COPY_SOURCE; 2], 0);
+        let change = texture([SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING], [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE], [LAYOUT_RENDER_TARGET, SRV], 0);
+        let mut uav = texture([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2], [UAV; 2], 0);
+        uav.resource = 0x80 as *mut _;
+        let noop_global = Global { sync: [SYNC_PIXEL_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
+        let full = FULL;
+        let start = || (vec![noop_global, full], vec![noop, change, uav, uav]);
+        // Both off: untouched.
+        let (mut g, mut t) = start();
+        assert_eq!(refine_call(&mut g, &mut t, false, false), [0, 0]);
+        assert_eq!((g.len(), t.len()), (2, 4));
+        // Deep: the read-to-read no-ops go.
+        let (mut g, mut t) = start();
+        assert_eq!(refine_call(&mut g, &mut t, true, false), [2, 0]);
+        assert_eq!(g, [full]);
+        assert_eq!(t.len(), 3);
+        assert!(same_texture_barrier(&t[0], &change));
+        // Collapse: the repeated UAV wait goes, the first stays.
+        let (mut g, mut t) = start();
+        assert_eq!(refine_call(&mut g, &mut t, false, true), [0, 1]);
+        assert_eq!(t.len(), 3);
+        assert!(same_texture_barrier(&t[2], &uav));
+        // A layout change is never a repeat, nor a barrier behind another
+        // that changes its texture's layout.
+        let mut t = vec![change, change];
+        assert!(!repeats_earlier(&t, 1));
+        let mut leave = texture([SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE], [UAV, SRV], 0);
+        leave.resource = uav.resource;
+        t = vec![uav, leave, uav];
+        assert!(!repeats_earlier(&t, 2));
+        // Another texture's barriers between do not matter.
+        assert!(repeats_earlier(&[uav, change, uav], 2));
+        let mut other = uav;
+        other.sub = MIP1;
+        assert!(!repeats_earlier(&[uav, other], 1));
+    }
+
+    #[test]
+    fn wave4_switches_leave_discard_zero_off_and_twin_read_layouts_exact() {
+        // `LARP_DISCARD_ZERO` keeps defaulting to off whatever Wave 4 does.
+        assert_eq!(parse_discard_zero_mode(None), DiscardZeroMode::Off);
+        for layout in [1, 5, 6, 7, 9, 11, 19, 21, 22, 25, 27, 28] {
+            assert!(twin_read_only_layout(layout), "{layout}");
+        }
+        for layout in [0, 2, 3, 4, 8, 10, 18, 20, 23, 24, 26, 29, 31, LAYOUT_UNDEFINED, 12, 100] {
+            assert!(!twin_read_only_layout(layout), "{layout}");
         }
     }
 }
