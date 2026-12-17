@@ -598,6 +598,13 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
             _ => {}
         }
     }
+    // The static tables were measured on NVIDIA Ada/Blackwell Wave32 (4080/5080 RTX 50 DXIL
+    // timings). Their remat/hoist choices trade register pressure for the 32-lane occupancy
+    // cliff, which AMD RDNA (Wave64 by default) and Intel Arc (Wave8/16) never hit, so they
+    // fall back to the per-module heuristics there. An env profile above still applies anywhere.
+    if !tuned_host() {
+        return OptProfile::Auto;
+    }
     if let Some(e) = PROFILES.iter().find(|e| e.0 == h) {
         return e.1;
     }
@@ -607,6 +614,31 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
         return e.1;
     }
     OptProfile::Auto
+}
+
+/// Whether the per-hash tuning tables (`PROFILES`, `LMB_PROFILES`, the static/JSON tune table)
+/// apply on this host: they were measured on NVIDIA Wave32 only.
+fn tuned_host_from(nvidia: bool, wave32: bool) -> bool {
+    nvidia && wave32
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test override of [`tuned_host`]. Unset means "tuned host", so the table tests keep
+    /// asserting the table contents without racing on the process-wide NVIDIA flag.
+    pub(crate) static TEST_TUNED_HOST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`tuned_host_from`] for the current adapter.
+pub(crate) fn tuned_host() -> bool {
+    #[cfg(test)]
+    {
+        TEST_TUNED_HOST.get().unwrap_or(true)
+    }
+    #[cfg(not(test))]
+    {
+        tuned_host_from(super::host_nvidia(), super::host_uses_wave32())
+    }
 }
 
 /// The resolved optimization profile of the program currently being emitted on this thread.
@@ -2232,5 +2264,41 @@ mod wave5_tests {
     fn the_rr_gate_is_off_until_latched() {
         // (the process-wide gate is latched once by the host; tests never latch it)
         assert!(!rr_shader_gate());
+    }
+}
+
+#[cfg(test)]
+mod tuned_host_tests {
+    use super::{OptProfile, TEST_TUNED_HOST, opt_profile_of, tuned_host_from};
+
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_TUNED_HOST.set(self.0);
+        }
+    }
+
+    #[test]
+    fn tables_apply_only_on_nvidia_wave32() {
+        assert!(tuned_host_from(true, true));
+        assert!(!tuned_host_from(true, false), "NVIDIA lowered for Wave64 (lane pairs)");
+        assert!(!tuned_host_from(false, true), "Intel Arc / RDNA forced to Wave32");
+        assert!(!tuned_host_from(false, false), "AMD RDNA Wave64");
+    }
+
+    #[test]
+    fn off_nvidia_wave32_profiles_fall_back_to_auto() {
+        if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
+            return; // an explicit override wins on any host
+        }
+        let _restore = Restore(TEST_TUNED_HOST.replace(Some(true)));
+        let profiled = super::PROFILES.first().map(|e| e.0).expect("PROFILES is not empty");
+        assert_ne!(opt_profile_of(profiled), OptProfile::Auto, "{profiled:016x}");
+
+        TEST_TUNED_HOST.set(Some(false));
+        assert_eq!(opt_profile_of(profiled), OptProfile::Auto, "{profiled:016x}");
+        for e in super::LMB_PROFILES {
+            assert_eq!(opt_profile_of(e.0), OptProfile::Auto, "{:016x}", e.0);
+        }
     }
 }

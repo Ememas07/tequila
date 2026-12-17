@@ -594,8 +594,9 @@ fn loaded_table() -> &'static LoadedTable {
 }
 
 /// Look up the tuning vector for `hash` (override pack, exact JSON, exact static, then JSON prefix).
+/// `None` off NVIDIA Wave32: the vectors were measured there (see `by_hash::tuned_host`).
 pub(crate) fn tune_for(hash: u64) -> Option<ShaderTuneVec> {
-    if hash == 0 {
+    if hash == 0 || !super::tuned_host() {
         return None;
     }
     override_for(hash).or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
@@ -997,6 +998,24 @@ fn parse_tune_json(src: &str) -> Result<LoadedTable, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tune_for_is_none_off_nvidia_wave32() {
+        use super::super::TEST_TUNED_HOST;
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_TUNED_HOST.set(self.0);
+            }
+        }
+        let _restore = Restore(TEST_TUNED_HOST.replace(Some(true)));
+        let tuned: Vec<u64> = STATIC_TUNE_TABLE.iter().map(|e| e.0).filter(|&h| tune_for(h).is_some()).collect();
+        TEST_TUNED_HOST.set(Some(false));
+        for h in tuned {
+            assert_eq!(tune_for(h), None, "{h:016x}");
+        }
+        assert_eq!(current_tune(), None);
+    }
 
     #[test]
     fn override_packs_merge_by_file_order_and_skip_what_does_not_parse() {
