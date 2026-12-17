@@ -71,7 +71,7 @@
 // - The two tests over the wave at the march's head (0x1448, 0x1480) branch to the same place (0x42a8):
 //   one test after both exits.
 // Slots and bounds.
-// - Each table entry is read from its list once, at the start (views_init), with its view's shift; the
+// - Each table entry is read from its list once, in entry_views or march_views, with its view's shift; the
 //   handles are made where the console loads the descriptor. The slot's min(word, 999999) stays.
 // - The read of a table's list has no bound (below 2^29 by its arithmetic). A heap index from an address
 //   word keeps one bound, min(x, 606782).
@@ -169,10 +169,10 @@ uint raw_u(Raw r, uint off)
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
 
-// Light records start on 512-byte boundaries. Only rows 0..7 use this helper.
-// A raw shift (0..12) cannot straddle the clamp or wrap there. Placed
-// bases are multiples of 16. Preserve the scalar wrap fallback and clamp.
-uint4 light_row(Raw r, uint off)
+// Row-aligned offsets only. Placed shifts are multiples of 16. For raw
+// views the offset is small or at least 32 bytes below the next possible
+// clamp/wrap boundary, leaving room for a 0..12 byte shift and four words.
+uint4 raw_row(Raw r, uint off)
 {
     uint addr = min(max(off, off + r.shift), MAX_BYTE);
     ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
@@ -187,6 +187,18 @@ uint raw_ku(Raw r, uint off)
     return b.Load(((off + r.shift) >> 2u) << 2u);
 }
 float raw_kf(Raw r, uint off) { return asfloat(raw_ku(r, off)); }
+
+// As for raw_ku, only fixed offsets far below the byte limit.
+uint2 raw_k2(Raw r, uint off)
+{
+    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
+    return b.Load2(off + r.shift);
+}
+float3 raw_k3(Raw r, uint off)
+{
+    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
+    return asfloat(b.Load3(off + r.shift));
+}
 
 uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
@@ -292,7 +304,29 @@ static uint sB_160;
 static uint sB_180;
 
 // Consecutive 32-byte table entries occupy adjacent dwords in the list.
-void views_init()
+// Only resolve the blocks needed for path selection and dry stores here.
+// The group vote must include dry waves before skipping the march.
+void entry_views()
+{
+    uint4 aSlots1e0 = table_lists.Load4(((ud[1].x + 0x1e0u) >> 5u) << 2u);
+    rA_1e0 = raw(aSlots1e0.x);
+    rA_200 = raw(aSlots1e0.y);
+    rA_220 = raw(aSlots1e0.z);
+    rA_240 = raw(aSlots1e0.w);
+    rB_40 = raw(tbl_b(0x40u));
+    uint3 bSlots1a0 = table_lists.Load3(((ud[1].y + 0x1a0u) >> 5u) << 2u);
+    cB_1a0 = cbv(bSlots1a0.x);
+    cB_1c0 = cbv(bSlots1a0.y);
+    cB_1e0 = cbv(bSlots1a0.z);
+    uint2 aSlots700 = table_lists.Load2(((ud[1].x + 0x700u) >> 5u) << 2u);
+    sA_700 = min(aSlots700.x, NULL_SLOT);
+    sA_720 = min(aSlots700.y, NULL_SLOT);
+    uint2 bSlots160 = table_lists.Load2(((ud[1].y + 0x160u) >> 5u) << 2u);
+    sB_160 = min(bSlots160.x, NULL_SLOT);
+    sB_180 = min(bSlots160.y, NULL_SLOT);
+}
+
+void march_views()
 {
     uint2 aSlots0 = table_lists.Load2((ud[1].x >> 5u) << 2u);
     rA_0 = raw(aSlots0.x);
@@ -300,21 +334,11 @@ void views_init()
     rA_80 = raw(tbl_a(0x80u));
     rA_120 = raw(tbl_a(0x120u));
     rA_180 = raw(tbl_a(0x180u));
-    uint4 aSlots1e0 = table_lists.Load4(((ud[1].x + 0x1e0u) >> 5u) << 2u);
-    rA_1e0 = raw(aSlots1e0.x);
-    rA_200 = raw(aSlots1e0.y);
-    rA_220 = raw(aSlots1e0.z);
-    rA_240 = raw(aSlots1e0.w);
     rB_0 = raw(tbl_b(0x0u));
-    rB_40 = raw(tbl_b(0x40u));
     uint3 aSlots980 = table_lists.Load3(((ud[1].x + 0x980u) >> 5u) << 2u);
     cA_980 = cbv(aSlots980.x);
     cA_9a0 = cbv(aSlots980.y);
     cA_9c0 = cbv(aSlots980.z);
-    uint3 bSlots1a0 = table_lists.Load3(((ud[1].y + 0x1a0u) >> 5u) << 2u);
-    cB_1a0 = cbv(bSlots1a0.x);
-    cB_1c0 = cbv(bSlots1a0.y);
-    cB_1e0 = cbv(bSlots1a0.z);
     sA_c0 = min(tbl_a(0xc0u), NULL_SLOT);
     sA_2c0 = min(tbl_a(0x2c0u), NULL_SLOT);
     sA_3e0 = min(tbl_a(0x3e0u), NULL_SLOT);
@@ -325,9 +349,6 @@ void views_init()
     uint2 aSlots660 = table_lists.Load2(((ud[1].x + 0x660u) >> 5u) << 2u);
     sA_660 = min(aSlots660.x, NULL_SLOT);
     sA_680 = min(aSlots660.y, NULL_SLOT);
-    uint2 aSlots700 = table_lists.Load2(((ud[1].x + 0x700u) >> 5u) << 2u);
-    sA_700 = min(aSlots700.x, NULL_SLOT);
-    sA_720 = min(aSlots700.y, NULL_SLOT);
     sA_780 = min(tbl_a(0x780u), NULL_SLOT);
     sA_800 = min(tbl_a(0x800u), NULL_SLOT);
     sA_880 = min(tbl_a(0x880u), NULL_SLOT);
@@ -345,9 +366,6 @@ void views_init()
     sB_100 = min(bSlotsE0.y, NULL_SLOT);
     sB_120 = min(bSlotsE0.z, NULL_SLOT);
     sB_140 = min(bSlotsE0.w, NULL_SLOT);
-    uint2 bSlots160 = table_lists.Load2(((ud[1].y + 0x160u) >> 5u) << 2u);
-    sB_160 = min(bSlots160.x, NULL_SLOT);
-    sB_180 = min(bSlots160.y, NULL_SLOT);
 }
 
 // ---- group memory ----
@@ -469,7 +487,7 @@ struct Setup
     float4 a20, a230;                // s76..s79 cbB1a0 0x20..0x2c, s88..s91 cbB1a0 0x230..0x23c
 };
 
-Setup setup(uint lx, uint ly, uint3 gid)
+Setup setup(uint lx, uint ly, uint3 gid, float2 uv)
 {
     Setup k;
     Cbv b1e0 = cB_1e0;
@@ -479,10 +497,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
 
     k.px = (gid.x << 3u) + lx;                                    // 0x44
     k.py = (gid.y << 3u) + ly;                                    // 0x50
-    P float fy = float(k.py) + 0.5f;                              // 0x88-0x94
-    P float fx = float(k.px) + 0.5f;
-    k.v = asfloat(cbv_u(b1e0, 0x2cu)) * fy;                       // 0xb0
-    k.u = asfloat(cbv_u(b1e0, 0x28u)) * fx;                       // 0xb4
+    k.u = uv.x;
+    k.v = uv.y;
 
     // 0x208-0x384: depths, distance, dither, water level.
     P float ndcx = mad(k.u, 2.0f, -1.0f);                         // v23
@@ -500,20 +516,24 @@ Setup setup(uint lx, uint ly, uint3 gid)
     float nz = noise.Load(int4(k.px & 63u, k.py & 63u, 1, 0)).x;  // 0x2a0
     P float vf = 1.0f - k.v;                                      // 0x2b4
     P float ndcy = mad(vf, 2.0f, -1.0f);                          // 0x2b8
-    P float k1 = raw_kf(b40, 0xcu) + 1.0f;                         // 0x2c4
+    float2 depth = asfloat(raw_k2(b40, 0x8u));
+    float3 cameraX = raw_k3(b40, 0x10u);
+    float3 cameraY = raw_k3(b40, 0x1cu);
+    float3 cameraZ = raw_k3(b40, 0x28u);
+    P float k1 = depth.y + 1.0f;                         // 0x2c4
     P float frame = float((s41 & 63u) & 0xffu);                   // 0x2cc-0x2d8
     bool lvl_m1 = s40 == -1.0f;                                   // 0x2dc
-    P float ry = mad(raw_kf(b40, 0x20u), ndcy, raw_kf(b40, 0x24u)); // 0x2d0
-    ry = mad(raw_kf(b40, 0x1cu), ndcx, ry);                        // 0x2e4
+    P float ry = mad(cameraY.y, ndcy, cameraY.z); // 0x2d0
+    ry = mad(cameraY.x, ndcx, ry);                        // 0x2e4
     k.dg = fmax_c(fmax_c(fmax_c(g.x, g.y), g.z), g.w);            // 0x2ec, 0x304
     P float r0 = rcp_c(k1 - k.d0);                                // 0x2f8, 0x308
     P float r1 = rcp_c(k1 - k.d1);                                // 0x300, 0x314
     P float r2 = rcp_c(k1 - k.dg);                                // 0x310, 0x328
-    P float rx = mad(raw_kf(b40, 0x14u), ndcy, raw_kf(b40, 0x18u)); // 0x318
-    P float rz = mad(ndcy, raw_kf(b40, 0x2cu), raw_kf(b40, 0x30u)); // 0x320
-    rz = mad(raw_kf(b40, 0x28u), ndcx, rz);                        // 0x330
-    rx = mad(raw_kf(b40, 0x10u), ndcx, rx);                        // 0x334
-    float b8 = raw_kf(b40, 0x8u);
+    P float rx = mad(cameraX.y, ndcy, cameraX.z); // 0x318
+    P float rz = mad(ndcy, cameraZ.y, cameraZ.z); // 0x320
+    rz = mad(cameraZ.x, ndcx, rz);                        // 0x330
+    rx = mad(cameraX.x, ndcx, rx);                        // 0x334
+    float b8 = depth.x;
     P float z0 = lmul(b8, r0);                                    // 0x32c
     P float z1 = lmul(b8, r1);                                    // 0x338
     P float z2 = lmul(b8, r2);                                    // 0x34c
@@ -540,7 +560,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     P float m2 = lmul(ny, ny);                                    // 0x430
     m2 = mad(nx, nx, m2);                                         // 0x43c
     m2 = mad(nzz, nzz, m2);                                       // 0x458
-    k.sun_dir = float3(raw_kf(a180, 0xecu), raw_kf(a180, 0xf0u), raw_kf(a180, 0xf4u));
+    k.sun_dir = raw_k3(a180, 0xecu);
     float s10c8 = cbv_f(b1c0, 0xc8u);
     P float fogt = lmul(asfloat(0xb903126fu), s10c8);             // 0x44c
     fogt = log2(fogt);                                            // 0x46c
@@ -584,10 +604,13 @@ Setup setup(uint lx, uint ly, uint3 gid)
             uint base = uint(s56) << 6u;                          // 0x550
             uint w = raw_u(a20, base + 24u);                      // 0x560
             if (w != 0u) {
-                float3 pp = float3(raw_f(a20, base), raw_f(a20, base + 4u), raw_f(a20, base + 8u));
-                float3 ss = float3(raw_f(a20, base + 12u), raw_f(a20, base + 16u), raw_f(a20, base + 20u));
-                float4 rr = float4(raw_f(a20, base + 28u), raw_f(a20, base + 32u), raw_f(a20, base + 36u), raw_f(a20, base + 40u));
-                float3 qq = float3(raw_f(a20, base + 44u), raw_f(a20, base + 48u), raw_f(a20, base + 52u));
+                float4 vol0 = asfloat(raw_row(a20, base));
+                float4 vol1 = asfloat(raw_row(a20, base + 16u));
+                float4 vol2 = asfloat(raw_row(a20, base + 32u));
+                float3 pp = vol0.xyz;
+                float3 ss = float3(vol0.w, vol1.xy);
+                float4 rr = float4(vol1.w, vol2.xyz);
+                float3 qq = float3(vol2.w, raw_f(a20, base + 48u), raw_f(a20, base + 52u));
                 bool bit1 = ((w >> 1u) & 1u) == 1u;
                 sa = pp; ea = ss;
                 sb = bit1 ? rr.yzw : pp;
@@ -628,7 +651,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
         sa = c730; sb = c740;
         if (!bit3_clear) {
             Cbv a9c0 = cA_9c0;
-            float2 b44 = float2(raw_kf(b40, 0x44u), raw_kf(b40, 0x48u));
+            float2 b44 = asfloat(raw_k2(b40, 0x44u));
             uint s3 = raw_ku(a1e0, 0x5f0u) & 63u;                  // 0x670, 0x684
             int qxi = int(lmul(b44.x, k.u)) & 63;                 // 0x67c-0x690
             int qyi = int(lmul(b44.y, k.v)) & 63;
@@ -636,9 +659,12 @@ Setup setup(uint lx, uint ly, uint3 gid)
             float n1 = noise.Load(int4(qxi, qyi, 1, 0)).x;        // 0x6a4
             P float fr = float(s3 & 0xffu);                       // 0x6c4
             float s82 = cbv_f(b1e0, 0x98u), s83 = cbv_f(b1e0, 0x9cu);
-            float s76 = cbv_f(b1c0, 0xc0u), s77 = cbv_f(b1c0, 0xc4u);
-            float c0 = cbv_f(a9c0, 0x0u), c4 = cbv_f(a9c0, 0x4u), c8 = cbv_f(a9c0, 0x8u), cc = cbv_f(a9c0, 0xcu);
-            float c10 = cbv_f(a9c0, 0x10u), c14 = cbv_f(a9c0, 0x14u), c18 = cbv_f(a9c0, 0x18u), c1c = cbv_f(a9c0, 0x1cu);
+            float2 cWeights = cbv_row(b1c0, 0xc0u).xy;
+            float s76 = cWeights.x, s77 = cWeights.y;
+            float4 coeff0 = cbv_row(a9c0, 0x0u);
+            float c0 = coeff0.x, c4 = coeff0.y, c8 = coeff0.z, cc = coeff0.w;
+            float4 coeff1 = cbv_row(a9c0, 0x10u);
+            float c10 = coeff1.x, c14 = coeff1.y, c18 = coeff1.z, c1c = coeff1.w;
             P float jr = rcp_c(s83) * 4.0f;                       // 0x700
             P float r1c = rcp_c(c1c);                             // 0x708
             jr = (isinf(jr)) ? abs(jr) : jr;                      // 0x70c-0x724
@@ -711,8 +737,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
         P float ry3 = rcp_c(ea.y);                                // 0x988
         P float fz = sat(lmul(sa.z, rz3));                        // 0x98c
         float4 c190 = cbv_row(a9a0, 0x190u);
-        float2 cc0 = float2(cbv_f(b1c0, 0xc0u), cbv_f(b1c0, 0xc4u));
-        float2 c180 = float2(cbv_f(b1e0, 0x180u), cbv_f(b1e0, 0x184u));
+        float2 cc0 = cbv_row(b1c0, 0xc0u).xy;
+        float2 c180 = cbv_row(b1e0, 0x180u).xy;
         P float fx3 = sat(lmul(sa.x, rx3));                       // 0x9c0
         P float fy3 = sat(lmul(sa.y, ry3));                       // 0x9c8
         P float wt = sat(1.0f - c180.y);                          // 0x9e4
@@ -733,8 +759,8 @@ Setup setup(uint lx, uint ly, uint3 gid)
 
     // 0xbe0-0xd24: the current's offset (uniform).
     float4 a344 = float4(raw_kf(a1e0, 0x344u), raw_kf(a1e0, 0x348u), raw_kf(a1e0, 0x34cu), raw_kf(a1e0, 0x350u));
-    float4 cab8 = float4(cbv_f(a980, 0xab8u), cbv_f(a980, 0xabcu), cbv_f(a980, 0xac0u), cbv_f(a980, 0xac4u));
-    float2 bc0 = float2(cbv_f(b1c0, 0xc0u), cbv_f(b1c0, 0xc4u));
+    float4 cab8 = float4(cbv_row(a980, 0xab0u).zw, cbv_row(a980, 0xac0u).xy);
+    float2 bc0 = cbv_row(b1c0, 0xc0u).xy;
     k.s40 = cab8.x; k.s41 = cab8.y;
     k.s60 = cbv_f(b1e0, 0xd4u);
     float s56f = cbv_f(b1e0, 0xe8u);
@@ -763,7 +789,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
 
     // 0xd28-0x13a8: phases, the sun, the hash, flags.
     Cbv b1a0 = cB_1a0;
-    float2 c1d0 = float2(cbv_f(a980, 0x1d0u), cbv_f(a980, 0x1d4u));
+    float2 c1d0 = cbv_row(a980, 0x1d0u).xy;
     float s37 = raw_kf(a1e0, 0x608u);
     float s36 = cbv_f(b1a0, 0x3cu);
     float s12a = cbv_f(b1a0, 0x88u), s13a = cbv_f(b1a0, 0x8cu);
@@ -948,7 +974,7 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.f778 = k.s778 > 0.0f;                                       // 0x1380
     // Adapted from larp-more-better (GPL-3.0-or-later), #90. Adjacent groups
     // round the same boundary, independent of which pixel wins the depth vote.
-    precise float2 groupUV = float2(cbv_f(b1e0, 0x28u), cbv_f(b1e0, 0x2cu)) * 8.0f;
+    precise float2 groupUV = cbv_row(b1e0, 0x20u).zw * 8.0f;
     precise float2 begin = saturate(float2(gid.xy) * groupUV) * c1d0 + 0.5f;
     precise float2 end = saturate(float2(gid.xy + 1u) * groupUV) * c1d0 + 0.5f;
     k.cellBegin = uint2(floor(begin));
@@ -992,11 +1018,11 @@ void light_one(uint L)
     Raw a200 = rA_200;
     Raw a1e0 = rA_1e0;
     uint base = L << 9u;                                          // 0x24d4 s32
-    uint4 header = light_row(a200, base + 16u);
-    uint4 axes = light_row(a200, base + 32u);
+    uint4 header = raw_row(a200, base + 16u);
+    uint4 axes = raw_row(a200, base + 32u);
     uint r10 = header.x, r14 = header.y, r18 = header.z, r1c = header.w;
     uint r20 = axes.x, r24 = axes.y, r28 = axes.z, r2c = axes.w;
-    float3 pos = asfloat(light_row(a200, base).xyz);
+    float3 pos = asfloat(raw_row(a200, base).xyz);
     float lpx = pos.x, lpy = pos.y, lpz = pos.z;
     P float qa = mad(h_hi(r20), h_hi(r20), 0.0f);                 // 0x24f4
     P float qb = mad(h_hi(r14), h_hi(r14), 0.0f);                 // 0x24fc
@@ -1058,7 +1084,7 @@ void light_one(uint L)
                 do {                                              // 0x2700-0x2758: at most 255 planes (0x26f4)
                     uint off = base + ((((kk << 5u) | 16u) + 0x90u));
                     kk++;
-                    float4 pl = float4(raw_f(a200, off), raw_f(a200, off + 4u), raw_f(a200, off + 8u), raw_f(a200, off + 12u));
+                    float4 pl = asfloat(raw_row(a200, off));
                     P float o = lmul(-dy, pl.y);
                     o = mad(-dx, pl.x, o);
                     o = mad(-dz, pl.z, o);
@@ -1090,7 +1116,7 @@ void light_one(uint L)
         uint shadowBase = sb + a0.shift;
         uint2 info = shadows.Load2(shadowBase);
         uint w0 = info.x, hw = info.y;
-        float3 dc = float3(raw_kf(a180, 0xdcu), raw_kf(a180, 0xe0u), raw_kf(a180, 0xe4u));
+        float3 dc = raw_k3(a180, 0xdcu);
         float4 row1 = asfloat(shadows.Load4(shadowBase + 16u));
         float4 row2 = asfloat(shadows.Load4(shadowBase + 32u));
         float4 row3 = asfloat(shadows.Load4(shadowBase + 48u));
@@ -1166,23 +1192,21 @@ void light_one(uint L)
     P float dB = lmul(dy, By);                                    // 0x2bb8 v97
     dB = mad(dx, Bx, dB);
     dB = mad(dz, Bz, dB);
-    uint4 cookie = light_row(a200, base + 48u);
-    uint4 projection = light_row(a200, base + 64u);
-    uint4 params = light_row(a200, base + 80u);
-    uint4 transform = light_row(a200, base + 112u);
+    uint4 cookie = raw_row(a200, base + 48u);
+    uint4 projection = raw_row(a200, base + 64u);
+    uint4 params = raw_row(a200, base + 80u);
+    uint4 transform = raw_row(a200, base + 112u);
     uint w30 = cookie.x, w3c = cookie.w;
     float w38 = asfloat(cookie.z);
     uint w40 = projection.x, w44 = projection.y, w4c = projection.w;
     float w50 = asfloat(params.x), w54 = asfloat(params.y), w58 = asfloat(params.z);
     uint w50u = params.x, w5c = params.w;
+    // Keep the projected UV offsets packed until the projection is sampled.
     uint w70 = transform.x, w74 = transform.y, w78 = transform.z, w7c = transform.w;
     uint gobo = w30 & 0xffffffu;                                  // 0x2be4 s90
     float h3c = h_lo(w3c);                                        // 0x2be8 v104
     P float hh = mad(h_lo(r2c), h_lo(r2c), 0.0f);                 // 0x2bf0 v90
     uint proj = w4c & 0xffffffu;                                  // 0x2bfc s31
-    P float lod = float((r10 >> 18u) & 15u);         // 0x2c20, 0x2c30 v96
-    P float g78x = h_lo(w78);                                     // 0x2c3c v94
-    P float g78y = h_hi(w78);                                     // 0x2c40 v95
     float3 gc = 1.0f;                                             // v101..v103: the gobo's colour
     P float d2c = d2;                                             // v87 at 0x3b30 (the line sets it to its own distance)
     float3 pc = 1.0f;                                             // v106..v108: the projected colour
@@ -1288,11 +1312,11 @@ void light_one(uint L)
             p98 = rcp_c(p98);
             p88 = mad(-p105, Cz, p88);
             p89 = mad(-p105, Az, p89);
-            P float pl = lmul(p97, lod);
+            P float pl = lmul(p97, float((r10 >> 18u) & 15u));
             p88 = mad(p88, h_lo(w74), 0.0f);
             p89 = mad(p89, h_hi(w74), 0.0f);
-            P float pu = mad(p88, p98, g78x);
-            P float pv = mad(-p89, p98, g78y);
+            P float pu = mad(p88, p98, h_lo(w78));
+            P float pv = mad(-p89, p98, h_hi(w78));
             Texture2D<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
             pc = pt.SampleLevel(samp_c, float2(pu, pv), pl).xyz;
         }
@@ -1653,9 +1677,9 @@ void light_one(uint L)
                 g91 = rcp_c(g91);
                 P float g98 = mad(n99, h_hi(w74), 0.0f);
                 g92 = sat(lmul(g93, g92));
-                P float pu = mad(g97, g91, g78x);
-                P float pv = mad(-g98, g91, g78y);
-                P float pl = lmul(g92, lod);
+                P float pu = mad(g97, g91, h_lo(w78));
+                P float pv = mad(-g98, g91, h_hi(w78));
+                P float pl = lmul(g92, float((r10 >> 18u) & 15u));
                 Texture2D<float4> pt = ResourceDescriptorHeap[NonUniformResourceIndex(heap_index(proj))];
                 pc = pt.SampleLevel(samp_c, float2(pu, pv), pl).xyz;
             }
@@ -1666,7 +1690,6 @@ void light_one(uint L)
     Raw a240 = rA_240;
     uint w34 = cookie.y;                         // s21
     uint w54u = params.y;                         // s25
-    uint w64 = raw_u(a200, base + 0x64u);                         // s91
     P float pxm = -1.0f + pc.x;                                   // 0x3a50
     P float pym = -1.0f + pc.y;
     P float pzm = -1.0f + pc.z;
@@ -1685,6 +1708,7 @@ void light_one(uint L)
             P float ty = sat(mad(asfloat(0x3b808081u), float((tint >> 8u) & 0xffu), o));
             gc = float3(lmul(tx, gc.x), lmul(ty, gc.x), lmul(tz, gc.x));      // 0x3b1c-0x3b28
         }
+        uint w64 = raw_u(a200, base + 0x64u);
         P float gt = sat(mad(h_lo(w34), d2c, asfloat(w64)));      // 0x3b30
         P float ogx = 1.0f - gc.x;
         P float ogy = 1.0f - gc.y;
@@ -1768,7 +1792,8 @@ void light_one(uint L)
 int slice_of(float t)
 {
     Raw a180 = rA_180;
-    float d240 = raw_kf(a180, 0x240u), d250 = raw_kf(a180, 0x250u), d254 = raw_kf(a180, 0x254u);
+    float2 scale = asfloat(raw_k2(a180, 0x250u));
+    float d240 = raw_kf(a180, 0x240u), d250 = scale.x, d254 = scale.y;
     P float r = rcp_c(d240);
     P float k = lmul(asfloat(0x42880000u), d250);
     P float x = sat(lmul(t, r));
@@ -2321,7 +2346,8 @@ void run_copy(bool inc, uint lx, uint ly)
 
     // 0x46bc-0x4af4: what lies past the march, over all the copy's lanes, and the chosen lane's slices.
     Raw a120 = rA_120;
-    float a120_0 = raw_kf(a120, 0x0u), a120_4 = raw_kf(a120, 0x4u);
+    float2 gains = asfloat(raw_k2(a120, 0u));
+    float a120_0 = gains.x, a120_4 = gains.y;
     if (inc) {
         Texture2D<float4> tc0 = ResourceDescriptorHeap[sB_c0];
         float3 far = tc0.SampleLevel(samp_c, float2(K.u, K.v), 0.0f).xyz;     // 0x46e0
@@ -2359,7 +2385,7 @@ void run_copy(bool inc, uint lx, uint ly)
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread (v0, v1)
-    views_init();
+    entry_views();
     if (idx == 0u) { g_lds0 = 0u; g_count = 0u; }                // 0x60-0x68: thread (0, 0)
     GroupMemoryBarrierWithGroupSync();
     // Each host wave's own dword of the meetings: its number in the order the waves take one.
@@ -2375,13 +2401,16 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint px = (gid.x << 3u) + lx, py = (gid.y << 3u) + ly;
     P float fy = float(py) + 0.5f;
     P float fx = float(px) + 0.5f;
-    fy = cbv_f(b1e0, 0x2cu) * fy;                                 // 0xb0
-    fx = cbv_f(b1e0, 0x28u) * fx;                                 // 0xb4
-    P float qy = raw_kf(b40, 0x48u) * fy;                          // 0xc0
-    P float qx = raw_kf(b40, 0x44u) * fx;                          // 0xc4
+    float2 invSize = cbv_row(b1e0, 0x20u).zw;
+    fy = invSize.y * fy;                                 // 0xb0
+    fx = invSize.x * fx;                                 // 0xb4
+    float2 wh = asfloat(raw_k2(b40, 0x44u));
+    P float qy = wh.y * fy;                          // 0xc0
+    P float qx = wh.x * fx;                          // 0xc4
     uint my = uint(int(qy));
     uint mx = uint(int(qx));
-    uint wmax = raw_ku(a1e0, 0x384u) - 1u, hmax = raw_ku(a1e0, 0x388u) - 1u;
+    uint2 bounds = raw_k2(a1e0, 0x384u) - 1u;
+    uint wmax = bounds.x, hmax = bounds.y;
     Texture2D<float4> mask = ResourceDescriptorHeap[sA_720];
     uint x0 = min(mx, wmax), y0 = min(my >> 4u, hmax);
     uint x1 = min(mx + 1u, wmax), y1 = min((my + 1u) >> 4u, hmax);
@@ -2410,7 +2439,8 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 
     uint copies = active_copies((1u << path) & ~1u);
     if (copies == 0u) return;
-    K = setup(lx, ly, gid);
+    march_views();
+    K = setup(lx, ly, gid, float2(fx, fy));
     // LDS holds the cumulative maximum. Execute only occupied copies, in order.
     [loop] while (copies != 0u) {
         uint c = firstbitlow(copies);
