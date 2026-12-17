@@ -37,9 +37,16 @@ static const uint NULL_VIEW_SLOT   = 999999u;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 
+// Table offsets are multiples of 32 guest bytes per 4-byte slot.
+// Scale the base once, then mask after addition to preserve 32-bit guest wrap.
+uint table_address(uint table_base, uint byte_off)
+{
+    return ((table_base >> 3u) + (byte_off >> 3u)) & 0x1ffffffcu;
+}
+
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    return t_tables.Load(table_address(table_base, byte_off));
 }
 
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
@@ -217,20 +224,12 @@ PSOutput main(PSInput input)
         rainWet = (midWet * rainOcc * upFade) * wetBias;
     }
 
-    // 5. Material constant buffer (tabC + 0).
+    // 5. Load only the detail parameters here. Fetch the other material
+    // constants after the optional texture samples to shorten their lifetimes.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
-    float  cbC0w  = asfloat(cbC.Load(min(cbCBase + 12u, RAW_MAX_OFFSET)));
-    float4 cbC16  = asfloat(cbC.Load4(min(cbCBase + 16u, RAW_MAX_OFFSET)));
-    float3 cbC32  = asfloat(cbC.Load3(min(cbCBase + 32u, RAW_MAX_OFFSET)));
-    float  cbC96w = asfloat(cbC.Load(min(cbCBase + 108u, RAW_MAX_OFFSET)));
-    float  cbC128y = asfloat(cbC.Load(min(cbCBase + 132u, RAW_MAX_OFFSET)));
-    float2 cbC144zw = asfloat(cbC.Load2(min(cbCBase + 152u, RAW_MAX_OFFSET)));
-    float3 cbC160 = asfloat(cbC.Load3(min(cbCBase + 160u, RAW_MAX_OFFSET)));
     float4 cbC176 = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
     float4 cbC192 = asfloat(cbC.Load4(min(cbCBase + 192u, RAW_MAX_OFFSET)));
-    float3 cbC208 = asfloat(cbC.Load3(min(cbCBase + 208u, RAW_MAX_OFFSET)));
-    float  cbC224w = asfloat(cbC.Load(min(cbCBase + 236u, RAW_MAX_OFFSET)));
 
     // 6. Optional detail texture layer (with optional UV rotation & stochastic tiling).
     float  detH    = 0.5f;
@@ -294,6 +293,7 @@ PSOutput main(PSInput input)
     }
 
     // 7. TBN frame (direct float32).
+    float cbC96w = asfloat(cbC.Load(min(cbCBase + 108u, RAW_MAX_OFFSET)));
     float3 N  = input.tc1;
     float3 T  = input.tc4.xyz;
     float3 B  = input.tc4.w * cross(T, N);
@@ -310,6 +310,8 @@ PSOutput main(PSInput input)
     float3 worldN = normalize(nScaled.x * Tn + nScaled.y * Bn + nCombZ * Nn);
 
     // 9. Color modulation (vector sRGB->linear + vertex/mask smoothstep blends).
+    float3 cbC32 = asfloat(cbC.Load3(min(cbCBase + 32u, RAW_MAX_OFFSET)));
+    float2 cbC144zw = asfloat(cbC.Load2(min(cbCBase + 152u, RAW_MAX_OFFSET)));
     float invA     = 1.0f - maskS.w;
     float emissive = saturate(cbC32.z + saturate(invA - cbC144zw.x));
     float prodA    = cbC144zw.x * invA;
@@ -319,11 +321,13 @@ PSOutput main(PSInput input)
     float sm1 = cbC144zw.y * (maskM1 * maskM1 * (3.0f - 2.0f * maskM1));
     float sm2 = lerp(oneMinusP, maskM2 * maskM2 * (3.0f - 2.0f * maskM2), cbC144zw.y);
 
+    float  cbC224w = asfloat(cbC.Load(min(cbCBase + 236u, RAW_MAX_OFFSET)));
     float cavOverlay = (maskS.z < 0.5f)
         ? mad(2.0f * maskS.z, detH, -maskS.z)
         : (1.0f - 2.0f * (1.0f - maskS.z) * (1.0f - detH) - maskS.z);
     float cavMod = cbC224w * cavOverlay;
 
+    float3 cbC208 = asfloat(cbC.Load3(min(cbCBase + 208u, RAW_MAX_OFFSET)));
     float detRoughMod = saturate(
         specS.y
         + cbC208.y * saturate(1.0f - 2.0f * detH)
@@ -331,6 +335,7 @@ PSOutput main(PSInput input)
     );
     float detAlbedoMul = mad(saturate(detH) * 2.0f - 1.0f, cbC208.x, 1.0f);
 
+    float3 cbC160 = asfloat(cbC.Load3(min(cbCBase + 160u, RAW_MAX_OFFSET)));
     float3 tintLin = select(
         cbC160 > 0.04045f,
         exp2(2.4f * log2((cbC160 + 0.055f) * 0.94786733f)),
@@ -340,6 +345,9 @@ PSOutput main(PSInput input)
     float3 baseColor = (albedo * detAlbedoMul) * colMod;
 
     // 10. Frame / wetness / puddle / curvature parameters.
+    float  cbC0w  = asfloat(cbC.Load(min(cbCBase + 12u, RAW_MAX_OFFSET)));
+    float4 cbC16  = asfloat(cbC.Load4(min(cbCBase + 16u, RAW_MAX_OFFSET)));
+    float  cbC128y = asfloat(cbC.Load(min(cbCBase + 132u, RAW_MAX_OFFSET)));
     uint frameBase;
     ByteAddressBuffer frameBuf = open_raw(tabA, 1760u, frameBase);
     float2 f304     = asfloat(frameBuf.Load2(raw_off(frameBase, 304u)));

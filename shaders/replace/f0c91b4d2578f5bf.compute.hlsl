@@ -98,7 +98,6 @@ RWTexture2D<float4> uavTab1_224 : register(u6, space2);
 SamplerState s0 : register(s0, space0);
 
 static const uint RAW_MAX_OFFSET = 2147483584u;
-static const uint BUF_MAX_INDEX  = 134217727u;
 
 static const uint MAT_FLAGS[32] = {
     0u, 1u, 4u, 2u, 64u, 16u, 128u, 8u,
@@ -538,9 +537,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 if (eyeIdx != 2047u)
                 {
                     uint eyeBase = tsrv_bias(0u);
+                    // The 32-byte stride leaves room for the 12-byte bias
+                    // and second offset without wrapping. Keep the upper clamp.
                     uint eOff = eyeIdx * 32u;
-                    float3 eye0 = asfloat(eyeBuf.Load3(raw_off_dyn(eyeBase, eOff)));
-                    float3 eye1 = asfloat(eyeBuf.Load3(raw_off_dyn(eyeBase, eOff + 12u)));
+                    float3 eye0 = asfloat(eyeBuf.Load3(min(eyeBase + eOff, RAW_MAX_OFFSET)));
+                    float3 eye1 = asfloat(eyeBuf.Load3(min(eyeBase + eOff + 12u, RAW_MAX_OFFSET)));
                     eyeN = eye1;
                     eyeT = safe_normalize(eye0 - eye1 * dot(eye0, eye1), float3(1.0f, 0.0f, 0.0f));
                     eyeB = safe_normalize(cross(eye0, eye1), float3(0.0f, 1.0f, 0.0f));
@@ -595,7 +596,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 // Car / bit 13 path (matId 29).
                 float vpWidth = asfloat(camBuf.Load(camBias + 68u));
                 uint pixIdx = (uint)mad(vpWidth, (float)pix.y, (float)pix.x);
-                pixBit = asuint(bitBuf[min(pixIdx >> 5u, BUF_MAX_INDEX)].x) & (1u << (pixIdx & 31u));
+                pixBit = asuint(bitBuf[pixIdx >> 5u].x) & (1u << (pixIdx & 31u));
                 uint extRBit7 = ((uint)(255.0f * gbExt.x)) & 128u;
                 blendFlag = ((extRBit7 | pixBit) != 0u) ? ((((uint)(255.0f * gbAux.x)) >> 6u) & 1u) : 0u;
 
@@ -606,7 +607,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                     uint b0Base = tsrv_bias(1u);
                     uint w0 = b0.Load(raw_off_dyn(b0Base, aux16 * 48u + 28u)) >> 16u;
                     uint b1Base = tsrv_bias(2u);
-                    uint w1 = b1.Load(min(b1Base + (w0 * 416u + 356u), RAW_MAX_OFFSET));
+                    // w0 is 16-bit and the SRV bias is at most 12 bytes.
+                    uint w1 = b1.Load(b1Base + w0 * 416u + 356u);
                     uint b2Base = tsrv_bias(3u);
                     carLerp = asfloat(b2.Load(raw_off_dyn(b2Base, w1 * 60u + 52u)));
                 }
@@ -750,7 +752,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         anisoClamped = clamp(anisoSigned, -0.949999988f, 0.949999988f) * auxInvY;
 
         bool hasBit10 = ((flags >> 10u) & 1u) != 0u;
-        bool hasBit3  = ((flags >> 3u) & 1u) != 0u;
         bool hasBit0  = (flags & 1u) != 0u;
         // The masked depth has a positive floor (max also handles NaN).
         // Its complement suffices for both dry-surface tests here.
@@ -765,11 +766,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint frame1520 = envBuf.Load(envBias + 1520u);
         float ignLobe = eval_ign(float2(pix), (float)((frame1520 + 18u) & 63u));
 
-        bool wetPick = hasWet && ((ignLobe < saturate(5.0f * wetEff)) || hasBit10);
-        bool coatPick = ((flags & 1025u) == 1u) && (coatWEff > 0.0f) && (ignLobe < saturate(coatWEff + coatWEff));
-        bool primaryWet = isType2 ? (coatPick && hasWet) : wetPick;
-        specN = primaryWet ? Nwet : (coatPick ? Ncoat : Nbase);
+        bool wetPick = hasWet & ((ignLobe < saturate(5.0f * wetEff)) | hasBit10);
+        bool coatPick = ((flags & 1025u) == 1u) & (coatWEff > 0.0f) & (ignLobe < saturate(coatWEff + coatWEff));
+        bool primaryWet = select(isType2, coatPick & hasWet, wetPick);
+        specN = select(primaryWet, Nwet, select(coatPick, Ncoat, Nbase));
 
+        bool hasBit3  = ((flags >> 3u) & 1u) != 0u;
         sssEff = hasBit3 ? (sssRgb * auxInvY) : float3(1.0f, 1.0f, 1.0f);
         if (notUnderwater && hasBit3)
         {
@@ -785,8 +787,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         roughBias = asfloat(cb5504_d[26].x);
         float r0 = saturate(roughBias + rough0);
         float r1 = saturate(roughBias + coatRough);
-
-        float carRoughEff = (((flags >> 13u) & 1u) != 0u) ? carRough : 0.0f;
 
         float rBase = 0.0f;
         rSss = 0.0f;
@@ -832,7 +832,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
         float rMain = hasBit0 ? lerp(rBase, max(rBase, r1), coatWEff) : rBase;
         rCoat = hasBit0 ? r1 : 0.0f;
-        rMainOrCar = (((flags2 >> 13u) & 1u) != 0u) ? carRoughEff : rMain;
+        // The flags2 mask cannot set bit 13, so one car test is sufficient.
+        rMainOrCar = (((flags2 >> 13u) & 1u) != 0u) ? carRough : rMain;
 
         float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags2 & 128u)) * 0.00392156886f;
         RWTexture2D<float4> outDiffNR = uavTab1_160;

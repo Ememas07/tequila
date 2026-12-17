@@ -322,13 +322,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float normalRejParam = asfloat(cbMain_d[8].w);
 
         // Vectorized 4-tap bilateral reprojection weights (Gather order: .w=(0,0), .z=(1,0), .x=(0,1), .y=(1,1)).
-        int2 basePos = int2(prevPixF);
-        int2 maxCoordI = int2(maxCoord);
-        bool x0Ok = (basePos.x >= 0) & (basePos.x < maxCoordI.x);
-        bool x1Ok = ((basePos.x + 1) >= 0) & ((basePos.x + 1) < maxCoordI.x);
-        bool y0Ok = (basePos.y >= 0) & (basePos.y < maxCoordI.y);
-        bool y1Ok = ((basePos.y + 1) >= 0) & ((basePos.y + 1) < maxCoordI.y);
-        bool4 tapValid = and(bool4(x0Ok & y1Ok, x1Ok & y1Ok, x1Ok & y0Ok, x0Ok & y0Ok), (gPrevDepth != 0.0f));
+        // A negative tap wraps above any nonnegative signed limit. Add the
+        // neighbor offset in uint so a base of -1 still admits tap zero.
+        uint2 basePos = asuint(int2(prevPixF));
+        uint2 limit = uint2(max(int2(maxCoord), 0));
+        bool2 lo = basePos < limit;
+        bool2 hi = (basePos + 1u) < limit;
+        bool4 tapValid = and(bool4(lo.x & hi.y, hi.x & hi.y, hi.x & lo.y, lo.x & lo.y), (gPrevDepth != 0.0f));
 
         bool4 sameClass = (gPrevMeta >> 6u) == surfaceClass;
         bool4 rejectNormal = false;
@@ -494,8 +494,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     outLinearDepth[pix] = select(hasSpec, -linearZ, linearZ).xxxx;
     outNormalOct[pix]   = float4(encode_oct_unorm(N), 0.0f, 0.0f);
 
-    uint rough2Packed = (uint)(0.428571463f * (float)((roughWord >> 4u) & 7u));
-    uint metaWord = (surfaceClass << 6u) | (rough2Packed << 4u) | (uint)min(15, effHistCount);
+    // For 3-bit r, floor(7*r/16) gives the same 0,0,0,1,1,2,2,3
+    // as truncating r * 0.428571463. Keep the result in bits 4..5.
+    uint rough2Packed = (((roughWord >> 4u) & 7u) * 7u) & 0x30u;
+    uint metaWord = (surfaceClass << 6u) | rough2Packed | (uint)min(15, effHistCount);
     outMeta[pix] = asfloat(metaWord).xxxx;
 
     // Lazily compute shared tonemap parameters and view-ray alignment only when needed.
