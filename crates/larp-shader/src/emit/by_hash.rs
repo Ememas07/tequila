@@ -576,6 +576,21 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
+    // NVIDIA Wave32 only. Keep foliage's block-local loads and sink
+    // short-lived arithmetic. TerrainNormalTint benefits from reusing
+    // loads across blocks, while TerrainTransform needs local fixed
+    // loads to keep its peak down. Sink across blocks in glass to
+    // offset the longer lifetime of the light fields reused by CODE.
+    // The profile tag feeds rules_for.
+    if super::host_nvidia() && super::host_uses_wave32() {
+        match h {
+            0x89a6_2261_7919_c92a => return OptProfile::BalancedRemat,
+            0xdf4b_2c77_98c1_4c90 => return OptProfile::RematOnly,
+            0x56a8_4ca7_3fca_9a9c => return OptProfile::NoFixedRemat,
+            0x5630_e9f8_8a7b_f24d => return OptProfile::BalancedSinkRemat,
+            _ => {}
+        }
+    }
     if let Some(e) = PROFILES.iter().find(|e| e.0 == h) {
         return e.1;
     }
@@ -1527,6 +1542,51 @@ mod reflection_tests;
 
 #[cfg(test)]
 mod sun_tile_tests;
+
+#[cfg(test)]
+mod wave32_patch_tests {
+    use super::*;
+
+    #[test]
+    fn mesh_glass_and_cascade_patches_fit_and_decode() {
+        for (len, fnv) in [
+            (32576, 0x54cd_7ebf_a450_65d9),
+            (22080, 0xa18d_c6bb_2ddb_3ff6),
+            (10752, 0x760e_080e_e1ab_c87d),
+            (3392, 0x67b3_087a_e493_748b),
+            (25920, 0x0ec8_5304_869e_2e06),
+            (85120, 0xdf3a_5dc8_4c08_1844),
+            (71424, 0xd4ad_cd05_ee09_9342),
+        ] {
+            let mut end = 0;
+            let mut rules: Vec<_> = CODE.iter().filter(|r| (r.len, r.fnv) == (len, fnv)).collect();
+            assert!(!rules.is_empty());
+            rules.sort_by_key(|r| r.from);
+            for r in rules {
+                assert!(!r.every_host);
+                assert_eq!((r.from % 4, r.to % 4), (0, 0));
+                assert!(end <= r.from && r.from < r.to && r.to <= len);
+                assert!(4 * r.words.len() <= r.to - r.from);
+                let bytes: Vec<_> = r.words.iter().copied().chain([0xbf81_0000])
+                    .flat_map(u32::to_le_bytes).collect();
+                let decoded = crate::gfx10::decode(&bytes).unwrap();
+                assert_eq!(decoded.last().unwrap().text(true), "s_endpgm");
+                end = r.to;
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_allocation_rejects_either_invalid_count() {
+        let counts = || (0u32..=129).chain([0x8000_0000, u32::MAX]);
+        for v in counts() {
+            for p in counts() {
+                let reject = (v.wrapping_sub(1) | p.wrapping_sub(1)) > 127;
+                assert_eq!(reject, v == 0 || v > 128 || p == 0 || p > 128);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod water_fallback_tests {
