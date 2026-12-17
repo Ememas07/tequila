@@ -2,14 +2,18 @@
 //! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
 //! disable it for A/B testing without rebuilding.
 //!
-//! Five Wave 4 barrier/heap optimizations are additionally gated on frame
-//! generation ([`set_fg_active`], [`fg_gated`]): `larp-more-better v0.6.3`
-//! (GPL-3.0-or-later) found `LARP_HEAP_PASS_CLAIM`, `LARP_STORE_PROVENANCE`,
-//! `LARP_DEEP_BARRIERS`, `LARP_COPY_BATCH_BARRIERS` and
-//! `LARP_HOST_OFFLOCK_PREP` cause tree / barrier flicker under frame
-//! generation and ships them default-off. Here they stay on while frame
-//! generation is off (native 4K keeps its gains) and step back while it is
-//! on, unless the user forces them with `=1` / `=0`.
+//! Five Wave 4 barrier/heap optimizations are the exception and default OFF
+//! ([`opt_in`]): `larp-more-better v0.6.3` (GPL-3.0-or-later,
+//! `crates/larp-gpu/src/perf_flags.rs`) found `LARP_HEAP_PASS_CLAIM`,
+//! `LARP_STORE_PROVENANCE`, `LARP_DEEP_BARRIERS`, `LARP_COPY_BATCH_BARRIERS`
+//! and `LARP_HOST_OFFLOCK_PREP` cause tree / barrier flicker and ships them
+//! default-off. Gating them on frame generation alone was not enough: the
+//! flicker also shows on AMD / Intel and on native frames when FG toggles
+//! mid-session, so they are off whatever frame generation does, and only an
+//! explicit `=1` turns one on.
+//!
+//! `LARP_RT_PARALLEL_BLAS` defaults on only on NVIDIA ([`rt_parallel_blas`]);
+//! `=1` opts AMD / Intel in, `=0` turns it off everywhere.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,12 +132,11 @@ pub(crate) fn env_bool_default_off(cell: &OnceLock<bool>, var: &'static str, lab
 
 /// Whether frame generation (DLSS-G / MFG, FSR FG, XeFG, Streamline FG)
 /// currently runs: set by the presenters ([`set_fg_active`]) and read by
-/// the FG-gated flags ([`fg_gated`]).
+/// the HUD-less capture and the Ray Reconstruction VRAM guard.
 static FG_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Frame generation turned on (`true`) or off. Cheap to call every present:
-/// only a change is logged. Call it between frames (at a present) so one
-/// list records with one setting of the gated flags. Wired by the
+/// only a change is logged. Wired by the
 /// presenters (`crate::dlssfg`, `crate::fsrfg`, `crate::xefg`) in the
 /// post-merge glue.
 #[allow(dead_code)]
@@ -141,11 +144,8 @@ pub(crate) fn set_fg_active(on: bool) {
     if FG_ACTIVE.swap(on, Ordering::AcqRel) != on {
         tracing::info!(
             fg_active = on,
-            "perf: frame generation {}; FG-gated barrier/heap flags {} unless forced \
-             (LARP_HEAP_PASS_CLAIM, LARP_STORE_PROVENANCE, LARP_DEEP_BARRIERS, \
-             LARP_COPY_BATCH_BARRIERS, LARP_HOST_OFFLOCK_PREP)",
+            "perf: frame generation {}",
             if on { "on" } else { "off" },
-            if on { "step back" } else { "return" },
         );
     }
 }
@@ -156,14 +156,14 @@ pub(crate) fn fg_active() -> bool {
     FG_ACTIVE.load(Ordering::Acquire)
 }
 
-/// What the user said about an FG-gated flag.
+/// What the user said about an opt-in or vendor-gated flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Explicit {
-    /// `1` / `on` / `true` / `yes`: always on, frame generation or not.
+    /// `1` / `on` / `true` / `yes`: on.
     On,
-    /// `0` / `off` / `false` / `no`: always off.
+    /// `0` / `off` / `false` / `no`: off.
     Off,
-    /// Unset, empty or any other word: on without frame generation, off with it.
+    /// Unset, empty or any other word: the flag's default.
     Auto,
 }
 
@@ -182,51 +182,52 @@ pub(crate) fn explicit_on(var: &str) -> bool {
     explicit(std::env::var(var).ok().as_deref()) == Explicit::On
 }
 
-/// An FG-gated flag's value for `choice` with frame generation `fg` on or off.
+/// A flag's value for `choice`: `default` unless the user said `On` / `Off`.
 #[inline]
-fn resolve(choice: Explicit, fg: bool) -> bool {
+fn resolve(choice: Explicit, default: bool) -> bool {
     match choice {
         Explicit::On => true,
         Explicit::Off => false,
-        Explicit::Auto => !fg,
+        Explicit::Auto => default,
     }
 }
 
-/// An FG-gated optimization flag: the user's choice is read once
-/// ([`Explicit`]), frame generation each call ([`fg_active`]).
+/// A Wave 4 opt-in flag: OFF unless the user sets `1` / `on` / `true` /
+/// `yes`, with or without frame generation (`larp-more-better v0.6.3`,
+/// GPL-3.0-or-later). The choice is read once.
 #[inline]
-pub(crate) fn fg_gated(cell: &OnceLock<Explicit>, var: &'static str, label: &str) -> bool {
+pub(crate) fn opt_in(cell: &OnceLock<Explicit>, var: &'static str, label: &str) -> bool {
     let choice = *cell.get_or_init(|| {
         let choice = explicit(std::env::var(var).ok().as_deref());
-        tracing::info!(?choice, "perf: {label} ({var}, FG-gated: on unless frame generation runs)");
+        tracing::info!(on = resolve(choice, false), ?choice, "perf: {label} ({var}, default off; 1 enables)");
         choice
     });
-    resolve(choice, fg_active())
+    resolve(choice, false)
 }
 
-/// Wave 4: shader store provenance for UAV/depth-twin tracking (FG-gated: default ON
-/// without frame generation, OFF with it; `0`/`1` force, [`fg_gated`]).
+/// Wave 4: shader store provenance for UAV/depth-twin tracking (default OFF,
+/// `1` enables, [`opt_in`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn store_provenance() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
-    fg_gated(&CHOICE, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
+    opt_in(&CHOICE, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
 }
 
-/// Wave 4: narrowed Enhanced Barriers sync/access scopes (FG-gated, [`fg_gated`]).
+/// Wave 4: narrowed Enhanced Barriers sync/access scopes (default OFF, `1` enables, [`opt_in`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn deep_barriers() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
-    fg_gated(&CHOICE, "LARP_DEEP_BARRIERS", "narrowed Enhanced Barriers sync/access scopes")
+    opt_in(&CHOICE, "LARP_DEEP_BARRIERS", "narrowed Enhanced Barriers sync/access scopes")
 }
 
-/// Wave 4: collapsed copy-after batch barriers (FG-gated, [`fg_gated`]).
+/// Wave 4: collapsed copy-after batch barriers (default OFF, `1` enables, [`opt_in`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn copy_batch_barriers() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
-    fg_gated(&CHOICE, "LARP_COPY_BATCH_BARRIERS", "collapsed copy-after batch barriers")
+    opt_in(&CHOICE, "LARP_COPY_BATCH_BARRIERS", "collapsed copy-after batch barriers")
 }
 
 /// Wave 4: batch graphics prelude lists into ExecuteCommandLists (default ON; `0`/`off` disables).
@@ -237,12 +238,12 @@ pub(crate) fn wddm_batch() -> bool {
     env_bool_default_on(&ON, "LARP_WDDM_BATCH", "batch graphics prelude lists into ExecuteCommandLists")
 }
 
-/// Wave 4: immutable submission planning before the host lock (FG-gated, [`fg_gated`]).
+/// Wave 4: immutable submission planning before the host lock (default OFF, `1` enables, [`opt_in`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn host_offlock_prep() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
-    fg_gated(&CHOICE, "LARP_HOST_OFFLOCK_PREP", "immutable submission planning before host lock")
+    opt_in(&CHOICE, "LARP_HOST_OFFLOCK_PREP", "immutable submission planning before host lock")
 }
 
 /// Wave 4: GPU ordering for queue fence waits (opt-in default OFF; `1`/`on` enables).
@@ -269,12 +270,33 @@ pub(crate) fn host_bounded_reap() -> bool {
     env_bool_default_on(&ON, "LARP_HOST_BOUNDED_REAP", "bounded completion reaping")
 }
 
-/// Wave 4: parallel BLAS/TLAS batches & deferred RT barriers (default ON; `0`/`off` disables).
+/// Wave 4: parallel BLAS/TLAS batches & deferred RT barriers
+/// (`LARP_RT_PARALLEL_BLAS`). Default ON on NVIDIA only: the deferred RT
+/// barriers lean on NVIDIA's acceleration-structure ordering, and AMD /
+/// Intel drivers have shown BVH corruption with them. `1` opts AMD / Intel
+/// in, `0` turns it off everywhere. The vendor is read each call
+/// ([`larp_shader::emit::host_nvidia`], one atomic load), so a call made
+/// before the device is up cannot latch the wrong default.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn rt_parallel_blas() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_on(&ON, "LARP_RT_PARALLEL_BLAS", "parallel BLAS/TLAS batches & deferred RT barriers")
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    let choice = *CHOICE.get_or_init(|| {
+        let choice = explicit(std::env::var("LARP_RT_PARALLEL_BLAS").ok().as_deref());
+        tracing::info!(
+            ?choice,
+            "perf: parallel BLAS/TLAS batches & deferred RT barriers \
+             (LARP_RT_PARALLEL_BLAS, default on NVIDIA only; 1 opts AMD/Intel in)"
+        );
+        choice
+    });
+    parallel_blas_on(choice, larp_shader::emit::host_nvidia())
+}
+
+/// [`rt_parallel_blas`]'s policy: the user's choice, else on for NVIDIA.
+#[inline]
+fn parallel_blas_on(choice: Explicit, nvidia: bool) -> bool {
+    resolve(choice, nvidia)
 }
 
 /// Wave 4: cached GPU_UPLOAD LiveBuffer for RT bottom-level tables (default ON; `0`/`off` disables).
@@ -293,12 +315,12 @@ pub(crate) fn rt_fast_read() -> bool {
     env_bool_default_on(&ON, "LARP_RT_FAST_READ", "VEH-protected in-place reads for RT build descriptors")
 }
 
-/// Wave 4: atomic heap-pass frame claim before HEAP_PICKS lock (FG-gated, [`fg_gated`]).
+/// Wave 4: atomic heap-pass frame claim before HEAP_PICKS lock (default OFF, `1` enables, [`opt_in`]).
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn heap_pass_claim() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
-    fg_gated(&CHOICE, "LARP_HEAP_PASS_CLAIM", "atomic heap-pass frame claim")
+    opt_in(&CHOICE, "LARP_HEAP_PASS_CLAIM", "atomic heap-pass frame claim")
 }
 
 /// Spin-poll the memory value a queue stands at for up to 250 us before
@@ -453,34 +475,42 @@ pub(crate) fn desc_shape_fast() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Explicit, explicit, flag_on, resolve};
+    use super::{Explicit, explicit, flag_on, parallel_blas_on, resolve};
     use std::ffi::OsStr;
 
     #[test]
-    fn fg_gate_keeps_flags_on_without_fg_and_steps_back_with_it() {
+    fn wave4_opt_in_flags_default_off_and_only_explicit_on_enables() {
         for unset in [None, Some(""), Some("  "), Some("auto"), Some("garbage")] {
             assert_eq!(explicit(unset), Explicit::Auto, "{unset:?}");
+            assert!(!resolve(explicit(unset), false), "{unset:?} must leave a Wave 4 flag off");
         }
-        assert!(resolve(Explicit::Auto, false), "native 4K without FG keeps the optimization");
-        assert!(!resolve(Explicit::Auto, true), "FG steps the optimization back");
-    }
-
-    #[test]
-    fn fg_gate_explicit_choices_win_over_fg() {
         for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
             assert_eq!(explicit(Some(on)), Explicit::On, "{on:?}");
+            assert!(resolve(explicit(Some(on)), false), "{on:?} must enable a Wave 4 flag");
         }
         for off in ["0", "0 ", "off", "Off", "false", "no"] {
             assert_eq!(explicit(Some(off)), Explicit::Off, "{off:?}");
-        }
-        for fg in [false, true] {
-            assert!(resolve(Explicit::On, fg));
-            assert!(!resolve(Explicit::Off, fg));
+            assert!(!resolve(explicit(Some(off)), false));
         }
     }
 
-    // `set_fg_active` is not exercised here: FG_ACTIVE is process-global and
-    // other modules' tests read the gated flags concurrently.
+    #[test]
+    fn explicit_choices_win_over_any_default() {
+        for default in [false, true] {
+            assert!(resolve(Explicit::On, default));
+            assert!(!resolve(Explicit::Off, default));
+            assert_eq!(resolve(Explicit::Auto, default), default);
+        }
+    }
+
+    #[test]
+    fn parallel_blas_defaults_on_nvidia_only_and_one_opts_others_in() {
+        assert!(parallel_blas_on(explicit(None), true), "NVIDIA keeps parallel BLAS by default");
+        assert!(!parallel_blas_on(explicit(None), false), "AMD / Intel default off");
+        assert!(parallel_blas_on(explicit(Some("1")), false), "1 opts AMD / Intel in");
+        assert!(!parallel_blas_on(explicit(Some("0")), true), "0 turns NVIDIA off");
+        assert!(!parallel_blas_on(explicit(Some("off")), false));
+    }
 
     #[test]
     fn unset_or_other_values_leave_the_optimization_on() {
