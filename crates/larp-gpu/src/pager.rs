@@ -2354,6 +2354,35 @@ mod tests {
         });
     }
 
+    /// Wave 5L: after a spill `crate::cardmem` steps the elastic budget against
+    /// its recovery floor (the target less the reserve) instead of the target.
+    /// Back out of the garage the card sits under the target, where the
+    /// budget a dense interior raised would otherwise hold for
+    /// [`ELASTIC_CALM`] frames and regrow on the next refusal: against the
+    /// floor it steps back to the pool's use at once and does not regrow.
+    #[test]
+    fn elastic_shrinks_promptly_to_the_use_against_the_recovery_floor() {
+        let step = ELASTIC_STEP;
+        let (base, most) = (2 * step, 8 * step);
+        let (target, floor) = (20 * step, 18 * step);
+        let card = 19 * step;
+        let used = 3 * step + 1;
+        let next = |budget, refused, calm, target| elastic_next(budget, base, most, used, refused, calm, card, 0, target);
+        // Against the target: held while calm is short, and regrown on a refusal.
+        assert_eq!(next(6 * step, 0, 0, target), 6 * step);
+        assert_eq!(next(6 * step, 0, ELASTIC_CALM - 1, target), 6 * step);
+        assert_eq!(next(6 * step, 1, 0, target), 7 * step);
+        // Against the floor: a step back every frame, refusals or not, down
+        // to the pool's use rounded up to a step, and never under the base.
+        assert_eq!(next(6 * step, 0, 0, floor), 5 * step);
+        assert_eq!(next(5 * step, 1, 0, floor), 4 * step);
+        assert_eq!(next(4 * step, 1, 0, floor), 4 * step);
+        assert_eq!(elastic_next(3 * step, base, most, 0, 0, 0, card, 0, floor), base);
+        assert_eq!(elastic_next(base, base, most, 0, 1, 0, card, 0, floor), base);
+        // Once the card is under the floor, a refusal may grow it again.
+        assert_eq!(elastic_next(4 * step, base, most, used, 1, 0, floor - step, 0, floor), 5 * step);
+    }
+
     #[test]
     fn elastic_shrinks_past_target_despite_refusals_and_stops_at_the_floor() {
         let step = ELASTIC_STEP;

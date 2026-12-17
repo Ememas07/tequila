@@ -290,12 +290,23 @@ impl ResetViews {
 /// Fast negative check at each submission. Only written under STATE.
 static RESET_AFTER: AtomicU64 = AtomicU64::new(0);
 
+/// Frames between two prunes of the layouts whose reservation the title
+/// freed ([`trim_layouts`]): a second at 60, and a quarter of that while the
+/// card recovers from a spill past its budget (`crate::cardmem::recovering`,
+/// Wave 5L), so a freed layout's heap goes back as soon as its last resource
+/// does. The prune is a snapshot of the reservations under a `try_lock`.
+fn trim_interval(recovering: bool) -> u64 {
+    if recovering { 15 } else { 60 }
+}
+
 // The host checks reset_due on every submission, even without another
 // placement. Never wait for a layout being budgeted on a recording thread.
 fn trim_layouts(frame: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let last = LAST.load(Relaxed);
-    if frame.saturating_sub(last) < 60 || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    if frame.saturating_sub(last) < trim_interval(crate::cardmem::recovering())
+        || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err()
+    {
         return;
     }
     let mut retired = Vec::new();
@@ -1874,6 +1885,15 @@ fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b:
 mod reset_tests {
     use super::*;
 
+    /// Wave 5L: freed layouts' heaps go back four times as often while the
+    /// card recovers from a spill, and exactly as before otherwise.
+    #[test]
+    fn a_spill_recovery_prunes_freed_layouts_sooner() {
+        assert_eq!(trim_interval(false), 60);
+        assert_eq!(trim_interval(true), 15);
+        assert!(trim_interval(true) * 4 == trim_interval(false));
+    }
+
     fn layout(id: u64, placement: u64) -> Layout {
         let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
@@ -2480,6 +2500,20 @@ mod tiled_layout_tests {
 #[cfg(test)]
 mod alias_policy_tests {
     use super::*;
+
+    /// CRITICAL INVARIANT: exact-page tiled isolation at 0.0. At 1.0 the
+    /// alias pool grew from 2.18 GiB to 5.62 GiB (+3.44 GiB).
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn tiled_min_stays_zero_and_unset_policy_keeps_it() {
+        assert_eq!(TILED_MIN, 0.0);
+        let unset = AliasPolicy::new(None, None, None);
+        assert!(!unset.explicit_min);
+        assert_eq!(unset.min_for(true), 0.0);
+        assert_eq!(unset.min_for(false), 0.0);
+        // Only an explicit LARP_ALIAS_SHARE_MIN raises it.
+        assert_eq!(AliasPolicy::new(None, None, Some("1.0")).min_for(true), 1.0);
+    }
 
     /// The retry for room keeps R11G11B10 from partial overlaps (whole
     /// overlap only) instead of dropping its protection altogether.

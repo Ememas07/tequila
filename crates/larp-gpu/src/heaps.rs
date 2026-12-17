@@ -888,8 +888,12 @@ enum CardTrim {
     Pressure(u64),
 }
 
-fn card_trim(f: crate::cardmem::Figures, tight: bool) -> Option<CardTrim> {
-    if f.over_budget() {
+/// The card heaps' sweep for figures `f`. Past the budget, and while the card
+/// recovers from a spill (`crate::cardmem::recovering`, Wave 5L) even once
+/// back under it, a spare empty for one sweep goes: what the system moved to
+/// the PC's memory needs that room to come back.
+fn card_trim(f: crate::cardmem::Figures, tight: bool, recovering: bool) -> Option<CardTrim> {
+    if f.over_budget() || (recovering && f.budget != 0) {
         Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS))
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(CardTrim::Pressure(SPARE_IDLE_MS))
@@ -932,7 +936,7 @@ fn take_cold_spare<H>(
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let idle_ms = match card_trim(f, crate::cardmem::tight_budget()) {
+    let idle_ms = match card_trim(f, crate::cardmem::tight_budget(), crate::cardmem::recovering()) {
         None => return,
         Some(CardTrim::Surplus) => {
             // This sweep runs under the submission lock. Let the reaper
@@ -1214,13 +1218,41 @@ mod tests {
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = Some(if tight { CardTrim::Pressure(SPARE_IDLE_MS) } else { CardTrim::Surplus });
-            let policy = |used| card_trim(Figures { used, ..f }, tight);
+            let policy = |used| card_trim(Figures { used, ..f }, tight, false);
             assert_eq!(policy(f.target() - 1), (!tight).then_some(CardTrim::Surplus));
             assert_eq!(policy(f.target()), normal);
             assert_eq!(policy(budget), normal);
             assert_eq!(policy(budget + 1), Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS)));
-            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight), None);
+            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight, false), None);
         }
+    }
+
+    #[test]
+    fn a_spill_recovery_returns_the_last_empty_spare_after_one_sweep() {
+        use crate::cardmem::Figures;
+        // Back out of the garage: under the target, but the card recovers.
+        for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
+            let f = Figures { budget, system: budget, used: 0 };
+            for used in [0, f.target() - 1, f.target(), budget] {
+                let trim = card_trim(Figures { used, ..f }, tight, true);
+                assert_eq!(trim, Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS)), "{used}");
+            }
+            // No usable budget: nothing to recover toward.
+            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight, true), None);
+        }
+        // The pressure sweep keeps no spare (`keep` 0): the last empty heap
+        // goes one sweep after it emptied; a heap with a live piece stays.
+        let mut heaps = [card_heap(SMALL_CARD_HEAP, &[(0, SMALL_CARD_HEAP)]), card_heap(SMALL_CARD_HEAP, &[(0, MOST / 2)])];
+        heaps[0].as_mut().unwrap().empty_since = Some(1_000);
+        let at = 1_000 + OVER_BUDGET_IDLE_MS;
+        assert!(take_cold_spare(&mut heaps, Growth::Ready, at - 1, OVER_BUDGET_IDLE_MS, 0).is_none());
+        let back = take_cold_spare(&mut heaps, Growth::Ready, at, OVER_BUDGET_IDLE_MS, 0).expect("the spare goes");
+        assert_eq!(back.size, SMALL_CARD_HEAP);
+        assert!(heaps[0].is_none() && heaps[1].is_some());
+        assert!(take_cold_spare(&mut heaps, Growth::Ready, at * 10, OVER_BUDGET_IDLE_MS, 0).is_none());
+        // Small card heaps are what lets them empty (VODKA v0.7.7 `7132b81`).
+        assert_eq!(SMALL_CARD_HEAP, 32 << 20);
+        assert_eq!(geometry_heap_size(true), 16 << 20);
     }
 
     #[test]

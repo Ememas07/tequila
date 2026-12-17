@@ -213,12 +213,17 @@ fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| {
+        // One relaxed store per look: the PC memory the system moved the
+        // process's allocations to (and its system-memory heaps), for the
+        // summary's spill figures. Never read on a hot path.
+        SHARED_USED.store(shared, Relaxed);
+        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
     })
 }
+
+/// DXGI's non-local (shared PC memory) use at the last look, in bytes.
+static SHARED_USED: AtomicU64 = AtomicU64::new(0);
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
@@ -400,9 +405,130 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure, cumulative refusal counts and observations since the last summary.
-static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow)> =
-    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }, BudgetWindow::EMPTY));
+/// The pressure, cumulative refusal counts, observations since the last
+/// summary and the post-spill recovery.
+static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow, Recovery)> =
+    Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }, BudgetWindow::EMPTY, Recovery::NEW));
+
+/// Wave 5L: post-spill recovery hysteresis, for the 8 GB car-elevator trap.
+///
+/// An RTX 4060 with 3x frame generation (budget about 7.0 GB) drove down the
+/// car elevator, went past the budget, and the system moved allocations to
+/// the PC's memory. Back outside every pool stopped trimming as soon as the
+/// use fell under the target, so the card stayed at the target with what had
+/// been moved still in the PC's memory: single-digit frame rates until a
+/// restart. What the system moved comes back only once there is room for it
+/// under the budget, so after a spill the layer keeps giving memory back
+/// until the use is under [`Recovery::floor`] (the target less
+/// [`Figures::reserve`]) for [`RECOVER_CALM`] frames, or [`RECOVER_MOST`]
+/// frames pass with no sample over the budget.
+///
+/// While it lasts ([`recovering`]): idle sparse chunks unmap after 0.5 s
+/// (`crate::sparse`), empty card heaps go after one sweep (`crate::heaps`),
+/// texture heap compaction accepts two blocks of slack (`crate::texheap`),
+/// the alias pool prunes freed layouts four times as often
+/// (`crate::poolheap`) and the elastic pool budget aims at the floor
+/// (`crate::pager`). Entered only by a sample over the budget, so a card
+/// that never crosses it (a 16 GB card at level 0) never pays for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Recovery {
+    /// Frames left before recovery ends without reaching the floor (0: not
+    /// recovering).
+    left: u32,
+    /// Consecutive frames at or under the floor.
+    calm: u32,
+}
+
+/// Frames at or under the floor that end a recovery (2 to 4 s at the title's
+/// 30 to 60 frames under frame generation).
+const RECOVER_CALM: u32 = 120;
+/// Frames after the last sample over the budget that end a recovery whose
+/// floor is not reached: the working set may simply live between the floor
+/// and the target, and holding the trims tight forever costs streaming.
+const RECOVER_MOST: u32 = 2400;
+
+impl Recovery {
+    pub(crate) const NEW: Recovery = Recovery { left: 0, calm: 0 };
+
+    /// Where a recovery aims the use: the target less the streamed textures'
+    /// reserve, the room the system needs to bring back what it moved.
+    pub(crate) fn floor(f: Figures) -> u64 {
+        f.target().saturating_sub(f.reserve())
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.left != 0
+    }
+
+    /// Steps by one frame's figures: `Some(true)` on entering, `Some(false)`
+    /// on leaving. A sample with no usable budget holds the state.
+    pub(crate) fn step(&mut self, card: Option<Figures>) -> Option<bool> {
+        let f = pressure_figures(card)?;
+        if f.over_budget() {
+            let entered = !self.active();
+            *self = Recovery { left: RECOVER_MOST, calm: 0 };
+            return entered.then_some(true);
+        }
+        if !self.active() {
+            return None;
+        }
+        self.calm = if f.used <= Self::floor(f) { self.calm + 1 } else { 0 };
+        self.left -= 1;
+        if self.calm >= RECOVER_CALM || self.left == 0 {
+            *self = Recovery::NEW;
+            return Some(false);
+        }
+        None
+    }
+}
+
+/// [`Recovery::active`], read without a lock by the pools.
+static RECOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Recoveries since the start, for the summary.
+static RECOVERIES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the card is recovering from a spill past its budget ([`Recovery`]).
+/// One relaxed load: cheap enough for every submission.
+pub(crate) fn recovering() -> bool {
+    RECOVERING.load(Relaxed)
+}
+
+fn step_recovery(r: &mut Recovery, card: Option<Figures>) -> bool {
+    match r.step(card) {
+        Some(true) => {
+            RECOVERIES.fetch_add(1, Relaxed);
+            RECOVERING.store(true, Relaxed);
+            if let Some(f) = card {
+                tracing::info!(
+                    card_mb = f.used >> 20,
+                    budget_mb = f.budget >> 20,
+                    floor_mb = Recovery::floor(f) >> 20,
+                    pc_shared_mb = SHARED_USED.load(Relaxed) >> 20,
+                    "card memory: past the budget, the system moves allocations to the PC's memory; recovering until \
+                     the use stays under the floor"
+                );
+            }
+        }
+        Some(false) => {
+            RECOVERING.store(false, Relaxed);
+            tracing::info!(
+                card_mb = card.map_or(0, |f| f.used >> 20),
+                pc_shared_mb = SHARED_USED.load(Relaxed) >> 20,
+                "card memory: recovery from the spill ended"
+            );
+        }
+        None => {}
+    }
+    r.active()
+}
+
+/// The target the elastic pool budget steps against (`crate::pager`
+/// `elastic_tick`): the card's, or the recovery floor while recovering, so
+/// the pool's budget shrinks back to its use instead of holding what the
+/// spill left it.
+fn elastic_target(f: Figures, recovering: bool) -> u64 {
+    if recovering { Recovery::floor(f) } else { f.target() }
+}
 
 /// A brief spike or budget cut can be gone by the next summary (#1236, #1239).
 /// Adapted from hodenbaer's VODKA #1201 (1d8e69f1).
@@ -473,13 +599,18 @@ pub(crate) fn pressure_tick(frame: u64) {
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
+    let (p, seen, window, recovery) = &mut *g;
+    // Post-spill recovery (Wave 5L): stepped even without the title's pool,
+    // and before the elastic tick so the frame that first crosses the
+    // budget already aims the pool lower.
+    let recovering = step_recovery(recovery, card);
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
-    let (p, seen, window) = &mut *g;
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
-    let next_budget = pressure_figures(card)
-        .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let next_budget = pressure_figures(card).and_then(|f| {
+        crate::pager::elastic_tick(f.used, texture_heap_room(), elastic_target(f, recovering), delta.budget)
+    });
     let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
@@ -562,6 +693,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // The HUD's "named by no pool": the driver's own (host pipelines'
+    // code among it), the runtime's, and what no account names.
+    let named = a.total(crate::hostmem::Place::Card);
+    let no_pool = f.used.saturating_sub(named);
     let rt = crate::rt::memory();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
@@ -594,6 +729,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pool_budget_mb = mb(pool_budget),
         refused,
         level,
+        spill_recovering = recovering(),
+        spill_recoveries = RECOVERIES.load(Relaxed),
+        pc_shared_mb = mb(SHARED_USED.load(Relaxed)),
+        no_pool_mb = mb(no_pool),
+        cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
@@ -622,6 +762,46 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
 /// (LarpCity PR #5691.)
 pub fn pressure_level() -> u32 {
     PRESSURE_LEVEL.load(Relaxed) as u32
+}
+
+/// Cards whose budget is at most this may let cold host pipelines go for
+/// what no pool names alone ([`cold_pipelines_wanted_for`]).
+const COLD_PIPELINES_CARD: u64 = 12 << 30;
+/// What no pool names, in thousandths of the budget, past which such a card
+/// lets cold host pipelines go at pressure level 0.
+const COLD_PIPELINES_NO_POOL_MILLI: u64 = 300;
+
+/// Wave 5L: whether host pipelines no draw has used for minutes may be let
+/// go (`crate::pipeline` `created::cold`). Each one drawn holds the driver's
+/// shader code in the card's memory in no pool: over an hour or two of play
+/// 17,000 drawn pipelines became 50,000 and what no pool names grew by 1.5
+/// to 3 GB. Only under the streaming pressure (level 1 or more), a spill
+/// recovery, or, on a card of at most 12 GiB, what no pool names past 30%
+/// of the budget; never on a card with room at level 0. `named` is what the
+/// account names on the card (`crate::hostmem` `Account::total`).
+pub(crate) fn cold_pipelines_wanted_for(level: u32, recovering: bool, f: Figures, named: u64) -> bool {
+    if f.budget == 0 {
+        return false;
+    }
+    let no_pool = f.used.saturating_sub(named);
+    level >= 1
+        || recovering
+        || (f.budget <= COLD_PIPELINES_CARD
+            && u128::from(no_pool) * 1000 > u128::from(f.budget) * u128::from(COLD_PIPELINES_NO_POOL_MILLI))
+}
+
+/// [`cold_pipelines_wanted_for`] now. Reads the account (atomics and the
+/// texture allocator's counts): for a sweep a second, not a draw.
+pub(crate) fn cold_pipelines_wanted() -> bool {
+    let level = pressure_level();
+    let recovering = recovering();
+    figures().is_some_and(|f| {
+        // Level and recovery decide without reading the account.
+        f.budget != 0 && (level >= 1 || recovering) || {
+            let named = crate::hostmem::now().total(crate::hostmem::Place::Card);
+            cold_pipelines_wanted_for(level, recovering, f, named)
+        }
+    })
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -668,15 +848,56 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
-    if bytes > placement_room_since(f, look.placed, upscaler_on()) {
+    if bytes > placement_room_since(f, look.placed, copy_upscaler(), copy_admit_reserve()) {
         return false;
     }
     look.placed += bytes;
     true
 }
 
-fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
-    placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+fn placement_room_since(f: Figures, placed: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+    copy_placement_cap(f.budget, upscaler, reserve).saturating_sub(f.used.saturating_add(placed))
+}
+
+/// `LARP_COPY_ADMIT_RESERVE_MB`: the room copies leave under four fifths of
+/// the budget ([`copy_placement_cap`]); `0` restores [`placement_cap`].
+/// Read once, for the run.
+fn copy_admit_reserve() -> Option<u64> {
+    static RESERVE: std::sync::LazyLock<Option<u64>> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_COPY_ADMIT_RESERVE_MB")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|mib| mib.saturating_mul(1 << 20))
+    });
+    *RESERVE
+}
+
+/// Copies keep room for an upscaler or frame generation that is on, and,
+/// unless the legacy cap is asked for, for XeFG presenting.
+/// (VODKA v0.7.7, GPL-3.0-or-later.)
+fn copy_upscaler() -> bool {
+    upscaler_on() || (copy_admit_reserve() != Some(0) && crate::xefg::presents())
+}
+
+/// The use the copies placed on the card may bring the card's to. Ported
+/// from VODKA v0.7.7 (GPL-3.0-or-later): on a card under [`SHARE_UNDER`]
+/// the copies leave 512 MiB under four fifths of the budget, 768 MiB with
+/// an upscaler or frame generation on (what the 8 GB car-elevator spill ate
+/// into), never under half the budget; a card with room keeps four fifths.
+/// The placement reserve is kept apart from the texture pressure and the
+/// compaction threshold, which still go by [`placement_cap`]. An explicit
+/// `reserve` takes the place of the default; zero is the legacy cap.
+fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64 {
+    let room = match reserve {
+        Some(0) => return placement_cap(budget, upscaler),
+        Some(bytes) => bytes,
+        None if budget >= SHARE_UNDER => 0,
+        None if upscaler => 768 << 20,
+        None => 512 << 20,
+    };
+    (budget / 10 * 8).saturating_sub(room).max(budget / 2)
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -727,7 +948,7 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
-    look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
+    look.figures.map_or(0, |f| placement_room_since(f, look.placed, copy_upscaler(), copy_admit_reserve()))
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -948,13 +1169,147 @@ mod tests {
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
         assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
+        // LARP_COPY_ADMIT_RESERVE_MB=0: the legacy cap, as before.
+        let legacy = Some(0);
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, true, legacy), upscaled - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, false, legacy), plain - 4 * GIB);
         // A placement that fits under four fifths but eats the upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
-        assert_eq!(placement_room_since(f, 0, true), 0);
-        assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
+        assert_eq!(placement_room_since(f, 0, true, legacy), 0);
+        assert!(placement_room_since(f, 0, false, legacy) >= UPSCALER_ROOM);
+        // The default (VODKA v0.7.7) leaves 256 MiB more with frame generation on.
+        assert_eq!(placement_room_since(f, 0, true, None), 0);
+        let f = Figures { used: 4 * GIB, ..f };
+        assert_eq!(placement_room_since(f, 0, true, None), upscaled - 4 * GIB - (256 << 20));
+        assert_eq!(placement_room_since(f, 0, false, None), plain - 4 * GIB - (512 << 20));
+    }
+
+    // Ported from VODKA v0.7.7 (GPL-3.0-or-later), with our legacy cap's
+    // upscaler room kept for the compaction threshold.
+    #[test]
+    fn tight_copy_reserve_does_not_move_pressure_or_compaction() {
+        for budget in [5226 << 20, 7064 << 20, SHARE_UNDER, 11500 << 20] {
+            let f = Figures { budget, system: budget, used: 0 };
+            let base = budget / 10 * 8;
+            for upscaler in [false, true] {
+                let tight = budget < SHARE_UNDER;
+                let reserve = if !tight { 0 } else if upscaler { 768 << 20 } else { 512 << 20 };
+                let legacy = base - if tight && upscaler { UPSCALER_ROOM } else { 0 };
+                assert_eq!(copy_placement_cap(budget, upscaler, None), base - reserve);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(0)), legacy);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(u64::MAX)), budget / 2);
+                assert_eq!(copy_placement_cap(budget, upscaler, Some(1 << 20)), base - (1 << 20));
+                assert_eq!(compaction_threshold_for(f, upscaler), (f.target() - (256 << 20)).min(legacy));
+                assert_eq!(f.target(), budget - (budget / 32).max(MARGIN_LEAST));
+            }
+        }
+        assert_eq!(copy_placement_cap(GIB, true, None), GIB / 2);
+    }
+
+    /// A 7.0 GB budget (an RTX 4060 with 3x frame generation).
+    const SPILL_BUDGET: u64 = 7 * GIB;
+
+    fn spill_card(used: u64) -> Option<Figures> {
+        Some(Figures { budget: SPILL_BUDGET, system: SPILL_BUDGET, used })
+    }
+
+    #[test]
+    fn a_card_that_never_crosses_its_budget_never_recovers() {
+        // A 16 GB card at steady state: level 0 and zero overhead.
+        let mut r = Recovery::NEW;
+        let roomy = Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB };
+        for used in [0, roomy.target(), roomy.budget] {
+            for _ in 0..10_000 {
+                assert_eq!(r.step(Some(Figures { used, ..roomy })), None);
+            }
+        }
+        assert!(!r.active());
+        // No figures, or no usable budget: no signal either way.
+        assert_eq!(r.step(None), None);
+        assert_eq!(r.step(Some(Figures { budget: 0, system: 0, used: u64::MAX })), None);
+        assert!(!r.active());
+        assert_eq!(elastic_target(roomy, false), roomy.target());
+    }
+
+    #[test]
+    fn a_spill_recovers_until_the_use_stays_under_the_floor() {
+        let mut r = Recovery::NEW;
+        let f = spill_card(0).unwrap();
+        let floor = Recovery::floor(f);
+        assert_eq!(floor, f.target() - f.reserve());
+        assert!(floor < f.target() && f.target() < f.budget);
+        // Down the car elevator: past the budget.
+        assert_eq!(r.step(spill_card(SPILL_BUDGET + 1)), Some(true));
+        assert!(r.active());
+        assert_eq!(r.step(spill_card(SPILL_BUDGET + (512 << 20))), None, "entered once");
+        // Back outside, under the target but over the floor: still recovering,
+        // and the elastic pool aims at the floor rather than the target.
+        for _ in 0..RECOVER_CALM * 4 {
+            assert_eq!(r.step(spill_card(f.target() - 1)), None);
+        }
+        assert!(r.active());
+        assert_eq!(elastic_target(f, r.active()), floor);
+        assert_eq!(elastic_target(f, false), f.target());
+        // Under the floor, but not for long enough: a bounce restarts the count.
+        for _ in 0..RECOVER_CALM - 1 {
+            assert_eq!(r.step(spill_card(floor)), None);
+        }
+        assert_eq!(r.step(spill_card(floor + 1)), None);
+        for _ in 0..RECOVER_CALM - 1 {
+            assert_eq!(r.step(spill_card(floor - (64 << 20))), None);
+        }
+        assert_eq!(r.step(spill_card(floor)), Some(false));
+        assert!(!r.active());
+        // A sample over the budget re-enters.
+        assert_eq!(r.step(spill_card(SPILL_BUDGET + 1)), Some(true));
+    }
+
+    #[test]
+    fn a_recovery_that_cannot_reach_its_floor_ends_after_the_most_frames() {
+        let mut r = Recovery::NEW;
+        let f = spill_card(0).unwrap();
+        assert_eq!(r.step(spill_card(SPILL_BUDGET + 1)), Some(true));
+        for _ in 0..RECOVER_MOST - 1 {
+            assert_eq!(r.step(spill_card(f.target())), None);
+        }
+        // A sample over the budget meanwhile restarts the window.
+        assert_eq!(r.step(spill_card(SPILL_BUDGET + 1)), None);
+        for _ in 0..RECOVER_MOST - 1 {
+            assert_eq!(r.step(spill_card(f.target())), None);
+        }
+        assert!(r.active());
+        // Frames with no figures hold the state and do not count.
+        assert_eq!(r.step(None), None);
+        assert_eq!(r.step(spill_card(f.target())), Some(false));
+        assert!(!r.active());
+    }
+
+    #[test]
+    fn cold_pipelines_go_only_under_pressure_or_with_no_pool_past_its_share_on_small_cards() {
+        let small = Figures { budget: SPILL_BUDGET, system: SPILL_BUDGET, used: 6 * GIB };
+        let roomy = Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB };
+        let share = |f: Figures| f.budget / 1000 * COLD_PIPELINES_NO_POOL_MILLI;
+        // Level 0, no recovery, what no pool names under its share: never.
+        assert!(!cold_pipelines_wanted_for(0, false, small, small.used - share(small) + (1 << 20)));
+        assert!(!cold_pipelines_wanted_for(0, false, small, small.used));
+        // A 16 GB card at level 0 keeps them whatever no pool names
+        // (3,000+ MB of headroom there, as measured on an RTX 4080).
+        assert!(!cold_pipelines_wanted_for(0, false, roomy, 0));
+        // Pressure or a recovery: any card.
+        for f in [small, roomy] {
+            assert!(cold_pipelines_wanted_for(1, false, f, f.used));
+            assert!(cold_pipelines_wanted_for(MOST_PRESSURE, false, f, f.used));
+            assert!(cold_pipelines_wanted_for(0, true, f, f.used));
+        }
+        // What no pool names past 30% of a small card's budget (3.4 GB of 7).
+        assert!(cold_pipelines_wanted_for(0, false, small, small.used - share(small) - (1 << 20)));
+        let twelve = Figures { budget: COLD_PIPELINES_CARD, system: COLD_PIPELINES_CARD, used: 11 * GIB };
+        assert!(cold_pipelines_wanted_for(0, false, twelve, twelve.used - share(twelve) - (1 << 20)));
+        let over = Figures { budget: COLD_PIPELINES_CARD + 1, ..twelve };
+        assert!(!cold_pipelines_wanted_for(0, false, over, 0));
+        // No usable budget: never.
+        assert!(!cold_pipelines_wanted_for(4, true, Figures { budget: 0, system: 0, used: GIB }, 0));
     }
 
     #[test]
