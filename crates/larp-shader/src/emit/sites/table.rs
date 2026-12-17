@@ -1,4 +1,4 @@
-// Adapted from larp-more-better v0.6.1 (1ba3715), GPL-3.0-or-later.
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // The entries of `sites::TABLE`: data only, read by the code there (which says what
 // an entry means); not part of the translator's identity (`crate::sources`): each
 // program's cache key takes what applies to it (`crate::emit::rules_for`).
@@ -23,6 +23,10 @@
     include!("table/fb515ca95d694c18.rs"),
     include!("table/9ac4b1d124bf5473.rs"),
     include!("table/41d9434155880e8a.rs"),
+    include!("table/002e93a6cc2aa355.rs"),
+    include!("table/0e64f14fae060d04.rs"),
+    include!("table/96ccb14ef981fd85.rs"),
+    include!("table/07c93bfb77fecebb.rs"),
     include!("table/4e816e1ef600ddcf.rs"),
     include!("table/c44697c4f620d86e.rs"),
     include!("table/be1e7049f0bd75d0.rs"),
@@ -57,8 +61,10 @@
     include!("table/a96bb7e19625fc8d.rs"),
     include!("table/9701445db7a7e2f9.rs"),
     include!("table/f656e96a62bb116b.rs"),
+    include!("table/dbdbf36298727135.rs"),
     include!("table/3adb6fc86da11a5b.rs"),
     include!("table/306e8053bb5c7b83.rs"),
     include!("table/02737aba304c298a.rs"),
     include!("table/be59cd593738e557.rs"),
+    include!("table/caf96a3229145fa6.rs"),
 ]

@@ -35,6 +35,12 @@
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
+// Per-shader pass vectors from larp-more-better v0.6.3 (GPL-3.0-or-later).
+pub(crate) mod tune_table;
+#[allow(unused_imports)]
+pub(crate) use tune_table::current_tune;
+pub(crate) use tune_table::tune_for;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -1051,6 +1057,18 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
+    rule_with_tune(h, tune_for(h))
+}
+
+fn rule_with_tune(h: u64, tune: Option<tune_table::ShaderTuneVec>) -> Option<Rule> {
+    // Tequila's paired and guarded shadow routes take priority over LMB's
+    // Blackwell wave default for CascadesAlphaCB.
+    if let Some(mode) = tune.and_then(|t| t.wave_mode)
+        && !matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER | SHADOW_RENDER_TILED_CASCADES)
+        && !TILED_SHADOW_PAIRS.contains(&h)
+    {
+        return mode.to_rule();
+    }
     rule_with(h, crate::paired_shadows(), tiled_shadows_stripped(), hair_shadows())
 }
 
@@ -1148,12 +1166,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         return NO_RULES;
     };
     let h = hash(&c);
+    rules_for_tune(&c, h, tune_for(h))
+}
+
+fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(&c)
+    let mut any = super::translated_program(c)
         .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
     // [`TABLE`], by the code's key
-    let r = rules(&c);
+    let r = rules(c);
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
         f.u64(2);
@@ -1167,7 +1189,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     // [`WHOLE`]
-    if let Some(rule) = rule_of(h) {
+    if let Some(rule) = rule_with_tune(h, tune) {
         f.u64(3);
         f.u64(match rule {
             Rule::WaveWide => 0,
@@ -1243,6 +1265,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if prof != OptProfile::Auto {
         f.u64(12);
         f.u64(prof.tag());
+        any = true;
+    }
+    if let Some(tv) = tune {
+        tv.feed(&mut f);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
