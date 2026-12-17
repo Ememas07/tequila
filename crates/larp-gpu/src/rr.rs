@@ -82,7 +82,86 @@ pub fn asked() -> bool {
 }
 
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed) && !vram_deferred()
+}
+
+/// Below this dedicated-memory budget Ray Reconstruction's feature, its
+/// guides and its history do not fit beside frame generation or a card that
+/// is recovering from a spill (8-10 GB cards: a 10 GB card's budget is some
+/// 9.3 GiB).
+const RR_MIN_BUDGET: u64 = 19 << 29; // 9.5 GiB
+/// Once deferred, Ray Reconstruction stays off this long after the condition
+/// last held, so recoveries that come and go do not make and drop the NGX
+/// feature over and over (the same 15 s as the DLSS SR backoff).
+const RR_DEFER_HOLD_MS: u64 = 15_000;
+
+static VRAM_DEFERRED: AtomicBool = AtomicBool::new(false);
+static VRAM_DEFERRALS: AtomicU64 = AtomicU64::new(0);
+static VRAM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static VRAM_HELD_MS: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_RR_FORCE=1`: keep Ray Reconstruction on small cards under frame
+/// generation or recovery.
+fn forced() -> bool {
+    static FORCE: OnceLock<bool> = OnceLock::new();
+    *FORCE.get_or_init(|| env_flag("LARP_RR_FORCE").unwrap_or(false))
+}
+
+/// Whether a card with this budget defers Ray Reconstruction now. A zero
+/// budget is unknown and never defers.
+fn vram_defers(force: bool, budget: u64, fg: bool, recovering: bool) -> bool {
+    !force && budget != 0 && budget < RR_MIN_BUDGET && (fg || recovering)
+}
+
+/// One step of the deferral with its hold: `(deferred, last_held_ms)`.
+fn defer_step(deferred: bool, cond: bool, now_ms: u64, last_held_ms: u64) -> (bool, u64) {
+    if cond {
+        (true, now_ms)
+    } else if deferred && now_ms.saturating_sub(last_held_ms) < RR_DEFER_HOLD_MS {
+        (true, last_held_ms)
+    } else {
+        (false, last_held_ms)
+    }
+}
+
+/// The VRAM guard (audit-gpu-vram-shaders, rr.rs:84-86): on a card whose
+/// dedicated budget is under 9.5 GiB, Ray Reconstruction is deferred while
+/// frame generation runs or the card recovers from a spill; the frame then
+/// takes DLSS SR and the title's own spatial denoiser. Looked at once per
+/// frame; lock-free, as [`ready`] runs under `cardmem`'s look lock.
+fn vram_deferred() -> bool {
+    if forced() {
+        return false;
+    }
+    let frame = crate::frame::current();
+    let last = VRAM_FRAME.load(Relaxed);
+    if last == frame || VRAM_FRAME.compare_exchange(last, frame, AcqRel, Relaxed).is_err() {
+        return VRAM_DEFERRED.load(Relaxed);
+    }
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let budget = crate::cardmem::last_budget();
+    let fg = crate::perf_flags::fg_active();
+    let recovering = crate::cardmem::recovering();
+    let was = VRAM_DEFERRED.load(Relaxed);
+    let cond = vram_defers(false, budget, fg, recovering);
+    let (now, held) = defer_step(was, cond, now_ms, VRAM_HELD_MS.load(Relaxed));
+    VRAM_HELD_MS.store(held, Relaxed);
+    if now != was {
+        VRAM_DEFERRED.store(now, Relaxed);
+        if now {
+            VRAM_DEFERRALS.fetch_add(1, Relaxed);
+            tracing::info!(
+                "rr: VRAM budget {} MiB < 9.5 GiB with {}; deferring Ray Reconstruction to DLSS SR + the spatial \
+                 denoiser (LARP_RR_FORCE=1 overrides)",
+                budget >> 20,
+                if fg { "frame generation active" } else { "the card recovering from a spill" }
+            );
+        } else {
+            tracing::info!("rr: VRAM pressure eased for {} s; Ray Reconstruction resumes", RR_DEFER_HOLD_MS / 1000);
+        }
+    }
+    now
 }
 
 pub fn status() -> String {
@@ -94,6 +173,13 @@ pub fn status() -> String {
     }
     if !asked() {
         return "Off (DLSS Super Resolution active).".to_owned();
+    }
+    if VRAM_DEFERRED.load(Relaxed) {
+        return format!(
+            "Deferred: VRAM budget under 9.5 GiB with frame generation or recovery; DLSS SR + spatial denoiser \
+             ({} deferrals, LARP_RR_FORCE=1 overrides).",
+            VRAM_DEFERRALS.load(Relaxed)
+        );
     }
     let used = USED.load(Relaxed);
     let fell = FELL_BACK.load(Relaxed);
@@ -721,6 +807,35 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vram_guard_defers_only_small_cards_under_fg_or_recovery() {
+        const GIB: u64 = 1 << 30;
+        let small = 9 * GIB + (300 << 20); // a 10 GB card's budget
+        let big = 11 * GIB;
+        assert!(vram_defers(false, small, true, false));
+        assert!(vram_defers(false, small, false, true));
+        assert!(vram_defers(false, 8 * GIB, true, true));
+        assert!(!vram_defers(false, small, false, false), "idle small card keeps RR");
+        assert!(!vram_defers(false, big, true, true), "12 GB+ cards keep RR");
+        assert!(!vram_defers(false, RR_MIN_BUDGET, true, true), "9.5 GiB itself keeps RR");
+        assert!(vram_defers(false, RR_MIN_BUDGET - 1, true, false));
+        assert!(!vram_defers(false, 0, true, true), "unknown budget never defers");
+        assert!(!vram_defers(true, small, true, true), "LARP_RR_FORCE=1 overrides");
+    }
+
+    #[test]
+    fn vram_deferral_holds_after_the_condition_clears() {
+        // Starts deferred at t=1000.
+        assert_eq!(defer_step(false, true, 1000, 0), (true, 1000));
+        // Condition clears: held until the hold has passed since it last held.
+        assert_eq!(defer_step(true, false, 1000 + RR_DEFER_HOLD_MS - 1, 1000), (true, 1000));
+        assert_eq!(defer_step(true, false, 1000 + RR_DEFER_HOLD_MS, 1000), (false, 1000));
+        // A condition that comes back refreshes the hold.
+        assert_eq!(defer_step(true, true, 5000, 1000), (true, 5000));
+        // Never deferred and nothing holds: stays on.
+        assert_eq!(defer_step(false, false, 5000, 0), (false, 0));
+    }
 
     #[test]
     fn fade_override_can_only_shorten_the_guide_lifetime() {

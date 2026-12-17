@@ -218,8 +218,21 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
         // process's allocations to (and its system-memory heaps), for the
         // summary's spill figures. Never read on a hot path.
         SHARED_USED.store(shared, Relaxed);
-        Figures { budget: if asked == 0 { system } else { system.min(asked) }, system, used }
+        let budget = if asked == 0 { system } else { system.min(asked) };
+        LAST_BUDGET.store(budget, Relaxed);
+        Figures { budget, system, used }
     })
+}
+
+/// The budget at the last look, in bytes (0: no look yet, or the system
+/// reports none).
+static LAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// [`Figures::budget`] at the last look, read without taking the look's
+/// lock: callers that may run under it (`crate::rr::ready` via
+/// [`may_place`]) use this one. 0 when nothing was looked at yet.
+pub(crate) fn last_budget() -> u64 {
+    LAST_BUDGET.load(Relaxed)
 }
 
 /// DXGI's non-local (shared PC memory) use at the last look, in bytes.
