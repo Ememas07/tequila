@@ -588,6 +588,13 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
             0xdf4b_2c77_98c1_4c90 => return OptProfile::RematOnly,
             0x56a8_4ca7_3fca_9a9c => return OptProfile::NoFixedRemat,
             0x5630_e9f8_8a7b_f24d => return OptProfile::BalancedSinkRemat,
+            // Wave 7 f7h: validated Ada Wave32 RematOnly profiles for giant
+            // sr_tracing glasses/SSR resolve & prepass shaders (cuts inner loop
+            // reads and peak SSA 236->223, 224->219, 237->226, 144->121).
+            0xbb85_ae39_b748_72a7
+            | 0x4be5_9685_cba3_5bdf
+            | 0xa647_8bc7_f371_1c07
+            | 0x7168_dd78_1ca7_efb9 => return OptProfile::RematOnly,
             _ => {}
         }
     }
