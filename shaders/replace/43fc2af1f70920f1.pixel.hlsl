@@ -104,6 +104,12 @@ PSOutput main(PSInput input)
     bool killed = false;
     killed = killed || ign > lodFade * lodFade;
 
+    // Finish motion here so tc4, tc7 and position can die before sampling.
+    uint dimBase;
+    ByteAddressBuffer dimBuf = open_raw(tabB, 128u, dimBase);
+    float2 halfScreen = asfloat(dimBuf.Load2(raw_off(dimBase, 68u))) * 0.5f;
+    float2 motionVec  = (input.tc4 * rcp(input.tc7) - input.pos.xy) + halfScreen;
+
     // 2. Material CBV (tabC + 0) + depth fade dither #2.
     uint cbCBase;
     ByteAddressBuffer cbC = open_cbv(tabC, 0u, cbCBase);
@@ -126,6 +132,12 @@ PSOutput main(PSInput input)
         killed = killed || ign > fade2;
     }
 
+    // Consume the last tabB lookup before expanding the material samples.
+    uint cbB288Base;
+    ByteAddressBuffer cbB288 = open_cbv(tabB, 288u, cbB288Base);
+    float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
+    float3 viewDir = normalize(input.tc6 + camOffset);
+
     // 3. Sample albedo, normal map, and spec/roughness/metalness textures.
     Texture2D<float4> specTex = ResourceDescriptorHeap[min(texSlots.y & 0x07ffffffu, TITLE_LIMIT)];
     Texture2D<float4> normTex = ResourceDescriptorHeap[min(texSlots.z & 0x07ffffffu, TITLE_LIMIT)];
@@ -135,7 +147,7 @@ PSOutput main(PSInput input)
     float2 normSample = normTex.Sample(samp67, input.tc5).xy;
     float3 specSample = specTex.Sample(samp67, input.tc5).xyz;
 
-    // 4. Load remaining uniform parameters (instance, material CBV, screen size, camera offset).
+    // 4. Load material and alpha parameters.
     float  normalScale       = asfloat(cbC.Load(min(cbCBase + 44u, RAW_MAX_OFFSET)));
     float4 cbC176            = asfloat(cbC.Load4(min(cbCBase + 176u, RAW_MAX_OFFSET)));
     float  grazingRoughBoost = asfloat(cbC.Load(min(cbCBase + 256u, RAW_MAX_OFFSET)));
@@ -185,11 +197,6 @@ PSOutput main(PSInput input)
     float3 worldN = normalize(lerp(mappedN, vtxN, blendFactor));
 
     // 8. Grazing-angle roughness boost + Toksvig normal-variance specular AA.
-    uint cbB288Base;
-    ByteAddressBuffer cbB288 = open_cbv(tabB, 288u, cbB288Base);
-    float3 camOffset = asfloat(cbB288.Load3(min(cbB288Base + 192u, RAW_MAX_OFFSET)));
-    float3 viewDir = normalize(input.tc6 + camOffset);
-
     float rough0 = saturate(input.tc2.w + specSample.y);
     float fres   = saturate(1.0f + dot(worldN, viewDir));
     float fres2  = fres * fres;
@@ -232,12 +239,6 @@ PSOutput main(PSInput input)
     float  negZ  = saturate(-worldN.z * invL1);
     oct.x += (oct.x >= 0.0f) ? negZ : -negZ;
     oct.y += (oct.y >= 0.0f) ? negZ : -negZ;
-
-    // 11. Motion vector -> SV_Target2.
-    uint dimBase;
-    ByteAddressBuffer dimBuf = open_raw(tabB, 128u, dimBase);
-    float2 halfScreen = asfloat(dimBuf.Load2(raw_off(dimBase, 68u))) * 0.5f;
-    float2 motionVec  = (input.tc4 * rcp(input.tc7) - input.pos.xy) + halfScreen;
 
     PSOutput output;
     output.rt0 = float4(outAlbedo, smoothness);
