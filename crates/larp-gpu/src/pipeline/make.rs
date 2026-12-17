@@ -13,8 +13,8 @@
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
-//! A graphics pipeline made before any draw asked for it is released as
-//! soon as it is made ([`Pending::make`]): what its making leaves is its
+//! Outside the selected preload tiers, an unrequested graphics pipeline
+//! is released by default ([`Pending::make`]). What remains is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
 //! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
@@ -62,9 +62,7 @@ const TIER_RELATED: u8 = 5;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreloadNoDepthMode {
     /// Default on native Windows: preload previously drawn/bake/cull pipelines
-    /// plus all `rts == 0` depth-only shadow-caster `graphics_no_depth` PSOs
-    /// (~18k PSOs, ~15 s startup, ~600 MB RAM), stopping unseen preloads if
-    /// RAM/commit headroom drops below the safety floor.
+    /// plus shadow casters and a bounded set of procedural screen passes.
     Auto,
     /// Preload `drawn` + all `graphics_no_depth` (~73k PSOs, ~2 min startup)
     /// guarded by the 4 GiB RAM floor (`force` lowers floor to 1.5 GiB).
@@ -119,9 +117,12 @@ fn preload_no_depth_mode() -> PreloadNoDepthMode {
 }
 
 /// Minimum free physical RAM and Windows commit headroom required to keep
-/// unseen `graphics_no_depth` PSOs resident (4 GiB in `Auto`/`All`).
+/// unseen PSOs resident (4 GiB, or 6 GiB for Auto's screen passes).
 /// Drawn/bake/cull use 2 GiB. Only `Force` uses 1.5 GiB for all groups.
 const PRELOAD_UNSEEN_FLOOR_BYTES: u64 = 4 << 30;
+const SCREEN_FLOOR_BYTES: u64 = 6 << 30;
+const SCREEN_LIMIT: usize = 2048;
+static SCREEN_ADMITTED: AtomicUsize = AtomicUsize::new(0);
 const PRELOAD_DRAWN_FLOOR_BYTES: u64 = 2 << 30;
 const PRELOAD_ALL_FLOOR_BYTES: u64 = 1536 << 20;
 const PRELOAD_RECOVERY_MARGIN: u64 = 512 << 20;
@@ -132,6 +133,7 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER) => Some(SCREEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_PREDICTED | TIER_RELATED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, _) => None,
         (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
@@ -153,7 +155,7 @@ fn headroom_allows_preload(headroom: Option<(u64, u64)>, floor: u64) -> bool {
 }
 
 fn quad_variant_wait_requested(raw: Option<&str>) -> bool {
-    raw.is_none_or(|raw| raw.trim() != "0")
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// A default-on `LARP_*` switch: unset or anything else is on; `0`, `off`,
@@ -289,10 +291,13 @@ impl RetentionChecks {
     }
 }
 
-fn extra_retention(variant: bool) -> bool {
+fn retention_mode() -> Retention {
     static MODE: OnceLock<Retention> = OnceLock::new();
-    let mode = *MODE.get_or_init(|| retention_from(std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").ok().as_deref()));
-    if !retention_admits(mode, variant) {
+    *MODE.get_or_init(|| retention_from(std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").ok().as_deref()))
+}
+
+fn extra_retention(variant: bool) -> bool {
+    if !retention_admits(retention_mode(), variant) {
         return false;
     }
     static FLOOR: OnceLock<u64> = OnceLock::new();
@@ -382,15 +387,30 @@ pub(crate) fn drawn_preload_floor() -> Option<u64> {
     preload_floor_for(preload_no_depth_mode(), TIER_DRAWN)
 }
 
-fn preload_allowed_for(tier: u8) -> bool {
-    let Some(floor) = preload_floor_for(preload_no_depth_mode(), tier) else {
+fn preload_allowed_for(p: &Pending, tier: u8) -> bool {
+    let mode = preload_no_depth_mode();
+    let Some(floor) = preload_floor_for(mode, tier) else {
         return false;
     };
-    let allowed = PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom);
+    // The 4 GiB unseen sample cannot authorize a 6 GiB screen pass.
+    // Sample each eligible pass, and reserve only after checking both limits.
+    let screen = tier == TIER_NO_DEPTH_OTHER && mode == PreloadNoDepthMode::Auto;
+    let allowed = if screen {
+        if !p.screen_pass() || SCREEN_ADMITTED.load(Ordering::Relaxed) >= SCREEN_LIMIT {
+            return false;
+        }
+        avail_memory_headroom().is_some_and(|(commit, ram)| commit.min(ram) >= floor)
+    } else {
+        PRELOAD_CHECKS.allows(tier, floor, avail_memory_headroom)
+    };
     if !allowed {
         PRELOAD_RAM_SKIPPED.fetch_add(1, Ordering::Relaxed);
     }
-    allowed
+    allowed && (!screen || reserve_screen_pass(&SCREEN_ADMITTED))
+}
+
+fn reserve_screen_pass(count: &AtomicUsize) -> bool {
+    count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < SCREEN_LIMIT).then_some(n + 1)).is_ok()
 }
 
 /// Evidence for the two drop messages only. A preload tier is eligibility,
@@ -553,8 +573,16 @@ impl Pending {
         }
     }
 
+    // The Wave 1 creation history has ~56k no-depth color permutations,
+    // but only ~1.6k vertex/pixel passes without a DSV or input layout.
+    fn screen_pass(&self) -> bool {
+        let [a, b] = self.shaders.as_slice() else { return false };
+        matches!((a.stage, b.stage), ("vertex", "pixel") | ("pixel", "vertex"))
+            && self.graphics.as_deref().is_some_and(GraphicsState::screen_pass)
+    }
+
     fn should_preload_keep(&self) -> bool {
-        if self.computes() {
+        if self.computes() || self.asked.load(Ordering::Relaxed) != u64::MAX {
             return false;
         }
         let tier = self.preload_tier();
@@ -562,10 +590,9 @@ impl Pending {
             // Recheck at execution: live creation and replay can run far
             // ahead of the workers. Never spend the streaming reserve.
             return prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
-                && preload_allowed_for(tier);
+                && preload_allowed_for(self, tier);
         }
-        (tier != TIER_NONE && preload_allowed_for(tier))
-            || (self.asked.load(Ordering::Relaxed) == u64::MAX && extra_retention(self.base.is_some()))
+        (tier != TIER_NONE && preload_allowed_for(self, tier)) || extra_retention(self.base.is_some())
     }
 
     /// What identifies it across runs ([`key_of`]).
@@ -1116,26 +1143,23 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
     // drawn whole for the frames until the variant is made in the
     // background, instead of the title thread waiting seconds for a
     // compile (`LARP_QUAD_VARIANT_WAIT_BOUNDED`).
-    let bounded_quad = p.base.is_some()
-        && !p.lasting()
-        && !p.culls()
-        && quad_variant_waits()
-        && !wait_all_graphics()
-        && quad_variant_wait_bounded();
+    let optional_quad = p.base.is_some() && !p.lasting() && !p.culls() && !wait_all_graphics();
     if p.culls() {
         wait_for(p, frame);
-    } else if bounded_quad {
+    } else if optional_quad && !quad_variant_waits() {
+        // Already requested. Neither the slow path nor the watchdog-free
+        // frame budget should claim this compile on the title thread.
+        if p.made.get().is_none() {
+            QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        }
+    } else if optional_quad && quad_variant_wait_bounded() {
         if !waits_for_all() || !p.is_async_geometry() {
             wait_quad_bounded(p, frame);
         }
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
     } else if waits_for_all() {
-        // Non-lasting quad mask variants seamlessly fall back to their base
-        // pipeline (`draw::State::quad_pipeline`) while workers finish building
-        // them (#1640), eliminating multi-second title-thread stalls.
-        let skip_quad = p.base.is_some() && !p.lasting() && !quad_variant_waits();
-        if !skip_quad && (!p.is_async_geometry() || wait_all_graphics()) {
+        if !p.is_async_geometry() || wait_all_graphics() {
             wait_for(p, frame);
         }
     } else {
@@ -1153,9 +1177,7 @@ fn wait_all_graphics() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
 }
 
-/// Draws wait for their non-lasting quad mask PSO variant (#1640) instead
-/// of falling back to the base PSO. Tequila default since 0.3.0 (no
-/// variant pop-in); `LARP_QUAD_VARIANT_WAIT=0` restores the fallback.
+/// Optional quad variants use the base immediately unless waiting is requested.
 fn quad_variant_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2417,6 +2439,9 @@ pub fn wait_until_all_made() {
         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        retention = ?retention_mode(),
+        screen_admitted = SCREEN_ADMITTED.load(Ordering::Relaxed),
+        released_unasked = RELEASED.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
         cut_preloads = CUTS.load(Ordering::Relaxed),
@@ -2930,6 +2955,7 @@ impl Queue {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER if p.screen_pass() => self.preload_other.push_front(p.clone()),
                 TIER_NO_DEPTH_OTHER | TIER_PREDICTED | TIER_RELATED => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
@@ -3909,9 +3935,8 @@ fn workers() -> bool {
                         };
                         job.prepare();
                         worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
-                        // In play, what this worker's translations held is shed
-                        // every 128 of them or 30 s (`LARP_SHED_DXIL`), here and
-                        // never on a draw thread.
+                        // Check for memory pressure on workers every 128
+                        // translations or 30 s, never on a draw thread.
                         super::maybe_shed_dxil();
                     }
                 });
@@ -4602,13 +4627,14 @@ mod tests {
     }
 
     #[test]
-    fn tequila_defaults_keep_drawn_pipelines_and_wait_for_quad_variants() {
+    fn tequila_defaults_keep_drawn_pipelines_and_fall_back_for_quad_variants() {
         assert_eq!(retention_from(None), Retention::Drawn);
         assert_eq!(retention_from(Some("0")), Retention::Drawn);
         assert_eq!(retention_from(Some("drawn")), Retention::Drawn);
         assert_eq!(retention_from(Some("base")), Retention::Base);
         assert_eq!(retention_from(Some("all")), Retention::All);
-        assert!(quad_variant_wait_requested(None));
+        assert!(!quad_variant_wait_requested(None));
+        assert!(!quad_variant_wait_requested(Some("off")));
         assert!(quad_variant_wait_requested(Some("1")));
         assert!(!quad_variant_wait_requested(Some(" 0 ")));
     }
@@ -5371,6 +5397,34 @@ mod tests {
     }
 
     #[test]
+    fn auto_screen_preloads_are_bounded_and_distinct_from_draw_history() {
+        let mut state = GraphicsState::default();
+        state.targets.NumRenderTargets = 1;
+        let state = Arc::new(state);
+        let pass = |stage| Arc::new(Pending::new(
+            vec![test_shader(stage, "0123456789abcdef"), test_shader("pixel", "fedcba9876543210")],
+            Some(state.clone()),
+        ));
+        let screen = pass("vertex");
+        let mesh = pass("mesh");
+        assert_eq!(screen.preload_tier(), TIER_NO_DEPTH_OTHER);
+        assert_eq!(mesh.preload_tier(), TIER_NO_DEPTH_OTHER);
+        assert!(screen.screen_pass());
+        assert!(!mesh.screen_pass());
+        assert!(!Pending::quad_of(&screen).screen_pass());
+        let mut queue = Queue::new();
+        queue.push(&mesh, QUEUED);
+        queue.push(&screen, QUEUED);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &screen));
+        let count = AtomicUsize::new(SCREEN_LIMIT - 1);
+        assert!(reserve_screen_pass(&count));
+        assert!(!reserve_screen_pass(&count));
+        assert_eq!(count.load(Ordering::Relaxed), SCREEN_LIMIT);
+        mesh.mark_preload_drawn();
+        assert_eq!(mesh.preload_tier(), TIER_DRAWN);
+    }
+
+    #[test]
     fn preload_no_depth_mode_parsing_and_ram_floors() {
         assert_eq!(parse_preload_no_depth_mode(None, false), PreloadNoDepthMode::Auto);
         assert_eq!(parse_preload_no_depth_mode(None, true), PreloadNoDepthMode::Drawn);
@@ -5381,7 +5435,7 @@ mod tests {
         assert_eq!(parse_preload_no_depth_mode(Some("0"), false), PreloadNoDepthMode::Off);
         assert_eq!(parse_preload_no_depth_mode(Some("off"), false), PreloadNoDepthMode::Off);
 
-        // Auto preloads drawn and rts=0 shadow casters, skipping unseen non-shadow and graphics_depth.
+        // Auto preloads drawn, shadows and selected screen passes.
         assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NONE), None);
         assert_eq!(
             preload_floor_for(PreloadNoDepthMode::Auto, TIER_DRAWN),
@@ -5391,7 +5445,10 @@ mod tests {
             preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW),
             Some(PRELOAD_UNSEEN_FLOOR_BYTES)
         );
-        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER), None);
+        assert_eq!(preload_floor_for(PreloadNoDepthMode::Auto, TIER_NO_DEPTH_OTHER), Some(6 * GIB));
+        assert!(headroom_allows_preload(Some((6 * GIB, 6 * GIB)), SCREEN_FLOOR_BYTES));
+        assert!(!headroom_allows_preload(Some((6 * GIB - 1, 8 * GIB)), SCREEN_FLOOR_BYTES));
+        assert!(!headroom_allows_preload(Some((8 * GIB, 6 * GIB - 1)), SCREEN_FLOOR_BYTES));
 
         // All includes TIER_NO_DEPTH_OTHER at 4 GiB floor; Force lowers floor to 1.5 GiB.
         assert_eq!(

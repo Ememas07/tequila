@@ -102,8 +102,8 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-// Containers are never let go; translated DXIL is shed after warmup and
-// periodically during play ([`shed_dxil`], [`maybe_shed_dxil`]).
+// Under memory pressure, translated DXIL can be shed after warmup and
+// during play ([`shed_dxil`], [`maybe_shed_dxil`]).
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations and their bytes.
@@ -118,7 +118,7 @@ pub(crate) fn kept() -> [u64; 4] {
     ]
 }
 
-/// Whether translated DXIL blobs are shed once warmup finishes (default on;
+/// Whether translated DXIL blobs may be shed under memory pressure (default on;
 /// `LARP_SHED_DXIL=0` disables). Ported from DarlingLucia `03ad2d8`.
 fn shed_dxil_enabled_from(val: Option<&str>) -> bool {
     !val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
@@ -149,12 +149,12 @@ fn reload_dxil_variant(container: &[u8], quad: bool, unpromoted: bool) -> Option
     }
 }
 
-/// Translations whose DXIL was stored ([`Translated::store_dxil`]) since the
-/// last [`shed_dxil`]: what a periodic shed ([`maybe_shed_dxil`]) can free.
+/// Translations stored since the last pressure check, plus one if that
+/// check deferred shedding. This keeps the timed recheck armed.
 static HELD_SINCE_SHED: AtomicU64 = AtomicU64::new(0);
-/// When the last [`shed_dxil`] ran, in ms since [`epoch_ms`]'s start.
+/// When shedding last ran or was deferred, in ms since [`epoch_ms`]'s start.
 static LAST_SHED_MS: AtomicU64 = AtomicU64::new(0);
-/// A periodic shed is running: the others pass.
+/// A periodic or batch shed is running: the others pass.
 static SHEDDING: AtomicBool = AtomicBool::new(false);
 
 /// A periodic shed runs once this many translations hold DXIL since the last one...
@@ -197,12 +197,7 @@ pub(crate) fn maybe_shed_dxil() -> bool {
     if !periodic_shed_due(held, since) {
         return false;
     }
-    if SHEDDING.swap(true, Ordering::Acquire) {
-        return false;
-    }
-    shed_dxil_as(true);
-    SHEDDING.store(false, Ordering::Release);
-    true
+    shed_dxil_as(true)
 }
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
@@ -212,9 +207,24 @@ pub(crate) fn shed_dxil() {
     shed_dxil_as(false);
 }
 /// [`shed_dxil`]; `periodic` ([`maybe_shed_dxil`]) logs at debug, not info.
-fn shed_dxil_as(periodic: bool) {
-    if !shed_dxil_enabled() {
-        return;
+fn shed_dxil_as(periodic: bool) -> bool {
+    // The render-phase fence and the last worker can drain the same batch.
+    if !shed_dxil_enabled() || SHEDDING.swap(true, Ordering::Acquire) {
+        return false;
+    }
+    struct Shedding;
+    impl Drop for Shedding {
+        fn drop(&mut self) {
+            SHEDDING.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Shedding;
+    if crate::drivercache::ample_memory(make::avail_memory_headroom()) {
+        // Keep one outstanding translation for the time-based recheck.
+        // Avoid polling Windows on every PSO after crossing the count limit.
+        HELD_SINCE_SHED.fetch_min(1, Ordering::Relaxed);
+        LAST_SHED_MS.store(epoch_ms(), Ordering::Relaxed);
+        return false;
     }
     // Before the snapshot: a translation stored meanwhile counts toward the next.
     HELD_SINCE_SHED.store(0, Ordering::Relaxed);
@@ -249,6 +259,7 @@ fn shed_dxil_as(periodic: bool) {
     } else if count > 0 {
         tracing::info!(count, freed_mb, "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
+    true
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -1106,10 +1117,8 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// VODKA's opt-in behaviour): which draws queue their pipeline's quad mask
 /// variant ahead of the title's first fade with it ([`prewarm_quad`]).
 ///
-/// Default on since the in-world fade waits (`LARP_QUAD_VARIANT_WAIT`, on)
-/// otherwise met a variant nobody had queued: a shadow caster or a
-/// non-depth-tested quad first fading while driving or in combat compiled
-/// its variant on the spot. Queued ahead at the draw that first sets a
+/// Prewarming shortens the time spent using the base pipeline while the
+/// mask variant is built. Queued ahead at the draw that first sets a
 /// whole-quad mask (the fade's start), the variant is made by the workers
 /// in the background and is ready, or nearly, by the fade's first partial
 /// mask.

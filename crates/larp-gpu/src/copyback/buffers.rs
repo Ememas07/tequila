@@ -452,32 +452,54 @@ fn copies_written<T>(writes: &[usize], buffered: &HashMap<usize, T>, owed: bool)
     owed || (!buffered.is_empty() && writes.iter().any(|resource| buffered.contains_key(resource)))
 }
 
+/// Visit the newest list first. A destination needs only the final source
+/// of this submission, even when several lists wrote it. Stop taking list
+/// locks and cloning unrelated textures once every destination is covered.
+fn collect_writes<K, S>(
+    buffered: &HashMap<usize, Arc<K>>,
+    newest_first: impl IntoIterator<Item = (usize, Arc<S>)>,
+) -> Vec<(Arc<K>, Arc<S>)> {
+    let mut work = Vec::new();
+    for (resource, copy) in newest_first {
+        if let Some(k) = buffered.get(&resource)
+            && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
+        {
+            work.push((k.clone(), copy));
+            if work.len() == buffered.len() {
+                break;
+            }
+        }
+    }
+    work
+}
+
+/// A current write supersedes a first copy or retry of the same buffer.
+/// Compare allocation identity, since a released address can be reused.
+fn merge_owed<K, S>(work: &mut Vec<(Arc<K>, Arc<S>)>, owed: Vec<(Arc<K>, Arc<S>)>) -> usize {
+    let before = work.len();
+    for (k, copy) in owed {
+        if !work.iter().any(|(w, _)| Arc::ptr_eq(w, &k)) {
+            work.push((k, copy));
+        }
+    }
+    work.len() - before
+}
+
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
-    let any_first = {
+    let (mut work, any_first) = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
-            return work;
+            return Vec::new();
         }
-        for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
-                }
-            }
-        }
-        !kepts.first.is_empty()
+        let work = collect_writes(&kepts.by_resource, runs.iter().rev().flat_map(|run| run.wrote()));
+        (work, !kepts.first.is_empty())
     };
     if any_first {
-        let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
-        add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        let first = std::mem::take(&mut kept_mut().first);
+        add(FIRST_COPIES, merge_owed(&mut work, first) as u64);
     }
     work
 }
@@ -785,6 +807,136 @@ pub(super) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with enhanced barriers"]
+    fn mixed_copyback_on_graphics_and_compute() {
+        use crate::{barriers, copyback, hostmem::Pool, regions, shadow, wcheap};
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let host = crate::host::host().unwrap();
+        let mut guest = vec![0u8; 65536];
+        let start = guest.as_mut_ptr() as usize;
+        regions::reserved(start, guest.len(), 0x2000, 0x183, 0x22004, false);
+        wcheap::creating(0x80, 0x10, true, false);
+        shadow::register(1, start as u64, guest.len() as u64);
+        wcheap::create_ended(true);
+        let shadow = shadow::find(start as u64, guest.len() as u64).unwrap();
+        assert!(shadow.readback().is_some());
+        for compute in [false, true] {
+            let byte = if compute { 0x92 } else { 0x37 };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut texture = None;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (upload, data) = host.upload_buffer(Pool::Upload, 256).unwrap();
+            // SAFETY: single 256-byte row and a live mapped upload of that size.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+                ).unwrap();
+                host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&raw mut footprint), None, None, None);
+                data.write_bytes(byte, 256);
+                upload.Unmap(0, None);
+            }
+            let source = Arc::new(HostTexture::own(texture.unwrap(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
+            source.stated(barriers::WHOLE, barriers::LAYOUT_COPY_DEST);
+            // Two owed destinations, one source transition and one buffer range.
+            let targets = [(); 2].map(|_| {
+                let block = Block::make(256).unwrap();
+                let k = Arc::new(Kept {
+                    case: Case::ReadMap, buffer: block.buffer, data: block.data, size: block.size,
+                    footprint, in_air: Mutex::default(), ran_sent: AtomicU64::new(0),
+                    #[cfg(feature = "diagnostics")]
+                    checked: AtomicU64::new(0),
+                });
+                let mut all = kept_mut();
+                all.by_resource.insert(k.data, k.clone());
+                all.first.push((k.clone(), source.clone()));
+                k
+            });
+            let list = host.new_list_for(compute).unwrap();
+            // SAFETY: both destinations and the shared upload remain live through the fence.
+            unsafe {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&source.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 4);
+            }
+            shadow.gpu_writes(&list, start as u64, 4);
+            barriers::wait(&list, barriers::Wait::CopyAfter);
+            list.close();
+            let number = 1 + u64::from(compute);
+            let mut tail = None;
+            let mut moved = Vec::new();
+            barriers::copyback_scope(compute, || {
+                copyback::behind(host, &[&list], number, &mut moved, &mut tail);
+            });
+            assert_eq!(moved, [Arc::as_ptr(&source) as usize]);
+            let mut commands = vec![Some(list.list.cast().unwrap())];
+            tail.unwrap().close(number, &mut commands);
+            // SAFETY: closed lists of the same type, owned until the fence completes.
+            unsafe {
+                let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: list.list.GetType(), ..Default::default()
+                }).unwrap();
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                queue.ExecuteCommandLists(&commands);
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, event).unwrap();
+                let result = WaitForSingleObject(event, 10_000);
+                CloseHandle(event).unwrap();
+                assert_eq!(result, WAIT_OBJECT_0);
+                assert_eq!(fence.GetCompletedValue(), 1);
+                host.device.GetDeviceRemovedReason().unwrap();
+            }
+            list.land_readbacks_for_test();
+            assert_eq!(&guest[..5], &[byte, byte, byte, byte, 0]);
+            for k in targets {
+                // SAFETY: committed readback mapping still owned by k, GPU fence completed.
+                assert_eq!(unsafe { std::slice::from_raw_parts(k.data as *const u8, 256) }, &[byte; 256]);
+                assert!(k.in_air.lock().unwrap().is_empty());
+                forget(k.data);
+            }
+        }
+        wcheap::released(start, 2);
+    }
+
+    #[test]
+    fn newest_writes_supersede_retries_without_losing_other_destinations() {
+        let a = Arc::new(1);
+        let b = Arc::new(2);
+        let buffered = HashMap::from([(7, a.clone()), (8, b.clone())]);
+        let newest = Arc::new(42);
+        let writes = [(7, newest.clone()), (9, Arc::new(3)), (7, Arc::new(4)), (8, newest.clone())];
+        let mut work = collect_writes(&buffered, writes.into_iter().chain(std::iter::from_fn(|| panic!("older list"))));
+        assert_eq!(work.len(), 2);
+        assert!(work.iter().all(|(_, src)| Arc::ptr_eq(src, &newest)));
+        let reused = Arc::new(1);
+        let owed = vec![(a, Arc::new(5)), (reused.clone(), Arc::new(6)), (b, Arc::new(7))];
+        assert_eq!(merge_owed(&mut work, owed), 1);
+        assert_eq!(work.len(), 3);
+        assert!(Arc::ptr_eq(&work[2].0, &reused));
+        assert_eq!(*work[2].1, 6);
+    }
 
     #[test]
     fn readback_includes_owed_copies_and_only_buffered_writes() {

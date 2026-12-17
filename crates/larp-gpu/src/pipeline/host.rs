@@ -111,6 +111,12 @@ impl GraphicsState {
             && self.depth_format != DXGI_FORMAT_UNKNOWN
             && self.targets.NumRenderTargets > 0
     }
+
+    /// Procedural color passes (fullscreen triangle, blur, composite, etc.).
+    /// DepthEnable alone also admits material variants with a bound DSV.
+    pub(super) fn screen_pass(&self) -> bool {
+        self.targets.NumRenderTargets != 0 && self.depth_format == DXGI_FORMAT_UNKNOWN && self.inputs.is_empty()
+    }
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -2685,6 +2691,20 @@ mod tests {
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_bary)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_attr_at_vert)));
         assert!(!zero_gs_rect_eligible("e732a8b4bea4c0dd", true, &vs_tile, Some(&ps_missing_attr)));
+    }
+
+    #[test]
+    fn screen_pass_excludes_shadow_targets_depth_attachments_and_input_layouts() {
+        let mut g = GraphicsState::default();
+        assert!(!g.screen_pass());
+        g.targets.NumRenderTargets = 1;
+        assert!(g.screen_pass());
+        g.depth.DepthEnable = false.into();
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        assert!(!g.screen_pass());
+        g.depth_format = DXGI_FORMAT_UNKNOWN;
+        push_input(&mut g, "POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0);
+        assert!(!g.screen_pass());
     }
 
     #[test]
