@@ -645,6 +645,11 @@ pub(crate) fn sound_legacy_muls_of(hash: u64, on: bool) -> bool {
     on && hash != 0 && SOUND_LEGACY_MULS.contains(&hash)
 }
 
+/// Whether the program currently being translated on this thread is in [`SOUND_LEGACY_MULS`].
+pub(crate) fn current_sound_legacy_muls() -> bool {
+    sound_legacy_muls_of(super::by_hash::current_hash(), sound_legacy_muls_enabled())
+}
+
 /// Whether program `hash` reads its images finite ([`FINITE_BLOOM`]), with
 /// `LARP_FINITE_BLOOM` `on`.
 pub(crate) fn finite_bloom_of(hash: u64, on: bool) -> bool {
@@ -7400,8 +7405,8 @@ impl<'a> Lower<'a> {
             return legacy_product(&mut self.s.m, c, a, b, false);
         }
         let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
-        let a_non_fin = self.s.m.may_be_non_finite(a, 3);
-        let b_non_fin = self.s.m.may_be_non_finite(b, 3);
+        let a_non_fin = self.s.m.may_produce_non_finite(a, 3);
+        let b_non_fin = self.s.m.may_produce_non_finite(b, 3);
         let host = fast_mul && !a_non_fin && !b_non_fin;
         let fast = host && !self.has_class_check;
         if fast {

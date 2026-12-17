@@ -2152,10 +2152,10 @@ pub(crate) enum DiscardZeroMode {
 
 fn parse_discard_zero_mode(raw: Option<&str>) -> DiscardZeroMode {
     match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto" | "1" | "on" | "true" | "yes") => DiscardZeroMode::Auto,
         Some("pooled") => DiscardZeroMode::Pooled,
         Some("all") => DiscardZeroMode::All,
-        Some("0" | "off" | "false" | "no") => DiscardZeroMode::Off,
-        _ => DiscardZeroMode::Auto,
+        _ => DiscardZeroMode::Off,
     }
 }
 
@@ -3430,15 +3430,15 @@ mod tests {
     }
 
     #[test]
-    fn discard_zero_mode_defaults_to_auto_and_parses_overrides() {
-        for raw in [None, Some(""), Some("auto"), Some(" AUTO "), Some("1"), Some("on"), Some("unknown")] {
-            assert_eq!(parse_discard_zero_mode(raw), DiscardZeroMode::Auto, "{raw:?}");
+    fn discard_zero_mode_defaults_to_off_and_parses_overrides() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no "), Some("unknown")] {
+            assert_eq!(parse_discard_zero_mode(raw), DiscardZeroMode::Off, "{raw:?}");
+        }
+        for raw in ["auto", " AUTO ", "1", "on", "true", "yes"] {
+            assert_eq!(parse_discard_zero_mode(Some(raw)), DiscardZeroMode::Auto, "{raw:?}");
         }
         assert_eq!(parse_discard_zero_mode(Some("pooled")), DiscardZeroMode::Pooled);
         assert_eq!(parse_discard_zero_mode(Some("All")), DiscardZeroMode::All);
-        for raw in ["0", "off", "FALSE", " no "] {
-            assert_eq!(parse_discard_zero_mode(Some(raw)), DiscardZeroMode::Off);
-        }
         // Auto and pooled zero only shared alias-pool memory; the pool is
         // asked only where it decides.
         for mode in [DiscardZeroMode::Auto, DiscardZeroMode::Pooled] {

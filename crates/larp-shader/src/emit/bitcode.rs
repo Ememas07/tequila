@@ -1145,7 +1145,7 @@ impl Module {
     /// finite here: this is not a proof of finiteness ([`Self::may_be_non_finite`] is),
     /// only the heuristic by which [`Self::strict_fp_insts`] keeps the expected
     /// infinities of a few programs out of `fast` math and contraction.
-    fn may_produce_non_finite(&self, v: V, depth: u32) -> bool {
+    pub(crate) fn may_produce_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
             V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
             V::Inst(idx) => {

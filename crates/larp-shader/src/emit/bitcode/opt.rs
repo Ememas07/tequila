@@ -3922,19 +3922,26 @@ impl Module {
         }
     }
 
-    fn collect_finite_square_terms(&self, v: V, terms: &mut Vec<V>, depth: u32) -> bool {
+    fn collect_finite_square_terms(&self, v: V, terms: &mut Vec<V>, depth: u32, sound_muls: bool) -> bool {
         if depth == 0 {
             return false;
         }
         if let Some(k) = self.f32_value(v) {
             return k == 0.0;
         }
+        let non_fin = |x: V| {
+            if sound_muls {
+                self.may_be_non_finite(x, 4)
+            } else {
+                self.may_produce_non_finite(x, 4)
+            }
+        };
         let V::Inst(idx) = v else { return false };
         match &self.insts[idx as usize].op {
             Op::Bin(Bin::Mul, a, b)
                 if *a == *b
                     && matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float)
-                    && !self.may_be_non_finite(*a, 4) =>
+                    && !non_fin(*a) =>
             {
                 if !terms.contains(a) {
                     terms.push(*a);
@@ -3944,19 +3951,19 @@ impl Module {
             Op::Bin(Bin::Add, a, b)
                 if matches!(self.types[self.insts[idx as usize].ty.0 as usize], TypeDef::Float) =>
             {
-                self.collect_finite_square_terms(*a, terms, depth - 1)
-                    && self.collect_finite_square_terms(*b, terms, depth - 1)
+                self.collect_finite_square_terms(*a, terms, depth - 1, sound_muls)
+                    && self.collect_finite_square_terms(*b, terms, depth - 1, sound_muls)
             }
             Op::Call(f, args)
                 if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
                     && args.first().and_then(|&op| self.int_value(op)) == Some(46) =>
             {
                 let [_, a, b, c] = args.as_slice() else { return false };
-                if a == b && !self.may_be_non_finite(*a, 4) {
+                if a == b && !non_fin(*a) {
                     if !terms.contains(a) {
                         terms.push(*a);
                     }
-                    self.collect_finite_square_terms(*c, terms, depth - 1)
+                    self.collect_finite_square_terms(*c, terms, depth - 1, sound_muls)
                 } else {
                     false
                 }
@@ -3973,7 +3980,7 @@ impl Module {
                     for k in 0..n {
                         let a = args[1 + k];
                         let b = args[1 + n + k];
-                        if a != b || self.may_be_non_finite(a, 4) {
+                        if a != b || non_fin(a) {
                             ok = false;
                             break;
                         }
@@ -10437,7 +10444,7 @@ impl Module {
                     continue;
                 }
                 let mut terms: Vec<V> = Vec::new();
-                if !self.collect_finite_square_terms(dot, &mut terms, 6) || terms.is_empty() {
+                if !self.collect_finite_square_terms(dot, &mut terms, 6, crate::emit::lower::current_sound_legacy_muls()) || terms.is_empty() {
                     continue;
                 }
                 let r_users = &users_of[r_id as usize];
@@ -10547,8 +10554,17 @@ impl Module {
                     continue;
                 };
                 let bdepth = if nextgen_codegen() { 8 } else { 6 };
-                let a_fin = self.bounded(a, bdepth).is_some() || !self.may_be_non_finite(a, 4);
-                let b_fin = self.bounded(b_op, bdepth).is_some() || !self.may_be_non_finite(b_op, 4);
+                let sound_muls = crate::emit::lower::current_sound_legacy_muls();
+                let is_fin = |v: V| {
+                    self.bounded(v, bdepth).is_some()
+                        || if sound_muls {
+                            !self.may_be_non_finite(v, 4)
+                        } else {
+                            !self.may_produce_non_finite(v, 4)
+                        }
+                };
+                let a_fin = is_fin(a);
+                let b_fin = is_fin(b_op);
 
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond)
                     && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))
