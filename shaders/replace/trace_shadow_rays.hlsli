@@ -84,21 +84,10 @@ struct ShadowRaysPass
     float3 zero_term; // the vector whose length enters the LOD times 0 (07c9 v19 v20 v21, the origin)
 };
 
-// A candidate as the body reads it: the query's candidate getters.
-struct ShadowRaysCandidate
-{
-    float t;           // v50: CandidateTriangleRayT
-    float i;           // v59, I / den: CandidateTriangleBarycentrics().x
-    float j;           // v60, J / den: CandidateTriangleBarycentrics().y
-    uint contribution; // instance +52 & 0xFFFFFF: CandidateInstanceContributionToHitGroupIndex
-    uint geometry;     // triangle +48 >> 8: CandidateGeometryIndex
-    uint instance_id;  // instance +48 & 0xFFFFFF: CandidateInstanceID
-    uint primitive;    // triangle +52 / +56 by the pointer's kind: CandidatePrimitiveIndex
-};
+// Fetch attributes from the current candidate as each test needs them.
+// Rejected owners and solid materials need no primitive index or barycentrics.
+typedef RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> ShadowQuery;
 
-// What the code after the walk reads (07c9 "Live at X"): the hit, t, I and J, and through the committed
-// pointers the contribution, the geometry index and the primitive index; and the hit kind the commit writes
-// (07c9 v37, 96cc v14: 0xFE front face, 0xFF back face, CommittedTriangleFrontFace), 0 when nothing is committed.
 // And what the walk's stop leaves (shadow_rays_trace_at): `count`, the candidate loop's passes (the 32-bit
 // programs' count register, which X tests > 0xFFFE: 96cc v38, 0e64 v36, 002e v31, dbdb v34 / v35), and `cap`,
 // all ones where the loop stopped at the cap, else 0 (07c9 v53, which X tests == -1).
@@ -131,19 +120,22 @@ float2 shadow_rays_uv(ByteAddressBuffer vertices, uint shift, uint format, uint3
 {
     // Each index is 16 bits, stride <= 60, base < 2^25. The old address
     // clamp cannot fire, and both the base and stride are dword aligned.
-    uint3 addr = ((format >> 7u) & 33554428u) + indices * ((format >> 3u) & 60u);
+    // Indices are 16-bit, stride <= 60 and base < 2^25. Neither this
+    // address nor the other bounded candidate offsets can wrap with the
+    // raw view shift (0..12). Keep the clamps on unbounded source words.
+    uint3 addr = shift + ((format >> 7u) & 33554428u) + indices * ((format >> 3u) & 60u);
     float2 a, b, c;
     if ((format & 15u) == 2u)
     {
-        a = asfloat(vertices.Load2(shadow_rays_shift_off(shift, addr.x)));
-        b = asfloat(vertices.Load2(shadow_rays_shift_off(shift, addr.y)));
-        c = asfloat(vertices.Load2(shadow_rays_shift_off(shift, addr.z)));
+        a = asfloat(vertices.Load2(addr.x));
+        b = asfloat(vertices.Load2(addr.y));
+        c = asfloat(vertices.Load2(addr.z));
     }
     else
     {
-        a = shadow_rays_unpack_uv(vertices.Load(shadow_rays_shift_off(shift, addr.x)), scale);
-        b = shadow_rays_unpack_uv(vertices.Load(shadow_rays_shift_off(shift, addr.y)), scale);
-        c = shadow_rays_unpack_uv(vertices.Load(shadow_rays_shift_off(shift, addr.z)), scale);
+        a = shadow_rays_unpack_uv(vertices.Load(addr.x), scale);
+        b = shadow_rays_unpack_uv(vertices.Load(addr.y), scale);
+        c = shadow_rays_unpack_uv(vertices.Load(addr.z), scale);
     }
     precise float2 ab = weights.x * a + weights.y * b;
     precise float2 uv = weights.z * c + ab;
@@ -155,16 +147,13 @@ float2 shadow_rays_uv(ByteAddressBuffer vertices, uint shift, uint format, uint3
 // (larpcity/larp #3958) so DXC cannot split the allocation mask across the two branch arms.
 // The candidate body (07c9 C 0x2450, J 0x4224): 0xFFFFFFFF commits the candidate, 0 rejects it. `kind` is the
 // hit kind the walk holds at its entry and `bound` the t the matched path compares with (below).
-uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s0, uint kind, float bound,
+uint shadow_rays_body_at(inout ShadowQuery q, ShadowRaysPass p, SamplerState s0, uint kind, float bound,
                          ByteAddressBuffer records, uint records_shift, float lodBias)
 {
-    uint _10174 = c.contribution; // instance +52 (0x2484)
+    uint _10174 = q.CandidateInstanceContributionToHitGroupIndex(); // instance +52 (0x2484)
     uint _10176 = 16383u & _10174;
-    uint _10272 = c.geometry; // triangle +48 >> 8 (0x24E8; instance +60, 0x24B8, only its base)
-    uint _10278 = _10272 + _10176; // r (0x250C)
     uint _10280 = ((16777215u & _10174) >> 20u) & 15u;
-    uint _10316 = _10278 * 116u;
-    uint _10331 = 16777215u & c.instance_id; // instance +48 & 0xFFFFFF (0x2518)
+    uint _10331 = 16777215u & q.CandidateInstanceID(); // instance +48 & 0xFFFFFF (0x2518)
     uint _10336 = (((_10331 >> 7u) & 131071u) << 4u) | _10280;
     // The owner match (0x2510-0x2574).
     bool _10339 = (p.key53 & 2147483647u) == _10336;
@@ -174,14 +163,14 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     // the walk only at a commit, after which the lane leaves it, so the test reads the hit kind the walk is
     // entered with: 0 in the four programs above (v37 is 0 at E), where the test always passes
     // (kind zero). A program whose walk is entered with an earlier trace's hit kind passes it here.
-    if ((_10339 || _10340) && (((p.key53 >> 31u) != 0u) || ((kind == 254u) && (bound < c.t))))
+    if ((_10339 || _10340) && (((p.key53 >> 31u) != 0u) || ((kind == 254u) && (bound < q.CandidateTriangleRayT()))))
     {
         return 0u;
     }
     // A DXR BLAS has at most 2^24 geometries. Even adding the 14-bit
     // contribution, the 116-byte record and its last field fit below 2^31 - 64.
     // Delay record traffic until after owner rejection.
-    uint record = shadow_rays_shift_off(records_shift, _10316);
+    uint record = records_shift + (q.CandidateGeometryIndex() + _10176) * 116u;
     uint2 flags = records.Load2(record);
     if ((flags.x & 245760u) != 0u)
         return 0u;
@@ -189,39 +178,37 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     if (!(0.0f < _r84))
         return 0xffffffffu;
 
-    uint _11798 = c.primitive; // triangle +52 / +56 by the pointer's kind (0x3538): CandidatePrimitiveIndex
-    precise float _11805 = 1.0f - c.i;
-    precise float _11829 = _11805 - c.j;
+    uint _11798 = q.CandidatePrimitiveIndex(); // triangle +52 / +56 by the pointer's kind (0x3538): CandidatePrimitiveIndex
     uint2 _r12_16 = records.Load2(record + 12u);
     uint _11832 = min(min(((_r12_16.x << 5u) >> 5u), 606782u), 999999u);
     ByteAddressBuffer buf_11832 = ResourceDescriptorHeap[NonUniformResourceIndex(_11832)];
     uint shift_11832 = shadow_rays_view_shift(_11832);
-    float2 _11842 = asfloat(buf_11832.Load2(shift_11832));
-    uint _11849 = ((asuint(_11842.x) << 4u) & 2097136u) | 12u;
-    uint _11857 = buf_11832.Load<uint>(shadow_rays_shift_off(shift_11832, (min(((_11798 << 2u) + _11849), 2147483584u) >> 2u) * 4));
-    uint _11862 = min((12u + (32752u & (_11857 >> 17u))), 2147483584u) >> 2u;
-    float2 _11869 = asfloat(buf_11832.Load2(shadow_rays_shift_off(shift_11832, _11862 * 4)));
-    uint _11882 = (_11849 + (asuint(_11842.y) << 2u)) + ((((asuint(_11869.x) << 2u) & 65536u) | (65535u & asuint(_11869.y))) << 1u);
-    uint _11884 = _11882 + (254u & (_11857 << 1u));
-    uint _11891 = buf_11832.Load<uint>(shadow_rays_shift_off(shift_11832, (min((2147483644u & _11884), 2147483584u) >> 2u) * 4));
-    uint _11898 = _11882 + (254u & (_11857 >> 6u));
-    uint _11900 = (1u == (1u & (_11884 >> 1u))) ? (_11891 >> 16u) : (65535u & _11891);
-    uint _11907 = buf_11832.Load<uint>(shadow_rays_shift_off(shift_11832, (min((2147483644u & _11898), 2147483584u) >> 2u) * 4));
-    uint _11914 = _11882 + (254u & (_11857 >> 13u));
-    uint _11923 = buf_11832.Load<uint>(shadow_rays_shift_off(shift_11832, (min((2147483644u & _11914), 2147483584u) >> 2u) * 4));
-    uint _11932 = (1u == (1u & (_11914 >> 1u))) ? (_11923 >> 16u) : (65535u & _11923);
-    bool reverse = (flags.y & 64u) != 0u;
-    uint middle = (_11898 & 2u) != 0u ? (_11907 >> 16u) : (_11907 & 65535u);
-    uint3 indices = reverse ? uint3(_11932, middle, _11900) : uint3(_11900, middle, _11932);
-    float3 weights = float3(_11829, c.i, c.j);
+    uint2 _11842 = buf_11832.Load2(shift_11832);
+    uint _11849 = ((_11842.x << 4u) & 2097136u) | 12u;
+    uint _11857 = buf_11832.Load(shift_11832 + min((_11798 << 2u) + _11849, 2147483584u));
+    uint _11862 = 12u + (32752u & (_11857 >> 17u));
+    uint2 _11869 = buf_11832.Load2(shift_11832 + _11862);
+    uint _11882 = (_11849 + (_11842.y << 2u)) + ((((_11869.x << 2u) & 65536u) | (65535u & _11869.y)) << 1u);
+    // Three 7-bit offsets name halfwords. Clamp the aligned addresses
+    // independently and select each half from the original byte offset.
+    uint3 offsets = _11882 + (uint3(_11857 << 1u, _11857 >> 6u, _11857 >> 13u) & 254u);
+    uint3 addresses = shift_11832 + min(offsets & 0x7ffffffcu, 2147483584u);
+    uint3 words = uint3(buf_11832.Load(addresses.x), buf_11832.Load(addresses.y), buf_11832.Load(addresses.z));
+    uint3 indices = (words >> ((offsets & 2u) << 3u)) & 65535u;
+    if ((flags.y & 64u) != 0u)
+        indices = indices.zyx;
+    float2 bary = q.CandidateTriangleBarycentrics();
+    precise float _11805 = 1.0f - bary.x;
+    precise float _11829 = _11805 - bary.y;
+    float3 weights = float3(_11829, bary);
     uint _11938 = min(min(((_r12_16.y << 5u) >> 5u), 606782u), 999999u);
     ByteAddressBuffer buf_11938 = ResourceDescriptorHeap[NonUniformResourceIndex(_11938)];
     uint shift_11938 = shadow_rays_view_shift(_11938);
-    uint2 streams = buf_11938.Load2(shadow_rays_shift_off(shift_11938, 12u));
+    uint2 streams = buf_11938.Load2(shift_11938 + 12u);
     bool firstFloat = (streams.x & 15u) == 2u;
     float scale = 0.0f;
     if (!firstFloat)
-        scale = asfloat(buf_11938.Load(shadow_rays_shift_off(shift_11938, 124u)));
+        scale = asfloat(buf_11938.Load(shift_11938 + 124u));
     float2 uv = shadow_rays_uv(buf_11938, shift_11938, streams.x, indices, weights, scale);
     float _12130 = uv.x, _12133 = uv.y;
 
@@ -230,7 +217,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     float _12157 = _12153.w;
     uint2 textures = records.Load2(record + 52u);
     uint _12165 = textures.x;
-    precise float _12174 = _12135 * c.t;
+    precise float _12174 = _12135 * q.CandidateTriangleRayT();
     precise float _12175 = _12174 + lodBias;
     precise float _12176 = _12153.x * _12130;
     precise float _12177 = _12176 + _12153.z;
@@ -246,12 +233,11 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     // mip shift is bits 12..15 of 0x90000fac (zero), independent of levels.
     uint2 extent = ((size - 1u) & 65535u) + 1u;
     precise float _12253 = _12175 + _12175;
-    float _12254 = float(extent.y);
-    float _12256 = float(extent.x);
-    uint _12260 = asuint(_12256) | asuint(_12254);
+    float minExtent = float(min(extent.x, extent.y));
+    // Both extents are in [1, 65536], so the signed-zero case is unreachable.
     precise float _12266 = 7.0f + log2(_12253);
     float _12271 = ((asuint(_12266) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _12266);
-    precise float _12273 = (-1.0f) + log2(((_12260 & 2147483647u) == 0u) ? asfloat(_12260) : min(_12256, _12254));
+    precise float _12273 = (-1.0f) + log2(minExtent);
     precise float _12274 = (-5.0f) + _12273;
     float _12279 = ((asuint(_12274) & 2147483647u) == 0u) ? 0.0f : max(0.0f, _12274);
     uint _12282 = asuint(_12271) | asuint(_12279);
@@ -263,23 +249,23 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
         return 0xffffffffu;
 
     // The palette stream is needed only after the first alpha test passes.
-    uint _12310 = buf_11938.Load<uint>(shadow_rays_shift_off(shift_11938, 4u));
+    uint _12310 = buf_11938.Load<uint>(shift_11938 + 4u);
     ByteAddressBuffer palette = heap_srv_raw(p.palette);
     uint palette_shift = shadow_rays_view_shift(p.palette);
     uint _12364 = textures.y;
     uint colorAddr = ((_12310 >> 7u) & 33554428u) + indices.x * ((_12310 >> 3u) & 60u);
-    uint color = buf_11938.Load(shadow_rays_shift_off(shift_11938, colorAddr));
+    uint color = buf_11938.Load(shift_11938 + colorAddr);
     precise float _12368 = 0.0039215688593685626983642578125f * float((color >> 8u) & 255u);
     precise float _12369 = 63.0f * _12368;
     uint _12371 = uint(_12369) << 4u;
     uint _12372 = _12364 + _12371;
     uint _12376 = min((656u + _12372), 2147483584u) >> 2u;
-    float3 _12386 = asfloat(palette.Load3(shadow_rays_shift_off(palette_shift, _12376 * 4)));
+    float3 _12386 = asfloat(palette.Load3(palette_shift + _12376 * 4u));
     uint _12392 = min((528u + _12372), 2147483584u) >> 2u;
-    float3 _12402 = asfloat(palette.Load3(shadow_rays_shift_off(palette_shift, _12392 * 4)));
+    float3 _12402 = asfloat(palette.Load3(palette_shift + _12392 * 4u));
     float _12404 = _12402.y;
     if (firstFloat && (streams.y & 15u) != 2u)
-        scale = asfloat(buf_11938.Load(shadow_rays_shift_off(shift_11938, 124u)));
+        scale = asfloat(buf_11938.Load(shift_11938 + 124u));
     float2 uv2 = shadow_rays_uv(buf_11938, shift_11938, streams.y, indices, weights, scale);
     float _12579 = uv2.x, _12565 = uv2.y;
     precise float _12580 = _12402.x * _12579;
@@ -290,7 +276,7 @@ uint shadow_rays_body_at(ShadowRaysCandidate c, ShadowRaysPass p, SamplerState s
     precise float _12585 = _12584 + _12581;
     precise float _12586 = _12402.z + _12583;
     precise float _12587 = _12386.z + _12585;
-    uint slot = palette.Load(shadow_rays_shift_off(palette_shift, min(1936u + _12372, 2147483584u) & ~3u));
+    uint slot = palette.Load(palette_shift + (min(1936u + _12372, 2147483584u) & ~3u));
     Texture2D<float4> overlay = heap_tex2d(NonUniformResourceIndex(min(slot & 0x7ffffffu, TITLE_LIMIT)));
     return 0.125f <= overlay.SampleLevel(s0, float2(_12586, _12587), _12286).w ? 0xffffffffu : 0u;
 }
@@ -354,7 +340,7 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    ShadowQuery q;
     RayDesc ray = { origin, t0, direction, tmax };
     q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
     // Misses and opaque hits never need a record view. Resolve its slot and
@@ -378,20 +364,12 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
                 break;
             }
             // A non-opaque candidate: the body (C 0x2450 to J 0x4224).
-            ShadowRaysCandidate c;
-            c.t = q.CandidateTriangleRayT();
-            float2 b = q.CandidateTriangleBarycentrics();
-            c.i = b.x;
-            c.j = b.y;
-            c.contribution = q.CandidateInstanceContributionToHitGroupIndex();
-            c.geometry = q.CandidateGeometryIndex();
-            c.instance_id = q.CandidateInstanceID();
-            c.primitive = q.CandidatePrimitiveIndex();
             // J (0x4224): v65 == -1 commits; the commit ends the lane's walk.
-            if (shadow_rays_body_at(c, p, s0, kind, bound, records, records_shift, lodBias) == 4294967295u)
+            if (shadow_rays_body_at(q, p, s0, kind, bound, records, records_shift, lodBias) == 4294967295u)
             {
                 q.CommitNonOpaqueTriangleHit();
                 q.Abort();
+                break; // No further Proceed on the aborted query.
             }
         } while (q.Proceed());
     }
