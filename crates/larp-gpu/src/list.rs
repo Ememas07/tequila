@@ -1111,6 +1111,39 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// A UAV barrier on no resource: it orders every UAV access before it with
+/// every one after, on every resource.
+fn global_uav(b: &Barrier) -> bool {
+    b.kind == 2 && b.flags == 0 && b.first.is_null()
+}
+
+/// `LARP_LIST_START_DEDUP`: leaves out of one `ResourceBarrier` call's
+/// host barriers the UAV barriers another in the call already covers: with a
+/// UAV barrier on no resource ([`global_uav`]), every other UAV barrier;
+/// else each repeat of the same UAV barrier. Aliasing barriers, and UAV
+/// barriers with flags, are kept as they are, in order. How many it left
+/// out.
+fn dedup_uav_barriers(host: &mut Vec<Barrier>) -> usize {
+    let before = host.len();
+    let global = host.iter().position(global_uav);
+    let mut kept = 0;
+    for at in 0..host.len() {
+        let b = host[at];
+        let plain_uav = b.kind == 2 && b.flags == 0;
+        let covered = plain_uav
+            && match global {
+                Some(g) => g != at,
+                None => host[..kept].iter().any(|k| k.kind == 2 && k.flags == 0 && k.first == b.first),
+            };
+        if !covered {
+            host[kept] = b;
+            kept += 1;
+        }
+    }
+    host.truncate(kept);
+    before - kept
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1134,6 +1167,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 host.push(UAV_BARRIER);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+            let dedup = crate::barriers::list_start_dedup_enabled();
+            if dedup {
+                let left_out = dedup_uav_barriers(host);
+                if left_out != 0 {
+                    crate::barriers::LIST_START_DEDUPED[1]
+                        .fetch_add(left_out as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                // Only waits for every UAV write: one global barrier, joined
+                // with the enhanced barriers pending on the list.
+                if !host.is_empty() && host.iter().all(global_uav) && crate::barriers::legacy_uav_wait(list) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::barriers::other_barrier(list);
+                    return;
+                }
             }
             if !host.is_empty() {
                 list.note_gpu_work();
@@ -1853,6 +1901,74 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+/// The mip a render target view names; `None` for a buffer view or a
+/// dimension not known here (its clear keeps its rectangles).
+fn rtv_mip(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RTV_DIMENSION_TEXTURE1D, D3D12_RTV_DIMENSION_TEXTURE1DARRAY, D3D12_RTV_DIMENSION_TEXTURE2D,
+        D3D12_RTV_DIMENSION_TEXTURE2DARRAY, D3D12_RTV_DIMENSION_TEXTURE2DMS, D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY,
+        D3D12_RTV_DIMENSION_TEXTURE3D,
+    };
+    // SAFETY: the union member read is the one the dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_RTV_DIMENSION_TEXTURE1D => Some(desc.Anonymous.Texture1D.MipSlice),
+            D3D12_RTV_DIMENSION_TEXTURE1DARRAY => Some(desc.Anonymous.Texture1DArray.MipSlice),
+            D3D12_RTV_DIMENSION_TEXTURE2D => Some(desc.Anonymous.Texture2D.MipSlice),
+            D3D12_RTV_DIMENSION_TEXTURE2DARRAY => Some(desc.Anonymous.Texture2DArray.MipSlice),
+            D3D12_RTV_DIMENSION_TEXTURE2DMS | D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => Some(0),
+            D3D12_RTV_DIMENSION_TEXTURE3D => Some(desc.Anonymous.Texture3D.MipSlice),
+            _ => None,
+        }
+    }
+}
+
+/// The mip a depth view names; `None` for a dimension not known here.
+fn dsv_mip(desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DSV_DIMENSION_TEXTURE1DARRAY, D3D12_DSV_DIMENSION_TEXTURE2D,
+        D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY,
+    };
+    // SAFETY: the union member read is the one the dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_DSV_DIMENSION_TEXTURE1D => Some(desc.Anonymous.Texture1D.MipSlice),
+            D3D12_DSV_DIMENSION_TEXTURE1DARRAY => Some(desc.Anonymous.Texture1DArray.MipSlice),
+            D3D12_DSV_DIMENSION_TEXTURE2D => Some(desc.Anonymous.Texture2D.MipSlice),
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => Some(desc.Anonymous.Texture2DArray.MipSlice),
+            D3D12_DSV_DIMENSION_TEXTURE2DMS | D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => Some(0),
+            _ => None,
+        }
+    }
+}
+
+/// `LARP_S3_FAST_CLEAR` (`crate::barriers::s3_fast_clear_enabled`): a
+/// clear's rectangles, or none where one of them covers the whole view of
+/// mip `mip` of `texture` (`crate::barriers::clear_rects_cover`): a clear
+/// of the whole view clears the same texels, and the card fast-clears it.
+/// `kind`: 0 a render target view, 1 a depth view (counted).
+fn whole_view_rects<'a>(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    rects: Option<&'a [windows::Win32::Foundation::RECT]>,
+    mip: Option<u32>,
+    kind: usize,
+) -> Option<&'a [windows::Win32::Foundation::RECT]> {
+    let (Some(boxes), Some(mip)) = (rects, mip) else { return rects };
+    if !crate::barriers::s3_fast_clear_enabled() {
+        return rects;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    let Some((width, height)) = crate::barriers::mip_extent(d.Width, d.Height, d.MipLevels, mip) else {
+        return rects;
+    };
+    if !crate::barriers::clear_rects_cover(boxes.iter().map(|r| [r.left, r.top, r.right, r.bottom]), width, height) {
+        return rects;
+    }
+    crate::barriers::S3_FAST_CLEARS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    None
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1891,7 +2007,9 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
+    let desc = record.desc();
+    let rects = whole_view_rects(texture, rects, desc.as_ref().and_then(rtv_mip), 0);
+    let rtv = host.rtv(0, Some(texture), desc.as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
@@ -1946,7 +2064,9 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
+    let desc = record.depth_desc();
+    let rects = whole_view_rects(texture, rects, desc.as_ref().and_then(dsv_mip), 1);
+    let dsv = host.dsv(texture, desc.as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
@@ -3227,3 +3347,95 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod start_dedup_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0, D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+        D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DSV_DIMENSION_UNKNOWN, D3D12_RENDER_TARGET_VIEW_DESC,
+        D3D12_RENDER_TARGET_VIEW_DESC_0, D3D12_RTV_DIMENSION_BUFFER, D3D12_RTV_DIMENSION_TEXTURE2D,
+        D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY, D3D12_RTV_DIMENSION_TEXTURE3D, D3D12_TEX2D_ARRAY_DSV, D3D12_TEX2D_RTV,
+        D3D12_TEX3D_RTV,
+    };
+
+    fn uav(first: usize, flags: u32) -> Barrier {
+        Barrier { kind: 2, flags, first: first as This, second: 0, last: 0 }
+    }
+
+    fn aliasing(first: usize, second: u64) -> Barrier {
+        Barrier { kind: 1, flags: 0, first: first as This, second, last: 0 }
+    }
+
+    fn shape(host: &[Barrier]) -> Vec<(u32, u32, usize, u64)> {
+        host.iter().map(|b| (b.kind, b.flags, b.first as usize, b.second)).collect()
+    }
+
+    #[test]
+    fn a_global_uav_barrier_covers_every_other_uav_barrier_of_its_call() {
+        let mut host = vec![uav(0x10, 0), aliasing(0x20, 0x30), uav(0, 0), uav(0x40, 0), uav(0, 0)];
+        assert_eq!(dedup_uav_barriers(&mut host), 3);
+        // The first global wait stays where it stood, the aliasing barrier too.
+        assert_eq!(shape(&host), [(1, 0, 0x20, 0x30), (2, 0, 0, 0)]);
+        assert!(host.iter().any(global_uav));
+    }
+
+    #[test]
+    fn without_a_global_wait_only_repeats_of_one_resource_go() {
+        let mut host = vec![uav(0x10, 0), uav(0x20, 0), uav(0x10, 0), aliasing(0x20, 0), aliasing(0x20, 0)];
+        assert_eq!(dedup_uav_barriers(&mut host), 1);
+        assert_eq!(shape(&host), [(2, 0, 0x10, 0), (2, 0, 0x20, 0), (1, 0, 0x20, 0), (1, 0, 0x20, 0)]);
+        assert!(!host.iter().any(global_uav));
+        // Nothing to leave out; and an empty call stays empty.
+        let mut single = vec![uav(0x10, 0)];
+        assert_eq!(dedup_uav_barriers(&mut single), 0);
+        assert_eq!(single.len(), 1);
+        assert_eq!(dedup_uav_barriers(&mut Vec::new()), 0);
+    }
+
+    #[test]
+    fn uav_barriers_with_flags_are_neither_covered_nor_covering() {
+        let mut host = vec![uav(0, 1), uav(0x10, 2), uav(0x10, 2), uav(0, 0), uav(0x10, 0)];
+        assert_eq!(dedup_uav_barriers(&mut host), 1);
+        assert_eq!(shape(&host), [(2, 1, 0, 0), (2, 2, 0x10, 0), (2, 2, 0x10, 0), (2, 0, 0, 0)]);
+        assert!(!global_uav(&uav(0, 1)));
+        assert!(!global_uav(&aliasing(0, 0)));
+        // Only all-global calls become one enhanced global wait.
+        assert!(host.iter().any(global_uav) && !host.iter().all(global_uav));
+        let mut waits = vec![UAV_BARRIER, UAV_BARRIER];
+        assert_eq!(dedup_uav_barriers(&mut waits), 1);
+        assert!(waits.iter().all(global_uav));
+    }
+
+    #[test]
+    fn clear_views_name_their_mip_and_buffers_name_none() {
+        let mut rtv = D3D12_RENDER_TARGET_VIEW_DESC {
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_RTV { MipSlice: 3, PlaneSlice: 0 } },
+            ..Default::default()
+        };
+        assert_eq!(rtv_mip(&rtv), Some(3));
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
+        rtv.Anonymous = D3D12_RENDER_TARGET_VIEW_DESC_0 {
+            Texture3D: D3D12_TEX3D_RTV { MipSlice: 2, FirstWSlice: 0, WSize: u32::MAX },
+        };
+        assert_eq!(rtv_mip(&rtv), Some(2));
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
+        assert_eq!(rtv_mip(&rtv), Some(0));
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_BUFFER;
+        assert_eq!(rtv_mip(&rtv), None);
+
+        let mut dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 1, FirstArraySlice: 0, ArraySize: 6 },
+            },
+            ..Default::default()
+        };
+        assert_eq!(dsv_mip(&dsv), Some(1));
+        dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        assert_eq!(dsv_mip(&dsv), Some(0));
+        dsv.ViewDimension = D3D12_DSV_DIMENSION_UNKNOWN;
+        assert_eq!(dsv_mip(&dsv), None);
+    }
+}
