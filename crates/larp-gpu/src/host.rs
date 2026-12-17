@@ -25,6 +25,7 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod completion_reaper;
+mod slow_submit;
 mod sweepfree;
 pub(crate) mod sendprep;
 mod submit_batch;
@@ -10595,7 +10596,20 @@ impl Host {
         mut prelude: Option<&mut PreludeSends>,
         batch: &mut CopyBatch,
     ) {
-        crate::heapfeed::send(number, |copies| {
+        // The relay can still be handling readbacks after the GPU is
+        // finished. Under the submission lock the latest signals cover
+        // every prior submission. Never wait, and fail closed on removal.
+        let idle = || {
+            let unsignalled = COPIES_UNSIGNALLED.load(Ordering::Relaxed) || self.sends_made.load(Ordering::Relaxed);
+            let queues = self.fences.iter().zip(&self.signalled)
+                .chain(std::iter::once((&self.copy_fence, &self.copy_sent)));
+            crate::heapfeed::heap_idle(unsignalled, queues.map(|(fence, signal)| {
+                let target = signal.load(Ordering::Acquire);
+                // SAFETY: these are this host's live queue fences.
+                (target, unsafe { fence.GetCompletedValue() })
+            }))
+        };
+        crate::heapfeed::send(number, idle, |copies| {
             if self.heap_scatter_send(submitted, number, copies, prelude.as_deref_mut(), batch) {
                 return;
             }
@@ -13484,6 +13498,8 @@ impl Host {
         unique: bool,
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        use slow_submit::Stage;
+        let mut stages = slow_submit::Stages::begin(late, runs.len());
         sendprep::begin();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -13524,14 +13540,14 @@ impl Host {
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
         let locked = std::time::Instant::now();
         crate::cardmem::placeline::mover();
-        crate::submitzones::to(crate::submitzones::Place::Plan);
+        stages.to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         prepare_copies(runs, late, &mut copies, offlock);
-        crate::submitzones::to(crate::submitzones::Place::Blocked);
+        stages.to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(&copies) {
@@ -13548,7 +13564,7 @@ impl Host {
                 self.settle(&mut submitted, why);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::Sweep);
+        stages.to(crate::submitzones::Place::Sweep);
         tick();
         if crate::poolheap::reset_due() {
             // Later submissions do not name superseded slots. Only drain
@@ -13590,7 +13606,7 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
-        crate::submitzones::to(crate::submitzones::Place::Begin);
+        stages.to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
@@ -13704,19 +13720,23 @@ impl Host {
             // Overlap the first drain with title preparation. Own submissions
             // have no title work to overlap and use only the final drain.
             if crate::heapfeed::queued() {
-                crate::submitzones::to(crate::submitzones::Place::SmallSend);
+                stages.to(crate::submitzones::Place::SmallSend);
+                stages.clock_to(Stage::HeapSend);
                 self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
+            stages.clock_to(Stage::PiecesSend);
             self.pieces_send(this_submission, &mut copy_batch);
+            stages.clock_to(Stage::SmallSend);
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
             // Only large DMA is worth starting during CPU preparation.
+            stages.clock_to(Stage::CopyFlush);
             if copy_batch.flush_early() {
                 copy_batch.publish(self, this_submission);
             }
         }
-        crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        stages.to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         let mut fill_waits = FillWaits::default();
         // One write-watch asking for everything the submission refreshes
@@ -13798,7 +13818,7 @@ impl Host {
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
         for (i, list) in runs.iter().enumerate() {
-            crate::submitzones::to(crate::submitzones::Place::Steps);
+            stages.to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -13828,7 +13848,7 @@ impl Host {
             }
             list.run_deferred(&mut batch);
             sendprep::prepared();
-            crate::submitzones::to(crate::submitzones::Place::Preludes);
+            stages.to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {
                 firsts.push(lists.len());
@@ -13860,7 +13880,9 @@ impl Host {
                 let tail = title_tail.take();
                 let standalone = self.flush_prelude(queue, this_submission, &mut prelude, tail, &mut lists);
                 if let Some(title) = tail {
+                    stages.clock_to(Stage::Close);
                     title.close_parked_async();
+                    stages.clock_to(Stage::Preludes);
                 }
                 standalone
             } else {
@@ -13906,6 +13928,7 @@ impl Host {
                     before.close_parked_async();
                 }
             } else {
+                stages.clock_to(Stage::Close);
                 list.close_parked_async();
             }
             // A list that ends at a bottom-of-pipe value write a queue may
@@ -13923,6 +13946,7 @@ impl Host {
                 inline_tail = None;
             }
         }
+        stages.clock_to(Stage::Preludes);
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
             // compares can use its open recording in the same fence group.
@@ -13948,15 +13972,16 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            stages.clock_to(Stage::Copyback);
             noted.unreached = crate::barriers::copyback_scope(queue == crate::queues::COMPUTE, || {
                 crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
             });
         }
-        crate::submitzones::to(crate::submitzones::Place::Flush);
+        stages.to(crate::submitzones::Place::Flush);
         batch.flush();
         let card_copies = std::mem::take(&mut batch.card_copies);
         SUBMIT_BATCH.set(batch);
-        crate::submitzones::to(crate::submitzones::Place::Snapshots);
+        stages.to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
@@ -13998,8 +14023,9 @@ impl Host {
             copy_batch.publish(self, this_submission);
         }
         crate::poolheap::send(self);
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        stages.to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        stages.clock_to(Stage::Objects);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -14043,27 +14069,31 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
         // Take the pieces and their mappings alongside the other late uploads.
-        crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+        stages.to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission, &mut copy_batch);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        stages.to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
         // Drain the fed-heap writes announced during preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
+            stages.clock_to(Stage::HeapSend);
             self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
+        stages.clock_to(Stage::CopyFlush);
         copy_batch.flush(self, this_submission);
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
+        stages.clock_to(Stage::Cut);
         crate::heapfeed::cut(this_submission);
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
+        stages.clock_to(Stage::Tiles);
         // Signal after the copy uploads so the fence can complete during
         // tile mapping and the rest of submission preparation.
         self.signal_copies();
@@ -14074,13 +14104,15 @@ impl Host {
         // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
-        crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        stages.to(crate::submitzones::Place::CardBefore);
         copies.reset();
         SUBMIT_COPIES.set(copies);
         let card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
+            stages.clock_to(Stage::Close);
             tail.close(this_submission, &mut lists);
         }
+        stages.clock_to(Stage::Dependencies);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -14160,7 +14192,7 @@ impl Host {
             None
         };
         if late {
-            crate::submitzones::to(crate::submitzones::Place::Execute);
+            stages.to(crate::submitzones::Place::Execute);
             let mut split_prelude = false;
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -14205,7 +14237,7 @@ impl Host {
             SUBMIT_PRELUDE.set(prelude);
             ends.clear();
             SUBMIT_ENDS.set(ends);
-            crate::submitzones::to(crate::submitzones::Place::After);
+            stages.to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -14291,7 +14323,7 @@ impl Host {
         };
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
-        crate::submitzones::to(crate::submitzones::Place::Sync);
+        stages.to(crate::submitzones::Place::Sync);
         submitting(2, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
@@ -14301,10 +14333,12 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
+                stages.clock_to(Stage::Exec);
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent_at(crate::queues::GRAPHICS, value);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
+                stages.clock_to(Stage::Sync);
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -14428,6 +14462,7 @@ impl Host {
                 last_notes(runs)
             ));
         }
+        stages.clock_to(Stage::After);
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
         // What shaders wrote goes back before the bottom-of-pipe writes,
@@ -18360,6 +18395,7 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    submit_ahead_frames: u64,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -18421,6 +18457,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            submit_ahead_frames: 0,
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -18533,6 +18570,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        self.submit_ahead_frames += 1;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -18775,7 +18813,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
-            crate::submitahead::line(frames);
+            crate::submitahead::line(std::mem::take(&mut self.submit_ahead_frames) as f64);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
