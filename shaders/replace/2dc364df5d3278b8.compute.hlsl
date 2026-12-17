@@ -377,9 +377,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 {
                     break;
                 }
-                float2 diff = (0.5f - gridPos) + floor(gridPos);
-                int2 stepDir = select(diff < 0.0f, -1, select(diff > 0.0f, 1, 0));
-                cell = int2(gridPos) + (pass == 4u ? int2(stepDir.x, 0) : int2(0, stepDir.y));
+                // Each fallback steps along a single axis. Preserve the half-cell tie.
+                float coord = select(pass == 4u, gridPos.x, gridPos.y);
+                float diff = (0.5f - coord) + floor(coord);
+                int stepDir = select(diff < 0.0f, -1, select(diff > 0.0f, 1, 0));
+                cell = int2(gridPos) + (pass == 4u ? int2(stepDir, 0) : int2(0, stepDir));
             }
 
             uint2 bounded = uint2(clamp(cell, 0, int2(maxGridX, maxGridY)));
@@ -410,12 +412,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float2 pUV = (float2(pWord0 & 8191u, (pWord0 >> 13u) & 8191u) + 0.5f) * cam.cam68.zw;
                 float2 dGrid = mad(gridSizeF, pUV, -gridPos);
                 float wSpatial = exp2(-2.88539004f * dot(dGrid, dGrid));
+                float wNormalSpatial = (ndot * ndot) * wSpatial;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
                 float3 pPos = reconstruct_ray(pNdc, cam.cam8.zw, cam.cam24, cam.cam40) * pZ;
                 float pPlaneD = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
                 float wPlane = exp2(-500000.0f * (pPlaneD * pPlaneD));
                 float wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
-                float w = ((ndot * ndot) * wSpatial) * wPlane * wDepth;
+                float w = wNormalSpatial * wPlane * wDepth;
                 if (w > 0.0f)
                 {
                     risWeightSum += w;

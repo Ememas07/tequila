@@ -36,9 +36,16 @@ static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
+// Table offsets are multiples of 32 guest bytes per 4-byte slot.
+// Scale the base once, then mask after addition to preserve 32-bit guest wrap.
+uint table_address(uint table_base, uint byte_off)
+{
+    return ((table_base >> 3u) + (byte_off >> 3u)) & 0x1ffffffcu;
+}
+
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    return t_tables.Load(table_address(table_base, byte_off));
 }
 
 ByteAddressBuffer open_cbv(uint w, out uint base_off)
@@ -94,13 +101,13 @@ float4 main(PSInput input) : SV_Target0
     }
 
     // Adjacent DoF and bokeh CBVs occupy one pair of table words.
-    uint cbAddress = tabB + 192u;
-    uint2 cbWords = t_tables.Load2((cbAddress >> 5u) << 2u);
+    uint cbAddress = table_address(tabB, 192u);
+    uint2 cbWords = t_tables.Load2(cbAddress);
     [branch]
-    if (cbAddress > 0xffffffdfu)
+    if (cbAddress == 0x1ffffffcu)
     {
-        // Preserve the original wrapped second lookup at the address limit.
-        cbWords.y = table_word(tabB, 224u);
+        // The next slot wraps to zero at the last guest descriptor.
+        cbWords.y = t_tables.Load(0u);
     }
     uint cb1Base;
     ByteAddressBuffer cb1 = open_cbv(cbWords.x, cb1Base);
@@ -143,7 +150,6 @@ float4 main(PSInput input) : SV_Target0
         // Load cb_dc (0xdc) and dofMode (0xe8) in a single Load4 at +220.
         uint4 cb_dc_mode = cb1.Load4(min(cb1Base + 220u, RAW_MAX_OFFSET));
         uint dofMode = cb_dc_mode.w;
-        float2 artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
 
         float coc = 0.0f;
         [branch]
@@ -169,6 +175,7 @@ float4 main(PSInput input) : SV_Target0
             }
         }
 
+        float2 artisticScale = asfloat(cb1.Load2(min(cb1Base + 144u, RAW_MAX_OFFSET))); // 0x90 (.xy)
         // Both modes use the same artistic curve. Only physical mode
         // combines it with the lens result, and can skip a disabled curve.
         [branch]
