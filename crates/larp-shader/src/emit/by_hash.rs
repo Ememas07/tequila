@@ -478,6 +478,31 @@ impl OptProfile {
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
+/// `larp-more-better` v0.6.1 per-shader tune table entries mapped onto semantics-preserving
+/// `OptProfile` knobs (`LARP_LMB_TUNE_PROFILES=0` disables these 12 entries; default ON).
+const LMB_PROFILES: &[(u64, OptProfile)] = &[
+    (0x8bbcbda6008eaa37, OptProfile::NoHoist), // LMB: pressure_hoist false (0.69-1.02 ms open-world)
+    (0xb37565055f2f7d3b, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0x4cde906781d9b043, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0xc5d4ff74b695d1f2, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0x5277115a95efdb8d, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0x5392b01466c6d1cf, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0x11bf217ad13edd7c, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0xcc6def9058a4bc0a, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0x5630e9f88a7bf24d, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0xa29ef015ff98409c, OptProfile::NoHoist), // LMB: pressure_hoist false
+    (0x5e197ce95da2d6ad, OptProfile::NoHoist), // LMB: licm/deschoist/sink off
+    (0x6697dff15287e544, OptProfile::NoHoist), // LMB: licm/deschoist/sink off
+];
+
+fn lmb_tune_profiles_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_LMB_TUNE_PROFILES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    })
+}
+
 struct EnvProfiles {
     map: std::collections::HashMap<u64, OptProfile>,
     wildcard: Option<OptProfile>,
@@ -551,10 +576,15 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
-    PROFILES
-        .iter()
-        .find(|e| e.0 == h)
-        .map_or(OptProfile::Auto, |e| e.1)
+    if let Some(e) = PROFILES.iter().find(|e| e.0 == h) {
+        return e.1;
+    }
+    if lmb_tune_profiles_enabled()
+        && let Some(e) = LMB_PROFILES.iter().find(|e| e.0 == h)
+    {
+        return e.1;
+    }
+    OptProfile::Auto
 }
 
 /// The resolved optimization profile of the program currently being emitted on this thread.

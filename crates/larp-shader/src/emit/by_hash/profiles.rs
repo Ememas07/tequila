@@ -71,34 +71,4 @@
     (0x8cb27ccf2d50c606, OptProfile::NoHoist),           // open-world 4080: 0.263 -> 0.254 ms
     (0x982f3cccd5c04294, OptProfile::Standard),
     (0x488b12f581b37bfc, OptProfile::NoHoist),           // open-world 4080: 0.190 -> 0.173 ms (-8.9%)
-
-    // --- larp-more-better v0.6.1 per-shader tune table (`bin/shader_tune_table.json`,
-    // `larp.shader_tune_table.v1`, 92 NVIDIA-benchmarked entries), mapped onto the
-    // `OptProfile` knobs this translator has (`hoist_heap_handles`, `licm`, `descriptors`,
-    // `sink_remat`, `wide_shifted_loads`). Every mapped profile is semantics-preserving
-    // (scope of CSE / hoisting / sinking only). Not mapped, because Tequila has no such knob:
-    // `byte_loop` + `early_counts` (78 entries), `f16_narrow`, `demand_sink`. Kept as tuned
-    // above instead of the LMB entry: 0x9938c251a313fe28 (`GuaranteedReads` LICM +
-    // `ExitLoadsOnly` sinking + 192-byte vector loads: already `LoopOnlyDescWide`) and
-    // 0x922e1d0ee1e19a85 (`wave_mode: Default` is no override). `LARP_SHADER_PROFILES`
-    // (`<hash>=auto`) still overrides any entry here.
-    //
-    // `pressure_hoist: false`: no descriptor / heap-handle hoisting out of loops to relieve
-    // pressure, which on Ada lengthens live ranges across the loop instead (8bbcbda6008eaa37:
-    // 0.69-1.02 ms open-world). `NoHoist` keeps cross-block CSE and dominating loads but
-    // places no descriptors and hoists no handles or loop invariants.
-    (0x8bbcbda6008eaa37, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0xb37565055f2f7d3b, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0x4cde906781d9b043, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0xc5d4ff74b695d1f2, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0x5277115a95efdb8d, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0x5392b01466c6d1cf, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0x11bf217ad13edd7c, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0xcc6def9058a4bc0a, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0x5630e9f88a7bf24d, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    (0xa29ef015ff98409c, OptProfile::NoHoist),           // LMB: pressure_hoist false
-    // `licm_mode: Off`, `d2_deschoist: Off`, `sink_lca: Off`, `load_vec_span: 0`: no LICM, no
-    // descriptor hoisting, no sinking, no wide loads, which is `NoHoist` exactly.
-    (0x5e197ce95da2d6ad, OptProfile::NoHoist),           // LMB: licm/deschoist/sink off
-    (0x6697dff15287e544, OptProfile::NoHoist),           // LMB: licm/deschoist/sink off
 ]
