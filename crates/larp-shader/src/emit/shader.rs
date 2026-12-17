@@ -1061,6 +1061,21 @@ impl Shader {
             {
                 self.m.guard_material_work();
             }
+            if self.lds_dwords > 0 {
+                let new_lds = self.m.strip_dead_lds(self.lds_dwords);
+                if new_lds == 0 {
+                    self.lds = None;
+                    self.lds_dwords = 0;
+                } else {
+                    self.lds_dwords = new_lds;
+                }
+            }
+            if self.mesh.is_some()
+                && self.try_fold_mesh_wave32(passes)
+                && passes & super::bitcode::opt::DEAD != 0
+            {
+                self.m.drop_dead();
+            }
             // One-wave compute groups as host groups of two (Ada's 24 resident groups per SM).
             if let Some(threads) = self.threads
                 && !self.pixel
@@ -1073,6 +1088,39 @@ impl Shader {
                 && let Some(host) = self.m.widen_thread_groups(threads, self.group_base)
             {
                 self.threads = Some(host);
+            }
+            if let Some(threads) = self.threads
+                && !self.pixel
+                && self.mesh.is_none()
+                && self.geometry.is_none()
+                && super::bitcode::lds_preload::run_lds_preload(
+                    &mut self.m,
+                    threads,
+                    &mut self.lds,
+                    &mut self.lds_dwords,
+                )
+                && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD) != 0
+            {
+                self.m.optimise(passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD));
+            }
+            if passes & super::bitcode::opt::DEAD != 0
+                && (self.threads.is_some() || self.mesh.is_some())
+            {
+                let host_wave = if super::host_uses_wave32() { 32 } else { 64 };
+                let ctx = super::bitcode::d2::OptContext {
+                    is_compute: self.threads.is_some()
+                        && !self.pixel
+                        && self.mesh.is_none()
+                        && self.geometry.is_none(),
+                    is_mesh: self.mesh.is_some(),
+                    threads: self.threads,
+                    wave_size: self.wave_size,
+                    host_wave_min: host_wave,
+                    host_wave_max: host_wave,
+                };
+                if self.m.run_d2_passes(&ctx) {
+                    self.m.drop_dead();
+                }
             }
             static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {

@@ -2263,6 +2263,11 @@ impl Module {
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             self.place_descriptors(cfg.descriptors);
         }
+        if passes & REUSE != 0 && !self.blocks.is_empty() && super::reuse::descriptors(self) {
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+        }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
             self.fold_simple_diamonds();
         }
@@ -2282,6 +2287,7 @@ impl Module {
             if nextgen_codegen() && self.simplify_nextgen_idioms() {
                 self.drop_dead();
             }
+            self.run_flm3_passes();
             let mut lmul_changed = false;
             for _ in 0..3 {
                 if !self.simplify_legacy_muls() {
@@ -2306,6 +2312,14 @@ impl Module {
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
+            if !self.blocks.is_empty() && self.strip_bounded_loop_guards() {
+                self.prune();
+                self.merge_linear_blocks();
+                self.drop_dead();
+            }
+            if passes & IDIOMS != 0 && !self.blocks.is_empty() && self.run_half_lanes() {
+                self.drop_dead();
+            }
             self.fold_scaled_integer_guards();
             self.merge_linear_blocks();
         }
@@ -2335,6 +2349,22 @@ impl Module {
             }
             // Retyping and widening can expose matches after the first walk.
             self.merge(passes & (REUSE | FIXED), cfg);
+        }
+        if passes & (LOADS | REUSE) == (LOADS | REUSE)
+            && !self.blocks.is_empty()
+            && super::reuse::raw_loads(self)
+        {
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+        }
+        if passes & (LOADS | WIDE) != 0
+            && !self.blocks.is_empty()
+            && self.optimize_raw_loads_and_alignment(passes)
+        {
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
         }
         static CHANNELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let narrow = passes & (LOADS | DEAD) == (LOADS | DEAD)
@@ -2381,6 +2411,12 @@ impl Module {
                 });
                 if remat || schedule {
                     self.relieve_pressure(remat, schedule);
+                }
+                if self.sink_t253_shifts() > 0 {
+                    self.drop_dead();
+                }
+                if self.pass_w32_cbv_remat() {
+                    self.drop_dead();
                 }
             }
             // Last, so that no pass after it finds a value moved from
@@ -8557,7 +8593,7 @@ impl Module {
     /// [`DEAD`]: keeps the instructions with an effect, the branch
     /// conditions, and what they read, transitively; the rest leave their
     /// blocks. Blocks no branch reaches are emptied (they are not written).
-    fn drop_dead(&mut self) {
+    pub(crate) fn drop_dead(&mut self) {
         let effects = self.effects();
         self.drop_dead_insts(&effects);
         self.drop_unused_functions();
@@ -15612,10 +15648,19 @@ mod tests {
 
         let V::Inst(id) = sum else { unreachable!() };
         assert!(s.m.blocks[b].body.contains(&id));
-        assert!(matches!(
+        let is_plain_add = matches!(
             s.m.insts[id as usize].op,
             Op::Bin(Bin::Add, a, b) if a == product && b == bias
-        ));
+        );
+        let is_flm3_fmad = matches!(
+            &s.m.insts[id as usize].op,
+            Op::Call(f, args)
+                if s.m.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && args.len() == 4
+                    && s.m.int_value(args[0]) == Some(46)
+                    && args[3] == bias
+        );
+        assert!(is_plain_add || is_flm3_fmad);
     }
 
     #[test]

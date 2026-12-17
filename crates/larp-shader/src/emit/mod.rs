@@ -638,6 +638,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
     postfx::apply(&mut native);
+    tile_balance::apply(container, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
