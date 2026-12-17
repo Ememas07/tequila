@@ -108,6 +108,11 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{
+    RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, RT_OPAQUE_TEMPORAL_RESOLVE, latch_rr_shader_gate,
+    parse_rr_rt_blend, rr_rt_blend_excluded_hashes, rr_rt_blend_excluded_hashes_for, rr_rt_blend_for,
+    rr_shader_gate,
+};
 pub mod sites;
 pub(crate) mod const_fold;
 mod container;
@@ -2368,6 +2373,85 @@ pub fn w4_cliff() -> bool {
         && wave4_switch_value(std::env::var("LARP_E3_DEMAND_SINK").ok().as_deref()) != Some(false)
 }
 
+// --- Wave 5: the NVIDIA wave32 W4 experiments and the E3 load/view-id levers ----------------
+//
+// larp-more-better v0.6.3 (GPL-3.0-or-later) `w4_switch!` and its E3 switches. The W4 ones only
+// apply to native NVIDIA wave32 translations (Ada as well as Blackwell): opt-in `1`/`on`/
+// `true`, and a tune table entry's `byte_loop`/`early_counts` decides for its programs
+// (`by_hash::tune_table`, "absent fields inherit the W4 switches"), on such a host only.
+
+/// A W4 experiment as the tune table's field `pick` says for the current program, else as its
+/// switch `key` does ([`w4_requested`]); never off NVIDIA wave32.
+fn w4_tuned(
+    cell: &'static std::sync::OnceLock<bool>,
+    key: &str,
+    pick: fn(&by_hash::tune_table::ShaderTuneVec) -> Option<bool>,
+) -> bool {
+    w4_tuned_for(host_nvidia() && host_uses_wave32(), || by_hash::current_tune().and_then(|tv| pick(&tv)), || {
+        w4_requested(cell, key)
+    })
+}
+
+/// [`w4_tuned`] on a host that is (`nvidia_wave32`) or is not native NVIDIA wave32, with the
+/// tune table's field (`tune`) and the switch (`asked`).
+fn w4_tuned_for(nvidia_wave32: bool, tune: impl FnOnce() -> Option<bool>, asked: impl FnOnce() -> bool) -> bool {
+    nvidia_wave32 && tune().unwrap_or_else(asked)
+}
+
+/// `LARP_W4_BYTE_LOOP` (opt-in, NVIDIA wave32 only; the tune table's `byte_loop` for its
+/// programs): the byte loop's bounded latch in the bitcode loop passes. Its pass reads it once
+/// it is wired into this translator's pipeline (`bitcode/opt/bounded_loops.rs`).
+#[allow(dead_code)] // the bitcode pass is outside the emit/ files this switch is set in
+pub(crate) fn w4_byte_loop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_tuned(&ON, "LARP_W4_BYTE_LOOP", |tv| tv.byte_loop)
+}
+
+/// `LARP_W4_EARLY_COUNTS` (opt-in, NVIDIA wave32 only; the tune table's `early_counts` for its
+/// programs): mesh output counts set before the vertex and primitive loops.
+#[allow(dead_code)] // the bitcode pass is outside the emit/ files this switch is set in
+pub(crate) fn w4_early_counts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_tuned(&ON, "LARP_W4_EARLY_COUNTS", |tv| tv.early_counts)
+}
+
+/// `LARP_W4_TABLE_SPAN` (opt-in, NVIDIA wave32 only): consecutive dwords of a descriptor
+/// table's slot lists read as one vector load (`bitcode::load_vec`'s `join_table_words`), in
+/// `Shader::finish` before the clean-up, unless the tune table's `load_vec_span` is 0.
+pub(crate) fn w4_table_span() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w4_requested(&ON, "LARP_W4_TABLE_SPAN")
+}
+
+wave4_switch!(
+    /// `LARP_E3_LOAD_VEC_WIDE` (default off; opt-in): wide raw-load vectorisation (shifted and
+    /// clamped offsets, splits up to 4095 bytes).
+    e3_load_vec_wide_enabled, with_e3_load_vec_wide, E3_LOAD_VEC_WIDE_OVR, "LARP_E3_LOAD_VEC_WIDE", false
+);
+
+/// [`e3_load_vec_wide_enabled`] for this crate's passes. `bitcode::load_vec` holds v0.6.3's
+/// wide rules already, under its own register budget; this is the switch's reading for the
+/// pass that grows past them.
+#[allow(dead_code)] // no pass in the emit/ files this switch is set in reads it yet
+pub(crate) fn e3_load_vec_wide() -> bool {
+    e3_load_vec_wide_enabled()
+}
+
+wave4_switch!(
+    /// `LARP_E3_UNIFORM_VIEWID` (default off; opt-in): the uniform-register (`UR`) expansion of
+    /// host table loads and an exact `dx.viewIdState`.
+    e3_uniform_viewid_enabled, with_e3_uniform_viewid, E3_UNIFORM_VIEWID_OVR, "LARP_E3_UNIFORM_VIEWID", false
+);
+
+/// [`e3_uniform_viewid_enabled`] for this crate's passes. The exact view-id dependence table
+/// needs the bitcode dependence pass (`Module::exact_view_id_state` in v0.6.3), which this
+/// translator has not got: `Shader::finish` keeps declaring every output dependent on every
+/// input, which is always right.
+#[allow(dead_code)] // the dependence pass is not ported (`bitcode/`)
+pub(crate) fn e3_uniform_viewid() -> bool {
+    e3_uniform_viewid_enabled()
+}
+
 // --- NVIDIA uniform datapath (ULDC) -----------------------------------------------------------
 
 wave4_switch!(
@@ -2618,6 +2702,54 @@ mod wave4_tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn w4_experiments_apply_on_nvidia_wave32_alone_and_the_tune_table_decides_for_its_programs() {
+        let never = || -> bool { panic!("the switch is not asked off NVIDIA wave32 or with a tune entry") };
+        for (tune, asked) in [(None, false), (None, true), (Some(false), true), (Some(true), false)] {
+            assert!(!w4_tuned_for(false, || tune, || asked), "{tune:?} {asked}");
+        }
+        assert!(w4_tuned_for(true, || None, || true));
+        assert!(!w4_tuned_for(true, || None, || false));
+        assert!(w4_tuned_for(true, || Some(true), never));
+        assert!(!w4_tuned_for(true, || Some(false), never));
+        if !(host_nvidia() && host_uses_wave32()) {
+            assert!(!w4_byte_loop() && !w4_early_counts() && !w4_table_span());
+        }
+    }
+
+    #[test]
+    fn e3_load_vec_wide_and_uniform_viewid_are_opt_in_and_override_per_thread() {
+        std::thread::spawn(|| {
+            let before = [e3_load_vec_wide(), e3_uniform_viewid()];
+            with_e3_load_vec_wide(true, || {
+                assert!(e3_load_vec_wide());
+                with_e3_uniform_viewid(true, || assert!(e3_uniform_viewid()));
+                with_e3_uniform_viewid(false, || assert!(!e3_uniform_viewid()));
+            });
+            with_e3_load_vec_wide(false, || assert!(!e3_load_vec_wide()));
+            assert_eq!(before, [e3_load_vec_wide(), e3_uniform_viewid()]);
+            if std::env::var_os("LARP_E3_LOAD_VEC_WIDE").is_none() {
+                assert!(!before[0], "default off");
+            }
+            if std::env::var_os("LARP_E3_UNIFORM_VIEWID").is_none() {
+                assert!(!before[1], "default off");
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn rr_rt_blend_is_exported_for_the_host() {
+        assert_eq!(parse_rr_rt_blend(Some("raw")), Some(0.0));
+        assert_eq!(rr_rt_blend_for(Some(0.5), false), None);
+        assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
+        assert_eq!(RT_OPAQUE_TEMPORAL_RESOLVE, 0x7188_3e40_620a_567a);
+        // unlatched here: no translation takes the blend
+        assert!(!rr_shader_gate() || rr_rt_blend_excluded_hashes().len() <= 1);
+        let _ = (RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, latch_rr_shader_gate as fn(bool) -> bool);
     }
 
     #[test]

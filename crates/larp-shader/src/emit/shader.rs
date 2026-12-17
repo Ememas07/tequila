@@ -1053,6 +1053,19 @@ impl Shader {
         }
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            // `LARP_W4_TABLE_SPAN` (NVIDIA wave32, opt-in; larp-more-better v0.6.3,
+            // GPL-3.0-or-later): a descriptor table's consecutive slot-list dwords as one load,
+            // found on the lowered code before the clean-up's CSE hides the guest addresses.
+            // Not for lane pairs (two console lanes a thread: the words are per console lane),
+            // nor where the tune table keeps the program's loads apart (`load_vec_span: 0`).
+            // A rewrite that leaves the module malformed is rolled back.
+            if passes & super::bitcode::opt::LOADS != 0
+                && super::w4_table_span()
+                && !super::lower::in_lane_pairs()
+                && super::by_hash::current_tune().and_then(|tv| tv.load_vec_span) != Some(0)
+            {
+                self.m.checked_rewrite(|m| m.join_table_words() != 0);
+            }
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()
@@ -1070,7 +1083,11 @@ impl Shader {
                     self.lds_dwords = new_lds;
                 }
             }
+            // The tune table's `mesh_fold: Off` keeps the program's mesh group as it is
+            // (larp-more-better v0.6.3, GPL-3.0-or-later); its other modes take the fold.
             if self.mesh.is_some()
+                && super::by_hash::current_tune().and_then(|tv| tv.mesh_fold)
+                    != Some(super::by_hash::tune_table::MeshFoldMode::Off)
                 && self.try_fold_mesh_wave32(passes)
                 && passes & super::bitcode::opt::DEAD != 0
             {
