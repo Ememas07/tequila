@@ -2484,7 +2484,7 @@ pub(crate) struct Writing(usize, usize);
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        write_told(self.0, self.1);
+        write_told(self.0, self.1, false);
     }
 }
 
@@ -2509,10 +2509,14 @@ fn write_begins(at: usize, len: usize) {
 /// are told. Each reads title memory when it acts, so told before the bytes
 /// are in, one that acts meanwhile takes them half written and nothing
 /// tells it again.
-fn write_told(at: usize, len: usize) {
+///
+/// `background`: the write is complete and no notification of it is still
+/// to come, so the texture threads may detile its textures ahead of the
+/// drain (`crate::texevents::ours_read_by`).
+fn write_told(at: usize, len: usize, background: bool) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
-    crate::texevents::ours(at, len);
+    crate::texevents::ours_read_by(at, len, background);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -2565,7 +2569,18 @@ pub fn kernel_write_begins(at: usize, len: usize) {
 /// After [`kernel_write_begins`]: the runtime's write into title memory
 /// `[at, at + len)` is done, whole or in part.
 pub fn kernel_wrote(at: usize, len: usize) {
-    write_told(at, len);
+    write_told(at, len, false);
+}
+
+/// Like [`kernel_wrote`], for a completed DirectStorage fill (including a
+/// partial write on failure; `crate::texevents::storage_wrote`). Other
+/// notifications, an overlapped `ReadFile`'s, may arrive before their write
+/// completes and stay with the drain; this one comes after the bytes are
+/// in, so with `LARP_TEXEVENTS_OURS_ASYNC` (default on) the texture threads
+/// detile them in the background instead of the submitting thread at the
+/// next drain (after larp-more-better v0.6.3, GPL-3.0-or-later).
+pub(crate) fn storage_wrote(at: usize, len: usize) {
+    write_told(at, len, crate::texevents::ours_async());
 }
 
 // Reads of title memory in place and changes of its mapping keep apart

@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
 };
 
+mod destinations;
 mod inflate_cache;
 mod prefetch;
 mod stats;
@@ -139,8 +140,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
+    // Goes through `files`, so paths on our virtual drives work too, with
+    // the flags as given: the workers read these handles at random, so they
+    // are not the title's opens to buffer (`files::opens`).
+    let handle = super::files::open_w_as_given(
         path,
         GENERIC_READ,
         FILE_SHARE_READ,
@@ -598,6 +601,9 @@ impl Destinations {
         }
     }
 
+    // Only the lanes popped (their reads are indexed apart now); kept for the
+    // grouping tests.
+    #[cfg(test)]
     fn pop_front(&mut self) {
         // Removed prefixes may widen the bounds until this group drains.
         let first = self.groups.front_mut().unwrap();
@@ -694,6 +700,9 @@ struct Lanes {
     stream_yield: bool,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
+    /// The address destinations of every lane's submitted reads, waiting
+    /// and running, for the pager's O(log N) probe ([`in_flight`]).
+    submitted: destinations::Destinations,
 }
 
 /// A queue's requests in the scheduler.
@@ -706,14 +715,10 @@ struct Lane {
     bypasses: usize,
     /// Enqueued, not yet submitted.
     unsubmitted: Arc<Pending>,
-    /// Conservative half-open envelope of submitted address reads. Moving
-    /// a read into running leaves it unchanged. Reset when the lane drains.
-    bounds: Option<(usize, usize)>,
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Submission, Option<Destination>)>,
-    destinations: Destinations,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -866,6 +871,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 last_waiting: 0,
                 stream_yield: false,
                 finished_waiters: 0,
+                submitted: destinations::Destinations::default(),
             }),
             work: Condvar::new(),
             burst_work: Condvar::new(),
@@ -1221,7 +1227,6 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
         let (seq, request, submitted, into) = lane.reads.pop_front()?;
-        lane.destinations.pop_front();
         if lane.bypasses >= MAX_HOL_BYPASS {
             stats::capped_start();
         }
@@ -1258,9 +1263,11 @@ impl Lanes {
         }
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            lane.running.remove(&job.seq);
-            if lane.reads.is_empty() && lane.running.is_empty() {
-                lane.bounds = None;
+            if let Some(dest) = lane.running.remove(&job.seq) {
+                self.submitted.remove(dest);
+            }
+            if result.is_ok() {
+                post_warmup::read_done(u64::from(job.request.destination_size.max(job.request.source_size)));
             }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
@@ -1304,14 +1311,7 @@ impl Lanes {
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => {
-                    let destination = request.address_destination();
-                    lane.destinations.push(destination);
-                    if let Some((at, len)) = destination {
-                        let end = at.saturating_add(len.max(1));
-                        let (lo, hi) = lane.bounds.get_or_insert((at, end));
-                        *lo = (*lo).min(at);
-                        *hi = (*hi).max(end);
-                    }
+                    self.submitted.add(request.address_destination());
                     lane.reads.push_back((seq, request, submitted, into));
                 }
                 Command::Status(mut status) => {
@@ -1371,9 +1371,7 @@ impl Lane {
                 }),
                 unsubmitted_len: AtomicUsize::new(0),
             }),
-            bounds: None,
             reads: VecDeque::new(),
-            destinations: Destinations::default(),
             statuses: VecDeque::new(),
             running: BTreeMap::new(),
             failures: BTreeMap::new(),
@@ -1404,6 +1402,70 @@ impl Lane {
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
             stats::status_written(status.submitted);
+        }
+    }
+}
+
+/// The one-shot post-warmup memory reclamation (`larp_core::ram_hooks`,
+/// after larp-more-better v0.6.3, GPL-3.0-or-later): once the first world
+/// load has streamed [`post_warmup::LOADED_BYTES`] and the storage queues have
+/// then been quiet for [`post_warmup::QUIET`], the hooks the binary registered
+/// (mimalloc's `mi_collect(true)`) run once, on a low-priority thread of
+/// their own, purging the warmup's fragmentation for the rest of the session.
+mod post_warmup {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    /// Bytes read before the load counts as a world's (the menus read far less).
+    pub(super) const LOADED_BYTES: u64 = 2 << 30;
+    /// Quiet after the load before the hooks run.
+    pub(super) const QUIET: Duration = Duration::from_secs(5);
+
+    static READ: AtomicU64 = AtomicU64::new(0);
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static ARMED: AtomicBool = AtomicBool::new(false);
+
+    fn now_ms() -> u64 {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    /// Whether the hooks are due: a world's worth read, then quiet.
+    pub(super) fn due(read: u64, quiet: Duration) -> bool {
+        read >= LOADED_BYTES && quiet >= QUIET
+    }
+
+    /// A read of `bytes` finished (under the scheduler's lock: atomics only).
+    pub(super) fn read_done(bytes: u64) {
+        if ARMED.load(Relaxed) && larp_core::ram_hooks::post_warmup_ran() {
+            return;
+        }
+        LAST_MS.store(now_ms(), Relaxed);
+        let read = READ.fetch_add(bytes, Relaxed).saturating_add(bytes);
+        if read < LOADED_BYTES || ARMED.swap(true, Relaxed) {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("larp-post-warmup".into()).spawn(|| {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
+            // SAFETY: a priority hint for this thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let quiet = Duration::from_millis(now_ms().saturating_sub(LAST_MS.load(Relaxed)));
+                if due(READ.load(Relaxed), quiet) {
+                    break;
+                }
+            }
+            if larp_core::ram_hooks::run_post_warmup_once() {
+                tracing::info!(
+                    read_mb = READ.load(Relaxed) >> 20,
+                    "dstorage: the world load is done; post-warmup memory hooks ran"
+                );
+            }
+        });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "dstorage: no thread for the post-warmup hooks");
         }
     }
 }
@@ -1464,14 +1526,18 @@ impl Scheduler {
             }
         }
         let had_reads = !lane.reads.is_empty();
+        let mut unrun = Vec::with_capacity(lane.reads.len());
         for (_, r, _, into) in lane.reads.drain(..) {
+            unrun.push(r.address_destination());
             dropped_requests.push(r);
             if let Some(into) = into {
                 dropped.push(into);
             }
         }
-        lane.destinations.clear();
         lane.statuses.clear(); // releases their arrays
+        for dest in unrun {
+            lanes.submitted.remove(dest);
+        }
         if had_reads {
             lanes.publish_pressure();
             // A removed front may have been holding back other lanes. Wake
@@ -1635,23 +1701,25 @@ fn fast_empty_probe(enabled: bool, active: &AtomicUsize) -> bool {
     enabled && active.load(Ordering::Acquire) == 0
 }
 
+/// Submitted reads (waiting or running) answer from the scheduler's
+/// [`destinations::Destinations`] index in O(log N) (after larp-more-better
+/// v0.6.3, GPL-3.0-or-later); reads not yet submitted from each lane's own
+/// grouped batch, under that batch's lock.
 fn in_flight(lanes: &Lanes, at: usize, len: usize) -> bool {
+    if lanes.submitted.meets(at, len) {
+        return true;
+    }
     let end = at.saturating_add(len.max(1));
     let meets = |d: Option<(usize, usize)>| d.is_some_and(|(a, n)| a < end && at < a.saturating_add(n.max(1)));
     lanes.lanes.values().any(|l| {
-        let pending = l.unsubmitted.unsubmitted_len.load(Ordering::Acquire) != 0 && {
+        l.unsubmitted.unsubmitted_len.load(Ordering::Acquire) != 0 && {
             let batch = l.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
             batch.destinations.any(batch.commands.len(), at, end, |range| {
                 batch.commands[range]
                     .iter()
                     .any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
             })
-        };
-        pending
-            || (l.bounds.is_some_and(|(lo, hi)| lo < end && at < hi)
-                && (l.destinations.any(l.reads.len(), at, end, |range| {
-                    l.reads.range(range).any(|r| meets(r.1.address_destination()))
-                }) || l.running.values().any(|&d| meets(d))))
+        }
     })
 }
 
@@ -2347,7 +2415,9 @@ fn into_destination(
     // the file and decodes, and told before it a submission or a texture
     // drain that began meanwhile took the destination half written, with
     // nothing to tell it again. (After a failure too: part may be written.)
-    larp_gpu::kernel_wrote(request.destination as usize, len);
+    // Complete, so its textures may be detiled off the submitting thread
+    // (`LARP_TEXEVENTS_OURS_ASYNC`).
+    larp_gpu::texevents::storage_wrote(request.destination as usize, len);
     #[cfg(test)]
     inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
     done.map(drop)
@@ -2387,6 +2457,16 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod queue_tests {
+    #[test]
+    fn post_warmup_waits_for_a_world_load_and_then_quiet() {
+        use super::post_warmup::{LOADED_BYTES, QUIET, due};
+        assert!(!due(0, QUIET * 10), "no load yet");
+        assert!(!due(LOADED_BYTES - 1, QUIET), "menus read less than a world");
+        assert!(!due(LOADED_BYTES, QUIET - Duration::from_millis(1)), "still streaming");
+        assert!(due(LOADED_BYTES, QUIET));
+        assert!(due(u64::MAX, Duration::MAX));
+    }
+
     use super::*;
 
     #[test]
@@ -2483,6 +2563,7 @@ mod queue_tests {
             last_waiting: 0,
             stream_yield: false,
             finished_waiters: 0,
+            submitted: destinations::Destinations::default(),
         }
     }
 
@@ -2840,13 +2921,21 @@ mod queue_tests {
                 let batch = lane.unsubmitted.lock().unwrap();
                 assert_eq!(lane.unsubmitted.unsubmitted_len.load(Ordering::Acquire), batch.commands.len());
                 assert_eq!(batch.destinations.len, batch.commands.len());
-                assert_eq!(lane.destinations.len, lane.reads.len());
                 batch.commands.iter().any(|c| matches!(c, Command::Read(r, _) if meets(r.address_destination())))
                     || lane.reads.iter().any(|r| meets(r.1.address_destination()))
                     || lane.running.values().any(|&d| meets(d))
             });
             assert_eq!(in_flight(lanes, at, len), expected, "at={at} len={len}");
         }
+        let indexed = lanes
+            .lanes
+            .values()
+            .map(|l| {
+                l.reads.iter().filter(|r| r.1.address_destination().is_some()).count()
+                    + l.running.values().filter(|d| d.is_some()).count()
+            })
+            .sum::<usize>();
+        assert_eq!(lanes.submitted.len(), indexed, "the index holds exactly the submitted address reads");
     }
 
     #[test]
@@ -2978,7 +3067,7 @@ mod queue_tests {
         assert_eq!(lanes.submit(1), 3);
         assert_eq!(lanes.submit(1), 0);
         assert_eq!(lanes.last_waiting, 3);
-        assert_eq!(lanes.lanes[&1].bounds, Some((0x1000, 0x3020)));
+        assert_eq!(lanes.submitted.len(), 2, "page destinations are not indexed");
         // A pager probe must not take this mutex for an empty batch.
         let _batch = pending.lock().unwrap();
         assert_eq!(pending.unsubmitted_len.load(Ordering::Acquire), 0);
@@ -2993,7 +3082,7 @@ mod queue_tests {
             let job = lanes.start().unwrap();
             lanes.finish(&job, Ok(()));
         }
-        assert_eq!(lanes.lanes[&1].bounds, None);
+        assert_eq!(lanes.submitted.len(), 0);
         assert_eq!(lanes.last_waiting, 0);
         lanes.stream_yield = true;
         assert_eq!(lanes.publish_pressure(), (0, true));

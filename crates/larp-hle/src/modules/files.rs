@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -260,7 +262,27 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+// The title's opens take their flags from `opens::flags_for`
+// (`LARP_FILES_BUFFERED`): read-only opens lose `FILE_FLAG_NO_BUFFERING` and
+// gain `FILE_FLAG_SEQUENTIAL_SCAN`, so they hit the system's file cache.
+
 pub extern "system" fn CreateFileW(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    open_w_as_given(path, access, share, security, disposition, given, template)
+}
+
+/// `CreateFileW` with the flags as given, never rewritten: for our own
+/// opens (DirectStorage's), whose handles its workers read at random.
+pub(crate) fn open_w_as_given(
     path: *const u16,
     access: u32,
     share: u32,
@@ -290,6 +312,9 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let given = opens::flags_for(access, flags, opens::buffered());
+    opens::note(access, flags, given);
+    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -325,6 +350,8 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    let own = create_file2_params(access, params, opens::buffered());
+    let params = own.as_ref().map_or(params, |copy| std::ptr::from_ref(copy).cast());
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -332,6 +359,32 @@ pub extern "system" fn CreateFile2(
         disposition,
         params,
     )
+}
+
+/// A copy of `CreateFile2`'s params with the flags [`opens::flags_for`]
+/// gives, if they differ (the title's own params are left as they were).
+/// The flags are the params' `dwFileFlags`; only params of the size we know
+/// are copied (a copy of others would lose or invent bytes).
+fn create_file2_params(
+    access: u32,
+    params: *const c_void,
+    buffered: bool,
+) -> Option<windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS> {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
+    // SAFETY: the title's params begin with their size.
+    if params.is_null() || unsafe { params.cast::<u32>().read_unaligned() } as usize != SIZE {
+        return None;
+    }
+    // SAFETY: the title's params, a struct of this layout and size.
+    let mut copy = unsafe { params.cast::<CREATEFILE2_EXTENDED_PARAMETERS>().read_unaligned() };
+    let flags = copy.dwFileFlags;
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    (given != flags).then(|| {
+        copy.dwFileFlags = given;
+        copy
+    })
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -852,5 +905,30 @@ mod drive_tests {
         let mut drives = DRIVES.write().unwrap();
         drives.retain(|(l, _)| *l != u16::from(b'Q'));
         MOUNTED_MASK.fetch_and(!(1 << (b'Q' - b'A')), Ordering::Release);
+    }
+
+    #[test]
+    fn create_file2_copies_only_known_params_whose_flags_change() {
+        use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        // SAFETY: plain data: integers and null pointers, all-zero is valid.
+        let zero: CREATEFILE2_EXTENDED_PARAMETERS = unsafe { std::mem::zeroed() };
+        let title = CREATEFILE2_EXTENDED_PARAMETERS {
+            dwSize: size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
+            dwFileAttributes: 0x80,
+            dwFileFlags: opens::NO_BUFFERING,
+            ..zero
+        };
+        let at = std::ptr::from_ref(&title).cast::<c_void>();
+        let copy = create_file2_params(GENERIC_READ, at, true).unwrap();
+        assert_eq!(copy.dwFileFlags, opens::SEQUENTIAL_SCAN);
+        assert_eq!(copy.dwFileAttributes, 0x80);
+        assert_eq!(title.dwFileFlags, opens::NO_BUFFERING, "the title's params are left alone");
+        assert!(create_file2_params(GENERIC_READ, at, false).is_none());
+        assert!(create_file2_params(GENERIC_READ | GENERIC_WRITE, at, true).is_none());
+        assert!(create_file2_params(GENERIC_READ, std::ptr::null(), true).is_none());
+        let short = CREATEFILE2_EXTENDED_PARAMETERS { dwSize: 8, ..title };
+        assert!(create_file2_params(GENERIC_READ, std::ptr::from_ref(&short).cast(), true).is_none());
     }
 }

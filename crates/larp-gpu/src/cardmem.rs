@@ -522,6 +522,167 @@ fn step_recovery(r: &mut Recovery, card: Option<Figures>) -> bool {
     r.active()
 }
 
+// ---------------------------------------------------------------------------
+// The WDDM spill guard (after larp-more-better v0.6.3, GPL-3.0-or-later).
+//
+// Past the system's own budget WDDM moves the process's allocations to the
+// PC's memory. Where that lasts ([`SPILL_SUSTAINED_LOOKS`] frames in a row)
+// the layer gives back what it holds only as caches, once, on a thread of its
+// own (`larp-spill-trim`, [`trim_spill_now`]) so no frame or submission waits
+// for the heap releases, and then waits [`SPILL_TRIM_COOLDOWN_LOOKS`] frames
+// before another. It works beside the Wave 5L recovery above, which keeps
+// every pool's trims tight until the use is back under the floor: the guard
+// is the prompt one-shot, the recovery the hysteresis. Never touches memory
+// the title asked for (streamed textures, its own heaps).
+
+/// The guard applies from 7 through 17 GiB of dedicated memory (smaller
+/// cards are handled by their tight budgets; larger never get there).
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+/// Consecutive looks past the system's budget before the guard acts.
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+/// Looks between trims while the spill lasts.
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+/// Empty small-buffer heaps the trim leaves (as the shadow sweep does).
+const SPILL_CARD_POOL_KEEP_EMPTY: usize = 2;
+
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+/// What one look tells the guard to do.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    /// Say it (once a run).
+    warn: bool,
+    /// Trim now.
+    trim: bool,
+    /// Consecutive looks past the budget.
+    sustained: u32,
+}
+
+#[derive(Debug, Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Trims the guard started since the start, for the summary.
+static SPILL_TRIMS: AtomicU64 = AtomicU64::new(0);
+
+/// One frame's look for the guard (from [`pressure_tick`]).
+fn check_wddm_spill_guard(card: Option<Figures>) {
+    let Some(figures) = card else { return };
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            pc_shared_mb = SHARED_USED.load(Relaxed) >> 20,
+            "card memory: past the system's budget for {} frames, WDDM moves allocations to the PC's memory; \
+             trimming the layer's caches off-thread (consider lowering RT/GI/streaming settings)",
+            action.sustained
+        );
+    }
+    if action.trim && trim_spill_now() == SpillTrim::Started {
+        SPILL_TRIMS.fetch_add(1, Relaxed);
+    }
+}
+
+/// Gives back what the layer holds only as caches: empty small-buffer heaps
+/// past a couple, cold empty card heaps (the pressure sweep's, aimed by the
+/// recovery), idle read buffers and idle detile scratch arenas. Never the
+/// title's memory (required or asked-for classes).
+fn trim_spill_caches() {
+    crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
+    crate::heaps::trim_idle_card_spare();
+    crate::mips::trim_idle_read_pool();
+    crate::detile_gpu::trim_idle();
+}
+
+struct SpillTrimRunning;
+
+impl Drop for SpillTrimRunning {
+    fn drop(&mut self) {
+        SPILL_TRIM_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What [`trim_spill_now`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpillTrim {
+    Started,
+    StillRunning,
+    NoThread,
+}
+
+/// Starts the spill trim on its own thread (`larp-spill-trim`), unless one
+/// is still running. Never waits for it.
+pub(crate) fn trim_spill_now() -> SpillTrim {
+    trim_spill_with(trim_spill_caches)
+}
+
+fn trim_spill_with(trim: fn()) -> SpillTrim {
+    if SPILL_TRIM_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return SpillTrim::StillRunning;
+    }
+    let running = SpillTrimRunning;
+    let spawned = std::thread::Builder::new().name("larp-spill-trim".into()).spawn(move || {
+        let _running = running;
+        let started = Instant::now();
+        trim();
+        tracing::info!("card memory: the spill trim took {} ms", started.elapsed().as_millis());
+    });
+    match spawned {
+        Ok(_) => SpillTrim::Started,
+        Err(e) => {
+            // The closure (and its guard) was dropped with the error.
+            tracing::warn!(error = %e, "card memory: no thread for the spill trim");
+            SpillTrim::NoThread
+        }
+    }
+}
+
 /// The target the elastic pool budget steps against (`crate::pager`
 /// `elastic_tick`): the card's, or the recovery floor while recovering, so
 /// the pool's budget shrinks back to its use instead of holding what the
@@ -604,6 +765,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // and before the elastic tick so the frame that first crosses the
     // budget already aims the pool lower.
     let recovering = step_recovery(recovery, card);
+    check_wddm_spill_guard(card);
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
@@ -731,6 +893,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         level,
         spill_recovering = recovering(),
         spill_recoveries = RECOVERIES.load(Relaxed),
+        spill_trims = SPILL_TRIMS.load(Relaxed),
         pc_shared_mb = mb(SHARED_USED.load(Relaxed)),
         no_pool_mb = mb(no_pool),
         cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
@@ -1212,6 +1375,65 @@ mod tests {
 
     fn spill_card(used: u64) -> Option<Figures> {
         Some(Figures { budget: SPILL_BUDGET, system: SPILL_BUDGET, used })
+    }
+
+    #[test]
+    fn the_spill_guard_trims_once_a_spill_lasts_then_cools_down() {
+        let card = 16 * GIB;
+        let over = Figures { budget: 15 * GIB, system: 15 * GIB, used: 15 * GIB + 1 };
+        let under = Figures { used: 14 * GIB, ..over };
+        let mut g = WddmSpillGuard::new();
+        // Not eligible: 6 GB or 24 GB cards are left to the budget and never spill here.
+        for dedicated in [6 * GIB, 24 * GIB] {
+            for _ in 0..100 {
+                assert_eq!(g.observe(dedicated, over), WddmSpillAction::default());
+            }
+        }
+        // A brief spike does nothing.
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!g.observe(card, over).trim);
+        }
+        assert_eq!(g.observe(card, under).sustained, 0);
+        for _ in 1..SPILL_SUSTAINED_LOOKS {
+            assert!(!g.observe(card, over).trim);
+        }
+        let first = g.observe(card, over);
+        assert_eq!(first, WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS });
+        // Cooling down: no trim for the cooldown, and the warning is said once.
+        for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
+            let a = g.observe(card, over);
+            assert!(!a.trim && !a.warn);
+        }
+        assert!(g.observe(card, over).trim, "the spill lasts: trim again after the cooldown");
+        // A zero system budget is no signal.
+        let mut g = WddmSpillGuard::new();
+        for _ in 0..100 {
+            assert!(!g.observe(card, Figures { budget: 0, system: 0, used: u64::MAX }).trim);
+        }
+    }
+
+    #[test]
+    fn the_spill_trim_runs_off_thread_one_at_a_time() {
+        static GATE: Mutex<()> = Mutex::new(());
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        fn slow() {
+            let _held = GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            RAN.fetch_add(1, Relaxed);
+        }
+        let held = GATE.lock().unwrap();
+        assert_eq!(trim_spill_with(slow), SpillTrim::Started);
+        assert_eq!(trim_spill_with(slow), SpillTrim::StillRunning, "never two trims at once");
+        drop(held);
+        let t0 = Instant::now();
+        while SPILL_TRIM_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+            assert!(t0.elapsed() < Duration::from_secs(10));
+            std::thread::yield_now();
+        }
+        assert_eq!(RAN.load(Relaxed), 1);
+        assert_eq!(trim_spill_with(|| {}), SpillTrim::Started);
+        while SPILL_TRIM_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::yield_now();
+        }
     }
 
     #[test]

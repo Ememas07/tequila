@@ -86,7 +86,7 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -676,6 +676,164 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
     Some(categories)
 }
 
+// ---------------------------------------------------------------------------
+// The 12 GiB stream-pool unlock (`LARP_STREAM_POOL_12G`, after
+// larp-more-better v0.6.3, GPL-3.0-or-later).
+//
+// The title sizes its pool for Series X (6.09 GiB) and on a card with room
+// for more re-streams the same mips on every return drive of a long night
+// session. On an adapter with at least [`STREAM_POOL_MIN_VRAM`] of dedicated
+// memory the pool's budget rises to `min(12 GiB, 60% of the card, 75% of
+// the arena)` and its categories by the same ratio.
+//
+// The title's mip job (`0x20CF700(free_bytes)`) stores
+// `(free_bytes >> 16) as i32` free 64 KiB pages into a signed 16-bit field
+// downstream; past 0x7FFF pages (2 GiB free) that wraps negative and the
+// job stops streaming. So the unlock is interlocked: it only applies when
+// the front end has installed the detour that clamps that argument
+// ([`set_mip_clamp_installed`], [`clamp_mip_job_free_bytes`]). Without it
+// the title's budget stays exactly as the title set it.
+
+/// Largest free page count `0x20CF700` may store (`i16::MAX`).
+pub const MIP_JOB_FREE_PAGES_MAX: i32 = 0x7FFF;
+/// Default unlocked pool budget.
+const STREAM_POOL_12G_DEFAULT: u64 = 12 << 30;
+/// An explicit `--stream-budget` above the title's pool may ask up to this.
+const STREAM_POOL_UNLOCK_MAX: u64 = 16 << 30;
+/// Least dedicated memory for the unlock (nominal 16 GB cards report ~15.6 GiB).
+const STREAM_POOL_MIN_VRAM: u64 = 14 << 30;
+
+static MIP_CLAMP_INSTALLED: AtomicBool = AtomicBool::new(false);
+static STREAM_POOL_UNLOCK_APPLIED: AtomicBool = AtomicBool::new(false);
+
+fn parse_stream_pool_12g(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_STREAM_POOL_12G` (default on; `0`/`off` turns it off): whether the
+/// pool may rise past the title's on a card with room. Read once.
+pub fn stream_pool_12g_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_stream_pool_12g(std::env::var("LARP_STREAM_POOL_12G").ok().as_deref()))
+}
+
+/// The front end says whether its `0x20CF700` free-page clamp detour is
+/// installed (and its entry bytes matched). Call before the title runs; the
+/// unlock reads it once, in the pager's init.
+pub fn set_mip_clamp_installed(installed: bool) {
+    MIP_CLAMP_INSTALLED.store(installed, Ordering::Release);
+}
+
+/// Whether the `0x20CF700` clamp detour is installed.
+pub fn mip_clamp_installed() -> bool {
+    MIP_CLAMP_INSTALLED.load(Ordering::Acquire)
+}
+
+/// Whether the pool's budget was actually raised past the title's: the
+/// detour clamps only then, and passes the title's argument through as given
+/// otherwise.
+#[inline]
+pub fn stream_pool_unlock_applied() -> bool {
+    STREAM_POOL_UNLOCK_APPLIED.load(Ordering::Acquire)
+}
+
+/// `free_bytes` for `0x20CF700` such that its `free_bytes >> 16` is at most
+/// [`MIP_JOB_FREE_PAGES_MAX`]; zero and negative values pass through.
+#[inline]
+pub fn clamp_mip_job_free_bytes(free_bytes: i64) -> u64 {
+    if free_bytes <= 0 {
+        free_bytes as u64
+    } else {
+        ((free_bytes as u64 >> 16).min(MIP_JOB_FREE_PAGES_MAX as u64)) << 16
+    }
+}
+
+/// The unlocked pool budget for the title's `own`, an explicit `asked`
+/// (0: none), the arena's `reserved` bytes and the card's `physical`
+/// dedicated memory; `None` when nothing rises. `clamp` is whether the
+/// `0x20CF700` detour is installed: without it nothing ever rises.
+fn resolve_unlocked_stream_budget(asked: u64, own: u64, reserved: u64, physical: u64, clamp: bool) -> Option<u64> {
+    if !clamp || own == 0 || physical < STREAM_POOL_MIN_VRAM {
+        return None;
+    }
+    let mut target = if asked > own {
+        asked.min(STREAM_POOL_UNLOCK_MAX).min(physical * 3 / 4)
+    } else if asked != 0 {
+        return None;
+    } else {
+        STREAM_POOL_12G_DEFAULT.min(physical * 3 / 5)
+    };
+    if reserved > 0 {
+        target = target.min(reserved * 3 / 4);
+    }
+    target &= !0xFFFF;
+    (target > own).then_some(target)
+}
+
+/// The title's pool budget before an unlock (the elastic budget's floor under
+/// card pressure); 0 when none applied.
+static UNLOCK_FROM: AtomicU64 = AtomicU64::new(0);
+
+/// Raises the pool's budget and its categories by [`resolve_unlocked_stream_budget`]
+/// (in the pager's init, before any hand-out). True if it did.
+fn unlock_stream_pool(reserved: u64) -> bool {
+    if !stream_pool_12g_enabled() {
+        return false;
+    }
+    let asked = ASKED.load(Relaxed) & !0xFFFF;
+    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if physical < STREAM_POOL_MIN_VRAM {
+        return false;
+    }
+    // The kernel driver fails GPU mappings past ~3 GB of streaming there (`auto_category_target`).
+    if crate::host::on_wine() && larp_shader::emit::host_nvidia() {
+        return false;
+    }
+    let t = title();
+    // SAFETY: init is paused in the pager's open; the title's pool budget is live.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    let clamp = mip_clamp_installed();
+    if !clamp && (asked == 0 || asked > own) {
+        tracing::info!(
+            title_mb = own >> 20,
+            "streamed memory: LARP_STREAM_POOL_12G keeps the title's pool budget: the 0x20CF700 0x7FFF free-page \
+             clamp is not installed"
+        );
+        return false;
+    }
+    let Some(target) = resolve_unlocked_stream_budget(asked, own, reserved, physical, clamp) else {
+        return false;
+    };
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    if t.categories != 0 {
+        for (i, c) in categories.iter_mut().enumerate() {
+            let at = (t.categories + i * 8) as *mut u64;
+            // SAFETY: the title's ten category budgets in its mapped image, during the pager's init.
+            unsafe {
+                c[0] = at.read_volatile();
+                c[1] = ((u128::from(c[0]) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF;
+                at.write_volatile(c[1]);
+            }
+        }
+    }
+    // SAFETY: the title's pool budget in its mapped image, during the pager's init.
+    unsafe { (t.budget as *mut u64).write_volatile(target) };
+    UNLOCK_FROM.store(own, Relaxed);
+    STREAM_POOL_UNLOCK_APPLIED.store(true, Ordering::Release);
+    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    tracing::info!(
+        "streamed memory: pool budget unlocked from {} MB to {} MB (LARP_STREAM_POOL_12G, card {} MB, arena {} MB, \
+         0x20CF700 0x7FFF clamp active), category budgets from [{}] MB to [{}] MB",
+        own >> 20,
+        target >> 20,
+        physical >> 20,
+        reserved >> 20,
+        mb(0),
+        mb(1)
+    );
+    true
+}
+
 /// Whole 64 KiB pages for a non-empty arena reservation that fits `u32` page indices.
 fn arena_pages(len: usize) -> Option<u32> {
     let pages = u32::try_from(len / PAGE).ok()?;
@@ -717,7 +875,9 @@ pub fn open(base: usize, len: usize) {
         ARENA.publish(base, len);
     }
     drop(lifecycle);
-    lower_categories();
+    if !unlock_stream_pool(pages as u64 * PAGE as u64) {
+        lower_categories();
+    }
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1587,12 +1747,39 @@ enum RefusalBackoff {
     Sleep(Duration),
 }
 
+/// Past [`REFUSAL_YIELD_THRESHOLD`] a sustained refusal keeps yielding the
+/// core by default: `Sleep(1ms)` rounds up to the OS timer tick on Windows
+/// (1-15.6 ms) and stalled streaming workers for whole frames during long
+/// night drives (after larp-more-better v0.6.3, GPL-3.0-or-later).
+/// `LARP_REFUSAL_PARK=1` opts back into the 1 ms park.
 fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    refusal_backoff_with(streak, refusal_park())
+}
+
+fn refusal_backoff_with(streak: u32, park: bool) -> RefusalBackoff {
     match streak {
         ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
         ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
-        _ => RefusalBackoff::Sleep(Duration::from_millis(1)),
+        _ if park => RefusalBackoff::Sleep(Duration::from_millis(1)),
+        _ => RefusalBackoff::Yield,
     }
+}
+
+fn parse_refusal_park(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_REFUSAL_PARK=1`: park 1 ms past the refusal streak instead of
+/// yielding. Read once.
+fn refusal_park() -> bool {
+    static PARK: OnceLock<bool> = OnceLock::new();
+    *PARK.get_or_init(|| {
+        let park = parse_refusal_park(std::env::var("LARP_REFUSAL_PARK").ok().as_deref());
+        if park {
+            tracing::info!("streamed memory: sustained refusals park 1 ms (LARP_REFUSAL_PARK=1)");
+        }
+        park
+    })
 }
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
@@ -2144,6 +2331,21 @@ fn elastic_arm(arena: u64) {
     let own = unsafe { (title().budget as *const u64).read_volatile() };
     ELASTIC_BASE.store(own, Relaxed);
     ELASTIC_MOST.store(own.max(arena), Relaxed);
+    // With the pool unlocked (`LARP_STREAM_POOL_12G`) calm frames decay to
+    // the unlocked budget, while a card over its target (and after a spill,
+    // over the Wave 5L recovery floor) steps back toward the title's own.
+    let from = UNLOCK_FROM.load(Relaxed);
+    ELASTIC_PRESSURE_BASE.store(if from != 0 { from.min(own) } else { own }, Relaxed);
+}
+
+/// The floor the elastic budget steps toward under card pressure: the title's
+/// own pool budget, below [`ELASTIC_BASE`] only when the pool was unlocked.
+static ELASTIC_PRESSURE_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// The elastic budget's floor this frame: `base` while the card is within
+/// `target`, `pressure_base` past it.
+fn elastic_floor(base: u64, pressure_base: u64, card: u64, target: u64) -> u64 {
+    if card > target && pressure_base != 0 { pressure_base.min(base) } else { base }
 }
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
@@ -2192,6 +2394,7 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let most = ELASTIC_MOST.load(Relaxed);
+    let base = elastic_floor(base, ELASTIC_PRESSURE_BASE.load(Relaxed), card, target);
     let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
     if next(used, budget) == budget {
@@ -2334,6 +2537,68 @@ mod tests {
             map[4 + 3 * i] = size;
         }
         map
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn stream_pool_unlock_requires_the_mip_clamp() {
+        let own = 6237 << 20; // Series X: 6.09 GiB
+        let card = 16376 << 20; // RTX 4080: ~16 GB
+        let arena = 16 * GIB;
+        // Never without the 0x20CF700 clamp, whatever else is true.
+        assert_eq!(resolve_unlocked_stream_budget(0, own, arena, card, false), None);
+        assert_eq!(resolve_unlocked_stream_budget(12 * GIB, own, arena, card, false), None);
+        // With it: min(12 GiB, 60% of the card, 75% of the arena), 64 KiB aligned.
+        let got = resolve_unlocked_stream_budget(0, own, arena, card, true).unwrap();
+        assert_eq!(got, (card * 3 / 5) & !0xFFFF);
+        assert!(got > 9 * GIB && got < 10 * GIB, "{}", got >> 20);
+        assert_eq!(got % 0x10000, 0);
+        // The arena bounds it.
+        assert_eq!(resolve_unlocked_stream_budget(0, own, 10 * GIB, 24 * GIB, true), Some(10 * GIB * 3 / 4));
+        // 24/32 GB cards top out at 12 GiB.
+        assert_eq!(resolve_unlocked_stream_budget(0, own, 32 * GIB, 32 * GIB, true), Some(12 * GIB));
+        // Under 14 GiB of card nothing rises.
+        assert_eq!(resolve_unlocked_stream_budget(0, own, arena, 12 * GIB, true), None);
+        // An explicit target above the title's is honoured up to 16 GiB and 75% of the card.
+        assert_eq!(resolve_unlocked_stream_budget(8 * GIB, own, 32 * GIB, 24 * GIB, true), Some(8 * GIB));
+        assert_eq!(resolve_unlocked_stream_budget(30 * GIB, own, 32 * GIB, 24 * GIB, true), Some(16 * GIB));
+        // An explicit target under the title's lowers categories instead.
+        assert_eq!(resolve_unlocked_stream_budget(4 * GIB, own, arena, card, true), None);
+        // A cap at or under the title's changes nothing.
+        assert_eq!(resolve_unlocked_stream_budget(0, own, 8 * GIB, card, true), None);
+        assert_eq!(resolve_unlocked_stream_budget(0, 0, arena, card, true), None);
+    }
+
+    #[test]
+    fn mip_clamp_keeps_free_pages_in_i16() {
+        assert_eq!(clamp_mip_job_free_bytes(0), 0);
+        assert_eq!(clamp_mip_job_free_bytes(-65536), (-65536i64) as u64);
+        assert_eq!(clamp_mip_job_free_bytes(0x1234_0000), 0x1234_0000);
+        assert_eq!(clamp_mip_job_free_bytes(0x7FFF_FFFF), 0x7FFF_0000);
+        assert_eq!(clamp_mip_job_free_bytes(9 << 30) >> 16, MIP_JOB_FREE_PAGES_MAX as u64);
+        assert!(parse_stream_pool_12g(None));
+        assert!(parse_stream_pool_12g(Some("1")));
+        assert!(!parse_stream_pool_12g(Some("0")));
+        assert!(!parse_stream_pool_12g(Some(" OFF ")));
+    }
+
+    #[test]
+    fn unlocked_pool_decays_to_the_unlock_when_calm_and_to_the_title_under_pressure() {
+        let (own, unlocked) = (6 * GIB, 9 * GIB);
+        let target = 12 * GIB;
+        assert_eq!(elastic_floor(unlocked, own, target, target), unlocked);
+        assert_eq!(elastic_floor(unlocked, own, target + 1, target), own);
+        // Not unlocked: the pressure floor is the base itself.
+        assert_eq!(elastic_floor(own, own, target + 1, target), own);
+        assert_eq!(elastic_floor(own, 0, target + 1, target), own);
+        // Calm frames never take an unlocked budget under the unlock...
+        let calm = elastic_next(unlocked, unlocked, 16 * GIB, GIB, 0, ELASTIC_CALM, target, 0, target);
+        assert_eq!(calm, unlocked);
+        // ...while a card past its target (post-spill recovery floor) steps it down.
+        let base = elastic_floor(unlocked, own, target + GIB, target);
+        let pressed = elastic_next(unlocked, base, 16 * GIB, GIB, 0, 0, target + GIB, 0, target);
+        assert_eq!(pressed, unlocked - ELASTIC_STEP);
     }
 
     #[test]
@@ -3725,14 +3990,22 @@ mod tests {
     }
 
     #[test]
-    fn sustained_refusal_sleep_is_bounded() {
-        assert_eq!(refusal_backoff(16), RefusalBackoff::Spin);
-        for count in [17, 64] {
-            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
+    fn sustained_refusal_yields_by_default_and_parks_only_when_asked() {
+        for park in [false, true] {
+            assert_eq!(refusal_backoff_with(16, park), RefusalBackoff::Spin);
+            for count in [17, 64] {
+                assert_eq!(refusal_backoff_with(count, park), RefusalBackoff::Yield);
+            }
         }
         for count in [65, 100_000, u32::MAX] {
-            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(Duration::from_millis(1)));
+            assert_eq!(refusal_backoff_with(count, false), RefusalBackoff::Yield, "no timer-tick sleep by default");
+            assert_eq!(refusal_backoff_with(count, true), RefusalBackoff::Sleep(Duration::from_millis(1)));
         }
+        assert!(!parse_refusal_park(None));
+        assert!(!parse_refusal_park(Some("0")));
+        assert!(!parse_refusal_park(Some("off")));
+        assert!(parse_refusal_park(Some("1")));
+        assert!(parse_refusal_park(Some(" ON ")));
     }
 
     #[test]

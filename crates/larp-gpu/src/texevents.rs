@@ -102,9 +102,55 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 
 const BUFFER: u32 = 1;
-/// The most upload bytes that wait for a submission; past it an event's
-/// bytes are read and detiled at the drain instead.
-const BOUND: u64 = 256 << 20;
+
+// The most upload bytes that wait for a submission ([`upload_bound`]); past
+// it an event's bytes are read and detiled at the drain instead.
+// `LARP_TEX_UPLOAD_BOUND_MB` (64 to 1024 MiB) sets it; by default 256 MiB,
+// 128 MiB on a card under 10 GiB or a PC with 16 GiB of memory or less,
+// where a backlog of a fast drive's uploads competes with the streamed
+// textures themselves (after larp-more-better v0.6.3, GPL-3.0-or-later).
+const DEFAULT_BOUND_MB: u64 = 256;
+const SMALL_BOUND_MB: u64 = 128;
+const SMALL_CARD: u64 = 10 << 30;
+const SMALL_RAM: u64 = 16 << 30;
+
+fn default_bound_mb(dedicated: Option<u64>, ram: Option<u64>) -> u64 {
+    let small = dedicated.is_some_and(|d| d != 0 && d < SMALL_CARD) || ram.is_some_and(|r| r != 0 && r <= SMALL_RAM);
+    if small { SMALL_BOUND_MB } else { DEFAULT_BOUND_MB }
+}
+
+fn parse_upload_bound_mb(raw: Option<&str>, default_mb: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default_mb, |mb| mb.clamp(64, 1024))
+}
+
+fn total_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a struct of the size it says.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    (ok && m.ullTotalPhys > 0).then_some(m.ullTotalPhys)
+}
+
+/// The upload bound in bytes, decided once the card is known.
+fn upload_bound() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    if let Some(&bytes) = BYTES.get() {
+        return bytes;
+    }
+    let dedicated = crate::host::host().map(|h| h.adapter_memory());
+    let Some(dedicated) = dedicated else {
+        // Before the device: the old fixed bound, not remembered.
+        return DEFAULT_BOUND_MB << 20;
+    };
+    *BYTES.get_or_init(|| {
+        let default_mb = default_bound_mb(Some(dedicated), total_ram());
+        let mb = parse_upload_bound_mb(std::env::var("LARP_TEX_UPLOAD_BOUND_MB").ok().as_deref(), default_mb);
+        if mb != DEFAULT_BOUND_MB {
+            tracing::info!(bound_mb = mb, default_mb, "texture events: queued upload bound (LARP_TEX_UPLOAD_BOUND_MB)");
+        }
+        mb << 20
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const ARENA: u64 = 32 << 20;
@@ -1153,7 +1199,7 @@ enum Bytes {
     /// Released while reading. The reader still owns its turn until it exits.
     Cancelled,
     /// In upload memory (the buffer and the offset in it; none: they could
-    /// not be detiled, no copy), with the bytes counted against [`BOUND`].
+    /// not be detiled, no copy), with the bytes counted against [`upload_bound`].
     Read(Option<(ID3D12Resource, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
@@ -1251,10 +1297,11 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
         return Bytes::Read(None, 0);
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    let bound = upload_bound();
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
+            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
             |q, cut| {
                 if !by_drain {
                     q.bytes += f.total;
@@ -3714,6 +3761,29 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
 /// (`crate::watch::writing`): an entry whose range it meets is counted and
 /// uploaded again at the next drain. `at` may be the pager's CPU window.
 pub(crate) fn ours(at: usize, len: usize) {
+    ours_read_by(at, len, false);
+}
+
+/// A completed DirectStorage fill of title memory `[at, at + len)`
+/// (including a partial write on failure): as [`ours`], but its bytes are
+/// in, so the texture threads may detile them ahead of the drain
+/// (`LARP_TEXEVENTS_OURS_ASYNC`, default on).
+pub fn storage_wrote(at: usize, len: usize) {
+    crate::watch::storage_wrote(at, len);
+}
+
+/// Whether a completed storage write's textures are detiled by the texture
+/// threads (`LARP_TEXEVENTS_OURS_ASYNC`, default on; after larp-more-better
+/// v0.6.3, GPL-3.0-or-later). Off: only the drain reads them, at the next
+/// submission, on the submitting thread.
+pub(crate) fn ours_async() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_TEXEVENTS_OURS_ASYNC", "detile completed storage writes on the texture threads")
+}
+
+/// [`ours`]; `background`: the write is complete (no reader can see it half
+/// done), so either reader may take it ([`ReadBy::Either`]).
+pub(crate) fn ours_read_by(at: usize, len: usize, background: bool) {
     if len == 0 {
         return;
     }
@@ -3738,12 +3808,180 @@ pub(crate) fn ours(at: usize, len: usize) {
                         crate::frame::current(),
                         format!("write {start:#x}+{:#x}", end - start),
                     );
-                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, ReadBy::DrainOnly);
+                    let read_by = if background { ReadBy::Either } else { ReadBy::DrainOnly };
+                    let late = Late::new(e.hosted.clone(), e.shape.clone(), a, read_by);
                     q.enqueue(late, crate::frame::current(), shards);
                 }
             });
         });
     }
+}
+
+// The Bink staging pool (`LARP_BINK_POOL`, default on; after
+// larp-more-better v0.6.3, GPL-3.0-or-later).
+//
+// Video planes (512x512 looping billboards, 1080p movies) are written back
+// whole every decoded frame. Cut from the shared upload arenas they churn
+// 32 MiB arenas under the queue lock with every other texture event; here
+// each plane takes a buffer of its own from a small pool of power-of-two
+// buckets, reused once the submission that copied from it has finished.
+// A buffer is busy from its take until [`take_objects`] hands its upload to
+// a submission (stamped with the next submission's number) and that
+// submission is finished ([`crate::host::finished`]).
+
+const VIDEO_POOL_MIN_BUCKET: u64 = 64 << 10;
+const VIDEO_POOL_MAX_BUCKET: u64 = 4 << 20;
+const VIDEO_POOL_MAX_ENTRIES: usize = 32;
+const VIDEO_POOL_MAX_BYTES: u64 = 24 << 20;
+
+fn parse_bink_pool(raw: Option<&str>) -> bool {
+    !matches!(raw.map(str::trim), Some("0" | "off" | "OFF" | "false" | "FALSE" | "no" | "NO"))
+}
+
+fn bink_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bink_pool(std::env::var("LARP_BINK_POOL").ok().as_deref());
+        if !on {
+            tracing::info!("texture events: the video planes' staging pool is off (LARP_BINK_POOL=0)");
+        }
+        on
+    })
+}
+
+/// The pool bucket for a plane of `size` bytes; `None` past the largest.
+fn video_pool_bucket(size: u64) -> Option<u64> {
+    if size == 0 || size > VIDEO_POOL_MAX_BUCKET {
+        return None;
+    }
+    Some(size.max(VIDEO_POOL_MIN_BUCKET).next_power_of_two())
+}
+
+/// One pooled buffer: its bucket, what it holds (an upload buffer and its
+/// mapping), and until when it is busy: `None` while its upload waits for a
+/// submission, `Some(n)` until submission `n` is finished.
+struct StagingEntry<T> {
+    cap: u64,
+    buf: T,
+    busy_until: Option<u64>,
+}
+
+/// The pool's entries, bounded in count and bytes; only idle entries are
+/// evicted.
+struct StagingPool<T> {
+    entries: Vec<StagingEntry<T>>,
+    total_bytes: u64,
+    max_entries: usize,
+    max_bytes: u64,
+}
+
+impl<T> StagingPool<T> {
+    const fn new(max_entries: usize, max_bytes: u64) -> Self {
+        Self { entries: Vec::new(), total_bytes: 0, max_entries, max_bytes }
+    }
+
+    fn idle(entry: &StagingEntry<T>, finished: u64) -> bool {
+        entry.busy_until.is_some_and(|n| n <= finished)
+    }
+
+    /// An idle buffer of `bucket`, marked busy.
+    fn try_acquire(&mut self, bucket: u64, finished: u64) -> Option<&T> {
+        let entry = self.entries.iter_mut().find(|e| e.cap == bucket && Self::idle(e, finished))?;
+        entry.busy_until = None;
+        Some(&entry.buf)
+    }
+
+    /// Adds a new busy buffer, evicting idle ones to stay in the bounds;
+    /// false (not pooled) when busy ones fill them.
+    fn insert(&mut self, cap: u64, buf: T, finished: u64) -> bool {
+        let mut i = 0;
+        while i < self.entries.len()
+            && (self.entries.len() >= self.max_entries || self.total_bytes.saturating_add(cap) > self.max_bytes)
+        {
+            if Self::idle(&self.entries[i], finished) {
+                let removed = self.entries.swap_remove(i);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.cap);
+            } else {
+                i += 1;
+            }
+        }
+        if self.entries.len() < self.max_entries && self.total_bytes.saturating_add(cap) <= self.max_bytes {
+            self.total_bytes += cap;
+            self.entries.push(StagingEntry { cap, buf, busy_until: None });
+            return true;
+        }
+        false
+    }
+
+    /// The entries `is` names, still waiting, are busy until `until`.
+    fn sent(&mut self, mut is: impl FnMut(&T) -> bool, until: u64) {
+        for e in &mut self.entries {
+            if e.busy_until.is_none() && is(&e.buf) {
+                e.busy_until = Some(until);
+            }
+        }
+    }
+}
+
+/// A pooled upload buffer and its persistent mapping.
+struct VideoStaging {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+// SAFETY: D3D12 resources are free-threaded; the mapping is written only by
+// the thread that took the buffer while it is busy.
+unsafe impl Send for VideoStaging {}
+
+static VIDEO_STAGING: Mutex<StagingPool<VideoStaging>> =
+    Mutex::new(StagingPool::new(VIDEO_POOL_MAX_ENTRIES, VIDEO_POOL_MAX_BYTES));
+/// Planes served from the pool and those that made a buffer, since the start.
+static VIDEO_POOL_HITS: AtomicU64 = AtomicU64::new(0);
+static VIDEO_POOL_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Staging for a video plane of `size` bytes from the pool, or a new pooled
+/// buffer; `None` (the arena's turn) past the largest bucket or with no
+/// device.
+fn take_video_staging(size: u64) -> Option<Cut> {
+    let bucket = video_pool_bucket(size)?;
+    let finished = crate::host::finished();
+    {
+        let mut pool = lock(&VIDEO_STAGING);
+        if let Some(s) = pool.try_acquire(bucket, finished) {
+            VIDEO_POOL_HITS.fetch_add(1, Relaxed);
+            return Some((s.buffer.clone(), 0, s.data));
+        }
+    }
+    let host = crate::host::host()?;
+    let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bucket)?;
+    if data.is_null() {
+        return None;
+    }
+    crate::host::name(&buffer, || "texture events' video plane staging".into());
+    VIDEO_POOL_MISSES.fetch_add(1, Relaxed);
+    // Not pooled when busy buffers fill the bounds: then it is used once.
+    lock(&VIDEO_STAGING).insert(bucket, VideoStaging { buffer: buffer.clone(), data }, finished);
+    Some((buffer, 0, data))
+}
+
+/// A taken buffer whose plane was not uploaded after all: idle at once.
+fn video_staging_unused(buffer: &ID3D12Resource) {
+    use windows::core::Interface;
+    let mut pool = lock(&VIDEO_STAGING);
+    pool.sent(|s| s.buffer.as_raw() == buffer.as_raw(), 0);
+}
+
+/// The uploads [`take_objects`] hands to the submission being made: pooled
+/// buffers among them are busy until it (at most the next one started) is
+/// finished.
+fn video_staging_sent<'a>(buffers: impl Iterator<Item = &'a ID3D12Resource>) {
+    use windows::core::Interface;
+    let mut pool = lock(&VIDEO_STAGING);
+    if pool.entries.iter().all(|e| e.busy_until.is_some()) {
+        return;
+    }
+    let raws: Vec<_> = buffers.map(|b| b.as_raw()).collect();
+    let until = crate::host::started() + 1;
+    pool.sent(|s| raws.contains(&s.buffer.as_raw()), until);
 }
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,
@@ -4396,6 +4634,7 @@ fn feed_made(
     }
     let size = jobs.iter().map(|(_, _, _, layout, _, _)| layout.size as usize).max().unwrap_or(0);
     let runs = union(jobs.iter().flat_map(|(.., runs)| runs.iter().copied()).collect());
+    let video = matches!(fill, Fill::Video { .. }) && bink_pool_on();
     let mut hash = None;
     let mut fed = Vec::with_capacity(jobs.len());
     let ((), _missing) = with_runs(address, size, &runs, Reader::Object, |tiled| {
@@ -4404,12 +4643,21 @@ fn feed_made(
         }
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
-            // one's contents: counted apart.
-            let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
+            // one's contents: counted apart. Video planes take a pooled
+            // staging buffer of their own (`LARP_BINK_POOL`).
+            let staging = if video {
+                take_video_staging(f.total).or_else(|| upload_then(f.total, |_| true, |_, cut| cut))
+            } else {
+                upload_then(f.total, |_| true, |_, cut| cut)
+            };
+            let Some((buffer, offset, data)) = staging else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
             };
             if !crate::texture::detile_into(&layout, &tiled[..layout.size as usize], data, &f.parts) {
+                if video {
+                    video_staging_unused(&buffer);
+                }
                 add(NOT_DETILED, 1);
                 if host.fed() {
                     add(EVENT_LOST, 1);
@@ -4694,6 +4942,7 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// with its upload memory, which no list names then.
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    video_staging_sent(uploads.iter().map(|u| &u.buffer));
     static ON: OnceLock<bool> = OnceLock::new();
     if uploads.len() > 1 && *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DEDUP")) {
         drop_overwritten_copies(&mut uploads, |a, b| Arc::ptr_eq(&a.host, &b.host), |u| &mut u.copies);
@@ -7365,5 +7614,73 @@ mod w5a_tests {
         assert_eq!(watch_batch(512), WATCH_MOST_MIN);
         assert_eq!(watch_batch(1000), 500);
         assert_eq!(watch_batch(100_000), WATCH_MOST_MAX);
+    }
+}
+
+#[cfg(test)]
+mod wave6j_tests {
+    use super::{StagingPool, default_bound_mb, parse_bink_pool, parse_upload_bound_mb, video_pool_bucket};
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn upload_bound_drops_to_128_mib_on_cards_under_10_gib_or_16_gib_of_ram() {
+        assert_eq!(default_bound_mb(Some(16 * GIB), Some(64 * GIB)), 256, "RTX 4080, 64 GB");
+        assert_eq!(default_bound_mb(Some(8 * GIB), Some(64 * GIB)), 128);
+        assert_eq!(default_bound_mb(Some(16 * GIB), Some(16 * GIB)), 128);
+        assert_eq!(default_bound_mb(None, None), 256);
+        assert_eq!(default_bound_mb(Some(0), Some(0)), 256, "unknown is not small");
+        assert_eq!(parse_upload_bound_mb(None, 256), 256);
+        assert_eq!(parse_upload_bound_mb(Some(" 512 "), 256), 512);
+        assert_eq!(parse_upload_bound_mb(Some("16"), 256), 64);
+        assert_eq!(parse_upload_bound_mb(Some("9999"), 256), 1024);
+        assert_eq!(parse_upload_bound_mb(Some("junk"), 128), 128);
+    }
+
+    #[test]
+    fn bink_pool_switch_and_buckets() {
+        assert!(parse_bink_pool(None));
+        assert!(parse_bink_pool(Some("1")));
+        assert!(!parse_bink_pool(Some("0")));
+        assert!(!parse_bink_pool(Some(" off ")));
+        assert_eq!(video_pool_bucket(0), None);
+        assert_eq!(video_pool_bucket(1), Some(64 << 10));
+        assert_eq!(video_pool_bucket(512 * 512), Some(256 << 10));
+        assert_eq!(video_pool_bucket((1920 * 1080 * 3) / 2), Some(4 << 20));
+        assert_eq!(video_pool_bucket((4 << 20) + 1), None);
+    }
+
+    #[test]
+    fn a_pooled_staging_buffer_is_reused_only_after_its_submission_finished() {
+        let mut pool: StagingPool<u32> = StagingPool::new(3, 3 << 20);
+        assert!(pool.insert(1 << 20, 1, 0));
+        // Busy while its upload waits for a submission, whatever has finished.
+        assert!(pool.try_acquire(1 << 20, u64::MAX).is_none());
+        // Handed to the submission being made: busy until number 7 finished.
+        pool.sent(|&b| b == 1, 7);
+        assert!(pool.try_acquire(1 << 20, 6).is_none());
+        assert!(pool.try_acquire(2 << 20, 7).is_none(), "another bucket");
+        assert_eq!(pool.try_acquire(1 << 20, 7).copied(), Some(1));
+        // Taken again: busy until sent again.
+        assert!(pool.try_acquire(1 << 20, 100).is_none());
+        // A plane not uploaded after all is idle at once.
+        pool.sent(|&b| b == 1, 0);
+        assert_eq!(pool.try_acquire(1 << 20, 0).copied(), Some(1));
+    }
+
+    #[test]
+    fn the_pool_stays_in_its_bounds_and_evicts_only_idle_buffers() {
+        let mut pool: StagingPool<u32> = StagingPool::new(2, 4 << 20);
+        assert!(pool.insert(2 << 20, 1, 0));
+        assert!(pool.insert(2 << 20, 2, 0));
+        // Both busy: a third is not pooled (used once), nothing evicted.
+        assert!(!pool.insert(1 << 20, 3, 0));
+        assert_eq!(pool.entries.len(), 2);
+        pool.sent(|&b| b == 1, 5);
+        assert!(!pool.insert(1 << 20, 3, 4), "still in flight at 4");
+        assert!(pool.insert(1 << 20, 3, 5), "idle at 5: evicted for the new one");
+        assert_eq!(pool.entries.len(), 2);
+        assert_eq!(pool.total_bytes, 3 << 20);
+        assert!(pool.entries.iter().all(|e| e.buf != 1));
     }
 }
