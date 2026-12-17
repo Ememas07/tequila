@@ -22187,9 +22187,13 @@ mod finite_math_tests {
         if std::env::var_os("LARP_SHADER_PROFILES").is_some() {
             return; // an explicit override wins over the table
         }
-        // 8bbcbda6008eaa37: `pressure_hoist: false` (0.69-1.02 ms open-world).
-        assert_eq!(opt_profile_of(0x8bbc_bda6_008e_aa37), OptProfile::NoHoist);
-        for h in [0xb375_6505_5f2f_7d3b, 0xa29e_f015_ff98_409c, 0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544] {
+        // `pressure_hoist: false` hashes (8bbcbda6008eaa37, glass b37565055f2f7d3b / c5d4ff74b695d1f2)
+        // must NOT be mapped to OptProfile::NoHoist (they want unrestrained LICM via tune_table).
+        for h in [0x8bbc_bda6_008e_aa37, 0xb375_6505_5f2f_7d3b, 0xc5d4_ff74_b695_d1f2, 0xa29e_f015_ff98_409c] {
+            assert_eq!(opt_profile_of(h), OptProfile::Auto, "{h:016x}");
+        }
+        // Hashes with licm_mode="Off" & d2_deschoist="Off" stay OptProfile::NoHoist.
+        for h in [0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544] {
             assert_eq!(opt_profile_of(h), OptProfile::NoHoist, "{h:016x}");
         }
         // The entries already tuned on the 4080 stay as they were.
