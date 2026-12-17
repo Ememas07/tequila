@@ -10,6 +10,8 @@
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub(crate) mod v2_bind;
+
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -311,6 +313,10 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
+    pub(crate) fn own(host: crate::host::HostList) -> Self {
+        Self { host: HostLease::new(host), _uploads: Vec::new(), _state: None }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -516,7 +522,7 @@ fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). Of the type asked for
 /// (`compute`, as the one it replaces); one that has run, or a new one.
-fn spare_list(compute: bool) -> Option<crate::host::HostList> {
+pub(crate) fn spare_list(compute: bool) -> Option<crate::host::HostList> {
     idle_list(compute)
         .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
 }
@@ -836,9 +842,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some((host, earlier, gate, uploads, state)) = take_recording(this) else {
+        let Some((host, earlier, gate, uploads, mut state)) = take_recording(this) else {
             continue;
         };
+        let ahead = std::mem::take(&mut state.ahead);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -868,6 +875,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             let entry = parts.len() - 1;
             let (_, taken, order) = &mut parts[entry];
+            // Value waits stay ahead of the refresh. Repeated title lists
+            // repeat their original places only, never the prepass.
+            if let Some(pass) = ahead.iter().find_map(|d| d.before(detached.host().id())) {
+                order.push(taken.len());
+                taken.push(pass);
+            }
             let place = taken.len();
             order.push(place);
             taken.push(detached);
@@ -938,9 +951,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(places.clone());
             continue;
         }
-        let Some((host, earlier, _, uploads, state)) = take_recording(this) else {
+        let Some((host, earlier, _, uploads, mut state)) = take_recording(this) else {
             continue;
         };
+        let ahead = std::mem::take(&mut state.ahead);
+        // Reserve the extra lists outside the contiguous range used by
+        // duplicate title submissions. Insert their indices in execution
+        // order just before each dependent part.
+        let mut prefixes = smallvec::SmallVec::<[(usize, usize); 2]>::new();
+        if !ahead.is_empty() {
+            for (i, h) in earlier.iter().map(|p| &p.host).chain(std::iter::once(&host)).enumerate() {
+                if let Some(pass) = ahead.iter().find_map(|d| d.before(h.id())) {
+                    prefixes.push((i, taken.len()));
+                    taken.push(pass);
+                }
+            }
+        }
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -955,10 +981,67 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             _state: Some(state),
         });
         let places = start..taken.len();
-        order.extend(places.clone());
+        if prefixes.is_empty() {
+            order.extend(places.clone());
+        } else {
+            let mut at = start;
+            for (offset, pass) in prefixes {
+                order.extend(at..start + offset);
+                order.push(pass);
+                at = start + offset;
+            }
+            order.extend(at..taken.len());
+        }
         seen.insert(this, places);
     }
     (taken, order)
+}
+
+#[test]
+#[ignore = "isolated D3D12 device with LARP_HEAP_AHEAD=order or on"]
+fn heapahead_detach_preserves_repeats_and_wait_boundaries() {
+    let heap = Box::into_raw(crate::descriptor::test_view_heap()).cast();
+    object::add_ref(heap);
+    crate::descriptor::heap(heap).host().expect("host view heap");
+    for split in [false, true] {
+        let mut title = boxed(0, std::ptr::null(), Made::Title);
+        let recording = title.recorded.get_mut().unwrap();
+        let host = recording.host.as_ref().unwrap();
+        let id = host.id();
+        let dependency = crate::heapahead::request(heap as usize, host).or_else(|| {
+            crate::heapahead::kick();
+            crate::heapahead::request(heap as usize, host)
+        });
+        recording.state.ahead.push(dependency.expect("enabled pass"));
+        host.close_title();
+        let mut word = 0u64;
+        if split {
+            recording.gate.push(ValueWait {
+                address: std::ptr::from_mut(&mut word) as u64,
+                comparison: 3, reference: 1, mask: None,
+            });
+        }
+        let this = std::ptr::from_ref(title.as_ref()).cast();
+        let (taken, order) = if split {
+            let mut parts = detach_parts(&[this]);
+            assert_eq!(parts.len(), 1);
+            let (waits, taken, order) = parts.pop().unwrap();
+            assert_eq!(waits.len(), 1);
+            assert_eq!(order, [0, 1]);
+            (taken, order)
+        } else {
+            let (taken, order) = detach(&[this, this]);
+            assert_eq!(order, [0, 1, 1]);
+            (taken, order)
+        };
+        assert_eq!(taken.len(), 2);
+        assert_ne!(taken[order[0]].host().id(), id);
+        assert_eq!(taken[order[1]].host().id(), id);
+        recycle(taken, &[]);
+        crate::heapahead::kick();
+    }
+    crate::heapahead::kick();
+    crate::descriptor::release(heap);
 }
 
 pub(crate) extern "system" fn create_allocator(

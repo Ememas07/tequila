@@ -835,6 +835,14 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 ///
 /// Ported from larp-more-better v0.6.1 (GPL-3.0-or-later), B7.
 static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+// The ring has the same streaming history as the legacy log. Buffer-only
+// invalidations are counted under the ring writer lock before publishing SEQ.
+static ALL_RING: std::sync::LazyLock<super::v2_fast::AtomicChangeRing> =
+    std::sync::LazyLock::new(|| super::v2_fast::AtomicChangeRing::with_capacity(LOG));
+// The buffer cursor is independent of LARP_BUFFER_SEQ_ISOLATE. Texture
+// events must not evict a streaming buffer's construction history.
+static BUFFER_RING: std::sync::LazyLock<super::v2_fast::AtomicChangeRing> =
+    std::sync::LazyLock::new(|| super::v2_fast::AtomicChangeRing::with_capacity(LOG));
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
 /// Mip handles are names with bit 62 set, never buffer addresses. Keep
@@ -950,7 +958,12 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
     if end <= start {
         return;
     }
-    {
+    if crate::descriptor::v2_fast::env_enabled() {
+        if buffer {
+            BUFFER_RING.push(start, end);
+        }
+        ALL_RING.push_with_seq(start, end, &SEQ, buffer.then_some(&BUFFER_SEQ));
+    } else {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Publish the buffer change first: a bind that reads the new SEQ
         // must never keep a buffer answer from before this change.
@@ -1057,6 +1070,7 @@ fn moved_now() {
 }
 
 /// [`MOVED`], read before the [`quick`] loads it is to stand for.
+#[inline]
 pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
@@ -1064,6 +1078,7 @@ pub(crate) fn moved() -> u64 {
 /// The count of changes told ([`changed`], [`placed_texture_changed`]): an
 /// answer of `crate::shadow`'s `find` taken while it was this count is what
 /// `find` gives while it still is.
+#[inline]
 pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
@@ -1097,6 +1112,9 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
+    if crate::descriptor::v2_fast::env_enabled() {
+        return ALL_RING.changes_in(after, upto);
+    }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     let range = super::history_window(log.front()?.0, log.len(), after, upto)?;
     Some(log.range(range).rev().map(|c| (c.1, c.2)).collect())
@@ -1115,6 +1133,9 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
+    if crate::descriptor::v2_fast::env_enabled() {
+        return ALL_RING.seq().saturating_sub(stamp) > MET_LOOK || ALL_RING.met_since(stamp, (start, end));
+    }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     met_in(&log, stamp, (start, end))
 }
@@ -1177,6 +1198,7 @@ pub(crate) struct Kept {
     /// [`SEQ`] when its making began: every change up to it was there for
     /// the making to see.
     stamp: u64,
+    buffer_stamp: Option<u64>,
     /// Kept by address ([`SHARED`]): a change told since its making met
     /// `range` ([`changed`], which finds the view in [`RANGED_PLACED`]). It
     /// answers no more.
@@ -1899,6 +1921,7 @@ thread_local! {
 }
 
 /// The frame number a use is noted at.
+#[inline]
 fn now() -> u64 {
     #[cfg(test)]
     if let Some(frame) = TEST_FRAME.get() {
@@ -1907,19 +1930,44 @@ fn now() -> u64 {
     crate::frame::current() + 1
 }
 
-/// A use at frame `now` noted in `used`: written only if it is another
-/// frame's, so a view's word is written once a frame, not at every use.
+// LMB v0.6.3 (GPL-3.0-or-later), retaining monotonic publication when
+// workers from an older frame finish late.
+#[inline]
+fn stage_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_STAGE_FAST"))
+}
+
+#[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) < now {
-        // An older recording thread can finish a lookup after a new
-        // frame has already touched (or replaced) the view.
+    touch_at(used, now, stage_fast_on());
+}
+
+#[inline]
+fn touch_at(used: &AtomicU64, now: u64, fast: bool) {
+    let prev = used.load(Relaxed);
+    if now > prev && (prev == 0 || !fast || now - prev >= 8) {
         used.fetch_max(now, Relaxed);
     }
+}
+
+#[test]
+fn stage_fast_coarsens_without_aging_newer_publications() {
+    let used = AtomicU64::new(0);
+    touch_at(&used, 2, true);
+    touch_at(&used, 9, true);
+    assert_eq!(used.load(Relaxed), 2);
+    touch_at(&used, 10, true);
+    touch_at(&used, 1, true);
+    assert_eq!(used.load(Relaxed), 10);
+    touch_at(&used, 11, false);
+    assert_eq!(used.load(Relaxed), 11);
 }
 
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
+#[inline]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -1933,6 +1981,7 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
+#[inline]
 fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;
@@ -2087,7 +2136,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip_stamp)) {
+        if kept.range.is_some_and(|range| met_while_making(&kept, range, mip_stamp)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -2176,7 +2225,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         // moved ([`MOVED`]: the list that takes its word is taken again at
         // its next bind). (A change told after this look finds it in
         // `ranged` and clears the key.)
-        if kept.range.is_some_and(|range| met_while_made(range, kept.stamp, mip_stamp)) {
+        if kept.range.is_some_and(|range| met_while_making(&kept, range, mip_stamp)) {
             moved_now();
             count(N::MetWhileMade);
             retire(Ended::Kept(kept.clone()));
@@ -2291,7 +2340,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
                 // ends now, counted as moved ([`MOVED`]: the list that takes
                 // its word is taken again at its next bind). (A change told
                 // after this look finds it in `ranged` and says so on it.)
-                if met_while_made((start, end), kept.stamp, mip_stamp) {
+                if met_while_making(&kept, (start, end), mip_stamp) {
                     moved_now();
                     count(N::MetWhileMade);
                     retire(Ended::Kept(kept.clone()));
@@ -2321,6 +2370,20 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 fn met_while_made(range: (u64, u64), stamp: u64, mip_stamp: u64) -> bool {
     (crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp)
         || (SEQ.load(SeqCst) != stamp && met_since(stamp, range))
+}
+
+fn met_while_making(kept: &Kept, range: (u64, u64), mip_stamp: u64) -> bool {
+    if let Some(stamp) = kept.buffer_stamp {
+        (crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp)
+            || buffer_met_since(stamp, range)
+    } else {
+        met_while_made(range, kept.stamp, mip_stamp)
+    }
+}
+
+#[inline]
+fn buffer_met_since(stamp: u64, range: (u64, u64)) -> bool {
+    BUFFER_RING.seq() != stamp && BUFFER_RING.met_since(stamp, range)
 }
 
 /// Return an unpublished slot directly to its owner on upload failure.
@@ -2365,6 +2428,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     };
     let placed = matches!(view, View::Placed(..));
     let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
+    let buffer_stamp = (buffer && super::v2_fast::env_enabled()).then(|| BUFFER_RING.seq());
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts, and for buffer views the already-resolved
     // host copy (avoids a duplicate `shadow::found` table lookup).
@@ -2437,6 +2501,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         key,
         range,
         stamp,
+        buffer_stamp,
         met: AtomicBool::new(false),
         resolved,
         texture,
@@ -2647,6 +2712,7 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
+        let buffer_stamp = super::v2_fast::env_enabled().then(|| BUFFER_RING.seq());
         let made = super::host::make_resolved(&view, target(heap, slot), Some(range));
         let Some((resource, shift, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
             self.slots.push(slot);
@@ -2678,7 +2744,11 @@ impl Mine {
         self.made += 1;
         // A change told while it was made that meets it: its slot is not
         // its set's. (A change told after this look finds it in its set.)
-        if SEQ.load(SeqCst) != stamp && met_since(stamp, range) {
+        let met = match buffer_stamp {
+            Some(before) => buffer_met_since(before, range),
+            None => SEQ.load(SeqCst) != stamp && met_since(stamp, range),
+        };
+        if met {
             if heap.owner[slot as usize].compare_exchange(self.set.serial, 0, AcqRel, Relaxed).is_ok() {
                 moved_now();
             }
@@ -3524,6 +3594,9 @@ mod w5a_tests {
     /// [`SEQ`] and [`BUFFER_SEQ`] together: both move only under the log's
     /// lock, so concurrent tests' changes cannot tear the pair.
     fn counts() -> (u64, u64) {
+        if crate::descriptor::v2_fast::env_enabled() {
+            return ALL_RING.snapshot(|| (SEQ.load(SeqCst), BUFFER_SEQ.load(SeqCst)));
+        }
         let _log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         (SEQ.load(SeqCst), BUFFER_SEQ.load(SeqCst))
     }
@@ -3550,6 +3623,19 @@ mod w5a_tests {
         let (seq_last, buffer_last) = counts();
         assert!(seq_last > seq_after && buffer_last > buffer_after);
         assert!(met_since(seq_after, (addr, addr + 1)));
+    }
+
+    #[test]
+    fn v2_fast_texture_events_do_not_invalidate_inflight_buffers() {
+        if !crate::descriptor::v2_fast::env_enabled() {
+            return;
+        }
+        let range = (0xCAFE_1234_8000_0100, 0xCAFE_1234_8000_0120);
+        let stamp = BUFFER_RING.seq();
+        placed_texture_changed(range.0);
+        assert!(!buffer_met_since(stamp, range));
+        changed(range.0 + 1, range.1);
+        assert!(buffer_met_since(stamp, range));
     }
 
     #[test]
@@ -4289,6 +4375,7 @@ mod tests {
             key,
             range,
             stamp: 0,
+            buffer_stamp: None,
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
