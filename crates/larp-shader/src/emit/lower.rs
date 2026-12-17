@@ -12036,7 +12036,8 @@ impl<'a> Lower<'a> {
             if per_lane {
                 self.s.flags |= flags::WAVE_OPS;
                 let i32t = self.s.t.i32;
-                d = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
+                let first = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d]);
+                d = self.helper_reads_own(d, first);
             }
             addr = self.s.m.bin(c, Bin::Add, addr, d);
         }
@@ -15828,6 +15829,15 @@ impl<'a> Lower<'a> {
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
+                // Pixel helper lanes are excluded from `WaveActiveBallot`; once only helpers
+                // remain in an `s_ff1_i32_b64(exec)` + `v_readlane_b32` waterfall loop, `lane`
+                // is `-1` (`0xFFFFFFFF`). Return the helper lane's own value so it exits instead
+                // of spinning to `LOOP_LIMIT` (128 / 16,384) on fine close-up transparent meshes.
+                let r = if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
+                    self.helper_reads_own(a, r)
+                } else {
+                    r
+                };
                 int(self, r)
             }
             "v_writelane_b32" => {

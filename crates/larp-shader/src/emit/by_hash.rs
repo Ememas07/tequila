@@ -485,19 +485,12 @@ impl OptProfile {
 
 const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
 
-/// `larp-more-better` v0.6.1 per-shader tune table entries mapped onto semantics-preserving
-/// `OptProfile` knobs (`LARP_LMB_TUNE_PROFILES=0` disables these 12 entries; default ON).
+/// `larp-more-better` v0.6.1 per-shader tune table entries that genuinely disable hoisting
+/// (`licm_mode: "Off"`, `d2_deschoist: "Off"`). The 10 `"pressure_hoist": false` entries
+/// (including `8bbcbda6008eaa37`, `b37565055f2f7d3b` glass, and `c5d4ff74b695d1f2` tinted glass)
+/// mean *unrestrained full LICM* and are handled via `TUNE_NO_PRESSURE_HOIST` in `tune_table.rs`
+/// (mapping them to `OptProfile::NoHoist` here inverted their meaning and disabled all hoisting!).
 const LMB_PROFILES: &[(u64, OptProfile)] = &[
-    (0x8bbcbda6008eaa37, OptProfile::NoHoist), // LMB: pressure_hoist false (0.69-1.02 ms open-world)
-    (0xb37565055f2f7d3b, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0x4cde906781d9b043, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0xc5d4ff74b695d1f2, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0x5277115a95efdb8d, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0x5392b01466c6d1cf, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0x11bf217ad13edd7c, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0xcc6def9058a4bc0a, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0x5630e9f88a7bf24d, OptProfile::NoHoist), // LMB: pressure_hoist false
-    (0xa29ef015ff98409c, OptProfile::NoHoist), // LMB: pressure_hoist false
     (0x5e197ce95da2d6ad, OptProfile::NoHoist), // LMB: licm/deschoist/sink off
     (0x6697dff15287e544, OptProfile::NoHoist), // LMB: licm/deschoist/sink off
 ];
