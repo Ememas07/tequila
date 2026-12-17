@@ -1780,6 +1780,9 @@ impl Drop for Recording {
             // elided. Retire abandoned inputs before pooling that back.
             if *self.abandoned.get_mut() {
                 crate::dlssfg::discard_recording(inner.back as This);
+                // SAFETY: the last owner has exclusive access to the back
+                // until it is returned to the pool below.
+                unsafe { super::recording(inner.back as This) }.discard_hudless();
             }
             if !inner.closed {
                 // Left in the middle.

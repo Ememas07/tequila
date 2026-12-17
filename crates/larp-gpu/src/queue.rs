@@ -946,6 +946,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         };
         larp_tracy::title_thread_name("title: submits");
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+        // Thin backs are ready. Consume their host recording keys before
+        // either submit-ahead or synchronous execution can detach them.
+        if crate::hudless::wanted() {
+            for &list in lists {
+                crate::list::submit_hudless(list);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,
@@ -1349,6 +1356,11 @@ extern "system" fn present(
             let reflex = crate::reflex::present_begin();
             let shown = host.present(&texture, &over, frame);
             crate::reflex::present_end(reflex);
+            // Register the title's base plane for subsequent draws and
+            // retire any copy the presenters did not take this frame.
+            if crate::hudless::wanted() {
+                crate::hudless::presented(&texture.texture);
+            }
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown, total_draws);
             #[cfg(not(feature = "diagnostics"))]
