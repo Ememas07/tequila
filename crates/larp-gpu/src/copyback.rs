@@ -41,10 +41,10 @@
 //! title memory with what the layer last left there: a CPU write (the vfx
 //! triangle collection's seed) goes up whole to the card.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::sync::{Arc, OnceLock};
 
 use crate::host::{Host, HostList, SubmissionTail};
 use crate::resource::HostTexture;
@@ -73,6 +73,72 @@ pub(crate) struct Back {
     // An owed first copy need not be referenced by any title list.
     _source: Arc<HostTexture>,
     frame: u64,
+}
+
+// ----- Inline copies back (`LARP_COPYBACK_INLINE`) -----
+//
+// Ported in spirit from larp-more-better v0.6.3's tail recording
+// (`crate::host` `SubmissionTail`, GPL-3.0-or-later): the copies back of a
+// submission go at the tail of the submission's last title list while its
+// native recording is still open, instead of in a list of their own behind
+// it (`HostList::open_behind`, one more list, and for a list that ends at a
+// value write one more `ExecuteCommandLists` and signal, a bubble on the
+// card each).
+
+/// `LARP_COPYBACK_INLINE` (default on; `0` / `off` turns it off): a
+/// submission whose last sent title list is still parked open
+/// (`LARP_DEFER_CLOSE`) but cannot take the submission's maintenance (it
+/// ends at a bottom-of-pipe value write, so its fence mark follows it) keeps
+/// that list open for the copies back and the card compare, which are
+/// recorded at its tail when nothing else was put behind it. Off: such a
+/// submission's copies back go in a list of their own ([`HostList::open_behind`]).
+pub(crate) fn inline() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_COPYBACK_INLINE", "copies back at the tail of the last open title list")
+}
+
+/// Whether a title list just put in a submission may be kept open for the
+/// submission's copies back ([`inline`] on, `on`): it was sent (`sent`), it
+/// occurs once in the submission (`unique`, else its tail would run at its
+/// first place too), it is not timed list by list (`separate`), and its
+/// native recording is still open on its own allocator (`parked`; a closed
+/// list cannot be appended to). Same queue and same allocator hold by
+/// construction: the list is one of the submission's runs, and appending
+/// records on the lease the list already has.
+pub(crate) fn may_take_inline(on: bool, sent: bool, unique: bool, separate: bool, parked: bool) -> bool {
+    on && sent && unique && !separate && parked
+}
+
+/// Whether a list kept by [`may_take_inline`] at place `at` (the length of
+/// the submission's lists just after it) is still the end of the
+/// submission when the copies back are recorded: no list went behind it
+/// (`lists`), no maintenance is waiting to be recorded behind it
+/// (`prelude_pending`), and no other tail was opened (`tail_open`).
+/// Otherwise the copies back go where they went before and the list closes.
+pub(crate) fn inline_still_last(at: usize, lists: usize, prelude_pending: bool, tail_open: bool) -> bool {
+    !tail_open && !prelude_pending && at == lists
+}
+
+/// Where a submission's copies back were recorded: at the tail of a title
+/// list, in a trailing maintenance list it shares, in a list of their own.
+const TAIL_TITLE: usize = 0;
+const TAIL_PRELUDE: usize = 1;
+const TAIL_OWN: usize = 2;
+/// Of [`TAIL_TITLE`], those kept open by [`inline`] alone.
+const TAIL_INLINE: usize = 3;
+static TAILS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A title list kept open by [`inline`] took a submission's tail.
+pub(crate) fn inlined() {
+    TAILS[TAIL_INLINE].fetch_add(1, Relaxed);
+}
+
+fn tail_kind(tail: &SubmissionTail<'_>) -> usize {
+    match tail {
+        SubmissionTail::Title(_) => TAIL_TITLE,
+        SubmissionTail::Prelude(..) => TAIL_PRELUDE,
+        SubmissionTail::CopyBack(..) => TAIL_OWN,
+    }
 }
 
 // ----- Counts -----
@@ -280,6 +346,7 @@ pub(crate) fn behind<'a>(
         readbacks::not_recorded(&buffer_copies);
         return;
     };
+    TAILS[tail_kind(tail)].fetch_add(1, Relaxed);
     let frame = crate::frame::current();
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
@@ -419,6 +486,22 @@ pub(crate) fn report(frames: f64) {
         ever[MAP_REFUSED],
         ever[MAP_OFFSET],
     );
+    {
+        static LAST_TAILS: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+        let now: [u64; 4] = std::array::from_fn(|i| TAILS[i].load(Relaxed));
+        let mut last = LAST_TAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let t: [f64; 4] = std::array::from_fn(|i| (now[i] - last[i]) as f64 / frames);
+        *last = now;
+        tracing::debug!(
+            "  copies back per frame: at the tail of a title list {:.2} (kept open for them, LARP_COPYBACK_INLINE {}: \
+             {:.2}), in a trailing maintenance list {:.2}, in a list of their own {:.2}",
+            t[TAIL_TITLE],
+            if inline() { "on" } else { "off" },
+            t[TAIL_INLINE],
+            t[TAIL_PRELUDE],
+            t[TAIL_OWN],
+        );
+    }
     buffers::report(frames);
     readbacks::report(frames);
     tracing::debug!(
@@ -465,6 +548,47 @@ mod tests {
             }
             assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn copyback_inline_needs_a_sent_unique_untimed_open_list_and_the_switch() {
+        assert!(may_take_inline(true, true, true, false, true));
+        // Off: the list closes as before and the copies go in their own list.
+        assert!(!may_take_inline(false, true, true, false, true));
+        // A list left out of the submission has no place to append to.
+        assert!(!may_take_inline(true, false, true, false, true));
+        // A list that occurs twice would run its tail at its first place too.
+        assert!(!may_take_inline(true, true, false, false, true));
+        // Timed list by list (diagnostics): each list stays a group of its own.
+        assert!(!may_take_inline(true, true, true, true, true));
+        // Already closed (not parked, or closed by the close worker): fall back.
+        assert!(!may_take_inline(true, true, true, false, false));
+    }
+
+    #[test]
+    fn copyback_inline_falls_back_once_anything_follows_the_kept_list() {
+        // Still the submission's end: the copies go at its tail.
+        assert!(inline_still_last(5, 5, false, false));
+        // A later list (or a maintenance list flushed behind it) was put in.
+        assert!(!inline_still_last(5, 6, false, false));
+        // Maintenance waits to be recorded behind it: it must come first.
+        assert!(!inline_still_last(5, 5, true, false));
+        // A shared trailing maintenance list already takes the copies.
+        assert!(!inline_still_last(5, 5, false, true));
+    }
+
+    #[test]
+    fn an_inlined_value_write_list_ends_the_submission_in_one_group() {
+        // The submission's group ends (`ends`) as `crate::host` keeps them:
+        // a mark at the list's end is dropped when it is the last list.
+        let groups = |lists: usize, ends: &[usize]| {
+            let kept: Vec<usize> = ends.iter().copied().filter(|&e| e < lists).collect();
+            kept.len() + 1
+        };
+        // Before: [title .. value write | copies back], two calls and signals.
+        assert_eq!(groups(4, &[3]), 2);
+        // Inline: the copies at the write list's tail, one call and signal.
+        assert_eq!(groups(3, &[3]), 1);
     }
 
     #[test]

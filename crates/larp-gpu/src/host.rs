@@ -3309,7 +3309,10 @@ impl SubmissionTail<'_> {
 
     pub(crate) fn close(self, number: u64, lists: &mut Vec<Option<ID3D12CommandList>>) {
         match self {
-            Self::Title(title) => title.finish_pending_close(),
+            // The native close goes to the close worker (`LARP_ASYNC_CLOSE`)
+            // while the submission's sends and signals are prepared; every
+            // run's close is joined before its lists go to a queue.
+            Self::Title(title) => title.close_parked_async(),
             Self::CopyBack(owner, list) => {
                 owner.close_behind(list);
                 lists.push(Some((*list).clone().into()));
@@ -13236,6 +13239,13 @@ impl Host {
         let mut prelude = SUBMIT_PRELUDE.take();
         prelude.clear();
         let mut title_tail: Option<&HostList> = None;
+        // `LARP_COPYBACK_INLINE`: a sent title list that cannot take the
+        // maintenance behind it (it ends at a value write) but is still open,
+        // kept open with its place in `lists` for the copies back
+        // (`crate::copyback::may_take_inline`); closed as soon as anything
+        // goes behind it.
+        let copyback_inline = !own && crate::copyback::inline();
+        let mut inline_tail: Option<(&HostList, usize)> = None;
         // Lists whose card budget this submission's run leaves as their
         // close left it ([`HostList::card_budget_submitted`]).
         let mut budget_primes: Vec<&HostList> = Vec::new();
@@ -13447,6 +13457,12 @@ impl Host {
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
+            } else if send_title_list
+                && crate::copyback::may_take_inline(copyback_inline, true, unique && fold_barriers, separate, list.pending_close())
+            {
+                if let Some((before, _)) = inline_tail.replace((*list, lists.len())) {
+                    before.close_parked_async();
+                }
             } else {
                 list.close_parked_async();
             }
@@ -13455,6 +13471,14 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             if write_mark {
                 ends.push(lists.len());
+            }
+            // Something went behind the list kept for the copies back: it is
+            // no longer the submission's end.
+            if let Some((kept, at)) = inline_tail
+                && at != lists.len()
+            {
+                kept.close_parked_async();
+                inline_tail = None;
             }
         }
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
@@ -13465,6 +13489,18 @@ impl Host {
             self.flush_prelude(queue, this_submission, &mut prelude, title_tail, &mut lists);
             title_tail.map(SubmissionTail::Title)
         };
+        // `LARP_COPYBACK_INLINE`: the list kept open is still the last thing
+        // in the submission, so the copies back and the compare go at its
+        // tail, ahead of its (now the submission's last) fence mark, instead
+        // of in a list and a group of their own behind it.
+        if let Some((kept, at)) = inline_tail.take() {
+            if crate::copyback::inline_still_last(at, lists.len(), !prelude.is_empty(), tail.is_some()) {
+                crate::copyback::inlined();
+                tail = Some(SubmissionTail::Title(kept));
+            } else {
+                kept.close_parked_async();
+            }
+        }
         crate::cardzones::layers_before(runs.len(), queue);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
@@ -20977,6 +21013,22 @@ mod group_plan_tests {
         assert!(!can_append_prelude(true, true, false));
         assert!(!can_append_prelude(false, false, false));
         assert!(!can_append_prelude(true, false, true));
+    }
+
+    #[test]
+    fn a_value_write_list_refused_maintenance_can_still_take_its_copies_back() {
+        // (unique, write_mark, separate): only the value write differs.
+        for (unique, write_mark, separate) in [(true, true, false), (true, false, false), (false, true, false), (true, true, true)] {
+            let maintenance = can_append_prelude(unique, write_mark, separate);
+            let inline = crate::copyback::may_take_inline(true, true, unique, separate, true);
+            // Every list that takes the maintenance could take the copies too;
+            // the inline switch adds exactly the value-write lists.
+            assert!(!maintenance || inline);
+            assert_eq!(inline && !maintenance, unique && !separate && write_mark);
+        }
+        // Off, or a list closed already: the copies go in a list of their own.
+        assert!(!crate::copyback::may_take_inline(false, true, true, false, true));
+        assert!(!crate::copyback::may_take_inline(true, true, true, false, false));
     }
 
     #[test]
