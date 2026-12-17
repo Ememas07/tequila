@@ -75,6 +75,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
+use crate::emit::by_hash::tune_table::{D2DeschoistMode, LicmMode as TuneLicm, ShaderTuneVec};
 use crate::emit::shader::{
     CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
     SLOT_TABLES, USER_DATA_SPACE,
@@ -255,6 +256,40 @@ impl WaveUniform {
     }
 }
 
+/// A batch can lengthen several overlapping load ranges. Measure their
+/// combined effect, including any newly materialized address arithmetic.
+/// Only take a snapshot once there is an actual candidate.
+pub(super) struct WidenTrial {
+    mark: trial::Mark,
+    peaks: Vec<usize>,
+}
+
+impl WidenTrial {
+    pub(super) fn new(m: &Module) -> Self {
+        Self {
+            mark: m.mark(),
+            peaks: pressure::widening_peaks(m).unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn finish(self, m: &mut Module) -> bool {
+        let wide = super::load_vec::wide_requested();
+        let peak = self.peaks.iter().copied().max().unwrap_or(0);
+        if m.ssa_check().is_ok()
+            && pressure::widening_peaks(m).is_some_and(|after| {
+                after.iter().enumerate().all(|(b, &p)| {
+                    let before = self.peaks.get(b).copied().unwrap_or(peak);
+                    super::load_vec::widening_fits(before, p, wide)
+                })
+            })
+        {
+            return true;
+        }
+        m.return_to(&self.mark);
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CseScope {
     AllCrossBlock,
@@ -294,6 +329,32 @@ struct OptConfig {
     descriptors: DescMode,
     sink_remat: SinkRematMode,
     wide_shifted_loads: bool,
+}
+
+impl OptConfig {
+    fn tuned(mut self, licm: Option<TuneLicm>, desc: Option<D2DeschoistMode>) -> Self {
+        self.licm = match licm {
+            Some(TuneLicm::Off) => LicmMode::None,
+            Some(TuneLicm::PureOnly | TuneLicm::GuaranteedReads) => LicmMode::Full,
+            None => self.licm,
+        };
+        match desc {
+            Some(D2DeschoistMode::Off) => {
+                self.hoist_heap_handles = false;
+                self.descriptors = DescMode::None;
+            }
+            Some(D2DeschoistMode::HandlesOnly) => {
+                self.hoist_heap_handles = true;
+                self.descriptors = DescMode::None;
+            }
+            Some(D2DeschoistMode::Full) => {
+                self.hoist_heap_handles = true;
+                self.descriptors = DescMode::Full;
+            }
+            None => {}
+        }
+        self
+    }
 }
 
 /// What the instructions a module writes use, of the features a shader
@@ -2136,7 +2197,11 @@ impl Module {
         if passes & DEAD != 0 {
             self.relax_class_products();
         }
-        let cfg = self.opt_config_for(passes, profile);
+        let tune = crate::emit::by_hash::current_tune().unwrap_or_default();
+        let desc = super::d2::deschoist_mode();
+        let cfg = self
+            .opt_config_for(passes, profile)
+            .tuned(tune.licm_mode, desc);
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
         // Wave 3 (LMB v0.6.3, GPL-3.0-or-later): guarded-demand select
         // simplification and the unified group/wave/divergent analysis.
@@ -2253,7 +2318,11 @@ impl Module {
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
             self.place_descriptors(cfg.descriptors);
         }
-        if passes & REUSE != 0 && !self.blocks.is_empty() && super::reuse::descriptors(self) {
+        if passes & REUSE != 0
+            && desc != Some(D2DeschoistMode::Off)
+            && !self.blocks.is_empty()
+            && super::reuse::descriptors(self)
+        {
             if passes & DEAD != 0 {
                 self.drop_dead();
             }
@@ -2345,7 +2414,9 @@ impl Module {
         }
         if passes & (LOADS | REUSE) == (LOADS | REUSE)
             && !self.blocks.is_empty()
-            && super::reuse::raw_loads(self)
+            // This separate coalescer has no configurable search distance.
+            && tune.load_vec_span.is_none()
+            && self.try_reuse_raw_loads()
         {
             if passes & DEAD != 0 {
                 self.drop_dead();
@@ -2408,12 +2479,6 @@ impl Module {
                 if self.sink_t253_shifts() > 0 {
                     self.drop_dead();
                 }
-                // A register-cliff budget owns the late motion (LMB v0.6.3).
-                if cliff_cap_now().is_none() && self.pass_w32_cbv_remat() {
-                    self.drop_dead();
-                }
-            }
-            if passes & REUSE != 0 {
                 self.run_w4_sinking();
             }
             // Last, so that no pass after it finds a value moved from
@@ -2427,6 +2492,9 @@ impl Module {
             }
             if passes & IDIOMS != 0 && gfx10_idioms() && !load_retype_held() {
                 self.retype_bitcast_loads();
+            }
+            if passes & (IDIOMS | FOLD) != 0 && self.fold_exact_copies() {
+                self.drop_dead();
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
@@ -6253,8 +6321,19 @@ impl Module {
     /// Status belongs to the whole vector access, so any status or other
     /// aggregate use prevents merging that call.
     fn coalesce_raw_reads(&mut self) {
+        let max_span = super::load_vec::short_span();
+        if max_span == 0 {
+            return;
+        }
+        let mut trial = None;
+        let mut start = 0;
         let effects = self.effects();
         let mut unmergeable = vec![false; self.insts.len()];
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(i)) = *md {
+                unmergeable[i as usize] = true;
+            }
+        }
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let op = &self.insts[i as usize].op;
@@ -6280,7 +6359,8 @@ impl Module {
                 let i = self.blocks[b].body[n];
                 if let Some(read) = self.raw_read(i) {
                     if pending.first().is_some_and(|first| {
-                        first.func != read.func
+                        n - start > max_span
+                            || first.func != read.func
                             || first.handle != read.handle
                             || first.align != read.align
                             || first.terms != read.terms
@@ -6292,6 +6372,11 @@ impl Module {
                         width = 0;
                     }
                     if !unmergeable[i as usize] {
+                        if pending.is_empty() {
+                            start = n;
+                        } else {
+                            trial.get_or_insert_with(|| WidenTrial::new(self));
+                        }
                         width += read.width;
                         pending.push(read);
                         if width == 4 {
@@ -6322,6 +6407,9 @@ impl Module {
                     *lane += component;
                 }
             }
+        }
+        if let Some(trial) = trial {
+            trial.finish(self);
         }
     }
 
@@ -6690,6 +6778,7 @@ impl Module {
             return false;
         }
         self.rewrite_values(&repl);
+        self.resolve_md_values(&repl);
         true
     }
 
@@ -7878,8 +7967,7 @@ impl Module {
         self.drop_unused_tables();
     }
 
-    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
-        let reached = self.reached();
+    fn live_insts(&self, effects: &[Effect], reached: &[bool], retain_reads: bool) -> Vec<bool> {
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |live: &mut [bool], work: &mut Vec<u32>, v: V| {
@@ -7895,7 +7983,12 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(effects, i) {
+                if self.has_effect(effects, i)
+                    || (retain_reads && matches!(self.insts[i as usize].op, Op::Load(..)))
+                    || (retain_reads
+                        && matches!(self.insts[i as usize].op, Op::Call(f, _)
+                        if self.funcs[f as usize].attr == Some(Attr::ReadOnly)))
+                {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }
@@ -7903,11 +7996,22 @@ impl Module {
                 mark(&mut live, &mut work, c);
             }
         }
+        for md in &self.mds {
+            if let MdDef::Value(_, v) = *md {
+                mark(&mut live, &mut work, v);
+            }
+        }
         while let Some(i) = work.pop() {
             for_each_operand(&self.insts[i as usize].op, |v| {
                 mark(&mut live, &mut work, v)
             });
         }
+        live
+    }
+
+    fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
+        let reached = self.reached();
+        let live = self.live_insts(effects, &reached, false);
         for (b, blk) in self.blocks.iter_mut().enumerate() {
             if reached[b] {
                 blk.body.retain(|&i| live[i as usize]);
@@ -8670,14 +8774,38 @@ impl Module {
     /// the same block and memory region (up to 4 dwords, `mask = 1/3/7`) into a
     /// single wide load placed at the earliest load in the run.
     fn coalesce_raw_loads(&mut self, aggressive_wide: bool) -> bool {
-        self.widen_regions(aggressive_wide, self.abi_wide() && Self::bindless_wide())
+        super::load_vec::short_span() != 0
+            && self.widen_regions(aggressive_wide, self.abi_wide() && Self::bindless_wide())
+    }
+
+    fn try_reuse_raw_loads(&mut self) -> bool {
+        if !self
+            .funcs
+            .iter()
+            .any(|f| f.name.starts_with("dx.op.rawBufferLoad."))
+            || self.mds.iter().any(|md| {
+                matches!(*md, MdDef::Value(_, v @ V::Inst(_))
+                if self.raw_read_args(v).is_some())
+            })
+        {
+            return false;
+        }
+        let trial = WidenTrial::new(self);
+        super::reuse::raw_loads(self) && trial.finish(self)
     }
 
     fn widen_regions(&mut self, aggressive_wide: bool, bindless: bool) -> bool {
         let wide = self.abi_wide();
+        let span_limit = super::load_vec::short_span();
+        let mut trial = None;
         let base_hole = if wide { 8 } else { 4 };
         let mut repl_extract: FxHashMap<(u32, u32), (V, u32)> = FxHashMap::default();
         let mut only_extract_uses = vec![true; self.insts.len()];
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(i)) = *md {
+                only_extract_uses[i as usize] = false;
+            }
+        }
         for blk in &self.blocks {
             for &p in &blk.phis {
                 for_each_operand(&self.insts[p as usize].op, |v| {
@@ -8687,7 +8815,11 @@ impl Module {
                 });
             }
             for &id in &blk.body {
-                if matches!(self.insts[id as usize].op, Op::Extract(V::Inst(_), 0..=3)) {
+                if let Op::Extract(src, lane @ 0..=3) = self.insts[id as usize].op
+                    && self
+                        .raw_read_args(src)
+                        .is_some_and(|(_, _, width)| lane < width)
+                {
                     continue;
                 }
                 for_each_operand(&self.insts[id as usize].op, |v| {
@@ -8840,7 +8972,11 @@ impl Module {
                     let tight = !aggressive_wide
                         && (cands[i].shift_guard.is_some() || align_block.is_some());
                     let hole = if tight { 0 } else { base_hole };
-                    let max_span = if tight { 48 } else { usize::MAX };
+                    let max_span = if tight {
+                        span_limit.min(48)
+                    } else {
+                        span_limit
+                    };
                     let mut run_idx = vec![i];
                     let mut cur_end = run_start.saturating_add(4 * cands[i].width);
                     let mut run_min_pos = cands[i].pos;
@@ -8898,6 +9034,18 @@ impl Module {
                     {
                         continue;
                     }
+                    // A clamp on a later word must not turn it into the
+                    // same address as an earlier one. Prove it inactive.
+                    if min_cand.clamped_2gb
+                        && run.iter().any(|c| {
+                            self.op_of(c.addr)
+                                .and_then(|op| self.umin_limit(op))
+                                .is_none_or(|(v, limit)| self.unsigned_max(v, 32, 8) > limit)
+                        })
+                    {
+                        continue;
+                    }
+                    trial.get_or_insert_with(|| WidenTrial::new(self));
                     let wide_mask = self.i8(((1u32 << total_dwords) - 1) as u8);
                     let wide_addr = if is_before(min_cand.addr, b, first_pos) {
                         min_cand.addr
@@ -9041,7 +9189,7 @@ impl Module {
                 }
             }
         }
-        any_changed
+        any_changed && trial.is_some_and(|t| t.finish(self))
     }
 
     fn split_wrapping_sum(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
@@ -9082,24 +9230,43 @@ impl Module {
         Some((terms, offset))
     }
 
-    fn fuse_cbuffer_rows(&mut self, cross_block: bool) -> bool {
-        if self.blocks.is_empty() {
+    /// A legacy CBV call already reads one aligned 16-byte row. Share the
+    /// row, retaining the original typed extracts and never changing a row
+    /// index to reach the next row. Equal SSA indices need no arithmetic.
+    pub(super) fn fuse_cbuffer_rows(&mut self, cross_block: bool) -> bool {
+        let span = super::load_vec::short_span();
+        if self.blocks.is_empty() || span == 0 {
             return false;
         }
         let is_row_read: Vec<bool> = self
             .funcs
             .iter()
-            .map(|f| f.name.starts_with("dx.op.cbufferLoadLegacy."))
+            .map(|f| {
+                f.attr == Some(Attr::ReadOnly)
+                    && matches!(
+                        f.name.as_str(),
+                        "dx.op.cbufferLoadLegacy.f32" | "dx.op.cbufferLoadLegacy.i32"
+                    )
+            })
             .collect();
         if !is_row_read.iter().any(|&r| r) {
             return false;
         }
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut seen: FxHashMap<(u32, V, Vec<V>, u32), Vec<(u32, usize)>> = FxHashMap::default();
+        #[derive(PartialEq, Eq, Hash)]
+        enum Row {
+            Index(V),
+            Aligned(Vec<V>, u32),
+        }
+        let cross_block = cross_block
+            && crate::emit::by_hash::current_tune()
+                .and_then(|tv| tv.load_vec_span)
+                .is_none();
+        let mut seen: FxHashMap<(u32, V, Row), Vec<(u32, usize, usize)>> = FxHashMap::default();
         let mut dwords: Vec<(u32, u32)> = Vec::new();
         for &b in &tree.order {
-            for &i in &self.blocks[b].body {
+            for (pos, &i) in self.blocks[b].body.iter().enumerate() {
                 match &self.insts[i as usize].op {
                     Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.tertiary.i32" => {
                         if let &[opcode, width, by, at] = args.as_slice()
@@ -9112,12 +9279,18 @@ impl Module {
                         }
                     }
                     Op::Call(f, args) if is_row_read[*f as usize] => {
-                        let &[_, handle, row] = args.as_slice() else {
+                        let &[code, handle, row] = args.as_slice() else {
                             continue;
                         };
+                        if self.int_k(code) != Some((32, 59))
+                            || self.undef_value(row)
+                            || self.undef_value(handle)
+                        {
+                            continue;
+                        }
                         let at = match self.op_of(row) {
                             Some(&Op::Bin(Bin::LShr, at, by)) if self.int_k(by) == Some((32, 4)) => {
-                                at
+                                Some(at)
                             }
                             Some(Op::Call(g, a))
                                 if self.funcs[*g as usize].name == "dx.op.tertiary.i32"
@@ -9126,20 +9299,26 @@ impl Module {
                                     && self.int_k(a[1]) == Some((32, 28))
                                     && self.int_k(a[2]) == Some((32, 4)) =>
                             {
-                                a[3]
+                                Some(a[3])
                             }
-                            _ => continue,
+                            _ => None,
                         };
-                        let Some((terms, offset)) = self.row_aligned_address(at) else {
-                            continue;
-                        };
-                        let reads = seen.entry((*f, handle, terms, offset >> 4)).or_default();
-                        let earlier = reads.iter().find(|&&(_, at)| {
-                            at == b || (cross_block && Self::dominates(&tree.idom, at, b))
+                        let key = at
+                            .and_then(|v| self.row_aligned_address(v))
+                            .map_or(Row::Index(row), |(terms, off)| {
+                                Row::Aligned(terms, off >> 4)
+                            });
+                        let reads = seen.entry((*f, handle, key)).or_default();
+                        let earlier = reads.iter().rev().find(|&&(_, at, start)| {
+                            if at == b {
+                                pos - start <= span
+                            } else {
+                                cross_block && Self::dominates(&tree.idom, at, b)
+                            }
                         });
                         match earlier {
-                            Some(&(first, _)) => repl[i as usize] = Some(V::Inst(first)),
-                            None => reads.push((i, b)),
+                            Some(&(first, _, _)) => repl[i as usize] = Some(V::Inst(first)),
+                            None => reads.push((i, b, pos)),
                         }
                     }
                     &Op::Bin(Bin::And, x, y) => {
@@ -9168,10 +9347,15 @@ impl Module {
         if repl.iter().all(Option::is_none) {
             return false;
         }
+        let trial = WidenTrial::new(self);
         for blk in &mut self.blocks {
             blk.body.retain(|&i| repl[i as usize].is_none());
         }
         self.rewrite_values(&repl);
+        if !trial.finish(self) {
+            return false;
+        }
+        self.resolve_md_values(&repl);
         true
     }
 
@@ -10510,6 +10694,50 @@ impl Module {
         }
     }
 
+    // ReadOnly CBVs and host tables are Effect::Pure here. Classifying only
+    // by effect would silently defeat PureOnly and HandlesOnly.
+    fn tuned_loop_motion(&self, id: u32, tune: &ShaderTuneVec, guaranteed: bool) -> bool {
+        if tune.licm_mode.is_none() && tune.d2_deschoist.is_none() {
+            return true;
+        }
+        if tune.licm_mode == Some(TuneLicm::Off) {
+            return false;
+        }
+        let read = match &self.insts[id as usize].op {
+            Op::Load(_) => true,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if matches!(
+                    name,
+                    "dx.op.createHandleFromBinding"
+                        | "dx.op.createHandleFromHeap"
+                        | "dx.op.annotateHandle"
+                ) {
+                    return tune.d2_deschoist != Some(D2DeschoistMode::Off)
+                        && (tune.d2_deschoist.is_none() || guaranteed);
+                }
+                if (name.starts_with("dx.op.cbufferLoadLegacy.")
+                    || name == "dx.op.getDimensions"
+                    || self.is_host_table_read(id))
+                    && matches!(
+                        tune.d2_deschoist,
+                        Some(D2DeschoistMode::Off | D2DeschoistMode::HandlesOnly)
+                    )
+                {
+                    return false;
+                }
+                self.funcs[*f as usize].attr == Some(Attr::ReadOnly) || self.is_host_table_read(id)
+            }
+            _ => false,
+        };
+        !read
+            || match tune.licm_mode {
+                Some(TuneLicm::PureOnly) => false,
+                Some(TuneLicm::GuaranteedReads) => guaranteed,
+                _ => tune.d2_deschoist != Some(D2DeschoistMode::Full) || guaranteed,
+            }
+    }
+
     fn operands_outside_loop(&self, def_block: &[usize], in_loop: &[bool], op: &Op) -> bool {
         let mut ok = true;
         for_each_operand(op, |v| {
@@ -10531,6 +10759,7 @@ impl Module {
         if mode == LicmMode::None || n == 0 {
             return false;
         }
+        let tune = crate::emit::by_hash::current_tune().unwrap_or_default();
         let high_pressure = mode == LicmMode::CappedHeader12;
         let tree = self.dominator_tree();
         let effects = self.effects();
@@ -10610,7 +10839,7 @@ impl Module {
                 };
                 let cliff = cliff_cap_now();
                 let pressure_on =
-                    !high_pressure && (w32_pressure_hoist_enabled() || cliff.is_some());
+                    cliff.is_some() || (!high_pressure && w32_pressure_hoist_enabled());
                 let loop_insts: usize = if pressure_on {
                     loop_blocks.iter().map(|&lb| self.blocks[lb].body.len()).sum()
                 } else {
@@ -10668,6 +10897,10 @@ impl Module {
                             fits && self.is_hoistable_pure(&effects, id, runs_with_header)
                         };
                         if allow
+                            && (!high_pressure
+                                || !restrained
+                                || live_in + self.cliff_width(id) <= live_in_cap)
+                            && self.tuned_loop_motion(id, &tune, in_header || guaranteed[b])
                             && self.operands_outside_loop(
                                 &def_block,
                                 &in_loop,
@@ -13261,10 +13494,9 @@ pub(crate) fn w32_pressure_hoist_enabled() -> bool {
     let global = *ON.get_or_init(|| {
         bitcode_passes::switch_default_on(std::env::var("LARP_W32_PRESSURE_HOIST").ok().as_deref())
     });
-    if let Some(over) = super::super::by_hash::current_tune().and_then(|tv| tv.pressure_hoist) {
-        return over;
-    }
-    global
+    let tune = crate::emit::by_hash::current_tune().unwrap_or_default();
+    tune.pressure_hoist
+        .unwrap_or(global && tune.licm_mode != Some(TuneLicm::GuaranteedReads))
 }
 
 /// `LARP_W32_PRESSURE_V2` (default on): the budget only restrains loops of at
@@ -13427,25 +13659,83 @@ impl Module {
             && args.get(2).is_some_and(|&row| self.int_k(row).is_some())
     }
 
-    /// The register-cliff budget (LMB v0.6.3 `cliff_cap`) for this module:
-    /// with `LARP_W4_CLIFF=1` on an NVIDIA wave32 host (Ada or Blackwell), a
-    /// pixel program whose estimated registers sit just above an occupancy
-    /// step gets a live-in budget that would let it drop below the step.
+    fn cliff_host(&self) -> bool {
+        w4_cliff_requested()
+            && crate::emit::host_nvidia()
+            && crate::emit::host_uses_wave32()
+            && !Self::shadow_cs_relief()
+            && !self.blocks.is_empty()
+    }
+
+    fn cliff_regs(&self, peak: usize) -> Option<u8> {
+        pressure::scheduling_regs(
+            peak,
+            crate::emit::host_blackwell(),
+            crate::emit::by_hash::current_tune().and_then(|tv| tv.sm120_latency_gprs),
+        )
+    }
+
+    /// Only pixel programs have known launch geometry at the LICM walk.
+    /// Respect a per-hash pressure opt-out even with the global cliff switch.
     fn w4_cliff_cap(&self) -> Option<usize> {
-        if !w4_cliff_requested()
-            || !crate::emit::lower::host_nvidia()
-            || !crate::emit::lower::host_uses_wave32()
-            || !self.pixel_stage
-            || self.blocks.is_empty()
+        if !self.pixel_stage
+            || !self.cliff_host()
+            || crate::emit::by_hash::current_tune().and_then(|tv| tv.pressure_hoist) == Some(false)
         {
             return None;
         }
-        let regs = self.register_peak().div_ceil(pressure::HALF_REG).min(255) as u8;
         let ctx = pressure::OptContext {
             host_wave: 32,
-            ..pressure::OptContext::default()
+            ..Default::default()
         };
-        pressure::cliff_cap(regs, &ctx)
+        pressure::cliff_cap(self.cliff_regs(self.register_peak())?, &ctx)
+    }
+
+    pub(super) fn compute_cliff_relief(&mut self, threads: Option<[u32; 3]>) -> bool {
+        if !self.cliff_host() || self.pixel_stage || self.globals.iter().any(|g| g.space == 3) {
+            return false;
+        }
+        let ctx = pressure::OptContext {
+            host_wave: 32,
+            is_compute: true,
+            threads,
+            ..Default::default()
+        };
+        self.try_cliff_relief(&ctx).unwrap_or(false)
+    }
+
+    /// Re-evaluate *after* DCE. The early LICM cap can be stale by now.
+    /// None means outside the target window. Each transaction must reduce
+    /// the actual SSA peak, and we stop once the required saving is reached.
+    fn try_cliff_relief(&mut self, ctx: &pressure::OptContext) -> Option<bool> {
+        let mut peak = self.register_peak();
+        let regs = self.cliff_regs(peak)?;
+        let cap = pressure::cliff_cap(regs, ctx)?;
+        let goal = peak.div_ceil(pressure::HALF_REG).saturating_sub(32 - cap) * pressure::HALF_REG;
+        let mut changed = false;
+        let passes: [(bool, fn(&mut Module) -> bool); 2] = [
+            (
+                demand_sink_setting() != Some(false),
+                Self::demand_sink_exit_loads,
+            ),
+            (sink_lca_enabled(), Self::sink_to_lca),
+        ];
+        for (enabled, pass) in passes {
+            if enabled
+                && peak > goal
+                && self.blocks.len() > 1
+                && self.checked_rewrite(|m| pass(m) && m.register_peak() < peak)
+            {
+                peak = self.register_peak();
+                changed = true;
+            }
+        }
+        if peak > goal
+            && self.checked_rewrite(|m| m.remat_above(goal + 1, true) && m.register_peak() < peak)
+        {
+            changed = true;
+        }
+        Some(changed)
     }
 
     /// [`Module::cliff_width`] under a cliff budget, else one per value.
@@ -13531,6 +13821,10 @@ impl Module {
         let n_blocks = self.blocks.len();
         let n_insts = self.insts.len();
         let mut sites = use_sites(self, tree);
+        let cbv_only = matches!(
+            crate::emit::by_hash::current_tune().and_then(|tv| tv.sink_lca),
+            Some(crate::emit::by_hash::tune_table::SinkLcaMode::CbvOnly)
+        );
         let reached = |b: usize| b < n_blocks && (b == tree.order[0] || tree.idom[b] != usize::MAX);
         let mut moved = vec![false; n_insts];
         let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); n_blocks];
@@ -13538,7 +13832,14 @@ impl Module {
         for &b in tree.order.iter().rev() {
             for &id in self.blocks[b].body.iter().rev() {
                 let here = &sites[id as usize];
-                if here.is_empty() || !self.is_lca_sinkable(id, strict) {
+                let cbv = match self.insts[id as usize].op {
+                    Op::Extract(src, _) => src,
+                    _ => V::Inst(id),
+                };
+                if here.is_empty()
+                    || !self.is_lca_sinkable(id, strict)
+                    || (cbv_only && !self.is_const_row_cbuffer(cbv))
+                {
                     continue;
                 }
                 if !here.iter().all(|&(_, ub)| reached(ub)) {
@@ -13765,28 +14066,36 @@ impl Module {
         true
     }
 
-    /// Whether demand sinking runs on this module: forced by
-    /// `LARP_E3_DEMAND_SINK`, else on a register cliff or above
-    /// [`DEMAND_SINK_REGS`] estimated registers.
-    fn wants_demand_sink(&self, cliff: bool) -> bool {
-        match demand_sink_setting() {
-            Some(on) => on,
-            None => cliff || self.register_peak().div_ceil(pressure::HALF_REG) > DEMAND_SINK_REGS,
-        }
+    /// Outside a targeted cliff, retain the ordinary high-pressure threshold.
+    fn wants_demand_sink(&self) -> bool {
+        demand_sink_setting()
+            .unwrap_or_else(|| self.register_peak().div_ceil(pressure::HALF_REG) > DEMAND_SINK_REGS)
     }
 
-    /// The late live-range passes: demand sinking of exit-path loads, then
-    /// LCA sinking (skipped under a register cliff, as in v0.6.3), each
-    /// kept only if the module stays well formed.
+    /// Keep the ordinary Wave 4 policy outside a targeted cliff window.
     fn run_w4_sinking(&mut self) {
+        if self.pixel_stage
+            && self.cliff_host()
+            && let Some(changed) = self.try_cliff_relief(&pressure::OptContext {
+                host_wave: 32,
+                ..Default::default()
+            })
+        {
+            if changed {
+                self.drop_dead();
+            }
+            return;
+        }
+        if self.pass_w32_cbv_remat() {
+            self.drop_dead();
+        }
         if self.blocks.len() < 2 {
             return;
         }
-        let cliff = cliff_cap_now().is_some();
-        if self.wants_demand_sink(cliff) && self.checked_rewrite(Self::demand_sink_exit_loads) {
+        if self.wants_demand_sink() && self.checked_rewrite(Self::demand_sink_exit_loads) {
             self.drop_dead();
         }
-        if sink_lca_enabled() && !cliff {
+        if sink_lca_enabled() {
             self.checked_rewrite(Self::sink_to_lca);
         }
     }
@@ -14166,6 +14475,63 @@ mod w4_tests {
         m.terminate(latch, Term::CondBr(c, hdr, exit));
         m.terminate(exit, Term::Ret);
         (m, read, pre)
+    }
+
+    #[test]
+    fn tune_modes_distinguish_readonly_descriptors_from_pure_alu() {
+        let (m, read, _) = cbuffer_loop(false);
+        let mut tv = ShaderTuneVec::default();
+        let cfg = m.opt_config_of(crate::emit::by_hash::OptProfile::Balanced);
+        for (licm, desc, expected) in [
+            (TuneLicm::Off, D2DeschoistMode::Full, false),
+            (TuneLicm::PureOnly, D2DeschoistMode::Full, false),
+            (TuneLicm::GuaranteedReads, D2DeschoistMode::Off, false),
+            (
+                TuneLicm::GuaranteedReads,
+                D2DeschoistMode::HandlesOnly,
+                false,
+            ),
+            (TuneLicm::GuaranteedReads, D2DeschoistMode::Full, true),
+        ] {
+            tv.licm_mode = Some(licm);
+            tv.d2_deschoist = Some(desc);
+            let tuned = cfg.tuned(tv.licm_mode, tv.d2_deschoist);
+            assert_eq!(tuned.licm == LicmMode::None, licm == TuneLicm::Off);
+            assert_eq!(tuned.hoist_heap_handles, desc != D2DeschoistMode::Off);
+            assert_eq!(m.tuned_loop_motion(inst(read), &tv, true), expected);
+            assert!(!m.tuned_loop_motion(inst(read), &tv, false));
+        }
+    }
+
+    #[test]
+    fn compiled_tunes_apply_only_in_their_hash_scope() {
+        use crate::emit::by_hash::{current_tune, enter_hash, tune_table::SinkLcaMode};
+        for hash in [0x5e19_7ce9_5da2_d6ad, 0x6697_dff1_5287_e544] {
+            let _scope = enter_hash(hash);
+            if let Some(tv) = current_tune() {
+                assert_eq!(tv.licm_mode, Some(TuneLicm::Off));
+                assert_eq!(
+                    crate::emit::bitcode::d2::deschoist_mode(),
+                    Some(D2DeschoistMode::Off)
+                );
+                assert_eq!(tv.sink_lca, Some(SinkLcaMode::Off));
+                assert!(!sink_lca_enabled());
+            }
+        }
+        let _scope = enter_hash(0x8bbc_bda6_008e_aa37);
+        if current_tune().is_some() {
+            assert!(!w32_pressure_hoist_enabled());
+        }
+        {
+            let _other = enter_hash(0x9938_c251_a313_fe28);
+            if let Some(tv) = current_tune() {
+                assert_eq!(tv.licm_mode, Some(TuneLicm::GuaranteedReads));
+                assert_eq!(tv.load_vec_span, Some(192));
+            }
+        }
+        if current_tune().is_some() {
+            assert!(!w32_pressure_hoist_enabled());
+        }
     }
 
     #[test]
