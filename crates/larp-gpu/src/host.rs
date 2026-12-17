@@ -30,7 +30,6 @@ mod sweepfree;
 pub(crate) mod sendprep;
 mod submit_batch;
 mod submit_workers;
-#[allow(dead_code)]
 pub(crate) mod vblanks;
 
 /// Resource states without the console's own bits (compression hints from
@@ -2744,6 +2743,64 @@ fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
     assert!(!hardware_adapter(&desc));
 }
 
+/// Whether the selected adapter is an NVIDIA Blackwell GPU (RTX 50-series or
+/// Blackwell Pro/Workstation, excluding Ada/Quadro RTX 5000).
+fn is_blackwell_adapter(nvidia: bool, name: &str) -> bool {
+    if !nvidia {
+        return false;
+    }
+    let name = name.to_ascii_uppercase();
+    let mut words = name.split_ascii_whitespace();
+    words.clone().any(|word| word == "BLACKWELL")
+        || (!words.clone().any(|word| matches!(word, "ADA" | "QUADRO"))
+            && words.any(|word| word == "RTX")
+            && words.next().is_some_and(|model| {
+                let digits = model.strip_suffix("TI").or_else(|| model.strip_suffix('D')).unwrap_or(model);
+                matches!(digits.as_bytes(), [b'5', b'0', b'1'..=b'9', b'0'..=b'9'])
+            }))
+}
+
+/// Whether `SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)` should be
+/// requested: defaults to NVIDIA only; `LARP_D3D_BG_WORK=1|on|true|yes` keeps
+/// background work enabled on all vendors, and `0|off|false|no` disables it on
+/// all vendors.
+fn disable_d3d_bg_work(nvidia: bool, asked: Option<&str>) -> bool {
+    match asked.map(str::trim) {
+        Some(v) if ["1", "on", "true", "yes"].iter().any(|k| v.eq_ignore_ascii_case(k)) => false,
+        Some(v) if ["0", "off", "false", "no"].iter().any(|k| v.eq_ignore_ascii_case(k)) => true,
+        _ => nvidia,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn blackwell_detection_and_d3d_bg_work_vendor_gating() {
+    assert!(is_blackwell_adapter(true, "NVIDIA GeForce RTX 5090"));
+    assert!(is_blackwell_adapter(true, "NVIDIA GeForce RTX 5080"));
+    assert!(is_blackwell_adapter(true, "NVIDIA GeForce RTX 5070 Ti"));
+    assert!(is_blackwell_adapter(true, "NVIDIA GeForce RTX 5090D"));
+    assert!(is_blackwell_adapter(true, "NVIDIA RTX PRO 6000 Blackwell"));
+    assert!(!is_blackwell_adapter(true, "NVIDIA GeForce RTX 4090"));
+    assert!(!is_blackwell_adapter(true, "NVIDIA RTX 5000 Ada Generation"));
+    assert!(!is_blackwell_adapter(true, "NVIDIA Quadro RTX 5000"));
+    assert!(!is_blackwell_adapter(false, "AMD Radeon RTX 5090"));
+
+    // Default: NVIDIA disables background work, AMD/Intel keep it enabled.
+    assert!(disable_d3d_bg_work(true, None));
+    assert!(!disable_d3d_bg_work(false, None));
+    assert!(disable_d3d_bg_work(true, Some("")));
+    assert!(!disable_d3d_bg_work(false, Some("")));
+    // Explicit overrides apply to every vendor.
+    for keep in ["1", "on", "TRUE", " yes "] {
+        assert!(!disable_d3d_bg_work(true, Some(keep)));
+        assert!(!disable_d3d_bg_work(false, Some(keep)));
+    }
+    for disable in ["0", "off", "FALSE", " no "] {
+        assert!(disable_d3d_bg_work(true, Some(disable)));
+        assert!(disable_d3d_bg_work(false, Some(disable)));
+    }
+}
+
 fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -2820,6 +2877,8 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
+        let blackwell = is_blackwell_adapter(nvidia, name);
+        larp_shader::emit::set_host_blackwell(blackwell);
         let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
@@ -2829,6 +2888,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             device = format_args!("{:#06x}", desc.DeviceId),
             vram_mib = desc.DedicatedVideoMemory >> 20,
             rdna2,
+            blackwell,
             "host device: selected hardware adapter"
         );
         if nvidia {
@@ -2922,10 +2982,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
         crate::pipeline::samplers::prime(&device);
         // Disable D3D12 / driver background shader recompilation ("D3D Background Thread"s)
-        // by default (ported from larp-more-better v0.6.3, GPL-3.0-or-later): on CPU-bound
-        // frames, NVIDIA's background compiler threads burn 15-35% CPU across 3-6 cores mid-play.
-        // Set `LARP_D3D_BG_WORK=1` to keep driver background work enabled.
-        if !std::env::var_os("LARP_D3D_BG_WORK").is_some_and(|v| v == "1") {
+        // by default on NVIDIA only (adapted from larp-more-better v0.6.3, GPL-3.0-or-later):
+        // on CPU-bound frames, NVIDIA's background compiler threads burn 15-35% CPU across
+        // 3-6 cores mid-play. Explicit `LARP_D3D_BG_WORK=1` keeps background work enabled,
+        // and `LARP_D3D_BG_WORK=0` disables it on any vendor.
+        if disable_d3d_bg_work(nvidia, std::env::var("LARP_D3D_BG_WORK").ok().as_deref()) {
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
                 D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
@@ -4751,6 +4812,8 @@ const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them (capped at 64 MiB
 /// so idle `Pool::Bind` scratch never bloats VRAM).
 const SPARE_MOST: u64 = 64 << 20;
+/// Tighter admission cap on <=10 GiB GPUs (VODKA `f6426ea`, GPL-3.0-or-later).
+const SPARE_MOST_TIGHT: u64 = 32 << 20;
 
 /// Initial slab size for `HostList::card_constants` (`256 KiB`), avoiding a
 /// permanent 1 MiB per-list allocation for lists with a few constant copies.
@@ -4761,6 +4824,29 @@ const CARD_CONST_FULL: u64 = 1 << 20;
 /// Excess slabs returned on `HostList::reset()` / `Drop` are released outside
 /// the pool lock instead of hoarded.
 const CARD_CONST_SPARE_MOST: u64 = 32 << 20;
+
+/// Pressure-window and cooldown lengths (in frames) for two-window cold
+/// `Pool::Bind` trimming during gameplay (VODKA `6cf4b1b` + `f6426ea`,
+/// GPL-3.0-or-later).
+const PRESSURE_WINDOW: u64 = 45;
+const ALLOCATION_COOLDOWN: u64 = 90;
+
+static SPARE_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+static CARD_CONST_SPARE_BYTES: AtomicU64 = AtomicU64::new(0);
+static BIND_TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn bind_trimmed(bytes: u64) {
+    BIND_TRIMMED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+}
+
+// Both pools pop the hot end. Extract only a bounded number from the cold
+// end, preserving order and never releasing the removed resources here
+// (VODKA `6cf4b1b` / `f6426ea`, GPL-3.0-or-later).
+fn drain_cold<T>(bin: &mut Vec<T>, count: usize, eligible: fn(&T) -> bool, removed: &mut Vec<T>) {
+    if count != 0 {
+        removed.extend(bin.extract_if(.., |c| eligible(c)).take(count));
+    }
+}
 
 /// W4E: a spare pool no list took from for longer than this is trimmed to
 /// its idle floor ([`trim_idle_spares`], from [`sweep`]).
@@ -4776,6 +4862,14 @@ const CARD_CONST_IDLE_KEEP: u64 = 8 << 20;
 fn spare_idle_trim() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| spare_idle_trim_asked(std::env::var("LARP_SPARE_IDLE_TRIM").ok().as_deref()))
+}
+
+/// `LARP_BIND_SPARE_TRIM=0` (or `off`, `false`, `no`) disables active-gameplay
+/// two-window cold/pressure trimming of `Pool::Bind` spares (VODKA `f6426ea`,
+/// GPL-3.0-or-later). Default on.
+fn bind_spare_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| spare_idle_trim_asked(std::env::var("LARP_BIND_SPARE_TRIM").ok().as_deref()))
 }
 
 fn spare_idle_trim_asked(v: Option<&str>) -> bool {
@@ -4807,13 +4901,17 @@ fn spare_idle(used_ms: u64, now: u64) -> bool {
 }
 
 /// Global spare pool for `card_constants` device-local `Pool::Bind` slabs,
-/// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap.
+/// mirroring [`Spare`] with a tight [`CARD_CONST_SPARE_MOST`] VRAM cap and
+/// pressure/16 MiB cooldown-escape trim (VODKA `6cf4b1b`, GPL-3.0-or-later).
 struct CardConstPool<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
     /// [`now_ms`] at the last take ([`trim_idle_spares`]).
     used_ms: u64,
+    min_unused: [usize; 2],
+    window_frame: u64,
+    last_alloc_frame: u64,
 }
 
 impl<T> CardConstPool<T> {
@@ -4823,6 +4921,9 @@ impl<T> CardConstPool<T> {
             full: Vec::with_capacity((CARD_CONST_SPARE_MOST / CARD_CONST_FULL) as usize),
             bytes: 0,
             used_ms: 0,
+            min_unused: [0; 2],
+            window_frame: 0,
+            last_alloc_frame: 0,
         }
     }
 
@@ -4831,7 +4932,32 @@ impl<T> CardConstPool<T> {
         if self.bytes <= keep || !spare_idle(self.used_ms, now) {
             return Vec::new();
         }
-        trim_stacks(&mut self.first, &mut self.full, &mut self.bytes, (CARD_CONST_FIRST, CARD_CONST_FULL), keep)
+        let out = trim_stacks(&mut self.first, &mut self.full, &mut self.bytes, (CARD_CONST_FIRST, CARD_CONST_FULL), keep);
+        self.min_unused[0] = self.min_unused[0].min(self.first.len());
+        self.min_unused[1] = self.min_unused[1].min(self.full.len());
+        out
+    }
+
+    /// VODKA `6cf4b1b` (GPL-3.0-or-later): under VRAM pressure, trims surplus
+    /// `card_constants` slabs that stayed unused across [`PRESSURE_WINDOW`],
+    /// escaping [`ALLOCATION_COOLDOWN`] whenever pool bytes exceed 16 MiB.
+    fn trim(&mut self, frame: u64) -> Vec<T> {
+        let mut removed = Vec::new();
+        if frame.saturating_sub(self.window_frame) < PRESSURE_WINDOW {
+            return removed;
+        }
+        if frame.saturating_sub(self.last_alloc_frame) >= ALLOCATION_COOLDOWN || self.bytes > (16 << 20) {
+            let mut budget = self.bytes.saturating_sub(8 << 20).min(8 << 20);
+            for (i, bin, size) in [(1, &mut self.full, CARD_CONST_FULL), (0, &mut self.first, CARD_CONST_FIRST)] {
+                let n = self.min_unused[i].saturating_sub(2).min((budget / size) as usize);
+                drain_cold(bin, n, |_| true, &mut removed);
+                budget -= n as u64 * size;
+                self.bytes -= n as u64 * size;
+            }
+        }
+        self.min_unused = [self.first.len(), self.full.len()];
+        self.window_frame = frame;
+        removed
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
@@ -4840,6 +4966,9 @@ impl<T> CardConstPool<T> {
             CARD_CONST_FULL => self.full.pop()?,
             _ => return None,
         };
+        let bin = usize::from(size == CARD_CONST_FULL);
+        let remaining = if bin == 0 { self.first.len() } else { self.full.len() };
+        self.min_unused[bin] = self.min_unused[bin].min(remaining);
         self.bytes -= size;
         Some(slab)
     }
@@ -4873,7 +5002,12 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
     let taken = {
         let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.used_ms = now_ms();
-        spare.take(size)
+        let slab = spare.take(size);
+        if slab.is_none() && matches!(size, CARD_CONST_FIRST | CARD_CONST_FULL) {
+            spare.last_alloc_frame = crate::frame::current();
+        }
+        CARD_CONST_SPARE_BYTES.store(spare.bytes, Ordering::Relaxed);
+        slab
     };
     if let Some(slab) = taken {
         return Some(slab);
@@ -4893,7 +5027,9 @@ fn return_card_constants(constants: &Mutex<CardConstants>) {
         std::mem::take(&mut active.slabs)
     };
     if !slabs.is_empty() {
-        CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(&mut slabs);
+        let mut spare = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.give(&mut slabs);
+        CARD_CONST_SPARE_BYTES.store(spare.bytes, Ordering::Relaxed);
     }
     // Excess buffers drop here, outside both locks.
 }
@@ -4990,24 +5126,59 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     host.upload_buffer(Pool::Bind, size)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrimPressure {
+    Calm,
+    Target,
+    OverBudget,
+}
+
 /// The two sizes handed out by HostList::scratch_at share one byte limit.
 /// Keep the most recently returned chunk of each size at the end of its stack.
+/// Tight-budget admission cap (`SPARE_MOST_TIGHT`) and two-window cold trim
+/// ported from VODKA `6cf4b1b` + `f6426ea` (GPL-3.0-or-later).
 struct Spare<T> {
     first: Vec<T>,
     full: Vec<T>,
     bytes: u64,
+    card_bytes: u64,
+    is_card: fn(&T) -> bool,
+    unused: [usize; 2],
+    min_unused: [usize; 2],
+    prev_min: [usize; 2],
+    window_frame: u64,
+    last_alloc_frame: [u64; 2],
+    cap: u64,
     /// [`now_ms`] at the last take ([`trim_idle_spares`]).
     used_ms: u64,
 }
 
 impl<T> Spare<T> {
+    #[cfg(test)]
     fn new() -> Self {
-        // Reserve just the slots, before taking the pool lock. Even when all
-        // 128 MiB is one size, returning a chunk never has to grow a stack.
+        Self::with_card(|_| false)
+    }
+
+    #[cfg(test)]
+    fn with_card(is_card: fn(&T) -> bool) -> Self {
+        Self::with_budget(is_card, false)
+    }
+
+    fn with_budget(is_card: fn(&T) -> bool, tight: bool) -> Self {
+        // Preallocate both stacks so returns never grow them under the lock.
+        let cap = if tight { SPARE_MOST_TIGHT } else { SPARE_MOST };
         Spare {
-            first: Vec::with_capacity((SPARE_MOST / SCRATCH_FIRST) as usize),
-            full: Vec::with_capacity((SPARE_MOST / SCRATCH_CHUNK) as usize),
+            first: Vec::with_capacity((cap / SCRATCH_FIRST) as usize),
+            full: Vec::with_capacity((cap / SCRATCH_CHUNK) as usize),
             bytes: 0,
+            card_bytes: 0,
+            is_card,
+            unused: [0; 2],
+            min_unused: [0; 2],
+            prev_min: [0; 2],
+            window_frame: 0,
+            last_alloc_frame: [0; 2],
+            cap,
             used_ms: 0,
         }
     }
@@ -5017,7 +5188,48 @@ impl<T> Spare<T> {
         if self.bytes <= keep || !spare_idle(self.used_ms, now) {
             return Vec::new();
         }
-        trim_stacks(&mut self.first, &mut self.full, &mut self.bytes, (SCRATCH_FIRST, SCRATCH_CHUNK), keep)
+        let out = trim_stacks(&mut self.first, &mut self.full, &mut self.bytes, (SCRATCH_FIRST, SCRATCH_CHUNK), keep);
+        for (chunk, size) in &out {
+            if (self.is_card)(chunk) {
+                self.card_bytes -= *size;
+                let bin = usize::from(*size == SCRATCH_CHUNK);
+                self.unused[bin] -= 1;
+                self.min_unused[bin] = self.min_unused[bin].min(self.unused[bin]);
+            }
+        }
+        out
+    }
+
+    /// VODKA `6cf4b1b` + `f6426ea` (GPL-3.0-or-later): trims card-resident
+    /// scratch chunks that stayed unused across two consecutive windows (even
+    /// during allocation cooldown) or across one window under VRAM pressure
+    /// once cooldown has elapsed.
+    fn trim(&mut self, frame: u64, level: TrimPressure) -> Vec<T> {
+        let pressure = level != TrimPressure::Calm;
+        let window = if pressure { PRESSURE_WINDOW } else { 120 };
+        let mut removed = Vec::new();
+        if frame.saturating_sub(self.window_frame) < window {
+            return removed;
+        }
+        let floor = if level == TrimPressure::OverBudget { 8 << 20 } else { 16 << 20 };
+        let mut budget = self.card_bytes.saturating_sub(floor).min(4 * SCRATCH_CHUNK);
+        for (i, bin, size) in [(1, &mut self.full, SCRATCH_CHUNK), (0, &mut self.first, SCRATCH_FIRST)] {
+            let ready = frame.saturating_sub(self.last_alloc_frame[i]) >= ALLOCATION_COOLDOWN;
+            let cold = self.prev_min[i].min(self.min_unused[i]);
+            let unused = if pressure && ready { self.min_unused[i] } else { cold };
+            let n = unused.saturating_sub(1).min((budget / size) as usize);
+            drain_cold(bin, n, self.is_card, &mut removed);
+            self.unused[i] -= n;
+            self.min_unused[i] -= n;
+            let bytes = n as u64 * size;
+            self.bytes -= bytes;
+            self.card_bytes -= bytes;
+            budget -= bytes;
+        }
+        self.prev_min = self.min_unused;
+        self.min_unused = self.unused;
+        self.window_frame = frame;
+        removed
     }
 
     fn take(&mut self, size: u64) -> Option<T> {
@@ -5027,20 +5239,31 @@ impl<T> Spare<T> {
             _ => return None,
         };
         self.bytes -= size;
+        if (self.is_card)(&chunk) {
+            self.card_bytes -= size;
+            let bin = usize::from(size == SCRATCH_CHUNK);
+            self.unused[bin] -= 1;
+            self.min_unused[bin] = self.min_unused[bin].min(self.unused[bin]);
+        }
         Some(chunk)
     }
 
     /// Admit chunks in return order. Leave the rest in the caller's vector
     /// so their resources can be freed after unlocking the pool.
     fn give(&mut self, chunks: &mut Vec<(T, u64)>) {
+        let cap = self.cap;
         let kept = chunks.extract_if(.., |&mut (_, size)| {
-            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > SPARE_MOST - self.bytes {
+            if !matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) || size > cap.saturating_sub(self.bytes) {
                 return false;
             }
             self.bytes += size;
             true
         });
         for (chunk, size) in kept {
+            if (self.is_card)(&chunk) {
+                self.card_bytes += size;
+                self.unused[usize::from(size == SCRATCH_CHUNK)] += 1;
+            }
             if size == SCRATCH_FIRST {
                 self.first.push(chunk);
             } else {
@@ -5052,14 +5275,19 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: std::sync::LazyLock<Mutex<Spare<Chunk>>> =
-    std::sync::LazyLock::new(|| Mutex::new(Spare::new()));
+    std::sync::LazyLock::new(|| Mutex::new(Spare::with_budget(|c: &Chunk| c.card, crate::cardmem::tight_budget())));
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let taken = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         spare.used_ms = now_ms();
-        spare.take(size)
+        let chunk = spare.take(size);
+        if chunk.is_none() && matches!(size, SCRATCH_FIRST | SCRATCH_CHUNK) {
+            spare.last_alloc_frame[usize::from(size == SCRATCH_CHUNK)] = crate::frame::current();
+        }
+        SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
+        chunk
     };
     if let Some(chunk) = taken {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
@@ -5087,41 +5315,72 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] (or
+/// [`SPARE_MOST_TIGHT`] on tight-budget GPUs) and without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
+        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
         give_chunks_to(chunks, &SPARE, &ALIVE);
     }
 }
 
-/// W4E: once a second ([`sweep`]), trims `Pool::Bind` spares no list took
-/// from for [`SPARE_IDLE_MS`]: scratch chunks to [`SPARE_IDLE_KEEP`] and
-/// `card_constants` slabs to [`CARD_CONST_IDLE_KEEP`] (up to 72 MiB of the
-/// 96 MiB the caps allow). `LARP_SPARE_IDLE_TRIM=0` turns it off.
-///
-/// The trim and the COM releases it makes run on a `larp-bind-trim` worker
-/// (VODKA v0.7.7 `294efd7` G5, GPL-3.0-or-later): the sweep only posts the
-/// time. If the worker is busy or unavailable the sweep is skipped, never
-/// done on the submitting thread.
+fn trim_scratch<T>(spare: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], frame: u64, pressure: TrimPressure) {
+    let removed = {
+        let mut pool = spare.lock().unwrap_or_else(|e| e.into_inner());
+        let before = pool.card_bytes;
+        let removed = pool.trim(frame, pressure);
+        if !removed.is_empty() {
+            let bytes = before - pool.card_bytes;
+            for i in [1, 3] {
+                alive[i].fetch_sub(removed.len() as u64, Ordering::Relaxed);
+                alive[i + 1].fetch_sub(bytes, Ordering::Relaxed);
+            }
+            SPARE_CARD_BYTES.store(pool.card_bytes, Ordering::Relaxed);
+            bind_trimmed(bytes);
+        }
+        removed
+    };
+    drop(removed);
+}
+
+/// Once a second ([`sweep`]), runs active-gameplay two-window cold & pressure
+/// `Pool::Bind` trimming (VODKA `6cf4b1b` + `f6426ea`, GPL-3.0-or-later) and
+/// W4E 10-second full-idle trimming on the `larp-bind-trim` worker thread.
+/// If the worker is busy or unavailable the sweep is skipped, never done on
+/// the submitting thread.
 fn trim_idle_spares() {
-    if !spare_idle_trim() {
+    static PRESSURE: AtomicBool = AtomicBool::new(false);
+    let active_trim = bind_spare_trim();
+    let idle_trim = spare_idle_trim();
+    if !active_trim && !idle_trim {
         return;
     }
-    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<u64>>> = OnceLock::new();
-    if let Some(worker) = WORKER.get_or_init(|| bind_trim_worker(trim_idle_spares_at)) {
-        let _ = worker.try_send(now_ms());
+    let figures = crate::cardmem::figures();
+    let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+    let pressure = if !PRESSURE.swap(over, Ordering::Relaxed) || !over {
+        TrimPressure::Calm
+    } else if figures.is_some_and(|f| f.over_budget()) {
+        TrimPressure::OverBudget
+    } else {
+        TrimPressure::Target
+    };
+    static WORKER: OnceLock<Option<std::sync::mpsc::SyncSender<(u64, TrimPressure, bool, bool)>>> = OnceLock::new();
+    if let Some(worker) = WORKER.get_or_init(|| bind_trim_worker(trim_bind_on_worker)) {
+        let _ = worker.try_send((now_ms(), pressure, active_trim, idle_trim));
     }
 }
 
-/// A worker for [`trim_idle_spares`] that runs `trim` for each time posted.
-fn bind_trim_worker(mut trim: impl FnMut(u64) + Send + 'static) -> Option<std::sync::mpsc::SyncSender<u64>> {
+/// A worker for [`trim_idle_spares`] that runs `trim` for each message posted.
+fn bind_trim_worker<M: Send + 'static>(
+    mut trim: impl FnMut(M) + Send + 'static,
+) -> Option<std::sync::mpsc::SyncSender<M>> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("larp-bind-trim".into())
         .spawn(move || {
-            while let Ok(now) = rx.recv() {
-                trim(now);
+            while let Ok(msg) = rx.recv() {
+                trim(msg);
             }
         })
         .inspect_err(|e| tracing::warn!(error = %e, "could not start Bind trim worker"))
@@ -5129,23 +5388,59 @@ fn bind_trim_worker(mut trim: impl FnMut(u64) + Send + 'static) -> Option<std::s
     Some(tx)
 }
 
-fn trim_idle_spares_at(now: u64) {
-    let chunks = trim_idle_chunks_in(&SPARE, &ALIVE, now);
-    let slabs = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(now, CARD_CONST_IDLE_KEEP);
-    if !chunks.is_empty() || !slabs.is_empty() {
-        tracing::debug!(
-            scratch_mib = chunks.iter().map(|c| c.1).sum::<u64>() >> 20,
-            card_constants_mib = slabs.iter().map(|c| c.1).sum::<u64>() >> 20,
-            "host: idle Pool::Bind spares trimmed"
-        );
+fn trim_bind_on_worker((now, pressure, active_trim, idle_trim): (u64, TrimPressure, bool, bool)) {
+    if active_trim {
+        let frame = crate::frame::current();
+        trim_scratch(&SPARE, &ALIVE, frame, pressure);
+        if pressure != TrimPressure::Calm {
+            let removed = {
+                let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                let before = pool.bytes;
+                let removed = pool.trim(frame);
+                CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
+                bind_trimmed(before - pool.bytes);
+                removed
+            };
+            drop(removed);
+        }
+        let trimmed = BIND_TRIMMED_BYTES.swap(0, Ordering::Relaxed);
+        if trimmed != 0 {
+            tracing::info!(
+                trimmed,
+                scratch = SPARE_CARD_BYTES.load(Ordering::Relaxed),
+                constants = CARD_CONST_SPARE_BYTES.load(Ordering::Relaxed),
+                "idle Bind buffers trimmed (bytes)"
+            );
+        }
     }
-    // Both drop here, outside the pool locks.
+    if idle_trim {
+        let chunks = trim_idle_chunks_in(&SPARE, &ALIVE, now);
+        let slabs = {
+            let mut pool = CARD_CONST_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let slabs = pool.trim_idle(now, CARD_CONST_IDLE_KEEP);
+            CARD_CONST_SPARE_BYTES.store(pool.bytes, Ordering::Relaxed);
+            slabs
+        };
+        if !chunks.is_empty() || !slabs.is_empty() {
+            tracing::debug!(
+                scratch_mib = chunks.iter().map(|c| c.1).sum::<u64>() >> 20,
+                card_constants_mib = slabs.iter().map(|c| c.1).sum::<u64>() >> 20,
+                "host: idle Pool::Bind spares trimmed"
+            );
+        }
+        // Both drop here, outside the pool locks.
+    }
 }
 
 /// Trims `pool`'s idle chunks and takes them out of `alive`'s counts (as
 /// [`give_chunks_to`] counts them in). The caller drops what is returned.
 fn trim_idle_chunks_in<T>(pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], now: u64) -> Vec<(T, u64)> {
-    let trimmed = pool.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(now, SPARE_IDLE_KEEP);
+    let trimmed = {
+        let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let trimmed = spare.trim_idle(now, SPARE_IDLE_KEEP);
+        SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
+        trimmed
+    };
     if !trimmed.is_empty() {
         let (count, bytes) = (trimmed.len() as u64, trimmed.iter().map(|c| c.1).sum::<u64>());
         alive[1].fetch_sub(count, Ordering::Relaxed);
@@ -5161,6 +5456,7 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (count, bytes) = (chunks.len(), spare.bytes);
         spare.give(chunks);
+        SPARE_CARD_BYTES.store(spare.card_bytes, Ordering::Relaxed);
         if chunks.len() != count {
             alive[3].fetch_add((count - chunks.len()) as u64, Ordering::Relaxed);
             alive[4].fetch_add(spare.bytes - bytes, Ordering::Relaxed);
@@ -5535,6 +5831,158 @@ mod scratch_pool_tests {
         for (i, expected) in [(1, full), (2, SPARE_MOST), (3, full), (4, SPARE_MOST)] {
             assert_eq!(alive[i].load(Ordering::Relaxed), expected);
         }
+    }
+
+    #[test]
+    fn spare_trim_preserves_lifo_hot_end_skips_pc_chunks_and_keeps_alive_exact() {
+        use std::sync::{Arc, Weak};
+        struct Probe(usize, bool, Weak<Mutex<Spare<Probe>>>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(pool) = self.2.upgrade() {
+                    assert!(pool.try_lock().is_ok());
+                }
+            }
+        }
+        let pool = Arc::new(Mutex::new(Spare::with_card(|c: &Probe| c.1)));
+        let alive = [const { AtomicU64::new(0) }; 8];
+        let mut chunks: Vec<_> = (0..10)
+            .map(|i| {
+                (
+                    Probe(i, i != 1 && i != 8, Arc::downgrade(&pool)),
+                    if i < 7 { SCRATCH_CHUNK } else { SCRATCH_FIRST },
+                )
+            })
+            .collect();
+        alive[1].store(10, Ordering::Relaxed);
+        alive[2].store(7 * SCRATCH_CHUNK + 3 * SCRATCH_FIRST, Ordering::Relaxed);
+        give_chunks_to(&mut chunks, &pool, &alive);
+        trim_scratch(&pool, &alive, 45, TrimPressure::Target);
+        trim_scratch(&pool, &alive, 90, TrimPressure::Target);
+        let pool = pool.lock().unwrap();
+        assert_eq!(pool.full.iter().map(|p| p.0).collect::<Vec<_>>(), [1, 3, 4, 5, 6]);
+        assert_eq!(pool.first.iter().map(|p| p.0).collect::<Vec<_>>(), [8, 9]);
+        assert_eq!(pool.card_bytes, 4 * SCRATCH_CHUNK + SCRATCH_FIRST);
+        assert_eq!(pool.bytes, 5 * SCRATCH_CHUNK + 2 * SCRATCH_FIRST);
+        for i in [1, 3] {
+            assert_eq!(alive[i].load(Ordering::Relaxed), 7);
+            assert_eq!(alive[i + 1].load(Ordering::Relaxed), pool.bytes);
+        }
+    }
+
+    #[test]
+    fn pressure_trim_protects_recent_allocations_and_hot_chunks() {
+        let mut pool = Spare::with_card(|_: &usize| true);
+        pool.give(&mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect());
+        pool.last_alloc_frame[1] = 100;
+        assert!(pool.trim(100, TrimPressure::Target).is_empty());
+        assert!(pool.trim(145, TrimPressure::Target).is_empty());
+        let mut hot: Vec<_> = (0..8).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        pool.give(&mut hot);
+        assert!(pool.trim(189, TrimPressure::Target).is_empty());
+        assert_eq!(pool.trim(190, TrimPressure::Target), [0]);
+        assert_eq!(pool.card_bytes, 9 * SCRATCH_CHUNK);
+        assert!(pool.trim(191, TrimPressure::Target).is_empty());
+    }
+
+    #[test]
+    fn pressure_trim_reclaims_two_window_cold_chunks_during_cooldown() {
+        let mut pool = Spare::with_card(|_: &usize| true);
+        pool.give(&mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect());
+        pool.last_alloc_frame[1] = 100;
+        assert!(pool.trim(100, TrimPressure::Target).is_empty());
+        assert!(pool.trim(145, TrimPressure::Target).is_empty());
+        // Fresh allocation resets cooldown while 4 chunks stayed cold across two windows.
+        let mut hot: Vec<_> = (0..6).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        pool.give(&mut hot);
+        pool.last_alloc_frame[1] = 185;
+        assert_eq!(pool.trim(190, TrimPressure::Target), [0, 1, 2]);
+        assert_eq!(pool.card_bytes, 7 * SCRATCH_CHUNK);
+    }
+
+    #[test]
+    fn first_and_full_bin_misses_do_not_block_each_others_trim() {
+        let mut pool = Spare::with_card(|_: &usize| true);
+        pool.give(&mut (0..6).map(|i| (i, SCRATCH_CHUNK)).collect());
+        pool.give(&mut (6..10).map(|i| (i, SCRATCH_FIRST)).collect());
+        assert!(pool.trim(45, TrimPressure::Target).is_empty());
+        pool.last_alloc_frame[0] = 89;
+        assert_eq!(pool.trim(90, TrimPressure::Target), [0, 1]);
+        assert_eq!(pool.first, [6, 7, 8, 9]);
+        pool.last_alloc_frame = [130, 130];
+        assert_eq!(pool.trim(135, TrimPressure::Target), [6, 7, 8]);
+        assert_eq!(pool.first, [9]);
+        assert_eq!(pool.full, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn tight_budget_caps_spare_admission_at_32_mib() {
+        for (tight, cap) in [(true, 32 << 20), (false, 64 << 20)] {
+            let mut pool = Spare::with_budget(|_: &usize| true, tight);
+            let mut returned = (0..17).map(|i| (i, SCRATCH_CHUNK)).collect();
+            pool.give(&mut returned);
+            assert_eq!(pool.card_bytes, cap);
+            assert_eq!(returned.len(), 17 - (cap / SCRATCH_CHUNK) as usize);
+            assert!(pool.trim(45, TrimPressure::OverBudget).is_empty());
+            for frame in [90, 135, 180, 225] {
+                pool.trim(frame, TrimPressure::OverBudget);
+            }
+            assert_eq!(pool.card_bytes, 8 << 20);
+        }
+    }
+
+    #[test]
+    fn card_const_surplus_above_16_mib_escapes_cooldown() {
+        for (count, expected) in [(16, 0), (17, 8)] {
+            let mut pool = CardConstPool::new();
+            pool.give(&mut (0..count).map(|i| (i, CARD_CONST_FULL)).collect());
+            assert!(pool.trim(45).is_empty());
+            pool.last_alloc_frame = 89;
+            assert_eq!(pool.trim(90).len(), expected);
+            assert_eq!(pool.bytes, (count - expected) as u64 * CARD_CONST_FULL);
+        }
+    }
+
+    #[test]
+    fn spare_demand_requires_two_cold_windows_after_burst_reuse() {
+        let mut pool = Spare::with_card(|_: &usize| true);
+        pool.give(&mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect());
+        assert!(pool.trim(120, TrimPressure::Calm).is_empty());
+        assert!(pool.trim(240, TrimPressure::Calm).is_empty());
+        let mut busy: Vec<_> = (0..9).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        pool.give(&mut busy);
+        assert!(pool.trim(360, TrimPressure::Calm).is_empty());
+        assert!(pool.trim(480, TrimPressure::Calm).is_empty());
+        assert_eq!(pool.trim(600, TrimPressure::Calm).len(), 4);
+    }
+
+    #[test]
+    fn exact_refresh_picks_ntsc_rational_rate_for_truncated_gdi_freq() {
+        use crate::pacing::Refresh;
+        let modes = [
+            (3840, 2160, 59_940, 1000),
+            (3840, 2160, 60_000, 1001),
+            (3840, 2160, 60, 1),
+            (3840, 2160, 120_000, 1001),
+            (3840, 2160, 120, 1),
+        ];
+        assert_eq!(
+            pick_exact_refresh(3840, 2160, 59, modes.into_iter()),
+            Some(Refresh { num: 60_000, den: 1001 })
+        );
+        assert_eq!(
+            pick_exact_refresh(3840, 2160, 60, modes.into_iter()),
+            Some(Refresh { num: 60, den: 1 })
+        );
+        assert_eq!(
+            pick_exact_refresh(3840, 2160, 119, modes.into_iter()),
+            Some(Refresh { num: 120_000, den: 1001 })
+        );
+        assert_eq!(
+            pick_exact_refresh(3840, 2160, 120, modes.into_iter()),
+            Some(Refresh { num: 120, den: 1 })
+        );
+        assert_eq!(pick_exact_refresh(1920, 1080, 60, modes.into_iter()), None);
     }
 }
 
@@ -10599,7 +11047,11 @@ impl Host {
         // The relay can still be handling readbacks after the GPU is
         // finished. Under the submission lock the latest signals cover
         // every prior submission. Never wait, and fail closed on removal.
+        // Only queried when opt-in `LARP_HEAP_RECOVER` is active.
         let idle = || {
+            if !crate::heapfeed::heap_recover_enabled() {
+                return false;
+            }
             let unsignalled = COPIES_UNSIGNALLED.load(Ordering::Relaxed) || self.sends_made.load(Ordering::Relaxed);
             let queues = self.fences.iter().zip(&self.signalled)
                 .chain(std::iter::once((&self.copy_fence, &self.copy_sent)));
@@ -18229,6 +18681,138 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     (0, present_flags())
 }
 
+/// Bumped on display/DPI/window-position changes so the cached monitor refresh
+/// rate for whole-refresh VSync (`vblanks`) re-queries once.
+static DISPLAY_REVISION: AtomicU64 = AtomicU64::new(0);
+
+fn bump_display_revision() {
+    DISPLAY_REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Rational refresh rate of the monitor hosting `hwnd`, cached per
+/// `(hwnd, DISPLAY_REVISION)`. Uses `EnumDisplaySettingsW` for the active
+/// mode and resolves exact NTSC/rational rates (e.g. `60000/1001`) from
+/// `IDXGIOutput::GetDisplayModeList` when available.
+fn monitor_refresh(hwnd: HWND, swap_chain: &IDXGISwapChain3) -> Option<crate::pacing::Refresh> {
+    static CACHE: Mutex<Option<((usize, u64), Option<crate::pacing::Refresh>)>> = Mutex::new(None);
+    let key = (hwnd.0 as usize, DISPLAY_REVISION.load(Ordering::Relaxed));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((seen, refresh)) = *cache
+        && seen == key
+    {
+        return refresh;
+    }
+    let refresh = query_monitor_refresh(hwnd, swap_chain);
+    *cache = Some((key, refresh));
+    refresh
+}
+
+fn query_monitor_refresh(hwnd: HWND, swap_chain: &IDXGISwapChain3) -> Option<crate::pacing::Refresh> {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+    };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: plain GDI monitor query on a live window handle.
+    let ok = unsafe {
+        GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            std::ptr::from_mut(&mut info).cast::<MONITORINFO>(),
+        )
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: `info.szDevice` is null-terminated by `GetMonitorInfoW`.
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
+        return None;
+    }
+    let freq = mode.dmDisplayFrequency;
+    if freq <= 1 {
+        return None;
+    }
+    // Resolve exact rational refresh rate (e.g. 60000/1001 for 59.94 Hz where
+    // GDI reports 59) from the swap chain's containing DXGI output.
+    // SAFETY: live swap chain; standard DXGI two-call mode list query.
+    if let Ok(output) = unsafe { swap_chain.GetContainingOutput() } {
+        let mut count = 0u32;
+        if unsafe { output.GetDisplayModeList(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_ENUM_MODES(0), &mut count, None) }.is_ok()
+            && count > 0
+        {
+            let mut modes = vec![DXGI_MODE_DESC::default(); count as usize];
+            if unsafe {
+                output.GetDisplayModeList(
+                    DXGI_FORMAT_R8G8B8A8_UNORM,
+                    DXGI_ENUM_MODES(0),
+                    &mut count,
+                    Some(modes.as_mut_ptr()),
+                )
+            }
+            .is_ok()
+            {
+                modes.truncate(count as usize);
+                if let Some(exact) = pick_exact_refresh(
+                    mode.dmPelsWidth,
+                    mode.dmPelsHeight,
+                    freq,
+                    modes.iter().map(|m| (m.Width, m.Height, m.RefreshRate.Numerator, m.RefreshRate.Denominator)),
+                ) {
+                    return Some(exact);
+                }
+            }
+        }
+    }
+    Some(crate::pacing::Refresh::hz(freq))
+}
+
+/// Picks the best rational refresh rate matching `(width, height)` and GDI's
+/// integer frequency `freq` (where e.g. `60000/1001` truncates to `59`).
+fn pick_exact_refresh(
+    width: u32,
+    height: u32,
+    freq: u32,
+    modes: impl Iterator<Item = (u32, u32, u32, u32)>,
+) -> Option<crate::pacing::Refresh> {
+    let mut best: Option<crate::pacing::Refresh> = None;
+    for (w, h, num, den) in modes {
+        if w != width || h != height || den == 0 || num / den != freq {
+            continue;
+        }
+        let candidate = crate::pacing::Refresh { num, den };
+        // Prefer exact integer match if `num == freq * den`, otherwise the
+        // highest fractional rate with the same integer floor (e.g. 60000/1001).
+        if best.is_none_or(|b| u64::from(candidate.num) * u64::from(b.den) > u64::from(b.num) * u64::from(candidate.den)) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+/// Computes whole-refresh VSync hold count (`2..=4` for 30@60, 40@120, 60@120,
+/// etc., or `1` otherwise) and updates `crate::frame::hold_to_vblanks`.
+/// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
+fn present_vblanks(hwnd: HWND, swap_chain: &IDXGISwapChain3, flags: DXGI_PRESENT, generating: bool) -> u32 {
+    let presenting = vblanks::Presenting {
+        vsync: vsync_requested(),
+        tearing: (flags.0 & DXGI_PRESENT_ALLOW_TEARING.0) != 0,
+        generating: generating || crate::dlssfg::generated_each() != 0 || crate::xefg::on(),
+        warping: crate::framewarp::active(),
+        cap_pacing: true,
+    };
+    let (count, period) = vblanks::for_present(
+        presenting,
+        || monitor_refresh(hwnd, swap_chain),
+        crate::frame::paced_interval,
+    );
+    crate::frame::hold_to_vblanks(period);
+    count
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     width: u32,
@@ -19158,6 +19742,7 @@ impl Host {
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
+            crate::frame::hold_to_vblanks(None);
             p.meter.frame(p.hwnd);
             return Some(false);
         }
@@ -19312,13 +19897,21 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let (sync_interval, flags) = present_params();
+                let (base_sync, flags) = present_params();
+                let held = present_vblanks(
+                    p.hwnd,
+                    &p.swap_chain,
+                    flags,
+                    xefg || (crate::streamline::active() && crate::dlssfg::dlss_wanted()),
+                );
+                let sync_interval = vblanks::effective_sync(base_sync, held);
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
                 note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
                 if xefg {
                     crate::xefg::after_present();
                 }
+                vblanks::drain_swap_chain(&p.swap_chain, held);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -20628,8 +21221,25 @@ pub fn display_mode_status() -> String {
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     let shown = SHOWN_IN.load(Ordering::Acquire);
     #[cfg(windows)]
-    if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
-        CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+    if shown != 0 && hwnd as usize == shown {
+        match message {
+            WM_ACTIVATE => {
+                CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+                let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
+                let minimized = ((wparam >> 16) & 0xFFFF) != 0;
+                crate::frame::set_window_focused(active && !minimized);
+            }
+            WM_ACTIVATEAPP => {
+                crate::frame::set_window_focused(wparam != 0);
+            }
+            WM_SIZE => {
+                CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED => {
+                bump_display_revision();
+            }
+            _ => {}
+        }
     }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {

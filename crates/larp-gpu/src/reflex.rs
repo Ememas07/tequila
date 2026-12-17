@@ -160,55 +160,66 @@ static LIMIT_US: AtomicU32 = AtomicU32::new(0);
 static GIVEN_LIMIT_US: AtomicU32 = AtomicU32::new(0);
 
 /// The frame pacer's interval (`crate::frame`: the title's, or the
-/// `frame_rate` cap) changed: the driver's sleep is given it as its shortest
-/// frame at the next call, so Reflex and the flip clock pace the same rate
-/// instead of one holding the update thread for a frame the other then
-/// delays again. `LARP_REFLEX_FRAME_LIMIT=0` gives no limit (the driver's
-/// sleep then only keeps the queue empty). DLSS-G also suppresses this
-/// limit so it cannot cap the generated output.
+/// `frame_rate` cap) changed. By default (`LARP_REFLEX_FRAME_LIMIT` unset,
+/// matching VODKA v0.7.7 `minimum_interval_us = 0`), Reflex does NOT enforce a
+/// second frame cap alongside `frame::Clock` (preventing double frame-capping
+/// and phase beating against `LARP_FLIP_REBASE`). Explicit
+/// `LARP_REFLEX_FRAME_LIMIT=1|on|true|yes` opts into passing `interval` to
+/// NVAPI/Streamline. Active frame generation (DLSS-G, FSR FG, XeFG) always
+/// suppresses this limit so it cannot cap generated output.
 pub(crate) fn frame_limit(interval: Duration) {
     LIMIT_US.store(limit_us(interval, limit_switch()), Relaxed);
 }
 
-/// `LARP_REFLEX_FRAME_LIMIT`: on unless `0|off|false|no`.
+/// `LARP_REFLEX_FRAME_LIMIT`: opt-in (`1|on|true|yes`, default off).
 fn limit_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| default_on(std::env::var("LARP_REFLEX_FRAME_LIMIT").ok().as_deref()))
+    *ON.get_or_init(|| default_off(std::env::var("LARP_REFLEX_FRAME_LIMIT").ok().as_deref()))
 }
 
-fn default_on(asked: Option<&str>) -> bool {
-    !asked
+fn default_off(asked: Option<&str>) -> bool {
+    asked
         .map(str::trim)
-        .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+        .is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|k| v.eq_ignore_ascii_case(k)))
 }
 
-/// The limit to give now: none while DLSS frame generation goes through
-/// Streamline, whose Reflex limit caps the frames *presented*, generated ones
-/// included. Given the title's 60 Hz interval it held the output at 60 (X4:
-/// 15 rendered, X3: 20); the flip clock (`crate::frame`) already paces the
-/// title's own frames. Turning generation on or off changes it, so the
-/// options are given again ([`stale`]).
+/// The limit to give now: none while any frame generator (DLSS-G, FSR FG, or
+/// XeFG) is active, because NVAPI/Streamline Reflex counts *presented* DXGI
+/// frames (generated ones included) and would cap 60 FPS output to 30 FPS
+/// base (or 15/20 FPS under MFG); the flip clock (`crate::frame`) already
+/// paces the title's own frames. Turning generation on or off changes it, so
+/// the options are given again ([`stale`]).
 fn limit_now() -> u32 {
     let limit = LIMIT_US.load(Relaxed);
     output_limit(limit, limit != 0 && fg_now())
 }
 
-fn output_limit(limit: u32, dlss_fg: bool) -> u32 {
-    if dlss_fg { 0 } else { limit }
+fn output_limit(limit: u32, fg: bool) -> u32 {
+    if fg { 0 } else { limit }
 }
 
 /// DLSS frame generation through Streamline: given with the options, which
-/// then also leave out the marker optimization (`crate::streamline`).
-fn fg_now() -> bool {
+/// then also leave out the marker optimization (`crate::streamline`) and
+/// promote Reflex `Off` to `On`.
+fn streamline_fg_now() -> bool {
     crate::streamline::active() && crate::dlssfg::dlss_wanted()
 }
 
-/// [`fg_now`] as last given to Streamline.
+fn any_fg(streamline_dlss: bool, generated_each: u32, xefg: bool) -> bool {
+    streamline_dlss || generated_each != 0 || xefg
+}
+
+/// Whether any frame generator (Streamline DLSS-G, FSR FG, or XeFG) is active.
+fn fg_now() -> bool {
+    any_fg(streamline_fg_now(), crate::dlssfg::generated_each(), crate::xefg::on())
+}
+
+/// [`streamline_fg_now`] as last given to Streamline.
 static GIVEN_FG: AtomicBool = AtomicBool::new(false);
 
-/// Whether the frame generation given differs from now while on.
+/// Whether the Streamline frame generation state differs from now while on.
 fn fg_stale(wanted: u8) -> bool {
-    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != fg_now()
+    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != streamline_fg_now()
 }
 
 /// The driver's `minimum_interval_us` for a pacer interval.
@@ -291,7 +302,7 @@ fn effective(wanted: u8, reserved: bool, force: bool, dlss: bool) -> (u8, bool) 
 
 fn effective_now() -> (u8, bool) {
     let wanted = WANTED.load(Relaxed);
-    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(), wanted == Mode::Off as u8 && fg_now())
+    effective(wanted, crate::xefg::reserves_latency(), reflex_with_xefg(), wanted == Mode::Off as u8 && streamline_fg_now())
 }
 
 fn wanted_now() -> u8 {
@@ -338,7 +349,7 @@ fn give(wanted: u8) {
         // no markers (DLSS-G, which needs them, asks for on). When on, also
         // push live frame-rate cap changes (`limit`) to Streamline Reflex.
         if given_before != wanted || on {
-            GIVEN_FG.store(fg_now(), Relaxed);
+            GIVEN_FG.store(streamline_fg_now(), Relaxed);
             let given = crate::streamline::reflex_mode_with_limit(u32::from(wanted), limit);
             if !given {
                 tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
@@ -898,27 +909,32 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_limit_is_the_pacers_interval_unless_switched_off() {
+    fn the_frame_limit_is_off_by_default_and_opt_in() {
         assert_eq!(limit_us(Duration::from_micros(16_667), true), 16_667);
         assert_eq!(limit_us(Duration::from_micros(25_000), true), 25_000);
         assert_eq!(limit_us(Duration::from_micros(16_667), false), 0);
         assert_eq!(limit_us(Duration::from_secs(1 << 40), true), u32::MAX);
-        for asked in [None, Some(""), Some("1"), Some("on")] {
-            assert!(default_on(asked));
+        for asked in [None, Some(""), Some("0"), Some("off"), Some("FALSE"), Some(" no ")] {
+            assert!(!default_off(asked));
         }
-        for asked in ["0", "off", "FALSE", " no "] {
-            assert!(!default_on(Some(asked)));
+        for asked in ["1", "on", "TRUE", " yes "] {
+            assert!(default_off(Some(asked)));
         }
     }
 
     #[test]
-    fn dlss_generation_never_caps_presented_frames_and_restores_the_title_limit() {
+    fn any_frame_generator_suppresses_reflex_frame_limit() {
+        assert!(!any_fg(false, 0, false));
+        assert!(any_fg(true, 0, false));
+        assert!(any_fg(false, 1, false)); // FSR FG 2x
+        assert!(any_fg(false, 2, false)); // 3x FG
+        assert!(any_fg(false, 0, true)); // XeFG
         let on = Mode::On as u8;
         for limit in [16_667, 25_000, 33_333] {
-            let generated = output_limit(limit, true);
+            let generated = output_limit(limit, any_fg(false, 1, false));
             assert_eq!(generated, 0);
             assert!(stale(on, on, limit, generated));
-            assert_eq!(output_limit(limit, false), limit);
+            assert_eq!(output_limit(limit, any_fg(false, 0, false)), limit);
             assert!(stale(on, on, generated, limit));
         }
     }

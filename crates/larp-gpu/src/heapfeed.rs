@@ -454,6 +454,22 @@ fn parallel_direct() -> bool {
         .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
 }
 
+fn parse_heap_recover(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|on| v.trim().eq_ignore_ascii_case(on))
+    })
+}
+
+/// `LARP_HEAP_RECOVER`: opt-in (`1|on|true|yes`, default off). Gates idle
+/// direct-write recovery (`Feed::recover_direct`) and the paired steady-state
+/// capture/coalesce/flush changes from `6b00d8e`.
+pub(crate) fn heap_recover_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_heap_recover(std::env::var("LARP_HEAP_RECOVER").ok().as_deref()))
+}
+
 fn fast_feed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_HEAP_FAST_DRAIN")
@@ -1314,7 +1330,7 @@ impl Feed {
             let at = (from - start) as u64;
             // Reserve on capture, including the entire last stripe. A direct
             // candidate can now leave this scratch batch intact until drain.
-            if self.direct != 0 {
+            if self.direct != 0 && heap_recover_enabled() {
                 direct::queued(from - start, to - start);
             }
             self.pending_min_at = self.pending_min_at.min(at);
@@ -1333,7 +1349,9 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() || (self.direct != 0 && parallel_direct()) {
+        let pad = if self.cards_own.is_empty()
+            || (self.direct != 0 && parallel_direct() && heap_recover_enabled())
+        {
             0
         } else {
             coalesce_gap()
@@ -1400,10 +1418,20 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
-        // In parallel mode gap bridging is disabled and every buffered
-        // destination already has a COPY mark. A disjoint announcement
-        // need not turn a temporary conflict into a staged GPU upload.
-        if !self.pending_small.is_empty() && !parallel_direct() {
+        if heap_recover_enabled() {
+            // In parallel mode gap bridging is disabled and every buffered
+            // destination already has a COPY mark. A disjoint announcement
+            // need not turn a temporary conflict into a staged GPU upload.
+            if !self.pending_small.is_empty() && !parallel_direct() {
+                self.flush_pending(made)?;
+            }
+        } else {
+            // Keep consecutive copy-only announcements in cached scratch.
+            // A candidate in-place write must still pass the full stripe test
+            // AFTER pending uploads have been flushed and marked.
+            if parallel_direct() && !self.pending_small.is_empty() && !direct::may(from - start, to - start) {
+                return Ok(false);
+            }
             self.flush_pending(made)?;
         }
         if !direct::may(from - start, to - start) {
@@ -2465,7 +2493,9 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         // has no copy in flight (submission 0) and a real first-use mark.
         if let Some(mapped) = shadow.fed_mapping() {
             feed.direct = mapped as usize;
-            feed.staged.resize((end - start).div_ceil(RECOVERY_PAGE), 0);
+            if heap_recover_enabled() {
+                feed.staged.resize((end - start).div_ceil(RECOVERY_PAGE), 0);
+            }
             direct::start(end - start);
             if filled {
                 direct::sent(std::iter::once((0, len)), 0);
@@ -4030,7 +4060,8 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
     }
     // No submission can advance while the caller holds the submission
     // lock. Query the driver without holding FEED or blocking writers.
-    let idle = direct::in_use() && parallel_direct() && idle();
+    let recover = heap_recover_enabled();
+    let idle = recover && direct::in_use() && parallel_direct() && idle();
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -4040,7 +4071,9 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
     let (mut guard, held) = loop {
         let mut guard = feed();
         let held = FeedTimer::start();
-        guard.recover_direct(number, idle);
+        if recover {
+            guard.recover_direct(number, idle);
+        }
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
@@ -4070,12 +4103,16 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
         take_all(number, &mut queued, &mut sc)
     };
     if guard.direct != 0 {
-        mark_staged(&mut guard.staged, &queued, number);
+        if recover {
+            mark_staged(&mut guard.staged, &queued, number);
+        }
         direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
-        // An allocation failure can leave a newer scratch write sharing
-        // a stripe with a successfully taken prefix. Restore its reservation.
-        for w in &guard.pending_small {
-            direct::queued(w.at as usize, w.at as usize + w.len as usize);
+        if recover {
+            // An allocation failure can leave a newer scratch write sharing
+            // a stripe with a successfully taken prefix. Restore its reservation.
+            for w in &guard.pending_small {
+                direct::queued(w.at as usize, w.at as usize + w.len as usize);
+            }
         }
     }
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
@@ -4425,6 +4462,17 @@ mod recovery_tests {
         assert_eq!(n, N);
         assert!(pending.is_empty());
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn heap_recover_defaults_off_and_accepts_opt_in_tokens() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("auto")] {
+            assert!(!parse_heap_recover(raw), "expected off for {raw:?}");
+        }
+        for raw in ["1", " on ", "TRUE", "Yes"] {
+            assert!(parse_heap_recover(Some(raw)), "expected on for {raw:?}");
+        }
+        assert!(!heap_recover_enabled());
     }
 }
 

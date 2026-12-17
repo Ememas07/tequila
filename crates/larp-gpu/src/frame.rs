@@ -288,11 +288,45 @@ pub fn apply_unfocused_fps(fps: Option<u32>) {
 }
 
 /// The presentation window gained (`true`) or lost the focus
-/// (`crate::host`'s `WM_ACTIVATE`, wired in the post-merge glue).
-#[allow(dead_code)]
+/// (`crate::host`'s `WM_ACTIVATE` / `WM_ACTIVATEAPP`).
 pub(crate) fn set_window_focused(focused: bool) {
     if WINDOW_FOCUSED.swap(focused, Ordering::AcqRel) != focused && unfocused_cap_us() != 0 {
         clock().refocus();
+    }
+}
+
+/// Whole-refresh VSync hold period in nanoseconds (0: off; adapted from
+/// larp-more-better v0.6.3, GPL-3.0-or-later). Shortens the software clock
+/// slightly under `k` display VBlanks so `Present(k, 0)` owns cadence without
+/// fighting the software timer.
+static VBLANK_HOLD_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn held_to_vblanks(interval: Duration) -> Duration {
+    match VBLANK_HOLD_NS.load(Ordering::Acquire) {
+        0 => interval,
+        ns => interval.min(Duration::from_nanos(ns)),
+    }
+}
+
+/// The active paced frame interval before any VBlank hold shortening.
+pub(crate) fn paced_interval() -> Duration {
+    let base = clock().base.unwrap_or(SIXTIETH);
+    interval_for_focus(base, WINDOW_FOCUSED.load(Ordering::Relaxed), unfocused_cap_us())
+}
+
+/// Applies or clears the whole-refresh VSync hold period (`host::vblanks`).
+pub(crate) fn hold_to_vblanks(period: Option<Duration>) {
+    let ns = period.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX).max(1));
+    if VBLANK_HOLD_NS.load(Ordering::Acquire) != ns {
+        let mut guard = clock();
+        if VBLANK_HOLD_NS.swap(ns, Ordering::AcqRel) != ns {
+            if guard.timer.is_some() {
+                let base = guard.base.unwrap_or(SIXTIETH);
+                guard.restart(base);
+            }
+            tracing::info!(hold_ns = ns, "frame interval: held just under the display's vblanks");
+        }
     }
 }
 
@@ -431,13 +465,14 @@ impl FrameClock {
 
     fn restart(&mut self, base: Duration) {
         self.base = Some(base);
-        let interval =
+        let paced =
             interval_for_focus(base, WINDOW_FOCUSED.load(Ordering::Relaxed), unfocused_cap_us());
+        let interval = held_to_vblanks(paced);
         // A new interval starts from now, after the last tick handed out.
         let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
         let clock = Clock { start: Instant::now(), interval, first, earliest: None, rebase: flip_rebase() };
         self.timer = Some([clock; LAST.len()]);
-        crate::reflex::frame_limit(interval);
+        crate::reflex::frame_limit(paced);
     }
 
     /// The focus or the unfocused cap changed: running clocks restart at the
@@ -556,8 +591,11 @@ pub(crate) extern "system" fn wait(
         let FrameClock { timer, base, .. } = &mut *clocks;
         let clocks = timer.get_or_insert_with(|| {
             *base = Some(SIXTIETH);
-            let interval =
-                interval_for_focus(SIXTIETH, WINDOW_FOCUSED.load(Ordering::Relaxed), unfocused_cap_us());
+            let interval = held_to_vblanks(interval_for_focus(
+                SIXTIETH,
+                WINDOW_FOCUSED.load(Ordering::Relaxed),
+                unfocused_cap_us(),
+            ));
             crate::reflex::frame_limit(interval);
             [Clock {
                 start: now,
@@ -1160,5 +1198,22 @@ mod tests {
         clock.apply(None, Some(40), 304);
         assert_eq!(clock.effective_interval_us(16_667, 304), Duration::from_millis(25));
         assert_eq!(clock.effective_interval_us(16_667, 309), SIXTIETH);
+    }
+
+    #[test]
+    fn vblank_hold_shortens_only_clock_schedule_and_restores_on_clear() {
+        let prev_ns = VBLANK_HOLD_NS.swap(0, Ordering::AcqRel);
+        let base = Duration::from_micros(33_333);
+        let mut fc = FrameClock::default();
+        fc.restart(base);
+        assert_eq!(fc.timer.as_ref().unwrap()[0].interval, base);
+        VBLANK_HOLD_NS.store(33_300_000, Ordering::Release);
+        fc.restart(base);
+        assert_eq!(fc.timer.as_ref().unwrap()[0].interval, Duration::from_micros(33_300));
+        // Longer hold never stretches the interval past base.
+        VBLANK_HOLD_NS.store(40_000_000, Ordering::Release);
+        fc.restart(base);
+        assert_eq!(fc.timer.as_ref().unwrap()[0].interval, base);
+        VBLANK_HOLD_NS.store(prev_ns, Ordering::Release);
     }
 }
