@@ -315,6 +315,142 @@ pub(crate) fn fast_value_watch() -> bool {
     )
 }
 
+/// Wave 6 (LMB v0.6.3): RT pooled transient UAVs (`LARP_RT_TRANSIENT_POOL`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn rt_transient_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_RT_TRANSIENT_POOL", "pooled transient UAVs for RT builds")
+}
+
+/// Wave 6 (LMB v0.6.3): chunked incremental RT live tables (`LARP_RT_LIVE_CHUNKED`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn rt_live_chunked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_RT_LIVE_CHUNKED", "chunked incremental RT live tables")
+}
+
+/// Wave 6 (LMB v0.6.3): PREFER_FAST_BUILD on dynamic TLAS (`LARP_RT_FAST_BUILD_TLAS`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn rt_fast_build_tlas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_RT_FAST_BUILD_TLAS", "PREFER_FAST_BUILD for dynamic TLAS")
+}
+
+/// Wave 6 (LMB v0.6.3): PREFER_FAST_TRACE on static BLAS (`LARP_RT_PREFER_STATIC_TRACE`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn rt_prefer_static_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_RT_PREFER_STATIC_TRACE", "PREFER_FAST_TRACE for static BLAS")
+}
+
+/// Wave 6 (LMB v0.6.3): lean RT barriers (`LARP_RT_LEAN_BARRIERS`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn rt_lean_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_RT_LEAN_BARRIERS", "merge RT compacted-size barrier into after")
+}
+
+/// Wave 6 (LMB v0.6.3): sorted RT range overlap tracking (`LARP_BARRIERS_SORTED_RT`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn barriers_sorted_rt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_BARRIERS_SORTED_RT", "O(M log K) sorted RT range overlap tracking")
+}
+
+/// Wave 6 (LMB v0.6.3): per-bucket pooled list upload buffers (`LARP_UPLOAD_POOL`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn upload_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_UPLOAD_POOL", "pooled list upload buffers")
+}
+
+/// Wave 6 (LMB v0.6.3): deduplicate per-list table constant fills (`LARP_CONSTANTS_ONCE`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn constants_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_CONSTANTS_ONCE", "dedup per-list table constant fills")
+}
+
+/// Wave 6 (LMB v0.6.3): 256-slot PlaneRing inside bound view heap (`LARP_PLANE_MAIN_HEAP`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn plane_main_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_PLANE_MAIN_HEAP", "PlaneRing in bound view heap (zero heap swaps)")
+}
+
+/// Wave 6 (LMB v0.6.3): O(ended) descriptor view sweep (`LARP_ENDED_VIEW_SWEEP`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn ended_view_sweep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_ENDED_VIEW_SWEEP", "O(ended) descriptor view sweep")
+}
+
+/// Wave 6 (LMB v0.6.3): unified small_and_heap_send copy batch (`LARP_OPT_COPY_BATCH`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn opt_copy_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_OPT_COPY_BATCH", "unified small_and_heap_send copy batch")
+}
+
+/// Wave 6 (LMB v0.6.3): skip twin_in/twin_out when UAV never asked (`LARP_TWIN_ASKED_GATE`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn twin_asked_gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_TWIN_ASKED_GATE", "skip depth-twin copies when UAV never bound")
+}
+
+/// Wave 6 (LMB v0.6.3): 16-shard padded heapfeed IN_FLIGHT (`LARP_HEAPFEED_SHARD_INFLIGHT`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn heapfeed_shard_inflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_HEAPFEED_SHARD_INFLIGHT", "16-shard padded heapfeed in-flight counters")
+}
+
+/// Wave 6 (LMB v0.6.3): elide per-write _mm_sfence in heapfeed (`LARP_HEAPFEED_FAST`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn heapfeed_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_HEAPFEED_FAST", "elide per-write sfence in heapfeed")
+}
+
+/// Wave 6 (LMB v0.6.3): fast promo use_at in draw.rs (`LARP_PROMO_FAST_USE_AT`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn promo_fast_use_at() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_PROMO_FAST_USE_AT", "fast promoted view lookup in draw.rs")
+}
+
+/// Wave 6 (LMB v0.6.3): zero-alloc single-read stand in draw.rs (`LARP_SINGLE_READ_STAND`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn single_read_stand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_SINGLE_READ_STAND", "single-read stand fast path in draw.rs")
+}
+
+/// Wave 6 (LMB v0.6.3): fast descriptor shape lookup (`LARP_DESC_SHAPE_FAST`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn desc_shape_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_DESC_SHAPE_FAST", "fast descriptor shape path")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Explicit, explicit, flag_on, resolve};

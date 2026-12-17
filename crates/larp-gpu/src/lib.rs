@@ -166,6 +166,8 @@ mod stall;
 pub use stall::ticks;
 pub mod streamed;
 #[allow(dead_code)]
+pub(crate) mod keptagain;
+#[allow(dead_code)]
 mod t4;
 pub mod tablefill;
 #[allow(dead_code)]
@@ -176,6 +178,8 @@ pub(crate) mod uber_guard;
 pub(crate) mod uber_spec;
 #[allow(dead_code)]
 pub(crate) mod untile_sw4kb;
+#[allow(dead_code)]
+pub(crate) mod viking_drop;
 mod vmcalls;
 #[allow(dead_code)]
 pub(crate) mod w4;

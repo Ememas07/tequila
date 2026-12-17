@@ -391,8 +391,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     bool rtEnable = cb5504_d[31].w != 0u;
     bool rtFilterMode = cb5504_d[43].z != 0u;
     uint flags2 = 0u;
+    uint gbufType = 0u;
+    bool gbufBit3 = false;
+    bool isType2 = false;
     bool waterMaskBit = false;
-    uint rtBits;
+    bool skipWaterRT = false;
     float3 specN;
     float3 Nbase = float3(0.0f, 0.0f, 1.0f);
     float3 Ncoat = float3(0.0f, 0.0f, 1.0f);
@@ -428,13 +431,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         float wetMask = saturate(wetScale * wetRaw);
 
         // Water/environment classification mask & outMatClass write.
-        uint2 maskDim = WaveReadLaneFirst(envBuf.Load2(envBias + 900u));
+        uint2 maskDim = envBuf.Load2(envBias + 900u);
         uint2 maskCoord = uint2(min(maskDim.x - 1u, pix.x), min(maskDim.y - 1u, pix.y >> 4u));
 
         uint waterWord = asuint(waterMaskTex.Load(int3(maskCoord, 0)).x);
         waterMaskBit = (waterWord & (1u << (pix.y & 15u))) != 0u;
 
-        bool skipWaterRT = false;
         // Consume both coordinates and the bit here, before material decode. Bit 10
         // and foliage are already final and never take the stochastic RT path.
         [branch]
@@ -444,10 +446,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             uint w2 = asuint(waterMask2Tex.Load(int3(maskCoord, 0)).x);
             skipWaterRT = (w2 & (1u << (pix.y & 15u))) == 0u;
         }
-
-        // Carry only the RT inputs used after material and lobe selection.
-        rtBits = (gbMetaY & 15u) | (matId << 4u) | select(skipWaterRT, 512u, 0u) |
-                 select(rtEnable, 1024u, 0u) | select(rtFilterMode, 2048u, 0u);
 
         uint flags5696 = cb5696_d[3].w; // +48 .w
 
@@ -466,28 +464,23 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
         float4 gbNorm = gbNormTex.Load(int3(pix, 0));
         float4 gbSpec = gbSpecTex.Load(int3(pix, 0));
-        // The common base materials need neither auxiliary nor extension data.
-        float4 gbAux = 0.0f;
+        float4 gbAux  = gbAuxTex.Load(int3(pix, 0));
+        // Only coat, anisotropy, SSS, foliage, eye and car paths use extensions.
         float4 gbExt = 0.0f;
         [branch]
         if ((matFlags & (1u | 4u | 8u | 128u | 1024u | 8192u)) != 0u)
         {
             gbExt = gbExtTex.Load(int3(pix, 0));
-            gbAux = gbAuxTex.Load(int3(pix, 0));
         }
 
-        uint gbufType = gbMetaY & 7u;
+        gbufBit3 = ((gbMetaY >> 3u) & 1u) != 0u;
+        gbufType = gbMetaY & 7u;
+        isType2  = (gbufType == 2u);
 
         float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
-        // Only eyes and cars can change the raw wetness or blend a wet
-        // normal before lobe selection. Dry waves skip the second decode.
-        [branch]
-        if (WaveActiveAnyTrue((wetMask > 0.0f) | ((matFlags & 9216u) != 0u)))
-        {
-            Nwet = decode_oct24(gb1.xyz);
-        }
+        Nwet           = decode_oct24(gb1.xyz);
         auxInvY        = 1.0f - gbAux.y;
 
         // Material unpacker (unified replacement for L848..L2659).
@@ -509,7 +502,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         if ((matFlags & 128u) != 0u)
         {
             // Foliage / hair-card (matId 6; tangent is dead since bit 2 == 0).
-            // Foliage always retains rtFlag, so its albedo is never consumed.
+            baseColor    = waterMaskBit ? float3(0.00583526213f, 0.00583526213f, 0.00583526213f)
+                                        : float3(0.0464609563f,  0.0464609563f,  0.0464609563f);
+            baseColor *= max(0.5f, saturate(21.5234489f * baseAlb.x));
             float3 Nfuzz = decode_oct_snorm2(mad(gbExt.zw, 2.0f, -1.0f));
             Ndiff = (gbufType == 5u) ? safe_normalize(mad(0.99000001f, Nbase, Nfuzz), Nbase) : Nfuzz;
         }
@@ -635,79 +630,113 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 Nbase = safe_normalize(lerp(Nbase, Nwet, blendWetW), Nbase);
             }
         }
-        else if ((matFlags & 1u) != 0u)
+        else if ((matFlags & 5u) == 5u)
         {
-            // Clearcoat. Materials 13, 15, 16 and 17 share one tangent-space
-            // normal transform. Material 14 uses the base normal.
-            if (matId == 1u)
+            // Anisotropic + clearcoat (matId 13).
+            uint q2 = (uint)mad(3.98437476f, gbExt.x, 0.00392156886f);
+            float rem2 = saturate(4.04761887f * mad(-0.250980407f, (float)q2, gbExt.x));
+            anisoSignBit = (q2 >> 1u) & 1u;
+            Tvec      = rot_onb_1bit(N, rem2, (q2 & 1u) != 0u);
+            Ncoat     = ts_hemi_oct_to_world(N, gbExt.zw);
+            unpack_1bit_coat(gbSpec.w, coatW, coatF0);
+            coatRough = gbExt.y;
+            aniso     = 0.800000012f;
+        }
+        else if ((matFlags & 32769u) == 32769u)
+        {
+            // Clearcoat + weave/flake (matId 14, 15).
+            if ((matFlags & 65536u) == 0u)
             {
-                Ncoat = decode_oct24(gbExt.yzw);
-            }
-            else if (matId != 14u)
-            {
-                Ncoat = ts_hemi_oct_to_world(N, gbExt.zw);
-            }
-
-            if (matId == 15u || matId == 16u)
-            {
-                uint u8 = (uint)(255.0f * gbSpec.w);
-                coatW     = (float)(u8 & 15u) * 0.0666666701f;
-                coatRough = (float)((u8 >> 4u) & 15u) * 0.0666666701f;
-                uint q = matId == 15u ? (uint)(255.0f * gbExt.y)
-                                     : (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
-                coatF0 = q != 0u ? 0.0799999982f : 0.0399999991f;
+                // matId 14 (tangent is dead since bit 2 == 0).
+                unpack_1bit_coat(gbSpec.w, coatW, coatF0);
+                coatRough = gbExt.w;
             }
             else
             {
-                unpack_1bit_coat(gbSpec.w, coatW, coatF0);
-                coatRough = select(matId == 1u, gbExt.x, select(matId == 14u, gbExt.w, gbExt.y));
-            }
-
-            if (matId == 13u)
-            {
-                uint q2 = (uint)mad(3.98437476f, gbExt.x, 0.00392156886f);
-                float rem2 = saturate(4.04761887f * mad(-0.250980407f, (float)q2, gbExt.x));
-                anisoSignBit = (q2 >> 1u) & 1u;
-                Tvec = rot_onb_1bit(N, rem2, (q2 & 1u) != 0u);
-                aniso = 0.800000012f;
+                // matId 15.
+                uint u8 = (uint)(255.0f * gbSpec.w);
+                coatW     = (float)(u8 & 15u) * 0.0666666701f;
+                coatRough = (float)((u8 >> 4u) & 15u) * 0.0666666701f;
+                Ncoat     = ts_hemi_oct_to_world(N, gbExt.zw);
+                coatF0    = (((uint)(255.0f * gbExt.y)) != 0u) ? 0.0799999982f : 0.0399999991f;
             }
         }
-        else
+        else if ((matFlags & 3u) == 3u)
         {
-            // Includes the SSS paths (18..20) and the general fallback.
-            // Material 24 has neither a specular flag update nor a live tangent.
-            if ((matFlags != 0u) & (matId != 24u) & ((matFlags & (4096u | 16912u)) == 0u) & (gbSpec.w > 0.0f))
+            // Skin/fabric + clearcoat (matId 16).
+            Ncoat = ts_hemi_oct_to_world(N, gbExt.zw);
+            uint u8 = (uint)(255.0f * gbSpec.w);
+            coatW     = (float)(u8 & 15u) * 0.0666666701f;
+            coatRough = (float)((u8 >> 4u) & 15u) * 0.0666666701f;
+            uint q1   = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
+            coatF0    = (q1 != 0u) ? 0.0799999982f : 0.0399999991f;
+        }
+        else if ((matFlags & 4097u) == 4097u)
+        {
+            // Dual-lobe clearcoat (matId 17).
+            Ncoat     = ts_hemi_oct_to_world(N, gbExt.zw);
+            unpack_1bit_coat(gbSpec.w, coatW, coatF0);
+            coatRough = gbExt.y;
+        }
+        else if ((matFlags & 12u) == 12u)
+        {
+            // Anisotropic + SSS (matId 18, 19).
+            uint q1 = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
+            aniso = mad(saturate(2.00787401f * mad(-0.501960814f, (float)q1, gbExt.y)), 2.0f, -1.0f);
+            Tvec  = rot_onb_1bit(N, gbExt.x, (q1 & 1u) != 0u);
+            uint p16 = (((uint)(255.0f * gbExt.w)) << 8u) + (uint)(255.0f * gbExt.z);
+            sssRgb   = decode_rgb555_srgb(p16);
+            sssBit15 = (p16 > 32767u) ? 1u : 0u;
+            if ((matFlags & 32u) == 0u)
+            {
+                sssRough = asfloat(matBuf.Load(matBias + 316u));
+            }
+            else
+            {
+                sssRough  = gbSpec.y;
+                baseColor = baseAlb.rrr;
+            }
+            if (gbSpec.w > 0.0f)
             {
                 flags |= 16u;
             }
-            if ((matFlags & 4u) != 0u)
+        }
+        else if ((matFlags & 10u) == 10u)
+        {
+            // SSS cloth/skin (matId 20).
+            sssRgb = sqrt(gb0.xyz) * gbExt.w;
+            if (gbSpec.w > 0.0f)
             {
-                // Anisotropic (2, 18, 19).
+                flags |= 16u;
+            }
+        }
+        else if ((matFlags & 32832u) != 32832u)
+        {
+            // General fallback (matId 0..5, 7..12, 23, 25..28, 30, 31; matId 24 has only dead tangent).
+            if ((matFlags & (4096u | 16912u)) == 0u)
+            {
+                if ((matFlags & 1u) != 0u)
+                {
+                    // Clearcoat (matId 1).
+                    Ncoat = decode_oct24(gbExt.yzw);
+                    unpack_1bit_coat(gbSpec.w, coatW, coatF0);
+                    coatRough = gbExt.x;
+                }
+                else if ((matFlags != 0u) && (gbSpec.w > 0.0f))
+                {
+                    flags |= 16u;
+                }
+            }
+            if ((flags & 4u) != 0u)
+            {
+                // Anisotropic (matId 2).
                 uint q1 = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
                 aniso = mad(saturate(2.00787401f * mad(-0.501960814f, (float)q1, gbExt.y)), 2.0f, -1.0f);
                 Tvec  = rot_onb_1bit(N, gbExt.x, (q1 & 1u) != 0u);
             }
-            if ((matFlags & 12u) == 12u)
+            if ((flags & 8u) != 0u)
             {
-                uint p16 = (((uint)(255.0f * gbExt.w)) << 8u) + (uint)(255.0f * gbExt.z);
-                sssRgb   = decode_rgb555_srgb(p16);
-                sssBit15 = (p16 > 32767u) ? 1u : 0u;
-                if ((matFlags & 32u) == 0u)
-                {
-                    sssRough = asfloat(matBuf.Load(matBias + 316u));
-                }
-                else
-                {
-                    sssRough  = gbSpec.y;
-                    baseColor = baseAlb.rrr;
-                }
-            }
-            else if (matId == 20u)
-            {
-                sssRgb = sqrt(gb0.xyz) * gbExt.w;
-            }
-            else if (matId == 7u)
-            {
+                // SSS (matId 7).
                 sssRgb   = gbExt.xyz;
                 sssRough = gbExt.w;
             }
@@ -736,9 +765,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint frame1520 = envBuf.Load(envBias + 1520u);
         float ignLobe = eval_ign(float2(pix), (float)((frame1520 + 18u) & 63u));
 
-        bool wetPick = hasWet & ((ignLobe < saturate(5.0f * wetEff)) | hasBit10);
-        bool coatPick = ((flags & 1025u) == 1u) & (coatWEff > 0.0f) & (ignLobe < saturate(coatWEff + coatWEff));
-        bool primaryWet = (gbufType == 2u) ? (coatPick & hasWet) : wetPick;
+        bool wetPick = hasWet && ((ignLobe < saturate(5.0f * wetEff)) || hasBit10);
+        bool coatPick = ((flags & 1025u) == 1u) && (coatWEff > 0.0f) && (ignLobe < saturate(coatWEff + coatWEff));
+        bool primaryWet = isType2 ? (coatPick && hasWet) : wetPick;
         specN = primaryWet ? Nwet : (coatPick ? Ncoat : Nbase);
 
         sssEff = hasBit3 ? (sssRgb * auxInvY) : float3(1.0f, 1.0f, 1.0f);
@@ -857,7 +886,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
     bool rtFlag = true;
-    if ((rtBits & 1024u) != 0u)
+    if (rtEnable)
     {
         if ((flags2 & 1024u) != 0u)
         {
@@ -865,12 +894,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         }
         else if (((flags2 & 128u) == 0u) & (lobe0 != 1u))
         {
-            uint gbufType = rtBits & 7u;
-            bool gbufBit3 = (rtBits & 8u) != 0u;
-            bool isType2 = gbufType == 2u;
-            bool skipWaterRT = (rtBits & 512u) != 0u;
-            bool filterRT = (rtBits & 2048u) != 0u;
-            bool needEval = !filterRT || (!skipWaterRT && gbufType != 3u &&
+            bool needEval = !rtFilterMode || (!skipWaterRT && gbufType != 3u &&
                 !(gbufType == 4u && (flags2 & 16u) != 0u && specRoughAdj > 0.0f));
             if (needEval)
             {
@@ -911,7 +935,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     }
     else
     {
-        uint mEff  = (ud[1].z == 1u) ? 30u : ((rtBits >> 4u) & 31u);
+        uint mEff  = (ud[1].z == 1u) ? 30u : matId;
         uint mTest = (((flags2 & 4u) != 0u) & (lobe0 == 0u)) ? mEff : 0u;
         uint low2  = ((mTest == 2u) | (mTest == 30u)) ? 2u : ((mTest == 13u) ? 3u : 1u);
         giFlags   |= low2;

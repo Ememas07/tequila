@@ -1502,6 +1502,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) mod blobs_pack;
+pub(crate) mod catalog;
 mod created;
 #[allow(dead_code)]
 pub(crate) mod cs_canon;
