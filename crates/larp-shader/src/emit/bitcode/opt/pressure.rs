@@ -36,8 +36,13 @@ pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
     if warps == 0 || warps > 32 {
         return None;
     }
-    let resident = |n: u8| (4 * (512 / u32::from(n).next_multiple_of(8))).min(48) / warps;
-    if target != 32 && resident(target) <= resident(regs) {
+    // A one-warp CTA can hit the block limit before the register limit.
+    // Pixel scheduling has no CTA limit and retains its 32-register headroom.
+    let resident = |n: u8| {
+        let groups = partition_warps(usize::from(n)) / warps as usize;
+        if ctx.is_compute { groups.min(24) } else { groups }
+    };
+    if (ctx.is_compute || target != 32) && resident(target) <= resident(regs) {
         return None;
     }
     Some(32 - usize::from(regs - target))
@@ -49,7 +54,9 @@ pub(super) fn cliff_target(regs: u8) -> Option<u8> {
         // Ada and Blackwell hold all 48 warps of an SM at 40 registers.
         41..=48 => 40,
         49..=56 => 48,
+        57..=64 => 56,
         65..=72 => 64,
+        73..=80 => 72,
         81..=90 => 80,
         97..=112 => 96,
         129..=152 => 128,
@@ -88,10 +95,16 @@ const REG_STEP: usize = 8;
 /// The most registers a thread may own before the compiler spills.
 const MOST_REGS: usize = 255;
 
-/// Warps of 32 threads one SM can hold at `regs` registers each.
+/// Whole-SM upper bound, before assigning warps to register partitions.
 pub(in crate::emit::bitcode) fn resident_warps(regs: usize) -> usize {
     let per_thread = regs.max(1).next_multiple_of(REG_STEP);
     (SM_REGISTERS / (per_thread * 32)).min(SM_WARPS)
+}
+
+/// Each of the four schedulers has its own quarter of the register file.
+/// A leftover fraction of a warp in one partition cannot help another.
+fn partition_warps(regs: usize) -> usize {
+    resident_warps(regs) / 4 * 4
 }
 
 /// Whether a peak of `after` half registers keeps the occupancy `before`
@@ -100,7 +113,7 @@ pub(in crate::emit::bitcode) fn resident_warps(regs: usize) -> usize {
 /// clear of spilling.
 pub(in crate::emit::bitcode) fn keeps_occupancy(before: usize, after: usize) -> bool {
     let (before, after) = (before.div_ceil(HALF_REG), after.div_ceil(HALF_REG));
-    after <= before || (after <= MOST_REGS && resident_warps(after) >= resident_warps(before))
+    after <= before || (after <= MOST_REGS && partition_warps(after) >= partition_warps(before))
 }
 
 /// Per block: the peak of [`Pressure`] in half registers (`None`: an empty module).
@@ -489,11 +502,11 @@ fn ada_only_budgets_cliffs_that_fit_more_groups() {
         host_wave: 32,
         ..OptContext::default()
     };
-    for r in [80, 91, 96, 113, 128, 153, 168, 193, 248, 255] {
+    for r in [91, 96, 113, 128, 153, 168, 193, 248, 255] {
         assert_eq!(cliff_cap(r, &ctx), None);
     }
     for r in [
-        33, 39, 41, 48, 49, 56, 65, 72, 81, 88, 89, 90, 97, 112, 129, 152, 169, 192,
+        33, 39, 41, 48, 49, 56, 57, 64, 65, 72, 73, 80, 81, 88, 89, 90, 97, 112, 129, 152, 169, 192,
     ] {
         assert!(cliff_cap(r, &ctx).is_some());
     }
@@ -509,6 +522,29 @@ fn ada_only_budgets_cliffs_that_fit_more_groups() {
     ctx.total_lds_dwords = 0;
     ctx.host_wave = 64;
     assert_eq!(cliff_cap(129, &ctx), None);
+}
+
+#[test]
+fn ada_partitions_and_complete_compute_groups_gate_sink_trials() {
+    for (regs, warps) in [(40, 48), (48, 40), (56, 36), (64, 32), (72, 28), (80, 24), (96, 20)] {
+        assert_eq!(partition_warps(regs), warps);
+        assert!(!keeps_occupancy(regs * HALF_REG, regs * HALF_REG + 1));
+    }
+    // 88 and 96 both fit five warps per scheduler.
+    assert!(keeps_occupancy(88 * HALF_REG, 96 * HALF_REG));
+    let mut ctx = OptContext { host_wave: 32, is_compute: true, threads: Some([32, 1, 1]), ..Default::default() };
+    for regs in [33, 41, 49, 57, 65, 73] {
+        assert_eq!(cliff_cap(regs, &ctx), None);
+    }
+    assert_eq!(cliff_cap(81, &ctx), Some(31));
+    ctx.threads = Some([128, 1, 1]);
+    for regs in [49, 57, 65, 73, 81] {
+        assert_eq!(cliff_cap(regs, &ctx), Some(31));
+    }
+    ctx.threads = Some([256, 1, 1]);
+    for regs in [57, 73] {
+        assert_eq!(cliff_cap(regs, &ctx), None);
+    }
 }
 
 #[test]
