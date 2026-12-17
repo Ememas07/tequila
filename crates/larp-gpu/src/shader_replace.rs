@@ -1,6 +1,9 @@
 //! Our own compiled shaders in place of the translator's output, chosen by
 //! the title program's hash (the binding contract: `shaders/replace/README.md`).
 //!
+//! `LARP_SHADER_REPLACE=0` (or `off`) turns every replacement off ([`open`]
+//! then reads no folder) unless a folder of that name exists.
+//!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
@@ -353,6 +356,59 @@ fn face_rig_supported(amd: bool, wine: bool, wave: u32, null: u32, heap_view: u3
     amd && wine && wave == 64 && null == 999_999 && heap_view == 606_783
 }
 
+// Tequila 0.4.0 multi-GPU safety (audits/audit-gpu-vram-shaders.md). The Wave 7
+// compute replacement was written and measured for NVIDIA only. Its translation
+// is the portable path everywhere else.
+const WAVE7_NVIDIA: u64 = 0x5772_4872_8544_d74b;
+
+// These replacements declare `[WaveSize(32)]`. A host whose largest wave is
+// narrower (some Intel Arc drivers report 8-16) cannot create the pipeline, so
+// these programs keep their translation there. RDNA (32-64) and NVIDIA (32) pass.
+const WAVE32_ONLY: [u64; 9] = [
+    0x0908_c3a8_5098_c08c,
+    0x2dc3_64df_5d32_78b8,
+    0x34fb_51b8_a031_2e82,
+    0x5772_4872_8544_d74b,
+    0x776d_835d_a5ff_a646,
+    0x940c_2635_dc13_12f4,
+    0xdf11_dcd0_12cd_7382,
+    0xeae3_498e_6553_afa8,
+    0xf0c9_1b4d_2578_f5bf,
+];
+
+/// Whether the host can run replacement `hash`: [`WAVE7_NVIDIA`] needs NVIDIA,
+/// and the [`WAVE32_ONLY`] programs need a largest wave of at least 32 lanes.
+fn host_allows(hash: u64, nvidia: bool, max_wave: u32) -> bool {
+    if hash == WAVE7_NVIDIA && !nvidia {
+        return false;
+    }
+    !(WAVE32_ONLY.contains(&hash) && max_wave < 32)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the `(nvidia, max_wave)` host [`host`] reports.
+    /// Unset means an NVIDIA wave32 host, so tests of other gates see every replacement.
+    static TEST_HOST: std::cell::Cell<Option<(bool, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host as [`host_allows`] reads it: whether it is NVIDIA, and its largest wave.
+fn host() -> (bool, u32) {
+    #[cfg(test)]
+    return TEST_HOST.get().unwrap_or((true, 32));
+    #[cfg(not(test))]
+    (larp_shader::emit::host_nvidia(), larp_shader::emit::host_max_wave())
+}
+
+/// Whether `LARP_SHADER_REPLACE` turns the replacements off: `0` or `off`
+/// (any case), unless a folder of that name exists. A real pack named `0`
+/// still wins, as `rt::opt` expects.
+fn kill_switch(value: Option<&std::ffi::OsStr>, is_dir: impl FnOnce(&Path) -> bool) -> bool {
+    let Some(value) = value else { return false };
+    let off = value == "0" || value.to_str().is_some_and(|v| v.eq_ignore_ascii_case("off"));
+    off && !is_dir(Path::new(value))
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -439,6 +495,10 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
+        if kill_switch(std::env::var_os("LARP_SHADER_REPLACE").as_deref(), Path::is_dir) {
+            tracing::info!("LARP_SHADER_REPLACE=0: shader replacements are off, every program uses its translation");
+            return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new() });
+        }
         let dir = folder()?;
         read(&dir, bundled_dir(&dir))
     }).as_ref().map(|_| ()).map_err(Clone::clone)
@@ -479,6 +539,10 @@ impl Replacements {
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+            return None;
+        }
+        let (nvidia, max_wave) = host();
+        if !host_allows(key.0.0, nvidia, max_wave) {
             return None;
         }
         if key == FACE_RIG && !face_rig_supported(
@@ -1730,6 +1794,111 @@ pub(crate) fn report() {
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, needs_shadow_od, retired};
     use std::sync::OnceLock;
+
+    #[test]
+    fn wave7_compute_is_nvidia_only() {
+        use super::{WAVE7_NVIDIA, host_allows};
+        assert!(host_allows(WAVE7_NVIDIA, true, 32));
+        for wave in [0, 16, 32, 64] {
+            assert!(!host_allows(WAVE7_NVIDIA, false, wave));
+        }
+    }
+
+    #[test]
+    fn wave32_replacements_need_a_32_lane_host() {
+        use super::{WAVE32_ONLY, WAVE7_NVIDIA, host_allows};
+        for hash in WAVE32_ONLY {
+            for nvidia in [false, true] {
+                if hash == WAVE7_NVIDIA && !nvidia {
+                    continue;
+                }
+                assert!(host_allows(hash, nvidia, 32), "{hash:016x}");
+                assert!(host_allows(hash, nvidia, 64), "{hash:016x}");
+                assert!(!host_allows(hash, nvidia, 16), "{hash:016x}");
+                assert!(!host_allows(hash, nvidia, 8), "{hash:016x}");
+            }
+        }
+        // Every other replacement is unaffected, whatever the host.
+        assert!(host_allows(0x0aa7_9340_9479_4dbf, false, 16));
+        assert!(host_allows(0x191e_caed_66ee_a3b1, false, 0));
+    }
+
+    #[test]
+    fn wave32_list_matches_the_sources() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for hash in super::WAVE32_ONLY {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            assert!(text.contains("[WaveSize(32)]"), "{} has no [WaveSize(32)]", path.display());
+        }
+    }
+
+    #[test]
+    fn active_drops_replacements_the_host_cannot_run() {
+        use super::{TEST_HOST, WAVE32_ONLY, WAVE7_NVIDIA};
+        struct Restore(Option<(bool, u32)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_HOST.set(self.0);
+            }
+        }
+        let file = || File {
+            path: std::path::PathBuf::from("replacement.compute.dxil"),
+            bytes: vec![1],
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            interface: None,
+            heap: false,
+            cbvs: Vec::new(),
+            srvs: Vec::new(),
+            srv_shift_dword: None,
+            tsrvs: Vec::new(),
+            tsrv_shift_dword: None,
+            tuavs: Vec::new(),
+        };
+        let other = 0x1111_2222_3333_4444;
+        let mut files = std::collections::HashMap::new();
+        for hash in WAVE32_ONLY.into_iter().chain([other]) {
+            files.insert((ReplacementHash(hash), "compute"), file());
+        }
+        let folder = Replacements { files, shadow_od: OnceLock::new() };
+        let seen = |hash| folder.active((ReplacementHash(hash), "compute"), false).is_some();
+
+        let _restore = Restore(TEST_HOST.replace(Some((true, 32))));
+        assert!(WAVE32_ONLY.into_iter().all(seen));
+        TEST_HOST.set(Some((false, 64)));
+        assert!(!seen(WAVE7_NVIDIA));
+        assert!(WAVE32_ONLY.into_iter().filter(|&h| h != WAVE7_NVIDIA).all(seen));
+        TEST_HOST.set(Some((false, 16)));
+        assert!(!WAVE32_ONLY.into_iter().any(seen));
+        assert!(seen(other));
+        TEST_HOST.set(Some((true, 0)));
+        assert!(!WAVE32_ONLY.into_iter().any(seen));
+        assert!(seen(other));
+    }
+
+    #[test]
+    fn kill_switch_is_zero_or_off_unless_such_a_folder_exists() {
+        use super::kill_switch;
+        use std::ffi::OsStr;
+        let none = |_: &std::path::Path| false;
+        for v in ["0", "off", "OFF", "Off"] {
+            assert!(kill_switch(Some(OsStr::new(v)), none), "{v}");
+            assert!(!kill_switch(Some(OsStr::new(v)), |_| true), "{v} as a folder");
+        }
+        for v in ["1", "", "shader-replace", "C:\\packs\\0", "no"] {
+            assert!(!kill_switch(Some(OsStr::new(v)), none), "{v}");
+        }
+        assert!(!kill_switch(None, none));
+    }
+
+    #[test]
+    fn empty_replacements_have_the_identity_rt_opt_reads_as_off() {
+        let folder = Replacements { files: std::collections::HashMap::new(), shadow_od: OnceLock::new() };
+        assert_eq!(folder.identity(false), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
+        assert_eq!(folder.identity(true), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
+    }
 
     #[test]
     fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {
