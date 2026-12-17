@@ -371,7 +371,8 @@ fn absolute_jump(to: usize) -> [u8; 14] {
 }
 
 // The Scarlett route-6 restore follows the Pad group analysis in
-// larp-more-better v0.6.1 (#132). No police radio or other source overrides.
+// larp-more-better v0.6.1 and v0.6.3 (#132, GPL-3.0-or-later).
+// No police radio or other source overrides.
 #[cfg(windows)]
 mod speaker {
     use super::*;
@@ -460,15 +461,14 @@ mod speaker {
             if expected - GROUP_SIZE != haptics {
                 return None;
             }
-            // SEND writes a single channel. Ask for mono so it can be
-            // duplicated at the endpoint without playing an empty right side.
+            // Keep the mono request. The mixer may widen the group to the
+            // host layout, but SEND still writes only channel zero.
             let group = create(manager, c"Pad".as_ptr().cast(), 1, 1, 0, -1);
             // CREATE increments the count before it allocates the channel.
             // An exhausted audio pool can leave a group with no buffer.
             if group != expected
                 || *((manager + GROUP_COUNT) as *const u32) != id + 1
-                || *((group + GROUP_CHANNELS) as *const u32) != 1
-                || *((group + GROUP_BUFFERS) as *const usize) == 0
+                || pad_source(group).is_none()
             {
                 return None;
             }
@@ -521,16 +521,41 @@ mod speaker {
         )
     }
 
+    // LMB #132. SEND's R9D is zero even for 5.1/7.1. Other planes may
+    // be absent or contain unrelated data. Do not downmix the game's
+    // surround bus into the pad or change the four-channel USB layout.
+    // SAFETY: group is live during creation or this output callback. At
+    // creation only inspect the pointer, before samples have been mixed.
+    unsafe fn pad_source(group: usize) -> Option<(u32, *const [f32; FRAME])> {
+        if group == 0 {
+            return None;
+        }
+        unsafe {
+            let channels = *((group + GROUP_CHANNELS) as *const u32);
+            if !matches!(channels, 1 | 2 | 6 | 8) {
+                return None;
+            }
+            let first = *((group + GROUP_BUFFERS) as *const *const [f32; FRAME]);
+            (!first.is_null() && first.is_aligned()).then_some((channels, first))
+        }
+    }
+
+    // SAFETY: during output, channel zero holds FRAME initialized floats.
+    unsafe fn capture_mono(group: usize, queue: &SpeakerQueue) -> Option<u32> {
+        let (channels, first) = unsafe { pad_source(group)? };
+        let mono = unsafe { &*first };
+        queue.push(mono, mono);
+        Some(channels)
+    }
+
     // SAFETY: only the current live output group can be read, never a
     // cached pointer from a previous mixer or another group's buffers.
     pub(super) unsafe fn capture(group: usize) {
         if group == 0 || GROUP.load(Ordering::Acquire) != group || route() == 0 {
             return;
         }
-        if let Some((left, right)) = unsafe { buffers(group) } {
-            SPEAKER_QUEUE.push(left, right);
+        if let Some(channels) = unsafe { capture_mono(group, &SPEAKER_QUEUE) } {
             if LOG.load(Ordering::Relaxed) && FIRST_CHANNELS.load(Ordering::Relaxed) == 0 {
-                let channels = if std::ptr::eq(left, right) { 1 } else { 2 };
                 let _ = FIRST_CHANNELS.compare_exchange(
                     0,
                     channels,
@@ -544,7 +569,7 @@ mod speaker {
     // Report from the player, keeping the mixer free of logging locks.
     pub(super) fn log_first_frame() {
         let channels = FIRST_CHANNELS.load(Ordering::Acquire);
-        if matches!(channels, 1 | 2) {
+        if matches!(channels, 1 | 2 | 6 | 8) {
             FIRST_CHANNELS.store(u32::MAX, Ordering::Relaxed);
             tracing::info!(
                 channels,
@@ -757,6 +782,40 @@ mod speaker {
             RESUME.store(0, Ordering::Relaxed);
             VirtualFree(relay as *mut _, 0, MEM_RELEASE);
             VirtualFree(image, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn route_six_duplicates_only_the_send_plane_beside_stereo_actuators() {
+        let queue = SpeakerQueue::new();
+        let mut group = [0usize; GROUP_SIZE / 8];
+        let ptr = group.as_mut_ptr() as usize;
+        let mono = std::array::from_fn::<_, FRAME, _>(|i| i as f32 / FRAME as f32);
+        let unrelated = [-0.75f32; FRAME];
+        // SAFETY: private aligned group and live planes. Test both absent
+        // and unrelated data in other channels.
+        unsafe {
+            let width = (ptr + GROUP_CHANNELS) as *mut u32;
+            let planes = (ptr + GROUP_BUFFERS) as *mut *const f32;
+            *planes = mono.as_ptr();
+            *planes.add(2) = unrelated.as_ptr();
+            for channels in [1, 2, 6, 8] {
+                *width = channels;
+                *planes.add(1) = if channels == 6 { std::ptr::null() } else { unrelated.as_ptr() };
+                assert_eq!(capture_mono(ptr, &queue), Some(channels));
+                let mut speaker = [[0.0; 2]; FRAME];
+                assert_eq!(queue.pop_into(&mut speaker), FRAME);
+                let mut output = [0.0; FRAME * 4];
+                interleave(&[[0.25, -0.5]; FRAME], 1.0, &speaker, 1.0, 4, &mut output);
+                for (frame, sample) in output.chunks_exact(4).zip(mono) {
+                    assert_eq!(frame, [sample, sample, 0.25, -0.5]);
+                }
+            }
+            *width = 0;
+            assert_eq!(capture_mono(ptr, &queue), None);
+            *width = 8;
+            *planes = std::ptr::null();
+            assert_eq!(capture_mono(ptr, &queue), None);
         }
     }
 
