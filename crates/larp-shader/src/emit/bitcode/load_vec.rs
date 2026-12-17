@@ -9,15 +9,14 @@
 //! Wave 4 audit against larp-more-better v0.6.3 `load_vec.rs`
 //! (GPL-3.0-or-later): its `LARP_E3_LOAD_VEC_WIDE` rules (i32 runs, the
 //! 192-instruction uniform span, shifted and clamped offsets, table spans)
-//! are all here. What v0.6.3 adds is the register budget: a run spread over
-//! more than [`MAX_SPAN`] instructions keeps every later lane live from the
-//! first read, so it only combines while the block's register peak keeps the
-//! SM's occupancy (the 40/48/56/64/80-register cliffs of Ada and Blackwell).
+//! use the per-hash span and pressure budget. Even short runs must keep
+//! the block peak neutral by default. Only an explicit wide opt-in allows
+//! growth, and then only strictly inside the current occupancy tier.
 
 use std::collections::BTreeMap;
 
 use super::opt::pressure::{HALF_REG, block_register_peaks, keeps_occupancy};
-use super::opt::{Effect, LOADS};
+use super::opt::{Effect, LOADS, WidenTrial};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V, for_each_operand, pred, successors};
 use crate::emit::shader::{
     ROOT_CBV_SPACE, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES_COUNT, SLOT_TABLES,
@@ -27,6 +26,33 @@ const MAX_SPAN: usize = 64;
 const UNIFORM_SPAN: usize = 192;
 const RAW_LIMIT: u32 = 0x7fff_ffc0;
 const TABLE_BYTES: u32 = 1 << 29;
+
+// A span override controls search distance, never the safety checks.
+// Older coalescers lack wave uniformity proofs and take only the short span.
+pub(super) fn load_span() -> usize {
+    crate::emit::by_hash::current_tune()
+        .and_then(|tv| tv.load_vec_span)
+        .map_or(UNIFORM_SPAN, usize::from)
+}
+
+pub(super) fn short_span() -> usize {
+    load_span().min(MAX_SPAN)
+}
+
+pub(super) fn wide_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_E3_LOAD_VEC_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(super) fn widening_fits(before: usize, after: usize, wide: bool) -> bool {
+    if after <= before {
+        return true;
+    }
+    // Keep a register of slack at every allocation boundary, including
+    // Ada's 40/48/64/80 steps. Count half registers before rounding.
+    let limit = before.div_ceil(HALF_REG).max(1).next_multiple_of(8);
+    wide && after.div_ceil(HALF_REG) < limit && keeps_occupancy(before, after)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Facts {
@@ -112,8 +138,9 @@ impl Module {
             return false;
         }
         let mut changed = false;
-        if passes & LOADS != 0 {
+        if passes & LOADS != 0 && load_span() != 0 {
             changed = self.join_table_words() != 0;
+            changed |= self.fuse_cbuffer_rows(false);
             changed |= self.vectorize_raw_loads();
         }
         changed | (self.propagate_raw_alignment() != 0)
@@ -369,6 +396,11 @@ impl Module {
     // use (or passing the aggregate through a phi) rules out changing its mask.
     fn raw_uses(&self) -> Vec<Uses> {
         let mut uses = vec![Uses::None; self.insts.len()];
+        for md in &self.mds {
+            if let super::MdDef::Value(_, V::Inst(id)) = *md {
+                uses[id as usize] = Uses::Invalid;
+            }
+        }
         for block in &self.blocks {
             for &id in block.phis.iter().chain(&block.body) {
                 match &self.insts[id as usize].op {
@@ -546,6 +578,13 @@ impl Module {
     }
 
     fn combine_raw(&mut self, tables: bool) -> usize {
+        self.combine_with_span(tables, load_span())
+    }
+
+    fn combine_with_span(&mut self, tables: bool, span_limit: usize) -> usize {
+        if span_limit == 0 || self.blocks.is_empty() {
+            return 0;
+        }
         let reached = self.reached();
         let effects = self.effects();
         let mut facts = None;
@@ -590,6 +629,11 @@ impl Module {
                     let Some((terms, delta)) = self.raw_address(addr, facts) else {
                         continue;
                     };
+                    // DXIL scalar alignment already guarantees dword alignment
+                    // on dynamic views. Reject contradictory constant offsets.
+                    if terms == [None, None] && !delta.is_multiple_of(4) {
+                        continue;
+                    }
                     (Base::Sum(terms), delta)
                 };
                 let uses = uses.get_or_insert_with(|| self.raw_uses());
@@ -639,6 +683,9 @@ impl Module {
                         }
                         let first = run.iter().min_by_key(|l| l.pos).unwrap();
                         let span = run.iter().map(|l| l.pos).max().unwrap() - first.pos;
+                        if span > span_limit {
+                            continue;
+                        }
                         if span > MAX_SPAN {
                             if tables || span > UNIFORM_SPAN {
                                 continue;
@@ -682,6 +729,10 @@ impl Module {
             }
         }
         let count = runs.len() + guarded.len();
+        if count == 0 {
+            return 0;
+        }
+        let trial = WidenTrial::new(self);
         if !runs.is_empty() {
             self.apply_raw_runs(runs);
         }
@@ -693,7 +744,7 @@ impl Module {
                 .unwrap();
             self.guarded_table_run(b, start, &members);
         }
-        count
+        if trial.finish(self) { count } else { 0 }
     }
 
     fn apply_raw_runs(&mut self, runs: Vec<(usize, Base, Load, Vec<Load>)>) {
@@ -1342,6 +1393,145 @@ mod tests {
             s.m.terminate(next, Term::Ret);
             assert!(!s.m.vectorize_raw_loads());
         }
+    }
+
+    #[test]
+    fn tune_span_caps_even_short_runs_and_zero_vetoes_earlier_passes() {
+        for (limit, merges) in [(0, false), (32, false), (64, true), (192, true)] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_srv_handle(SLOT_MEMORY);
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            scalar(&mut s, h, zero);
+            for _ in 0..36 {
+                s.m.bin(b, Bin::Add, zero, four);
+            }
+            scalar(&mut s, h, four);
+            s.m.terminate(b, Term::Ret);
+            assert_eq!(s.m.combine_with_span(false, limit) != 0, merges);
+            assert_eq!(s.m.ssa_check(), Ok(()));
+        }
+
+        let _hash = crate::emit::by_hash::enter_hash(0x5e19_7ce9_5da2_d6ad);
+        if crate::emit::by_hash::current_tune().is_some() {
+            assert_eq!(load_span(), 0);
+            let mut s = Shader::new(false);
+            let h = s.root_srv_handle(SLOT_MEMORY);
+            for off in [0, 4] {
+                let at = s.m.i32(off);
+                scalar(&mut s, h, at);
+            }
+            s.m.terminate(s.entry, Term::Ret);
+            s.m.optimise(LOADS | super::super::opt::WIDE);
+            assert_eq!(loads(&s.m), [(1, 4), (1, 4)]);
+        }
+    }
+
+    #[test]
+    fn cbv_loads_share_only_the_exact_typed_row() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let h = s.root_cbv_handle(0);
+        let mut values = Vec::new();
+        for (row, lane) in [(2, 0), (2, 1), (2, 2), (2, 3), (3, 0)] {
+            let index = s.m.i32(row);
+            let call = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h, index],
+            );
+            values.push((call, s.m.extract(b, call, lane)));
+        }
+        let ptr = s.m.private_global("out", s.t.i32);
+        for &(_, v) in &values {
+            s.m.store(b, ptr, v);
+        }
+        s.m.terminate(b, Term::Ret);
+        assert!(s.m.fuse_cbuffer_rows(false));
+        for (n, &(_, v)) in values.iter().enumerate() {
+            let row = if n < 4 { values[0].0 } else { values[4].0 };
+            assert!(
+                matches!(s.m.raw_op(v), Some(&Op::Extract(r, lane)) if r == row && lane == n as u32 % 4)
+            );
+        }
+        assert!(!s.m.fuse_cbuffer_rows(false));
+        assert_eq!(s.m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn only_opt_in_growth_strictly_inside_an_occupancy_tier_fits() {
+        for cliff in [32, 40, 48, 64, 80, 96, 128] {
+            let k = cliff * HALF_REG;
+            assert!(widening_fits(k, k, false));
+            assert!(!widening_fits(k - 4, k - 2, false));
+            assert!(widening_fits(k - 4, k - 2, true));
+            assert!(!widening_fits(k - 4, k - 1, true));
+            assert!(!widening_fits(k, k + 1, true));
+        }
+    }
+
+    fn overlapping_run(held_count: usize) -> Module {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(SLOT_MEMORY);
+        let zero = s.m.i32(0);
+        let four = s.m.i32(4);
+        let far = s.m.i32(128);
+        let ptr = s.m.private_global("held", s.t.f32);
+        let first = scalar(&mut s, h, zero);
+        let held: Vec<_> = (0..held_count).map(|_| s.m.load(b, ptr)).collect();
+        let sum = held
+            .into_iter()
+            .fold(first, |a, v| s.m.bin(b, Bin::Add, a, v));
+        let last = scalar(&mut s, h, four);
+        let keep_handle = scalar(&mut s, h, far);
+        let total = s.m.bin(b, Bin::Add, sum, last);
+        let total = s.m.bin(b, Bin::Add, total, keep_handle);
+        s.m.store(b, ptr, total);
+        s.m.terminate(b, Term::Ret);
+        s.m
+    }
+
+    #[test]
+    fn short_run_is_rolled_back_when_a_later_lane_would_cross_a_cliff() {
+        let mut m = overlapping_run(38);
+        let peak = |m: &Module| super::super::opt::pressure::widening_peaks(m).unwrap()[0];
+        assert_eq!(peak(&m), 40 * HALF_REG);
+        assert!(!m.vectorize_raw_loads());
+        assert_eq!(loads(&m), [(1, 4); 3]);
+        assert_eq!(peak(&m), 40 * HALF_REG);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn wide_switch_allows_only_bounded_pressure_growth() {
+        const CHILD: &str = "LARP_TEST_WIDE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = std::thread::current().name().unwrap().to_owned();
+            for setting in ["0", "1", "off"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test])
+                    .env(CHILD, setting)
+                    .env("LARP_E3_LOAD_VEC_WIDE", setting)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "{}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            return;
+        }
+        let enabled = std::env::var(CHILD).unwrap() == "1";
+        assert_eq!(overlapping_run(35).vectorize_raw_loads(), enabled);
+        assert!(!overlapping_run(37).vectorize_raw_loads());
+        assert!(!overlapping_run(38).vectorize_raw_loads());
     }
 
     #[test]

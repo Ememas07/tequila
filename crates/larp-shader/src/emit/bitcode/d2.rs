@@ -51,6 +51,7 @@ use std::sync::OnceLock;
 
 use super::opt::{Effect, map_operands};
 use super::reuse::{Cfg, int_bits, is_host_table_handle, u32_max_bound};
+use crate::emit::by_hash::{current_tune, tune_table::D2DeschoistMode};
 use super::{Attr, Bin, Cast, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred, successors};
 
 // `dx.op.barrier` (opcode 80) mode bits.
@@ -81,6 +82,13 @@ const DXOP_RAW_BUFFER_LOAD: u64 = 139;
 const DXOP_ANNOTATE_HANDLE: u64 = 216;
 const DXOP_CREATE_HANDLE_BINDING: u64 = 217;
 const DXOP_CREATE_HANDLE_HEAP: u64 = 218;
+
+/// Tequila performs descriptor placement during the shared LICM walk, before
+/// the compute-only D2 passes. Resolve this for every stage (LMB v0.6.3,
+/// GPL-3.0-or-later), independently of the process-wide D2 switch.
+pub(super) fn deschoist_mode() -> Option<D2DeschoistMode> {
+    current_tune().and_then(|tv| tv.d2_deschoist)
+}
 
 /// `LARP_D2_OPT` (default on; `0`, `off` or `false` turns it off).
 pub(crate) fn d2_opt() -> bool {
@@ -140,12 +148,19 @@ impl Module {
     /// `ping_pong_exchanges`), which it may delete barriers of.
     #[allow(dead_code)]
     pub(crate) fn run_d2_passes(&mut self, ctx: &OptContext) -> bool {
-        if !d2_opt() || self.blocks.is_empty() {
+        if self.blocks.is_empty() {
             return false;
         }
-        let mut changed = pass_wavesplit(self, ctx);
-        changed |= pass_ldsrange(self, ctx);
-        changed |= pass_barrier(self, ctx);
+        let mut changed = false;
+        if d2_opt() {
+            changed |= pass_wavesplit(self, ctx);
+            changed |= pass_ldsrange(self, ctx);
+            changed |= pass_barrier(self, ctx);
+        }
+        // Only here are the final host group dimensions and wave size known.
+        if ctx.is_compute && !ctx.is_mesh && ctx.exact_wave() == Some(32) {
+            changed |= self.compute_cliff_relief(ctx.threads);
+        }
         changed
     }
 }

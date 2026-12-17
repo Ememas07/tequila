@@ -22,35 +22,49 @@ pub(super) struct OptContext {
 /// Only near-cliff windows are eligible. The cap is a
 /// scheduling heuristic, never a prediction of the driver allocation.
 pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
-    let target = match regs {
-        // Ada and Blackwell hold all 48 warps of an SM at 40 registers.
-        41..=48 => 40,
-        49..=56 => 48,
-        65..=72 => 64,
-        81..=88 => 80,
-        97..=112 => 96,
-        129..=152 => 128,
-        169..=192 => 168,
-        _ => return None,
-    };
-    // One block must actually fit in the extra warps. Refuse unknown
-    // shared-memory partitions instead of assuming the largest carveout.
-    if ctx.total_lds_dwords != 0 || ctx.host_wave != 32 {
+    let target = cliff_target(regs)?;
+    // Ada already reaches its 48-warp limit at 40. The 32-register
+    // scheduling target is headroom only, never an extra resident group.
+    if ctx.is_mesh || ctx.total_lds_dwords != 0 || ctx.host_wave != 32 {
         return None;
     }
     let warps = match ctx.threads {
         Some([x, y, z]) => x.checked_mul(y)?.checked_mul(z)?.div_ceil(32),
-        None if !ctx.is_compute && !ctx.is_mesh => 1,
+        None if !ctx.is_compute => 1,
         _ => return None,
     };
     if warps == 0 || warps > 32 {
         return None;
     }
-    let resident = |n: u8| (4 * (512 / u32::from(n).next_multiple_of(8))) / warps;
-    if resident(target) <= resident(regs) {
+    let resident = |n: u8| (4 * (512 / u32::from(n).next_multiple_of(8))).min(48) / warps;
+    if target != 32 && resident(target) <= resident(regs) {
         return None;
     }
     Some(32 - usize::from(regs - target))
+}
+
+pub(super) fn cliff_target(regs: u8) -> Option<u8> {
+    Some(match regs {
+        33..=39 => 32,
+        // Ada and Blackwell hold all 48 warps of an SM at 40 registers.
+        41..=48 => 40,
+        49..=56 => 48,
+        65..=72 => 64,
+        81..=90 => 80,
+        97..=112 => 96,
+        129..=152 => 128,
+        169..=192 => 168,
+        _ => return None,
+    })
+}
+
+/// Only consume a validated sm_120 measurement on its own architecture.
+/// Else the live SSA estimate is a scheduling hint, never a driver GPR count.
+pub(super) fn scheduling_regs(peak: usize, blackwell: bool, measured: Option<u8>) -> Option<u8> {
+    if blackwell && measured.is_some() {
+        return measured;
+    }
+    u8::try_from(peak.div_ceil(HALF_REG)).ok()
 }
 
 impl Module {
@@ -94,6 +108,10 @@ pub(in crate::emit::bitcode) fn block_register_peaks(m: &Module) -> Option<Vec<u
     Pressure::new(m).map(|p| p.peaks)
 }
 
+pub(in crate::emit::bitcode) fn widening_peaks(m: &Module) -> Option<Vec<usize>> {
+    Pressure::analyze(m, true).map(|p| p.peaks)
+}
+
 pub(super) const HOT_WINDOW: usize = 24 * HALF_REG;
 
 #[derive(Clone, Copy)]
@@ -119,10 +137,18 @@ pub(super) struct Pressure {
 
 impl Pressure {
     pub fn new(m: &Module) -> Option<Self> {
+        Self::analyze(m, false)
+    }
+
+    fn analyze(m: &Module, scalarize_loads: bool) -> Option<Self> {
         if m.blocks.is_empty() {
             return None;
         }
         let tree = m.dominator_tree();
+        // Widening precedes DCE. Count the reads themselves, but not
+        // abandoned address arithmetic or unused phi inputs on the slow path.
+        let live = scalarize_loads.then(|| m.live_insts(&m.effects(), &m.reached(), true));
+        let demanded = |i: u32| live.as_ref().is_none_or(|v| v[i as usize]);
         let n = m.blocks.len();
         let mut defs = vec![usize::MAX; m.insts.len()];
         let mut uses = vec![Vec::new(); m.insts.len()];
@@ -148,13 +174,17 @@ impl Pressure {
                 }
             };
             for &i in &block.body {
-                for_each_operand(&m.insts[i as usize].op, |v| note(v, b, Some(i)));
+                if demanded(i) {
+                    for_each_operand(&m.insts[i as usize].op, |v| note(v, b, Some(i)));
+                }
             }
             if let Some(Term::CondBr(v, _, _)) = block.term {
                 note(v, b, None);
             }
             for &i in &block.phis {
-                if let Op::Phi(incoming) = &m.insts[i as usize].op {
+                if demanded(i)
+                    && let Op::Phi(incoming) = &m.insts[i as usize].op
+                {
                     for &(v, pred) in incoming {
                         if tree.idom[pred] != usize::MAX {
                             note(v, pred, None);
@@ -185,7 +215,41 @@ impl Pressure {
             }
         }
 
-        let weights: Vec<_> = m.insts.iter().map(|i| weight(m, i.ty)).collect();
+        let mut weights: Vec<_> = m.insts.iter().map(|i| weight(m, i.ty)).collect();
+        // DXIL ResRet is four payload fields plus status even for Load1.
+        // For local payload-only extracts, charge each demanded scalar from
+        // the call through its last use, instead of keeping all five fields
+        // live until the last extract and double-counting earlier extracts.
+        let mut issued = Vec::new();
+        if scalarize_loads {
+            issued.resize(m.insts.len(), None);
+            for &b in &tree.order {
+                for (pos, &id) in m.blocks[b].body.iter().enumerate() {
+                    let Op::Call(f, _) = m.insts[id as usize].op else {
+                        continue;
+                    };
+                    let name = m.funcs[f as usize].name.as_str();
+                    if !matches!(
+                        name,
+                        "dx.op.rawBufferLoad.i32"
+                            | "dx.op.rawBufferLoad.f32"
+                            | "dx.op.cbufferLoadLegacy.i32"
+                            | "dx.op.cbufferLoadLegacy.f32"
+                    ) {
+                        continue;
+                    }
+                    let readers = &uses[id as usize];
+                    if readers.iter().all(|u| u.block == b && u.instruction.is_some_and(|i| {
+                        matches!(m.insts[i as usize].op, Op::Extract(V::Inst(src), 0..=3) if src == id)
+                    })) {
+                        weights[id as usize] = 0;
+                        for u in readers {
+                            issued[u.instruction.unwrap() as usize] = Some(pos + 1);
+                        }
+                    }
+                }
+            }
+        }
         let mut spans = vec![Vec::new(); m.insts.len()];
         let mut peaks = vec![0; n];
         let mut points = vec![Vec::new(); n];
@@ -211,7 +275,9 @@ impl Pressure {
                 note(v, last);
             }
             for (at, &i) in block.body.iter().enumerate() {
-                for_each_operand(&m.insts[i as usize].op, |v| note(v, at + 1));
+                if demanded(i) {
+                    for_each_operand(&m.insts[i as usize].op, |v| note(v, at + 1));
+                }
             }
             let mut span = |i: usize, start: usize| {
                 let end = std::mem::take(&mut ends[i]);
@@ -223,7 +289,12 @@ impl Pressure {
                 }
             };
             for (at, &i) in block.body.iter().enumerate() {
-                span(i as usize, at + 1);
+                let start = if scalarize_loads {
+                    issued[i as usize].unwrap_or(at + 1)
+                } else {
+                    at + 1
+                };
+                span(i as usize, start);
             }
             for i in touched.drain(..) {
                 span(i, 0);
@@ -418,10 +489,12 @@ fn ada_only_budgets_cliffs_that_fit_more_groups() {
         host_wave: 32,
         ..OptContext::default()
     };
-    for r in [80, 89, 96, 113, 128, 153, 168, 193, 248, 255] {
+    for r in [80, 91, 96, 113, 128, 153, 168, 193, 248, 255] {
         assert_eq!(cliff_cap(r, &ctx), None);
     }
-    for r in [41, 48, 49, 56, 65, 72, 81, 88, 97, 112, 129, 152, 169, 192] {
+    for r in [
+        33, 39, 41, 48, 49, 56, 65, 72, 81, 88, 89, 90, 97, 112, 129, 152, 169, 192,
+    ] {
         assert!(cliff_cap(r, &ctx).is_some());
     }
     assert_eq!(cliff_cap(48, &ctx), Some(24));
@@ -436,6 +509,25 @@ fn ada_only_budgets_cliffs_that_fit_more_groups() {
     ctx.total_lds_dwords = 0;
     ctx.host_wave = 64;
     assert_eq!(cliff_cap(129, &ctx), None);
+}
+
+#[test]
+fn scheduling_cliffs_respect_architecture_and_group_limits() {
+    assert_eq!(scheduling_regs(97, false, Some(134)), Some(49));
+    assert_eq!(scheduling_regs(97, true, Some(134)), Some(134));
+    assert_eq!(scheduling_regs(512, false, None), None);
+    let mut ctx = OptContext {
+        host_wave: 32,
+        is_compute: true,
+        ..Default::default()
+    };
+    assert_eq!(cliff_cap(65, &ctx), None);
+    ctx.threads = Some([256, 1, 1]);
+    assert_eq!(cliff_cap(65, &ctx), Some(31));
+    ctx.threads = Some([512, 1, 1]);
+    assert_eq!(cliff_cap(49, &ctx), None);
+    ctx.is_mesh = true;
+    assert_eq!(cliff_cap(65, &ctx), None);
 }
 
 #[test]

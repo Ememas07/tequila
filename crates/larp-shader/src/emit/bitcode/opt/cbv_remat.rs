@@ -1,4 +1,5 @@
 //! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL.
+//! Wave 5 adapts the v0.6.3 (GPL-3.0-or-later) pressure window to Ada.
 //! Rematerialize constant-address host CBV reads across high-pressure regions.
 //! Only the zero-ALU class is eligible. Guest CBVs and computed rows stay put.
 use super::pressure::{HALF_REG, Pressure, binding_space, dominates};
@@ -64,10 +65,15 @@ struct Batch {
 impl Module {
     #[allow(dead_code)]
     pub(crate) fn pass_w32_cbv_remat(&mut self) -> bool {
+        self.remat_above(CLIFF_THRESHOLD, false)
+    }
+
+    pub(super) fn remat_above(&mut self, threshold: usize, targeted: bool) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| crate::emit::lower::env_switch_on("LARP_W32_CBV_REMAT"))
             || !crate::emit::host_uses_wave32()
-            || self.blocks.len() < 2
+            || self.blocks.is_empty()
+            || (!targeted && self.blocks.len() < 2)
             || self.insts.len() < 2
             || !self
                 .funcs
@@ -79,7 +85,7 @@ impl Module {
         let Some(p) = Pressure::new(self) else {
             return false;
         };
-        if p.peak < CLIFF_THRESHOLD {
+        if p.peak < threshold {
             return false;
         }
 
@@ -110,21 +116,23 @@ impl Module {
             }
             // Require an actual overlap, rather than a peak elsewhere in the same block.
             let hot = p.spans[id].iter().any(|(b, r)| {
-                p.peaks[*b] >= CLIFF_THRESHOLD
-                    && p.points[*b][r.clone()]
-                        .iter()
-                        .any(|&x| x >= CLIFF_THRESHOLD)
+                p.peaks[*b] >= threshold && p.points[*b][r.clone()].iter().any(|&x| x >= threshold)
             });
             if !hot {
                 continue;
             }
             for u in uses {
                 let b = u.block;
-                if b == def
-                    || b == origin
+                // Targeted trials may also shorten long straight-line ranges.
+                // Never add a reload to a loop, including irreducible cycles.
+                if (!targeted && (b == def || b == origin))
+                    || (targeted
+                        && *revisits
+                            .entry((b, usize::MAX))
+                            .or_insert_with(|| can_revisit_without(self, b, usize::MAX)))
                     || !dominates(&p.tree.idom, origin, b)
                     || !dominates(&p.tree.idom, h, b)
-                    || (h != 0 && !p.live_in[b].contains(&handle))
+                    || (h != 0 && h != b && !p.live_in[b].contains(&handle))
                     || *revisits
                         .entry((b, origin))
                         .or_insert_with(|| can_revisit_without(self, b, origin))
@@ -148,7 +156,14 @@ impl Module {
         // before inserting anything at an already crowded use site.
         plans.retain(|&b, loads| {
             loads.retain(|&load, batch| {
-                p.points[b][batch.first] + p.weights[load as usize] <= p.peak
+                // The first use must follow the pressure window. Otherwise
+                // copying the row cannot shorten that interval.
+                (!targeted
+                    || p.defs[load as usize] != b
+                    || p.points[b][position[load as usize]..batch.first]
+                        .iter()
+                        .any(|&x| x >= threshold))
+                    && p.points[b][batch.first] + p.weights[load as usize] <= p.peak
             });
             !loads.is_empty()
         });
@@ -270,6 +285,107 @@ mod tests {
         );
         assert!(Pressure::new(&m).unwrap().peak < CLIFF_THRESHOLD);
         assert!(!run(&mut m, true));
+    }
+
+    #[test]
+    fn cliff_switch_respects_the_stage_group_size_shadow_and_hoist_veto() {
+        const CHILD: &str = "LARP_TEST_CLIFF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            for setting in ["0", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &name])
+                    .env(CHILD, setting)
+                    .env("LARP_W4_CLIFF", setting)
+                    .env("LARP_W32_CBV_REMAT", "1")
+                    .env("LARP_SHADOW_CS_RELIEF", "1")
+                    .env_remove("LARP_SHADER_TUNE_JSON")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
+            return;
+        }
+        let on = std::env::var(CHILD).unwrap() == "1";
+        crate::emit::set_host_nvidia(true);
+        TEST_HOST_WAVE32.set(Some(true));
+        let (mut pixel, _, _) = fixture(47, false, false, false);
+        pixel.set_pixel_stage();
+        assert_eq!(pixel.w4_cliff_cap().is_some(), on);
+        {
+            let _scope = crate::emit::by_hash::enter_hash(0x8bbc_bda6_008e_aa37);
+            assert_eq!(pixel.w4_cliff_cap(), None);
+        }
+        let ctx = crate::emit::bitcode::d2::OptContext {
+            is_compute: true,
+            threads: Some([256, 1, 1]),
+            wave_size: Some(32),
+            ..Default::default()
+        };
+        let (mut m, _, _) = fixture(63, false, false, false);
+        assert!(!m.compute_cliff_relief(None));
+        {
+            let _scope = crate::emit::by_hash::enter_hash(0x922e_1d0e_e1e1_9a85);
+            assert!(!m.compute_cliff_relief(ctx.threads));
+        }
+        let before = m.register_peak();
+        assert_eq!(m.run_d2_passes(&ctx), on);
+        assert_eq!(m.register_peak() < before, on);
+        assert_eq!(m.ssa_check(), Ok(()));
+    }
+
+    #[test]
+    fn ada_trials_recover_a_register_and_skip_cold_or_cyclic_sites() {
+        let old = TEST_HOST_WAVE32.replace(Some(true));
+        for peak in [33, 41, 49, 65, 81, 97, 129] {
+            let (mut m, _, _) = fixture(peak - 2, false, false, false);
+            let ctx = pressure::OptContext {
+                host_wave: 32,
+                ..Default::default()
+            };
+            assert_eq!(m.register_peak(), peak as usize * HALF_REG);
+            assert_eq!(m.try_cliff_relief(&ctx), Some(true));
+            assert!(m.register_peak() <= (peak as usize - 1) * HALF_REG);
+            assert_eq!(m.ssa_check(), Ok(()));
+        }
+        for (n, cycle) in [(26, false), (47, true)] {
+            let (mut m, _, _) = fixture(n, false, false, cycle);
+            let peak = m.register_peak();
+            let ctx = pressure::OptContext {
+                host_wave: 32,
+                ..Default::default()
+            };
+            assert_ne!(m.try_cliff_relief(&ctx), Some(true));
+            assert_eq!(m.register_peak(), peak);
+            assert_eq!(m.ssa_check(), Ok(()));
+        }
+        TEST_HOST_WAVE32.set(old);
+    }
+
+    #[test]
+    fn targeted_remat_can_shorten_one_straight_line_without_copying_the_row_twice() {
+        let old = TEST_HOST_WAVE32.replace(Some(true));
+        let (mut m, _, _) = fixture(47, false, false, false);
+        m.merge_linear_blocks();
+        assert_eq!(m.dominator_tree().order.len(), 1);
+        let before = m.register_peak();
+        assert!(m.remat_above(48 * HALF_REG + 1, true));
+        assert!(m.register_peak() < before);
+        assert_eq!(
+            m.blocks[0]
+                .body
+                .iter()
+                .filter(|&&i| host_load(&m, i).is_some())
+                .count(),
+            1
+        );
+        assert_eq!(m.ssa_check(), Ok(()));
+        TEST_HOST_WAVE32.set(old);
     }
 
     #[test]
