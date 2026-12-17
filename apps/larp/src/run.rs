@@ -356,10 +356,10 @@ pub fn run(
     // Pool guards (larp-more-better v0.6.3, Wave 6L): more parallel-for batch
     // contexts, the long-session record pools, the pool-full trap, and the
     // vehicle free list's cycle/out-of-bounds checks and lock.
-    crate::jobpool::install();
-    crate::poolfix::install();
-    crate::poolfull::install();
-    crate::vehfree::install();
+    crate::jobpool::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::vehlock::install();
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;

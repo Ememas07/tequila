@@ -638,6 +638,7 @@ fn trim_spill_caches() {
     crate::heaps::trim_idle_card_spare();
     crate::mips::trim_idle_read_pool();
     crate::detile_gpu::trim_idle();
+    let _ = crate::rt::trim_spare_slabs();
 }
 
 struct SpillTrimRunning;

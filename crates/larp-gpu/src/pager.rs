@@ -726,7 +726,7 @@ pub fn set_mip_clamp_installed(installed: bool) {
 
 /// Whether the `0x20CF700` clamp detour is installed.
 pub fn mip_clamp_installed() -> bool {
-    MIP_CLAMP_INSTALLED.load(Ordering::Acquire)
+    MIP_CLAMP_INSTALLED.load(Ordering::Acquire) || larp_core::phase::mip_clamp_installed()
 }
 
 /// Whether the pool's budget was actually raised past the title's: the
