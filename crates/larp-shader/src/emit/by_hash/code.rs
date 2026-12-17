@@ -1762,5 +1762,139 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
         ],
     },
+    // Ported from larp-more-better v0.6.3 (GPL-3.0-or-later), its native fix of the four tiled
+    // shadow classifiers: CS_CalcRasterClassificationListCounts (eae3498e6553afa8),
+    // CS_CalcRTClassificationListCounts (67353810417f6c19), CS_WriteRasterClassificationResults
+    // (b8f3f7979d6bbc50) and its RT sibling (4e9b58cc637d9272). Each group is 1024 threads, one
+    // 16 x 16-pixel tile a thread (16 console waves of 64). On the console a wave with no live
+    // tile ends (`s_endpgm` right after the liveness test) and thread 0 clears the group's
+    // counts and makes their sums only when its own tile is live. On a host of 32-lane waves,
+    // and whenever the tile grid's row pitch is padded (dynamic resolution inside a wider tile
+    // buffer), thread 0 can lie in the right-margin padding while hundreds of later threads
+    // wrap onto live rows: the counts of those groups were never cleared or summed, so the
+    // class lists took stale slots and their tiles lost (or doubled) their shadows in 16 x 16
+    // blocks. Here:
+    // - the wave's end for a wave with no live lane is an `s_nop`: every wave reaches the
+    //   group's barriers and thread 0's work (`shadow_classifier_tests`, `wave_end`);
+    // - thread 0 is chosen from every lane (`s_or_saveexec_b64 s[0:1], -1` and
+    //   `v_cmp_eq_u32 vcc, 0, v0`) for the clear of the counts and for their sums, whether or
+    //   not its own tile is live;
+    // - the counts add up the live lanes only (the lane masks saved before the clear);
+    // - the two count kernels mark the group live (LDS dword 784, inside the cleared counts and
+    //   apart from every class's 16 wave dwords) from any live lane, and store the group's 25
+    //   counts only for a marked group (`ds_read_b32` of the mark, `v_cmpx_ne_u32`, the skip to
+    //   `s_endpgm`), so a group with no live tile leaves the counts the write kernels read as
+    //   they were.
+    // Every stretch keeps its length: no branch moves.
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0x138, to: 0x13c,
+        words: &[
+            0xBF80_0000, // 138 s_nop 0 (s_endpgm: a wave with no live tile stays)
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0x278, to: 0x2b0,
+        words: &[
+            0xD76F_0002, 0x0406_0681, 0xD501_0001, 0x0002_0501,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E04_02FF, 0x0000_0400, 0x4A06_0502, 0x4A08_0702,
+            0x7E0A_0280,
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0xf44, to: 0xf48,
+        words: &[
+            0x7E08_02C0, // f44 v_mov_b32 v4, 64 (the group's live mark)
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0xf74, to: 0xf98,
+        words: &[
+            0x8F04_8505, 0xBE80_1000, 0xD747_0002, 0x0208_0900,
+            0x7E06_0200, 0xD834_0000, 0x0000_0302, 0xD834_0C00,
+            0x0000_0404,
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0xfb0, to: 0xfbc,
+        words: &[
+            0xBE80_047E, 0xBEFE_046A, 0xBF88_00A1,
+        ],
+    },
+    Code { len: 4864, fnv: 0x42c4_d6d2_d42c_eca5, every_host: true, from: 0x102c, to: 0x1044,
+        words: &[
+            0xD8D8_0BE0, 0x0000_0001, 0xBF8C_C07F, 0x7DAA_0080,
+            0xBF88_0080, 0xB004_0C80,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0x138, to: 0x13c,
+        words: &[
+            0xBF80_0000, // 138 s_nop 0 (s_endpgm: a wave with no live tile stays)
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0x268, to: 0x2a0,
+        words: &[
+            0xD76F_0002, 0x0406_0681, 0xD501_0001, 0x0002_0501,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E04_02FF, 0x0000_0400, 0x4A06_0502, 0x4A08_0702,
+            0x7E0A_0280,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0xf34, to: 0xf38,
+        words: &[
+            0x7E08_02C0, // f34 v_mov_b32 v4, 64 (the group's live mark)
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0xf64, to: 0xf88,
+        words: &[
+            0x8F04_8505, 0xBE80_1000, 0xD747_0002, 0x0208_0900,
+            0x7E06_0200, 0xD834_0000, 0x0000_0302, 0xD834_0C00,
+            0x0000_0404,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0xfa0, to: 0xfac,
+        words: &[
+            0xBE80_047E, 0xBEFE_046A, 0xBF88_00A1,
+        ],
+    },
+    Code { len: 4800, fnv: 0xf674_d57a_15df_1e2c, every_host: true, from: 0x101c, to: 0x1034,
+        words: &[
+            0xD8D8_0BE0, 0x0000_0001, 0xBF8C_C07F, 0x7DAA_0080,
+            0xBF88_0080, 0xB004_0C80,
+        ],
+    },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0x134, to: 0x138,
+        words: &[
+            0xBF80_0000, // 134 s_nop 0 (s_endpgm: a wave with no live tile stays)
+        ],
+    },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0x274, to: 0x2ac,
+        words: &[
+            0xD76F_0006, 0x0412_0A81, 0xD501_0004, 0x0002_0D04,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E0A_02FF, 0x0000_0400, 0x4A0C_0B05, 0x4A0E_0D05,
+            0x7E10_0280,
+        ],
+    },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0xfc0, to: 0xfd8,
+        words: &[
+            0xBE84_047E, 0xBEFE_046A, 0xBF88_0022, 0xF408_0008,
+            0xFA00_0040, 0xBE89_0380,
+        ],
+    },
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0x134, to: 0x138,
+        words: &[
+            0xBF80_0000, // 134 s_nop 0 (s_endpgm: a wave with no live tile stays)
+        ],
+    },
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0x264, to: 0x29c,
+        words: &[
+            0xD76F_0006, 0x0412_0A81, 0xD501_0004, 0x0002_0D04,
+            0xBE80_25C1, 0x7D84_0080, 0xBEFE_046A, 0xBF88_0326,
+            0x7E0A_02FF, 0x0000_0400, 0x4A0C_0B05, 0x4A0E_0D05,
+            0x7E10_0280,
+        ],
+    },
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0xfb0, to: 0xfc8,
+        words: &[
+            0xBE84_047E, 0xBEFE_046A, 0xBF88_0022, 0xF408_0008,
+            0xFA00_0040, 0xBE8D_0380,
+        ],
+    },
 ]
 }
