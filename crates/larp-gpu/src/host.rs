@@ -24,9 +24,11 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod completion_reaper;
 mod sweepfree;
 pub(crate) mod sendprep;
 mod submit_batch;
+mod submit_workers;
 
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
@@ -338,15 +340,72 @@ fn keep_small_for(
     held: Vec<std::sync::Arc<crate::shadow::Shadow>>,
 ) {
     lease.closed();
+    // With the completion reaper (`LARP_HOST_BOUNDED_REAP`) the lease and
+    // the copies it names go to it at `number`: dropped on its thread once
+    // the submission has finished, not by the next taker of the pool.
+    let (lease, held) = match completion_reaper() {
+        Some(reaper) if !held.is_empty() => {
+            reaper.defer(number, 0, Box::new((lease, held)));
+            (None, Vec::new())
+        }
+        Some(reaper) => {
+            reaper.defer(number, 0, Box::new(lease));
+            (None, held)
+        }
+        None => (Some(lease), held),
+    };
     let pool = if compute { &SMALL_COMPUTE_LISTS } else { &SMALL_LISTS };
-    pool.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list, held));
+    pool.lock().unwrap_or_else(|e| e.into_inner()).push((number, lease, list, held));
 }
 
 /// Keeps `copy`, closed and sent ahead of submission `number` on the copy
 /// queue ([`COPY_LISTS`]).
 fn keep_copy(number: u64, (lease, list): Small) {
     lease.closed();
-    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+    let lease = match completion_reaper() {
+        Some(reaper) => {
+            reaper.defer(number, 0, Box::new(lease));
+            None
+        }
+        None => Some(lease),
+    };
+    COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, lease, list));
+}
+
+/// The completion reaper (`completion_reaper`, `LARP_HOST_BOUNDED_REAP`,
+/// default on): what lists sent ahead of a submission held, dropped in
+/// bounded batches on `larp-completion-reap` once it has finished. `None`
+/// with the switch off or no thread.
+fn completion_reaper() -> Option<&'static completion_reaper::Reaper> {
+    static REAPER: OnceLock<Option<std::sync::Arc<completion_reaper::Reaper>>> = OnceLock::new();
+    if !crate::perf_flags::host_bounded_reap() {
+        return None;
+    }
+    REAPER.get_or_init(completion_reaper::Reaper::start).as_deref()
+}
+
+/// The allocator lease reaper (`submit_workers`, `LARP_OPT_RELEASE_HELD`,
+/// default on) for leases a list pool gives back itself (the completion
+/// reaper off): dropped on `larp-submit-reap`, or by the caller when its
+/// queue is full.
+fn submit_reaper() -> Option<&'static submit_workers::Reaper<crate::allocators::Lease>> {
+    static REAPER: OnceLock<Option<submit_workers::Reaper<crate::allocators::Lease>>> = OnceLock::new();
+    if !crate::perf_flags::opt_release_held() {
+        return None;
+    }
+    REAPER.get_or_init(submit_workers::Reaper::start).as_ref()
+}
+
+/// Leases of finished submissions a list pool took out ([`completed_leases`]),
+/// outside its lock: to the lease reaper, or dropped here.
+fn release_submit_leases(leases: Vec<crate::allocators::Lease>) {
+    if leases.is_empty() {
+        return;
+    }
+    match submit_reaper() {
+        Some(reaper) => leases.into_iter().for_each(|lease| reaper.defer(lease)),
+        None => drop(leases),
+    }
 }
 
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
@@ -979,6 +1038,9 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    // The driver shader cache's clean pages out of the working set, on the
+    // `larp-ramtrim` thread, never while pipelines are made (`LARP_RAM_TRIM`).
+    crate::ramtrim::poke();
 }
 
 /// Detach completed leases while the pool is locked. The native allocator
@@ -987,7 +1049,7 @@ fn completed_leases<'a, L: 'a>(
     entries: impl Iterator<Item = (u64, &'a mut Option<L>)>,
     finished: u64,
 ) -> Vec<L> {
-    entries.filter_map(|(n, lease)| if n <= finished { lease.take() } else { None }).collect()
+    entries.filter_map(|(n, lease)| submit_workers::take_completed(n, finished, lease)).collect()
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -1310,6 +1372,9 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
+    if let Some(reaper) = completion_reaper() {
+        reaper.complete(finished);
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -3276,7 +3341,8 @@ fn defer_close() -> bool {
 
 // A parked list stays appendable until the submitter has recorded its last
 // maintenance command. Only the native Close crosses threads: with
-// `LARP_ASYNC_CLOSE=1` (opt-in) a `larp-close` worker runs it while the
+// `LARP_ASYNC_CLOSE` (default on; `0`/`off`/`false`/`no` turns it off,
+// promoted after the Wave 3 turbo routes) a `larp-close` worker runs it while the
 // submitter prepares the rest of the submission, and the submitter joins
 // every close before its lists go to a queue. The lease and pending count
 // stay with the list until the submitter observes completion. Adapted from
@@ -3434,18 +3500,20 @@ mod closing {
         unsafe { list.Close() }.err().map_or(0, |e| e.code().0)
     }
 
-    /// Whether a value of `LARP_ASYNC_CLOSE` turns the worker on: `1` only.
-    fn opted_in(value: Option<&str>) -> bool {
-        value.is_some_and(|v| v.trim() == "1")
+    /// Whether a value of `LARP_ASYNC_CLOSE` leaves the worker on: unset or
+    /// anything but `0`, `off`, `false` or `no` (default on).
+    fn switched_on(value: Option<&str>) -> bool {
+        crate::perf_flags::flag_on_default_on(value)
     }
 
     fn closer() -> Option<&'static Closer<ID3D12GraphicsCommandList>> {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER
             .get_or_init(|| {
-                // Opt-in until matched route benchmarks and the visual gate confirm it.
-                let on = opted_in(std::env::var("LARP_ASYNC_CLOSE").ok().as_deref());
-                tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
+                // Default on since the Wave 3 `steady-turbo` / `drive-turbo`
+                // routes (1% low 26.3 -> 32.1 FPS, fewer stutters).
+                let on = switched_on(std::env::var("LARP_ASYNC_CLOSE").ok().as_deref());
+                tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE, default on)");
                 if !on {
                     return None;
                 }
@@ -3502,12 +3570,13 @@ mod closing {
         }
 
         #[test]
-        fn the_worker_is_opt_in() {
-            for off in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("2")] {
-                assert!(!opted_in(off), "{off:?}");
+        fn the_worker_is_on_by_default() {
+            for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("true"), Some("2")] {
+                assert!(switched_on(on), "{on:?}");
             }
-            assert!(opted_in(Some("1")));
-            assert!(opted_in(Some(" 1 ")));
+            for off in ["0", " 0 ", "off", "OFF", "false", "no", "No"] {
+                assert!(!switched_on(Some(off)), "{off:?}");
+            }
         }
 
         #[test]
@@ -4336,6 +4405,22 @@ struct Chunk {
 // written only by the list that holds the chunk.
 unsafe impl Send for Chunk {}
 
+/// A chunk leaves the lists for good (past the spare pool's cap, trimmed
+/// idle, or with the pool): every list that held it was reset or dropped
+/// after its submissions ran, so the single slots those lists wrote with
+/// views of it (`crate::draw`'s raw views, `HostHeap::raw_at_fast` without
+/// the slot's reference) were given back at their fences and are not read
+/// before they are written again. `crate::shows` is told before the buffer's
+/// last reference goes, so its record does not take those released slots
+/// for descriptors of a destroyed object (the Wave 3 `-Diag` 4 MiB /
+/// 256 KiB `shows::on` reports). A slot of any other kind that still shows
+/// the buffer is still said.
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        crate::shows::lists_done_with(&self.buffer);
+    }
+}
+
 /// Upload chunks handed out front to back: the chunks (each with its
 /// bytes), the one in use and the bytes used in it.
 #[derive(Default)]
@@ -4789,6 +4874,146 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
         *chunks = Vec::new();
     } else {
         chunks.clear();
+    }
+}
+
+/// Wave 4F: off-lock submission prep, WDDM batching and the reapers
+/// (adapted from larp-more-better v0.6.3, GPL-3.0-or-later).
+#[cfg(test)]
+mod offlock_prep_tests {
+    use super::*;
+    use submit_batch::Batching;
+
+    #[test]
+    fn wddm_batch_gathers_only_synchronous_submissions_that_would_send_one_by_one() {
+        // A synchronous submission's helpers are flushed in one call.
+        assert_eq!(wddm_batching(Batching::Separate, false, true, true), Batching::Flush);
+        // Switched off, or with coalesced sends off: as before.
+        assert_eq!(wddm_batching(Batching::Separate, false, true, false), Batching::Separate);
+        assert_eq!(wddm_batching(Batching::Separate, false, false, true), Batching::Separate);
+        // A submission sent ahead keeps what `submit_batch` chose.
+        for b in [Batching::Separate, Batching::Prepend, Batching::Flush] {
+            assert_eq!(wddm_batching(b, true, true, true), b);
+        }
+        // The real choice for a synchronous graphics submission.
+        let base = submit_batch::batching(false, false, true, true, true);
+        assert_eq!(base, Batching::Separate);
+        assert_eq!(wddm_batching(base, false, true, true), Batching::Flush);
+    }
+
+    fn host_steps(n: usize) -> Vec<Step> {
+        (0..n).map(|_| Step::Host(Box::new(|| {}))).collect()
+    }
+
+    #[test]
+    fn span_prep_covers_short_clean_and_stale_recordings_without_a_device() {
+        let mut prep = SpanPrep::default();
+        prep.close(&host_steps(CLOSE_PREP_MIN_STEPS - 1));
+        assert!(prep.closed_len.is_none(), "short recordings are scanned at submission");
+
+        let mut clean = host_steps(CLOSE_PREP_MIN_STEPS * 2);
+        prep.close(&clean);
+        assert_eq!(prep.closed_len, Some(clean.len()));
+        assert!(prep.spans.is_empty() && prep.writes.is_empty());
+
+        let mut copies = SubmitCopies::default();
+        assert!(copies.gather_spans_prepped(0, &clean, &prep));
+        assert!(copies.spans.is_empty() && copies.writes.is_empty());
+
+        // Steps appended after the close are scanned on their own.
+        clean.push(Step::Run(Box::new(|| {})));
+        assert!(copies.gather_spans_prepped(0, &clean, &prep));
+
+        // A recording shorter than the summary (it cannot be the one the
+        // summary is of): nothing gathered, the caller scans it.
+        assert!(!copies.gather_spans_prepped(0, &host_steps(3), &prep));
+        assert!(copies.spans.is_empty() && copies.writes.is_empty());
+
+        prep.clear();
+        assert!(prep.closed_len.is_none());
+        assert!(!copies.gather_spans_prepped(0, &clean, &prep));
+    }
+
+    #[test]
+    fn a_cleared_recording_drops_its_span_summary() {
+        let mut deferred = Deferred::default();
+        deferred.copies = host_steps(CLOSE_PREP_MIN_STEPS);
+        deferred.span_prep.get_or_insert_with(Default::default).close(&deferred.copies);
+        assert!(deferred.span_prep.as_ref().unwrap().closed_len.is_some());
+        deferred.clear();
+        assert!(deferred.span_prep.as_ref().unwrap().closed_len.is_none());
+        assert!(deferred.copies.is_empty());
+    }
+
+    #[test]
+    fn late_admission_does_not_wait_when_the_line_has_room() {
+        LATE_FULL.store(false, Ordering::Relaxed);
+        late_admission();
+        assert!(!LATE_FULL.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn released_leases_take_the_completed_prefix_only() {
+        let mut pool = [(1, Some(11)), (3, Some(33)), (2, Some(22))];
+        let taken = completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2);
+        assert_eq!(taken, [11, 22]);
+        assert_eq!(pool[1].1, Some(33));
+    }
+
+    /// The spans a submission gathers from close-time summaries (with steps
+    /// appended after the close, and lists repeated) are the spans a scan of
+    /// the steps gathers, in the same order.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn prepped_spans_match_a_scan_of_the_steps() {
+        let _ = host().expect("D3D12 host");
+        let (a, b) = ([0u8; 4096], [0u8; 4096]);
+        let (base_a, base_b) = (a.as_ptr() as usize, b.as_ptr() as usize);
+        crate::shadow::register(1, base_a as u64, a.len() as u64);
+        crate::shadow::register(2, base_b as u64, b.len() as u64);
+        let sa = crate::shadow::find(base_a as u64, 64).unwrap();
+        let sb = crate::shadow::find(base_b as u64, 64).unwrap();
+        let ask = |n| Ask::sized(crate::askwhy::Who::HeapViews, n);
+        let mut first = Vec::new();
+        for i in 0..CLOSE_PREP_MIN_STEPS {
+            first.push(Step::Refresh(sb.clone(), base_b + 64 * i, 32, ask(32)));
+            first.push(Step::Host(Box::new(|| {})));
+            if i % 5 == 0 {
+                first.push(Step::Exact(sa.clone(), base_a + 512 + 8 * i, 8, ask(8)));
+                first.push(Step::GpuWrite(sa.clone(), base_a + 16 * i, 16));
+            }
+        }
+        let mut prep_first = SpanPrep::default();
+        prep_first.close(&first);
+        // Appended after the close: a refresh of a, a write of b.
+        first.push(Step::Refresh(sa.clone(), base_a + 2048, 64, ask(64)));
+        first.push(Step::GpuWrite(sb.clone(), base_b + 8, 8));
+        let second: Vec<Step> = (0..CLOSE_PREP_MIN_STEPS)
+            .map(|i| Step::Refresh(sa.clone(), base_a + 32 * i, 16, ask(16)))
+            .collect();
+        let mut prep_second = SpanPrep::default();
+        prep_second.close(&second);
+        let lists: [(&[Step], &SpanPrep); 3] = [(&first, &prep_first), (&second, &prep_second), (&first, &prep_first)];
+
+        let summary = |c: &SubmitCopies| {
+            (
+                c.spans.iter().map(|s| (std::sync::Arc::as_ptr(&s.shadow) as usize, s.ask, s.stale)).collect::<Vec<_>>(),
+                c.writes.clone(),
+            )
+        };
+        let mut scanned = SubmitCopies::default();
+        let mut prepped = SubmitCopies::default();
+        for (i, (steps, prep)) in lists.into_iter().enumerate() {
+            scanned.gather_spans(i, steps);
+            assert!(prepped.gather_spans_prepped(i, steps, prep));
+        }
+        assert_eq!(summary(&scanned), summary(&prepped));
+        assert_eq!(scanned.spans.len(), 2);
+        assert!(scanned.writes.len() > 4);
+        drop((first, second, scanned, prepped, sa, sb));
+        crate::shadow::unregister(1, base_a as u64);
+        crate::shadow::unregister(2, base_b as u64);
     }
 }
 
@@ -5881,6 +6106,9 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// What its close found of `copies`' refreshes and shader writes
+    /// (`LARP_HOST_OFFLOCK_PREP`), boxed: most lists never make one.
+    span_prep: Option<Box<SpanPrep>>,
 }
 
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
@@ -5986,6 +6214,7 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            span_prep,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -6015,6 +6244,9 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        if let Some(prep) = span_prep {
+            prep.clear();
+        }
     }
 }
 
@@ -6324,6 +6556,26 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+
+/// The line held [`LATE_MOST`] lists when a flight last joined it, and the
+/// submitter that found it so waited without the submission lock
+/// (`LARP_HOST_OFFLOCK_PREP`): the next submission waits for room before it
+/// takes the lock ([`late_admission`]). Only a hint: a stale `true` costs a
+/// look at the line, a stale `false` one flight past the limit, which its
+/// own submitter then waits out.
+static LATE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Before a submission sent ahead takes the submission lock
+/// (`LARP_HOST_OFFLOCK_PREP`): if the line was full, waits until it holds
+/// fewer than [`LATE_MOST`] lists, without the lock, so that the other
+/// queue's submissions are not held behind this wait.
+fn late_admission() {
+    if !LATE_FULL.load(Ordering::Relaxed) {
+        return;
+    }
+    relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+    LATE_FULL.store(false, Ordering::Relaxed);
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -7542,10 +7794,21 @@ impl SubmitCopies {
         &mut self.spans[*index]
     }
 
+    /// A list's steps: what the line's snapshot makes worth checking
+    /// ([`SubmitCopies::gather_items`]), and its refresh spans and shader
+    /// writes ([`SubmitCopies::gather_spans`]).
     fn gather(&mut self, list: usize, steps: &[Step]) {
-        let checking = !self.written.is_empty();
+        if !self.written.is_empty() {
+            self.gather_items(list, steps);
+        }
+        self.gather_spans(list, steps);
+    }
+
+    /// The steps checked against the flights' writes. Needs the line's
+    /// snapshot ([`SubmitCopies::snapshot`]): under the submission lock.
+    fn gather_items(&mut self, list: usize, steps: &[Step]) {
         for (i, step) in steps.iter().enumerate() {
-            if checking && let Some(item) = CardStep::of(list, i, step) {
+            if let Some(item) = CardStep::of(list, i, step) {
                 match item.kind {
                     CardKind::Run => self.has_run = true,
                     CardKind::GpuWrite => {
@@ -7555,6 +7818,19 @@ impl SubmitCopies {
                 }
                 self.items.push(item);
             }
+        }
+    }
+
+    /// The refresh spans per host copy, in first-seen order, and the
+    /// shader writes, of a list's steps: nothing but the closed recording
+    /// is read, so this needs no lock of the host's
+    /// (`LARP_HOST_OFFLOCK_PREP`).
+    fn gather_spans(&mut self, list: usize, steps: &[Step]) {
+        self.gather_spans_from(list, steps, 0);
+    }
+
+    fn gather_spans_from(&mut self, list: usize, steps: &[Step], from: usize) {
+        for (i, step) in steps.iter().enumerate().skip(from) {
             match step {
                 Step::Refresh(shadow, a, len, _) | Step::Exact(shadow, a, len, _) => {
                     let span = self.span(shadow);
@@ -7568,6 +7844,35 @@ impl SubmitCopies {
                 _ => {}
             }
         }
+    }
+
+    /// [`SubmitCopies::gather_spans`] from the summary the list's close made
+    /// ([`SpanPrep`]) and the steps appended since. False, with nothing
+    /// gathered, if the summary is not of these steps (the caller scans
+    /// them all).
+    fn gather_spans_prepped(&mut self, list: usize, steps: &[Step], prep: &SpanPrep) -> bool {
+        let Some(closed) = prep.closed_len.filter(|&n| n <= steps.len()) else {
+            return false;
+        };
+        let named = |index: usize| match steps.get(index) {
+            Some(Step::Refresh(shadow, ..) | Step::Exact(shadow, ..)) => Some(shadow),
+            _ => None,
+        };
+        if prep.spans.iter().any(|&(index, ..)| named(index).is_none())
+            || prep.writes.iter().any(|&i| !matches!(steps.get(i), Some(Step::GpuWrite(..))))
+        {
+            debug_assert!(false, "a closed list's span summary names steps it does not have");
+            return false;
+        }
+        for &(index, ask, stale) in &prep.spans {
+            let Some(shadow) = named(index) else { continue };
+            let span = self.span(shadow);
+            span.stale = (span.stale.0.min(stale.0), span.stale.1.max(stale.1));
+            span.ask = (span.ask.0.min(ask.0), span.ask.1.max(ask.1));
+        }
+        self.writes.extend(prep.writes.iter().map(|&i| (list, i)));
+        self.gather_spans_from(list, steps, closed);
+        true
     }
 
     fn reset(&mut self) {
@@ -7590,7 +7895,7 @@ impl SubmitCopies {
 /// Snapshot the flights once for planning and the initial block check.
 /// Only the relay can change the line under the submission lock, by
 /// landing writes. Wait predicates and post-watch checks use the live line.
-fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
+fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies, spans_gathered: bool) {
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().reuse());
     let planning = late && (copy_late() || refresh_late() || fill_late());
@@ -7610,10 +7915,105 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) {
         }
     }
     for (i, list) in runs.iter().enumerate() {
-        copies.gather(i, &list.deferred().copies);
+        if spans_gathered {
+            // The spans were gathered before the submission lock
+            // ([`gather_spans_offlock`]): only what the snapshot makes
+            // worth checking is left.
+            if copies.written.is_empty() {
+                break;
+            }
+            copies.gather_items(i, &list.deferred().copies);
+        } else {
+            copies.gather(i, &list.deferred().copies);
+        }
     }
     if planning && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
+    }
+}
+
+/// `LARP_HOST_OFFLOCK_PREP` (default on): the refresh spans and shader
+/// writes of a submission's lists, gathered before the submission lock is
+/// taken, from each list's close-time summary ([`SpanPrep`]) where it has
+/// one. Their steps are the closed recordings' alone: no flight, line or
+/// host queue state is read, so nothing the lock guards is planned here.
+/// Ported in spirit from larp-more-better v0.6.3 `RefreshPrep` /
+/// `collect_watch_ranges` (GPL-3.0-or-later).
+fn gather_spans_offlock(runs: &[&HostList], copies: &mut SubmitCopies) {
+    let _zone = larp_tracy::zone!("submit: spans before the lock");
+    for (i, list) in runs.iter().enumerate() {
+        let deferred = list.deferred();
+        if !deferred.span_prep.as_deref().is_some_and(|prep| copies.gather_spans_prepped(i, &deferred.copies, prep)) {
+            copies.gather_spans(i, &deferred.copies);
+        }
+    }
+}
+
+/// Lists with fewer steps than this are scanned at submission: cheaper than
+/// a summary at their close.
+const CLOSE_PREP_MIN_STEPS: usize = 16;
+
+/// What a list's close found of its steps' refreshes and shader writes, for
+/// its submission's spans ([`SubmitCopies::gather_spans_prepped`];
+/// `LARP_HOST_OFFLOCK_PREP`). Steps are only appended until the list is
+/// reset (which clears this), so steps appended after the close are
+/// scanned at submission on their own.
+#[derive(Default)]
+struct SpanPrep {
+    /// The steps the summary is of; `None`: none made.
+    closed_len: Option<usize>,
+    /// Per host copy, in first-seen order: its first refresh's step index,
+    /// its asked span (plain refreshes) and its stale span (plain and exact
+    /// refreshes), (address, end).
+    spans: Vec<(usize, (usize, usize), (usize, usize))>,
+    /// `spans`' entries by host copy, while the summary is made.
+    by_copy: FastMap<usize, usize>,
+    /// The step indices of shader writes.
+    writes: Vec<usize>,
+}
+
+impl SpanPrep {
+    fn close(&mut self, steps: &[Step]) {
+        if steps.len() < CLOSE_PREP_MIN_STEPS {
+            self.clear();
+            return;
+        }
+        if self.closed_len == Some(steps.len()) {
+            return;
+        }
+        self.clear();
+        for (i, step) in steps.iter().enumerate() {
+            match step {
+                Step::Refresh(shadow, a, len, _) | Step::Exact(shadow, a, len, _) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let at = match self.by_copy.get(&key) {
+                        Some(&at) => at,
+                        None => {
+                            self.spans.push((i, (usize::MAX, 0), (usize::MAX, 0)));
+                            self.by_copy.insert(key, self.spans.len() - 1);
+                            self.spans.len() - 1
+                        }
+                    };
+                    let (_, ask, stale) = &mut self.spans[at];
+                    let b = *a + *len;
+                    *stale = (stale.0.min(*a), stale.1.max(b));
+                    if matches!(step, Step::Refresh(..)) {
+                        *ask = (ask.0.min(*a), ask.1.max(b));
+                    }
+                }
+                Step::GpuWrite(..) => self.writes.push(i),
+                _ => {}
+            }
+        }
+        self.by_copy.reuse();
+        self.closed_len = Some(steps.len());
+    }
+
+    fn clear(&mut self) {
+        self.closed_len = None;
+        self.spans.clear();
+        self.by_copy.reuse();
+        self.writes.clear();
     }
 }
 
@@ -8937,6 +9337,29 @@ fn coalesce_sends() -> bool {
     })
 }
 
+/// `LARP_WDDM_BATCH` (default on; `0`/`off` turns it off): a synchronous
+/// submission's graphics-queue helper lists (`object_send`,
+/// `texture_drain`, `mips_send`, the heap scatter, the small sends) are
+/// gathered as a submission sent ahead gathers them, and sent in one
+/// `ExecuteCommandLists` ahead of its lists ([`submit_batch::Batching::Flush`]),
+/// instead of one WDDM submission each with a gap on the card between
+/// them. Every flush point that sends gathered lists before a CPU wait
+/// still does; no list changes queue or moves past a fence mark. With
+/// `LARP_COALESCE_SENDS=0` nothing is gathered. Adapted from
+/// larp-more-better v0.6.3 `LARP_WDDM_BATCH` (GPL-3.0-or-later).
+fn wddm_batching(
+    batching: submit_batch::Batching,
+    late: bool,
+    coalesce: bool,
+    wddm: bool,
+) -> submit_batch::Batching {
+    if wddm && coalesce && !late && batching == submit_batch::Batching::Separate {
+        submit_batch::Batching::Flush
+    } else {
+        batching
+    }
+}
+
 fn early_sends_signal() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -9436,7 +9859,7 @@ impl Host {
             let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
             (leases, kept)
         };
-        drop(leases);
+        release_submit_leases(leases);
         let list = match kept {
             Some((_, _, list, held)) => {
                 drop(held);
@@ -9889,7 +10312,7 @@ impl Host {
             let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2);
             (leases, kept)
         };
-        drop(leases);
+        release_submit_leases(leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -12385,6 +12808,9 @@ impl Host {
             crate::list::recycle(lists, &order);
             return submitted;
         }
+        // Whether the submission lock is this call's own (an unsplit
+        // submission), not its caller's across a split's groups.
+        let own_lock = submitted.is_none();
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
         late_threads();
@@ -12444,8 +12870,22 @@ impl Host {
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
+            LATE_FULL.store(true, Ordering::Relaxed);
+            // The flight and its writes are published. With
+            // `LARP_HOST_OFFLOCK_PREP` an unsplit submission waits for room
+            // without the submission lock, so the other queue's submissions
+            // are not held behind it (each checks for room itself before
+            // taking the lock, [`late_admission`]). A split submission's
+            // caller keeps its lock across the groups.
+            if own_lock && crate::perf_flags::host_offlock_prep() {
+                drop(submitted);
+                relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+                LATE_FULL.store(false, Ordering::Relaxed);
+                return None;
+            }
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            LATE_FULL.store(false, Ordering::Relaxed);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -12602,6 +13042,27 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        thread_local! {
+            static SUBMIT_COPIES: std::cell::RefCell<SubmitCopies> = std::cell::RefCell::new(SubmitCopies::default());
+        }
+        let mut copies = SUBMIT_COPIES.take();
+        // `LARP_HOST_OFFLOCK_PREP`: what only the closed lists decide is
+        // planned before the submission lock, and a full line of flights is
+        // waited out without it ([`late_admission`]).
+        let offlock = crate::perf_flags::host_offlock_prep();
+        if offlock {
+            gather_spans_offlock(runs, &mut copies);
+        }
+        if submitted.is_none() {
+            // A backlog of what finished submissions held slows this one
+            // before it takes the lock (`LARP_HOST_BOUNDED_REAP`).
+            if let Some(reaper) = completion_reaper() {
+                reaper.wait_for_room(|| crate::submitzones::to(crate::submitzones::Place::Blocked));
+            }
+            if late && offlock {
+                late_admission();
+            }
+        }
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = submitted.unwrap_or_else(|| self.submitted.lock().unwrap_or_else(|e| e.into_inner()));
@@ -12613,11 +13074,7 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
-        thread_local! {
-            static SUBMIT_COPIES: std::cell::RefCell<SubmitCopies> = std::cell::RefCell::new(SubmitCopies::default());
-        }
-        let mut copies = SUBMIT_COPIES.take();
-        prepare_copies(runs, late, &mut copies);
+        prepare_copies(runs, late, &mut copies, offlock);
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -12726,12 +13183,17 @@ impl Host {
         // cannot take them into their lists: with `LARP_SUBMIT_PRELUDE_MERGE`
         // theirs are gathered too and sent in one call ahead of the lists
         // (`submit_batch`).
-        let batching = submit_batch::batching(
+        let batching = wddm_batching(
+            submit_batch::batching(
+                late,
+                own,
+                queue == crate::queues::GRAPHICS,
+                coalesce_sends(),
+                submit_batch::merge_enabled(),
+            ),
             late,
-            own,
-            queue == crate::queues::GRAPHICS,
             coalesce_sends(),
-            submit_batch::merge_enabled(),
+            crate::perf_flags::wddm_batch(),
         );
         let mut prelude_sends = batching.gathers().then(PreludeSends::default);
         // Uploads into title texture objects at the title's events
@@ -13972,7 +14434,7 @@ impl HostList {
     }
 
     /// The submitter is done appending to a parked list: its native close
-    /// goes to the close worker (`LARP_ASYNC_CLOSE=1`), or is done here.
+    /// goes to the close worker (`LARP_ASYNC_CLOSE`, default on), or is done here.
     /// Joined by [`HostList::finish_pending_close`] before the list is sent.
     fn close_parked_async(&self) {
         let mut state = self.close_state();
@@ -14019,6 +14481,17 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        // The submission's spans summed up here, on the closing thread
+        // (`LARP_HOST_OFFLOCK_PREP`).
+        if crate::perf_flags::host_offlock_prep() {
+            let mut deferred = self.deferred();
+            let Deferred { copies, span_prep, .. } = &mut *deferred;
+            if copies.len() >= CLOSE_PREP_MIN_STEPS {
+                span_prep.get_or_insert_with(Default::default).close(copies);
+            } else if let Some(prep) = span_prep {
+                prep.clear();
+            }
+        }
     }
 
     fn close_native(&self) {

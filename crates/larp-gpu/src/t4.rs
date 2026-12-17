@@ -1,5 +1,7 @@
 //! One P78 build flight bounded by the DIRECT submission that produced its
-//! inputs (`LARP_T4_P78_BUILDS`, off by default: opt in with `=1`).
+//! inputs (`LARP_T4_P78_BUILDS`, on by default: `0`/`off`/`false`/`no`
+//! turns it off; promoted after the Wave 3 `steady-turbo` / `drive-turbo`
+//! routes).
 //!
 //! Ported from larp-more-better v0.6.3 `crates/larp-gpu/src/t4.rs`
 //! (GPL-3.0-or-later). The acceleration-structure builds of the P78
@@ -24,11 +26,11 @@ use windows::core::Interface;
 /// The queue type the packet's builds run on.
 pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE_COMPUTE;
 
-/// Whether P78 builds may run on the dedicated compute queue. Opt-in.
+/// Whether P78 builds may run on the dedicated compute queue. Default on.
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = opted_in(std::env::var("LARP_T4_P78_BUILDS").ok().as_deref());
+        let on = switched_on(std::env::var("LARP_T4_P78_BUILDS").ok().as_deref());
         tracing::info!(
             on,
             "perf: P78 builds on dedicated compute (LARP_T4_P78_BUILDS)"
@@ -37,14 +39,10 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
-/// Whether an opt-in switch's value turns it on: `1`, `on`, `true` or `yes`.
-fn opted_in(value: Option<&str>) -> bool {
-    value.map(str::trim).is_some_and(|v| {
-        v == "1"
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
+/// Whether a default-on switch's value leaves it on: unset or anything but
+/// `0`, `off`, `false` or `no` (trimmed, any case).
+fn switched_on(value: Option<&str>) -> bool {
+    crate::perf_flags::flag_on_default_on(value)
 }
 
 /// Exact P78 preparation shaders from the P78 capture cohort. The four
@@ -524,19 +522,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_is_opt_in() {
-        for off in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("off"),
-            Some("2"),
-            Some("no"),
-        ] {
-            assert!(!opted_in(off), "{off:?}");
+    fn the_switch_is_on_by_default() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("ON"), Some("true"), Some("yes"), Some("2")] {
+            assert!(switched_on(on), "{on:?}");
         }
-        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
-            assert!(opted_in(Some(on)), "{on}");
+        for off in ["0", " 0 ", "off", "OFF", "false", "False", "no", "NO
+"] {
+            assert!(!switched_on(Some(off)), "{off:?}");
         }
     }
 
