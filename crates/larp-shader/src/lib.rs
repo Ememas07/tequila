@@ -290,6 +290,9 @@ pub const SWITCHES: &[&str] = &[
     "LARP_W4_TABLE_SPAN",
     "LARP_E3_LOAD_VEC_WIDE",
     "LARP_E3_UNIFORM_VIEWID",
+    // larp-more-better v0.6.3 CS_SortRayTiles: LDS scan behind lane loops, limits at loop exits
+    "LARP_LDS_SCAN",
+    "LARP_GUARD_EXITS",
 ];
 
 /// Keep the paired-code allocator fallback and the three paired shadow routes

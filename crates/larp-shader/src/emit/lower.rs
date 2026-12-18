@@ -1781,6 +1781,15 @@ struct Lower<'a> {
     /// dwords (reads past them give zero, writes past them are dropped), so it never reaches
     /// the dwords this translation adds behind them.
     lds_bounds: Option<(u32, HashSet<Value>)>,
+    /// [`scan_blocks`]: the first of the LDS dwords (one per thread of the group, rounded up to
+    /// `width`) the wave reductions there go through, the console wave's width they are taken
+    /// over, and the blocks by IR block ([`Self::lds_reduction`], `LARP_LDS_SCAN`).
+    scan: Option<(u32, u32, Vec<bool>)>,
+    /// [`guard_exits`]: by test block, the header of the loop whose limit the test takes and
+    /// where it leaves the loop to; and by header, the next count the latch carries back
+    /// (`LARP_GUARD_EXITS`).
+    folds: HashMap<usize, (usize, usize)>,
+    fold_next: HashMap<usize, V>,
     /// `LARP_RR_RT_BLEND` for the opaque RT temporal resolve (`by_hash::rt_temporal_blend_cap_of`):
     /// the cap of its history weight (0: the current frame alone) and the blends it applies to
     /// ([`rr_blend_sites`], [`Self::rr_fmad`]). None for every other program, and when unset.
@@ -2296,6 +2305,206 @@ pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
         }
     }
     Some(blocks)
+}
+
+/// Per IR block: reached from the test of a loop each lane leaves on its own
+/// ([`own_loop_tests`]) without going around in such a loop again ([`own_loop_blocks`]): code
+/// behind such loops, where the threads of a group come together again once each of them is
+/// done going around. None with an indirect exit. Ported from larp-more-better v0.6.3
+/// (GPL-3.0-or-later).
+pub(super) fn after_own_loops(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let tests = own_loop_tests(st)?;
+    let inside = own_loop_blocks(st)?;
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut after = vec![false; n];
+    let mut stack: Vec<usize> = (0..n).filter(|&b| tests[b]).flat_map(succ).collect();
+    while let Some(b) = stack.pop() {
+        if after[b] || inside[b] {
+            continue;
+        }
+        after[b] = true;
+        stack.extend(succ(b));
+    }
+    Some(after)
+}
+
+/// The loops of `headers` whose iteration limit ([`LOOP_LIMIT`]) can be taken at their own exit
+/// test instead of at a back edge of its own that leaves the program: by the test's block, the
+/// loop's header and the block the test leaves the loop to. Only a loop entered at its header
+/// alone, latched by one jump back to it, with no way out of it but one forward branch (no end
+/// of the program inside it either), and whose latch no lane reaches from the header but
+/// through that test. A lane stopped by the limit then leaves the loop where the others do
+/// and runs on behind it with them, to the barriers and wave operations there, instead of
+/// ending on its own while they wait (the CS_SortRayTiles black squares,
+/// `by_hash::SORT_RAY_TILES`). Ported from larp-more-better v0.6.3 (GPL-3.0-or-later).
+pub(super) fn guard_exits(st: &Structured, rpo: &[usize], headers: &[usize]) -> HashMap<usize, (usize, usize)> {
+    let n = st.exits.len();
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    };
+    let mut preds = vec![Vec::new(); n];
+    for b in (0..n).filter(|&b| rpo[b] != usize::MAX) {
+        for t in succ(b) {
+            preds[t].push(b);
+        }
+    }
+    let mut found = HashMap::new();
+    for &h in headers {
+        let latches: Vec<usize> = preds[h].iter().copied().filter(|&q| rpo[h] <= rpo[q]).collect();
+        let [latch] = latches[..] else { continue };
+        if !matches!(st.exits[latch], LaneExit::Jump(t) if t == h) {
+            continue;
+        }
+        let mut body = vec![false; n];
+        body[h] = true;
+        let mut stack = vec![latch];
+        while let Some(b) = stack.pop() {
+            if !body[b] {
+                body[b] = true;
+                stack.extend(preds[b].iter().copied());
+            }
+        }
+        let entered_once = (0..n).all(|b| !body[b] || b == h || preds[b].iter().all(|&q| body[q]));
+        let ends = (0..n).any(|b| body[b] && matches!(st.exits[b], LaneExit::End | LaneExit::Indirect));
+        let leaving: Vec<(usize, usize)> = (0..n)
+            .filter(|&b| body[b])
+            .flat_map(|b| succ(b).into_iter().filter(|&t| !body[t]).map(move |t| (b, t)))
+            .collect();
+        let [(test, out)] = leaving[..] else { continue };
+        let LaneExit::Branch { taken, not_taken, .. } = st.exits[test] else { continue };
+        if !entered_once || ends || [taken, not_taken].iter().any(|&t| rpo[t] <= rpo[test]) {
+            continue;
+        }
+        // (the latch only through the test: from the header around it, never)
+        let mut seen = vec![false; n];
+        let mut stack = if test == h { Vec::new() } else { vec![h] };
+        while let Some(b) = stack.pop() {
+            if body[b] && b != test && !seen[b] {
+                seen[b] = true;
+                stack.extend(succ(b));
+            }
+        }
+        if !seen[latch] {
+            found.insert(test, (h, out));
+        }
+    }
+    found
+}
+
+/// Per IR block: behind a loop each lane leaves on its own ([`after_own_loops`]), run by every
+/// lane (`every`), with a wave reduction or a prefix sum the host's own wave operations would
+/// take over whatever lanes the host has brought together there; with `met` (no exchange of
+/// host halves) only where the console's code meets the group there (`s_barrier`). A host
+/// that schedules each thread on its own (NVIDIA since Volta) need not have brought every lane
+/// of the wave together again behind such a loop, and its `WavePrefixSum` / `WaveActive*`
+/// then leaves lanes out: these are taken through LDS between two group barriers instead
+/// ([`Lower::lds_reduction`]). None where there is no such block. Ported from
+/// larp-more-better v0.6.3 (GPL-3.0-or-later): the CS_SortRayTiles histogram scan
+/// (`by_hash::SORT_RAY_TILES`, black sky squares on RTX 20/30/40).
+pub(super) fn scan_blocks(p: &Program, st: &Structured, every: &[bool], met: bool) -> Option<Vec<bool>> {
+    use super::wave::{Op, Shape};
+    let after = after_own_loops(st)?;
+    let scans = |b: usize| {
+        super::wave::sections(p, b).values().any(|sec| {
+            sec.shapes.values().any(|sh| match *sh {
+                Shape::Prefix(op, ..) => matches!(op, Op::AddU | Op::AddF),
+                Shape::Active(op, ..) => op != Op::AddH,
+                _ => false,
+            })
+        })
+    };
+    let meets = |b: usize| !met || p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier");
+    let found: Vec<bool> = (0..st.exits.len())
+        .map(|b| after[b] && every.get(b).copied().unwrap_or(false) && meets(b) && scans(b))
+        .collect();
+    found.contains(&true).then_some(found)
+}
+
+/// `LARP_LDS_SCAN` (on unless `0`, `off` or `false`): the wave reductions and prefix sums of
+/// [`scan_blocks`] go through LDS (larp-more-better v0.6.3).
+fn lds_scan_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_LDS_SCAN"))
+}
+
+/// Which compute programs take their loops' limits at the loops' own exit tests
+/// ([`guard_exits`], `LARP_GUARD_EXITS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardExits {
+    /// `0`, `off` or `false`: none; every limit leaves the program from its back edge.
+    Off,
+    /// Unset (or not understood): those whose barriers and wave operations behind a loop each
+    /// lane leaves on its own need every thread there ([`scan_blocks`] found some, or
+    /// `by_hash::SORT_RAY_TILES`).
+    Scoped,
+    /// `all` (or `on`, `1`): every compute program, as larp-more-better v0.6.3 has it.
+    All,
+}
+
+impl GuardExits {
+    pub(super) fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("0" | "off" | "false" | "no") => Self::Off,
+            Some("all" | "on" | "1" | "true" | "yes") => Self::All,
+            _ => Self::Scoped,
+        }
+    }
+
+    /// Whether a compute program does, `needed` where [`Self::Scoped`] takes it.
+    pub(super) fn applies(self, needed: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Scoped => needed,
+            Self::All => true,
+        }
+    }
+}
+
+/// [`guard_exits`]'s folds but those of a loop whose latch `LARP_LOOP_EXIT` folds already
+/// ([`plan_latches`]), or at a branch it folds into: that fold stands, one per loop.
+fn beside_latches(
+    folds: HashMap<usize, (usize, usize)>,
+    latch_guards: &HashMap<usize, FoldedLatch>,
+) -> HashMap<usize, (usize, usize)> {
+    let latched: HashSet<usize> = latch_guards.values().map(|g| g.header).collect();
+    folds.into_iter().filter(|(test, (h, _))| !latched.contains(h) && !latch_guards.contains_key(test)).collect()
+}
+
+/// [`guard_exits`] of `headers` beside what `LARP_LOOP_EXIT` would fold of them
+/// ([`beside_latches`]), and that alone, as the lowering takes them with both on.
+#[cfg(test)]
+pub(super) fn guard_exits_with_loop_exit(
+    p: &Program,
+    st: &Structured,
+    rpo: &[usize],
+    headers: &[usize],
+) -> (HashMap<usize, (usize, usize)>, usize) {
+    let latched = plan_latches(p, &st.exits, rpo, |h| headers.contains(&h));
+    (beside_latches(guard_exits(st, rpo, headers), &latched), latched.len())
+}
+
+/// What the last lowering on this thread gathered of [`scan_blocks`] and [`guard_exits`]:
+/// the wave reductions taken through LDS, and the loop limits taken at an exit test.
+#[cfg(test)]
+pub(super) fn scan_stats() -> (u32, u32) {
+    let s = exchanges::stats();
+    (s.lds_scans, s.guard_exits)
+}
+
+fn guard_exits_mode() -> GuardExits {
+    static MODE: std::sync::OnceLock<GuardExits> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| GuardExits::parse(std::env::var("LARP_GUARD_EXITS").ok().as_deref()))
 }
 
 /// The values made from the thread group's id (`Input::GroupId`), through scalar and vector
@@ -4670,6 +4879,8 @@ impl<'a> Lower<'a> {
         let mut gone_bank_stride: Option<u32> = None;
         // by hash: the title's LDS dwords that group-indexed accesses stay inside
         let mut lds_bounds: Option<(u32, HashSet<Value>)> = None;
+        // the wave reductions behind loops each lane leaves on its own, through LDS (`scan_blocks`)
+        let mut scan: Option<(u32, u32, Vec<bool>)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
@@ -4929,6 +5140,28 @@ impl<'a> Lower<'a> {
                     s.lds_dwords += n_host_waves;
                 }
             }
+            // larp-more-better v0.6.3 (GPL-3.0-or-later): behind a loop each lane leaves on its
+            // own, a host that schedules each thread on its own need not have brought the wave
+            // together again, so its wave reductions there go through one LDS dword per thread
+            // between two group barriers (`scan_blocks`, `Self::lds_reduction`): over the
+            // console wave of 64 the host halves make up, or the declared wave. Where every
+            // lane gets there (with no exchange, where the console meets the group too).
+            let sized = console_lanes || one_wave && s.lds_dwords > 0;
+            let width = if exchange.is_some() { 64 } else { wave };
+            let every = match &exchange {
+                Some((_, small, all)) => (!small).then(|| all.clone()),
+                None => sized.then(|| shared.whole_blocks(x.st).map(<[bool]>::to_vec)).flatten(),
+            };
+            if lds_scan_enabled()
+                && !own_barriers
+                && !LOCAL_WAVES.get()
+                && let Some(every) = every
+                && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
+                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= 8000
+            {
+                scan = Some((s.lds_dwords, width, blocks));
+                s.lds_dwords += group.next_multiple_of(width);
+            }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
@@ -5134,6 +5367,9 @@ impl<'a> Lower<'a> {
             joined_alike_memo: std::cell::RefCell::new(HashMap::new()),
             split_join_needed: false,
             lds_bounds,
+            scan,
+            folds: HashMap::new(),
+            fold_next: HashMap::new(),
             rr_blend: rr_blend_cap().map(|cap| RrBlend::new(p, cap)),
             alike: if exchange.as_ref().is_none_or(|e| !e.1) && !LOCAL_WAVES.get() { alike } else { None },
             xuniform,
@@ -5547,6 +5783,11 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
+        // behind a loop each lane leaves on its own: over the console wave through LDS
+        // (`scan_blocks`; a prefix of a sum only, the rest is refused below as before)
+        if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
+            return Ok(self.lds_reduction(op, x, prefix, ident));
+        }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let arg = if float { self.as_float(x) } else { x };
@@ -5893,6 +6134,21 @@ impl<'a> Lower<'a> {
         }
         if loop_exit_enabled() && !self.counters.is_empty() {
             self.latch_guards = plan_latches(p, &self.x.st.exits, &self.rpo, |h| self.counters.contains_key(&h));
+        }
+        // larp-more-better v0.6.3 (GPL-3.0-or-later): a compute loop's limit at its own exit
+        // test (`guard_exits`), so a lane it stops runs on to the barriers behind the loop with
+        // the others. Not with the loop report, which reports from the back edge, nor for a
+        // loop whose latch `LARP_LOOP_EXIT` folds already.
+        if self.s.threads.is_some()
+            && self.s.mesh.is_none()
+            && !self.s.pixel
+            && !self.report_loop
+            && !self.counters.is_empty()
+            && guard_exits_mode().applies(self.scan.is_some() || super::by_hash::current_lowering().lds_title_bounds)
+        {
+            let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+            headers.sort_unstable();
+            self.folds = beside_latches(guard_exits(self.x.st, &self.rpo, &headers), &self.latch_guards);
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -19737,6 +19993,11 @@ impl<'a> Lower<'a> {
                     // instruction in the latch may have split its DXIL block.)
                     self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
                     Term::Br(self.block[t].expect("reachable"))
+                } else if let Some(&next) = self.fold_next.get(&t) {
+                    // `guard_exits`: the loop's exit test took the limit (it dominates this,
+                    // the loop's one latch), so the back edge only carries the count.
+                    self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
                 } else {
                     let ok = self.count_iteration(t, pred::IULT);
                     let abort = self.abort_block();
@@ -19856,6 +20117,9 @@ impl<'a> Lower<'a> {
                     let (check, next) = self.count_ahead(guard.header, test, guard.has_body, Some((cond, on_true)));
                     self.latch_next.insert(guard.latch, next);
                     self.s.m.bin(self.cur, op, cond, check)
+                } else if let Some(&(h, out)) = self.folds.get(&b) {
+                    // `guard_exits`: the loop's one way out also takes its limit
+                    self.fold_guard(h, cond, out == taken)
                 } else {
                     cond
                 };
@@ -19910,6 +20174,20 @@ impl<'a> Lower<'a> {
         let (check, next) = self.count_ahead(to, p, false, None);
         self.counters.get_mut(&to).expect("header").1.push((next, self.cur));
         check
+    }
+
+    /// The exit test of loop `h` (`guard_exits`) also takes the loop's limit: the lanes at the
+    /// limit leave the loop by its own way out (`leave_taken`: the true side), and the next
+    /// count is kept for the latch's back edge, which tests nothing more. Ported from
+    /// larp-more-better v0.6.3 (GPL-3.0-or-later). (No `xor` of a compare: `and` or `or`.)
+    fn fold_guard(&mut self, h: usize, cond: V, leave_taken: bool) -> V {
+        let p = if leave_taken { pred::IUGE } else { pred::IULT };
+        let (check, next) = self.count_ahead(h, p, false, None);
+        #[cfg(test)]
+        exchanges::stat(|s| s.guard_exits += 1);
+        self.fold_next.insert(h, next);
+        let op = if leave_taken { Bin::Or } else { Bin::And };
+        self.s.m.bin(self.cur, op, cond, check)
     }
 
     /// [`Self::count_iteration`] without recording the back edge: the check and the next
@@ -20072,6 +20350,7 @@ impl<'a> Lower<'a> {
                     && !way
                     // A limit exit need not satisfy the original predicate.
                     && !self.latch_guards.contains_key(&q)
+                    && !self.folds.contains_key(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
