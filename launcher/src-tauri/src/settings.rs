@@ -264,11 +264,21 @@ fn ps5_pro_values() -> Values {
         .collect()
 }
 
+/// Minimum dedicated VRAM required for the enlarged stream pool (`pager.rs`
+/// unlocks past 6.09 GiB only at >= 14 GiB), so PS5 Pro lowers texture
+/// streaming from `high` to `medium` below 14 GiB (e.g. 12 GB GPUs).
+const HIGH_STREAMING_MIN_VRAM_BYTES: u64 = 14 << 30;
+
 /// Adapts the PS5 Pro preset to the detected GPU vendor and VRAM so non-NVIDIA
-/// GPUs get native upscalers (`fsr` / `xess`) and `ray_reconstruction = on` is
-/// only enabled on NVIDIA GPUs with >= 12 GB class VRAM.
+/// GPUs get native upscalers (`fsr` / `xess`), `ray_reconstruction = on` is
+/// only enabled on NVIDIA GPUs with >= 12 GB class VRAM, and GPUs under 14 GiB
+/// use `texture_streaming_quality = medium` to avoid 12 GB VRAM overflow.
 fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     let mut values = ps5_pro_values();
+    let vram_bytes = gpu.map(|g| g.vram_bytes).unwrap_or(0);
+    if vram_bytes < HIGH_STREAMING_MIN_VRAM_BYTES {
+        values.insert("texture_streaming_quality".into(), "medium".into());
+    }
     match gpu {
         Some(GpuPresetProfile {
             vendor_id: VENDOR_NVIDIA,
