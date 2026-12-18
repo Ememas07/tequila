@@ -24,19 +24,19 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("frame_rate", "60"),
     ("first_person", "off"),
     ("motion_blur", "off"),
-    ("reflex", "boost"),
-    ("draw_scale", "125%"),
-    ("bvh_quality", "ultra"),
+    ("reflex", "on"),
+    ("draw_scale", "100%"),
+    ("bvh_quality", "high"),
     ("rt_directional_shadows", "low"),
-    ("rt_lod_light_shadows", "on"),
+    ("rt_lod_light_shadows", "off"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "high"),
     ("reflection_quality", "high"),
     ("mirror_quality", "high"),
-    ("directional_shadow_quality", "medium"),
-    ("local_shadow_quality", "low"),
-    ("shadow_soft_shadows", "low"),
-    ("directional_screen_space_shadow_quality", "2"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("directional_screen_space_shadow_quality", "0"),
     ("desired_fps", "60"),
     ("graphics_quality_preset", "3"),
     ("lighting_quality", "high"),
@@ -46,7 +46,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("texture_quality", "high"),
     ("volumetrics_quality", "medium"),
     ("water_quality", "high"),
-    ("async_compute_enabled", "on"),
+    ("async_compute_enabled", "off"),
     ("damage_models_enabled", "on"),
     ("decal_quality", "high"),
     ("decoration_resolution_shift", "0"),
@@ -54,16 +54,16 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("fur_display_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
-    ("texture_streaming_quality", "medium"),
+    ("texture_streaming_quality", "high"),
     ("ped_max_texture_quality", "high"),
     ("ped_prop_max_texture_quality", "high"),
     ("pom_quality", "high"),
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_grass_shadows", "high"),
-    ("shadow_long_shadows", "on"),
+    ("shadow_long_shadows", "off"),
     ("shadow_particle_shadows", "on"),
-    ("tree_tessellation_enabled", "on"),
+    ("tree_tessellation_enabled", "off"),
     ("vehicle_max_texture_quality", "ultra"),
     ("vehicle_hd_count", "2"),
     ("volumetrics_lighting_quality", "medium"),
@@ -74,7 +74,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("water_surface_wave_sim_quality", "high"),
     ("weapon_max_texture_quality", "medium"),
     ("map_msaa", "on"),
-    ("vrs_enabled", "on"),
+    ("vrs_enabled", "off"),
     ("timecycle_quality", "medium"),
 ];
 
@@ -473,7 +473,14 @@ mod tests {
         let changes = ps5_pro_values();
         assert_eq!(PS5_PRO_PRESET.len(), 59);
         assert_eq!(changes.len(), 59);
-        assert_eq!(changes["draw_scale"], "125%");
+        assert_eq!(changes["draw_scale"], "100%");
+        assert_eq!(changes["directional_screen_space_shadow_quality"], "0");
+        assert_eq!(changes["local_shadow_quality"], "high");
+        assert_eq!(changes["directional_shadow_quality"], "high");
+        assert_eq!(changes["shadow_soft_shadows"], "high");
+        assert_eq!(changes["async_compute_enabled"], "off");
+        assert_eq!(changes["vrs_enabled"], "off");
+        assert_eq!(changes["tree_tessellation_enabled"], "off");
         assert_eq!(changes["volumetrics_raymarch_resolution_unclamped"], "off");
         for &(key, value) in PS5_PRO_PRESET {
             let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
@@ -493,7 +500,7 @@ mod tests {
             vendor_id: VENDOR_NVIDIA,
             vram_bytes: 16 * gib,
         }));
-        assert_eq!(nv16["draw_scale"], "125%");
+        assert_eq!(nv16["draw_scale"], "100%");
         assert_eq!(nv16["upscaler"], "dlss");
         assert_eq!(nv16["frame_generator"], "dlss");
         assert_eq!(nv16["ray_reconstruction"], "on");

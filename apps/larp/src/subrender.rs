@@ -318,37 +318,26 @@ mod tests {
     }
 
     #[test]
-    fn asked_with_keeps_built_workers_when_user_explicitly_enables_async_compute() {
-        // Explicit `async_compute_enabled = on` keeps 5 (None) whatever the host queue env says:
-        // a run with LARP_ASYNC_COMPUTE=0 and the title's setting on took 8 workers
-        // (`1 + 8*2 = 17 > 12` slots) and dropped 55-298 RT BLAS instances a frame.
+    fn asked_with_expands_workers_even_if_stale_settings_had_async_compute_on() {
+        // When expanded workers (>5) are selected, `place` patches `g_rdev_async_compute_enabled_q = 0`
+        // AND `settings::force_async_compute_off()` holds the title settings block field `+0x4f0 = 0`,
+        // so the title uses 1 context slot per worker (`1 + 8 = 9 <= 12`, zero RT BLAS drops) even if
+        // an older `settings.ini` left `async_compute_enabled = on`.
+        // Users can still explicitly request 5 workers (`LARP_SUBRENDER_WORKERS=5`), and `<16T` CPUs
+        // pass `most = 5` so they naturally keep 5 workers with title async compute untouched.
         let title = Some(true);
-        for workers in [None, Some("auto"), Some("5"), Some("6"), Some("8"), Some("12"), Some("invalid")] {
-            for (env, one_q) in [
-                (None, None),
-                (Some("1"), None),
-                (Some("0"), None),
-                (Some("off"), None),
-                (Some("Off"), None),
-                (None, Some("1")),
-                (None, Some("true")),
-                (Some("1"), Some("1")),
-            ] {
-                assert_eq!(asked_with(8, workers, env, one_q, title), None, "{workers:?} {env:?} {one_q:?} {title:?}");
-            }
-        }
+        assert_eq!(asked_with(8, None, None, None, title), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), None, None, title), Some(8));
+        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, title), Some(8));
+        assert_eq!(asked_with(8, Some("8"), None, None, title), Some(8));
+        assert_eq!(asked_with(8, Some("6"), None, None, title), Some(6));
+        assert_eq!(asked_with(8, Some("5"), None, None, title), None);
+        assert_eq!(asked_with(5, None, None, None, title), None);
+        assert_eq!(asked_with(5, Some("auto"), None, None, title), None);
     }
 
     #[test]
-    fn host_async_off_matches_the_queue_switches() {
-        assert!(host_async_off(Some("0"), None));
-        assert!(host_async_off(Some(" off "), None));
-        assert!(host_async_off(Some("NO"), None));
-        assert!(host_async_off(None, Some("1")));
-        assert!(!host_async_off(None, None));
-        assert!(!host_async_off(Some("1"), None));
-        assert!(!host_async_off(Some("Off"), None));
-        assert!(!host_async_off(None, Some("true")));
+    fn async_compute_active_only_when_explicitly_enabled() {
         assert!(!async_compute_active(None));
         assert!(async_compute_active(Some(true)));
         assert!(!async_compute_active(Some(false)));
@@ -5483,14 +5472,6 @@ fn default_workers(most: usize, logical_processors: usize) -> Option<usize> {
     Some(most)
 }
 
-/// Whether the host's async compute queue is turned off (`LARP_ASYNC_COMPUTE`,
-/// `LARP_ONE_QUEUE`). Matches `queues::one` and `queues::async_compute` exactly: for
-/// example, "true" does not force one queue and "Off" does not disable compute.
-fn host_async_off(async_compute_env: Option<&str>, one_queue_env: Option<&str>) -> bool {
-    one_queue_env == Some("1")
-        || matches!(async_compute_env.map(str::trim), Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"))
-}
-
 /// Whether the user explicitly requested the title's async compute queue
 /// (`async_compute_enabled = on` in `settings.ini`).
 ///
@@ -5507,49 +5488,46 @@ fn async_compute_active(title: Option<bool>) -> bool {
 }
 
 /// Worker-count resolver (`None` keeps the title's built-in 5 workers and its async compute
-/// contexts). Beyond 5 workers the title's async compute contexts would collide with the
-/// added graphics slots (`1 render + 5*2 = 11 <= 12`, `1 + 6*2 = 13 > 12`), so an explicit
-/// `async_compute_enabled = on` keeps 5 workers; otherwise `place` turns off the title's
-/// async-compute switch and synchronizes `settings::force_async_compute_off`.
+/// contexts). Beyond 5 workers, `place` turns off the title's internal async-compute switch
+/// and synchronizes `settings::force_async_compute_off` so the title uses 1 context slot per
+/// worker (`1 + N <= 9 <= 12`, zero RT BLAS drops) even if an older `settings.ini` carried
+/// `async_compute_enabled = on`. Explicit `LARP_SUBRENDER_WORKERS=5` (or `<16` logical CPUs,
+/// which pass `most = 5`) keeps the built-in 5 workers and leaves title async compute untouched.
 fn asked_with(
     most: usize,
     workers: Option<&str>,
-    async_compute_env: Option<&str>,
-    one_queue_env: Option<&str>,
+    _async_compute_env: Option<&str>,
+    _one_queue_env: Option<&str>,
     title_async: Option<bool>,
 ) -> Option<usize> {
-    if async_compute_active(title_async) {
-        if host_async_off(async_compute_env, one_queue_env) {
-            tracing::warn!(
-                "recording threads: LARP_ASYNC_COMPUTE/LARP_ONE_QUEUE turn off only the host queue; async_compute_enabled is explicitly on in settings, so the title keeps {BUILT} workers (11 of 12 context slots). Set async_compute_enabled=off or unset it for more"
-            );
-        } else {
-            tracing::info!(
-                "recording threads: keeping {BUILT} workers for explicit async_compute_enabled=on (11 of 12 context slots)"
-            );
-        }
-        return None;
-    }
-    let Some(text) = workers.map(str::trim).filter(|w| !w.eq_ignore_ascii_case("auto")) else {
-        return (most > BUILT).then_some(most);
-    };
-    match text.parse::<usize>() {
-        Ok(n) if n <= BUILT => {
-            if n < BUILT {
-                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+    let chosen = match workers.map(str::trim).filter(|w| !w.eq_ignore_ascii_case("auto")) {
+        None => (most > BUILT).then_some(most),
+        Some(text) => match text.parse::<usize>() {
+            Ok(n) if n <= BUILT => {
+                if n < BUILT {
+                    tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; clamping to {BUILT}");
+                }
+                None
             }
-            None
-        }
-        Ok(n) if n > most => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
-            (most > BUILT).then_some(most)
-        }
-        Ok(n) => Some(n),
-        Err(_) => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}, or auto); using {most}");
-            (most > BUILT).then_some(most)
-        }
+            Ok(n) if n > most => {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} exceeds max {most}; clamping to {most}");
+                (most > BUILT).then_some(most)
+            }
+            Ok(n) => Some(n),
+            Err(_) => {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}, or auto); using {most}");
+                (most > BUILT).then_some(most)
+            }
+        },
+    };
+    if let Some(n) = chosen
+        && async_compute_active(title_async)
+    {
+        tracing::info!(
+            "recording threads: expanding to {n} workers and overriding settings.ini async_compute_enabled=on -> off (1 + {n} <= 12 context slots; set LARP_SUBRENDER_WORKERS=5 to keep 5 workers with title async compute)"
+        );
     }
+    chosen
 }
 
 /// The recording threads to run, if more than the build's: what

@@ -959,9 +959,11 @@ fn soft_shadows_clamped(hold_low: Option<&str>, above_low: Option<&str>) -> bool
     env_flag_on(hold_low) || env_flag_off(above_low)
 }
 
-/// Safety clamps preventing broken retail Ultra settings from corrupting visuals (glowing hair,
-/// vanishing trees, magenta face noise, blocky lamp tiles, white GI fog), plus opt-in shadow
-/// clamps (`LARP_SOFT_SHADOWS_LOW=1`, `LARP_SUN_SHADOWS_MEDIUM=1`).
+/// Safety clamps preventing broken retail Ultra / `[untested]` settings from corrupting visuals
+/// (glowing hair, vanishing trees, magenta face noise, blocky lamp tiles, white GI fog,
+/// screen-space shadow clipping, VRS 2x2 shadow blockiness, flickering tessellated trees,
+/// misaligned unclamped volumetric raymarch under DLSS), plus opt-in shadow clamps
+/// (`LARP_SOFT_SHADOWS_LOW=1`, `LARP_SUN_SHADOWS_MEDIUM=1`).
 #[allow(clippy::too_many_arguments)]
 fn clamp_ultra_setting(
     key: &str,
@@ -1035,6 +1037,66 @@ fn clamp_ultra_setting(
     written
 }
 
+/// Guards `[untested]` graphics switches that cause shadow clipping, tree flicker,
+/// coarse 2x2 VRS shading blocks, or broken interior volumetric occlusion under DLSS,
+/// even when carried over from an older `settings.ini` or preset.
+fn clamp_buggy_untested(
+    key: &str,
+    written: Option<f64>,
+    title: Option<f64>,
+    sss_free: bool,
+    vrs_free: bool,
+    tree_tess_free: bool,
+    vol_unclamped_free: bool,
+) -> Option<f64> {
+    if !sss_free
+        && key == "directional_screen_space_shadow_quality"
+        && written.or(title).is_some_and(|v| v > 0.0)
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!(
+                "settings       directional_screen_space_shadow_quality held at 0: above it shadows clip on cars, peds and edges (LARP_SSS_ABOVE_OFF=1 overrides)"
+            );
+        });
+        return Some(0.0);
+    }
+    if !vrs_free && key == "vrs_enabled" && written.or(title).is_some_and(|v| v > 0.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!(
+                "settings       vrs_enabled held at off: coarse 2x2 shading destabilizes shadow edges and reflections (LARP_VRS_ALLOW=1 overrides)"
+            );
+        });
+        return Some(0.0);
+    }
+    if !tree_tess_free
+        && key == "tree_tessellation_enabled"
+        && (written.is_none() || written.or(title).is_some_and(|v| v > 0.0))
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!(
+                "settings       tree_tessellation_enabled held at off: can cause flickering trees (LARP_TREE_TESSELLATION_ALLOW=1 overrides)"
+            );
+        });
+        return Some(0.0);
+    }
+    if !vol_unclamped_free
+        && key == "volumetrics_raymarch_resolution_unclamped"
+        && written.or(title).is_some_and(|v| v > 0.0)
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            println!(
+                "settings       volumetrics_raymarch_resolution_unclamped held at off: keeps volumetric occlusion aligned under DLSS (LARP_VOLUMETRICS_UNCLAMPED_ALLOW=1 overrides)"
+            );
+        });
+        return Some(0.0);
+    }
+    written
+}
+
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     static SUN_FREE: OnceLock<bool> = OnceLock::new();
     static SUN_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
@@ -1043,6 +1105,10 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     static THIN_FREE: OnceLock<bool> = OnceLock::new();
     static LOCAL_FREE: OnceLock<bool> = OnceLock::new();
     static GI_ULTRA_FREE: OnceLock<bool> = OnceLock::new();
+    static SSS_FREE: OnceLock<bool> = OnceLock::new();
+    static VRS_FREE: OnceLock<bool> = OnceLock::new();
+    static TREE_TESS_FREE: OnceLock<bool> = OnceLock::new();
+    static VOL_UNCLAMPED_FREE: OnceLock<bool> = OnceLock::new();
     let sun_free = *SUN_FREE.get_or_init(|| std::env::var("LARP_RT_SUN_ABOVE_LOW").is_ok_and(|v| v.trim() == "1"));
     let sun_shadows_clamp = *SUN_SHADOWS_CLAMP.get_or_init(|| {
         sun_shadows_clamped(
@@ -1060,9 +1126,22 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     let thin_free = *THIN_FREE.get_or_init(|| std::env::var("LARP_THIN_LIGHT_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let local_free = *LOCAL_FREE.get_or_init(|| std::env::var("LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL").is_ok_and(|v| v.trim() == "1"));
     let gi_ultra_free = *GI_ULTRA_FREE.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()));
-    clamp_ultra_setting(
+    let sss_free = *SSS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_SSS_ABOVE_OFF").ok().as_deref()));
+    let vrs_free = *VRS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_VRS_ALLOW").ok().as_deref()));
+    let tree_tess_free = *TREE_TESS_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_TREE_TESSELLATION_ALLOW").ok().as_deref()));
+    let vol_unclamped_free = *VOL_UNCLAMPED_FREE.get_or_init(|| env_flag_on(std::env::var("LARP_VOLUMETRICS_UNCLAMPED_ALLOW").ok().as_deref()));
+    let clamped = clamp_buggy_untested(
         key,
         written,
+        title,
+        sss_free,
+        vrs_free,
+        tree_tess_free,
+        vol_unclamped_free,
+    );
+    clamp_ultra_setting(
+        key,
+        clamped,
         title,
         sun_free,
         sun_shadows_clamp,
@@ -1095,15 +1174,6 @@ fn effective_block_value_with(
     force_async_off: bool,
 ) -> Option<f64> {
     if key == "async_compute_enabled" && force_async_off {
-        return Some(0.0);
-    }
-    if key == "tree_tessellation_enabled" && explicit.is_none() {
-        static NOTE: std::sync::Once = std::sync::Once::new();
-        NOTE.call_once(|| {
-            println!(
-                "settings       tree_tessellation_enabled defaulted to off (can cause flickering trees; set tree_tessellation_enabled = on in settings.ini or F10 to enable)"
-            );
-        });
         return Some(0.0);
     }
     floor(key, explicit, title)
@@ -2402,10 +2472,28 @@ mod tests {
     }
 
     #[test]
-    fn tree_tessellation_defaults_off_but_respects_explicit_user_choice() {
+    fn buggy_untested_graphics_settings_are_held_off_unless_opted_in() {
+        // Screen-space sun shadows held at 0 by default (prevents shadow clipping on cars/peds/edges).
+        assert_eq!(clamp_buggy_untested("directional_screen_space_shadow_quality", Some(2.0), Some(0.0), false, false, false, false), Some(0.0));
+        assert_eq!(clamp_buggy_untested("directional_screen_space_shadow_quality", None, Some(2.0), false, false, false, false), Some(0.0));
+        assert_eq!(clamp_buggy_untested("directional_screen_space_shadow_quality", Some(0.0), Some(0.0), false, false, false, false), Some(0.0));
+        assert_eq!(clamp_buggy_untested("directional_screen_space_shadow_quality", None, Some(0.0), false, false, false, false), None);
+        assert_eq!(clamp_buggy_untested("directional_screen_space_shadow_quality", Some(2.0), Some(0.0), true, false, false, false), Some(2.0));
+
+        // VRS held at off by default.
+        assert_eq!(clamp_buggy_untested("vrs_enabled", Some(1.0), Some(0.0), false, false, false, false), Some(0.0));
+        assert_eq!(clamp_buggy_untested("vrs_enabled", None, Some(1.0), false, false, false, false), Some(0.0));
+        assert_eq!(clamp_buggy_untested("vrs_enabled", Some(1.0), Some(0.0), false, true, false, false), Some(1.0));
+
+        // Tree tessellation held at off by default, even if an older settings.ini requested on.
         assert_eq!(effective_block_value("tree_tessellation_enabled", None, Some(1.0)), Some(0.0));
-        assert_eq!(effective_block_value("tree_tessellation_enabled", Some(1.0), Some(1.0)), Some(1.0));
+        assert_eq!(effective_block_value("tree_tessellation_enabled", Some(1.0), Some(1.0)), Some(0.0));
         assert_eq!(effective_block_value("tree_tessellation_enabled", Some(0.0), Some(1.0)), Some(0.0));
+        assert_eq!(clamp_buggy_untested("tree_tessellation_enabled", Some(1.0), Some(1.0), false, false, true, false), Some(1.0));
+
+        // Unclamped volumetric raymarch held at off by default under DLSS.
+        assert_eq!(clamp_buggy_untested("volumetrics_raymarch_resolution_unclamped", Some(1.0), Some(0.0), false, false, false, false), Some(0.0));
+        assert_eq!(clamp_buggy_untested("volumetrics_raymarch_resolution_unclamped", Some(1.0), Some(0.0), false, false, false, true), Some(1.0));
     }
 
     #[test]
