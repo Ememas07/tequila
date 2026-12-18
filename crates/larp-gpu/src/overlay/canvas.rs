@@ -1077,6 +1077,262 @@ impl Canvas {
         }
     }
 
+    /// Sleek pill-rounded segmented utilization bar (e.g. VRAM pools) with subtle
+    /// top specular sheen and optional vertical threshold markers (`target` / `budget`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_segmented_bar(
+        &mut self,
+        rect: Rect,
+        segments: &[(f32, [u8; 3])],
+        track_bg: [u8; 4],
+        border: [u8; 4],
+        target_mark: Option<(f32, [u8; 4])>,
+        budget_mark: Option<(f32, [u8; 4])>,
+    ) {
+        if rect.w <= 1.0 || rect.h <= 1.0 {
+            return;
+        }
+        let r = (rect.h * 0.5).min(rect.w * 0.5);
+        self.fill_rounded_rect(rect, r, track_bg);
+
+        if !segments.is_empty()
+            && let Some((x0, y0, x1, y1)) = self.pixel_bounds(rect, 1.0)
+        {
+            // Precompute cumulative segment boundaries in canvas X pixels.
+            let mut spans: Vec<(f32, f32, [u8; 3])> = Vec::with_capacity(segments.len());
+            let mut cursor = rect.x;
+            let right_edge = rect.right();
+            for &(frac, rgb) in segments {
+                let w = (frac.max(0.0) * rect.w).min(right_edge - cursor);
+                if w >= 0.4 {
+                    spans.push((cursor, cursor + w, rgb));
+                    cursor += w;
+                }
+                if cursor >= right_edge - 0.1 {
+                    break;
+                }
+            }
+
+            let inv_h = 1.0 / rect.h.max(1.0);
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                let ty = ((py - rect.y) * inv_h).clamp(0.0, 1.0);
+                // Soft top specular highlight + grounded bottom shade for glass bar depth.
+                let sheen = ((1.0 - ty / 0.48).clamp(0.0, 1.0)).powi(2) * 0.18;
+                let mut seg_idx = 0usize;
+                for x in x0..x1 {
+                    let px = x as f32 + 0.5;
+                    while seg_idx < spans.len() && px >= spans[seg_idx].1 {
+                        seg_idx += 1;
+                    }
+                    if seg_idx >= spans.len() {
+                        break;
+                    }
+                    let (sx0, sx1, base_rgb) = spans[seg_idx];
+                    if px < sx0 {
+                        continue;
+                    }
+                    let cov = (0.5 - sdf_rounded_rect(px, py, rect, r)).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    // Subtle 0.8px soft divider between adjacent segments wider than 4px.
+                    let seam_dim = if seg_idx > 0 && (sx1 - sx0) > 4.0 && (px - sx0) < 0.85 {
+                        0.72
+                    } else {
+                        1.0
+                    };
+                    let lit = if sheen > 0.001 {
+                        blend(base_rgb, [255, 255, 255], sheen)
+                    } else {
+                        base_rgb
+                    };
+                    let final_rgb = if seam_dim < 1.0 {
+                        [
+                            (f32::from(lit[0]) * seam_dim).round() as u8,
+                            (f32::from(lit[1]) * seam_dim).round() as u8,
+                            (f32::from(lit[2]) * seam_dim).round() as u8,
+                        ]
+                    } else {
+                        lit
+                    };
+                    self.blend_pixel(x, y, final_rgb, 0.94 * cov);
+                }
+            }
+        }
+
+        self.stroke_rounded_rect(rect, r, 1.0, border);
+
+        // Optional threshold tick markers (e.g. streaming target and DXGI budget).
+        for mark in [target_mark, budget_mark].into_iter().flatten() {
+            let (frac, color) = mark;
+            if (0.01..=0.995).contains(&frac) && color[3] > 0 {
+                let mx = (rect.x + rect.w * frac).clamp(rect.x + 1.5, rect.right() - 1.5);
+                let tick_w = 1.8f32;
+                let tick_rect = Rect::new(mx - tick_w * 0.5, rect.y - 1.5, tick_w, rect.h + 3.0);
+                self.fill_rounded_rect(tick_rect, tick_w * 0.5, color);
+            }
+        }
+    }
+
+    /// Antialiased frame-time sparkline with translucent vertical area fill,
+    /// dashed target reference lines, and color-coded pacing / spike segments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_frametime_graph(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        samples_ms: &[f32],
+        max_slots: usize,
+        top_ms: f32,
+        median_ms: f32,
+        guides: &[(f32, [u8; 4])],
+        stroke_w: f32,
+        smooth_rgb: [u8; 3],
+        moderate_rgb: [u8; 3],
+        warn_rgb: [u8; 3],
+        danger_rgb: [u8; 3],
+    ) {
+        if rect.w <= 4.0 || rect.h <= 4.0 || top_ms <= 0.0 {
+            return;
+        }
+        let pad_x = 2.0f32;
+        let pad_top = 3.0f32;
+        let pad_bot = 2.0f32;
+        let plot_x = rect.x + pad_x;
+        let plot_w = (rect.w - 2.0 * pad_x).max(2.0);
+        let plot_y = rect.y + pad_top;
+        let plot_h = (rect.h - pad_top - pad_bot).max(2.0);
+        let plot_bottom = plot_y + plot_h;
+
+        let ms_to_y = |ms: f32| -> f32 {
+            let frac = (ms / top_ms).clamp(0.0, 1.0);
+            plot_bottom - frac * plot_h
+        };
+
+        // 1. Subtle dashed horizontal target guide lines (e.g. 16.7ms, 33.3ms).
+        if let Some((gx0, gy0, gx1, gy1)) = self.pixel_bounds(rect, 0.0) {
+            for &(guide_ms, color) in guides {
+                if guide_ms <= 0.0 || guide_ms >= top_ms * 0.94 || color[3] == 0 {
+                    continue;
+                }
+                let gy = ms_to_y(guide_ms).round() as u32;
+                if gy < gy0 || gy >= gy1 {
+                    continue;
+                }
+                let base_a = f32::from(color[3]) / 255.0;
+                let rgb = [color[0], color[1], color[2]];
+                let py = gy as f32 + 0.5;
+                for x in gx0..gx1 {
+                    // Clean 4px dash, 4px gap.
+                    if ((x.wrapping_sub(gx0)) & 7) >= 4 {
+                        continue;
+                    }
+                    let cov = (0.5 - sdf_rounded_rect(x as f32 + 0.5, py, rect, radius)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend_pixel(x, gy, rgb, base_a * cov);
+                    }
+                }
+            }
+        }
+
+        let max_slots = max_slots.max(2);
+        let take = samples_ms.len().min(max_slots);
+        if take < 2 {
+            return;
+        }
+        let slice = &samples_ms[samples_ms.len() - take..];
+        let step_x = plot_w / (max_slots - 1) as f32;
+        // Right-align so newest frame always hugs the right edge of the plot.
+        let first_x = plot_x + (max_slots - take) as f32 * step_x;
+
+        let classify_rgb = |ms: f32| -> [u8; 3] {
+            let hitch_severe = median_ms > 1.0 && ms > median_ms * 2.15;
+            let hitch_warn = median_ms > 1.0 && ms > median_ms * 1.5;
+            if ms >= 50.0 || hitch_severe {
+                danger_rgb
+            } else if ms >= 33.5 || hitch_warn {
+                warn_rgb
+            } else if ms >= 20.5 {
+                let t = ((ms - 20.5) / 13.0).clamp(0.0, 1.0);
+                blend(smooth_rgb, moderate_rgb, t)
+            } else {
+                smooth_rgb
+            }
+        };
+
+        let pts: Vec<(f32, f32, [u8; 3])> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, &ms)| {
+                let x = first_x + i as f32 * step_x;
+                let y = ms_to_y(ms);
+                (x, y, classify_rgb(ms))
+            })
+            .collect();
+
+        let Some((x0, y0, x1, y1)) = self.pixel_bounds(rect, 0.0) else {
+            return;
+        };
+        let half_stroke = (stroke_w * 0.5).max(0.65);
+        let n = pts.len();
+        let inv_step = 1.0 / step_x.max(1e-4);
+
+        for x in x0..x1 {
+            let px = x as f32 + 0.5;
+            if px < first_x - half_stroke - 1.0 || px > plot_x + plot_w + half_stroke + 1.0 {
+                continue;
+            }
+            let f_idx = ((px - first_x) * inv_step).clamp(0.0, (n - 1) as f32);
+            let i0 = (f_idx.floor() as usize).min(n - 2);
+            let i1 = i0 + 1;
+            let t = (f_idx - i0 as f32).clamp(0.0, 1.0);
+            let curve_y = pts[i0].1 + (pts[i1].1 - pts[i0].1) * t;
+            let col_rgb = blend(pts[i0].2, pts[i1].2, t);
+            let in_fill_x = px >= first_x && px <= pts[n - 1].0;
+
+            let seg_start = i0.saturating_sub(1);
+            let seg_end = (i0 + 1).min(n - 2);
+            let fill_span = (plot_bottom - curve_y).max(1.0);
+
+            for y in y0..y1 {
+                let py = y as f32 + 0.5;
+                let clip_cov = (0.5 - sdf_rounded_rect(px, py, rect, radius)).clamp(0.0, 1.0);
+                if clip_cov <= 0.0 {
+                    continue;
+                }
+
+                // Translucent vertical gradient area fill underneath the curve.
+                if in_fill_x && py >= curve_y && py <= rect.bottom() {
+                    let depth = ((py - curve_y) / fill_span).clamp(0.0, 1.0);
+                    let area_a = (0.34 * (1.0 - depth).powf(1.35) + 0.03) * clip_cov;
+                    if area_a > 0.002 {
+                        self.blend_pixel(x, y, col_rgb, area_a);
+                    }
+                }
+
+                // Exact antialiased polyline stroke via local 3-segment SDF.
+                let mut min_d = f32::MAX;
+                let mut stroke_rgb = col_rgb;
+                for s_idx in seg_start..=seg_end {
+                    let (ax, ay, ac) = pts[s_idx];
+                    let (bx, by, bc) = pts[s_idx + 1];
+                    let d = sdf_segment(px, py, ax, ay, bx, by);
+                    if d < min_d {
+                        min_d = d;
+                        stroke_rgb = if by < ay { bc } else { ac };
+                    }
+                }
+                let line_cov = (half_stroke + 0.5 - min_d).clamp(0.0, 1.0);
+                if line_cov > 0.0 {
+                    // Bright crisp core stroke.
+                    let bright = blend(stroke_rgb, [255, 255, 255], 0.16);
+                    self.blend_pixel(x, y, bright, 0.96 * line_cov * clip_cov);
+                }
+            }
+        }
+    }
+
     /// Measures `(width, height)` in pixels of `text` in `style` at `size_px`.
     pub(crate) fn measure_text(style: FontStyle, size_px: f32, text: &str) -> (f32, f32) {
         if text.is_empty() || size_px <= 0.5 {

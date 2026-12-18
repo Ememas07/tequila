@@ -20,6 +20,7 @@ pub mod advisor;
 mod canvas;
 mod font;
 pub mod perf;
+mod tequila_perf;
 mod tequila_ui;
 mod theme;
 
@@ -206,6 +207,7 @@ pub(crate) fn show_at_top(panel: Panel) {
 
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
+    tequila_perf::clear_pipeline_backdrop_cache();
     take_away(Place::Top);
 }
 
@@ -656,7 +658,7 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
 }
 
 pub(crate) use copy::record;
-use copy::{Output as CornerOutput, Prepared, prepare_corner};
+use copy::{Output as CornerOutput, Prepared, prepare_corner, prepare_corner_tequila};
 
 /// Hardware alpha-blending pass for translucent Tequila glassmorphism panels:
 /// draws a single scissor-clipped fullscreen triangle reading tightly-packed
@@ -908,7 +910,7 @@ mod copy {
     use super::{
         LAST_MENU_LAYOUT, Look, PLACES, Panel, Picture, Place, SLOTS, Texel, advisor, blend,
         changed_panel, encode_with_white, legacy_menu_forced, perf, raster, scale, size,
-        tequila_ui,
+        tequila_perf, tequila_ui,
     };
     use crate::host::transition;
 
@@ -1200,6 +1202,7 @@ mod copy {
         width: u32,
         height: u32,
         rgba: &[[u8; 4]],
+        inset: u32,
     ) -> Option<Prepared> {
         let pitch = u64::from(width) * 4;
         let bytes = pitch * u64::from(height);
@@ -1223,7 +1226,7 @@ mod copy {
             buffer,
             vram,
             footprint,
-            inset: 0,
+            inset,
             blend: true,
         })
     }
@@ -1234,6 +1237,36 @@ mod copy {
         let look = corner_look(panel, output)?;
         let picture = raster(panel, look);
         prepare(host, &picture, output, texel(format)?, look.px(CORNER_INSET))
+    }
+
+    pub(super) fn prepare_corner_tequila(
+        snapshot: &super::tequila_perf::PerfSnapshot,
+        output: Output,
+    ) -> Option<Prepared> {
+        let host = crate::host::host()?;
+        let format = output.format;
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
+        let percent = output.panel_percent.unwrap_or(100);
+        let theme = super::theme::glass_theme();
+        let (canvas, inset) = super::tequila_perf::render_perf_hud_for_output(
+            snapshot,
+            output.width,
+            output.height,
+            dpi,
+            client_height,
+            percent,
+            theme,
+        )?;
+        if blend::ready(host, format) {
+            prepare_blended_rgba(host, canvas.width, canvas.height, &canvas.pixels, inset)
+        } else {
+            let picture = Picture {
+                width: canvas.width,
+                height: canvas.height,
+                pixels: canvas.composite_over_rgb(theme.palette.bg),
+            };
+            prepare(host, &picture, output, texel(format)?, inset)
+        }
     }
 
     /// Records into `list` the copies of the panels shown into `back` (in
@@ -1300,11 +1333,13 @@ mod copy {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
         let use_tequila = place == Place::Middle && !legacy_menu_forced() && tequila_ui::is_settings_menu(&d.source);
+        let use_tequila_top =
+            place == Place::Top && !legacy_menu_forced() && tequila_perf::is_pipeline_progress_panel(&d.source);
         if use_tequila {
             // Apply any finished off-present background repaint without blocking present.
             if let Some(ready) = PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 if ready.number == d.number && ready.output == output && blend::ready(host, output.format) {
-                    if let Some(prep) = prepare_blended_rgba(host, ready.pw, ready.ph, &ready.rgba) {
+                    if let Some(prep) = prepare_blended_rgba(host, ready.pw, ready.ph, &ready.rgba, 0) {
                         *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), ready.layout));
                         d.panel = Some(prep);
                         d.telemetry_epoch = ready.telemetry_tick;
@@ -1357,7 +1392,7 @@ mod copy {
                 d.panel = Some(if blend::ready(host, output.format) {
                     let (pw, ph, rgba, layout) = tequila_ui::paint_settings_panel_premul(&d.source, width, height)?;
                     *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
-                    prepare_blended_rgba(host, pw, ph, &rgba)?
+                    prepare_blended_rgba(host, pw, ph, &rgba, 0)?
                 } else {
                     let (pw, ph, rgb, layout) = tequila_ui::paint_settings_panel_solid(&d.source, width, height)?;
                     *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
@@ -1365,6 +1400,27 @@ mod copy {
                     prepare(host, &picture, output, texel, 0)?
                 });
                 d.telemetry_epoch = advisor::telemetry_epoch() / 2;
+            } else if use_tequila_top {
+                let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, height));
+                let theme = super::theme::glass_theme();
+                let (canvas, inset) = tequila_perf::render_pipeline_progress_for_output(
+                    &d.source,
+                    width,
+                    height,
+                    dpi,
+                    client_height,
+                    theme,
+                )?;
+                d.panel = Some(if blend::ready(host, output.format) {
+                    prepare_blended_rgba(host, canvas.width, canvas.height, &canvas.pixels, inset)?
+                } else {
+                    let picture = Picture {
+                        width: canvas.width,
+                        height: canvas.height,
+                        pixels: canvas.composite_over_rgb(theme.palette.bg),
+                    };
+                    prepare(host, &picture, output, texel, inset)?
+                });
             } else {
                 let picture = raster(&d.source, look);
                 let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
@@ -1409,7 +1465,14 @@ mod copy {
                     (s > 0).then(|| Look::menu(s))
                 }
             }
-            Place::Corner | Place::Top => corner_look(&d.source, output),
+            Place::Corner => corner_look(&d.source, output),
+            Place::Top => {
+                if !legacy_menu_forced() && tequila_perf::is_pipeline_progress_panel(&d.source) {
+                    (output.width >= 480 && output.height >= 240).then(|| Look::menu(1))
+                } else {
+                    corner_look(&d.source, output)
+                }
+            }
             Place::Alert => {
                 let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
                 fit_alert(&d.source, output, room, dpi, client_height)

@@ -76,6 +76,7 @@ pub fn toggle() {
         Size::Off => {
             *held = None;
             sampler::clear();
+            super::tequila_perf::clear_backdrop_cache();
             LATEST_RATE.store(0, Ordering::Relaxed);
             super::hide_corner();
         }
@@ -416,7 +417,14 @@ mod sampler {
     use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone, mark_shown, prepare_corner};
+    use super::super::tequila_perf::{
+        FrameWarpInfo, HudMode, LimiterInfo, PerfSnapshot, VramInfo, compute_jitter_ms,
+    };
+    use super::super::{
+        Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone,
+        legacy_menu_forced, mark_shown, prepare_corner, prepare_corner_tequila,
+    };
+    use crate::console::Console;
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, StallFilter, TOGGLES, frame_gen_value, toggles};
 
@@ -424,15 +432,36 @@ mod sampler {
     /// pixels of it before scaling ([`GRAPH`] frames).
     const COLUMNS: u16 = 30;
     const GRAPH: usize = COLUMNS as usize * 4;
-    /// How often the panel is made anew.
-    const REFRESH: Duration = Duration::from_millis(250);
+    /// How often the legacy monospace panel is made anew (4 Hz).
+    const REFRESH_LEGACY: Duration = Duration::from_millis(250);
+    /// How often the Tequila Glassmorphism HUD is painted anew (2 Hz: crisp
+    /// readability + minimal 1–2 MB/s background VRAM copy bandwidth).
+    const REFRESH_TEQUILA: Duration = Duration::from_millis(500);
     /// The frames the rate and the time are of: the last second's.
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// The samples of the presents' count the presented rate is over (the
-    /// last second's, at [`REFRESH`]).
-    const PRESENT_SAMPLES: usize = 5;
+    /// The samples of the presents' count the presented rate is over (~1 s).
+    const PRESENT_SAMPLES_LEGACY: usize = 5;
+    const PRESENT_SAMPLES_TEQUILA: usize = 3;
+
+    #[inline]
+    fn refresh_interval() -> Duration {
+        if legacy_menu_forced() {
+            REFRESH_LEGACY
+        } else {
+            REFRESH_TEQUILA
+        }
+    }
+
+    #[inline]
+    fn present_samples_cap() -> usize {
+        if legacy_menu_forced() {
+            PRESENT_SAMPLES_LEGACY
+        } else {
+            PRESENT_SAMPLES_TEQUILA
+        }
+    }
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
@@ -466,7 +495,7 @@ mod sampler {
                 minute: VecDeque::new(),
                 minute_ms: 0.0,
                 refreshed: None,
-                presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                presents: VecDeque::with_capacity(PRESENT_SAMPLES_LEGACY + 1),
                 lows: VecDeque::new(),
                 lows_ms: 0.0,
                 stalls: StallFilter::default(),
@@ -489,7 +518,8 @@ mod sampler {
         pub(super) fn switch_session(&mut self, toggles: u32) {
             self.toggles = toggles;
             // Force refresh on the very next present without discarding samples.
-            self.refreshed = Some(self.last.checked_sub(REFRESH).unwrap_or(self.last));
+            let refresh = refresh_interval();
+            self.refreshed = Some(self.last.checked_sub(refresh).unwrap_or(self.last));
         }
 
         /// Copies into previously used buffers when the worker has returned them.
@@ -599,7 +629,8 @@ mod sampler {
     }
 
     fn draw_panels() {
-        let mut panel = None;
+        let mut legacy_panel: Option<(u32, Panel)> = None;
+        let mut tequila_snap: Option<(u32, PerfSnapshot)> = None;
         loop {
             let (session, output, figures) = {
                 let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -608,14 +639,28 @@ mod sampler {
                 (work.session, work.output, work.pending.take())
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let use_legacy = legacy_menu_forced();
                 if let Some(figures) = &figures {
-                    panel = Some((session, figures.panel()));
+                    if use_legacy {
+                        legacy_panel = Some((session, figures.panel()));
+                    } else {
+                        tequila_snap = Some((session, figures.snapshot()));
+                    }
                 }
-                let (made_for, panel) = panel.as_ref()?;
-                if *made_for != session {
-                    return None;
+                let out = output?;
+                if use_legacy {
+                    let (made_for, panel) = legacy_panel.as_ref()?;
+                    if *made_for != session {
+                        return None;
+                    }
+                    prepare_corner(panel, out)
+                } else {
+                    let (made_for, snap) = tequila_snap.as_ref()?;
+                    if *made_for != session {
+                        return None;
+                    }
+                    prepare_corner_tequila(snap, out)
                 }
-                prepare_corner(panel, output?)
             }));
             let ready = result.unwrap_or_else(|_| {
                 tracing::warn!("performance overlay: drawing panicked");
@@ -676,12 +721,12 @@ mod sampler {
             s.drawn = crate::draw::drawn();
         }
         s.last = now;
-        if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
+        if s.refreshed.is_some_and(|at| now.duration_since(at) < refresh_interval()) {
             return;
         }
         s.refreshed = Some(now);
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
-        if s.presents.len() > PRESENT_SAMPLES {
+        while s.presents.len() > present_samples_cap() {
             s.presents.pop_front();
         }
         if start_worker() {
@@ -975,6 +1020,198 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+
+        /// Builds a structured Tequila F9 [`PerfSnapshot`] off-present on the
+        /// `larp-perf-overlay` background worker thread using only lock-free
+        /// atomics and OS telemetry queries.
+        fn snapshot(&self) -> PerfSnapshot {
+            let mode = match Size::of(self.toggles) {
+                Size::Full => HudMode::Full,
+                _ => HudMode::Simple,
+            };
+
+            // Headline 1-second rolling FPS & frame time.
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.minute.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let (fps, frame_ms) = if n > 0 && sum > 0.0 {
+                let f = n as f32 * 1000.0 / sum;
+                let ms = sum / n as f32;
+                super::LATEST_RATE.store((u64::from(f.to_bits()) << 32) | u64::from(ms.to_bits()), Ordering::Relaxed);
+                (Some(f), Some(ms))
+            } else {
+                (None, None)
+            };
+
+            // Frame generation presented FPS & measured multiplier.
+            let each = crate::dlssfg::generated_each();
+            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let fg_active = each > 0 || xess.is_some();
+            let fg_backend = fg_active.then(|| {
+                if xess.is_some() {
+                    "XeSS".to_owned()
+                } else {
+                    crate::dlssfg::running().map_or("FG", crate::dlssfg::Generator::name).to_owned()
+                }
+            });
+            let fg_shown_fps = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if fg_active && t1 > t0 => {
+                    let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
+                    let shown = match xess {
+                        Some(shown_each) => rate * f64::from(shown_each),
+                        None => rate,
+                    };
+                    (shown.is_finite() && shown > 0.0).then_some(shown as f32)
+                }
+                _ => None,
+            };
+            let fg_multiplier = match (fg_shown_fps, fps) {
+                (Some(shown), Some(base)) if base > 0.0 => Some((shown / base).clamp(1.0, 9.9)),
+                _ if xess.is_some_and(|m| m > 1) => xess.map(|m| m as f32),
+                _ if each > 0 => Some((each + 1) as f32),
+                _ => None,
+            };
+
+            let frame_times_ms: Vec<f32> = self.times.iter().copied().collect();
+            let jitter_ms = compute_jitter_ms(&frame_times_ms);
+            let (low_1pct_ms, low_01pct_ms, longest_ms) = match super::frame_lows(self.lows.iter().copied()) {
+                Some([one, tenth, max]) => (Some(one), Some(tenth), Some(max)),
+                None => (None, None, None),
+            };
+
+            // Resolution, upscaler, RT/RR/NR/HDR/Reflex config metadata.
+            let (render_size, output_size) = match crate::dlss::dispatch_sizes() {
+                Some([rw, rh, ow, oh]) => (Some((rw, rh)), Some((ow, oh))),
+                None => (None, crate::dlss::output_size()),
+            };
+            let upscaler_id = crate::dlss::upscaler();
+            let (upscaler, upscaler_preset) = match upscaler_id {
+                crate::dlss::DLSS => (Some("DLSS".to_owned()), crate::dlss::active_preset()),
+                crate::dlss::FSR => (
+                    Some(crate::fsr::version().map_or_else(|| "FSR".to_owned(), |v| format!("FSR {v}"))),
+                    None,
+                ),
+                crate::dlss::XESS => (
+                    Some(crate::xess::version().map_or_else(|| "XeSS".to_owned(), |v| format!("XeSS {v}"))),
+                    None,
+                ),
+                _ => (None, None),
+            };
+            let adv_sample = super::super::advisor::latest_sample();
+            let ray_reconstruction = adv_sample.is_some_and(|s| s.ray_reconstruction)
+                || (upscaler_id == crate::dlss::DLSS && crate::rr::ready());
+            let neural_rendering = adv_sample.is_some_and(|s| s.neural_rendering)
+                || crate::dlss::nr::epoch() != 0;
+            let account = crate::hostmem::now();
+            let rt_active = account.pools[Pool::RayTracing as usize][Place::Card as usize] > 0;
+            let hdr_active = crate::hdr::hdr_active();
+            let reflex_label = if crate::xefg::reserves_latency() {
+                Some("XeLL".to_owned())
+            } else if crate::reflex::presenting_frame() != 0
+                || (crate::streamline::active() && each > 0)
+            {
+                Some("Reflex".to_owned())
+            } else {
+                None
+            };
+            let console_profile = match crate::console::current() {
+                Console::SeriesX => "XSX",
+                Console::SeriesS => "XSS",
+            };
+
+            let limiter = super::super::advisor::latest().map(|d| LimiterInfo::from_diagnosis(&d));
+
+            // GPU busy & copy bus MB/frame.
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let gpu_busy_pct = busy.is_finite().then_some(busy);
+            let gpu_copied_mb = copied.is_finite().then_some(copied);
+
+            // CPU game / whole PC / single busiest thread %.
+            let (cpu_game_pct, cpu_pc_pct, cpu_busiest_pct) = match super::cpu_percent() {
+                Some((own, pc, busiest)) => (Some(own), Some(pc), busiest),
+                None => (None, None, None),
+            };
+
+            // RAM & VRAM.
+            let (ram_used_gb, ram_free_gb) = if mode == HudMode::Full {
+                (
+                    Some(gb(crate::host::private_resident()) as f32),
+                    crate::host::available_physical_ram().map(|b| gb(b) as f32),
+                )
+            } else {
+                (None, None)
+            };
+            let vram = crate::host::host()
+                .and_then(|h| h.video_memory_groups())
+                .map(|g| {
+                    let target = crate::cardmem::figures().map(|f| f.target());
+                    let pools = if mode == HudMode::Full {
+                        account.largest(Place::Card)
+                    } else {
+                        Vec::new()
+                    };
+                    VramInfo::from_live(
+                        g[0][1],
+                        target,
+                        g[0][0],
+                        g[1][1],
+                        g[1][0],
+                        pools,
+                        account.free[Place::Card as usize],
+                        account.total(Place::Card),
+                    )
+                });
+
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            let framewarp = (mode == HudMode::Full)
+                .then(|| crate::framewarp::overlay_stats().map(FrameWarpInfo::from_stats))
+                .flatten();
+
+            PerfSnapshot {
+                mode,
+                fps,
+                frame_ms,
+                jitter_ms,
+                fg_shown_fps,
+                fg_backend,
+                fg_multiplier,
+                frame_times_ms,
+                low_1pct_ms,
+                low_01pct_ms,
+                longest_ms,
+                render_size,
+                output_size,
+                upscaler,
+                upscaler_preset,
+                ray_reconstruction,
+                neural_rendering,
+                rt_active,
+                hdr_active,
+                reflex_label,
+                console_profile,
+                build_version: env!("CARGO_PKG_VERSION"),
+                limiter,
+                gpu_busy_pct,
+                gpu_copied_mb,
+                gpu_clock_mhz: None,
+                gpu_power_w: None,
+                gpu_temp_c: None,
+                cpu_game_pct,
+                cpu_pc_pct,
+                cpu_busiest_pct,
+                ram_used_gb,
+                ram_free_gb,
+                vram,
+                pipelines_total: made + loaded,
+                pipelines_making: making,
+                pipelines_queued: waiting.saturating_sub(making),
+                framewarp,
+            }
+        }
     }
 
     /// What limits the frame rate (`super::super::advisor`): the figure,
@@ -1166,6 +1403,35 @@ mod sampler {
                     assert_eq!(rows[0].1, "Reflex 2 ready");
                 }
             }
+        }
+
+        #[test]
+        fn tequila_snapshot_captures_headline_rate_lows_jitter_and_mode() {
+            let t0 = Instant::now();
+            let mut s = Sampler::new(Size::Full as u32, t0);
+            let mut at = t0;
+            for i in 0..150u32 {
+                let ms = if i == 50 { 35.0 } else { 16.0 };
+                at += Duration::from_secs_f32(ms / 1000.0);
+                s.times.push_back(ms);
+                s.minute.push_back(ms);
+                s.minute_ms += ms;
+                s.note_low(at, ms, Some(2000));
+            }
+            let snap = s.snapshot();
+            assert_eq!(snap.mode, HudMode::Full);
+            assert!(snap.fps.unwrap() > 55.0 && snap.fps.unwrap() < 65.0);
+            assert!(snap.frame_ms.unwrap() > 15.0 && snap.frame_ms.unwrap() < 18.0);
+            assert!(snap.jitter_ms.is_some());
+            assert_eq!(snap.longest_ms, Some(35.0));
+            assert!(snap.low_1pct_ms.unwrap() >= 20.0);
+            assert_eq!(snap.frame_times_ms.len(), 150);
+
+            s.switch_session(Size::Simple as u32);
+            let simple = s.snapshot();
+            assert_eq!(simple.mode, HudMode::Simple);
+            assert!(simple.framewarp.is_none());
+            assert!(simple.ram_used_gb.is_none());
         }
     }
 }
