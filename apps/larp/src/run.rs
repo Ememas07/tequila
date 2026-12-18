@@ -368,6 +368,21 @@ pub fn run(
     let known_build = larp_game::hooks::hooks(&hash).is_some();
     // SAFETY: the mapped title image of that size; no title thread runs yet.
     unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
+    // RT Ultra (larp-more-better v0.6.3): always-on Q3 ray-tracing guards plus the opt-in
+    // `LARP_RT_ULTRA`/`LARP_RT_EXPERIMENTAL` tuning. It writes retail-build globals, so only the
+    // known build gets it; there is no per-frame settings hook here, so a 250 ms thread re-applies it.
+    if known_build {
+        larp_hle::rtultra::install(image.base());
+        let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
+            larp_hle::rtultra::frame();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+        if let Err(error) = started {
+            tracing::warn!("RT Ultra: fallback thread did not start: {error}");
+        }
+    } else {
+        tracing::warn!("RT Ultra: skipped (not the retail build)");
+    }
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
