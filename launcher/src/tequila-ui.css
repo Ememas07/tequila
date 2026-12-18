@@ -931,9 +931,11 @@
 .teq-shell .section-title {
   display: inline-flex;
   align-items: center;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.16em;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 800;
+  font-stretch: 108%;
+  letter-spacing: 0.18em;
   text-transform: uppercase;
   color: rgba(214, 224, 255, 0.72);
 }
@@ -1017,14 +1019,21 @@
 }
 
 .teq-shell .quick-label {
-  font-size: 13.5px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 800;
+  font-stretch: 106%;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
   color: var(--fg);
 }
 
 .teq-shell .quick-hint {
+  font-family: var(--font-sans);
   font-size: 11.5px;
+  font-weight: 400;
+  letter-spacing: 0.01em;
+  text-transform: none;
   color: #8896be;
   opacity: 0.95;
 }
@@ -1376,6 +1385,25 @@
   border: 1px solid var(--teq-rim);
   background: var(--teq-surface);
   transition: border-color 150ms ease, background 150ms ease;
+}
+
+.teq-shell .setting-label,
+.teq-shell .runtime-name,
+.teq-shell .vodka-opt-title {
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 800;
+  font-stretch: 105%;
+  letter-spacing: 0.10em;
+  text-transform: uppercase;
+}
+
+.teq-shell .setting-desc,
+.teq-shell .runtime-meta,
+.teq-shell .vodka-opt-meta {
+  font-family: var(--font-sans);
+  font-weight: 400;
+  text-transform: none;
 }
 
 .teq-shell .setting-row:hover {
