@@ -463,15 +463,31 @@ pub fn frame() {
     }
     if WROTE.swap(which, Relaxed) != which {
         tracing::info!(
-            preset = ["", "crisp", "max", "raw (reflection denoisers off)"][which as usize],
+            preset = preset_log_name(which),
             "RT Ultra: live denoiser preset applied"
         );
     }
 }
 
+fn preset_log_name(which: u32) -> &'static str {
+    ["off", "crisp", "max", "raw (reflection denoisers off)", "auto (crisp)"]
+        .get(which as usize)
+        .copied()
+        .unwrap_or("unknown")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_log_name_covers_all_parsed_modes() {
+        for raw in ["off", "crisp", "max", "raw", "rr", "auto"] {
+            let mode = parse_mode(Some(raw));
+            assert_ne!(preset_log_name(mode), "unknown", "mode {mode} for {raw} missing name");
+        }
+        assert_eq!(preset_log_name(parse_mode(Some("auto"))), "auto (crisp)");
+    }
 
     #[test]
     fn the_presets_keep_the_values_in_range() {
