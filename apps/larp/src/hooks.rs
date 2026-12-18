@@ -1821,9 +1821,16 @@ thread_local! {
     static HELD_GLOBAL_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// `LARP_LOCK_SHARD` (default on; `0`/`off`/`false`/`no` serializes every rewrite).
+/// `LARP_LOCK_SHARD` (default off since 0.4.1; `1`/`on`/`true`/`yes` opts in).
+///
+/// Off, every rewrite is serialized as in 0.3.0. Sharded, two rewrites can
+/// run at once, and both give-up paths (a nested bind that stops waiting
+/// for another block's shard, and a deferred-list table owner that breaks a
+/// wait cycle) write a table while a draw may read it: the draw then sees
+/// the entry as null for one frame, which shows on peds as a one-frame
+/// bind pose (A-pose) during ragdoll and cutscenes.
 fn lock_shard_requested(raw: Option<&str>) -> bool {
-    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+    raw.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|o| v.eq_ignore_ascii_case(o)))
 }
 
 fn lock_shard_enabled() -> bool {
@@ -1925,13 +1932,14 @@ fn bind_plan(sharded: bool, index: usize, block_count: usize, thin: u8, inside: 
 /// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
 /// takes no lock: the byte is set after the last entry is written.
 ///
-/// "One at a time" is per block with `LARP_LOCK_SHARD` (default on, from
+/// "One at a time" is per block with `LARP_LOCK_SHARD=1` (opt-in, from
 /// larp-more-better v0.6.3): 64 cache-line locks, one per block, so threads
 /// rewriting different blocks no longer queue on one lock ([`bind_plan`]).
 /// While list calls are written down (`LARP_DEFER_LISTS`, whose table locks
 /// a rewrite takes in any order) the deferred lists own each table for one
 /// rewrite at a time and break any wait cycle between rewrites, so sharded
 /// rewrites run then too (only the first, which learns that, is serialized).
+/// Off by default: see [`lock_shard_requested`] for the one-frame null entry.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -4333,10 +4341,9 @@ mod wave6i_tests {
 
     #[test]
     fn every_wave6i_switch_is_default_on_with_the_usual_opt_outs() {
-        let switches: [fn(Option<&str>) -> bool; 6] = [
+        let switches: [fn(Option<&str>) -> bool; 5] = [
             ttas_spinfix_requested,
             job_futex_requested,
-            lock_shard_requested,
             range_patch_requested,
             stream_pool_12g_requested,
             crate::thread_policy::parse_default_on,
@@ -4348,6 +4355,16 @@ mod wave6i_tests {
             for raw in ["0", " off ", "FALSE", "No"] {
                 assert!(!switch(Some(raw)), "{raw}");
             }
+        }
+    }
+
+    #[test]
+    fn lock_shard_is_opt_in() {
+        for raw in [None, Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("No"), Some("typo")] {
+            assert!(!lock_shard_requested(raw), "{raw:?}");
+        }
+        for raw in ["1", " on ", "TRUE", "Yes"] {
+            assert!(lock_shard_requested(Some(raw)), "{raw}");
         }
     }
 
