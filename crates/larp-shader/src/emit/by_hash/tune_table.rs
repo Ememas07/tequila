@@ -474,6 +474,105 @@ const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[
     (0xff2a_fa5e_9a46_0ff0, TUNE_MESH_BYTE_EARLY),
 ];
 
+// Measured NVIDIA Wave32 + native f16 (profile, tune vector) pairs validated
+// by dxil.dll and dxc -dumpbin -WX against shaders.rpf.
+fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
+    use super::OptProfile;
+    match hash {
+        // Tiled lighting: 5017/151 -> 5009/149 and 4308/149 -> 4301/147.
+        0x1cd9_bc63_4417_a981 | 0x48e7_4d16_cbfa_45e3 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // 9808/157 -> 9499/153, loop reads 209 -> 192.
+        0x3989_71d1_222d_8f95 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { licm_mode: Some(LicmMode::GuaranteedReads), ..ShaderTuneVec::EMPTY },
+        )),
+        // Foliage: 8506/185 -> 8421/182, loop reads 135 -> 132.
+        0xadc5_c689_b055_2cc2 => Some((OptProfile::NoFixedRemat, TUNE_MESH_BYTE_EARLY)),
+        // Mesh: 8953/177 -> 8934/175, loop reads 142 -> 136.
+        0xfe66_0f2d_6d57_de76 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::GuaranteedReads),
+                load_vec_span: Some(32),
+                ..TUNE_MESH_BYTE_EARLY
+            },
+        )),
+        // Pixel shaders without loops: 2322/94 -> 2214/91, 3695/120 -> 3631/113, 1035/59 -> 1032/57.
+        0x659f_d970_66be_a4fc | 0x8429_a5ab_281a_f82a | 0x43e2_4028_d4a1_faef => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // 1574/65 -> 1573/63, loop instructions 422 -> 416.
+        0x47ec_4323_5084_505f => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Profile-only measured pairs (empty vector prevents lower-priority fallback conflict).
+        0x1442_4944_0a4b_420e => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        0xea86_89d4_263d_085e => Some((OptProfile::BalancedSinkRemat, ShaderTuneVec::EMPTY)),
+        // Compute: 2480/134 -> 2476/128, reads 68 -> 62.
+        0x8cb2_7ccf_2d50_c606 => Some((
+            OptProfile::NoHoistRemat,
+            ShaderTuneVec { load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute: 9916/183 -> 9884/182, loop instructions 8509 -> 8477.
+        0x5cf0_0dc3_9042_edaf => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel: share one descriptor across both arms. 1626/65 -> 1622/65.
+        0xb0e2_93b1_b8fa_5a77 => Some((
+            OptProfile::Auto,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Mesh: merge repeated vertex output guards. 3368/111 -> 3340/110.
+        0x093c_6454_6c55_554e => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute: each 4656/246 -> 4557/246. Loop reads 228 -> 199, instructions 3660 -> 3566.
+        0x915e_d81e_a580_a276 | 0x87df_9971_1607_dd60 => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { licm_mode: Some(LicmMode::PureOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Temporal resolve: 2766/114 -> 2765/96. Loop instructions 668 -> 657.
+        0x7188_3e40_620a_567a => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { licm_mode: Some(LicmMode::PureOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute: 998/86 -> 998/66. Loop peak 77 -> 58.
+        0xcb6a_dcc6_da26_13ff => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        // Compute: remove an add inside the loop. 3547/226 -> 3546/226.
+        0x9598_8cc1_e16f_1d89 => Some((OptProfile::Standard, ShaderTuneVec::EMPTY)),
+        _ => None,
+    }
+}
+
+/// Select both halves of a measured pair or neither, gated strictly to NVIDIA
+/// Wave32 with native 16-bit float enabled, yielding to explicit env/override rules.
+pub(super) fn measured_default(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
+    let pair = measured_pair(hash)?;
+    if !super::tuned_host()
+        || !crate::emit::host_native_16bit()
+        || !crate::emit::native_f16_requested()
+        || !crate::emit::e3_native_f16_ext_enabled()
+    {
+        return None;
+    }
+    let profiles = super::env_profiles();
+    if profiles.wildcard.is_some() || profiles.map.contains_key(&hash) || override_for(hash).is_some() {
+        return None;
+    }
+    loaded_table().allows_measured_default(hash).then_some(pair)
+}
+
 #[derive(Default)]
 struct LoadedTable {
     exact: HashMap<u64, ShaderTuneVec>,
@@ -482,6 +581,11 @@ struct LoadedTable {
 }
 
 impl LoadedTable {
+    fn allows_measured_default(&self, hash: u64) -> bool {
+        !self.static_fallback.is_empty()
+            && !self.exact.contains_key(&hash)
+            && !self.prefix32.contains_key(&((hash >> 32) as u32))
+    }
     fn yielding_to(mut self, explicitly_off: impl Fn(&str) -> bool) -> Self {
         for tv in self.exact.values_mut().chain(self.prefix32.values_mut()) {
             *tv = tv.yielding_to(&explicitly_off);
@@ -593,13 +697,16 @@ fn loaded_table() -> &'static LoadedTable {
     })
 }
 
-/// Look up the tuning vector for `hash` (override pack, exact JSON, exact static, then JSON prefix).
+/// Look up the tuning vector for `hash` (override pack, measured NVIDIA Wave32
+/// default, exact JSON, exact static, then JSON prefix).
 /// `None` off NVIDIA Wave32: the vectors were measured there (see `by_hash::tuned_host`).
 pub(crate) fn tune_for(hash: u64) -> Option<ShaderTuneVec> {
     if hash == 0 || !super::tuned_host() {
         return None;
     }
-    override_for(hash).or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
+    override_for(hash)
+        .or_else(|| measured_default(hash).map(|(_, tv)| tv))
+        .or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
 }
 
 const OVERRIDES_NEXT_TO_EXE: &str = "shader_overrides";
@@ -1015,6 +1122,36 @@ mod tests {
             assert_eq!(tune_for(h), None, "{h:016x}");
         }
         assert_eq!(current_tune(), None);
+    }
+
+    #[test]
+    fn measured_defaults_require_nvidia_wave32_and_native_f16() {
+        use super::super::{TEST_TUNED_HOST, opt_profile_of};
+        struct Restore(Option<bool>, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_TUNED_HOST.set(self.0);
+                crate::emit::set_host_native_16bit(self.1);
+            }
+        }
+        let _restore = Restore(
+            TEST_TUNED_HOST.replace(Some(true)),
+            crate::emit::host_native_16bit(),
+        );
+        let sample = 0x915e_d81e_a580_a276;
+        // Off native f16: inactive.
+        crate::emit::set_host_native_16bit(false);
+        assert_eq!(measured_default(sample), None);
+        // On NVIDIA Wave32 + native f16: active.
+        crate::emit::set_host_native_16bit(true);
+        let (prof, tv) = measured_pair(sample).unwrap();
+        assert_eq!(opt_profile_of(sample), prof);
+        assert_eq!(tune_for(sample), Some(tv));
+        // Off NVIDIA Wave32 (AMD / Intel Arc): inactive even with native f16.
+        TEST_TUNED_HOST.set(Some(false));
+        assert_eq!(measured_default(sample), None);
+        assert_eq!(opt_profile_of(sample), super::super::OptProfile::Auto);
+        assert_eq!(tune_for(sample), None);
     }
 
     #[test]

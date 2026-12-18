@@ -576,6 +576,9 @@ pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
     if let Some(prof) = env.wildcard {
         return prof;
     }
+    if let Some((profile, _)) = tune_table::measured_default(h) {
+        return profile;
+    }
     // NVIDIA Wave32 only. Keep foliage's block-local loads and sink
     // short-lived arithmetic. TerrainNormalTint benefits from reusing
     // loads across blocks, while TerrainTransform needs local fixed
