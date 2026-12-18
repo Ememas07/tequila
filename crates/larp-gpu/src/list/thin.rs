@@ -569,18 +569,17 @@ static READY: Mutex<ReadyQueue> = Mutex::new(ReadyQueue::new());
 static WORK: Condvar = Condvar::new();
 
 // Ordinary hand-offs stay FIFO. When a blocking submission is waiting, a worker
-// draining a non-required background list yields at the very next chunk boundary
-// (1 chunk) so required work never waits behind multi-chunk future-frame lists.
-// `LARP_THIN_QUANTUM=N` (1..=64) sets the chunk count instead; VODKA 0.7.2 used 4.
+// draining a non-required background list yields at the next quantum boundary
+// (4 chunks by default) so required work never waits behind a full recording.
+// `LARP_THIN_QUANTUM=N` (1..=64) sets the chunk count instead.
 //
 // The quantum is not a per-chunk `READY` lock: the check short-circuits unless
 // a submission is waiting (`SUBMITTING != 0`) and the list being translated is
 // background work (not `required`, no waiter), and even then it only
 // `try_lock`s `READY` (never blocks) and scans a queue of at most a few dozen
 // entries. Required lists, which are the submitter's critical path, never take
-// this branch. A larger quantum (VODKA's 4) only delays the start of required
-// work by up to 3 more chunks of a background list, adding to `thin_wait`.
-const WORKER_QUANTUM: usize = 1;
+// this branch.
+const WORKER_QUANTUM: usize = 4;
 
 fn parse_quantum(asked: Option<&str>) -> usize {
     asked
@@ -792,9 +791,7 @@ impl Drop for DetileQueued {
 
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        default_on_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref())
-    })
+    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref()))
 }
 
 struct Submission;
@@ -849,14 +846,14 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
+/// - `Demand` (`demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
 ///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
 ///   only while translating a `required` recording for a blocked submission (or a
 ///   recording a waiter is actively blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (default / `1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -874,6 +871,7 @@ impl PriorityMode {
                 | "ALWAYS",
             ) => Self::AboveNormal,
             Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
+            None => Self::AboveNormal,
             _ => Self::Demand,
         }
     }
@@ -1964,15 +1962,11 @@ pub fn set_stream_topology(physical: usize, background: usize) {
     let _ = TOPOLOGY.set((physical, background));
 }
 
-fn threads_for(logical: usize, physical: usize, explicit: Option<usize>) -> usize {
+fn threads_for(logical: usize, _physical: usize, explicit: Option<usize>) -> usize {
     if let Some(n) = explicit.filter(|&n| n != 0) {
         n.min(MOST_THREADS)
-    } else if logical <= 6 || (1..=4).contains(&physical) {
-        2
-    } else if logical <= 8 {
-        3
     } else {
-        (logical / 2).min(8)
+        (logical / 2).clamp(2, 8)
     }
 }
 
@@ -2136,9 +2130,7 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        default_on_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref())
-    })
+    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref()))
 }
 
 /// `LARP_BURST_PROMOTE` (default on; `0`/`off`/`false`/`no` turns it off):
@@ -2744,10 +2736,8 @@ fn own_table(table: usize) -> bool {
         round = round.wrapping_add(1);
         if round <= 64 {
             std::hint::spin_loop();
-        } else if round <= 64 + 8 {
-            std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_micros(100));
+            std::thread::yield_now();
         }
     }
 }
@@ -3706,8 +3696,10 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn translator_priority_preserves_the_existing_normal_overrides() {
-        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
+    fn translator_priority_defaults_above_normal_and_preserves_overrides() {
+        assert_eq!(priority_for(None), 1);
+        assert_eq!(PriorityMode::parse(None), PriorityMode::AboveNormal);
+        for asked in [Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
             assert_eq!(priority_for(asked), 1);
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
         }
@@ -3722,7 +3714,14 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn early_priority_and_largest_first_default_on_with_opt_out() {
+    fn early_priority_and_largest_first_default_off_with_opt_in() {
+        assert!(!opt_in_flag(None));
+        for asked in ["1", "on", "ON", "true", "Yes"] {
+            assert!(opt_in_flag(Some(asked)));
+        }
+        for asked in ["", "0", "off", "false", "no", "auto"] {
+            assert!(!opt_in_flag(Some(asked)));
+        }
         for asked in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
             assert!(default_on_flag(asked));
         }
@@ -3840,9 +3839,9 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn frame_pool_sizing_honours_physical_cores_and_overrides() {
-        for (logical, physical, expected) in [(6, 6, 2), (8, 4, 2), (8, 8, 3), (12, 6, 6),
-            (16, 8, 8), (24, 12, 8)]
+    fn frame_pool_sizing_uses_half_logical_cores_and_honours_overrides() {
+        for (logical, physical, expected) in [(1, 1, 2), (6, 6, 3), (8, 4, 4), (12, 6, 6),
+            (16, 8, 8), (20, 10, 8), (24, 12, 8)]
         {
             assert_eq!(threads_for(logical, physical, None), expected);
             assert_eq!(threads_for(logical, physical, Some(7)), 7);
@@ -4220,8 +4219,8 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn worker_quantum_stays_one_chunk_with_a_bounded_override() {
-        assert_eq!(WORKER_QUANTUM, 1);
+    fn worker_quantum_defaults_to_four_chunks_with_a_bounded_override() {
+        assert_eq!(WORKER_QUANTUM, 4);
         for asked in [None, Some(""), Some("0"), Some("65"), Some("-1"), Some("four")] {
             assert_eq!(parse_quantum(asked), WORKER_QUANTUM);
         }

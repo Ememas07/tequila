@@ -3,9 +3,10 @@
 //! threads at the tick and frame-token hooks. Never mark a parallel recorder
 //! as the sole driver. Restore the previous owner when a role moves.
 //!
-//! LARP_SMT_POLICY defaults to prio. Explicit auto/hybrid adds soft placement on
-//! hybrid CPUs, full also partitions homogeneous SMT and multi-CCD hosts.
-//! Off leaves existing host placement alone. No hard affinity is set here.
+//! LARP_SMT_POLICY defaults to hybrid-auto: soft placement on hybrid CPUs and
+//! priority tiering on homogeneous CPUs. Full also partitions homogeneous SMT
+//! and multi-CCD hosts. Off leaves existing host placement alone. No hard
+//! affinity is set here.
 
 use std::cmp::Reverse;
 use std::marker::PhantomData;
@@ -114,7 +115,7 @@ impl SmtPolicyMode {
 #[must_use]
 pub fn parse_smt_policy_mode(raw: Option<&str>) -> (SmtPolicyMode, bool) {
     let Some(val) = raw else {
-        return (SmtPolicyMode::Prio, false);
+        return (SmtPolicyMode::HybridAuto, false);
     };
     match val.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" | "false" | "no" => (SmtPolicyMode::Off, false),
@@ -1986,8 +1987,11 @@ mod tests {
     }
 
     #[test]
-    fn env_parsing_handles_all_modes_and_defaults_to_prio() {
-        assert_eq!(parse_smt_policy_mode(None), (SmtPolicyMode::Prio, false));
+    fn env_parsing_handles_all_modes_and_defaults_to_hybrid_auto() {
+        assert_eq!(
+            parse_smt_policy_mode(None),
+            (SmtPolicyMode::HybridAuto, false)
+        );
         for v in ["auto", "hybrid", "hybrid-auto", "HYBRID_AUTO"] {
             assert_eq!(
                 parse_smt_policy_mode(Some(v)),

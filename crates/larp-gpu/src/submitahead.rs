@@ -1,5 +1,5 @@
-//! `LARP_SUBMIT_AHEAD` (on by default; `0`, `off`, `false` or `no` turns it
-//! off): offloads the title's queue submissions and
+//! `LARP_SUBMIT_AHEAD` (off by default; `1`, `on`, `true` or `yes` turns it
+//! on): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
 //! title's `ExecuteCommandLists` return as soon as host-side command lists are
@@ -81,15 +81,25 @@ fn default_on(value: Option<&str>) -> bool {
     !value.is_some_and(opted_out)
 }
 
-/// Whether `LARP_SUBMIT_AHEAD` is active: on by default (zero order
-/// violations across 25+ open-world runs, `prep_other` hitches down 87-89%);
-/// `LARP_SUBMIT_AHEAD=0|off|false|no` turns it off. Read once.
+/// A default-off switch's state (`None`: unset): on only for an explicit opt-in.
+fn default_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether `LARP_SUBMIT_AHEAD` is active: off by default;
+/// `LARP_SUBMIT_AHEAD=1|on|true|yes` turns it on. Read once.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_SUBMIT_AHEAD").ok();
-        if !default_on(asked.as_deref()) {
-            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD=0): title queue calls run on the title's threads");
+        if !default_off(asked.as_deref()) {
+            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD, default off): title queue calls run on the title's threads");
             return false;
         }
         if !crate::host::late() {
@@ -102,7 +112,7 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD, default on): title queue calls run in order on larp-submit-ahead; \
+            "submit ahead (LARP_SUBMIT_AHEAD, opt-in): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -523,7 +533,10 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CALL_GROUP_MOST, Drain, Line, Work, default_on, finish_early, opted_out, push, take_group, wait_all};
+    use super::{
+        CALL_GROUP_MOST, Drain, Line, Work, default_off, default_on, finish_early, opted_out, push,
+        take_group, wait_all,
+    };
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -587,10 +600,16 @@ mod tests {
         }
     }
 
-    /// `LARP_SUBMIT_AHEAD` and `LARP_SUBMIT_AHEAD_SEND_AS_PREPARED` are on
-    /// unless turned off by name.
+    /// `LARP_SUBMIT_AHEAD` is opt-in; its worker switches remain on by default.
     #[test]
-    fn switches_default_on_and_keep_their_opt_outs() {
+    fn switches_follow_their_default_policies() {
+        assert!(!default_off(None), "unset submit-ahead: off");
+        for v in ["1", "on", "true", "TRUE", "yes", " 1 "] {
+            assert!(default_off(Some(v)), "{v:?}: on");
+        }
+        for v in ["0", "off", "false", "no", " Off ", "", "auto"] {
+            assert!(!default_off(Some(v)), "{v:?}: off");
+        }
         assert!(default_on(None), "unset: on");
         for v in ["1", "on", "true", "TRUE", " 1 "] {
             assert!(default_on(Some(v)), "{v:?}: on");
