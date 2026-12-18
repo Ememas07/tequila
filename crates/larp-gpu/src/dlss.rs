@@ -2288,7 +2288,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 };
                 state.after_foreign(list);
                 list.hold(Box::new(feature));
-                evaluated_reset = result.map_err(crate::rr::eval_failed).ok();
+                evaluated_reset = result.map_err(|code| {
+                    crate::raw_shadows::stopped();
+                    crate::rr::eval_failed(code)
+                }).ok();
                 if evaluated_reset.is_some() {
                     let keep = keep_sr_with_rr();
                     if keep != Some(true) && release_idle(&ctx.feature, |idle| {
@@ -2317,6 +2320,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             }
                         }
                     }
+                    crate::raw_shadows::took(true);
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                 } else {
@@ -2332,6 +2336,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if made || guides.converted {
                     state.after_foreign(list);
                 }
+                crate::raw_shadows::stopped();
                 crate::rr::creation_failed();
             }
         }
@@ -2339,6 +2344,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if evaluated_reset.is_none() {
             if !crate::rr::ready() {
                 if release_idle(&ctx.rr_feature, |_| true) {
+                    crate::raw_shadows::stopped();
                     crate::rr::release_guides();
                 } else {
                     crate::rr::release_unused_targets();
@@ -2368,6 +2374,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.hold(Box::new(feature));
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
+                crate::raw_shadows::took(false);
                 crate::rr::took(false);
             }
         }

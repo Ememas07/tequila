@@ -57,6 +57,8 @@ use larp_shader::emit::{
 };
 use larp_shader::{Container, DxilProgram, FourCC, HwStage, NativeProgram, ResourceType, RootType, ShaderKind};
 
+use crate::raw_shadows::Group;
+
 /// The stages a replacement can be for, as the layer names them.
 const STAGES: [(&str, ShaderKind); 4] = [
     ("vertex", ShaderKind::Vertex),
@@ -1095,7 +1097,123 @@ fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Re
         refused,
         "shader replacements: folder read"
     );
+    // Wave 12B: the raw versions of the sun's and the lamps' shadow programs
+    // (`crate::raw_shadows`, `raw/` beside the others). Read here, once, but only made into
+    // pipelines once DLSS Ray Reconstruction has upscaled a frame: without it nothing of them
+    // runs and no pipeline, root signature or warm-manifest digest changes.
+    let mode = crate::raw_shadows::mode();
+    let _ = RAW.set(raw_versions(dir, bundled, &files, |group| mode.covers(group)));
     Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
+}
+
+/// A raw version of a shadow program (`crate::raw_shadows`) and whether a replacement in the
+/// folder above stands for the same program (else the translation does: Tequila replaces neither
+/// of the sun's two blurs, `c256ba4a5ae07ebe` and `58eaf4a171102e0a`).
+struct RawVersion {
+    file: File,
+    replaced: bool,
+}
+
+/// The groups whose raw versions are all there, and those versions (by the program they stand in
+/// for) where they are others than the replacement in use ([`raw_versions`]).
+struct RawVersions {
+    groups: Vec<Group>,
+    versions: HashMap<ReplacementKey, RawVersion>,
+}
+
+/// Read by [`read`] at the start, with the folder.
+static RAW: OnceLock<RawVersions> = OnceLock::new();
+
+/// The raw versions of the shadow programs (`crate::raw_shadows`) of the groups `wanted` asks for:
+/// for each program of a group, `raw/<hash>.compute.dxil` in `dir`, to run in place of the
+/// program with what is bound for it (its `.views` and `.interface` declare for both). All of a
+/// group's or none: a group with one of them missing or unusable stays as before, with a warning.
+/// A raw version the same as the replacement is left out, as that serves both ways.
+///
+/// Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later. Tequila
+/// departure: a program with no replacement in `files` keeps its raw version (`replaced: false`);
+/// whether the translation's interface declares all it binds is checked when its pipeline is made
+/// ([`raw_code`]), and if not its group stays as before for the run.
+fn raw_versions(
+    dir: &Path,
+    bundled: bool,
+    files: &HashMap<ReplacementKey, File>,
+    wanted: impl Fn(Group) -> bool,
+) -> RawVersions {
+    let folder = dir.join("raw");
+    let mut groups = Vec::new();
+    let mut versions = HashMap::new();
+    for group in Group::ALL.into_iter().filter(|&group| wanted(group)) {
+        let loaded = group
+            .hashes()
+            .map(|hash| {
+                let path = folder.join(format!("{hash}.compute.dxil"));
+                load_file(&path, bundled).map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .collect::<Result<Vec<(ReplacementKey, File)>, String>>();
+        match loaded {
+            Ok(loaded) => {
+                let programs = loaded.len();
+                versions.extend(loaded.into_iter().filter_map(|(key, file)| match files.get(&key) {
+                    Some(base) if base.bytes == file.bytes => None,
+                    base => Some((key, RawVersion { file, replaced: base.is_some() })),
+                }));
+                groups.push(group);
+                tracing::info!(
+                    programs,
+                    "{}: raw while Ray Reconstruction upscales, with the programs in {}",
+                    group.name(),
+                    folder.display()
+                );
+            }
+            Err(why) => {
+                tracing::warn!("{}: as before in this run, its raw versions are not all usable: {why}", group.name());
+            }
+        }
+    }
+    RawVersions { groups, versions }
+}
+
+/// Whether the raw versions of `group`'s programs are all there ([`raw_versions`]).
+pub(crate) fn raw_ready(group: Group) -> bool {
+    RAW.get().is_some_and(|raw| raw.groups.contains(&group))
+}
+
+/// The raw version of compute program `hash` (`crate::raw_shadows`), where that is another than the
+/// program in use (`Ok(None)`: the same serves both ways). It runs with what is bound for that one,
+/// whose interface is `host` (`replaced`: the replacement's): an error if it binds more, or if the
+/// translation runs in place of the replacement it was written beside.
+pub(crate) fn raw_code(hash: &str, host: &HostShader, replaced: bool) -> Result<Option<&'static [u8]>, String> {
+    let Some(raw) = RAW.get() else { return Ok(None) };
+    let Some(key) = ReplacementHash::parse(hash).map(|hash| (hash, "compute")) else { return Ok(None) };
+    raw_pick(raw.versions.get(&key), host, replaced)
+}
+
+fn raw_pick<'f>(version: Option<&'f RawVersion>, host: &HostShader, replaced: bool) -> Result<Option<&'f [u8]>, String> {
+    let Some(version) = version else { return Ok(None) };
+    if version.replaced != replaced {
+        return Err(if version.replaced {
+            "the translation runs in place of the replacement".to_owned()
+        } else {
+            "a replacement runs where the raw version was made for the translation".to_owned()
+        });
+    }
+    match undeclared(host, &version.file.bindings) {
+        Some(b) => Err(format!(
+            "{} binds {b}, which is not bound for it (the host declares: {})",
+            version.file.path.display(),
+            interface(host)
+        )),
+        None => Ok(Some(version.file.bytes.as_slice())),
+    }
+}
+
+/// The first of `bindings` that `host` does not declare, or that is unbounded.
+fn undeclared<'b>(host: &HostShader, bindings: &'b [Binding]) -> Option<&'b Binding> {
+    bindings.iter().find(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))
+    })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1776,11 +1894,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
-    let undeclared = file.bindings.iter().find_map(|b| {
-        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
-    });
-    if let Some(b) = undeclared {
+    if let Some(b) = undeclared(&with, &file.bindings) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -2635,6 +2749,60 @@ mod tests {
         let lines = |n: u32| (0..n).map(|k| format!("{k} 1 {k} tex2d\n")).collect::<String>();
         assert_eq!(super::tuavs_of(&lines(16)).map(|(_, v)| v.len()), Ok(16));
         assert!(super::tuavs_of(&lines(17)).is_err());
+    }
+
+    /// Wave 12B: a raw shadow version runs under the host pipeline's own root signature, so it is
+    /// taken only where its program runs as it was made beside (the replacement, or for the sun's
+    /// two blurs the translation) and only binds what that host declares.
+    #[test]
+    fn a_raw_version_binds_a_subset_of_its_programs_host() {
+        use larp_shader::emit::{HostShader, SLOT_SHIFTS, SLOT_TABLES};
+        let host = HostShader {
+            stage: larp_shader::HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: vec![super::UserData { index: 0, slot: 0, root: super::RootType::Constants, dword: 0 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES, SLOT_SHIFTS],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        };
+        let srv = |t: u8| super::Binding {
+            kind: 4, space: super::ROOT_CBV_SPACE, lower: u32::from(t), upper: u32::from(t), resource_kind: Some(11),
+        };
+        let user = super::Binding { kind: 2, space: super::USER_DATA_SPACE, lower: 0, upper: 0, resource_kind: None };
+        let version = |replaced, bindings: Vec<super::Binding>| {
+            let mut file = test_file(7);
+            file.bindings = bindings;
+            super::RawVersion { file, replaced }
+        };
+        // No raw version: the program itself serves both ways.
+        assert_eq!(super::raw_pick(None, &host, true), Ok(None));
+        // Within the host's interface: taken, as made beside its program.
+        let fits = version(true, vec![user, srv(SLOT_TABLES), srv(SLOT_SHIFTS)]);
+        assert_eq!(super::raw_pick(Some(&fits), &host, true), Ok(Some(&[7u8][..])));
+        assert!(super::raw_pick(Some(&fits), &host, false).is_err(), "the translation in the replacement's place");
+        let blur = version(false, vec![user, srv(SLOT_TABLES)]);
+        assert!(super::raw_pick(Some(&blur), &host, false).is_ok_and(|code| code.is_some()));
+        assert!(super::raw_pick(Some(&blur), &host, true).is_err(), "a replacement where none was");
+        // A structure the host does not bind refuses it (and its group stays as before).
+        let more = version(true, vec![user, srv(SLOT_TABLES), srv(larp_shader::emit::sites::SLOT_RTAS + 1)]);
+        let why = super::raw_pick(Some(&more), &host, true).unwrap_err();
+        assert!(why.contains("not bound for it"), "{why}");
     }
 
     #[test]

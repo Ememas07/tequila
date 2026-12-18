@@ -1008,6 +1008,9 @@ pub(crate) struct State {
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
+    /// Whether the sun's and the lamps' shadows the list makes now go raw for DLSS Ray
+    /// Reconstruction (`crate::raw_shadows`, Wave 12B); untouched until it has upscaled a frame.
+    raw_chains: crate::raw_shadows::Chains,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -6327,6 +6330,7 @@ impl State {
             place_slab,
             last_staged_heap,
             last_sig,
+            raw_chains,
             tables_gone,
             upload_blocks,
             promo_block,
@@ -6442,6 +6446,7 @@ impl State {
         place_slab.clear();
         *last_staged_heap = (0, None);
         *last_sig = (0, 0, None);
+        *raw_chains = Default::default();
         *tables_gone = false;
         upload_blocks.reuse();
         *promo_block = 0;
@@ -7802,7 +7807,21 @@ impl State {
         // W11: the PSO this command records with: the pipeline's
         // constant-specialized twin when its root constants prove every
         // assumed word, else the base. One predicted branch without a twin.
-        let (run_pso, run_unk) = self.uber_pso(p, compute);
+        //
+        // Wave 12B: a program of the sun's or the lamps' shadows runs its raw version where its
+        // group's chain goes raw for DLSS Ray Reconstruction (`crate::raw_shadows`): like the
+        // twin, that differs from the pipeline in its code alone (same root signature), and takes
+        // precedence. Looked at only once Ray Reconstruction has upscaled a frame: until then
+        // this is one relaxed load per compute bind.
+        let raw_shadow = if compute && crate::raw_shadows::armed() {
+            self.raw_chains.bind_pipeline(p)
+        } else {
+            crate::raw_shadows::Bound::default()
+        };
+        let (run_pso, run_unk) = match &raw_shadow.pso {
+            Some(made) => (&made.pso, made.unk.as_ref()),
+            None => self.uber_pso(p, compute),
+        };
         let run_raw = run_pso.as_raw() as usize;
         let key = |state: &State| BindKey {
             pso, root, heaps: state.heaps, quad: state.quad_bits,
@@ -7811,7 +7830,8 @@ impl State {
             moved: crate::descriptor::stage::moved(), published: crate::descriptor::stage::published(),
             seq: crate::descriptor::stage::seq(), ended: crate::descriptor::ended_count(),
         };
-        let candidate = fast_bind_enabled() && p.stages.len() <= 2;
+        // (nor does a raw-shadow program while armed: its PSO and user data follow its chain)
+        let candidate = fast_bind_enabled() && p.stages.len() <= 2 && !raw_shadow.shadow;
         if candidate && self.bind_cache[ci].key.is_some()
             && pso_bound_for(p, self.host_pipeline, run_raw) && self.host_roots[ci] == root && self.host_heaps == self.heaps
             && self.bind_cache[ci].matches(key(self))
@@ -8318,6 +8338,12 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                if raw_shadow.leaf && !values.is_empty() {
+                    // Wave 12B (NEAT): `ud[0].x` is unused by all three raw sun traces
+                    // (`ffd9788b`, `693d1d78`, `7ec122fc`); it carries the leaf mode (1 = vertex-UV
+                    // alpha test on near shadow foliage, 0 = class-3 triangles solid as before).
+                    values[0] = u32::from(crate::raw_shadows::sun_leaf_shadows());
                 }
                 if fast_bind {
                     let cached = &mut self.bind_cache[ci].stages[stage_i];
@@ -9358,6 +9384,11 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             // Counted like every other dropped dispatch, so a frame missing it never reads as complete.
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        // Wave 12B: raw shadows skip redundant blur/dilate dispatches before binding
+        // (`crate::raw_shadows`); one relaxed load without DLSS Ray Reconstruction.
+        if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
             return;
         }
         if !self.bind(list, p, true) {
@@ -13973,6 +14004,11 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        // Wave 12B: raw shadows skip redundant compute indirect dispatches before argument
+        // clamping and binding (`crate::raw_shadows`).
+        if kind == DISPATCH && crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
+            return true;
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {

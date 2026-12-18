@@ -7,8 +7,10 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! source is copied beside the output. The `.hlsl` files of
+//! `shaders/replace/raw` (the raw versions of shadow programs for DLSS Ray
+//! Reconstruction, `larp-gpu` `raw_shadows`) are compiled into `raw/` there
+//! the same way. A file that fails, or is misnamed, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -124,8 +126,9 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
-/// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+/// shader folder that way. Stage the same files beside other Cargo builds, and
+/// the raw shadow programs (`raw`) in a folder `raw` there.
+fn stage_replacements(out: &Path, built: &[PathBuf], raw: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -149,6 +152,11 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+        if !raw.is_empty() {
+            let sub = dir.join("raw");
+            println!("cargo:rerun-if-changed={}", sub.display());
+            stage(&sub, raw);
         }
     }
 }
@@ -206,6 +214,7 @@ fn replacements() {
     guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
+    let raw_sources = raw_sources(&sources.join("raw"));
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
@@ -248,7 +257,81 @@ fn replacements() {
             }
         }
     }
+    // Wave 12B: the raw versions of the sun's and the lamps' shadow programs, which run in place of
+    // those above while DLSS Ray Reconstruction upscales (`larp-gpu` `raw_shadows`; adapted from
+    // NEAT v0.2.0, clemthohere/NEAT-Xbox-compatibility-layer, GPL-3.0-or-later): each
+    // `shaders/replace/raw/<16 hex>.compute.hlsl` into `raw/<16 hex>.compute.dxil` beside the
+    // others. Their includes are under `shaders/` (`include` above), so the same freshness holds.
+    let raw = raw_set(&raw_sources, &out.join("raw"), include, &mut jobs, &mut failed);
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    // A raw source removed or reverted never leaves its output in `raw/` (the folder above is
+    // left as it was).
+    prune(&out.join("raw"), &raw);
+    stage_replacements(&out, &built, &raw);
+}
+
+/// Compiled files in `dir` (not in its folders) that no source made: a source removed or reverted
+/// never leaves its output loaded. Used for `raw/` only.
+fn prune(dir: &Path, built: &[PathBuf]) {
+    let expected: std::collections::HashSet<&std::ffi::OsStr> = built.iter().filter_map(|p| p.file_name()).collect();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "dxil" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs"))
+            && p.file_name().is_some_and(|n| !expected.contains(n))
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// The `.hlsl` sources of the raw shadow programs (`shaders/replace/raw`, `dir`), sorted; none
+/// when the folder is not there.
+fn raw_sources(dir: &Path) -> Vec<PathBuf> {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "hlsl"))
+        .collect();
+    sources.sort();
+    sources
+}
+
+/// The raw shadow programs (`sources`, [`raw_sources`]): a job into `to` for each stale one, and
+/// the outputs they make. Only `<16 hex>.compute.hlsl` compiles there; the `.hlsli` beside them
+/// (NEAT's bodies and headers, kept apart from the replacements above) are included.
+fn raw_set<'a>(
+    sources: &'a [PathBuf],
+    to: &Path,
+    include: Option<SystemTime>,
+    jobs: &mut Vec<(&'a Path, PathBuf, &'static str, &'static str)>,
+    failed: &mut Vec<String>,
+) -> Vec<PathBuf> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    std::fs::create_dir_all(to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    println!("cargo:rerun-if-changed={}", to.display());
+    let mut made = Vec::new();
+    for path in sources {
+        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if profile(name) != Some("cs_6_6") {
+            failed.push(format!("{}: not named <16 hex digits>.compute.hlsl", path.display()));
+            continue;
+        }
+        let out = to.join(format!("{name}.dxil"));
+        let from = modified(path);
+        let fresh = modified(&out).is_some_and(|made| Some(made) >= from && Some(made) >= include);
+        if !fresh {
+            jobs.push((path.as_path(), out.clone(), "cs_6_6", "-O3"));
+        }
+        made.push(out);
+    }
+    made
 }

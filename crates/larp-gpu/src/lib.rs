@@ -50,6 +50,7 @@ pub(crate) mod pacing;
 pub(crate) mod present_queue;
 #[allow(dead_code)]
 pub(crate) mod ramtrim;
+pub(crate) mod raw_shadows;
 #[allow(dead_code)]
 pub(crate) mod rrdecode;
 #[allow(dead_code)]
@@ -67,8 +68,6 @@ mod poolheap;
 mod ownedslab;
 #[allow(dead_code)]
 pub(crate) mod pagetable;
-#[allow(dead_code)]
-pub(crate) mod raw_shadows;
 #[allow(dead_code)]
 pub(crate) mod tonemap;
 pub mod heapfeed;
