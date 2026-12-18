@@ -3243,16 +3243,17 @@ impl Store {
         if self.kept.is_empty() || self.going.bytes >= asked {
             return true;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return true };
-        let mut free = heaps.saturating_sub(taken) + self.going.bytes;
+        let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let Some(holes) = free_block_bytes(credits_holes(dedicated), crate::texheap::bytes) else { return true };
+        let mut short = kept_deficit(asked, self.going.bytes, holes);
         let floor = kept_floor().min(self.limit);
-        while free < asked && !self.kept.is_empty() && (floor == 0 || self.kept_bytes > floor) {
+        while short > 0 && !self.kept.is_empty() && (floor == 0 || self.kept_bytes > floor) {
             if remaining == 0 {
                 self.looked = None;
                 return false;
             }
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            short = short.saturating_sub(bytes);
             remaining -= 1;
         }
         true
@@ -3305,6 +3306,62 @@ impl Store {
             if let Some(stored) = self.by_name.get_mut(&name) { stored.since = self.tick; }
         }
         None
+    }
+}
+
+/// Cards with at least this much memory (16 GB parts, which report a little
+/// under 16 GiB) credit the holes in the host textures' heaps as free when
+/// over budget, as before; smaller ones do not.
+const HOLES_CREDIT_VRAM: u64 = 15 << 30;
+
+/// Whether the holes in the host textures' heaps count as free space when
+/// over budget. A hole in a heap that is still in use lowers no usage the
+/// budget sees, so on a smaller card (8-12 GiB) crediting it left the card
+/// over budget with kept textures still held. With no adapter size known,
+/// the holes are credited, as before.
+/// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
+fn credits_holes(dedicated: u64) -> bool {
+    dedicated == 0 || dedicated >= HOLES_CREDIT_VRAM
+}
+
+/// The free bytes of the host textures' heaps credited against the budget:
+/// their holes where [`credits_holes`], else none (only bytes on their way
+/// out count). Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
+fn free_block_bytes(holes: bool, bytes: impl FnOnce() -> Option<[u64; 2]>) -> Option<u64> {
+    if holes { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(0) }
+}
+
+/// The bytes still to drop when `asked` are over budget, `going` are on
+/// their way out and `free` are credited free.
+/// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
+fn kept_deficit(asked: u64, going: u64, free: u64) -> u64 {
+    asked.saturating_sub(going.saturating_add(free))
+}
+
+#[cfg(test)]
+mod kept_deficit_tests {
+    use super::*;
+
+    #[test]
+    fn mips_kept_deficit_saturates() {
+        let asked = 64 << 20;
+        assert_eq!(kept_deficit(asked, 0, 0), asked);
+        assert_eq!(kept_deficit(asked, 16 << 20, 0), 48 << 20);
+        assert_eq!(kept_deficit(asked, 16 << 20, 48 << 20), 0);
+        assert_eq!(kept_deficit(asked, u64::MAX, 1), 0);
+    }
+
+    #[test]
+    fn mips_holes_credited_only_on_large_or_unknown_cards() {
+        let gib = 1u64 << 30;
+        assert!(credits_holes(0));
+        assert!(credits_holes(16 * gib - (8 << 20)));
+        assert!(!credits_holes(12 * gib - (8 << 20)));
+        assert!(!credits_holes(8 * gib));
+        let heaps = || Some([512 << 20, 448 << 20]);
+        assert_eq!(free_block_bytes(true, heaps), Some(64 << 20));
+        assert_eq!(free_block_bytes(false, heaps), Some(0));
+        assert_eq!(free_block_bytes(true, || None), None);
     }
 }
 
