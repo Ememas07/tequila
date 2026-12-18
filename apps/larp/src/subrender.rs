@@ -355,10 +355,11 @@ mod tests {
     }
 
     #[test]
-    fn default_cap_scales_with_frame_threads() {
-        assert_eq!(default_workers(8, 8), Some(6));
-        assert_eq!(default_workers(8, 12), Some(6));
-        assert_eq!(default_workers(8, 14), Some(7));
+    fn default_cap_scales_with_logical_processors() {
+        assert_eq!(default_workers(8, 8), None);
+        assert_eq!(default_workers(8, 12), None);
+        assert_eq!(default_workers(8, 14), None);
+        assert_eq!(default_workers(8, 15), None);
         assert_eq!(default_workers(8, 16), Some(8));
         assert_eq!(default_workers(8, 20), Some(8));
         assert_eq!(default_workers(5, 16), None);
@@ -5469,15 +5470,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// Default recording-thread cap when `LARP_SUBRENDER_WORKERS` is unset or
-/// `auto` (VODKA v0.7.3, #2091): half the effective title/frame logical
-/// processors (`6` on 6C/12T or 6P+8E bound pools, `7` on 14T, `8` on
-/// 8C/16T+), never below [`BUILT`] + 1. Avoids oversubscribing six physical
-/// cores with eight recording threads beside the list translators.
-fn default_workers(most: usize, logical_frame_threads: usize) -> Option<usize> {
-    if most <= BUILT {
+/// `auto` (adapted from larp-more-better v0.6.3's `recommended_subrender_workers`):
+/// - `< 16` logical processors (4C/8T, 6C/12T): keep the title's built-in `5`
+///   workers (`None`) to avoid oversubscribing 6-core CPUs and avoid the partial
+///   6-worker RT BLAS drop quirk observed live.
+/// - `>= 16` logical processors (8C/16T, 6P+8E 20T, 12C/16C+): use `most` (`8`)
+///   workers with synchronized `async_compute_enabled = off`.
+fn default_workers(most: usize, logical_processors: usize) -> Option<usize> {
+    if most <= BUILT || logical_processors < 16 {
         return None;
     }
-    Some((logical_frame_threads / 2).clamp(BUILT + 1, most))
+    Some(most)
 }
 
 /// Whether the host's async compute queue is turned off (`LARP_ASYNC_COMPUTE`,
@@ -5557,13 +5560,12 @@ fn asked(most: usize) -> Option<usize> {
     let async_env = std::env::var("LARP_ASYNC_COMPUTE").ok();
     let one_q = std::env::var("LARP_ONE_QUEUE").ok();
     let title = larp_hle::settings::title_async_compute();
-    // VODKA v0.7.3's per-core default (6 on <= 12 threads, 7 on 14, 8 on 16+) caps
-    // the unset and `auto` cases only; an explicit count keeps the build's maximum.
+    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
     let explicit = workers.as_deref().is_some_and(|w| w.trim().parse::<usize>().is_ok());
     let cap = if explicit {
         most
     } else {
-        default_workers(most, larp_hle::modules::placement::effective_frame_threads()).unwrap_or(most)
+        default_workers(most, logical).unwrap_or(BUILT)
     };
     asked_with(cap, workers.as_deref(), async_env.as_deref(), one_q.as_deref(), title)
 }
