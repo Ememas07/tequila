@@ -1,5 +1,25 @@
 # Changelog — Tequila
 
+## v0.4.1 (unreleased) — ragdoll A-pose fix, lighter pipeline loading, two experimental launcher tools
+
+No shader or pipeline cache changes: existing caches stay valid, nothing is rebuilt.
+
+### Fixed
+- **One-frame A-pose on ragdolls and skinned characters:** the sharded global-table lock (on by default in 0.4.0) could let a table rewrite land while a draw was reading it, so a draw bound an empty entry for one frame and the body snapped to its bind pose. Rewrites are fully serialized again; sharding is opt-in with `LARP_LOCK_SHARD=1`.
+- **Heavy CPU/RAM use while pipelines load:** the in-play compile cap is lifted while the backlog is large (2048 or more), startup quad variants are only built when prewarm asks for them or they were drawn before, and the driver cache is trimmed as soon as physical RAM pressure starts.
+- **Quad prewarm** now defaults on only from 40 GiB of RAM (existing configs are reviewed once).
+- **DualSense speaker** is off unless `LARP_DS_SPEAKER=1`.
+
+### Launcher & overlay
+- **DLSS:** the default Super Resolution preset is labelled `Default (M)`.
+- **F9 / F10 overlays restyled:** cleaner cards, one accent colour for metrics, a compact F9 view (FPS, GPU, VRAM, 1 % low; a warning line only under memory pressure) with the other stats and the VRAM pool breakdown in the Full view.
+- **CPU Profile (experimental):** Auto / AMD X3D / Intel P+E cores / Safe / Custom. A profile sets Subrender Workers and Async Compute at launch (X3D: 8 workers, async off; Intel P+E and Safe: 5 workers, async on). Auto detects hybrid cores and X3D parts and says what it found. Custom, the default, keeps your manual values. Values are still being tuned with tester feedback.
+- **Copy Support Bundle (experimental):** a button in the Console tab copies an anonymized report (version and build id, CPU, GPU, VRAM, RAM, OS, launcher settings, `LARP_*` values, last 300 lines of the launcher log) and saves it to `logs\support-bundle.txt`. Your user folder and user name become `<USER>`, personal paths are cut down to file names, and tokens, passwords and webhook URLs are removed.
+- `tequila-portable.txt` next to the launcher marks a portable install.
+
+### Credits
+- The CPU Profile and Support Bundle ideas come from a friend of the project. Thank you!
+
 ## v0.4.0 (2026-12-18) — visuals, smoothness, multi-GPU/8–12 GB VRAM & redesigned launcher
 
 ### Launcher & in-game overlay
