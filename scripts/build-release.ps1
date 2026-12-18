@@ -268,6 +268,10 @@ $shadowVariant = 'nvidia-od/191ecaed66eea3b1.compute.dxil'
 # also built with it set into <folder>/. The loader reads them only while the
 # matching LARP_* switch is on.
 $variantDirs = [ordered]@{ 'pr245' = 'LARP_PR245'; 'facing-walk' = 'LARP_FACING_WALK' }
+# Raw shadow programs (apps/larp/build.rs raw_set): shaders/replace/raw/*.compute.hlsl
+# into raw/. The loader reads them only while LARP_RAW_SHADOWS is set.
+$rawSources = @(Get-ChildItem -LiteralPath (Join-Path $shaderSource 'raw') -File -Filter '*.compute.hlsl' -ErrorAction SilentlyContinue)
+$extraDirs = @($variantDirs.Keys) + 'raw'
 $shaderFiles = [ordered]@{}
 foreach ($source in $sources) {
     $name = if ($source.Extension -eq '.hlsl') {
@@ -309,6 +313,17 @@ foreach ($source in $sources) {
             $shaderFiles["$sub/$name"] = $variant
         }
     }
+}
+foreach ($source in $rawSources) {
+    $name = [IO.Path]::ChangeExtension($source.Name, '.dxil')
+    $rawPath = Join-Path $shaderOutput "raw\$name"
+    if (-not (Test-Path -LiteralPath $rawPath -PathType Leaf)) { throw "Missing shader output '$rawPath'." }
+    $raw = Get-Item -LiteralPath $rawPath
+    if ($raw.Length -lt 32 -or $raw.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+        ($latestInclude -and $raw.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+        throw "Shader output '$rawPath' is incomplete or stale. Rebuild before packaging."
+    }
+    $shaderFiles["raw/$name"] = $raw
 }
 
 $package = 'tequila-win64'
@@ -361,7 +376,7 @@ if (Test-Path -LiteralPath $release) {
                     }
                     continue
                 }
-                if ($item.Name -eq 'shader-replace' -and $variantDirs.Contains($file.Name) -and
+                if ($item.Name -eq 'shader-replace' -and $extraDirs -contains $file.Name -and
                     $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                     foreach ($variant in Get-ChildItem -LiteralPath $file.FullName -Force) {
                         if ($variant.PSIsContainer -or ($variant.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -395,7 +410,7 @@ try {
     if ($shaderFiles.Contains($shadowVariant)) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace/nvidia-od') | Out-Null
     }
-    foreach ($sub in $variantDirs.Keys) {
+    foreach ($sub in $extraDirs) {
         if ($shaderFiles.Keys | Where-Object { $_.StartsWith("$sub/") }) {
             New-Item -ItemType Directory -Path (Join-Path $payload "shader-replace/$sub") | Out-Null
         }
@@ -472,7 +487,7 @@ try {
             'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
         }
         $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
-        foreach ($sub in $variantDirs.Keys) {
+        foreach ($sub in $extraDirs) {
             $deletes += 'RMDir "$INSTDIR\shader-replace\' + $sub + '"'
         }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii

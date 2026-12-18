@@ -1049,7 +1049,7 @@ mod tests {
 
     #[test]
     fn shader_variant_folders_are_allowed() {
-        for sub in ["nvidia-od", "pr245", "facing-walk"] {
+        for sub in ["nvidia-od", "pr245", "facing-walk", "raw"] {
             let entry = format!("shader-replace/{sub}/0123456789abcdef.compute.dxil");
             assert!(allowed_release_entry(&entry).is_some(), "{entry}");
         }

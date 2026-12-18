@@ -34,6 +34,23 @@ fn emit_shipped_shaders() {
         code.push_str(&format!("    {name:?},\n"));
     }
     code.push_str("];\n");
+    // Raw shadow programs (apps/larp/build.rs raw_set), packaged under raw/.
+    let raw_dir = shaders_dir.join("raw");
+    println!("cargo:rerun-if-changed={}", raw_dir.display());
+    let mut raw: Vec<String> = fs::read_dir(&raw_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_ascii_lowercase))
+        .filter(|n| n.ends_with(".compute.hlsl"))
+        .map(|n| n.replace(".hlsl", ".dxil"))
+        .collect();
+    raw.sort();
+    code.push_str("pub(crate) const RAW_SHADERS: &[&str] = &[\n");
+    for name in &raw {
+        code.push_str(&format!("    {name:?},\n"));
+    }
+    code.push_str("];\n");
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
 }
 
