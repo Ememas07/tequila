@@ -160,7 +160,11 @@
 }
 
 .teq-splash .sig-q {
-  animation: teqSigDraw 230ms cubic-bezier(0.30, 0.04, 0.26, 1) 555ms forwards;
+  animation: teqSigDraw 150ms cubic-bezier(0.30, 0.04, 0.26, 1) 555ms forwards;
+}
+
+.teq-splash .sig-q-stem {
+  animation: teqSigDraw 120ms cubic-bezier(0.24, 0.06, 0.24, 1) 685ms forwards;
 }
 
 .teq-splash .sig-u {

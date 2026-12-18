@@ -49,10 +49,13 @@ export function playSignatureSplash(
             <path class="sig-stroke sig-e"
               d="M 108 168 Q 146 154 152 134 Q 154 118 134 128 Q 96 152 102 186 Q 108 206 146 184 L 170 164"
               fill="none" stroke="white" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
-            <!-- 3. q (tight stem so it stays clean where it crosses the underline) -->
+            <!-- 3. q (loop then razor-tight stem so zero underline leaks at the crossing) -->
             <path class="sig-stroke sig-q"
-              d="M 228 116 Q 204 108 182 142 Q 166 172 186 178 Q 208 172 242 108 L 188 256"
-              fill="none" stroke="white" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+              d="M 228 116 Q 204 108 182 142 Q 166 172 186 178 Q 208 172 242 108"
+              fill="none" stroke="white" stroke-width="26" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <path class="sig-stroke sig-q-stem"
+              d="M 244 106 Q 211 178 188 256"
+              fill="none" stroke="white" stroke-width="16" stroke-linecap="round" pathLength="100" />
             <!-- 4. u -->
             <path class="sig-stroke sig-u"
               d="M 280 98 L 258 152 Q 256 170 280 150 L 324 92 L 306 144 Q 308 158 342 126"
