@@ -14558,6 +14558,7 @@ impl Host {
         crate::shadow::object_check_sweep();
         // Take the pieces and their mappings alongside the other late uploads.
         stages.to(crate::submitzones::Place::PiecesSend);
+        crate::ownedslab::flush_zeros();
         self.pieces_send(this_submission, &mut copy_batch);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.

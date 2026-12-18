@@ -707,7 +707,6 @@ fn place_card<H: Clone>(
 /// without waiting for the next placement (a batch done is ended, which lets
 /// go of its buffers and heaps, and one is started for what is left to
 /// zero). Only what no other thread holds now.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn flush_zeros() {
     let idle = ZEROER_IDLE.load(Relaxed);
     if !enabled() || idle && COUNTS.dirty.load(Relaxed) == 0 || want(false) != Want::Zeroed {
