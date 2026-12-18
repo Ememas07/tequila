@@ -4934,6 +4934,7 @@ function mountShell(): void {
       </header>
 
       <div class="workspace">
+        <div class="teq-ambient-bg" style="background-image:url('${heroBannerUrl}')" aria-hidden="true"></div>
         <main class="canvas" id="canvas">
           <div class="canvas-inner">
             <section class="teq-hero" id="teq-hero" aria-label="Tequila Command Center">
@@ -4944,7 +4945,7 @@ function mountShell(): void {
                   <div class="teq-hero-brand">
                     <img class="teq-hero-logo" src="${tequilaLogoUrl}" alt="Tequila" draggable="false" />
                     <span class="teq-hero-fallback">Tequila</span>
-                    <span class="teq-hero-chip">FAT LTO · AVX2 · FRAMETIME EDITION</span>
+                    <span class="teq-hero-chip">GRAND THEFT AUTO VI · SERIES X</span>
                   </div>
                   <div class="teq-hero-copy">
                     <h1 class="page-title" id="topbar-title">Play</h1>

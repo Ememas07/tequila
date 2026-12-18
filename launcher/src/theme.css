@@ -25,17 +25,17 @@
 :root,
 :root[data-theme="sunset"] {
   color-scheme: dark;
-  --bg: #07142b;
-  --bg-elevated: #0b1d3d;
-  --surface: #112954;
-  --surface-hover: #17376e;
-  --border: #1e3e78;
-  --border-strong: #3968b8;
-  --fg: #f3f7ff;
-  --fg-muted: #a9c2e8;
-  --fg-subtle: #6d8cc0;
+  --bg: #07080d;
+  --bg-elevated: #0c0e16;
+  --surface: #131622;
+  --surface-hover: #1b2032;
+  --border: #23283b;
+  --border-strong: #3c4666;
+  --fg: #f4f6fb;
+  --fg-muted: #a6b0c4;
+  --fg-subtle: #6d7790;
   --accent: #ff74be;
-  --accent-fg: #07142b;
+  --accent-fg: #07080d;
   --ok: #5eead4;
   --warn: #fbbf24;
   --danger: #fb7185;

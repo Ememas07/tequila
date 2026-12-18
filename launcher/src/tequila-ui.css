@@ -1,27 +1,46 @@
 /* ============================================================================
- * TEQUILA — Original Top-Bar + Cinematic Hero + Glassmorphism Bento UI
- * Completely replaces VODKA's left-sidebar / flat-list / bottom-bar shell.
- * Works across the default Sunset theme and every light/dark Palette Studio preset.
+ * TEQUILA — Vice Chrome Editorial Desktop Launcher UI
+ * ----------------------------------------------------------------------------
+ * Grounded in the Tequila / GTA VI Vinyl visual identity:
+ *   - Abyssal royal cobalt-navy depth, satin airbrush flamingo pink, liquid
+ *     chrome-silver specular edges, diagonal light-slash accents, and subtle
+ *     analog print grain.
+ *   - Crisp architectural geometry (no generic SaaS pill clutter), editorial
+ *     wide-tracked Archivo uppercase navigation, and full-bleed cinema hero.
+ *   - Works cleanly across Sunset (default) and every light/dark Palette Studio
+ *     preset.
  * ============================================================================ */
 
 :root {
-  --teq-header-h: 58px;
-  --teq-card-radius: 14px;
-  --teq-glass-bg: color-mix(in srgb, var(--bg-elevated) 78%, transparent);
-  --teq-glass-hi: color-mix(in srgb, var(--surface) 88%, transparent);
-  --teq-glass-border: color-mix(in srgb, var(--fg) 11%, transparent);
-  --teq-glass-border-hi: color-mix(in srgb, var(--accent) 42%, transparent);
+  --teq-header-h: 54px;
+  --teq-radius: 8px;
+  --teq-radius-sm: 5px;
+  --teq-surface: color-mix(in srgb, var(--bg-elevated) 84%, transparent);
+  --teq-surface-hi: color-mix(in srgb, var(--surface) 92%, transparent);
+  --teq-rim: color-mix(in srgb, var(--fg) 10%, transparent);
+  --teq-rim-hi: color-mix(in srgb, var(--accent) 48%, transparent);
+  --teq-sheen: color-mix(in srgb, #ffffff 10%, transparent);
 }
 
 :root[data-theme="sunset"] {
-  --teq-glass-bg: rgba(11, 28, 66, 0.62);
-  --teq-glass-hi: rgba(18, 43, 96, 0.78);
-  --teq-glass-border: rgba(180, 214, 255, 0.14);
-  --teq-glass-border-hi: rgba(255, 134, 202, 0.44);
+  --teq-surface: rgba(11, 13, 21, 0.72);
+  --teq-surface-hi: rgba(18, 21, 33, 0.84);
+  --teq-rim: rgba(255, 255, 255, 0.09);
+  --teq-rim-hi: rgba(255, 132, 200, 0.48);
+  --teq-sheen: rgba(255, 255, 255, 0.09);
+  --teq-chrome-line: linear-gradient(
+    90deg,
+    rgba(29, 78, 216, 0.85) 0%,
+    rgba(130, 184, 255, 0.95) 28%,
+    rgba(255, 255, 255, 0.98) 52%,
+    rgba(255, 132, 200, 0.95) 76%,
+    rgba(236, 72, 153, 0.75) 100%
+  );
+  --teq-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='1'/%3E%3C/svg%3E");
 }
 
 /* ---------------------------------------------------------------------------
- * 1. Top Floating Navigation Header (replaces VODKA titlebar + left rail)
+ * 1. Architectural Top Navigation Bar (Editorial Wide-Tracked Tabs)
  * ------------------------------------------------------------------------ */
 
 .teq-shell {
@@ -38,12 +57,12 @@
   flex: none;
   display: grid;
   grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 14px;
-  padding: 0 0 0 18px;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  border-bottom: 1px solid var(--teq-glass-border);
-  backdrop-filter: blur(18px);
+  align-items: stretch;
+  gap: 18px;
+  padding: 0 0 0 20px;
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  border-bottom: 1px solid var(--teq-rim);
+  backdrop-filter: blur(20px);
   user-select: none;
   -webkit-app-region: drag;
   position: relative;
@@ -51,8 +70,8 @@
 }
 
 :root[data-theme="sunset"] .top-nav {
-  background: linear-gradient(90deg, rgba(6, 15, 36, 0.94) 0%, rgba(11, 27, 62, 0.92) 55%, rgba(16, 28, 62, 0.94) 100%);
-  border-bottom: 1px solid rgba(185, 218, 255, 0.14);
+  background: rgba(7, 8, 13, 0.88);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .top-nav-brand {
@@ -67,10 +86,10 @@
   align-items: center;
   padding: 2px 4px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--teq-radius-sm);
   background: transparent;
   -webkit-app-region: no-drag;
-  transition: transform 140ms var(--ease), opacity 140ms var(--ease);
+  transition: transform 160ms var(--ease), opacity 160ms var(--ease);
 }
 
 .brand-home:hover {
@@ -79,16 +98,18 @@
 
 .brand-logo-img {
   display: block;
-  height: 36px;
+  height: 33px;
   width: auto;
   pointer-events: none;
-  filter: drop-shadow(0 2px 8px rgba(4, 10, 32, 0.72));
+  filter:
+    drop-shadow(0 2px 10px rgba(3, 8, 28, 0.85))
+    drop-shadow(0 0 10px rgba(255, 116, 190, 0.18));
 }
 
 .brand-logo-fallback {
   display: none;
   font-family: "ViceScript", var(--font-display);
-  font-size: 28px;
+  font-size: 26px;
   line-height: 1;
   color: var(--fg);
 }
@@ -107,35 +128,18 @@
   display: inline-block;
 }
 
-.brand-pill {
-  padding: 3px 8px;
-  border-radius: 999px;
-  font-size: 9.5px;
-  font-weight: 800;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: var(--fg);
-  border: 1px solid color-mix(in srgb, var(--accent) 36%, transparent);
-}
-
-/* Centered Glass Pill Navigation */
+/* Flush Editorial Tab Rail — zero floating pill bubble */
 .top-tabs {
   justify-self: center;
   display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 4px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
-  border: 1px solid var(--teq-glass-border);
+  align-items: stretch;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
   -webkit-app-region: no-drag;
-}
-
-:root[data-theme="sunset"] .top-tabs {
-  background: rgba(5, 13, 32, 0.72);
-  border: 1px solid rgba(180, 214, 255, 0.16);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .top-tab {
@@ -143,43 +147,71 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
-  padding: 0 14px;
+  height: 100%;
+  padding: 0 15px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 0;
   background: transparent;
   color: var(--fg-muted);
-  font-size: 13px;
-  font-weight: 650;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
   white-space: nowrap;
-  transition: background 150ms var(--ease), color 150ms var(--ease), box-shadow 150ms var(--ease);
+  transition: color 140ms var(--ease), background 140ms var(--ease);
 }
 
 .top-tab > svg {
-  width: 14px;
-  height: 14px;
-  opacity: 0.82;
+  width: 13.5px;
+  height: 13.5px;
+  opacity: 0.65;
+  transition: opacity 140ms var(--ease), color 140ms var(--ease);
 }
 
 .top-tab:hover:not(:disabled) {
   color: var(--fg);
-  background: color-mix(in srgb, var(--fg) 7%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+
+.top-tab:hover:not(:disabled) > svg {
+  opacity: 0.92;
 }
 
 .top-tab[aria-selected="true"] {
+  background: transparent;
+  color: var(--fg);
+  font-weight: 800;
+  box-shadow: none;
+}
+
+.top-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 0;
+  height: 2px;
   background: var(--accent);
-  color: var(--accent-fg);
-  font-weight: 750;
+  border-radius: 2px 2px 0 0;
 }
 
 :root[data-theme="sunset"] .top-tab[aria-selected="true"] {
-  background: var(--album-grad);
+  background: linear-gradient(180deg, transparent 42%, rgba(255, 116, 190, 0.1) 100%);
   color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 4px 16px rgba(255, 116, 190, 0.34);
+}
+
+:root[data-theme="sunset"] .top-tab[aria-selected="true"]::after {
+  background: var(--teq-chrome-line);
+  box-shadow: 0 0 12px rgba(255, 116, 190, 0.65);
 }
 
 .top-tab[aria-selected="true"] > svg {
   opacity: 1;
+  color: var(--accent);
+}
+
+:root[data-theme="sunset"] .top-tab[aria-selected="true"] > svg {
+  color: #ff9ed2;
 }
 
 .top-tab .nav-meta {
@@ -188,17 +220,14 @@
 }
 
 .top-tab .nav-pill {
-  padding: 1px 6px;
-  font-size: 10.5px;
-  border-radius: 999px;
+  padding: 1px 5px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  border-radius: 3px;
 }
 
-.top-tab[aria-selected="true"] .nav-pill {
-  background: rgba(7, 20, 43, 0.55);
-  color: #ffffff;
-}
-
-/* Right Header Cluster: Buy Me a Coffee + Version + Window Controls */
+/* Right Header Cluster: understated hairline actions + window controls */
 .top-nav-right {
   display: inline-flex;
   align-items: center;
@@ -211,54 +240,67 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
-  padding: 0 11px;
-  border: 0;
-  border-radius: 999px;
-  background: linear-gradient(135deg, #ffe066 0%, #f59e0b 100%);
-  color: #160c00;
-  font-size: 12px;
-  font-weight: 800;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--teq-radius-sm);
+  border: 1px solid color-mix(in srgb, #f59e0b 36%, transparent);
+  background: color-mix(in srgb, #f59e0b 10%, transparent);
+  color: #fcd34d;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
   white-space: nowrap;
-  box-shadow: 0 3px 12px rgba(245, 158, 11, 0.24);
-  transition: transform 140ms var(--ease), box-shadow 140ms var(--ease), filter 140ms var(--ease);
+  transition: background 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+}
+
+:root[data-theme="paper"] .top-bmc-btn,
+:root[data-theme="chalk"] .top-bmc-btn {
+  color: #8f5c00;
+  border-color: color-mix(in srgb, #b45309 34%, transparent);
+  background: color-mix(in srgb, #f59e0b 12%, transparent);
 }
 
 .top-bmc-btn svg {
-  width: 14px;
-  height: 14px;
+  width: 13px;
+  height: 13px;
 }
 
 .top-bmc-btn:hover {
-  transform: translateY(-1px);
-  filter: brightness(1.06);
-  box-shadow: 0 6px 18px rgba(245, 158, 11, 0.38);
+  background: color-mix(in srgb, #f59e0b 20%, transparent);
+  border-color: color-mix(in srgb, #fbbf24 62%, transparent);
+  color: #fef3c7;
+}
+
+:root[data-theme="paper"] .top-bmc-btn:hover,
+:root[data-theme="chalk"] .top-bmc-btn:hover {
+  color: #5c3a00;
 }
 
 .top-ver-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--teq-glass-border);
-  background: var(--teq-glass-bg);
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--teq-radius-sm);
+  border: 1px solid var(--teq-rim);
+  background: transparent;
   color: var(--fg-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
+  letter-spacing: 0.06em;
   transition: background 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
 }
 
 .top-ver-btn:hover:not(:disabled) {
-  background: var(--teq-glass-hi);
+  background: var(--teq-surface-hi);
   color: var(--fg);
-  border-color: var(--teq-glass-border-hi);
+  border-color: var(--teq-rim-hi);
 }
 
 .top-ver-btn .rail-update-ver {
-  font-size: 11.5px;
-  font-weight: 750;
+  font-size: 11px;
+  font-weight: 700;
   color: inherit;
 }
 
@@ -267,7 +309,7 @@
   align-items: stretch;
   height: 100%;
   margin-left: 4px;
-  border-left: 1px solid var(--teq-glass-border);
+  border-left: 1px solid var(--teq-rim);
 }
 
 .top-nav .win-btn {
@@ -276,7 +318,7 @@
 }
 
 /* ---------------------------------------------------------------------------
- * 2. Full-Width Workspace Canvas
+ * 2. Atmospheric Ocean-Cobalt Workspace Canvas (Subtle Vinyl Film Grain)
  * ------------------------------------------------------------------------ */
 
 .teq-shell .workspace {
@@ -286,50 +328,114 @@
   border: 0;
   display: flex;
   flex-direction: column;
+  position: relative;
+}
+
+.teq-ambient-bg {
+  display: none;
+}
+
+:root[data-theme="sunset"] .teq-shell .workspace {
+  background: #07080d;
+  border: 0;
+  overflow: hidden;
+}
+
+/* Cinematic softly-blurred full-window ambient artwork behind dark smoked glass */
+:root[data-theme="sunset"] .teq-ambient-bg {
+  display: block;
+  position: absolute;
+  inset: -48px;
+  background-size: cover;
+  background-position: 72% 42%;
+  filter: blur(46px) saturate(1.22) brightness(0.42);
+  transform: scale(1.08);
+  opacity: 0.95;
+  pointer-events: none;
+  z-index: 0;
+}
+
+:root[data-theme="sunset"] .teq-shell .workspace::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 90% 85% at 80% 12%, rgba(255, 116, 190, 0.08) 0%, transparent 58%),
+    linear-gradient(180deg, rgba(7, 8, 13, 0.34) 0%, rgba(7, 8, 13, 0.68) 65%, rgba(6, 7, 11, 0.88) 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+:root[data-theme="sunset"] .teq-shell .workspace::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--teq-grain);
+  background-size: 160px 160px;
+  opacity: 0.035;
+  mix-blend-mode: overlay;
+  pointer-events: none;
+  z-index: 0;
 }
 
 .teq-shell .canvas {
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
+  position: relative;
+  z-index: 1;
 }
 
 .teq-shell .canvas-inner {
-  max-width: 1140px;
+  max-width: 1180px;
   margin: 0 auto;
-  padding: 20px 28px 28px;
-  gap: 18px;
+  padding: 16px 28px 24px;
+  gap: 16px;
 }
 
 /* ---------------------------------------------------------------------------
- * 3. Cinematic Hero Command Center (Full on Play, Compact Strip on Other Tabs)
+ * 3. Widescreen Editorial Cinema Hero (Artwork-Forward, Zero Pill Clutter)
  * ------------------------------------------------------------------------ */
 
 .teq-hero {
   position: relative;
-  border-radius: 18px;
+  border-radius: 10px;
   overflow: hidden;
-  border: 1px solid var(--teq-glass-border);
+  border: 1px solid var(--teq-rim);
   background: var(--bg-elevated);
-  box-shadow: 0 16px 42px rgba(3, 9, 26, 0.45);
-  transition: border-color 180ms var(--ease);
+  box-shadow: 0 22px 54px rgba(2, 7, 22, 0.56);
 }
 
 :root[data-theme="sunset"] .teq-hero {
-  border: 1px solid rgba(190, 220, 255, 0.2);
+  border: 1px solid rgba(196, 224, 255, 0.2);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.16),
-    0 20px 48px rgba(3, 8, 24, 0.56);
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 24px 56px rgba(2, 6, 20, 0.64);
+}
+
+/* Razor-thin Chrome-Pink top specular bar across hero */
+:root[data-theme="sunset"] .teq-hero::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--teq-chrome-line);
+  z-index: 4;
+  pointer-events: none;
+  opacity: 0.92;
 }
 
 .teq-hero-bg {
   position: absolute;
   inset: 0;
   background-size: cover;
-  background-position: right center;
-  opacity: 0.92;
+  background-position: right 48%;
+  opacity: 1;
   pointer-events: none;
   z-index: 0;
+  transform: scale(1.01);
 }
 
 :root[data-theme="paper"] .teq-hero-bg,
@@ -337,34 +443,56 @@
   opacity: 0.14;
 }
 
+/* Directional airbrush scrim: deep readability on left, lets ocean + pink slash breathe on right */
 .teq-hero-scrim {
   position: absolute;
   inset: 0;
   z-index: 1;
   pointer-events: none;
-  background: linear-gradient(
-    96deg,
-    rgba(6, 16, 38, 0.92) 0%,
-    rgba(7, 20, 48, 0.78) 44%,
-    rgba(10, 24, 56, 0.34) 76%,
-    rgba(14, 24, 54, 0.52) 100%
-  );
+  background:
+    linear-gradient(
+      102deg,
+      rgba(4, 11, 28, 0.90) 0%,
+      rgba(6, 17, 42, 0.72) 38%,
+      rgba(9, 23, 56, 0.18) 72%,
+      rgba(5, 13, 34, 0.44) 100%
+    ),
+    linear-gradient(
+      180deg,
+      rgba(4, 10, 26, 0.18) 0%,
+      transparent 40%,
+      rgba(4, 10, 26, 0.52) 100%
+    );
+}
+
+:root[data-theme="sunset"] .teq-hero-scrim::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: var(--teq-grain);
+  background-size: 140px 140px;
+  opacity: 0.055;
+  mix-blend-mode: overlay;
 }
 
 :root[data-theme="paper"] .teq-hero-scrim,
 :root[data-theme="chalk"] .teq-hero-scrim {
-  background: linear-gradient(96deg, var(--bg-elevated) 0%, color-mix(in srgb, var(--bg-elevated) 84%, transparent) 100%);
+  background: linear-gradient(
+    96deg,
+    var(--bg-elevated) 0%,
+    color-mix(in srgb, var(--bg-elevated) 86%, transparent) 100%
+  );
 }
 
 .teq-hero-content {
   position: relative;
   z-index: 2;
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: 24px;
-  padding: 26px 30px;
-  min-height: 196px;
+  gap: 28px;
+  padding: 22px 30px 22px;
+  min-height: 214px;
 }
 
 .teq-hero-left {
@@ -377,79 +505,107 @@
 }
 
 .teq-hero-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-start;
+  gap: 6px;
 }
 
 .teq-hero-logo {
   display: block;
-  height: 54px;
+  height: 66px;
   width: auto;
+  margin-left: -3px;
   filter:
-    drop-shadow(0 6px 16px rgba(3, 8, 28, 0.9))
-    drop-shadow(0 0 14px rgba(255, 116, 190, 0.25));
+    drop-shadow(0 10px 22px rgba(2, 7, 24, 0.92))
+    drop-shadow(0 0 18px rgba(255, 116, 190, 0.24));
 }
 
 .teq-hero-fallback {
   display: none;
   font-family: "ViceScript", var(--font-display);
-  font-size: 46px;
+  font-size: 52px;
   line-height: 1;
   color: var(--fg);
 }
 
+/* Editorial wide-tracked kicker (like GTA VI vinyl sleeve typography — NO bubble!) */
 .teq-hero-chip {
-  padding: 4px 10px;
-  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  backdrop-filter: none;
   font-size: 10px;
-  font-weight: 800;
-  letter-spacing: 0.11em;
+  font-weight: 700;
+  letter-spacing: 0.26em;
   text-transform: uppercase;
-  color: #e8f2ff;
-  background: rgba(11, 28, 66, 0.72);
-  border: 1px solid rgba(255, 148, 208, 0.38);
-  backdrop-filter: blur(8px);
+  color: rgba(232, 242, 255, 0.82);
+}
+
+.teq-hero-chip::before {
+  content: "";
+  display: inline-block;
+  width: 22px;
+  height: 1.5px;
+  background: var(--accent);
+}
+
+:root[data-theme="sunset"] .teq-hero-chip::before {
+  background: linear-gradient(90deg, #ff74be 0%, #ffffff 100%);
+  box-shadow: 0 0 8px rgba(255, 116, 190, 0.7);
 }
 
 :root[data-theme="paper"] .teq-hero-chip,
 :root[data-theme="chalk"] .teq-hero-chip {
-  color: var(--fg);
-  background: var(--surface);
-  border-color: var(--border-strong);
+  color: var(--fg-muted);
 }
 
 .teq-hero-copy {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+  margin-top: 2px;
+}
+
+/* Hide redundant "Play" H1 when the huge Tequila Chrome logo is the Play hero centerpiece */
+.teq-shell[data-tab="Play"] .teq-hero .page-title {
+  display: none;
 }
 
 .teq-hero .page-title {
-  font-size: 24px;
+  font-size: 22px;
+  font-weight: 800;
   line-height: 1.12;
-  letter-spacing: -0.015em;
+  letter-spacing: -0.01em;
 }
 
 .teq-hero .page-meta {
   margin-top: 0;
   font-size: 13px;
+  font-weight: 500;
   color: color-mix(in srgb, var(--fg) 76%, transparent);
+  max-width: 520px;
 }
 
+/* Clean architectural status badge (not a rounded pill bubble) */
 .hero-status-pill {
   display: inline-flex;
   align-items: center;
-  gap: 9px;
-  height: 30px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--teq-glass-border);
-  background: rgba(6, 16, 38, 0.68);
+  gap: 8px;
+  height: 28px;
+  margin-top: 4px;
+  padding: 0 11px;
+  border-radius: var(--teq-radius-sm);
+  border: 1px solid rgba(196, 224, 255, 0.16);
+  background: rgba(4, 12, 30, 0.68);
   color: var(--fg-muted);
-  font-size: 12.5px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
   backdrop-filter: blur(10px);
   transition: border-color 140ms var(--ease), color 140ms var(--ease), background 140ms var(--ease);
 }
@@ -457,11 +613,13 @@
 :root[data-theme="paper"] .hero-status-pill,
 :root[data-theme="chalk"] .hero-status-pill {
   background: var(--surface);
+  border-color: var(--border);
 }
 
 .hero-status-pill:hover {
   color: var(--fg);
-  border-color: var(--teq-glass-border-hi);
+  background: rgba(9, 24, 58, 0.84);
+  border-color: var(--teq-rim-hi);
 }
 
 .hero-status-pill:has(.live-chip:not([hidden])) > .dot,
@@ -469,36 +627,77 @@
   display: none;
 }
 
-/* Right Side Hero CTA Hub */
+/* Right Side Hero CTA Hub — Rockstar/Console Editorial Precision */
 .teq-hero-actions {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 10px;
-  min-width: 214px;
+  gap: 9px;
+  min-width: 232px;
   flex: none;
 }
 
 .teq-play-cta {
-  height: 54px;
-  border-radius: 14px;
-  font-size: 17px;
+  position: relative;
+  overflow: hidden;
+  height: 52px;
+  border-radius: 6px;
+  font-size: 15px;
   font-weight: 800;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.18em;
   text-transform: uppercase;
   justify-content: center;
 }
 
+:root[data-theme="sunset"] .teq-play-cta {
+  background: linear-gradient(118deg, #ff74be 0%, #d946a8 46%, #2563eb 100%);
+  border: 1px solid rgba(255, 224, 244, 0.36);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.52),
+    0 10px 30px rgba(255, 116, 190, 0.34),
+    0 4px 14px rgba(10, 26, 70, 0.6);
+}
+
+:root[data-theme="sunset"] .teq-play-cta::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    112deg,
+    transparent 26%,
+    rgba(255, 255, 255, 0.24) 48%,
+    transparent 64%
+  );
+  transform: translateX(-120%);
+  transition: transform 420ms var(--ease);
+  pointer-events: none;
+}
+
+:root[data-theme="sunset"] .teq-play-cta:hover:not(:disabled)::before {
+  transform: translateX(120%);
+}
+
+:root[data-theme="sunset"] .teq-play-cta:hover:not(:disabled) {
+  transform: none;
+  filter: brightness(1.06);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    0 12px 34px rgba(255, 116, 190, 0.48),
+    0 0 0 1px rgba(240, 246, 255, 0.36);
+}
+
 .teq-shaders-btn {
-  height: 38px;
-  border-radius: 11px;
+  height: 36px;
+  border-radius: 6px;
   justify-content: center;
-  background: rgba(7, 20, 46, 0.72);
-  border: 1px solid rgba(185, 218, 255, 0.22);
-  color: #e9f2ff;
+  background: rgba(5, 14, 34, 0.76);
+  border: 1px solid rgba(200, 226, 255, 0.22);
+  color: #e6f0ff;
   backdrop-filter: blur(12px);
-  font-size: 13px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 :root[data-theme="paper"] .teq-shaders-btn,
@@ -509,15 +708,15 @@
 }
 
 .teq-shaders-btn:hover:not(:disabled) {
-  background: rgba(16, 40, 88, 0.88);
-  border-color: rgba(255, 148, 208, 0.48);
+  background: rgba(13, 34, 78, 0.9);
+  border-color: rgba(255, 140, 206, 0.5);
   color: #ffffff;
 }
 
-/* Compact Header Strip Mode when on Setup / Settings / Runtimes / Console */
+/* Compact Header Strip Mode on Setup / Settings / Runtimes / Console */
 .teq-shell:not([data-tab="Play"]) .teq-hero {
-  border-radius: 14px;
-  box-shadow: 0 8px 24px rgba(3, 9, 26, 0.32);
+  border-radius: var(--teq-radius);
+  box-shadow: 0 10px 28px rgba(2, 7, 22, 0.36);
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-hero-brand {
@@ -526,7 +725,8 @@
 
 .teq-shell:not([data-tab="Play"]) .teq-hero-content {
   min-height: 0;
-  padding: 14px 20px;
+  align-items: center;
+  padding: 15px 22px;
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-hero-left {
@@ -538,11 +738,17 @@
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-hero .page-title {
-  font-size: 21px;
+  display: block;
+  font-size: 20px;
+  letter-spacing: 0.01em;
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-hero .page-meta {
   font-size: 12.5px;
+}
+
+.teq-shell:not([data-tab="Play"]) .hero-status-pill {
+  margin-top: 0;
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-hero-actions {
@@ -551,83 +757,101 @@
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-play-cta {
-  height: 38px;
+  height: 36px;
   min-width: 112px;
   padding: 0 18px;
-  font-size: 13.5px;
-  border-radius: 10px;
+  font-size: 12px;
+  letter-spacing: 0.14em;
 }
 
 .teq-shell:not([data-tab="Play"]) .teq-shaders-btn {
-  height: 38px;
+  height: 36px;
   padding: 0 14px;
-  border-radius: 10px;
 }
 
 /* ---------------------------------------------------------------------------
- * 4. Play Page: 2x3 Glassmorphism Bento Grid (replaces VODKA flat table)
+ * 4. Play Page: Crisp Architectural Control Deck & Unified Hardware Dock
  * ------------------------------------------------------------------------ */
 
 .teq-shell .play-stack {
-  gap: 16px;
+  gap: 14px;
 }
 
 .teq-shell .section-head {
-  padding-bottom: 10px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid var(--teq-glass-border);
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--teq-rim);
 }
 
 .teq-shell .section-title {
-  font-size: 11.5px;
-  letter-spacing: 0.12em;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
   color: var(--fg-muted);
+}
+
+.teq-shell .section-title::before {
+  content: "";
+  width: 12px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+
+:root[data-theme="sunset"] .teq-shell .section-title::before {
+  background: var(--teq-chrome-line);
 }
 
 .teq-shell .quick-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
 }
 
 .teq-shell .quick-item {
+  position: relative;
   display: flex;
   flex-direction: column;
   align-items: stretch;
   justify-content: space-between;
-  gap: 12px;
-  min-height: 112px;
-  padding: 16px 18px;
-  border-radius: var(--teq-card-radius);
-  background: var(--teq-glass-bg);
-  border: 1px solid var(--teq-glass-border);
+  gap: 10px;
+  min-height: 92px;
+  padding: 13px 16px;
+  border-radius: var(--teq-radius);
+  background: var(--teq-surface);
+  border: 1px solid var(--teq-rim);
   backdrop-filter: blur(14px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  transition: border-color 160ms var(--ease), background 160ms var(--ease), transform 160ms var(--ease), box-shadow 160ms var(--ease);
+  box-shadow: inset 0 1px 0 var(--teq-sheen);
+  transition: border-color 140ms var(--ease), background 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 
 .teq-shell .quick-item:hover {
-  background: var(--teq-glass-hi);
-  border-color: var(--teq-glass-border-hi);
-  transform: translateY(-1px);
+  background: var(--teq-surface-hi);
+  border-color: var(--teq-rim-hi);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    0 10px 26px rgba(3, 10, 30, 0.34);
+    inset 2px 0 0 var(--accent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 8px 22px rgba(2, 7, 22, 0.32);
 }
 
 .teq-shell .quick-copy {
-  gap: 3px;
+  gap: 2px;
 }
 
 .teq-shell .quick-label {
-  font-size: 14.5px;
+  font-size: 13.5px;
   font-weight: 750;
+  letter-spacing: 0.01em;
 }
 
 .teq-shell .quick-hint {
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--fg-muted);
-  opacity: 0.85;
+  opacity: 0.82;
 }
 
 .teq-shell .quick-pair {
@@ -644,9 +868,35 @@
   min-width: 132px;
 }
 
+/* Smoked obsidian glass engine tile with diagonal chrome-pink refraction */
 .teq-shell .quick-item-engine {
-  background: linear-gradient(135deg, rgba(255, 116, 190, 0.12) 0%, rgba(17, 41, 84, 0.72) 60%, rgba(37, 99, 235, 0.16) 100%);
-  border-color: rgba(255, 148, 208, 0.28);
+  overflow: hidden;
+  background:
+    linear-gradient(
+      128deg,
+      rgba(255, 116, 190, 0.11) 0%,
+      rgba(16, 18, 28, 0.82) 56%,
+      rgba(11, 13, 21, 0.86) 100%
+    );
+  border-color: rgba(255, 140, 206, 0.24);
+}
+
+:root[data-theme="sunset"] .teq-shell .quick-item-engine::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: -18px;
+  width: 96px;
+  height: 100%;
+  background: linear-gradient(
+    112deg,
+    transparent 35%,
+    rgba(255, 116, 190, 0.14) 52%,
+    rgba(255, 255, 255, 0.12) 56%,
+    rgba(59, 130, 246, 0.14) 64%,
+    transparent 82%
+  );
+  pointer-events: none;
 }
 
 :root[data-theme="paper"] .quick-item-engine,
@@ -659,57 +909,100 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ok) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--teq-radius-sm);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ok) 34%, transparent);
   color: var(--ok);
-  font-size: 12.5px;
-  font-weight: 750;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
-/* Telemetry KPI Bento Cards */
+/* Crisp Architectural Segmented Controls */
+.teq-shell .segmented {
+  border-radius: var(--teq-radius-sm);
+  padding: 3px;
+  gap: 2px;
+}
+
+.teq-shell .seg-btn {
+  border-radius: 3.5px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+:root[data-theme="sunset"] .teq-shell .segmented {
+  background: rgba(6, 7, 12, 0.72);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+}
+
+:root[data-theme="sunset"] .teq-shell .select-native,
+:root[data-theme="sunset"] .teq-shell .input {
+  background: rgba(6, 7, 12, 0.72);
+  border-color: rgba(255, 255, 255, 0.11);
+}
+
+:root[data-theme="sunset"] .teq-shell .seg-btn[aria-pressed="true"] {
+  background: linear-gradient(135deg, rgba(255, 116, 190, 0.26) 0%, rgba(168, 85, 247, 0.24) 100%);
+  color: #ffffff;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 148, 208, 0.62),
+    inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+/* Telemetry KPI Strip */
 .teq-shell .live-panel {
-  gap: 12px;
+  gap: 10px;
   background: transparent;
   overflow: visible;
 }
 
 .teq-shell .live-stat {
-  border-radius: var(--teq-card-radius);
-  background: var(--teq-glass-bg);
-  border: 1px solid var(--teq-glass-border);
+  border-radius: var(--teq-radius);
+  background: var(--teq-surface);
+  border: 1px solid var(--teq-rim);
   backdrop-filter: blur(14px);
 }
 
-/* Hardware & Status Pill Strip at Bottom of Play */
+/* Unified Architectural Hardware Status Dock (replaces 3 floating pill bubbles) */
 .teq-shell .facts-bar {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-  padding: 6px 0 0;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  border-radius: var(--teq-radius);
+  background: var(--teq-surface);
+  border: 1px solid var(--teq-rim);
+  overflow: hidden;
+  backdrop-filter: blur(12px);
 }
 
 .teq-shell .fact-item {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  padding: 0 13px;
-  border-radius: 999px;
-  background: var(--teq-glass-bg);
-  border: 1px solid var(--teq-glass-border);
-  font-size: 12.5px;
+  height: 36px;
+  padding: 0 15px;
+  border: 0;
+  border-right: 1px solid var(--teq-rim);
+  border-radius: 0;
+  background: transparent;
+  font-size: 12px;
   font-weight: 600;
   color: var(--fg-muted);
-  transition: border-color 140ms var(--ease), color 140ms var(--ease), background 140ms var(--ease);
+  transition: color 140ms var(--ease), background 140ms var(--ease);
+}
+
+.teq-shell .fact-item:last-child {
+  border-right: 0;
 }
 
 .teq-shell .fact-item.clickable:hover {
-  background: var(--teq-glass-hi);
-  border-color: var(--teq-glass-border-hi);
+  background: var(--teq-surface-hi);
   color: var(--fg);
 }
 
@@ -721,115 +1014,136 @@
 .teq-shell .setup-steps {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 10px;
   border: 0;
 }
 
 .teq-shell .setup-step {
   padding: 18px 20px;
-  border-radius: var(--teq-card-radius);
-  background: var(--teq-glass-bg);
-  border: 1px solid var(--teq-glass-border);
+  border-radius: var(--teq-radius);
+  background: var(--teq-surface);
+  border: 1px solid var(--teq-rim);
   backdrop-filter: blur(14px);
 }
 
 /* ---------------------------------------------------------------------------
- * 5. Modern Glass Cards across Settings, PC Setup, Runtimes & Console
+ * 5. Editorial Settings, PC Setup, Runtimes & Console
  * ------------------------------------------------------------------------ */
 
-/* Settings floating pill sub-tabs */
+/* Clean Underline Sub-Tabs (zero pill-inside-pill nesting) */
 .teq-shell .tabs-row {
-  border-bottom: 0;
-  margin-bottom: 14px;
-  padding: 6px;
-  border-radius: 14px;
-  background: var(--teq-glass-bg);
-  border: 1px solid var(--teq-glass-border);
+  border-bottom: 1px solid var(--teq-rim);
+  margin-bottom: 16px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
   align-items: center;
 }
 
 .teq-shell .underline-tabs {
-  gap: 4px;
+  gap: 6px;
 }
 
 .teq-shell .underline-tab {
-  padding: 8px 14px;
-  border-radius: 10px;
-  font-size: 13px;
-  font-weight: 650;
+  position: relative;
+  padding: 10px 14px;
+  border-radius: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
   color: var(--fg-muted);
-  transition: background 140ms var(--ease), color 140ms var(--ease);
+  transition: color 140ms var(--ease), background 140ms var(--ease);
 }
 
 .teq-shell .underline-tab:hover {
-  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
   color: var(--fg);
 }
 
 .teq-shell .underline-tab[aria-selected="true"] {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  background: transparent;
   color: var(--fg);
+  font-weight: 800;
+  box-shadow: none;
 }
 
 :root[data-theme="sunset"] .teq-shell .underline-tab[aria-selected="true"] {
-  background: var(--album-grad);
+  background: transparent;
   color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 3px 12px rgba(255, 116, 190, 0.28);
+  box-shadow: none;
 }
 
 .teq-shell .underline-tab[aria-selected="true"]::after {
-  display: none;
+  display: block;
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--accent);
+}
+
+:root[data-theme="sunset"] .teq-shell .underline-tab[aria-selected="true"]::after {
+  background: var(--teq-chrome-line);
+  box-shadow: 0 0 10px rgba(255, 116, 190, 0.55);
 }
 
 .teq-shell .settings-header-right {
-  padding: 0 8px 0 0;
+  padding: 0 2px 6px 0;
 }
 
-/* Settings rows as crisp stacked glass items */
+/* Crisp Architectural Setting Rows */
 .teq-shell .setting-row {
-  padding: 14px 18px;
-  margin-bottom: 8px;
-  border-radius: 12px;
-  border: 1px solid var(--teq-glass-border);
-  background: var(--teq-glass-bg);
+  padding: 13px 18px;
+  margin-bottom: 7px;
+  border-radius: var(--teq-radius);
+  border: 1px solid var(--teq-rim);
+  background: var(--teq-surface);
   backdrop-filter: blur(12px);
-  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+  transition: border-color 140ms var(--ease), background 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 
 .teq-shell .setting-row:hover {
-  border-color: var(--teq-glass-border-hi);
-  background: var(--teq-glass-hi);
+  border-color: var(--teq-rim-hi);
+  background: var(--teq-surface-hi);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
 /* Runtimes & PC Setup cards */
 .teq-shell .runtimes-header-bar {
-  border-radius: var(--teq-card-radius);
-  background: var(--teq-glass-bg);
-  border: 1px solid var(--teq-glass-border);
-  margin-bottom: 12px;
+  border-radius: var(--teq-radius);
+  background: var(--teq-surface);
+  border: 1px solid var(--teq-rim);
+  margin-bottom: 10px;
 }
 
 .teq-shell .runtime-row {
-  padding: 16px 20px;
-  margin-bottom: 10px;
-  border-radius: var(--teq-card-radius);
-  border: 1px solid var(--teq-glass-border);
-  background: var(--teq-glass-bg);
+  padding: 15px 18px;
+  margin-bottom: 8px;
+  border-radius: var(--teq-radius);
+  border: 1px solid var(--teq-rim);
+  background: var(--teq-surface);
   backdrop-filter: blur(12px);
-  transition: border-color 140ms var(--ease), background 140ms var(--ease);
+  transition: border-color 140ms var(--ease), background 140ms var(--ease), box-shadow 140ms var(--ease);
 }
 
 .teq-shell .runtime-row:hover {
-  border-color: var(--teq-glass-border-hi);
-  background: var(--teq-glass-hi);
+  border-color: var(--teq-rim-hi);
+  background: var(--teq-surface-hi);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 
-/* Migrate from VODKA glassmorphism card */
+/* Migrate from VODKA card */
 .vodka-migrate-card {
   padding: 18px 20px;
-  border-radius: var(--teq-card-radius);
-  border: 1px solid var(--teq-glass-border);
-  background: var(--teq-glass-bg);
+  border-radius: var(--teq-radius);
+  border: 1px solid var(--teq-rim);
+  background: var(--teq-surface);
   backdrop-filter: blur(14px);
   display: flex;
   flex-direction: column;
@@ -847,22 +1161,21 @@
   align-items: flex-start;
   gap: 11px;
   padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--teq-glass-border);
-  background: color-mix(in srgb, var(--bg-elevated) 62%, transparent);
+  border-radius: 6px;
+  border: 1px solid var(--teq-rim);
+  background: color-mix(in srgb, var(--bg-elevated) 68%, transparent);
   cursor: pointer;
-  transition: border-color 140ms var(--ease), background 140ms var(--ease), transform 140ms var(--ease);
+  transition: border-color 140ms var(--ease), background 140ms var(--ease);
 }
 
 .vodka-opt-tile:hover:not(.is-disabled) {
-  border-color: var(--teq-glass-border-hi);
-  background: var(--teq-glass-hi);
-  transform: translateY(-1px);
+  border-color: var(--teq-rim-hi);
+  background: var(--teq-surface-hi);
 }
 
 .vodka-opt-tile.is-checked {
-  border-color: var(--teq-glass-border-hi);
-  background: color-mix(in srgb, var(--accent) 12%, var(--teq-glass-bg));
+  border-color: var(--teq-rim-hi);
+  background: color-mix(in srgb, var(--accent) 12%, var(--teq-surface));
 }
 
 .vodka-opt-tile.is-disabled {
@@ -871,8 +1184,8 @@
 }
 
 .vodka-opt-tile input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   margin-top: 2px;
   flex: none;
   accent-color: var(--accent);
@@ -912,8 +1225,8 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 12px;
-  border-radius: 999px;
+  padding: 5px 10px;
+  border-radius: var(--teq-radius-sm);
   font-size: 11.5px;
   color: var(--fg-muted);
   background: color-mix(in srgb, var(--ok) 10%, transparent);
@@ -925,7 +1238,7 @@
   flex-direction: column;
   gap: 4px;
   padding: 12px 14px;
-  border-radius: 10px;
+  border-radius: 6px;
   font-size: 12.5px;
   line-height: 1.4;
 }
@@ -956,9 +1269,9 @@
 
 /* Console terminal card */
 .teq-shell .console-surface {
-  border-radius: var(--teq-card-radius);
-  border: 1px solid var(--teq-glass-border);
-  box-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.28);
+  border-radius: var(--teq-radius);
+  border: 1px solid var(--teq-rim);
+  box-shadow: inset 0 2px 12px rgba(0, 0, 0, 0.34);
 }
 
 /* Responsive adjustments */
@@ -967,18 +1280,16 @@
     display: none;
   }
 
-  .brand-pill {
-    display: none;
-  }
-
   .top-tab {
     padding: 0 11px;
+    letter-spacing: 0.08em;
   }
 
   .teq-hero-content {
     flex-direction: column;
     align-items: stretch;
-    padding: 20px 22px;
+    min-height: 210px;
+    padding: 22px 24px;
   }
 
   .teq-hero-actions {
@@ -1000,15 +1311,29 @@
   .top-tab .nav-label {
     display: none;
   }
+
+  .teq-shell .facts-bar {
+    flex-direction: column;
+  }
+
+  .teq-shell .fact-item {
+    border-right: 0;
+    border-bottom: 1px solid var(--teq-rim);
+  }
+
+  .teq-shell .fact-item:last-child {
+    border-bottom: 0;
+  }
 }
 
-/* About (Settings > Game): discreet attribution, moved from the top bar */
+/* About (Settings > Game): discreet attribution */
 .about-section .about-line {
   margin: 0 0 4px;
   font-size: 12px;
   font-weight: 600;
   color: var(--fg);
 }
+
 .about-section .about-credit {
   margin: 0;
   font-size: 11px;
