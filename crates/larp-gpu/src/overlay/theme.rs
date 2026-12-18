@@ -10,6 +10,27 @@
 
 use std::sync::OnceLock;
 
+/// Shared geometry tokens (logical px, multiplied by each overlay's scale)
+/// used by both the F9 performance panel and the F10 settings menu so the two
+/// read as one family. Radii mirror the launcher's `--teq-radius` (14px) and
+/// `--teq-radius-sm` (8px).
+pub(crate) mod metrics {
+    /// Outer floating shell corner radius.
+    pub(crate) const RADIUS_SHELL: f32 = 14.0;
+    /// Large bento card radius (hero card, settings / inspector cards).
+    pub(crate) const RADIUS_CARD: f32 = 12.0;
+    /// Small tile / row / nested well radius.
+    pub(crate) const RADIUS_TILE: f32 = 8.0;
+    /// Tight inner radius (graph well, value pills, keycaps).
+    pub(crate) const RADIUS_INNER: f32 = 6.0;
+    /// Inner padding between the shell edge and its content.
+    pub(crate) const PAD: f32 = 12.0;
+    /// Standard gap between stacked cards and tiles.
+    pub(crate) const GAP: f32 = 8.0;
+    /// Height of the slim single-colour usage meters (GPU, VRAM).
+    pub(crate) const METER_H: f32 = 5.0;
+}
+
 /// Base 13-token palette shared by every in-game overlay (F9 performance HUD,
 /// F10 Tequila settings menu, pipeline progress bar, and advisor alerts).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +328,11 @@ pub(crate) struct GlassTheme {
     pub(crate) keycap_border: [u8; 4],
     pub(crate) shadow_rgb: [u8; 3],
     pub(crate) shadow_alpha: f32,
+
+    // Live readouts: one calm blue for FPS, frame time and usage meters
+    // (never recoloured by value).
+    pub(crate) metric: [u8; 3],
+    pub(crate) meter_track: [u8; 4],
 }
 
 impl GlassTheme {
@@ -324,11 +350,11 @@ impl GlassTheme {
             return Self {
                 palette: p,
                 is_light: false,
-                shell_top: [0x07, 0x14, 0x2f, 236],
-                shell_bottom: [0x05, 0x0d, 0x21, 242],
-                header_top: [0x06, 0x0f, 0x24, 246],
-                header_bottom: [0x0b, 0x1c, 0x42, 236],
-                footer_bg: [0x05, 0x0d, 0x20, 232],
+                shell_top: [0x07, 0x12, 0x2b, 214],
+                shell_bottom: [0x05, 0x0c, 0x1f, 222],
+                header_top: [0x06, 0x0f, 0x24, 120],
+                header_bottom: [0x0b, 0x1c, 0x42, 96],
+                footer_bg: [0x05, 0x0d, 0x20, 110],
                 card_top: [0x0d, 0x21, 0x4d, 178],
                 card_bottom: [0x08, 0x16, 0x35, 196],
                 card_nested: [0x11, 0x2a, 0x5c, 184],
@@ -371,6 +397,8 @@ impl GlassTheme {
                 keycap_border: [0xb4, 0xd6, 0xff, 64],
                 shadow_rgb: [0x02, 0x05, 0x12],
                 shadow_alpha: 0.62,
+                metric: sky,
+                meter_track: [0x14, 0x2c, 0x5a, 200],
             };
         }
 
@@ -381,11 +409,11 @@ impl GlassTheme {
             return Self {
                 palette: p,
                 is_light: true,
-                shell_top: rgba(p.bg_elevated, 242),
-                shell_bottom: rgba(p.bg, 246),
-                header_top: rgba(p.bg_elevated, 248),
-                header_bottom: rgba(p.surface, 238),
-                footer_bg: rgba(p.surface, 232),
+                shell_top: rgba(p.bg_elevated, 232),
+                shell_bottom: rgba(p.bg, 238),
+                header_top: rgba(p.bg_elevated, 150),
+                header_bottom: rgba(p.surface, 130),
+                footer_bg: rgba(p.surface, 140),
                 card_top: rgba(p.bg_elevated, 218),
                 card_bottom: rgba(p.surface, 200),
                 card_nested: rgba(p.surface, 225),
@@ -428,6 +456,8 @@ impl GlassTheme {
                 keycap_border: rgba(p.border_strong, 140),
                 shadow_rgb: [0x14, 0x14, 0x14],
                 shadow_alpha: 0.34,
+                metric: [0x25, 0x63, 0xeb],
+                meter_track: rgba(p.border, 240),
             };
         }
 
@@ -437,11 +467,11 @@ impl GlassTheme {
         Self {
             palette: p,
             is_light: false,
-            shell_top: rgba(p.bg_elevated, 238),
-            shell_bottom: rgba(p.bg, 244),
-            header_top: rgba(p.bg, 246),
-            header_bottom: rgba(p.bg_elevated, 236),
-            footer_bg: rgba(p.bg, 236),
+            shell_top: rgba(p.bg_elevated, 216),
+            shell_bottom: rgba(p.bg, 224),
+            header_top: rgba(p.bg, 120),
+            header_bottom: rgba(p.bg_elevated, 96),
+            footer_bg: rgba(p.bg, 110),
             card_top: rgba(p.bg_elevated, 198),
             card_bottom: rgba(p.bg, 214),
             card_nested: rgba(p.surface, 196),
@@ -484,6 +514,8 @@ impl GlassTheme {
             keycap_border: rgba(p.border_strong, 120),
             shadow_rgb: [0x00, 0x00, 0x00],
             shadow_alpha: 0.60,
+            metric: [0x60, 0xa5, 0xfa],
+            meter_track: rgba(p.surface_hover, 210),
         }
     }
 }

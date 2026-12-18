@@ -17,7 +17,7 @@
 use std::sync::OnceLock;
 
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
-use super::theme::{GlassTheme, blend, glass_theme, rgba};
+use super::theme::{GlassTheme, blend, glass_theme, metrics, rgba};
 use super::{Band, Panel, Tone};
 
 /// Embedded high-DPI chrome Tequila script logo (`320×156` premultiplied RGBA,
@@ -902,7 +902,7 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
     let s = layout.scale;
 
     // 1. Soft multi-layer ambient drop shadow behind the floating glass shell.
-    let shell_r = 20.0 * s;
+    let shell_r = metrics::RADIUS_SHELL * s;
     canvas.drop_shadow_rounded_rect(
         layout.shell,
         shell_r,
@@ -1157,18 +1157,11 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     let hero_h = 34.0 * s;
     let hero_font = 14.0 * s;
     let sub_font = 12.5 * s;
-    let (dot_color, primary_txt, secondary_txt) = match (model.telemetry.fps, model.telemetry.frame_ms) {
-        (Some(fps), Some(ms)) => {
-            let c = if fps >= 55.0 {
-                p.ok
-            } else if fps >= 35.0 {
-                theme.accent_warm
-            } else {
-                p.danger
-            };
-            (c, format!("{fps:.1} FPS"), format!("{ms:.1} ms"))
-        }
-        _ => (p.ok, "LIVE".to_owned(), "F10 MENU".to_owned()),
+    // FPS is always drawn in the single metric blue, whatever its value.
+    let dot_color = theme.metric;
+    let (primary_txt, secondary_txt, primary_rgb) = match (model.telemetry.fps, model.telemetry.frame_ms) {
+        (Some(fps), Some(ms)) => (format!("{fps:.1} FPS"), format!("{ms:.1} ms"), theme.metric),
+        _ => ("LIVE".to_owned(), "F10 MENU".to_owned(), p.fg),
     };
     let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, hero_font, &primary_txt);
     let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &secondary_txt);
@@ -1196,7 +1189,7 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
         hero_rect.center_y() - ph * 0.5,
         FontStyle::Numeric,
         hero_font,
-        rgba(p.fg, 255),
+        rgba(primary_rgb, 255),
         TextAlign::Left,
         &primary_txt,
     );
@@ -1253,13 +1246,7 @@ fn paint_telemetry_ribbon(
             "VRAM",
         );
         cx += lw + 7.0 * s;
-        let val_rgb = if ratio >= 0.94 {
-            p.danger
-        } else if ratio >= 0.82 {
-            theme.accent_warm
-        } else {
-            p.fg
-        };
+        let val_rgb = p.fg;
         canvas.draw_text(
             cx,
             rect.center_y() - vh * 0.5,
@@ -1270,19 +1257,14 @@ fn paint_telemetry_ribbon(
             &val_txt,
         );
         cx += vw + 10.0 * s;
-        let (bar_start, bar_end) = if ratio >= 0.92 {
-            (theme.accent_warm, p.danger)
-        } else if ratio >= 0.78 {
-            (theme.accent_primary, theme.accent_warm)
-        } else {
-            (p.ok, theme.accent_cool)
-        };
+        // Single-colour VRAM meter (no value thresholds).
+        let meter_h = metrics::METER_H * s;
         canvas.draw_progress_bar(
-            Rect::new(cx, rect.center_y() - 3.0 * s, bar_w, 6.0 * s),
+            Rect::new(cx, rect.center_y() - meter_h * 0.5, bar_w, meter_h),
             ratio,
-            bar_start,
-            bar_end,
-            theme.slider_track,
+            theme.metric,
+            theme.metric,
+            theme.meter_track,
         );
         x += pill_w + gap;
     }
@@ -1337,13 +1319,7 @@ fn paint_telemetry_ribbon(
     // Right-aligned GPU Busy chip (if room remains cleanly).
     if let Some(busy) = model.telemetry.gpu_busy {
         let txt = format!("GPU {busy:.0}%");
-        let dot = if busy >= 90.0 {
-            theme.accent_primary
-        } else if busy >= 70.0 {
-            theme.accent_warm
-        } else {
-            p.ok
-        };
+        let dot = theme.metric;
         let (tw, _) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, &txt);
         let chip_w = tw + 34.0 * s;
         let rx = rib.right() - chip_w;
@@ -1414,7 +1390,7 @@ fn paint_settings_card(
     let s = layout.scale;
     let p = &theme.palette;
     let card = layout.left_card;
-    let card_r = 16.0 * s;
+    let card_r = metrics::RADIUS_CARD * s;
     draw_glass_card(canvas, card, card_r, theme);
 
     // Card header bar.
@@ -1500,7 +1476,7 @@ fn paint_settings_card(
     let mut slider_iter = layout.sliders.iter();
 
     for (i, (row, &rect)) in model.rows.iter().zip(&layout.row_rects).enumerate() {
-        let row_r = 9.0 * s;
+        let row_r = metrics::RADIUS_TILE * s;
         if row.selected {
             canvas.fill_rounded_rect_grad_h(
                 rect,
@@ -1593,10 +1569,10 @@ fn paint_settings_card(
                         84.0 * s,
                         23.0 * s,
                     );
-                    canvas.fill_rounded_rect(val_pill, 7.0 * s, theme.pill_rail_bg);
+                    canvas.fill_rounded_rect(val_pill, metrics::RADIUS_INNER * s, theme.pill_rail_bg);
                     canvas.stroke_rounded_rect(
                         val_pill,
-                        7.0 * s,
+                        metrics::RADIUS_INNER * s,
                         1.0,
                         if row.selected { theme.border_focus } else { theme.border_card },
                     );
@@ -1716,8 +1692,9 @@ fn paint_settings_card(
                 let (vw, vh) = Canvas::measure_text(FontStyle::UiSemi, 12.5 * s, value);
                 let pill_w = (vw + 34.0 * s).min(max_w);
                 let pill = Rect::new(ctrl_x1 - pill_w, rect.center_y() - pill_h * 0.5, pill_w, pill_h);
-                canvas.fill_rounded_rect(pill, 7.0 * s, rgba(p.warn, if theme.is_light { 24 } else { 32 }));
-                canvas.stroke_rounded_rect(pill, 7.0 * s, 1.0, rgba(p.warn, 130));
+                let pill_r = metrics::RADIUS_INNER * s;
+                canvas.fill_rounded_rect(pill, pill_r, rgba(p.warn, if theme.is_light { 24 } else { 32 }));
+                canvas.stroke_rounded_rect(pill, pill_r, 1.0, rgba(p.warn, 130));
                 canvas.fill_circle(pill.x + 11.0 * s, pill.center_y(), 2.8 * s, rgba(p.warn, 255));
                 canvas.draw_text_ellipsis(
                     pill.x + 19.0 * s,
@@ -1738,8 +1715,8 @@ fn paint_settings_card(
                 let pill = Rect::new(ctrl_x1 - pill_w, rect.center_y() - pill_h * 0.5, pill_w, pill_h);
                 let pill_bg = if row.selected { theme.card_nested } else { theme.pill_rail_bg };
                 let pill_border = if row.selected { theme.border_focus } else { theme.border_card };
-                canvas.fill_rounded_rect(pill, 7.0 * s, pill_bg);
-                canvas.stroke_rounded_rect(pill, 7.0 * s, 1.0, pill_border);
+                canvas.fill_rounded_rect(pill, metrics::RADIUS_INNER * s, pill_bg);
+                canvas.stroke_rounded_rect(pill, metrics::RADIUS_INNER * s, 1.0, pill_border);
                 let val_rgb = if row.selected {
                     if theme.is_light { p.fg } else { blend(p.fg, theme.accent_primary, 0.20) }
                 } else {
@@ -1857,7 +1834,7 @@ fn paint_inspector_card(
     let s = layout.scale;
     let p = &theme.palette;
     let card = layout.right_inspector;
-    draw_glass_card(canvas, card, 16.0 * s, theme);
+    draw_glass_card(canvas, card, metrics::RADIUS_CARD * s, theme);
 
     let pad_x = 18.0 * s;
     let content_w = card.w - 2.0 * pad_x;
@@ -2020,7 +1997,7 @@ fn paint_advisor_card(
     let s = layout.scale;
     let p = &theme.palette;
     let card = layout.right_advisor;
-    draw_glass_card(canvas, card, 16.0 * s, theme);
+    draw_glass_card(canvas, card, metrics::RADIUS_CARD * s, theme);
 
     let pad_x = 18.0 * s;
     let content_w = card.w - 2.0 * pad_x;
@@ -2111,11 +2088,11 @@ fn paint_advisor_card(
                 &pct,
             );
             canvas.draw_progress_bar(
-                Rect::new(card.x + pad_x, bar_y, content_w, 5.0 * s),
+                Rect::new(card.x + pad_x, bar_y, content_w, metrics::METER_H * s),
                 (busy / 100.0).clamp(0.0, 1.0),
-                theme.accent_cool,
-                theme.accent_primary,
-                theme.slider_track,
+                theme.metric,
+                theme.metric,
+                theme.meter_track,
             );
         }
     }
@@ -2149,7 +2126,7 @@ fn paint_status_card(
     let s = layout.scale;
     let p = &theme.palette;
     let card = layout.right_status;
-    draw_glass_card(canvas, card, 16.0 * s, theme);
+    draw_glass_card(canvas, card, metrics::RADIUS_CARD * s, theme);
 
     let pad_x = 18.0 * s;
     let content_w = card.w - 2.0 * pad_x;
@@ -2235,8 +2212,8 @@ fn draw_mini_tile(
     theme: &GlassTheme,
 ) {
     let p = &theme.palette;
-    canvas.fill_rounded_rect(rect, 9.0 * s, theme.pill_rail_bg);
-    canvas.stroke_rounded_rect(rect, 9.0 * s, 1.0, theme.border_card);
+    canvas.fill_rounded_rect(rect, metrics::RADIUS_TILE * s, theme.pill_rail_bg);
+    canvas.stroke_rounded_rect(rect, metrics::RADIUS_TILE * s, 1.0, theme.border_card);
     canvas.draw_text(
         rect.x + 11.0 * s,
         rect.y + 5.0 * s,
@@ -2304,8 +2281,8 @@ fn paint_footer(
             break;
         }
         let cap = Rect::new(x, cy - cap_h * 0.5, cap_w, cap_h);
-        canvas.fill_rounded_rect(cap, 6.0 * s, theme.keycap_bg);
-        canvas.stroke_rounded_rect(cap, 6.0 * s, 1.0, theme.keycap_border);
+        canvas.fill_rounded_rect(cap, metrics::RADIUS_INNER * s, theme.keycap_bg);
+        canvas.stroke_rounded_rect(cap, metrics::RADIUS_INNER * s, 1.0, theme.keycap_border);
         canvas.draw_text(
             cap.x + cap.w * 0.5,
             cap.center_y() - kh * 0.5,

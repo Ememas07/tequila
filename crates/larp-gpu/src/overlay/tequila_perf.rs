@@ -3,8 +3,10 @@
 //! Renders a modern, low-footprint corner telemetry overlay matching the
 //! Tequila F10 Glassmorphism Bento aesthetic (deep translucent midnight glass,
 //! Chrome-Pink-Cobalt-Amber top Horizon Beam, specular glass borders, embedded
-//! Chrome Tequila script logo, antialiased frame-time curve, segmented VRAM
-//! pool breakdown, and full bug-clip / benchmark diagnostic metadata).
+//! Chrome Tequila script logo, antialiased frame-time curve, single-colour
+//! VRAM bar with its pool breakdown, and full bug-clip / benchmark diagnostic
+//! metadata). The simple panel shows only the essentials: FPS, frame time,
+//! the frame-time graph, GPU load, VRAM and the 1% low.
 //!
 //! ## Zero-Impact Performance Architecture
 //! - Always rasterized off-present on the `larp-perf-overlay` background worker
@@ -24,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::advisor::Diagnosis;
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
-use super::theme::{GlassTheme, blend, rgba};
+use super::theme::{GlassTheme, blend, metrics, rgba};
 use crate::framewarp::{OverlayStats as FrameWarpStats, WarpState};
 use crate::hostmem::Pool;
 
@@ -54,7 +56,7 @@ fn tequila_logo_pixels() -> &'static [[u8; 4]] {
 }
 
 /// Logical widths (before outer drop-shadow padding and DPI/panel scaling).
-pub(crate) const SIMPLE_W: f32 = 384.0;
+pub(crate) const SIMPLE_W: f32 = 360.0;
 pub(crate) const FULL_W: f32 = 416.0;
 /// Soft drop-shadow margin around the floating glass shell (logical px).
 const SHADOW_PAD: f32 = 10.0;
@@ -760,8 +762,10 @@ fn estimate_logical_height(
     limiter_two_line: bool,
 ) -> f32 {
     if snap.mode == HudMode::Simple {
-        // Header(34) + gap(8) + Hero+Graph(96) + gap(6) + Lows(34) + gap(6) + Footer(28) + bot(10)
-        return 222.0;
+        // Header(32) + gap(8) + Hero+Graph(88) + gap(8) + Tiles(42)
+        // + [gap(8) + memory alert(26)] + bottom pad(12)
+        let alert = if simple_shows_alert(snap) { 8.0 + 26.0 } else { 0.0 };
+        return 32.0 + 8.0 + 88.0 + 8.0 + 42.0 + alert + 12.0;
     }
 
     let _ = theme;
@@ -786,6 +790,12 @@ fn estimate_logical_height(
     }
 
     h + 10.0
+}
+
+/// The simple panel keeps only the essentials; its limiter line appears only
+/// for a memory problem (the full panel always shows the advisor banner).
+fn simple_shows_alert(snap: &PerfSnapshot) -> bool {
+    snap.limiter.as_ref().is_some_and(|l| l.is_memory)
 }
 
 fn limiter_needs_two_lines(limiter: Option<&LimiterInfo>, inner_w: f32) -> bool {
@@ -842,29 +852,32 @@ impl HudLayout {
         let canvas_h = ((sh + 2.0 * pad).round() as u32).min(out_h);
 
         let shell = Rect::new(pad, pad, sw, sh);
-        let pad_x = s(12.0);
+        let pad_x = s(metrics::PAD);
         let inner_x = shell.x + pad_x;
         let inner_w = shell.w - 2.0 * pad_x;
 
         if snap.mode == HudMode::Simple {
-            let header = Rect::new(shell.x, shell.y, shell.w, s(34.0));
-            let hero_card = Rect::new(inner_x, header.bottom() + s(8.0), inner_w, s(96.0));
+            let gap = s(metrics::GAP);
+            let header = Rect::new(shell.x, shell.y, shell.w, s(32.0));
+            let hero_card = Rect::new(inner_x, header.bottom() + gap, inner_w, s(88.0));
             let plot_rect = Rect::new(
-                hero_card.x + s(9.0),
+                hero_card.x + s(10.0),
                 hero_card.y + s(46.0),
-                hero_card.w - s(18.0),
-                s(41.0),
+                hero_card.w - s(20.0),
+                s(32.0),
             );
-            let lows_y = hero_card.bottom() + s(6.0);
-            let lows_h = s(34.0);
-            let gap = s(6.0);
+            // Essentials row: GPU load, VRAM, 1% low.
+            let tiles_y = hero_card.bottom() + gap;
+            let tiles_h = s(42.0);
             let tile_w = (inner_w - 2.0 * gap) / 3.0;
             let low_tiles = [
-                Rect::new(inner_x, lows_y, tile_w, lows_h),
-                Rect::new(inner_x + tile_w + gap, lows_y, tile_w, lows_h),
-                Rect::new(inner_x + 2.0 * (tile_w + gap), lows_y, tile_w, lows_h),
+                Rect::new(inner_x, tiles_y, tile_w, tiles_h),
+                Rect::new(inner_x + tile_w + gap, tiles_y, tile_w, tiles_h),
+                Rect::new(inner_x + 2.0 * (tile_w + gap), tiles_y, tile_w, tiles_h),
             ];
-            let simple_footer = Rect::new(inner_x, lows_y + lows_h + s(6.0), inner_w, s(28.0));
+            // Collapsed (zero height) unless a memory problem must be shown.
+            let footer_h = if simple_shows_alert(snap) { s(26.0) } else { 0.0 };
+            let simple_footer = Rect::new(inner_x, tiles_y + tiles_h + gap, inner_w, footer_h);
 
             return Some(Self {
                 mode: HudMode::Simple,
@@ -1057,7 +1070,7 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
     let s = layout.scale;
     let p = &theme.palette;
     let shell = layout.shell;
-    let shell_r = 14.0 * s;
+    let shell_r = metrics::RADIUS_SHELL * s;
 
     // 1. Soft analytical drop shadow.
     canvas.drop_shadow_rounded_rect(
@@ -1128,7 +1141,7 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
     );
 
     // 6. Embedded Chrome Tequila script logo + F9 pill (cached once in backdrop!).
-    let logo_h = (if layout.mode == HudMode::Simple { 22.0 } else { 24.0 }) * s;
+    let logo_h = (if layout.mode == HudMode::Simple { 20.0 } else { 22.0 }) * s;
     let logo_w = logo_h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
     let head_cy = layout.header.center_y() + 0.5 * s;
     let logo_rect = Rect::new(shell.x + 11.0 * s, head_cy - logo_h * 0.5, logo_w, logo_h);
@@ -1237,8 +1250,10 @@ fn paint_hud(snap: &PerfSnapshot, layout: &HudLayout, theme: &GlassTheme) -> Can
     match layout.mode {
         HudMode::Simple => {
             paint_hero_card(&mut canvas, snap, layout, theme, false);
-            paint_low_tiles(&mut canvas, snap, layout, theme, false);
-            paint_simple_footer(&mut canvas, snap, layout, theme);
+            paint_simple_tiles(&mut canvas, snap, layout, theme);
+            if layout.simple_footer.h > 0.0 {
+                paint_simple_footer(&mut canvas, snap, layout, theme);
+            }
         }
         HudMode::Full => {
             paint_config_chips(&mut canvas, layout, theme);
@@ -1261,6 +1276,12 @@ fn paint_hud(snap: &PerfSnapshot, layout: &HudLayout, theme: &GlassTheme) -> Can
 fn draw_bento_card(canvas: &mut Canvas, rect: Rect, radius: f32, theme: &GlassTheme) {
     canvas.fill_rounded_rect_grad_v(rect, radius, theme.card_top, theme.card_bottom);
     canvas.stroke_glass_rect(rect, radius, 1.0, theme.border_card, theme.top_sheen);
+}
+
+/// Slim single-colour usage meter (GPU load, VRAM): one blue fill on a
+/// recessed track, never recoloured by value.
+fn draw_metric_meter(canvas: &mut Canvas, rect: Rect, fraction: f32, theme: &GlassTheme) {
+    canvas.draw_progress_bar(rect, fraction, theme.metric, theme.metric, theme.meter_track);
 }
 
 fn paint_header_right(
@@ -1394,9 +1415,9 @@ fn paint_hero_card(
     let s = layout.scale;
     let p = &theme.palette;
     let card = layout.hero_card;
-    draw_bento_card(canvas, card, 10.5 * s, theme);
+    draw_bento_card(canvas, card, metrics::RADIUS_CARD * s, theme);
 
-    let pad_x = (if is_full { 11.0 } else { 10.0 }) * s;
+    let pad_x = 12.0 * s;
     let top_h = 44.0 * s;
     let top_cy = card.y + top_h * 0.5 + 1.0 * s;
 
@@ -1406,30 +1427,24 @@ fn paint_hero_card(
         .frame_ms
         .filter(|v| v.is_finite() && *v > 0.0)
         .map_or_else(|| "--.- ms".to_owned(), |ms| format!("{} ms", fmt_ms(ms)));
-    let ms_font = (if is_full { 15.5 } else { 14.5 }) * s;
+    let ms_font = 15.0 * s;
     let (ms_w, ms_h) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_text);
-    let ms_y = card.y + 8.0 * s;
+    let ms_y = card.y + 9.0 * s;
     canvas.draw_text(
         right_x,
         ms_y,
         FontStyle::Numeric,
         ms_font,
-        rgba(theme.accent_cool, 255),
+        rgba(p.fg, 255),
         TextAlign::Right,
         &ms_text,
     );
 
-    let (sub_txt, sub_rgb) = if let Some(jit) = snap.jitter_ms {
-        let c = if jit >= 4.0 {
-            p.danger
-        } else if jit >= 2.0 {
-            p.warn
-        } else {
-            p.fg_muted
-        };
-        (format!("±{jit:.1} ms"), c)
-    } else {
-        (format!("v{} · {}", snap.build_version, snap.console_profile), p.fg_subtle)
+    // Caption under the frame time: jitter in the full panel, a plain label
+    // in the simple one (no value-based colouring either way).
+    let (sub_txt, sub_rgb) = match snap.jitter_ms {
+        Some(jit) if is_full => (format!("±{jit:.1} ms jitter"), p.fg_muted),
+        _ => ("FRAME TIME".to_owned(), p.fg_subtle),
     };
     let sub_font = 9.5 * s;
     let (sub_w, _) = Canvas::measure_text(FontStyle::Numeric, sub_font, &sub_txt);
@@ -1445,18 +1460,10 @@ fn paint_hero_card(
     let right_block_left = right_x - ms_w.max(sub_w) - 10.0 * s;
 
     // Left side: Big bold Hero FPS + "FPS" unit + optional FG output pill.
-    let fps_font = (if is_full { 30.0 } else { 27.5 }) * s;
+    let fps_font = (if is_full { 30.0 } else { 28.0 }) * s;
+    // FPS is always drawn in the single metric blue, whatever its value.
     let (fps_txt, fps_rgb) = match snap.fps.filter(|v| v.is_finite() && *v > 0.0) {
-        Some(fps) => {
-            let rgb = if fps < 25.0 {
-                p.danger
-            } else if fps < 40.0 {
-                p.warn
-            } else {
-                p.fg
-            };
-            (fmt_fps(fps), rgb)
-        }
+        Some(fps) => (fmt_fps(fps), theme.metric),
         None => ("---".to_owned(), p.fg_muted),
     };
     let (fw, fh) = Canvas::measure_text(FontStyle::Numeric, fps_font, &fps_txt);
@@ -1500,14 +1507,18 @@ fn paint_hero_card(
         let pill_h = 20.0 * s;
         if pill_w <= avail {
             let pill = Rect::new(pill_x, top_cy - pill_h * 0.5, pill_w, pill_h);
-            canvas.fill_rounded_rect(pill, pill_h * 0.5, rgba(p.ok, if theme.is_light { 28 } else { 38 }));
-            canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.0, rgba(p.ok, 140));
+            canvas.fill_rounded_rect(
+                pill,
+                pill_h * 0.5,
+                rgba(theme.metric, if theme.is_light { 28 } else { 36 }),
+            );
+            canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.0, rgba(theme.metric, 120));
             canvas.draw_text(
                 pill.x + pill.w * 0.5,
                 pill.center_y() - gth * 0.5,
                 FontStyle::Numeric,
                 fg_font,
-                rgba(if theme.is_light { p.fg } else { blend(p.fg, p.ok, 0.35) }, 255),
+                rgba(if theme.is_light { p.fg } else { blend(p.fg, theme.metric, 0.30) }, 255),
                 TextAlign::Center,
                 &fg_label,
             );
@@ -1516,14 +1527,15 @@ fn paint_hero_card(
 
     // Antialiased Frame-Time Graph well.
     let plot = layout.plot_rect;
-    let plot_r = 6.5 * s;
+    let plot_r = metrics::RADIUS_INNER * s;
     canvas.fill_rounded_rect(plot, plot_r, theme.pill_rail_bg);
 
+    // Monochrome frame-time curve: steady frames in the metric blue, hitches
+    // simply brighten towards white (no red / orange coding).
     let (top_ms, median_ms) = graph_scale_and_median(&snap.frame_times_ms);
-    let guides = [
-        (16.667, rgba(p.ok, if theme.is_light { 115 } else { 78 })),
-        (33.333, rgba(p.warn, if theme.is_light { 120 } else { 86 })),
-    ];
+    let guide = rgba(p.fg_subtle, if theme.is_light { 110 } else { 70 });
+    let guides = [(16.667, guide), (33.333, guide)];
+    let hitch = blend(theme.metric, p.fg, 0.55);
     canvas.draw_frametime_graph(
         plot,
         plot_r,
@@ -1532,11 +1544,11 @@ fn paint_hero_card(
         top_ms,
         median_ms,
         &guides,
-        (1.65 * s).max(1.2),
-        p.ok,
-        theme.accent_cool,
-        p.warn,
-        p.danger,
+        (1.6 * s).max(1.2),
+        theme.metric,
+        theme.metric,
+        hitch,
+        p.fg,
     );
     canvas.stroke_rounded_rect(plot, plot_r, 1.0, theme.border_card);
 
@@ -1565,7 +1577,7 @@ fn paint_hero_card(
         let (_, lh) = Canvas::measure_text(FontStyle::Numeric, g_font, "33.3");
         let ty = y33 - lh - 2.0 * s;
         if ty >= min_free_y {
-            draw_plot_tag(canvas, plot.x + 6.0 * s, ty, "33.3", p.warn, 210);
+            draw_plot_tag(canvas, plot.x + 6.0 * s, ty, "33.3", p.fg_subtle, 215);
             min_free_y = ty + lh + 2.0 * s;
         }
     }
@@ -1575,7 +1587,7 @@ fn paint_hero_card(
         let (_, lh) = Canvas::measure_text(FontStyle::Numeric, g_font, "16.7");
         let ty = y16 - lh - 2.0 * s;
         if ty >= min_free_y && ty + lh < plot.bottom() - 2.0 * s {
-            draw_plot_tag(canvas, plot.x + 6.0 * s, ty, "16.7", p.ok, 215);
+            draw_plot_tag(canvas, plot.x + 6.0 * s, ty, "16.7", p.fg_subtle, 215);
         }
     }
 }
@@ -1625,7 +1637,7 @@ fn paint_low_tiles(
 
     for (idx, (label, ms_opt, ms_primary)) in items.into_iter().enumerate() {
         let rect = layout.low_tiles[idx];
-        let r = 7.0 * s;
+        let r = metrics::RADIUS_TILE * s;
         if is_full {
             canvas.fill_rounded_rect(rect, r, theme.pill_rail_bg);
             canvas.stroke_rounded_rect(rect, r, 1.0, theme.border_card);
@@ -1650,15 +1662,7 @@ fn paint_low_tiles(
         let (primary_txt, sec_txt, val_rgb) = match ms_opt.filter(|v| v.is_finite() && *v > 0.0) {
             Some(ms) => {
                 let fps = 1000.0 / ms.max(0.001);
-                let rgb = if ms >= 50.0 {
-                    p.danger
-                } else if ms >= 33.5 {
-                    p.warn
-                } else if ms_primary {
-                    p.fg
-                } else {
-                    p.fg
-                };
+                let rgb = p.fg;
                 if ms_primary {
                     (format!("{} ms", fmt_ms(ms)), format!("{fps:.0} fps"), rgb)
                 } else {
@@ -1716,7 +1720,9 @@ fn paint_low_tiles(
     }
 }
 
-fn paint_simple_footer(
+/// The simple panel's essentials row: GPU load, VRAM use (both with a slim
+/// blue meter) and the 1% low.
+fn paint_simple_tiles(
     canvas: &mut Canvas,
     snap: &PerfSnapshot,
     layout: &HudLayout,
@@ -1724,87 +1730,150 @@ fn paint_simple_footer(
 ) {
     let s = layout.scale;
     let p = &theme.palette;
+    let r = metrics::RADIUS_TILE * s;
+    let pad_x = 9.0 * s;
+    let eye_font = 8.5 * s;
+    let val_font = 12.5 * s;
+    let sub_font = 9.5 * s;
+    let meter_h = (metrics::METER_H * s * 0.8).max(3.0);
+
+    let gpu = snap.gpu_busy_pct.filter(|v| v.is_finite());
+    let vram = snap.vram.as_ref();
+    let low = snap.low_1pct_ms.filter(|v| v.is_finite() && *v > 0.0);
+
+    let tiles: [(&str, String, Option<String>, Option<f32>); 3] = [
+        (
+            "GPU",
+            gpu.map_or_else(|| "---".to_owned(), |g| format!("{g:.0}%")),
+            None,
+            Some(gpu.map_or(0.0, |g| (g / 100.0).clamp(0.0, 1.0))),
+        ),
+        (
+            "VRAM",
+            vram.map_or_else(
+                || "---".to_owned(),
+                |v| format!("{:.1} / {:.0} GB", gb(v.used_bytes), gb(v.budget_bytes)),
+            ),
+            None,
+            Some(vram.map_or(0.0, |v| {
+                if v.budget_bytes > 0 {
+                    (v.used_bytes as f64 / v.budget_bytes as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                }
+            })),
+        ),
+        (
+            "1% LOW",
+            low.map_or_else(|| "---".to_owned(), |ms| format!("{:.0} fps", 1000.0 / ms.max(0.001))),
+            low.map(|ms| format!("{} ms", fmt_ms(ms))),
+            None,
+        ),
+    ];
+
+    for (idx, (label, value, sub, meter)) in tiles.into_iter().enumerate() {
+        let rect = layout.low_tiles[idx];
+        draw_bento_card(canvas, rect, r, theme);
+        let avail_w = (rect.w - 2.0 * pad_x).max(10.0);
+
+        canvas.draw_text(
+            rect.x + pad_x,
+            rect.y + 6.0 * s,
+            FontStyle::UiBold,
+            eye_font,
+            rgba(p.fg_subtle, 240),
+            TextAlign::Left,
+            label,
+        );
+
+        let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, val_font, &value);
+        let value_cy = rect.y + 23.5 * s;
+        let value_rgb = if value == "---" { p.fg_subtle } else { p.fg };
+        canvas.draw_text_ellipsis(
+            rect.x + pad_x,
+            value_cy - vh * 0.5,
+            avail_w,
+            FontStyle::Numeric,
+            val_font,
+            rgba(value_rgb, 255),
+            &value,
+        );
+
+        if let Some(sub) = sub {
+            let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &sub);
+            if vw + sw + 6.0 * s <= avail_w {
+                canvas.draw_text(
+                    rect.right() - pad_x,
+                    value_cy - sh * 0.5 + 0.5 * s,
+                    FontStyle::Numeric,
+                    sub_font,
+                    rgba(p.fg_muted, 230),
+                    TextAlign::Right,
+                    &sub,
+                );
+            }
+        }
+
+        if let Some(frac) = meter {
+            let meter_rect = Rect::new(
+                rect.x + pad_x,
+                rect.bottom() - 7.0 * s - meter_h,
+                avail_w,
+                meter_h,
+            );
+            draw_metric_meter(canvas, meter_rect, frac, theme);
+        }
+    }
+}
+
+/// The simple panel's alert line, shown only for a memory problem.
+fn paint_simple_footer(
+    canvas: &mut Canvas,
+    snap: &PerfSnapshot,
+    layout: &HudLayout,
+    theme: &GlassTheme,
+) {
+    let Some(lim) = snap.limiter.as_ref() else {
+        return;
+    };
+    let s = layout.scale;
+    let p = &theme.palette;
     let foot = layout.simple_footer;
-    let r = 8.0 * s;
-    let mem_alert = snap.limiter.as_ref().is_some_and(|l| l.is_memory);
+    let r = metrics::RADIUS_TILE * s;
+    let rgb = severity_rgb(lim.severity, theme);
 
-    let bg = if mem_alert {
-        rgba(p.danger, if theme.is_light { 26 } else { 38 })
-    } else {
-        theme.pill_rail_bg
-    };
-    let border = if mem_alert {
-        rgba(p.danger, 165)
-    } else {
-        theme.border_card
-    };
-    canvas.fill_rounded_rect(foot, r, bg);
-    canvas.stroke_rounded_rect(foot, r, 1.0, border);
+    canvas.fill_rounded_rect(foot, r, rgba(rgb, if theme.is_light { 24 } else { 34 }));
+    canvas.stroke_rounded_rect(foot, r, 1.0, rgba(rgb, 140));
 
-    // Right-aligned Limiter badge pill.
-    let (pill_txt, pill_rgb) = match &snap.limiter {
-        Some(lim) => (lim.compact_pill.as_str(), severity_rgb(lim.severity, theme)),
-        None => ("LIVE", p.ok),
-    };
-    let pill_font = 9.5 * s;
-    let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, pill_font, pill_txt);
-    let pill_w = pw + 18.0 * s;
-    let pill_h = 19.0 * s;
-    let pill = Rect::new(
-        foot.right() - 5.0 * s - pill_w,
-        foot.center_y() - pill_h * 0.5,
-        pill_w,
-        pill_h,
-    );
-    canvas.fill_rounded_rect(
-        pill,
-        pill_h * 0.5,
-        rgba(pill_rgb, if theme.is_light { 26 } else { 40 }),
-    );
-    canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.0, rgba(pill_rgb, 140));
-    canvas.fill_circle(pill.x + 7.5 * s, pill.center_y(), 2.2 * s, rgba(pill_rgb, 255));
+    // Tag pill on the left, headline beside it.
+    let pill_font = 9.0 * s;
+    let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, pill_font, &lim.compact_pill);
+    let pill_h = 18.0 * s;
+    let pill = Rect::new(foot.x + 4.0 * s, foot.center_y() - pill_h * 0.5, pw + 16.0 * s, pill_h);
+    canvas.fill_rounded_rect(pill, pill_h * 0.5, rgba(rgb, if theme.is_light { 30 } else { 48 }));
+    canvas.fill_circle(pill.x + 7.0 * s, pill.center_y(), 2.2 * s, rgba(rgb, 255));
     canvas.draw_text(
-        pill.x + 13.0 * s,
+        pill.x + 12.0 * s,
         pill.center_y() - ph * 0.5,
         FontStyle::Numeric,
         pill_font,
-        rgba(if theme.is_light { p.fg } else { blend(p.fg, pill_rgb, 0.25) }, 255),
+        rgba(if theme.is_light { p.fg } else { blend(p.fg, rgb, 0.25) }, 255),
         TextAlign::Left,
-        pill_txt,
+        &lim.compact_pill,
     );
 
-    // Left compact hardware strip: GPU · CPU · VRAM.
-    let mut summary_parts: Vec<String> = Vec::with_capacity(3);
-    if let Some(g) = snap.gpu_busy_pct.filter(|v| v.is_finite()) {
-        summary_parts.push(format!("GPU {g:.0}%"));
-    }
-    if let Some(c) = snap.cpu_game_pct.filter(|v| v.is_finite()) {
-        summary_parts.push(format!("CPU {c:.0}%"));
-    }
-    if let Some(ref v) = snap.vram {
-        summary_parts.push(format!(
-            "VRAM {:.1}/{:.0}G",
-            gb(v.used_bytes),
-            gb(v.budget_bytes)
-        ));
-    }
-    let summary = if summary_parts.is_empty() {
-        format!("Tequila v{} · {}", snap.build_version, snap.console_profile)
-    } else {
-        summary_parts.join(" · ")
-    };
-    let sum_font = 10.0 * s;
-    let (_, sh) = Canvas::measure_text(FontStyle::Numeric, sum_font, &summary);
-    let left_x = foot.x + 9.0 * s;
-    let max_w = (pill.x - 8.0 * s - left_x).max(16.0);
+    let text = lim.tip.as_deref().unwrap_or(lim.headline.as_str());
+    let font = 10.0 * s;
+    let (_, th) = Canvas::measure_text(FontStyle::Ui, font, text);
+    let left_x = pill.right() + 8.0 * s;
     canvas.draw_text_ellipsis(
         left_x,
-        foot.center_y() - sh * 0.5,
-        max_w,
-        FontStyle::Numeric,
-        sum_font,
-        rgba(p.fg, 245),
-        &summary,
+        foot.center_y() - th * 0.5,
+        (foot.right() - 8.0 * s - left_x).max(16.0),
+        FontStyle::Ui,
+        font,
+        rgba(p.fg, 240),
+        text,
     );
 }
 
@@ -1828,7 +1897,7 @@ fn paint_limiter_banner(
     let s = layout.scale;
     let p = &theme.palette;
     let card = layout.limiter_card;
-    let r = 9.0 * s;
+    let r = metrics::RADIUS_TILE * s;
 
     let (tag, headline, tip, sev) = match &snap.limiter {
         Some(l) => (
@@ -1956,7 +2025,7 @@ fn paint_hardware_grid(
 ) {
     let s = layout.scale;
     let p = &theme.palette;
-    let r = 9.5 * s;
+    let r = metrics::RADIUS_TILE * s;
     let pad_x = 10.0 * s;
     let eye_font = 9.0 * s;
     let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "GPU");
@@ -1975,16 +2044,7 @@ fn paint_hardware_grid(
         "GPU",
     );
     let (gpu_pct_txt, gpu_frac, gpu_rgb) = match snap.gpu_busy_pct.filter(|v| v.is_finite()) {
-        Some(pct) => {
-            let rgb = if pct >= 95.0 {
-                theme.accent_primary
-            } else if pct >= 80.0 {
-                theme.accent_warm
-            } else {
-                p.ok
-            };
-            (format!("{pct:.0}%"), (pct / 100.0).clamp(0.0, 1.0), rgb)
-        }
+        Some(pct) => (format!("{pct:.0}%"), (pct / 100.0).clamp(0.0, 1.0), p.fg),
         None => ("---".to_owned(), 0.0, p.fg_subtle),
     };
     let (_, gvh) = Canvas::measure_text(FontStyle::Numeric, 14.0 * s, &gpu_pct_txt);
@@ -1997,12 +2057,11 @@ fn paint_hardware_grid(
         TextAlign::Right,
         &gpu_pct_txt,
     );
-    canvas.draw_progress_bar(
+    draw_metric_meter(
+        canvas,
         Rect::new(gpu.x + pad_x, gpu.y + 25.5 * s, gpu.w - 2.0 * pad_x, 4.5 * s),
         gpu_frac,
-        theme.accent_cool,
-        gpu_rgb,
-        theme.slider_track,
+        theme,
     );
     let gpu_sub_left = if snap.gpu_clock_mhz.is_some() || snap.gpu_temp_c.is_some() {
         let mut parts = Vec::with_capacity(3);
@@ -2080,26 +2139,19 @@ fn paint_hardware_grid(
         TextAlign::Right,
         &cpu_top_txt,
     );
-    let (busiest_txt, busiest_frac, busiest_start, busiest_rgb) =
-        match snap.cpu_busiest_pct.filter(|v| v.is_finite()) {
-            Some(b) => {
-                let (st, end) = if b >= 90.0 {
-                    (p.warn, p.danger)
-                } else if b >= 80.0 {
-                    (p.ok, p.warn)
-                } else {
-                    (p.ok, theme.accent_cool)
-                };
-                (format!("{b:.0}%"), (b / 100.0).clamp(0.0, 1.0), st, end)
-            }
-            None => ("---".to_owned(), 0.0, p.ok, p.fg_subtle),
-        };
-    canvas.draw_progress_bar(
+    let (busiest_txt, busiest_frac, busiest_rgb) = match snap.cpu_busiest_pct.filter(|v| v.is_finite()) {
+        Some(b) => (
+            format!("{b:.0}%"),
+            (b / 100.0).clamp(0.0, 1.0),
+            if b >= 90.0 { p.warn } else { p.fg },
+        ),
+        None => ("---".to_owned(), 0.0, p.fg_subtle),
+    };
+    draw_metric_meter(
+        canvas,
         Rect::new(cpu.x + pad_x, cpu.y + 25.5 * s, cpu.w - 2.0 * pad_x, 4.5 * s),
         busiest_frac,
-        busiest_start,
-        busiest_rgb,
-        theme.slider_track,
+        theme,
     );
     let (_, cslh) = Canvas::measure_text(FontStyle::Ui, sub_font, "Busiest Thread");
     let (_, bth) = Canvas::measure_text(FontStyle::Numeric, 10.5 * s, &busiest_txt);
@@ -2253,7 +2305,7 @@ fn paint_vram_card(
     };
     let s = layout.scale;
     let p = &theme.palette;
-    draw_bento_card(canvas, card, 10.5 * s, theme);
+    draw_bento_card(canvas, card, metrics::RADIUS_CARD * s, theme);
 
     let pad_x = 11.0 * s;
     let head_cy = card.y + 18.0 * s;
@@ -2266,7 +2318,7 @@ fn paint_vram_card(
         head_cy - eh * 0.5,
         FontStyle::UiBold,
         eye_font,
-        rgba(theme.accent_primary, 245),
+        rgba(p.fg_subtle, 245),
         TextAlign::Left,
         "VRAM",
     );
@@ -2301,15 +2353,7 @@ fn paint_vram_card(
     // Header right: Used / Budget GB.
     let used_gb = gb(vram.used_bytes);
     let budget_gb = gb(vram.budget_bytes);
-    let vram_rgb = if vram.used_bytes > vram.budget_bytes {
-        p.danger
-    } else if vram.target_bytes.is_some_and(|t| vram.used_bytes > t)
-        || (vram.budget_bytes > 0 && used_gb / budget_gb >= 0.90)
-    {
-        p.warn
-    } else {
-        p.fg
-    };
+    let vram_rgb = p.fg;
     let usage_txt = format!("{used_gb:.1} / {budget_gb:.1} GB");
     let (_, uh) = Canvas::measure_text(FontStyle::Numeric, 12.5 * s, &usage_txt);
     canvas.draw_text(
@@ -2322,15 +2366,16 @@ fn paint_vram_card(
         &usage_txt,
     );
 
-    // Sleek segmented VRAM pool bar with Target & DXGI Budget markers.
-    let target_mark = vram
-        .target_mark_frac
-        .map(|f| (f, rgba(theme.accent_cool, 230)));
+    // Single-colour VRAM bar (total of the pool segments, in the metric blue)
+    // with neutral Target & DXGI Budget tick markers.
+    let used_frac: f32 = vram.bar_segments.iter().map(|&(f, _)| f.max(0.0)).sum();
+    let fill = [(used_frac.clamp(0.0, 1.0), theme.metric)];
+    let target_mark = vram.target_mark_frac.map(|f| (f, rgba(p.fg_muted, 220)));
     let budget_mark = vram.budget_mark_frac.map(|f| (f, rgba(p.fg, 245)));
     canvas.draw_segmented_bar(
         bar,
-        &vram.bar_segments,
-        theme.slider_track,
+        &fill,
+        theme.meter_track,
         theme.border_card,
         target_mark,
         budget_mark,
@@ -2352,8 +2397,7 @@ fn paint_vram_card(
         let cy = y0 + row_h * 0.5;
 
         let warn_np = entry.is_no_pool && elevated_np;
-        let dot_rgb = entry.color;
-        canvas.fill_circle(x0 + 3.2 * s, cy, 2.8 * s, rgba(dot_rgb, 255));
+        canvas.fill_circle(x0 + 3.2 * s, cy, 2.6 * s, rgba(theme.metric, 235));
 
         let size_txt = fmt_size_bytes(entry.bytes);
         let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, val_font, &size_txt);
@@ -2362,14 +2406,14 @@ fn paint_vram_card(
             cy - sh * 0.5,
             FontStyle::Numeric,
             val_font,
-            rgba(if warn_np { p.warn } else { p.fg }, 250),
+            rgba(p.fg, 250),
             TextAlign::Right,
             &size_txt,
         );
 
         let label = if warn_np { "NoPool !" } else { entry.name.as_str() };
         let label_rgb = if warn_np {
-            p.warn
+            p.fg
         } else if entry.is_no_pool {
             p.fg_muted
         } else {
@@ -2393,9 +2437,7 @@ fn paint_vram_card(
     if let Some(sy) = layout.vram_shared_y {
         let div_y = sy - 3.0 * s;
         canvas.fill_hline(card.x + pad_x, div_y, card.w - 2.0 * pad_x, 1.0, theme.divider);
-        let shared_over = vram.shared_budget_bytes > 0
-            && (vram.shared_used_bytes as f64 / vram.shared_budget_bytes as f64) >= 0.85;
-        let shared_rgb = if shared_over { p.danger } else { p.warn };
+        let shared_rgb = p.fg_muted;
         let sh_font = 9.5 * s;
         let sh_txt = format!(
             "{:.1} / {:.1} GB",
@@ -2419,7 +2461,7 @@ fn paint_vram_card(
             sh_cy - svh * 0.5,
             FontStyle::Numeric,
             sh_font,
-            rgba(shared_rgb, 255),
+            rgba(p.fg, 255),
             TextAlign::Right,
             &sh_txt,
         );
@@ -2437,7 +2479,7 @@ fn paint_framewarp_card(
     };
     let s = layout.scale;
     let p = &theme.palette;
-    draw_bento_card(canvas, card, 8.0 * s, theme);
+    draw_bento_card(canvas, card, metrics::RADIUS_TILE * s, theme);
 
     let pad_x = 10.0 * s;
     let dot_rgb = if fw.active {
