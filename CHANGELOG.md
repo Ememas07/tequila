@@ -1,8 +1,8 @@
 # Changelog — Tequila
 
-## v0.4.1 (unreleased) — ragdoll A-pose fix, lighter pipeline loading, two experimental launcher tools
+## v0.4.1 (2026-12-19) — ragdoll A-pose fix, lighter pipeline loading, two experimental launcher tools
 
-No shader or pipeline cache changes: existing caches stay valid, nothing is rebuilt.
+No shader or pipeline cache changes: existing caches stay valid and nothing is recompiled. The first start after updating takes a few minutes longer on the loading screen while Tequila re-indexes the pipelines already on disk (once; later starts are as fast as before).
 
 ### Fixed
 - **One-frame A-pose on ragdolls and skinned characters:** the sharded global-table lock (on by default in 0.4.0) could let a table rewrite land while a draw was reading it, so a draw bound an empty entry for one frame and the body snapped to its bind pose. Rewrites are fully serialized again; sharding is opt-in with `LARP_LOCK_SHARD=1`.
