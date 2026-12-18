@@ -704,6 +704,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    if (c.a > 0.0) {
+        c.rgb = saturate(c.rgb / c.a);
+    }
     if (linear_light != 0) {
         float3 lo = c.rgb / 12.92;
         float3 hi = pow((c.rgb + 0.055) / 1.055, 2.4);
@@ -896,7 +899,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -906,6 +910,7 @@ mod copy {
         changed_panel, encode_with_white, legacy_menu_forced, perf, raster, scale, size,
         tequila_ui,
     };
+    use crate::host::transition;
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -967,9 +972,27 @@ mod copy {
         }
     }
 
+    /// Off-present telemetry refresh slot for the Tequila F10 menu so periodic
+    /// FPS/VRAM refreshes never block the present thread.
+    struct PendingTequila {
+        number: u64,
+        output: Output,
+        telemetry_tick: u64,
+        pw: u32,
+        ph: u32,
+        rgba: Vec<[u8; 4]>,
+        layout: tequila_ui::MenuLayout,
+    }
+
+    static PENDING_TEQUILA: Mutex<Option<PendingTequila>> = Mutex::new(None);
+    static TEQUILA_PAINTING: AtomicBool = AtomicBool::new(false);
+
     #[derive(Clone)]
     pub(super) struct Prepared {
         buffer: ID3D12Resource,
+        /// GPU-local VRAM copy for hardware alpha-blended panels so per-frame
+        /// draws read GDDR6X VRAM instead of PCIe system RAM (`UPLOAD` heap).
+        vram: Option<(ID3D12Resource, u64, Arc<AtomicBool>)>,
         footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
         blend: bool,
@@ -1135,7 +1158,41 @@ mod copy {
         };
         // SAFETY: the new mapped buffer holds pitch bytes for each row.
         unsafe { encode_with_white(picture, texel, data, pitch as usize, output.pq_white) };
-        Some(Prepared { buffer, footprint, inset, blend: false })
+        Some(Prepared { buffer, vram: None, footprint, inset, blend: false })
+    }
+
+    fn alloc_vram_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: standard committed DEFAULT-heap buffer in COMMON state.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut res,
+                )
+                .ok()?;
+        }
+        res
     }
 
     fn prepare_blended_rgba(
@@ -1145,11 +1202,13 @@ mod copy {
         rgba: &[[u8; 4]],
     ) -> Option<Prepared> {
         let pitch = u64::from(width) * 4;
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(height))?;
+        let bytes = pitch * u64::from(height);
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         // SAFETY: the new mapped buffer holds `rgba.len() * 4` bytes; nothing reads it yet.
         unsafe {
             std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4);
         }
+        let vram = alloc_vram_buffer(host, bytes).map(|r| (r, bytes, Arc::new(AtomicBool::new(false))));
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1162,6 +1221,7 @@ mod copy {
         };
         Some(Prepared {
             buffer,
+            vram,
             footprint,
             inset: 0,
             blend: true,
@@ -1209,7 +1269,7 @@ mod copy {
                 continue;
             }
             let output = Output::new(place, width, height, format, hdr_white);
-            let Some((buffer, [x, y, w, h])) = record_one(host, list, back, output, texel, place, room) else {
+            let Some((kept, [x, y, w, h])) = record_one(host, list, back, output, texel, place, room) else {
                 continue;
             };
             match place {
@@ -1217,7 +1277,7 @@ mod copy {
                 Place::Top => room.top_bottom = y + h,
                 Place::Middle | Place::Alert => {}
             }
-            buffers.push(buffer);
+            buffers.extend(kept);
         }
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1231,7 +1291,7 @@ mod copy {
         texel: Texel,
         place: Place,
         room: Room,
-    ) -> Option<(ID3D12Resource, [u32; 4])> {
+    ) -> Option<(Vec<ID3D12Resource>, [u32; 4])> {
         let Output { width, height, .. } = output;
         if place == Place::Corner && perf::off_present() {
             let ready = perf::drawn(output)?;
@@ -1241,10 +1301,51 @@ mod copy {
         let d = fit_panel(&mut drawn, place, output, room, |number| changed_panel(place, number))?;
         let use_tequila = place == Place::Middle && !legacy_menu_forced() && tequila_ui::is_settings_menu(&d.source);
         if use_tequila {
-            let epoch = advisor::telemetry_epoch();
-            if d.telemetry_epoch != epoch {
-                d.panel = None;
-                d.telemetry_epoch = epoch;
+            // Apply any finished off-present background repaint without blocking present.
+            if let Some(ready) = PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if ready.number == d.number && ready.output == output && blend::ready(host, output.format) {
+                    if let Some(prep) = prepare_blended_rgba(host, ready.pw, ready.ph, &ready.rgba) {
+                        *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), ready.layout));
+                        d.panel = Some(prep);
+                        d.telemetry_epoch = ready.telemetry_tick;
+                    }
+                }
+            }
+            // Refresh live telemetry pills at 1 Hz on a background thread so present never stalls.
+            let tick = advisor::telemetry_epoch() / 2;
+            if d.panel.is_some()
+                && d.telemetry_epoch != tick
+                && blend::ready(host, output.format)
+                && TEQUILA_PAINTING
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                let src = d.source.clone();
+                let num = d.number;
+                let out = output;
+                std::thread::Builder::new()
+                    .name("tequila-menu-paint".to_owned())
+                    .spawn(move || {
+                        if let Some((pw, ph, rgba, layout)) =
+                            tequila_ui::paint_settings_panel_premul(&src, out.width, out.height)
+                        {
+                            *PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingTequila {
+                                number: num,
+                                output: out,
+                                telemetry_tick: tick,
+                                pw,
+                                ph,
+                                rgba,
+                                layout,
+                            });
+                        }
+                        TEQUILA_PAINTING.store(false, Ordering::Release);
+                    })
+                    .ok()
+                    .or_else(|| {
+                        TEQUILA_PAINTING.store(false, Ordering::Release);
+                        None
+                    });
             }
         }
         if d.panel.is_none() {
@@ -1253,14 +1354,17 @@ mod copy {
             // next present.
             let look = d.look?;
             if use_tequila {
-                let (pw, ph, rgba, rgb, layout) = tequila_ui::paint_settings_panel(&d.source, width, height)?;
-                *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
                 d.panel = Some(if blend::ready(host, output.format) {
+                    let (pw, ph, rgba, layout) = tequila_ui::paint_settings_panel_premul(&d.source, width, height)?;
+                    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
                     prepare_blended_rgba(host, pw, ph, &rgba)?
                 } else {
+                    let (pw, ph, rgb, layout) = tequila_ui::paint_settings_panel_solid(&d.source, width, height)?;
+                    *LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(((width, height), layout));
                     let picture = Picture { width: pw, height: ph, pixels: rgb };
                     prepare(host, &picture, output, texel, 0)?
                 });
+                d.telemetry_epoch = advisor::telemetry_epoch() / 2;
             } else {
                 let picture = raster(&d.source, look);
                 let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
@@ -1290,7 +1394,7 @@ mod copy {
                 source,
                 room,
                 look: None,
-                telemetry_epoch: advisor::telemetry_epoch(),
+                telemetry_epoch: advisor::telemetry_epoch() / 2,
             });
         } else if drawn.as_ref().is_some_and(|d| d.output == output && d.room == room) {
             return drawn.as_mut();
@@ -1334,8 +1438,8 @@ mod copy {
         place: Place,
         room: Room,
         panel: &Prepared,
-    ) -> Option<(ID3D12Resource, [u32; 4])> {
-        let Prepared { buffer, footprint, inset, blend: is_blend } = panel;
+    ) -> Option<(Vec<ID3D12Resource>, [u32; 4])> {
+        let Prepared { buffer, vram, footprint, inset, blend: is_blend } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1348,8 +1452,29 @@ mod copy {
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
         if *is_blend {
-            return blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, (x, y), (f.Width, f.Height))
-                .then(|| (buffer.clone(), [x, y, f.Width, f.Height]));
+            let mut kept = Vec::with_capacity(2);
+            let src = if let Some((vram_res, bytes, uploaded)) = vram {
+                if !uploaded.swap(true, Ordering::AcqRel) {
+                    // One-time GPU DMA copy from staging upload buffer into fast GDDR6X VRAM.
+                    // COMMON auto-promotes to COPY_DEST on first copy; transition to PSR afterward.
+                    unsafe {
+                        list.CopyBufferRegion(vram_res, 0, buffer, 0, *bytes);
+                        list.ResourceBarrier(&[transition(
+                            vram_res,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        )]);
+                    }
+                    kept.push(buffer.clone());
+                }
+                kept.push(vram_res.clone());
+                vram_res
+            } else {
+                kept.push(buffer.clone());
+                buffer
+            };
+            return blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height))
+                .then_some((kept, [x, y, f.Width, f.Height]));
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1367,7 +1492,7 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((buffer.clone(), [x, y, f.Width, f.Height]))
+        Some((vec![buffer.clone()], [x, y, f.Width, f.Height]))
     }
 
     #[cfg(test)]

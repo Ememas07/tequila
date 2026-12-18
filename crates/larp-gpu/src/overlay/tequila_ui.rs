@@ -868,18 +868,38 @@ impl MenuLayout {
 // Painted Glassmorphism Bento Renderer
 // ============================================================================
 
-/// Paints the full Tequila F10 In-Game Menu into a premultiplied RGBA [`Canvas`]
-/// along with its computed [`MenuLayout`].
-pub(crate) fn render_menu(
-    model: &MenuModel,
-    out_w: u32,
-    out_h: u32,
-    theme: &GlassTheme,
-) -> Option<(Canvas, MenuLayout)> {
-    let layout = MenuLayout::compute(model, out_w, out_h)?;
+/// Cached static shell backdrop (drop shadow, corner radial glows, header/footer
+/// surfaces, specular glass border, and dividers) keyed by canvas geometry & theme.
+/// Avoids recomputing millions of per-pixel SDF / radial-glow math on every hover,
+/// navigation, or telemetry tick at 4K.
+#[derive(Clone)]
+struct BackdropCache {
+    canvas_w: u32,
+    canvas_h: u32,
+    scale_bits: u32,
+    theme_name: &'static str,
+    canvas: Canvas,
+}
+
+static BACKDROP_CACHE: std::sync::Mutex<Option<BackdropCache>> = std::sync::Mutex::new(None);
+
+fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
+    let scale_bits = layout.scale.to_bits();
+    let theme_name = theme.palette.name;
+    {
+        let guard = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.canvas_w == layout.canvas_w
+            && cached.canvas_h == layout.canvas_h
+            && cached.scale_bits == scale_bits
+            && cached.theme_name == theme_name
+        {
+            return cached.canvas.clone();
+        }
+    }
+
     let mut canvas = Canvas::new(layout.canvas_w, layout.canvas_h);
     let s = layout.scale;
-    let p = &theme.palette;
 
     // 1. Soft multi-layer ambient drop shadow behind the floating glass shell.
     let shell_r = 20.0 * s;
@@ -985,6 +1005,29 @@ pub(crate) fn render_menu(
         1.0,
         theme.divider,
     );
+
+    let mut guard = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(BackdropCache {
+        canvas_w: layout.canvas_w,
+        canvas_h: layout.canvas_h,
+        scale_bits,
+        theme_name,
+        canvas: canvas.clone(),
+    });
+    canvas
+}
+
+/// Paints the full Tequila F10 In-Game Menu into a premultiplied RGBA [`Canvas`]
+/// along with its computed [`MenuLayout`].
+pub(crate) fn render_menu(
+    model: &MenuModel,
+    out_w: u32,
+    out_h: u32,
+    theme: &GlassTheme,
+) -> Option<(Canvas, MenuLayout)> {
+    let layout = MenuLayout::compute(model, out_w, out_h)?;
+    let mut canvas = backdrop_canvas(&layout, theme);
+    let p = &theme.palette;
 
     // 4. Header content: Brand emblem + wordmark, centered glass pill tabs, live FPS pill.
     paint_header(&mut canvas, model, &layout, theme);
@@ -2285,9 +2328,24 @@ fn paint_footer(
     }
 }
 
+/// Fast premultiplied RGBA render for hardware alpha-blended presentation:
+/// skips both CPU un-premultiply division AND the unused opaque RGB fallback.
+pub(crate) fn paint_settings_panel_premul(
+    panel: &Panel,
+    out_w: u32,
+    out_h: u32,
+) -> Option<(u32, u32, Vec<[u8; 4]>, MenuLayout)> {
+    let telemetry = TelemetrySnapshot::capture_live();
+    let model = MenuModel::from_panel(panel, telemetry)?;
+    let theme = glass_theme();
+    let (canvas, layout) = render_menu(&model, out_w, out_h, theme)?;
+    Some((canvas.width, canvas.height, canvas.pixels, layout))
+}
+
 /// Renders a live [`Panel`] using the Tequila Glassmorphism Bento renderer if
 /// it is a settings menu, returning straight-alpha RGBA pixels, solid fallback
 /// RGB pixels, and its computed [`MenuLayout`].
+#[allow(dead_code)]
 pub(crate) fn paint_settings_panel(
     panel: &Panel,
     out_w: u32,
@@ -2300,6 +2358,20 @@ pub(crate) fn paint_settings_panel(
     let rgba = canvas.to_straight_rgba();
     let rgb = canvas.composite_over_rgb(theme.palette.bg);
     Some((canvas.width, canvas.height, rgba, rgb, layout))
+}
+
+/// Solid-RGB fallback render when the D3D12 alpha-blend pipeline is unavailable.
+pub(crate) fn paint_settings_panel_solid(
+    panel: &Panel,
+    out_w: u32,
+    out_h: u32,
+) -> Option<(u32, u32, Vec<[u8; 3]>, MenuLayout)> {
+    let telemetry = TelemetrySnapshot::capture_live();
+    let model = MenuModel::from_panel(panel, telemetry)?;
+    let theme = glass_theme();
+    let (canvas, layout) = render_menu(&model, out_w, out_h, theme)?;
+    let rgb = canvas.composite_over_rgb(theme.palette.bg);
+    Some((canvas.width, canvas.height, rgb, layout))
 }
 
 // ============================================================================

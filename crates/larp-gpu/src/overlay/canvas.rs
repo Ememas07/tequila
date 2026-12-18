@@ -158,6 +158,7 @@ fn sample_stops(stops: &[(f32, [u8; 4])], t: f32) -> [u8; 4] {
 }
 
 /// Premultiplied RGBA software canvas with clip stack and SDF primitives.
+#[derive(Clone)]
 pub(crate) struct Canvas {
     pub(crate) width: u32,
     pub(crate) height: u32,
