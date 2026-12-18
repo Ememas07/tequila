@@ -184,7 +184,9 @@ if ($SkipBuild) {
 
     # pnpm builds the launcher's web UI: check for it (or corepack's) before the long fat-LTO
     # build rather than failing after it (#128).
-    $pnpm = @(if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+    $pnpm = @(if (Get-Command pnpm.cmd -ErrorAction SilentlyContinue) {
+        'pnpm.cmd'
+    } elseif (Get-Command pnpm -ErrorAction SilentlyContinue) {
         'pnpm'
     } elseif (Get-Command corepack -ErrorAction SilentlyContinue) {
         'corepack', 'pnpm'
@@ -301,7 +303,7 @@ $payload = Join-Path $stage $package
 $backup = Join-Path $stage 'previous'
 $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 
-$rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+$rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
     'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS)\.txt$'
@@ -309,6 +311,7 @@ $subfolders = @{
 }
 $copies = [ordered]@{
     'LICENSE' = 'LICENSE'
+    'ATTRIBUTION.md' = 'ATTRIBUTION.md'
     'README.md' = 'README.md'
     'CHANGELOG.md' = 'CHANGELOG.md'
     'scripts/get-runtimes.ps1' = 'scripts\get-runtimes.ps1'
