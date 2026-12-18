@@ -563,12 +563,28 @@ fn sound_legacy_muls_enabled() -> bool {
     *ON.get_or_init(|| env_switch_on("LARP_SOUND_LEGACY_MULS"))
 }
 
-/// `LARP_FINITE_BLOOM` (on unless `0`, `off` or `false`): the programs of [`FINITE_BLOOM`]
-/// read their images finite, and those of [`DECAL_FINITE_MATH`] guard their roots and
-/// reciprocals.
+/// `LARP_FINITE_BLOOM` (opt-in, default off; `1`, `on`, `true` or `yes` enables):
+/// wraps every float image read of [`FINITE_BLOOM`] (`7c649c422f6208e4`, `6318f669e4f17d65`)
+/// in [`finite_texel`]. Kept off by default because clamping every texture sample in the
+/// native translation of `7c649c422f6208e4` (used when screen effects such as heat haze are
+/// stripped) produces visible translucent dark rectangles across bright horizon and door-frame
+/// boundaries; `SOUND_LEGACY_MULS`, `DECAL_FINITE_MATH`, and the replacement HLSL's targeted
+/// `finite_hdr`/`finite_bloom` guards handle NaN/Inf safely without clamping non-bloom reads.
 fn finite_bloom_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_FINITE_BLOOM"))
+    *ON.get_or_init(|| finite_bloom_switch(std::env::var("LARP_FINITE_BLOOM").ok().as_deref()))
+}
+
+fn finite_bloom_switch(raw: Option<&str>) -> bool {
+    matches!(raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_DECAL_FINITE_MATH` (on unless `0`, `off` or `false`): the programs of
+/// [`DECAL_FINITE_MATH`] guard their roots and reciprocals against non-finite results
+/// (larp-more-better v0.6.3 `by_hash::DECAL_FINITE_MATH`, GPL-3.0-or-later).
+fn decal_finite_math_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_DECAL_FINITE_MATH"))
 }
 
 /// Programs whose legacy multiplies (`v_mul_legacy_f32`, `0 × anything = +0`) are translated
@@ -5178,7 +5194,7 @@ impl<'a> Lower<'a> {
             discards: HashSet::new(),
             sound_muls: sound_legacy_muls_of(super::by_hash::current_hash(), sound_legacy_muls_enabled()),
             finite_bloom: finite_bloom_of(super::by_hash::current_hash(), finite_bloom_enabled()),
-            decal_finite_math: decal_finite_math_of(super::by_hash::current_hash(), finite_bloom_enabled()),
+            decal_finite_math: decal_finite_math_of(super::by_hash::current_hash(), decal_finite_math_enabled()),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -22154,14 +22170,23 @@ mod finite_math_tests {
     }
 
     #[test]
-    fn finite_bloom_clamps_the_image_reads_of_6318f669_and_7c649c42() {
-        // v_mov_b32 v0, v5: the image load's texel goes to the store as it was read.
+    fn finite_bloom_is_opt_in_by_default_while_table_matches_6318f669_and_7c649c42() {
+        assert!(!finite_bloom_switch(None));
+        assert!(!finite_bloom_switch(Some("0")));
+        assert!(!finite_bloom_switch(Some("off")));
+        assert!(finite_bloom_switch(Some("1")));
+        assert!(finite_bloom_switch(Some("on")));
+        assert!(finite_bloom_switch(Some("true")));
+        // v_mov_b32 v0, v5: with LARP_FINITE_BLOOM unset (default off), native translation
+        // leaves image reads untouched so non-bloom textures in 7c649c42 are never clamped.
         let body = [vop1(0x001, 0, 256 + 5)];
         let plain = emitted(0, &body);
         assert!(!calls(&plain, "dx.op.binary.f32"), "{plain:?}");
-        for h in [BLOOM_A, BLOOM_B] {
-            let names = emitted(h, &body);
-            assert!(calls(&names, "dx.op.binary.f32"), "{h:016x}: FMax/FMin clamp of the texel: {names:?}");
+        if !finite_bloom_enabled() {
+            for h in [BLOOM_A, BLOOM_B] {
+                let names = emitted(h, &body);
+                assert!(!calls(&names, "dx.op.binary.f32"), "{h:016x}: default off must not clamp every texel: {names:?}");
+            }
         }
         // Another program reads its texels as they are.
         let other = emitted(DECAL_1, &body);

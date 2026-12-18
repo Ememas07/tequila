@@ -249,6 +249,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_UNIFORM_FIRST_LANE",
     "LARP_SOUND_LEGACY_MULS",
     "LARP_FINITE_BLOOM",
+    "LARP_DECAL_FINITE_MATH",
     "LARP_LMB_TUNE_PROFILES",
     // Native 4K FPS Wave 3 (LMB v0.6.3 exchanges/perm/guarded_facts/uniformity/by_hash/const_fold)
     "LARP_EXCHANGE_GATHER",
