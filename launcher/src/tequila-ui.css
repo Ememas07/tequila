@@ -145,38 +145,38 @@
 }
 
 /* Crisp 2.0s Apple "Hello"-style letter-by-letter calligraphy */
-/* 1. "T" */
+/* 1. "T" — top bar finishes cleanly before the stem draws down */
 .teq-splash .sig-t-bar {
-  animation: teqSigDraw 170ms cubic-bezier(0.26, 0.08, 0.22, 1) 40ms forwards;
+  animation: teqSigDraw 175ms cubic-bezier(0.26, 0.08, 0.22, 1) 40ms forwards;
 }
 
 .teq-splash .sig-t-stem {
-  animation: teqSigDraw 170ms cubic-bezier(0.24, 0.08, 0.24, 1) 170ms forwards;
+  animation: teqSigDraw 170ms cubic-bezier(0.24, 0.08, 0.24, 1) 215ms forwards;
 }
 
 /* 2. "e" -> "q" -> "u" -> "i" -> "l" -> "a" */
 .teq-splash .sig-e {
-  animation: teqSigDraw 200ms cubic-bezier(0.32, 0.04, 0.28, 1) 330ms forwards;
+  animation: teqSigDraw 190ms cubic-bezier(0.32, 0.04, 0.28, 1) 380ms forwards;
 }
 
 .teq-splash .sig-q {
-  animation: teqSigDraw 240ms cubic-bezier(0.30, 0.04, 0.26, 1) 510ms forwards;
+  animation: teqSigDraw 230ms cubic-bezier(0.30, 0.04, 0.26, 1) 555ms forwards;
 }
 
 .teq-splash .sig-u {
-  animation: teqSigDraw 220ms cubic-bezier(0.30, 0.04, 0.26, 1) 730ms forwards;
+  animation: teqSigDraw 210ms cubic-bezier(0.30, 0.04, 0.26, 1) 770ms forwards;
 }
 
 .teq-splash .sig-i {
-  animation: teqSigDraw 140ms cubic-bezier(0.30, 0.04, 0.26, 1) 930ms forwards;
+  animation: teqSigDraw 135ms cubic-bezier(0.30, 0.04, 0.26, 1) 965ms forwards;
 }
 
 .teq-splash .sig-l {
-  animation: teqSigDraw 200ms cubic-bezier(0.28, 0.04, 0.24, 1) 1050ms forwards;
+  animation: teqSigDraw 190ms cubic-bezier(0.28, 0.04, 0.24, 1) 1085ms forwards;
 }
 
 .teq-splash .sig-a {
-  animation: teqSigDraw 220ms cubic-bezier(0.28, 0.06, 0.22, 1) 1230ms forwards;
+  animation: teqSigDraw 210ms cubic-bezier(0.28, 0.06, 0.22, 1) 1260ms forwards;
 }
 
 /* 3. Dot taps over the "i" */
@@ -184,18 +184,18 @@
   opacity: 0;
   transform-box: fill-box;
   transform-origin: center;
-  animation: teqSigDotPop 130ms var(--teq-apple-ease) 1420ms forwards;
+  animation: teqSigDotPop 125ms var(--teq-apple-ease) 1445ms forwards;
 }
 
 /* 4. Signature underline swash */
 .teq-splash .sig-underline {
-  animation: teqSigDraw 340ms cubic-bezier(0.20, 0.86, 0.24, 1) 1520ms forwards;
+  animation: teqSigDraw 340ms cubic-bezier(0.20, 0.86, 0.24, 1) 1540ms forwards;
 }
 
 /* 5. Final full mask unlock so chrome star glints bloom cleanly */
 .teq-splash .sig-final-fill {
   opacity: 0;
-  animation: teqSigDot 170ms ease-out 1800ms forwards;
+  animation: teqSigDot 170ms ease-out 1820ms forwards;
 }
 
 .teq-splash-sub {

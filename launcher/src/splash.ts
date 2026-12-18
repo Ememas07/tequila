@@ -38,43 +38,43 @@ export function playSignatureSplash(
         <defs>
           <mask id="teq-sig-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="560" height="276">
             <rect x="0" y="0" width="560" height="276" fill="black" />
-            <!-- 1. T (crossbar then stem) -->
+            <!-- 1. T (clean top bar first, then aligned stem underneath) -->
             <path class="sig-stroke sig-t-bar"
-              d="M 8 118 Q 100 84 210 54"
-              fill="none" stroke="white" stroke-width="34" stroke-linecap="round" pathLength="100" />
+              d="M 10 120 Q 106 82 208 58"
+              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" pathLength="100" />
             <path class="sig-stroke sig-t-stem"
-              d="M 110 88 Q 74 166 34 252"
-              fill="none" stroke="white" stroke-width="32" stroke-linecap="round" pathLength="100" />
+              d="M 110 92 Q 74 170 36 254"
+              fill="none" stroke="white" stroke-width="26" stroke-linecap="round" pathLength="100" />
             <!-- 2. e -->
             <path class="sig-stroke sig-e"
               d="M 108 168 Q 146 154 152 134 Q 154 118 134 128 Q 96 152 102 186 Q 108 206 146 184 L 170 164"
-              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
-            <!-- 3. q -->
+              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 3. q (tight stem so it stays clean where it crosses the underline) -->
             <path class="sig-stroke sig-q"
-              d="M 228 116 Q 204 108 182 142 Q 166 172 186 178 Q 208 172 242 108 L 190 254"
-              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+              d="M 228 116 Q 204 108 182 142 Q 166 172 186 178 Q 208 172 242 108 L 188 256"
+              fill="none" stroke="white" stroke-width="24" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
             <!-- 4. u -->
             <path class="sig-stroke sig-u"
               d="M 280 98 L 258 152 Q 256 170 280 150 L 324 92 L 306 144 Q 308 158 342 126"
-              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
             <!-- 5. i -->
             <path class="sig-stroke sig-i"
               d="M 372 84 L 352 132 Q 356 148 394 114"
-              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
             <!-- 6. l -->
             <path class="sig-stroke sig-l"
               d="M 394 114 Q 424 62 448 16 L 400 124 Q 402 140 438 112"
-              fill="none" stroke="white" stroke-width="32" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
             <!-- 7. a -->
             <path class="sig-stroke sig-a"
               d="M 490 68 Q 466 64 446 106 Q 440 126 462 118 L 498 76 L 488 114 Q 496 124 538 86"
-              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
             <!-- 8. Dot on the "i" -->
             <circle class="sig-dot sig-i-dot" cx="386" cy="56" r="22" fill="white" />
-            <!-- 9. Signature underline swash -->
+            <!-- 9. Exact cubic-aligned signature underline swash -->
             <path class="sig-stroke sig-underline"
-              d="M 72 262 Q 268 186 436 168 Q 486 164 486 204"
-              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" pathLength="100" />
+              d="M 74 262 C 190 218 332 174 440 168 Q 484 168 484 206"
+              fill="none" stroke="white" stroke-width="22" stroke-linecap="round" pathLength="100" />
             <!-- 10. Soft full-frame lock at completion so chrome sparkles bloom cleanly -->
             <rect class="sig-final-fill" x="0" y="0" width="560" height="276" fill="white" />
           </mask>
