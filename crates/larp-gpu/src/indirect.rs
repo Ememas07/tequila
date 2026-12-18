@@ -896,6 +896,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     list.note_gpu_work();
+    list.flush_pending_barriers();
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -936,6 +937,7 @@ fn clamp_into_at(
     budget: u64,
     input: ClampInput,
 ) -> bool {
+    list.flush_pending_barriers();
     if !input.record(c, &list.list, dst, budget) {
         return false;
     }
