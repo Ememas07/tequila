@@ -15,11 +15,12 @@
       "create": false,
       "title": "TEQUILA",
       "decorations": false,
-      "width": 1120,
-      "height": 740,
-      "minWidth": 860,
-      "minHeight": 580,
-      "backgroundColor": "#07142b"
+      "center": true,
+      "width": 1280,
+      "height": 720,
+      "minWidth": 1024,
+      "minHeight": 576,
+      "backgroundColor": "#080c1d"
     }],
     "security": {
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"

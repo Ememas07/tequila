@@ -398,9 +398,11 @@ fn main() {
                 runner: process::Runner::default(),
             });
             let window = &app.config().app.windows[0];
-            tauri::WebviewWindowBuilder::from_config(app, window)?
+            let win = tauri::WebviewWindowBuilder::from_config(app, window)?
                 .data_directory(webview_data)
+                .center()
                 .build()?;
+            let _ = win.center();
             Ok(())
         })
         .on_window_event(|window, event| {
