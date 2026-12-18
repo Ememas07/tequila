@@ -363,6 +363,11 @@ pub fn run(
     crate::vehlock::install();
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // Record-set overflow guard (larp-more-better v0.6.3): only acts on the
+    // retail build whose bytes it verifies; `LARP_RECSET_GUARD=0` disables it.
+    let known_build = larp_game::hooks::hooks(&hash).is_some();
+    // SAFETY: the mapped title image of that size; no title thread runs yet.
+    unsafe { larp_hle::recguard::install(image.base(), image.info().size_of_image as usize, known_build) };
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
