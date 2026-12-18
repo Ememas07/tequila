@@ -62,6 +62,8 @@ struct Active {
 #[derive(Clone, Default)]
 pub struct Runner {
     active: Arc<Mutex<Active>>,
+    /// `LARP_*` values the launcher set for the last Play launch (support bundle).
+    last_env: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -709,6 +711,10 @@ impl Runner {
         Ok(())
     }
 
+    pub fn last_launch_env(&self) -> Vec<(String, String)> {
+        self.last_env.lock().unwrap().clone()
+    }
+
     pub fn start(
         &self,
         app: AppHandle,
@@ -724,6 +730,16 @@ impl Runner {
         let first = prepare_command(&config, &root, kind)?;
         if kind == Kind::Play {
             settings::save(&config.paths.data_dir, &changes)?;
+            *self.last_env.lock().unwrap() = first
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    let key = key.to_string_lossy().into_owned();
+                    let value = value?.to_string_lossy().into_owned();
+                    key.to_ascii_uppercase()
+                        .starts_with("LARP_")
+                        .then_some((key, value))
+                })
+                .collect();
         }
         let logs = base.join("logs");
         fs::create_dir_all(&logs)?;

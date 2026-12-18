@@ -10,6 +10,7 @@ mod pcsetup;
 mod process;
 mod runtimes;
 mod settings;
+mod support;
 mod updater;
 
 use std::{
@@ -366,6 +367,24 @@ fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportBundle {
+    text: String,
+    saved_to: String,
+}
+
+#[tauri::command]
+fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
+    reply((|| {
+        let hardware = hardware::detect();
+        let env = state.runner.last_launch_env();
+        let (text, saved_to) =
+            support::collect(&state.base, &hardware, &env, env!("TEQUILA_BUILD_ID"))?;
+        Ok(SupportBundle { text, saved_to })
+    })())
+}
+
 /// The build's identity (`build.rs`), kept in the executable as
 /// `TEQUILA-BUILD-ID:<id>;`.
 #[used]
@@ -435,6 +454,7 @@ fn main() {
             check_update,
             install_update,
             open_logs,
+            support_bundle,
             open_link,
             pc_checks,
             pc_fix,

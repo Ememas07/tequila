@@ -84,6 +84,7 @@ import type {
   VodkaImportOptions,
   VodkaImportReport as BaseImportReport,
   VodkaProfilePreview,
+  SupportBundle,
 } from './types'
 import './theme.css'
 import './style.css'
@@ -2775,6 +2776,7 @@ function renderConsole(): string {
           <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>Copy</span></button>
           <button type="button" class="btn sm" data-action="clear-logs">Clear</button>
           <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>Open Logs Folder</span></button>
+          <button type="button" class="btn sm" data-action="support-bundle" title="Anonymized report (versions, hardware, settings, LARP_* values, last 300 log lines) to paste when asking for help">${icons.copy}<span>Copy Support Bundle</span><span class="exp-badge">Experimental</span></button>
         </div>
       </div>
       <div class="console-surface">
@@ -4223,6 +4225,24 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'open-logs':
       await invoke<void>('open_logs')
       break
+    case 'support-bundle': {
+      const bundle = await invoke<SupportBundle>('support_bundle')
+      let copied = true
+      try {
+        await navigator.clipboard.writeText(bundle.text)
+      } catch {
+        copied = false
+      }
+      const where = bundle.savedTo ? ` Saved to ${bundle.savedTo}.` : ''
+      setNotice(
+        copied
+          ? `Support bundle copied to the clipboard.${where} User names and personal paths are replaced with <USER>; check it before sharing.`
+          : `Could not copy to the clipboard.${where}`,
+        !copied && !bundle.savedTo,
+        [{ label: 'Open Logs Folder', action: 'open-logs' }],
+      )
+      break
+    }
     case 'open-link':
       await invoke<void>('open_link', { name: triggerBtn?.dataset.link ?? '' })
       break

@@ -132,6 +132,11 @@ export interface CpuProfile extends CpuProfileValues {
   label: string
 }
 
+export interface SupportBundle {
+  text: string
+  savedTo: string
+}
+
 export interface Hardware {
   gpu: string | null
   vramBytes: number | null
