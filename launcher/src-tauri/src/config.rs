@@ -72,6 +72,9 @@ pub struct LaunchOptions {
     pub mip_bias_mode: String,
     pub prepare_mode: String,
     pub subrender_workers: u8,
+    /// Experimental CPU profile (`cpu_profile.rs`). "custom" keeps the manual
+    /// worker / async compute settings; missing in older files means custom.
+    pub cpu_profile: String,
     /// Set once the worker count was checked against async compute (0.3.0).
     /// Missing in older files: those are checked once by [`review_workers`].
     #[serde(default)]
@@ -138,7 +141,7 @@ fn prewarm_for_ram(bytes: u64) -> bool {
 }
 
 #[cfg(windows)]
-fn host_ram() -> u64 {
+pub(crate) fn host_ram() -> u64 {
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -149,7 +152,7 @@ fn host_ram() -> u64 {
 }
 
 #[cfg(not(windows))]
-fn host_ram() -> u64 {
+pub(crate) fn host_ram() -> u64 {
     0
 }
 
@@ -174,6 +177,7 @@ impl Default for LaunchOptions {
             mip_bias: None,
             mip_bias_mode: "stable".into(),
             prepare_mode: "fast".into(),
+            cpu_profile: "custom".into(),
             subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
             workers_reviewed: true,
             lazy_pipelines: false,
@@ -398,6 +402,10 @@ impl Config {
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto or 5 to 8 subrender workers"
+        );
+        ensure!(
+            crate::cpu_profile::is_known(&options.cpu_profile),
+            "Choose a supported CPU profile"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -664,6 +672,24 @@ mod tests {
         assert!(new.prewarm_reviewed);
         let saved = serde_json::to_string(&Config::default()).unwrap();
         assert!(saved.contains("\"prewarmReviewed\":true"));
+    }
+
+    #[test]
+    fn cpu_profile_defaults_to_custom_and_rejects_unknown_ids() {
+        // A 0.4.0 file has no cpuProfile: it stays on the manual settings.
+        let mut cfg: Config =
+            serde_json::from_str(r#"{"launch":{"subrenderWorkers":5}}"#).unwrap();
+        assert_eq!(cfg.launch.cpu_profile, "custom");
+        assert_eq!(cfg.launch.subrender_workers, 5);
+        cfg.validate().unwrap();
+        for id in ["auto", "x3d", "hybrid", "safe", "custom"] {
+            cfg.launch.cpu_profile = id.into();
+            cfg.validate().unwrap();
+        }
+        cfg.launch.cpu_profile = "turbo".into();
+        assert!(cfg.validate().is_err());
+        let saved = serde_json::to_string(&Config::default()).unwrap();
+        assert!(saved.contains("\"cpuProfile\":\"custom\""));
     }
 
     #[test]

@@ -55,6 +55,7 @@ export interface LaunchOptions {
   rt: string
   mipBias: number | null
   subrenderWorkers: number
+  cpuProfile: string
   lazyPipelines: boolean
   perfOverlay: boolean
   ultrawide: boolean
@@ -121,11 +122,26 @@ export interface UpdateProgress {
   total: number | null
 }
 
+export interface CpuProfileValues {
+  workers: number
+  asyncCompute: boolean
+}
+
+export interface CpuProfile extends CpuProfileValues {
+  id: string
+  label: string
+}
+
 export interface Hardware {
   gpu: string | null
   vramBytes: number | null
+  vramBudgetBytes: number | null
+  ramBytes: number | null
   logicalCores: number
   os: string
+  cpu: { name: string | null; hybrid: boolean | null; x3d: boolean; logicalCores: number }
+  cpuAuto: { profile: string | null; values: CpuProfileValues; reason: string }
+  cpuProfiles: CpuProfile[]
 }
 
 export interface ProcessStatus {

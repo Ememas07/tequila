@@ -371,6 +371,9 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   if (key === 'frame_generator') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to choose DLSS, FSR, or XeSS.' }
   }
+  if ((key === 'asyncCompute' || key === 'subrenderWorkers') && config.launch.cpuProfile !== 'custom') {
+    return { disabled: true, offHint: 'Set by the CPU Profile. Choose Custom to change it.' }
+  }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: 'Turn on Frame Generation above to use MFG-Unlocker.' }
     if (gen === 'fsr' || gen === 'xess') return { disabled: true, offHint: 'Only used with DLSS Frame Generation.' }
@@ -1477,6 +1480,30 @@ function renderTitleSettingRow(def: Definition): string {
     </div>`
 }
 
+function describeCpuValues(workers: number, asyncCompute: boolean): string {
+  const w = workers === 0 ? 'engine Auto workers' : `${workers} workers`
+  return `${w}, async compute ${asyncCompute ? 'on' : 'off'}`
+}
+
+/** Warning line + plain-English summary of what the CPU Profile will apply. */
+function cpuProfileNotes(): string {
+  const id = config.launch.cpuProfile
+  let detail: string
+  if (id === 'custom') {
+    detail = 'Uses your manual Subrender Workers and Async Compute settings.'
+  } else if (id === 'auto') {
+    detail = hardware
+      ? hardware.cpuAuto.reason
+      : 'Detecting your CPU…'
+  } else {
+    const p = hardware?.cpuProfiles.find(profile => profile.id === id)
+    detail = p ? `Applies ${describeCpuValues(p.workers, p.asyncCompute)}.` : ''
+  }
+  return `
+        <p class="setting-desc exp-note">Experimental — values are still being tuned with tester feedback. Switch back to Custom if anything gets worse.</p>
+        ${detail ? `<p class="setting-desc cpu-detect">${esc(detail)}</p>` : ''}`
+}
+
 function renderLaunchFieldRow(field: LaunchFieldMeta): string {
   const id = field.control === 'dll' ? 'path-mfgUnlocker' : 'option-' + field.key
   const val = config.launch[field.key]
@@ -1485,7 +1512,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
 
   let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
   let extraAction = ''
-  if (field.key === 'asyncCompute' && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
+  if (field.key === 'asyncCompute' && !dim.disabled && config.launch.asyncCompute && config.launch.subrenderWorkers > 5) {
     desc = 'Inactive with the selected worker count. Select Auto or 5 in Subrender Workers to enable game async compute.'
   }
 
@@ -1577,9 +1604,11 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       <div class="setting-info">
         <div class="setting-label-row">
           <label class="setting-label" for="${id}">${esc(field.label)}</label>
+          ${field.key === 'cpuProfile' ? '<span class="exp-badge">Experimental</span>' : ''}
           <span class="mod-dot" title="Modified from default"></span>
         </div>
         <p class="setting-desc">${esc(desc)}</p>
+        ${field.key === 'cpuProfile' ? cpuProfileNotes() : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"
@@ -3471,7 +3500,8 @@ function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean 
   if (key === 'console') dropNativeOnSeriesS()
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
-  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
+  const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
+  const valStr = key === 'subrenderWorkers' && value === 0 ? 'Auto' : key === 'cpuProfile' && choiceLabel ? choiceLabel : typeof value === 'boolean' ? (value ? 'On' : 'Off') : value == null ? 'Default' : formatChoiceLabel(String(value))
   void saveConfig(`${label}: ${valStr}`).catch(() => undefined)
   refreshSettingsViewPreservingFocus()
 }

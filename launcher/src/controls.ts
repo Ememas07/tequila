@@ -195,6 +195,13 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'cpuProfile',
+    label: 'CPU Profile',
+    description: 'Picks Subrender Workers and Async Compute for your CPU. Custom keeps your manual values.',
+    control: 'select',
+    choices: [['auto', 'Auto'], ['x3d', 'AMD X3D'], ['hybrid', 'Intel P+E cores'], ['safe', 'Safe'], ['custom', 'Custom']],
+  },
+  {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
     description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
@@ -464,6 +471,7 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
+  'cpuProfile',
   'asyncCompute',
   'lazyPipelines',
   'subrenderWorkers',

@@ -1869,6 +1869,27 @@ dd {
   transition: opacity var(--dur) var(--ease), transform var(--dur) var(--ease);
 }
 
+.exp-badge {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  flex: none;
+}
+
+.setting-desc.exp-note {
+  color: #f59e0b;
+}
+
+.setting-desc.cpu-detect {
+  color: var(--fg);
+}
+
 .setting-row.is-modified .mod-dot {
   opacity: 1;
   transform: scale(1);

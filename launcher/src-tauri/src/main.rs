@@ -2,6 +2,7 @@
 
 mod bindings;
 mod config;
+mod cpu_profile;
 mod hardware;
 mod migrate;
 mod mods;

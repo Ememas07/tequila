@@ -1,12 +1,41 @@
 use serde::Serialize;
 
+use crate::cpu_profile::{self, AutoChoice, CpuInfo, Profile};
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub vram_bytes: Option<usize>,
+    /// DXGI local-memory budget the OS grants this process (`QueryVideoMemoryInfo`).
+    pub vram_budget_bytes: Option<u64>,
+    pub ram_bytes: Option<u64>,
+    pub logical_cores: usize,
+    pub os: String,
+    pub cpu: CpuInfo,
+    pub cpu_auto: AutoChoice,
+    pub cpu_profiles: &'static [Profile],
+}
+
+fn finish(
+    gpu: Option<String>,
     vram_bytes: Option<usize>,
-    logical_cores: usize,
+    vram_budget_bytes: Option<u64>,
     os: String,
+) -> Hardware {
+    let cpu = cpu_profile::detect();
+    let ram = crate::config::host_ram();
+    Hardware {
+        gpu,
+        vram_bytes,
+        vram_budget_bytes,
+        ram_bytes: (ram > 0).then_some(ram),
+        logical_cores: cpu.logical_cores,
+        os,
+        cpu_auto: cpu_profile::auto_choice(&cpu),
+        cpu,
+        cpu_profiles: cpu_profile::PROFILES,
+    }
 }
 
 #[cfg(windows)]
@@ -16,7 +45,9 @@ pub fn detect() -> Hardware {
         Win32::{
             Graphics::Dxgi::{
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory1,
+                IDXGIFactory6,
             },
             System::SystemInformation::OSVERSIONINFOW,
         },
@@ -48,10 +79,19 @@ pub fn detect() -> Hardware {
                             )
                             .ok()
                     })
-                    .filter_map(|adapter| adapter.GetDesc1().ok())
-                    .find(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+                    .filter_map(|adapter| adapter.GetDesc1().ok().map(|desc| (adapter, desc)))
+                    .find(|(_, desc)| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
             })
     };
+    let budget = adapter.as_ref().and_then(|(adapter, _)| {
+        let adapter = adapter.cast::<IDXGIAdapter3>().ok()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: node 0 exists on every adapter; `info` is a writable out value.
+        unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }
+            .ok()?;
+        (info.Budget > 0).then_some(info.Budget)
+    });
+    let adapter = adapter.map(|(_, desc)| desc);
     let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
         let name = if version.dwBuildNumber >= 22000 {
             "Windows 11"
@@ -65,24 +105,19 @@ pub fn detect() -> Hardware {
     } else {
         "Windows".into()
     };
-    Hardware {
-        gpu: adapter.as_ref().map(|desc| {
+    finish(
+        adapter.as_ref().map(|desc| {
             String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
                 .to_owned()
         }),
-        vram_bytes: adapter.map(|desc| desc.DedicatedVideoMemory),
-        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
+        adapter.map(|desc| desc.DedicatedVideoMemory),
+        budget,
         os,
-    }
+    )
 }
 
 #[cfg(not(windows))]
 pub fn detect() -> Hardware {
-    Hardware {
-        gpu: None,
-        vram_bytes: None,
-        logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
-        os: std::env::consts::OS.to_owned(),
-    }
+    finish(None, None, None, std::env::consts::OS.to_owned())
 }

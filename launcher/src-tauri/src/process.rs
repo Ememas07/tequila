@@ -506,10 +506,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    // A CPU profile other than custom replaces the manual pair at launch only;
+    // the saved manual values come back when the profile is set to custom.
+    let (workers, async_compute) =
+        match crate::cpu_profile::resolve(&launch.cpu_profile, &crate::cpu_profile::detect()) {
+            Some(values) => {
+                eprintln!(
+                    "launcher: CPU profile {}: {}",
+                    launch.cpu_profile,
+                    crate::cpu_profile::describe(values)
+                );
+                (values.workers, values.async_compute)
+            }
+            None => (launch.subrender_workers, launch.async_compute),
+        };
     child
         .env(
             "LARP_SUBRENDER_WORKERS",
-            match launch.subrender_workers {
+            match workers {
                 0 => "auto".to_owned(),
                 n => n.to_string(),
             },
@@ -528,15 +542,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
     }
-    if !launch.async_compute {
+    if !async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
     }
-    if launch.async_compute && launch.subrender_workers > 5 {
+    if async_compute && workers > 5 {
         // Never silent: the engine log says it too (`subrender.rs`).
         eprintln!(
             "launcher: {} subrender workers turn the game's async compute OFF (1 + {}x2 > 12 context slots) \
              unless async_compute_enabled is already off in settings.ini; choose Auto or 5 to keep it",
-            launch.subrender_workers, launch.subrender_workers
+            workers, workers
         );
     }
     if launch.weather_fix {
@@ -1264,6 +1278,40 @@ mod tests {
                 assert_eq!(vars.get(OsStr::new("LARP_ASYNC_COMPUTE")).copied().flatten(),
                     (!enabled).then(|| OsStr::new("0")));
             }
+        }
+    }
+
+    #[test]
+    fn cpu_profiles_override_manual_workers_at_launch() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: root.to_owned(),
+                larp_exe: root.join("tequila.exe"),
+                data_dir: root.join("data"),
+                cache_dir: root.join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Manual values that differ from every profile.
+        config.launch.subrender_workers = 6;
+        config.launch.async_compute = false;
+        for (profile, workers, async_off) in
+            [("custom", "6", true), ("safe", "5", false), ("hybrid", "5", false), ("x3d", "8", true)]
+        {
+            config.launch.cpu_profile = profile.into();
+            let child = prepare_command(&config, root, Kind::Play).unwrap();
+            let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
+            assert_eq!(vars[OsStr::new("LARP_SUBRENDER_WORKERS")], Some(OsStr::new(workers)), "{profile}");
+            assert_eq!(
+                vars.get(OsStr::new("LARP_ASYNC_COMPUTE")).copied().flatten(),
+                async_off.then(|| OsStr::new("0")),
+                "{profile}"
+            );
         }
     }
 
