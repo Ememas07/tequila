@@ -494,8 +494,10 @@ pub fn import_from_vodka(
         if !vcfg.paths.game_dir.as_os_str().is_empty() && vcfg.paths.game_dir.is_dir() {
             current_config.paths.game_dir = vcfg.paths.game_dir;
         }
-        if !vcfg.paths.cache_dir.as_os_str().is_empty() && vcfg.paths.cache_dir.is_dir() {
-            current_config.paths.cache_dir = vcfg.paths.cache_dir;
+        // The shader cache stays Tequila's own: adopting VODKA's cache folder
+        // made Tequila write into VODKA's profile, and clearing one cleared both.
+        if current_config.paths.cache_dir.as_os_str().is_empty() {
+            current_config.paths.cache_dir = tequila_base.join("cache");
         }
 
         // Preserve TEQUILA's isolated dataDir (ensure non-empty)
@@ -511,7 +513,8 @@ pub fn import_from_vodka(
         }
         current_config.launch = launch;
         // Note: current_config.paths.larp_exe, current_config.paths.shader_replace,
-        // current_config.paths.data_dir, and current_config.theme are intentionally untouched!
+        // current_config.paths.data_dir, current_config.paths.cache_dir and
+        // current_config.theme are intentionally untouched!
 
         imported_sections.push("Game paths & launch options".to_owned());
     }
@@ -665,7 +668,7 @@ mod tests {
 
         // Verify VODKA paths & options were imported
         assert_eq!(report.config.paths.game_dir, vodka_game);
-        assert_eq!(report.config.paths.cache_dir, vodka_cache);
+        assert_eq!(report.config.paths.cache_dir, teq_base.join("cache"));
         assert_eq!(report.config.launch.console, "series-x");
         assert!(report.config.launch.ultrawide);
         assert_eq!(report.config.launch.mip_bias, Some(-0.6));

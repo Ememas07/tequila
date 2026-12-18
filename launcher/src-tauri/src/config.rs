@@ -316,6 +316,14 @@ impl Config {
                     );
                     dirty = true;
                 }
+                if migrate_vodka_cache_dir(&mut config.paths, base) {
+                    eprintln!(
+                        "launcher: shader cache directory moved from VODKA's profile to {} \
+                         (VODKA's own cache is left untouched)",
+                        config.paths.cache_dir.display()
+                    );
+                    dirty = true;
+                }
                 let clamped = match config.launch.subrender_workers {
                     0 => 0,
                     n => n.clamp(5, 8),
@@ -621,6 +629,25 @@ pub fn follow_matching_engine(
     true
 }
 
+/// Profiles imported from VODKA before 0.5 adopted VODKA's cache folder
+/// (`%APPDATA%\app.skuza.vodka\cache`), so Tequila wrote its shaders into
+/// VODKA's profile and clearing one cache cleared the other. Such a path goes
+/// back to Tequila's own `<base>\cache`. Returns whether the path changed.
+pub fn migrate_vodka_cache_dir(paths: &mut Paths, base: &Path) -> bool {
+    let in_vodka_profile = paths.cache_dir.components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(VODKA_PROFILE_DIR))
+    });
+    if !in_vodka_profile {
+        return false;
+    }
+    paths.cache_dir = base.join("cache");
+    true
+}
+
+pub const VODKA_PROFILE_DIR: &str = "app.skuza.vodka";
+
 /// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
 /// subrender workers by default, indistinguishable from a choice; with async
 /// compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
@@ -890,6 +917,28 @@ mod tests {
         let mut paths = Paths { larp_exe: old.clone(), ..Paths::default() };
         assert!(!follow_matching_engine(&mut paths, &new_dir, "NEW", same));
         assert_eq!(paths.larp_exe, old);
+    }
+
+    #[test]
+    fn moves_cache_dir_out_of_vodka_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let vodka_cache = dir.path().join("App.Skuza.Vodka").join("cache");
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            serde_json::to_vec(&serde_json::json!({"paths": {"cacheDir": vodka_cache}})).unwrap(),
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.paths.cache_dir, dir.path().join("cache"));
+        // Persisted, so the next start does not move it again.
+        assert_eq!(Config::load(dir.path()).unwrap().paths.cache_dir, dir.path().join("cache"));
+
+        let mut own = Paths {
+            cache_dir: PathBuf::from(r"D:\shaders\tequila-cache"),
+            ..Paths::default()
+        };
+        assert!(!migrate_vodka_cache_dir(&mut own, dir.path()));
+        assert_eq!(own.cache_dir, PathBuf::from(r"D:\shaders\tequila-cache"));
     }
 
     #[test]
