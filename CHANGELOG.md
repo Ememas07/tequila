@@ -1,51 +1,34 @@
 # Changelog — Tequila
 
-## v0.4.0 (2026-12-18) — stability, visual fidelity, 0.2 smoothness, and multi-CPU/multi-GPU safety
+## v0.4.0 (2026-12-18) — visuals, smoothness, multi-GPU/8–12 GB VRAM & redesigned launcher
 
-### Visual fixes & fidelity
-- **Fixed translucent rectangle artifacts on horizon, door frames, and skin edges (`crates/larp-shader/src/emit/lower.rs`):** `LARP_FINITE_BLOOM` is now opt-in (off by default) because clamping every image read in the native translation of `7c649c422f6208e4` corrupted non-bloom exposure/mask textures whenever screen-effect stripping bypassed the HLSL replacement. `LARP_DECAL_FINITE_MATH` (`b9688048`, `c4183d3c`) and `LARP_SOUND_LEGACY_MULS` remain on by default.
-- **Wired live pre-DLSS `mip_bias` sampler rewriting (`crates/larp-gpu/src/sampler.rs`, `descriptor/host.rs`):** previously dead code; samplers created before DLSS activates now update dynamically when render scale changes (sharp textures under DLSS SR/RR).
-- **Fixed `df11dcd012cd7382` TAA2 wave-vote split (`shaders/replace/df11dcd012cd7382.compute.hlsl`):** flicker votes now OR across the full 64-thread 8×8 tile via `groupshared` memory rather than splitting at 32 lanes.
-- **Ported native LMB v0.6.3 `CS_SortRayTiles` fix (`crates/larp-shader/src/emit/lower.rs`, `exchanges.rs`):** eliminates RTX 20/30/40 black sky squares even when `LARP_SHADER_REPLACE=0` via LDS histogram scan (`LARP_LDS_SCAN`) and loop-exit limit folding (`LARP_GUARD_EXITS`, scoped to scan shaders + SortRayTiles by default, `all` for LMB's global mode).
-- **Mip pop-in & alias safety:** removed `PACE_BUDGET_MB` deferred mip stall (`0`), wired `keptagain::Guard` in `mips.rs`, and restored `LARP_DISCARD_ZERO=Auto` default (preventing uncleared alias-pool corruption).
-- **Pre-UI hudless for FSR Frame Generation (`crates/larp-gpu/src/fsrfg.rs`):** wired pre-UI hudless resource pass to prevent HUD ghosting under FSR FG.
-- **Visual safety clamps (`crates/larp-hle/src/settings.rs`, adapted from larp-more-better v0.6.3, GPL-3.0-or-later):**
-  - `rt_directional_shadows` held at Low by default (`LARP_RT_SUN_ABOVE_LOW=1` overrides).
-  - `global_illumination_quality` Ultra held at High by default (`LARP_RT_GI_ULTRA=1` overrides).
-  - `tree_quality` / `imposter_quality` clamped to title default (`LARP_TREES_ABOVE_RETAIL=1` overrides).
-  - `alpha_transmission` clamped to title default (`LARP_THIN_LIGHT_ABOVE_RETAIL=1` overrides).
-  - `rt_local_shadows` clamped to title default (`LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` overrides).
-  - `directional_screen_space_shadow_quality` held at `0` by default to prevent screen-space shadow clipping on cars, pedestrians, and edges (`LARP_SSS_ABOVE_OFF=1` overrides).
-  - `vrs_enabled` held at `off` by default to prevent 2×2 coarse shading artifacts on shadow edges and reflections (`LARP_VRS_ALLOW=1` overrides).
-  - `tree_tessellation_enabled` held at `off` by default even across upgraded `settings.ini` files to prevent flickering trees (`LARP_TREE_TESSELLATION_ALLOW=1` overrides).
-  - `volumetrics_raymarch_resolution_unclamped` held at `off` by default to keep volumetric occlusion aligned under DLSS (`LARP_VOLUMETRICS_UNCLAMPED_ALLOW=1` overrides).
-  - Opt-in shadow clamps supported via `LARP_SUN_SHADOWS_MEDIUM=1` and `LARP_SOFT_SHADOWS_LOW=1`.
+### Launcher & in-game overlay
+- **Redesigned desktop launcher (`1280×720` centered 16:9):** unified dark interface with custom artwork backdrop, sliding segmented controls, uppercase display headings, Fluxer + Buy Me a Coffee links, and a skippable 2-second signature intro on startup.
+- **New Tequila F9 performance HUD & pipeline progress card:** off-present glassmorphism F9 telemetry overlay and matching top pipeline compilation card.
+- **F10 settings menu polish:** fixed 4K FPS drop and 2 Hz synchronous redraws while the menu is open, and paused DLSS Frame Generation while the F10 menu is visible to prevent UI smearing under FG 2×/3×.
 
-### Smoothness, frame pacing & multi-CPU threading (Tequila 0.2 DNA)
-- **Restored Tequila 0.2 smoothness defaults (`crates/larp-core/src/thread_policy.rs`, `crates/larp-gpu/src/list/thin.rs`, `submitahead.rs`):** `LARP_SMT_POLICY` defaults to `HybridAuto` (honoring `LARP_CORES=free`), `thin::own_table` replaces the Windows `100 µs` sleep with 64-round spin + yield, thin translator pool defaults to `quantum=4`, `priority=above`, `early_priority=0`, `largest_first=0`, `threads=(avail/2).clamp(2, 8)`, and `LARP_SUBMIT_AHEAD` defaults off (opt-in `1/on/true/yes`).
-- **Fixed double frame-capping & FSR/XeFG cap (`crates/larp-gpu/src/reflex.rs`, `frame.rs`, `host.rs`):** `LARP_REFLEX_FRAME_LIMIT` now defaults off (matching VODKA v0.7.7) so Reflex does not fight `frame::Clock`, `reflex::fg_now()` recognizes FSR FG and XeFG alongside DLSS-G, `frame::set_window_focused` is wired to `WM_ACTIVATE`/`WM_ACTIVATEAPP` (`LARP_UNFOCUSED_FPS`), and `host::vblanks` whole-refresh VSync is wired.
-- **Unified multi-CPU pool sizing & LP-E core exclusion (`dstorage.rs`, `mips.rs`, `texevents.rs`, `placement.rs`):** unified hybrid DStorage cap (`e_cores.min(4)`), `mips`/`texevents` sized from effective frame LPS, `LARP_MIPS_PRECREATE=0` on `<= 16` LPS, scaled `LARP_MIPS_BURST_MIN` and `BACKS_MOST`, and LP-E core exclusion in `placement.rs`.
-- **Restored LMB/VODKA 8-worker subrender default on 16+ thread CPUs with synchronized async-compute safety (`apps/larp/src/subrender.rs`, `crates/larp-hle/src/settings.rs`):** expands recording workers to 8 on `>= 16` logical thread CPUs (8C/16T X3D, 6P+8E 20T, 12C/16C+) automatically — including when upgrading from an older `settings.ini` that carried `async_compute_enabled = on` — while keeping 5 built-in workers on `<= 15` logical threads to avoid 6-core oversubscription and partial 6-worker RT BLAS drops. Unlocks 4-way lighting split, phase-11 split, and ~40% fewer host submissions while calling `settings::force_async_compute_off()` so `+0x4f0` and `g_rdev_async_compute_enabled_q` stay strictly synchronized (`0.00` steady-state RT BLAS drops). Explicit `LARP_SUBRENDER_WORKERS=5` cleanly keeps 5 workers with title async compute untouched.
-- **Optimized per-submission host prep (`crates/larp-gpu/src/host.rs`, `shadow.rs`):** `card_before` skips the compute-flight walk and card sweep when no writes, copies, or dirty/sent card ranges are pending (`card_dirty_pending`).
+### Visual & shadow fixes
+- **Removed breakable-glass vanishing artifacts:** retired an unverified breakable-glass replacement shader that caused car windows and taillights to disappear at certain angles.
+- **Transparency & reflections under DLSS SR/RR:** combined the title transparency mask into DLSS SR/RR to eliminate perforated glass flicker, and wired live pre-DLSS `mip_bias` sampler rewriting for sharper textures.
+- **Artifacts, sky & TAA fixes:** resolved translucent rectangle artifacts on horizon/edges, ported native ray-tile sorting fixes to eliminate black sky squares even without shader replacements, fixed TAA2 full-tile flicker voting, and wired pre-UI hudless output for FSR Frame Generation.
+- **Shadow & visual safety defaults:** added built-in clamps against broken `[untested]` toggles (screen-space shadow clipping, VRS 2×2 coarse shading artifacts, flickering tree tessellation, unclamped volumetric raymarch under DLSS, and RT shadow/foliage bounds) and cleaned up the **PS5 Pro preset** (including automatic medium texture streaming under 14 GiB VRAM).
 
-### Stability, crash guards & WDDM stall recovery
-- **Gated `ads2` direct-heap recovery (`crates/larp-gpu/src/heapfeed.rs`, `host.rs`):** `Feed::recover_direct` and its `pad=0`/flush hot-path changes are opt-in behind `LARP_HEAP_RECOVER=1` (off by default); `slow_submit` tracing and the submit-ahead meter fix remain active.
-- **Barrier & Wave 4 fast-path safety:** `VODKA_SCOPED_BARRIERS`, `LARP_TWIN_FAST`, `LARP_TWIN_OPT`, and the five Wave 4 flags (`LARP_HEAP_PASS_CLAIM`, `LARP_STORE_PROVENANCE`, `LARP_DEEP_BARRIERS`, `LARP_COPY_BATCH_BARRIERS`, `LARP_HOST_OFFLOCK_PREP`) are unconditionally opt-in (off by default).
-- **Ported LMB v0.6.3 stability guards (GPL-3.0-or-later):**
-  - Freed child-entity null-vtable crash guard (`crates/larp-hle/src/crashguard.rs`, `LARP_CHILD_GUARD`).
-  - Record-set 16-bit capacity truncation guard (`crates/larp-hle/src/recguard.rs`, `LARP_RECSET_GUARD`).
-  - Always-on RT Ultra Q3 NaN / 8×8 dot-grid / `SR_DESTROY` double-free guards + opt-in RT tuning (`crates/larp-hle/src/rtultra.rs`, `LARP_RT_ULTRA`).
-  - WDDM paging `SubmissionStall` watchdog lease wired into `pipeline/make.rs` `feeder()` (`crates/larp-gpu/src/stall.rs`).
+### Performance, smoothness & multi-CPU threading
+- **Restored Tequila 0.2 smoothness defaults:** hybrid P/E-core thread scheduling (`HybridAuto`), spin-then-yield lock contention handling, tuned thin command-list workers, and `LARP_SUBMIT_AHEAD` opt-in.
+- **Smarter CPU scaling:** automatically expands recording workers to 8 on 16+ logical thread CPUs (with synchronized async-compute safety) while keeping 5 workers on 6-core CPUs, unified DirectStorage/mip pool sizing, and LP-E core exclusion.
+- **Lower CPU overhead:** lock-free 64 KiB radix page table for shadow buffer lookups, fast-path skip in `card_before` when no card work is pending, one-shot post-warmup NVIDIA DXCache trim, and measured NVIDIA Wave32 native-f16 shader pairs.
+- **Frame pacing & VSync:** fixed double frame-capping under Reflex, unified FSR FG / XeFG frame-cap handling, wired unfocused window FPS limiting, and added whole-refresh VSync support.
 
-### Multi-GPU (NVIDIA / AMD / Intel Arc) & 8–10 GB VRAM safety
-- **Draw distance scale (`draw_scale`)** restored to **`100%`** by default (preventing 2.25×–2.95× CPU/VRAM spikes on 6–8C CPUs and 8–10 GB GPUs); `PS5_PRO_PRESET` cleaned up (`draw_scale=100%`, `directional_screen_space_shadow_quality=0`, `local_shadow_quality=high`, `directional_shadow_quality=high`, `shadow_soft_shadows=high`, `shadow_long_shadows=off`, `rt_lod_light_shadows=off`, `bvh_quality=high`, `texture_streaming_quality=high`, `async_compute_enabled=off`, `vrs_enabled=off`, `tree_tessellation_enabled=off`) with vendor/VRAM guards (AMD→FSR, Intel→XeSS, RR only NVIDIA `>= 11 GiB`).
-- **8–10 GB VRAM parity with VODKA v0.7.7 & LMB v0.6.3:** `LARP_REFUSAL_PARK=1` default (VODKA A3), `4000 MiB` 8–10 GB streaming cap (LMB), `LARP_ALIAS_SHARE` `< 10 GiB` default + WDDM spill texheap trim, VODKA `6cf4b1b`/`f6426ea` Bind-pool `32 MiB` tight cap + two-window cold `Spare::trim`, full `ownedslab.rs` parity (`tight_over_budget`, `LARP_COPY_SLAB_BUDGET`, `LARP_COPY_SLAB_BINS`, and `flush_zeros` wired on host submissions), and `< 9.5 GiB` Ray Reconstruction VRAM guard (`LARP_RR_FORCE=1`).
-- **Vendor/architecture gating:** NVIDIA Wave32 gates on Ada `PROFILES`/`LMB_PROFILES` and Blackwell `STATIC_TUNE_TABLE`, `set_host_blackwell()` wired, `LARP_RT_TL_REFIT` Wine-only default, `LARP_RT_PARALLEL_BLAS` and `LARP_D3D_BG_WORK` NVIDIA-only defaults, native AMD opt-in `LARP_ALIAS_TILED=1`, Wave 7 `577248728544d74b` gated to NVIDIA + Wave32 `host_max_wave() >= 32` check + `LARP_SHADER_REPLACE=0` kill switch.
+### VRAM (8–12 GB) & multi-GPU support
+- **8–12 GB VRAM stability:** restored `100%` default draw distance (still configurable), stopped crediting texheap holes as free VRAM below 15 GiB, added bounded single-retry OOM commit give-back, refusal parking, tighter 8–10 GB streaming and bind-pool caps, copy-slab parity, and `< 9.5 GiB` Ray Reconstruction deferral under FG/recovery.
+- **AMD & Intel Arc gating:** properly gated NVIDIA-only and Wave32 shader replacements, tune tables, and parallel BLAS/background-work paths by GPU vendor, added native AMD `LARP_ALIAS_TILED=1` opt-in, and added a `LARP_SHADER_REPLACE=0` kill switch.
 
-### Versioning & UI
-- Bumped workspace, engine (`apps/larp`), launcher (`package.json`, `src-tauri/Cargo.toml`, `tauri.conf.json`), and UI fallbacks to **`0.4.0`**.
-- Replaced the stale `"0.2.0-dev"` `TEQUILA_BUILD_ID` fallback with dynamic `concat!(env!("CARGO_PKG_VERSION"), "-dev")` and updated the F10 overlay signature to `TEQUILA v0.4.0`.
-- Added `ATTRIBUTION.md` documenting upstream GPL-3.0-or-later provenance from VODKA and larp-more-better.
+### Stability & crash protection
+- **Stability guards:** added freed child-entity null-vtable crash guard, record-set capacity truncation guard, always-on RT Ultra safety guards, and WDDM paging-stall watchdog lease.
+- **Barrier & submission safety:** flushed pending enhanced barriers before indirect clamp and DLSS mask dispatches, kept experimental barrier/heap fast paths opt-in, and reset unsubmitted FSR-FG overlay upload flags cleanly.
+
+### Credits
+- Built on upstream **VODKA** (`skuza-oss/vodka`, GPL-3.0-or-later) with selected fixes and guards adapted from **larp-more-better (LMB)** and community contributors. See [ATTRIBUTION.md](ATTRIBUTION.md) for details.
 
 ## v0.3.0 (2026-12-16) — smoother frame times, lower memory, DLSS FG cap fix
 
