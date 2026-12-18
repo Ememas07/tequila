@@ -216,9 +216,9 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dlssPreset',
     label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
+    description: 'Transformer / CNN render preset for DLSS Super Resolution. Default requests Preset M (DLSS 4.5) and falls back to K on DLSS runtimes older than 310.4. Ray Reconstruction uses its own presets (E/F, or LARP_RR_PRESET).',
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', 'Default (M)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'dlssInt8',
