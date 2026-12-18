@@ -17,8 +17,9 @@
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
 //! shared mode. Route 6 is the pad speaker. This build folds it into route 2
-//! instead of creating a Pad group. With USB playback available we restore
-//! that group and play it on channels 1 and 2 (LARP_DS_SPEAKER=0 disables,
+//! instead of creating a Pad group. With USB playback available and
+//! LARP_DS_SPEAKER=1 we restore that group and play it on channels 1 and 2
+//! (off by default: the pad speaker stays silent unless asked for;
 //! LARP_DS_SPEAKER_GAIN_DB defaults to 0 dB). The mixer can skip either
 //! group independently, so each has its own queue.
 //!
@@ -313,6 +314,10 @@ fn gain_from_text(text: Option<&str>) -> f32 {
 
 fn gain_from_env() -> f32 {
     gain_from_text(std::env::var("LARP_HAPTICS_GAIN_DB").ok().as_deref())
+}
+
+fn speaker_enabled(text: Option<&str>) -> bool {
+    parse_haptics_setting(text) == HapticsSetting::ForceOn
 }
 
 fn speaker_gain(text: Option<&str>) -> f32 {
@@ -1211,8 +1216,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         std::ptr::copy_nonoverlapping(patch.as_ptr(), at as *mut u8, patch.len());
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
-    let enabled = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref())
-        != HapticsSetting::Off;
+    // Opt-in: route-6 sounds stay in the main mix unless LARP_DS_SPEAKER=1.
+    let enabled = speaker_enabled(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
     let gain = speaker_gain(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref());
     SPEAKER_GAIN.store(gain.to_bits(), Ordering::Relaxed);
     // SAFETY: still at startup. The speaker hooks check their own signatures
@@ -1678,6 +1683,16 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, [0.0; 4]);
+    }
+
+    #[test]
+    fn pad_speaker_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("auto")] {
+            assert!(!speaker_enabled(off), "{off:?}");
+        }
+        for on in [Some("1"), Some("on")] {
+            assert!(speaker_enabled(on), "{on:?}");
+        }
     }
 
     #[test]

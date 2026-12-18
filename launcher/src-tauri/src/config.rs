@@ -50,6 +50,10 @@ pub struct LaunchOptions {
     pub kept_mips_mb: Option<u64>,
     pub texture_policy: Option<String>,
     pub quad_prewarm: bool,
+    /// Set once quad prewarm was checked against the 0.4.1 RAM threshold.
+    /// Missing in older files: those are checked once by [`review_prewarm`].
+    #[serde(default)]
+    pub prewarm_reviewed: bool,
     pub rain_barriers: Option<String>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
@@ -126,8 +130,11 @@ impl LaunchOptions {
     }
 }
 
+/// Quad prewarm doubles the startup quad-mask pipelines. At 32 GiB that
+/// pushed the driver cache and the title's working set into paging while the
+/// list compiled, so the default is on only above 32 GiB (40 GiB and up).
 fn prewarm_for_ram(bytes: u64) -> bool {
-    bytes >= 24 * (1 << 30)
+    bytes >= 40 * (1 << 30)
 }
 
 #[cfg(windows)]
@@ -157,6 +164,7 @@ impl Default for LaunchOptions {
             kept_mips_mb: None,
             texture_policy: None,
             quad_prewarm: prewarm_for_ram(host_ram()),
+            prewarm_reviewed: true,
             rain_barriers: None,
             ultimate_edition: false,
             vice_city_pack: false,
@@ -298,6 +306,15 @@ impl Config {
                             "launcher: subrender workers moved from an inherited explicit count to Auto: \
                              more than 5 workers turn the game's async compute off (1 + 2n > 12 context slots); \
                              Auto still runs 8 when async_compute_enabled is off in settings.ini"
+                        );
+                    }
+                    dirty = true;
+                }
+                if !config.launch.prewarm_reviewed {
+                    if review_prewarm(&mut config.launch, host_ram()) {
+                        eprintln!(
+                            "launcher: quad prewarm turned off: profiles before 0.4.1 enabled it from 24 GiB, \
+                             it now defaults on only above 32 GiB of RAM; it can be turned back on in Settings"
                         );
                     }
                     dirty = true;
@@ -558,6 +575,18 @@ fn review_workers(launch: &mut LaunchOptions) -> bool {
     false
 }
 
+/// One-time check of profiles written before 0.4.1, which saved quad prewarm
+/// on from 24 GiB of RAM. The value is indistinguishable from a choice, so it
+/// is set once to the new default for this machine; a later choice is kept.
+/// Returns whether the value changed.
+fn review_prewarm(launch: &mut LaunchOptions, ram: u64) -> bool {
+    launch.prewarm_reviewed = true;
+    let wanted = prewarm_for_ram(ram);
+    let changed = launch.quad_prewarm != wanted;
+    launch.quad_prewarm = wanted;
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,15 +633,37 @@ mod tests {
     #[test]
     fn quad_prewarm_respects_memory_and_explicit_preferences() {
         assert!(!prewarm_for_ram(0));
-        assert!(!prewarm_for_ram((24 << 30) - 1));
-        assert!(prewarm_for_ram(24 << 30));
-        assert!(prewarm_for_ram(32 << 30));
+        assert!(!prewarm_for_ram(24 << 30));
+        assert!(!prewarm_for_ram(32 << 30));
+        assert!(!prewarm_for_ram((40 << 30) - 1));
+        assert!(prewarm_for_ram(40 << 30));
+        assert!(prewarm_for_ram(64 << 30));
         for enabled in [true, false] {
             let cfg: Config =
                 serde_json::from_value(serde_json::json!({"launch":{"quadPrewarm":enabled}}))
                     .unwrap();
             assert_eq!(cfg.launch.quad_prewarm, enabled);
         }
+    }
+
+    #[test]
+    fn inherited_quad_prewarm_follows_the_ram_threshold_once() {
+        // A 0.4.0 profile on 32 GiB: prewarm saved on, no review marker.
+        let mut old: Config =
+            serde_json::from_str(r#"{"launch":{"quadPrewarm":true}}"#).unwrap();
+        assert!(!old.launch.prewarm_reviewed);
+        assert!(review_prewarm(&mut old.launch, 32 << 30));
+        assert_eq!((old.launch.quad_prewarm, old.launch.prewarm_reviewed), (false, true));
+        // 64 GiB keeps it on; an off profile there gets the new default once.
+        let mut big: Config =
+            serde_json::from_str(r#"{"launch":{"quadPrewarm":true}}"#).unwrap();
+        assert!(!review_prewarm(&mut big.launch, 64 << 30));
+        assert!(big.launch.quad_prewarm);
+        // New profiles are reviewed already: a later explicit choice is kept.
+        let new = LaunchOptions::default();
+        assert!(new.prewarm_reviewed);
+        let saved = serde_json::to_string(&Config::default()).unwrap();
+        assert!(saved.contains("\"prewarmReviewed\":true"));
     }
 
     #[test]

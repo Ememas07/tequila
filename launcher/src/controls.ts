@@ -93,7 +93,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'quadPrewarm',
     label: 'Prepare LOD fade variants ahead (experimental)',
-    description: 'Builds the quad-mask pipeline variant used by the title\'s LOD cross-fades before the first fade, to avoid a first-time pop. Enabled by default with at least 24 GiB of RAM.',
+    description: 'Builds the quad-mask pipeline variant used by the title\'s LOD cross-fades before the first fade, to avoid a first-time pop. Enabled by default with more than 32 GB of RAM.',
     control: 'toggle',
   },
   {

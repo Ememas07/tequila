@@ -48,6 +48,17 @@ pub(crate) fn long_wait() {
     }
 }
 
+/// Physical RAM just ran short ([`crate::heaps::second`]): the driver's
+/// shader cache mappings are the largest pages to give back. Request a pass
+/// now rather than at the next completion.
+pub(crate) fn physical_pressure_rose() {
+    if let Some(worker) = WORKER.get()
+        && request_retrim(crate::pipeline::recovering_preloads())
+    {
+        worker.unpark();
+    }
+}
+
 fn request_retrim(preloading: bool) -> bool {
     if preloading {
         return false;

@@ -381,7 +381,10 @@ fn main() {
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| dir.join("launcher-config.json").is_file());
+                .filter(|dir| {
+                    dir.join("launcher-config.json").is_file()
+                        || dir.join("tequila-portable.txt").is_file()
+                });
             let base = if let Some(dir) = portable {
                 dir
             } else if user_data.is_dir() {

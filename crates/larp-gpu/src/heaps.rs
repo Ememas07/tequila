@@ -327,6 +327,13 @@ fn ram_pressure(previous: bool, headroom: Option<(u64, u64)>) -> bool {
     commit.min(physical) < if previous { 3 << 30 } else { 2 << 30 }
 }
 
+/// Whether entering RAM pressure (`was` to `now`) with physical RAM the
+/// short side asks the driver cache to trim its mappings: commit pressure
+/// alone is not relieved by unmapping pages.
+fn retrims_on_pressure(was: bool, now: bool, headroom: Option<(u64, u64)>) -> bool {
+    now && !was && headroom.is_some_and(|(commit, physical)| physical <= commit)
+}
+
 /// Room for [`UPLOAD_AMPLE`] spares: RAM headroom of [`UPLOAD_AMPLE_RAM`]
 /// both ways, at most half the shared video memory budget in use (where the
 /// upload heaps live), and the card under seven eighths of its own.
@@ -521,8 +528,12 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
     let headroom = crate::pipeline::avail_memory_headroom();
-    let ram = ram_pressure(low_ram(), headroom);
+    let was = low_ram();
+    let ram = ram_pressure(was, headroom);
     LOW_RAM.store(ram, Ordering::Relaxed);
+    if retrims_on_pressure(was, ram, headroom) {
+        crate::drivercache::physical_pressure_rose();
+    }
     if ram {
         crate::pager::reclaim_kept();
     }
@@ -1191,6 +1202,18 @@ mod tests {
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 76]), 1), 0);
         assert_eq!(upload_spares(false, None, Some([0, 0, 100, 75]), 1), UPLOAD_LIMIT);
         assert_eq!(upload_spares(false, None, Some([0, 0, 0, 76]), 1), UPLOAD_LIMIT);
+    }
+
+    #[test]
+    fn physical_pressure_onset_retrims_the_driver_cache() {
+        let gib = 1 << 30;
+        assert!(retrims_on_pressure(false, true, Some((8 * gib, gib))));
+        assert!(retrims_on_pressure(false, true, Some((gib, gib))));
+        // Commit-only pressure, staying under pressure, or no sample: no pass.
+        assert!(!retrims_on_pressure(false, true, Some((gib, 8 * gib))));
+        assert!(!retrims_on_pressure(true, true, Some((8 * gib, gib))));
+        assert!(!retrims_on_pressure(false, false, Some((8 * gib, gib))));
+        assert!(!retrims_on_pressure(false, true, None));
     }
 
     #[test]
