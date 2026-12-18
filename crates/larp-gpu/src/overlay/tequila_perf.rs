@@ -58,6 +58,9 @@ fn tequila_logo_pixels() -> &'static [[u8; 4]] {
 /// Logical widths (before outer drop-shadow padding and DPI/panel scaling).
 pub(crate) const SIMPLE_W: f32 = 360.0;
 pub(crate) const FULL_W: f32 = 416.0;
+/// The compact F9 view keeps its content but is drawn smaller than the Full
+/// view so it covers less of the game.
+pub(crate) const SIMPLE_SIZE: f32 = 0.8;
 /// Soft drop-shadow margin around the floating glass shell (logical px).
 const SHADOW_PAD: f32 = 10.0;
 /// Desired visual clearance from the top-left output edge (logical px).
@@ -841,8 +844,14 @@ impl HudLayout {
             && limiter_needs_two_lines(snap.limiter.as_ref(), inner_logical_w);
         let logical_h = estimate_logical_height(snap, theme, logical_chips.len(), limiter_two_line);
 
-        let (scale, inset) =
+        let (mut scale, mut inset) =
             compute_scale(logical_w, logical_h, out_w, out_h, dpi, client_height, panel_percent)?;
+        if snap.mode == HudMode::Simple {
+            // Same 1/16 quantization as compute_scale; never below its 0.5 floor.
+            scale = (((scale * SIMPLE_SIZE) * 16.0).floor() / 16.0).max(0.5).min(scale);
+            let shadow = (SHADOW_PAD * scale).round();
+            inset = ((CORNER_MARGIN * scale).round() - shadow).max(2.0) as u32;
+        }
         let s = |v: f32| v * scale;
 
         let pad = (SHADOW_PAD * scale).round();
