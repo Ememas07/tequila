@@ -12167,20 +12167,31 @@ impl Host {
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
-                let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
-                            t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
-                        ),
-                        _ => named = None,
+        //
+        // Wanted only for sends below: with no copies, no declared writes
+        // and no card range marked or sent unmerged, there are none, and
+        // the sweep is not made either (it would take nothing and change
+        // nothing; a range marked after this test stays noted for the next
+        // sweep, as one marked just after the sweep would). The test reads
+        // the sweep's hints without taking them, before the order is held.
+        let due = !declared.is_empty() || !copies.is_empty() || crate::shadow::card_dirty_pending();
+        let air = due
+            .then(|| {
+                self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
+                    let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
+                    let latest = live.last()?.0;
+                    let mut named: Option<FastSet<usize>> = Some(FastSet::default());
+                    for (_, t) in &live {
+                        match (t, named.as_mut()) {
+                            (Some(t), Some(n)) => n.extend(
+                                t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
+                            ),
+                            _ => named = None,
+                        }
                     }
-                }
-                Some((latest, named))
+                    Some((latest, named))
+                })
+                .flatten()
             })
             .flatten();
         // With the relay: the order of the queue is held from here until
@@ -12193,7 +12204,7 @@ impl Host {
             }
             None => 0,
         };
-        let mut dirty = crate::shadow::card_dirty(sent_as);
+        let mut dirty = if due { crate::shadow::card_dirty(sent_as) } else { Vec::new() };
         if declared.is_empty() && dirty.is_empty() && copies.is_empty() {
             return None;
         }

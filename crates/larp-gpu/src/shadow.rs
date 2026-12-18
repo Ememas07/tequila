@@ -620,11 +620,25 @@ fn mark_card_dirty(
 /// range marked after this is either taken by the sweep or sets the hint
 /// again for the next one.
 fn card_sweep_due(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
-    if !any_dirty.load(Ordering::Acquire) && active_sent.load(Ordering::Acquire) == 0 {
+    if !card_sweep_pending(any_dirty, active_sent) {
         return false;
     }
     any_dirty.swap(false, Ordering::AcqRel);
     true
+}
+
+/// [`card_sweep_due`]'s test alone, the hint left as it is: false means a
+/// sweep now finds nothing and changes nothing. A range marked after the
+/// test is the next sweep's, as one marked just after a sweep would be.
+fn card_sweep_pending(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool {
+    any_dirty.load(Ordering::Acquire) || active_sent.load(Ordering::Acquire) != 0
+}
+
+/// Whether [`card_dirty`] may find anything now, read without taking the
+/// hint: lets a submission with nothing else for the card skip the work
+/// it does only ahead of such a sweep ([`crate::host`]'s `card_before`).
+pub(crate) fn card_dirty_pending() -> bool {
+    card_sweep_pending(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT)
 }
 
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
@@ -7066,6 +7080,57 @@ mod card_dirty_tests {
         assert!(sent.lock().unwrap().is_empty());
         assert!(!has_sent.load(Ordering::Acquire));
         assert_eq!(active_sent.load(Ordering::Acquire), 0);
+    }
+
+    /// [`card_sweep_pending`] answers as [`card_sweep_due`] does in every
+    /// state of the two hints, and never takes `any_dirty`: when it says
+    /// false, a sweep then finds nothing and leaves every hint as it was, so
+    /// skipping that sweep changes nothing; a range marked after it is still
+    /// noted for the next one.
+    #[test]
+    fn card_sweep_pending_agrees_with_sweep_due_and_takes_nothing() {
+        for (dirty, sent) in [(false, 0), (true, 0), (false, 1), (true, 2)] {
+            let any_dirty = AtomicBool::new(dirty);
+            let active_sent = AtomicUsize::new(sent);
+            let pending = card_sweep_pending(&any_dirty, &active_sent);
+            assert_eq!(pending, dirty || sent != 0);
+            // The test alone takes nothing, however often it is asked.
+            assert_eq!(card_sweep_pending(&any_dirty, &active_sent), pending);
+            assert_eq!(any_dirty.load(Ordering::Acquire), dirty);
+            assert_eq!(active_sent.load(Ordering::Acquire), sent);
+            // The sweep that would follow agrees, and only it clears the hint.
+            assert_eq!(card_sweep_due(&any_dirty, &active_sent), pending);
+            assert!(!any_dirty.load(Ordering::Acquire));
+            assert_eq!(active_sent.load(Ordering::Acquire), sent);
+        }
+
+        // Clean: the skipped sweep would have found and changed nothing.
+        let dirty = Mutex::new(Vec::new());
+        let has_dirty = AtomicBool::new(false);
+        let sent = Mutex::new(Vec::new());
+        let has_sent = AtomicBool::new(false);
+        let any_dirty = AtomicBool::new(false);
+        let active_sent = AtomicUsize::new(0);
+        assert!(!card_sweep_pending(&any_dirty, &active_sent));
+        assert!(take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 1).is_empty());
+        assert!(!has_dirty.load(Ordering::Acquire) && !has_sent.load(Ordering::Acquire));
+        assert_eq!(active_sent.load(Ordering::Acquire), 0);
+
+        // A mark after the skipped test is pending for the next sweep, and
+        // taken by it.
+        mark_card_dirty(&dirty, &has_dirty, &any_dirty, 0, 64);
+        assert!(card_sweep_pending(&any_dirty, &active_sent));
+        assert!(card_sweep_due(&any_dirty, &active_sent));
+        assert_eq!(
+            take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 0, 2),
+            vec![(0, 64)]
+        );
+        // Sent but not yet merged: still pending with `any_dirty` clear.
+        assert!(!any_dirty.load(Ordering::Acquire));
+        assert!(card_sweep_pending(&any_dirty, &active_sent));
+        // Merged: nothing pending again.
+        assert!(take_card_dirty(&dirty, &has_dirty, &sent, &has_sent, &active_sent, 2, 3).is_empty());
+        assert!(!card_sweep_pending(&any_dirty, &active_sent));
     }
 
     /// Writers on several threads mark disjoint ranges of several cards
