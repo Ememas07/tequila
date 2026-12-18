@@ -879,7 +879,14 @@ pub(super) fn telemetry_epoch() -> u64 {
 
 fn publish(diagnosis: Option<Diagnosis>) {
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
-    if latest.map(|d| d.summary()) != diagnosis.map(|d| d.summary()) {
+    // The live busy % alone is no reason to redraw the settings menu on the
+    // present thread; the F10 header strip reads latest_sample() off-thread.
+    let key = |d: Diagnosis| match d {
+        Diagnosis::GpuBound { fix, .. } => Diagnosis::GpuBound { busy: 0.0, fix }.summary(),
+        Diagnosis::CpuBound { frame_generation, .. } => Diagnosis::CpuBound { busy: 0.0, frame_generation }.summary(),
+        d => d.summary(),
+    };
+    if latest.map(key) != diagnosis.map(key) {
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }
     *latest = diagnosis;
@@ -1793,8 +1800,12 @@ mod tests {
         publish(Some(d));
         assert_eq!(generation(), g);
         publish(Some(Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::Resolution }));
-        assert_ne!(generation(), g);
+        // Live busy % drift updates latest() without forcing a synchronous F10 redraw.
+        assert_eq!(generation(), g);
         assert_eq!(limiter().0, "GPU (96% busy) - lower DLSS mode or resolution");
+        // Changing diagnosis category or suggested fix still bumps generation().
+        publish(Some(Diagnosis::CpuBound { busy: 54.0, frame_generation: false }));
+        assert_ne!(generation(), g);
         publish(None);
         assert_eq!(limiter(), ("measuring...".to_owned(), Tone::Dim));
     }

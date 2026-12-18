@@ -1581,6 +1581,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if !ran {
+            crate::overlay::unsubmitted();
             return Show::NotSubmitted;
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
