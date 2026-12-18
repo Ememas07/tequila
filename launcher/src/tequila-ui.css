@@ -1257,12 +1257,17 @@
 .teq-shell .seg-btn {
   position: relative;
   z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 30px;
+  line-height: 1;
   border-radius: 7px;
   border: 0;
   background: transparent;
   font-size: 12px;
   font-weight: 600;
-  padding: 0 13px;
+  padding: 1px 13px 0;
   transition: color 180ms var(--teq-apple-ease), transform 140ms var(--teq-apple-ease);
 }
 
