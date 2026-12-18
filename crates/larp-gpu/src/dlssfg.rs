@@ -2439,6 +2439,12 @@ fn streamline_frame(
     if plain {
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
+    // Pause DLSS-G while the F10 settings menu is open so Optical Flow never
+    // interpolates/smears menu tabs across generated frames (F9 HUD stays on).
+    if crate::overlay::menu_shown() {
+        static MENU_ASIDE: AtomicU64 = AtomicU64::new(0);
+        return off(&mut earlier, &MENU_ASIDE, "f10_menu");
+    }
     let Some(inputs) = inputs else { return untagged(&mut earlier, &NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return untagged(&mut earlier, &NO_CAMERA, "no_camera");
