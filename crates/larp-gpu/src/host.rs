@@ -18809,8 +18809,9 @@ fn pick_exact_refresh(
             continue;
         }
         let candidate = crate::pacing::Refresh { num, den };
-        // Prefer exact integer match if `num == freq * den`, otherwise the
-        // highest fractional rate with the same integer floor (e.g. 60000/1001).
+        // Keep the highest rational rate whose truncation is GDI's `freq`
+        // (cross-multiplied, so no float): 60000/1001 over 59/1 for 59, and
+        // an exact `freq/1` only when no faster mode truncates to it.
         if best.is_none_or(|b| u64::from(candidate.num) * u64::from(b.den) > u64::from(b.num) * u64::from(candidate.den)) {
             best = Some(candidate);
         }
