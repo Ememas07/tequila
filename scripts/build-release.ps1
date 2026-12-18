@@ -264,6 +264,10 @@ if (-not ($sources | Where-Object Extension -EQ '.hlsl')) { throw 'No replacemen
 # Use the same relative names as the launcher, including the separate -Od
 # variant produced by apps/larp/build.rs for affected NVIDIA drivers.
 $shadowVariant = 'nvidia-od/191ecaed66eea3b1.compute.dxil'
+# Opt-in variants (apps/larp/build.rs VARIANTS): a source naming the define is
+# also built with it set into <folder>/. The loader reads them only while the
+# matching LARP_* switch is on.
+$variantDirs = [ordered]@{ 'pr245' = 'LARP_PR245'; 'facing-walk' = 'LARP_FACING_WALK' }
 $shaderFiles = [ordered]@{}
 foreach ($source in $sources) {
     $name = if ($source.Extension -eq '.hlsl') {
@@ -290,6 +294,20 @@ foreach ($source in $sources) {
             throw "Shader output '$variant' is incomplete or stale. Rebuild before packaging."
         }
         $shaderFiles[$shadowVariant] = $variant
+    }
+    if ($source.Extension -eq '.hlsl') {
+        $text = [IO.File]::ReadAllText($source.FullName)
+        foreach ($sub in $variantDirs.Keys) {
+            if (-not $text.Contains($variantDirs[$sub])) { continue }
+            $variantPath = Join-Path $shaderOutput "$sub\$name"
+            if (-not (Test-Path -LiteralPath $variantPath -PathType Leaf)) { throw "Missing shader output '$variantPath'." }
+            $variant = Get-Item -LiteralPath $variantPath
+            if ($variant.Length -lt 32 -or $variant.LastWriteTimeUtc -lt $source.LastWriteTimeUtc -or
+                ($latestInclude -and $variant.LastWriteTimeUtc -lt $latestInclude.LastWriteTimeUtc)) {
+                throw "Shader output '$variantPath' is incomplete or stale. Rebuild before packaging."
+            }
+            $shaderFiles["$sub/$name"] = $variant
+        }
     }
 }
 
@@ -343,6 +361,16 @@ if (Test-Path -LiteralPath $release) {
                     }
                     continue
                 }
+                if ($item.Name -eq 'shader-replace' -and $variantDirs.Contains($file.Name) -and
+                    $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    foreach ($variant in Get-ChildItem -LiteralPath $file.FullName -Force) {
+                        if ($variant.PSIsContainer -or ($variant.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $variant.Name -notmatch '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.dxil$') {
+                            throw "Move '$($variant.FullName)' out of the release folder before rebuilding."
+                        }
+                    }
+                    continue
+                }
                 if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                     $file.Name -notmatch $subfolders[$item.Name]) {
                     throw "Move '$($file.FullName)' out of the release folder before rebuilding."
@@ -366,6 +394,11 @@ try {
     }
     if ($shaderFiles.Contains($shadowVariant)) {
         New-Item -ItemType Directory -Path (Join-Path $payload 'shader-replace/nvidia-od') | Out-Null
+    }
+    foreach ($sub in $variantDirs.Keys) {
+        if ($shaderFiles.Keys | Where-Object { $_.StartsWith("$sub/") }) {
+            New-Item -ItemType Directory -Path (Join-Path $payload "shader-replace/$sub") | Out-Null
+        }
     }
     foreach ($name in $shaderFiles.Keys) {
         Copy-Item -LiteralPath $shaderFiles[$name].FullName -Destination (Join-Path $payload "shader-replace/$name")
@@ -439,6 +472,9 @@ try {
             'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
         }
         $deletes += 'RMDir "$INSTDIR\shader-replace\nvidia-od"'
+        foreach ($sub in $variantDirs.Keys) {
+            $deletes += 'RMDir "$INSTDIR\shader-replace\' + $sub + '"'
+        }
         Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
         Invoke-Build $repo @{} {
             & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi

@@ -614,7 +614,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         ) => Some(clean),
         ("shader-replace", Some(file)) => {
             let name = file.as_os_str().to_str()?;
-            let name = if name == "nvidia-od" {
+            let name = if crate::pcsetup::SHADER_SUBDIRS.contains(&name) {
                 iter.next()?.as_os_str().to_str()?
             } else {
                 name
@@ -830,7 +830,10 @@ fn collect_retired_shaders(
         let name = entry.file_name();
         let rel = relative.join(&name);
         let kind = entry.file_type()?;
-        if (relative.as_os_str().is_empty() && name.eq_ignore_ascii_case("nvidia-od"))
+        if (relative.as_os_str().is_empty()
+            && crate::pcsetup::SHADER_SUBDIRS
+                .iter()
+                .any(|d| name.eq_ignore_ascii_case(d)))
             || (!relative.as_os_str().is_empty() && kind.is_dir())
         {
             collect_retired_shaders(root, &rel, incoming, destinations)?;
@@ -1043,6 +1046,16 @@ mod tests {
     use tauri::http;
     use zip::write::SimpleFileOptions;
 
+
+    #[test]
+    fn shader_variant_folders_are_allowed() {
+        for sub in ["nvidia-od", "pr245", "facing-walk"] {
+            let entry = format!("shader-replace/{sub}/0123456789abcdef.compute.dxil");
+            assert!(allowed_release_entry(&entry).is_some(), "{entry}");
+        }
+        assert!(allowed_release_entry("shader-replace/other/0123456789abcdef.compute.dxil").is_none());
+        assert!(allowed_release_entry("shader-replace/pr245/x/0123456789abcdef.compute.dxil").is_none());
+    }
     #[test]
     fn latest_redirect_extracts_the_original_version_segment() {
         for (suffix, tag) in [
