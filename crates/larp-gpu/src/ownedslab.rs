@@ -49,6 +49,18 @@
 //! while the heaps kept, with it, stay within twice the copies alive and
 //! [`SLACK`] ([`may_grow`]). Past that a copy is committed on its own
 //! until copies are let go.
+//!
+//! **8 GB cards** (VODKA v0.7.7 `f6426ea`, GPL-3.0-or-later). On a tight
+//! card over its budget (`tight_over_budget`), the heap placed in last is not
+//! kept past its last copy: it goes with it, as the older ones do. With
+//! `LARP_COPY_SLAB_BUDGET=1` a new card heap is made only where the card's
+//! memory allows its growth (`crate::cardmem::may_grow`); refusing one sends
+//! each copy to a committed buffer of its own, which can cost more, so it is
+//! opt-in. With `LARP_COPY_SLAB_BINS=1` card copies are placed by producer and
+//! size class, each class in heaps of a few copies of its size (at most
+//! 2 MiB, fewer the more the heaps kept hold unplaced, [`bin_capacity`]), so a
+//! range given back fits the next copy of its class exactly. [`flush_zeros`]
+//! moves the zeroing of ranges given back along without a placement.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -350,12 +362,49 @@ fn may_grow(live: u64, kept: u64, size: u64, capacity: u64) -> bool {
             .saturating_add(SLACK)
 }
 
+/// The size classes of copies ([`ALIGN`] steps up to [`LARGEST`]), for
+/// `LARP_COPY_SLAB_BINS` (VODKA v0.7.7 `f6426ea`).
+const CLASSES: usize = (LARGEST / ALIGN) as usize;
+
+/// The bytes of a heap of one size class, for copies of `bytes` (a multiple of
+/// [`ALIGN`], at most [`LARGEST`]) with `slack` bytes of the heaps kept not
+/// placed: eight copies, four past 64 MiB of slack and two past 128 MiB, at
+/// most 2 MiB (VODKA v0.7.7 `f6426ea`, adapted from likecrank-dotcom #2008).
+fn bin_capacity(bytes: u64, slack: u64) -> u64 {
+    let slots = if slack >= 128 << 20 {
+        2
+    } else if slack >= 64 << 20 {
+        4
+    } else {
+        8
+    };
+    bytes * slots.min((2 << 20) / bytes).max(1)
+}
+
+/// How many bytes a heap [`Slabs`] makes holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sizing {
+    /// Always these.
+    Fixed(u64),
+    /// By the copy's size class ([`bin_capacity`]).
+    Bin,
+}
+
+impl Sizing {
+    fn capacity(self, bytes: u64, slack: u64) -> u64 {
+        match self {
+            Self::Fixed(capacity) => capacity,
+            Self::Bin => bin_capacity(bytes, slack),
+        }
+    }
+}
+
 /// The heaps copies are placed in: the one made last, held, and the older
 /// ones while copies hold them.
 struct Slabs<H> {
     counts: &'static Counts,
     /// The bytes of each heap made.
-    capacity: u64,
+    sizing: Sizing,
     now: Option<Arc<Slab<H>>>,
     older: Vec<Weak<Slab<H>>>,
 }
@@ -376,12 +425,40 @@ impl<H: Clone> Slabs<H> {
     }
 
     const fn with_capacity(counts: &'static Counts, capacity: u64) -> Self {
-        Slabs { counts, capacity, now: None, older: Vec::new() }
+        Slabs { counts, sizing: Sizing::Fixed(capacity), now: None, older: Vec::new() }
+    }
+
+    /// The heaps of one size class ([`bin_capacity`], `LARP_COPY_SLAB_BINS`).
+    const fn binned(counts: &'static Counts) -> Self {
+        Slabs { counts, sizing: Sizing::Bin, now: None, older: Vec::new() }
     }
 
     #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed<H>)> {
         self.place_with_gone(size, Want::Zeroed, false, make).placed
+    }
+
+    /// The heap placed in last is held no longer: it goes with its last copy,
+    /// as the older ones do (a tight card over its budget, VODKA v0.7.7
+    /// `f6426ea` `tight_over_budget`). What it was held by, to let go of
+    /// after the lock: the heap's last hold if no copy is in it.
+    fn let_go_spare(&mut self) -> Option<Arc<Slab<H>>> {
+        let now = self.now.take()?;
+        self.older.push(Arc::downgrade(&now));
+        Some(now)
+    }
+
+    /// The heaps alive with ranges to zero (`dirty`), and the others, held to
+    /// let go of after the lock (`gone`).
+    fn collect_dirty(&self, dirty: &mut Vec<Arc<Slab<H>>>, gone: &mut Vec<Arc<Slab<H>>>) {
+        let older = self.older.iter().filter_map(Weak::upgrade);
+        for slab in self.now.iter().cloned().chain(older) {
+            if lock(&slab.free).dirty.bytes > 0 {
+                dirty.push(slab);
+            } else {
+                gone.push(slab);
+            }
+        }
     }
 
     fn hand(&self, slab: Arc<Slab<H>>, at: u64, bytes: u64, dirty: bool) -> (H, u64, Placed<H>) {
@@ -397,6 +474,11 @@ impl<H: Clone> Slabs<H> {
     /// `make` if no heap alive holds it; `None` for a copy to commit on its
     /// own. With `collect`, the heaps with ranges to zero too.
     fn place_with_gone(&mut self, size: u64, want: Want, collect: bool, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        self.place_sized(size, want, collect, |_| make())
+    }
+
+    /// [`Self::place_with_gone`], `make` given the bytes of the heap to make.
+    fn place_sized(&mut self, size: u64, want: Want, collect: bool, make: impl FnOnce(u64) -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: Vec::new(), dirty: Vec::new() };
         if size == 0 || size > LARGEST {
             return out;
@@ -404,19 +486,12 @@ impl<H: Clone> Slabs<H> {
         let bytes = size.next_multiple_of(ALIGN);
         out.placed = self.find(bytes, want, &mut out.gone, make);
         if collect {
-            let older = self.older.iter().filter_map(Weak::upgrade);
-            for slab in self.now.iter().cloned().chain(older) {
-                if lock(&slab.free).dirty.bytes > 0 {
-                    out.dirty.push(slab);
-                } else {
-                    out.gone.push(slab);
-                }
-            }
+            self.collect_dirty(&mut out.dirty, &mut out.gone);
         }
         out
     }
 
-    fn find(&mut self, bytes: u64, want: Want, gone: &mut Vec<Arc<Slab<H>>>, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed<H>)> {
+    fn find(&mut self, bytes: u64, want: Want, gone: &mut Vec<Arc<Slab<H>>>, make: impl FnOnce(u64) -> Option<H>) -> Option<(H, u64, Placed<H>)> {
         if let Some(n) = self.now.clone() {
             let got = lock(&n.free).take(bytes, want);
             if let Some((at, dirty)) = got {
@@ -440,12 +515,14 @@ impl<H: Clone> Slabs<H> {
             self.older.push(Arc::downgrade(&old));
             gone.push(old);
         }
-        let (counts, capacity) = (self.counts, self.capacity);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, capacity) {
+        let counts = self.counts;
+        let (live, kept) = (counts.live.load(Relaxed), counts.kept.load(Relaxed));
+        let capacity = self.sizing.capacity(bytes, kept.saturating_sub(live));
+        if !may_grow(live, kept, bytes, capacity) {
             return None;
         }
         let (at, end) = fit_in(0, bytes, capacity)?;
-        let heap = make()?;
+        let heap = make(capacity)?;
         counts.kept.fetch_add(capacity, Relaxed);
         let free = Free { next: end, capacity, ..Free::default() };
         let slab = Arc::new(Slab { heap, counts, capacity, free: Mutex::new(free) });
@@ -467,6 +544,63 @@ static SHARED_COUNTS: Counts = Counts {
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::with_capacity(&COUNTS, CARD_HEAP));
 static UPLOADED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::with_capacity(&COUNTS, CARD_HEAP));
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS));
+/// `LARP_COPY_SLAB_BINS`: the card's heaps by producer and size class, under
+/// the same budget (VODKA v0.7.7 `f6426ea`).
+static OWNED_BINS: [Mutex<Slabs<ID3D12Heap>>; CLASSES] = [const { Mutex::new(Slabs::binned(&COUNTS)) }; CLASSES];
+static UPLOADED_BINS: [Mutex<Slabs<ID3D12Heap>>; CLASSES] = [const { Mutex::new(Slabs::binned(&COUNTS)) }; CLASSES];
+
+/// The size class of a copy of `size` bytes (1 to [`LARGEST`]).
+fn class(size: u64) -> usize {
+    (size.clamp(1, LARGEST).next_multiple_of(ALIGN) / ALIGN - 1) as usize
+}
+
+/// The card heaps a copy of `size` bytes goes to: GPU-owned or `uploaded`,
+/// with `bins` by its size class ([`class`]).
+fn card_slabs(uploaded: bool, size: u64, bins: bool) -> &'static Mutex<Slabs<ID3D12Heap>> {
+    match (uploaded, bins && size != 0 && size <= LARGEST) {
+        (false, false) => &SLABS,
+        (true, false) => &UPLOADED,
+        (false, true) => &OWNED_BINS[class(size)],
+        (true, true) => &UPLOADED_BINS[class(size)],
+    }
+}
+
+/// `LARP_COPY_SLAB_BINS=1`: card copies by producer and size class
+/// (VODKA v0.7.7 `f6426ea`; off by default there too).
+fn bins_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_SLAB_BINS").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: bin copy slabs by producer and size (LARP_COPY_SLAB_BINS)");
+        on
+    })
+}
+
+/// `LARP_COPY_SLAB_BUDGET=1`: a new card heap only where the card's memory
+/// allows its growth (VODKA v0.7.7 `f6426ea`).
+fn budget_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COPY_SLAB_BUDGET").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: gate copy slab growth on card budget (LARP_COPY_SLAB_BUDGET)");
+        on
+    })
+}
+
+/// Refusing a heap sends each copy to a committed buffer of its own, which can
+/// cost more memory than growing even on a tight budget: only an `explicit`
+/// gate asks `may_grow` (VODKA v0.7.7 `f6426ea`).
+fn growth_allowed(explicit: bool, capacity: u64, may_grow: impl FnOnce(u64) -> bool) -> bool {
+    !explicit || may_grow(capacity)
+}
+
+/// A card under [`crate::cardmem::tight_budget`] (8 GB) using more than its
+/// budget: no empty heap is kept for the next copies (VODKA v0.7.7 `f6426ea`).
+/// Asked outside the heaps' locks, so the card's figures are never taken under
+/// them.
+fn tight_over_budget() -> bool {
+    crate::cardmem::tight_budget() && crate::cardmem::figures().is_some_and(|f| f.over_budget())
+}
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
@@ -525,7 +659,7 @@ fn want(shared: bool) -> Want {
 /// A zeroed range for an owned copy, or None to commit on its own. The
 /// caller attaches the buffer it places there ([`Placed::attach`]).
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_in(&SLABS, size)
+    place_in(card_slabs(false, size, bins_enabled()), size)
 }
 
 /// [`place`] in the heaps of `slabs`: GPU-owned or uploaded copies.
@@ -536,14 +670,60 @@ fn place_in(slabs: &Mutex<Slabs<ID3D12Heap>>, size: u64) -> Option<(ID3D12Heap, 
     let want = want(false);
     let idle = ZEROER_IDLE.load(Relaxed);
     let collect = want == Want::Zeroed && idle && COUNTS.dirty.load(Relaxed) > 0;
-    let out = lock(slabs).place_with_gone(size, want, collect, || make(false, CARD_HEAP));
+    let (gate, spare_gone) = (budget_gate_enabled(), tight_over_budget());
+    let make_card = |capacity| growth_allowed(gate, capacity, crate::cardmem::may_grow).then(|| make(false, capacity)).flatten();
+    let (out, spare) = place_card(slabs, size, want, collect, spare_gone, make_card);
     drop(out.gone);
+    drop(spare);
     // Retire a flight even if pressure fell. Only a new collection can
     // start a batch, and finish() only polls the fence.
     if collect || !idle {
         Zeroer::pump(out.dirty);
     }
     out.placed
+}
+
+/// A card placement in `slabs` ([`Slabs::place_sized`]); with `spare_gone`
+/// ([`tight_over_budget`]) the heap placed in last is then held no longer
+/// ([`Slabs::let_go_spare`]). What the placement and that let go of is the
+/// caller's to drop, after the lock.
+fn place_card<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    want: Want,
+    collect: bool,
+    spare_gone: bool,
+    make: impl FnOnce(u64) -> Option<H>,
+) -> (Placing<H>, Option<Arc<Slab<H>>>) {
+    let mut locked = lock(slabs);
+    let out = locked.place_sized(size, want, collect, make);
+    let spare = if spare_gone { locked.let_go_spare() } else { None };
+    drop(locked);
+    (out, spare)
+}
+
+/// VODKA v0.7.7 `f6426ea`'s `flush_slab_zeros`, for the host to call as it
+/// submits: the zeroing of the card heaps' ranges given back moves along
+/// without waiting for the next placement (a batch done is ended, which lets
+/// go of its buffers and heaps, and one is started for what is left to
+/// zero). Only what no other thread holds now.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn flush_zeros() {
+    let idle = ZEROER_IDLE.load(Relaxed);
+    if !enabled() || idle && COUNTS.dirty.load(Relaxed) == 0 || want(false) != Want::Zeroed {
+        return;
+    }
+    let (mut dirty, mut gone) = (Vec::new(), Vec::new());
+    if idle {
+        let card = [&SLABS, &UPLOADED].into_iter().chain(&OWNED_BINS).chain(&UPLOADED_BINS);
+        for slabs in card {
+            if let Ok(locked) = slabs.try_lock() {
+                locked.collect_dirty(&mut dirty, &mut gone);
+            }
+        }
+    }
+    drop(gone);
+    Zeroer::pump(dirty);
 }
 
 #[cfg(test)]
@@ -584,7 +764,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(ID3D12Resource, 
         // The CPU maps these: a range given back is zeroed here.
         place_wanting(&SHARED, size, true, want(true), || make(true, HEAP))?
     } else {
-        place_in(&UPLOADED, size)?
+        place_in(card_slabs(true, size, bins_enabled()), size)?
     };
     let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
     if !crate::poolheap::hold(&buffer, &heap) {
@@ -1479,5 +1659,160 @@ mod tests {
         let (placed, committed, live, kept) = churn(true, |n| (n % 7 != 0).then_some(300));
         assert_eq!((placed, committed), (200_000, 0));
         assert!(kept <= live + 3 * HEAP, "kept {kept} live {live}");
+    }
+
+    // VODKA v0.7.7 `f6426ea` 8 GB pieces (GPL-3.0-or-later).
+
+    #[test]
+    fn bin_heaps_hold_a_few_copies_of_their_class_and_shrink_with_slack() {
+        assert_eq!(bin_capacity(ALIGN, 0), 8 * ALIGN);
+        assert_eq!(bin_capacity(ALIGN, 64 << 20), 4 * ALIGN);
+        assert_eq!(bin_capacity(ALIGN, 128 << 20), 2 * ALIGN);
+        assert_eq!(bin_capacity(4 * ALIGN, 0), 2 << 20);
+        // never past 2 MiB, never under one copy
+        assert_eq!(bin_capacity(LARGEST, 0), 2 << 20);
+        assert_eq!(bin_capacity(LARGEST, 1 << 30), 2 << 20);
+        for bytes in (1..=CLASSES as u64).map(|k| k * ALIGN) {
+            for slack in [0, 64 << 20, 128 << 20] {
+                let cap = bin_capacity(bytes, slack);
+                assert!(cap >= bytes && cap <= 2 << 20 && cap % bytes == 0, "{bytes} {slack}: {cap}");
+            }
+        }
+        assert_eq!(Sizing::Fixed(CARD_HEAP).capacity(ALIGN, 1 << 30), CARD_HEAP);
+    }
+
+    #[test]
+    fn copies_go_to_the_bin_of_their_producer_and_size_class() {
+        assert_eq!((class(1), class(ALIGN), class(ALIGN + 1), class(LARGEST)), (0, 0, 1, CLASSES - 1));
+        let is = |a: &Mutex<Slabs<ID3D12Heap>>, b: &Mutex<Slabs<ID3D12Heap>>| std::ptr::eq(a, b);
+        assert!(is(card_slabs(false, 3 * ALIGN, false), &SLABS));
+        assert!(is(card_slabs(true, 3 * ALIGN, false), &UPLOADED));
+        assert!(is(card_slabs(false, 3 * ALIGN, true), &OWNED_BINS[2]));
+        assert!(is(card_slabs(true, 3 * ALIGN - 1, true), &UPLOADED_BINS[2]));
+        assert!(is(card_slabs(true, LARGEST, true), &UPLOADED_BINS[CLASSES - 1]));
+        // (what no heap takes keeps the producer's heaps, which refuse it)
+        assert!(is(card_slabs(false, 0, true), &SLABS));
+        assert!(is(card_slabs(true, LARGEST + 1, true), &UPLOADED));
+    }
+
+    #[test]
+    fn a_bin_fills_heaps_of_its_class_and_reuses_their_ranges_exactly() {
+        let c = counts();
+        let mut slabs = Slabs::<u32>::binned(c);
+        let mut made = Vec::new();
+        let mut placed: Vec<_> = (0..9)
+            .map(|_| {
+                slabs
+                    .place_sized(ALIGN, Want::Zeroed, false, |cap| {
+                        made.push(cap);
+                        Some(made.len() as u32)
+                    })
+                    .placed
+                    .unwrap()
+            })
+            .collect();
+        // eight in a heap of eight copies, the ninth in a second, smaller with the slack
+        assert_eq!(made, [8 * ALIGN, 8 * ALIGN]);
+        assert_eq!(placed.iter().filter(|p| p.0 == 1).count(), 8);
+        assert_eq!(c.kept.load(Relaxed), 16 * ALIGN);
+        // a range given back (and zeroed) is the next copy's
+        let (_, at, mut gone) = placed.remove(3);
+        let lease = gone.take_lease().unwrap();
+        drop(gone);
+        drop(lease);
+        let slab = slabs.older.iter().find_map(Weak::upgrade).unwrap();
+        let (dirty_at, len) = lock(&slab.free).dirty.take_front(u64::MAX)[0];
+        assert_eq!((dirty_at, len), (at, ALIGN));
+        lock(&slab.free).zeroed(at, ALIGN);
+        drop(slab);
+        // (the heap placed in last is filled first)
+        let rest: Vec<_> =
+            (0..7).map(|_| slabs.place_sized(ALIGN, Want::Zeroed, false, |_| unreachable!()).placed.unwrap()).collect();
+        assert!(rest.iter().all(|p| p.0 == 2));
+        let again = slabs.place_sized(ALIGN, Want::Zeroed, false, |_| unreachable!()).placed.unwrap();
+        assert_eq!((again.0, again.1), (1, at));
+        drop((placed, rest, again));
+    }
+
+    #[test]
+    fn the_budget_gate_asks_the_card_only_when_set() {
+        assert!(growth_allowed(false, CARD_HEAP, |_| unreachable!()));
+        assert!(growth_allowed(true, CARD_HEAP, |cap| cap == CARD_HEAP));
+        assert!(!growth_allowed(true, CARD_HEAP, |_| false));
+        // a refused heap consumes nothing: the copy is committed on its own
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32>::with_capacity(c, CARD_HEAP));
+        let (out, spare) = place_card(&slabs, ALIGN, Want::Zeroed, false, false, |cap| {
+            growth_allowed(true, cap, |_| false).then_some(1)
+        });
+        assert!(out.placed.is_none() && spare.is_none());
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+        let (out, _) = place_card(&slabs, ALIGN, Want::Zeroed, false, false, |cap| growth_allowed(true, cap, |_| true).then_some(2));
+        assert_eq!(out.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+    }
+
+    #[test]
+    fn tight_and_over_budget_the_last_heap_goes_with_its_last_copy() {
+        for spare_gone in [false, true] {
+            let c = counts();
+            let slabs = Mutex::new(Slabs::<u32>::with_capacity(c, CARD_HEAP));
+            let (mut out, spare) = place_card(&slabs, ALIGN, Want::Zeroed, false, spare_gone, |_| Some(1));
+            let first = out.placed.take().unwrap();
+            assert_eq!(spare.is_some(), spare_gone);
+            drop((out, spare));
+            // the next copy still goes to that heap while copies hold it
+            let (mut out, spare) = place_card(&slabs, ALIGN, Want::Zeroed, false, spare_gone, |_| unreachable!());
+            let second = out.placed.take().unwrap();
+            assert_eq!((second.0, second.1), (1, ALIGN));
+            drop((out, spare));
+            assert_eq!(lock(&slabs).now.is_some(), !spare_gone);
+            drop((first, second));
+            // held as the spare, or gone with its copies
+            let kept = if spare_gone { 0 } else { CARD_HEAP };
+            assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, kept));
+        }
+    }
+
+    #[test]
+    fn a_spare_let_go_is_released_after_the_lock() {
+        struct Probe(Weak<Mutex<Slabs<Arc<Probe>>>>, Arc<AtomicU64>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(slabs) = self.0.upgrade() {
+                    assert!(slabs.try_lock().is_ok(), "heap released under the placement lock");
+                    self.1.fetch_add(1, Relaxed);
+                }
+            }
+        }
+        let c = counts();
+        let slabs = Arc::new(Mutex::new(Slabs::with_capacity(c, CARD_HEAP)));
+        let released = Arc::new(AtomicU64::new(0));
+        let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
+        let (out, spare) = place_card(&slabs, ALIGN, Want::Zeroed, false, false, |_| Some(make()));
+        drop((out, spare));
+        assert_eq!(released.load(Relaxed), 0);
+        // over budget on a tight card, a placement that fails lets go of the empty spare
+        set_next(&slabs, CARD_HEAP);
+        let (out, spare) = place_card(&slabs, ALIGN, Want::Zeroed, false, true, |_| None);
+        assert!(out.placed.is_none());
+        drop((out, spare));
+        assert_eq!(released.load(Relaxed), 1);
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn dirty_heaps_are_collected_for_zeroing_and_the_rest_let_go() {
+        let c = counts();
+        let mut slabs = Slabs::<u32>::with_capacity(c, CARD_HEAP);
+        let (_, _, mut a) = slabs.place(ALIGN, || Some(1)).unwrap();
+        let kept = slabs.place(ALIGN, || unreachable!()).unwrap();
+        drop(a.take_lease());
+        let (mut dirty, mut gone) = (Vec::new(), Vec::new());
+        slabs.collect_dirty(&mut dirty, &mut gone);
+        assert_eq!((dirty.len(), gone.len()), (1, 0));
+        drop((a, dirty));
+        // no copy machinery here: nothing to flush, and no host to ask
+        flush_zeros();
+        drop(kept);
     }
 }
