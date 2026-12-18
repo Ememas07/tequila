@@ -292,7 +292,7 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'viceCityPack',
-    label: 'Vice City Pack',
+    label: 'Bonus Add-On Pack',
     description: 'Owned add-on entitlement · 9PLVSSH8849X',
     control: 'toggle',
   },

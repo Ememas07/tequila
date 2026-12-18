@@ -1,14 +1,15 @@
 /**
- * Cinematic Tequila Signature Splash Intro.
+ * Cinematic Apple "Hello"-style Tequila Signature Splash Intro.
  *
- * Uses an animated SVG stroke-dashoffset mask aligned pixel-for-pixel over the
- * real chrome `tequila-logo.png` (560x276):
- *   1. The "T" pops and draws smoothly (0 -> 300ms)
- *   2. "equila" writes across in cursive motion (240 -> 860ms)
- *   3. The curved signature underline sweeps underneath (780 -> 1120ms)
- *   4. Smooth fade reveal into the launcher (~1.35s total)
+ * Uses per-letter SVG stroke-dashoffset calligraphy paths aligned pixel-for-pixel
+ * over the real chrome `tequila-logo.png` (560x276):
+ *   1. "T" draws first (crossbar -> stem)
+ *   2. "e" -> "q" -> "u" -> "i" -> "l" -> "a" write smoothly letter by letter
+ *   3. The dot over the "i" taps into place
+ *   4. The curved signature underline sweeps underneath in one fluid gesture
+ *   5. Fine chrome sparkles settle, then smooth dissolve into the launcher
  *
- * Instant skip on any click or keypress from frame 0 — never forced.
+ * Instant skip on any click or keypress from millisecond 0 — never forced.
  */
 
 export function playSignatureSplash(
@@ -30,34 +31,53 @@ export function playSignatureSplash(
     <div class="teq-splash-vignette"></div>
     <div class="teq-splash-stage">
       <div class="teq-splash-glow" aria-hidden="true"></div>
-      <svg class="teq-splash-svg" viewBox="0 0 560 276" width="440" height="217" aria-label="Tequila">
+      <svg class="teq-splash-svg" viewBox="0 0 560 276" width="460" height="227" aria-label="Tequila">
         <defs>
           <mask id="teq-sig-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="560" height="276">
             <rect x="0" y="0" width="560" height="276" fill="black" />
-            <!-- 1. "T" top crossbar + stem -->
+            <!-- 1. T (crossbar then stem) -->
             <path class="sig-stroke sig-t-bar"
-              d="M 4 122 Q 112 78 224 44"
-              fill="none" stroke="white" stroke-width="58" stroke-linecap="round" pathLength="100" />
+              d="M 8 118 Q 100 84 210 54"
+              fill="none" stroke="white" stroke-width="34" stroke-linecap="round" pathLength="100" />
             <path class="sig-stroke sig-t-stem"
-              d="M 118 82 L 30 264"
-              fill="none" stroke="white" stroke-width="52" stroke-linecap="round" pathLength="100" />
-            <!-- 2. "equila" cursive sweep -->
-            <path class="sig-stroke sig-equila"
-              d="M 96 188 C 122 142, 168 122, 152 162 C 134 202, 118 206, 168 176 C 204 148, 246 104, 240 124 C 228 164, 200 226, 188 264 M 234 156 C 266 116, 286 92, 276 134 C 264 176, 292 166, 326 100 C 310 144, 304 166, 344 138 C 368 118, 378 86, 368 118 C 356 154, 384 140, 448 16 C 424 72, 400 132, 424 134 C 454 134, 496 66, 502 82 C 488 124, 514 126, 558 74"
-              fill="none" stroke="white" stroke-width="64" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
-            <!-- Dot over the "i" + top sparkles -->
-            <circle class="sig-dot sig-i-dot" cx="384" cy="58" r="26" fill="white" />
-            <!-- 3. Signature underline swash -->
+              d="M 110 88 Q 74 166 34 252"
+              fill="none" stroke="white" stroke-width="32" stroke-linecap="round" pathLength="100" />
+            <!-- 2. e -->
+            <path class="sig-stroke sig-e"
+              d="M 108 168 Q 146 154 152 134 Q 154 118 134 128 Q 96 152 102 186 Q 108 206 146 184 L 170 164"
+              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 3. q -->
+            <path class="sig-stroke sig-q"
+              d="M 228 116 Q 204 108 182 142 Q 166 172 186 178 Q 208 172 242 108 L 190 254"
+              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 4. u -->
+            <path class="sig-stroke sig-u"
+              d="M 280 98 L 258 152 Q 256 170 280 150 L 324 92 L 306 144 Q 308 158 342 126"
+              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 5. i -->
+            <path class="sig-stroke sig-i"
+              d="M 372 84 L 352 132 Q 356 148 394 114"
+              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 6. l -->
+            <path class="sig-stroke sig-l"
+              d="M 394 114 Q 424 62 448 16 L 400 124 Q 402 140 438 112"
+              fill="none" stroke="white" stroke-width="32" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 7. a -->
+            <path class="sig-stroke sig-a"
+              d="M 490 68 Q 466 64 446 106 Q 440 126 462 118 L 498 76 L 488 114 Q 496 124 538 86"
+              fill="none" stroke="white" stroke-width="30" stroke-linecap="round" stroke-linejoin="round" pathLength="100" />
+            <!-- 8. Dot on the "i" -->
+            <circle class="sig-dot sig-i-dot" cx="386" cy="56" r="22" fill="white" />
+            <!-- 9. Signature underline swash -->
             <path class="sig-stroke sig-underline"
-              d="M 68 268 Q 272 192 430 172 Q 486 168 492 212"
-              fill="none" stroke="white" stroke-width="46" stroke-linecap="round" pathLength="100" />
-            <!-- Soft full-frame lock at completion so every chrome sparkle shows 100% -->
+              d="M 72 262 Q 268 186 436 168 Q 486 164 486 204"
+              fill="none" stroke="white" stroke-width="28" stroke-linecap="round" pathLength="100" />
+            <!-- 10. Soft full-frame lock at completion so chrome sparkles bloom cleanly -->
             <rect class="sig-final-fill" x="0" y="0" width="560" height="276" fill="white" />
           </mask>
         </defs>
         <image href="${logoUrl}" x="0" y="0" width="560" height="276" mask="url(#teq-sig-mask)" preserveAspectRatio="xMidYMid meet" />
       </svg>
-      <div class="teq-splash-sub">VICE CITY &middot; PC RUNTIME</div>
     </div>
     <div class="teq-splash-skip">Click anywhere to skip</div>
   `
@@ -75,7 +95,7 @@ export function playSignatureSplash(
     splash.classList.add(fast ? 'is-skip' : 'is-leaving')
     window.setTimeout(() => {
       splash.remove()
-    }, fast ? 170 : 380)
+    }, fast ? 160 : 480)
   }
 
   const onKey = (e: KeyboardEvent) => {
@@ -86,6 +106,6 @@ export function playSignatureSplash(
   splash.addEventListener('pointerdown', () => dismiss(true), { once: true })
   window.addEventListener('keydown', onKey, true)
 
-  // Auto-dismiss right after the signature underline completes.
-  autoTimer = window.setTimeout(() => dismiss(false), 1480)
+  // Auto-dismiss cleanly after the signature finishes and breathes for a beat.
+  autoTimer = window.setTimeout(() => dismiss(false), 4350)
 }

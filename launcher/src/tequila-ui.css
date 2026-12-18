@@ -132,60 +132,83 @@
 .teq-splash-svg {
   position: relative;
   z-index: 1;
-  width: min(440px, 70vw);
+  width: min(460px, 72vw);
   height: auto;
   overflow: visible;
-  filter: drop-shadow(0 16px 38px rgba(0, 0, 0, 0.72));
-  animation: teqSplashLogoSettle 1200ms var(--teq-apple-ease) forwards;
+  filter: drop-shadow(0 18px 42px rgba(0, 0, 0, 0.76));
+  animation: teqSplashLogoSettle 3600ms var(--teq-apple-ease) forwards;
 }
 
 .teq-splash .sig-stroke {
-  stroke-dasharray: 102;
-  stroke-dashoffset: 102;
+  stroke-dasharray: 104;
+  stroke-dashoffset: 104;
 }
 
-/* 1. "T" pops and draws smoothly */
+/* Apple "Hello"-paced letter-by-letter calligraphy choreography (~3.9s total) */
+/* 1. "T" — confident opening stroke */
 .teq-splash .sig-t-bar {
-  animation: teqSigDraw 230ms cubic-bezier(0.22, 1, 0.36, 1) 40ms forwards;
+  animation: teqSigDraw 340ms cubic-bezier(0.26, 0.08, 0.22, 1) 120ms forwards;
 }
 
 .teq-splash .sig-t-stem {
-  animation: teqSigDraw 210ms cubic-bezier(0.22, 1, 0.36, 1) 140ms forwards;
+  animation: teqSigDraw 340ms cubic-bezier(0.24, 0.08, 0.24, 1) 380ms forwards;
 }
 
-/* 2. "equila" writes across in cursive flow */
-.teq-splash .sig-equila {
-  animation: teqSigDraw 620ms cubic-bezier(0.32, 0.04, 0.24, 1) 250ms forwards;
+/* 2. "e" -> "q" -> "u" -> "i" -> "l" -> "a" — fluid cursive letter by letter */
+.teq-splash .sig-e {
+  animation: teqSigDraw 420ms cubic-bezier(0.32, 0.04, 0.28, 1) 740ms forwards;
 }
 
-/* Dot over the "i" */
+.teq-splash .sig-q {
+  animation: teqSigDraw 500ms cubic-bezier(0.30, 0.04, 0.26, 1) 1140ms forwards;
+}
+
+.teq-splash .sig-u {
+  animation: teqSigDraw 440ms cubic-bezier(0.30, 0.04, 0.26, 1) 1620ms forwards;
+}
+
+.teq-splash .sig-i {
+  animation: teqSigDraw 280ms cubic-bezier(0.30, 0.04, 0.26, 1) 2040ms forwards;
+}
+
+.teq-splash .sig-l {
+  animation: teqSigDraw 420ms cubic-bezier(0.28, 0.04, 0.24, 1) 2300ms forwards;
+}
+
+.teq-splash .sig-a {
+  animation: teqSigDraw 460ms cubic-bezier(0.28, 0.06, 0.22, 1) 2700ms forwards;
+}
+
+/* 3. Dot taps gracefully over the "i" right as the word finishes */
 .teq-splash .sig-i-dot {
   opacity: 0;
   transform-box: fill-box;
   transform-origin: center;
-  animation: teqSigDot 160ms var(--teq-apple-ease) 620ms forwards;
+  animation: teqSigDotPop 200ms var(--teq-apple-ease) 3120ms forwards;
 }
 
-/* 3. Curved signature underline swash */
+/* 4. Signature underline swash sweeps underneath in one poised gesture */
 .teq-splash .sig-underline {
-  animation: teqSigDraw 330ms cubic-bezier(0.18, 0.92, 0.28, 1) 790ms forwards;
+  animation: teqSigDraw 620ms cubic-bezier(0.20, 0.86, 0.24, 1) 3280ms forwards;
 }
 
-/* Final full mask lock so all fine specular stars reveal cleanly */
+/* 5. Soft final mask unlock so the fine chrome star glints bloom cleanly */
 .teq-splash .sig-final-fill {
   opacity: 0;
-  animation: teqSigDot 200ms ease-out 1040ms forwards;
+  animation: teqSigDot 320ms ease-out 3820ms forwards;
 }
 
 .teq-splash-sub {
+  font-family: var(--font-display);
   font-size: 10.5px;
   font-weight: 700;
+  font-stretch: 108%;
   letter-spacing: 0.34em;
   text-transform: uppercase;
-  color: rgba(235, 240, 255, 0.62);
+  color: rgba(235, 240, 255, 0.64);
   opacity: 0;
   transform: translateY(6px);
-  animation: teqSplashSubIn 420ms var(--teq-apple-ease) 760ms forwards;
+  animation: teqSplashSubIn 560ms var(--teq-apple-ease) 3180ms forwards;
 }
 
 .teq-splash-skip {
@@ -207,6 +230,11 @@
 @keyframes teqSigDot {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+@keyframes teqSigDotPop {
+  from { opacity: 0; transform: scale(0.45); }
+  to { opacity: 1; transform: scale(1); }
 }
 
 @keyframes teqSplashBgIn {
@@ -420,6 +448,37 @@
   gap: 8px;
   height: 100%;
   -webkit-app-region: no-drag;
+}
+
+.top-fluxer-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 0;
+  background: #5865f2;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  transition: background 150ms ease, transform 140ms var(--teq-apple-ease);
+}
+
+.top-fluxer-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.top-fluxer-btn:hover {
+  background: #6c77f6;
+  color: #ffffff;
+}
+
+.top-fluxer-btn:active {
+  transform: scale(0.97);
 }
 
 .top-bmc-btn {
@@ -1566,6 +1625,7 @@
 }
 
 @media (max-width: 960px) {
+  .top-fluxer-btn span,
   .top-bmc-btn span {
     display: none;
   }
