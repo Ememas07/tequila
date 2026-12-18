@@ -1,27 +1,46 @@
 # Changelog — Tequila
 
-## v0.4.0 (2026-12-18) — stability, multi-GPU safety, visual guards, and 100% default draw scale
+## v0.4.0 (2026-12-18) — stability, visual fidelity, 0.2 smoothness, and multi-CPU/multi-GPU safety
 
-### Changed defaults & presets
-- **Draw distance scale (`draw_scale`)** restored to **`100%`** by default (matching the title's own distances, VODKA v0.7.7, LMB v0.6.3, and Tequila 0.2), preventing 2.25× (up to ~2.95× on 21:9 ultrawide) CPU draw-call and VRAM spikes on 6–8 core CPUs and 8–10 GB GPUs. Explicit `125%` / `150%` overrides remain available via `settings.ini`, F10, and `LARP_DRAW_SCALE`.
-- **PS5 Pro Preset (`launcher/src-tauri/src/settings.rs`):** lowered `draw_scale` from `150%` to `125%` and added GPU vendor/VRAM guarding so AMD gets FSR, Intel gets XeSS, and DLSS Ray Reconstruction is only enabled automatically on NVIDIA GPUs with >= 12 GB class VRAM.
-- **Barrier & fast-path safety:** `VODKA_SCOPED_BARRIERS`, `LARP_TWIN_FAST`, and `LARP_TWIN_OPT` are opt-in (off by default), matching VODKA v0.7.7 and LMB v0.6.3.
-
-### Visual safety clamps & crash guards (adapted from larp-more-better v0.6.3, GPL-3.0-or-later)
-- **Visual safety clamps (`crates/larp-hle/src/settings.rs`):**
-  - `rt_directional_shadows` held at Low by default to prevent sunlight hair glow (`LARP_RT_SUN_ABOVE_LOW=1` overrides).
-  - `global_illumination_quality` Ultra held at High by default to prevent outdoor white fog (`LARP_RT_GI_ULTRA=1` overrides).
+### Visual fixes & fidelity
+- **Fixed translucent rectangle artifacts on horizon, door frames, and skin edges (`crates/larp-shader/src/emit/lower.rs`):** `LARP_FINITE_BLOOM` is now opt-in (off by default) because clamping every image read in the native translation of `7c649c422f6208e4` corrupted non-bloom exposure/mask textures whenever screen-effect stripping bypassed the HLSL replacement. `LARP_DECAL_FINITE_MATH` (`b9688048`, `c4183d3c`) and `LARP_SOUND_LEGACY_MULS` remain on by default.
+- **Wired live pre-DLSS `mip_bias` sampler rewriting (`crates/larp-gpu/src/sampler.rs`, `descriptor/host.rs`):** previously dead code; samplers created before DLSS activates now update dynamically when render scale changes (sharp textures under DLSS SR/RR).
+- **Fixed `df11dcd012cd7382` TAA2 wave-vote split (`shaders/replace/df11dcd012cd7382.compute.hlsl`):** flicker votes now OR across the full 64-thread 8×8 tile via `groupshared` memory rather than splitting at 32 lanes.
+- **Mip pop-in & alias safety:** removed `PACE_BUDGET_MB` deferred mip stall (`0`), wired `keptagain::Guard` in `mips.rs`, and restored `LARP_DISCARD_ZERO=Auto` default (preventing uncleared alias-pool corruption).
+- **Pre-UI hudless for FSR Frame Generation (`crates/larp-gpu/src/fsrfg.rs`):** wired pre-UI hudless resource pass to prevent HUD ghosting under FSR FG.
+- **Visual safety clamps (`crates/larp-hle/src/settings.rs`, adapted from larp-more-better v0.6.3, GPL-3.0-or-later):**
+  - `rt_directional_shadows` held at Low by default (`LARP_RT_SUN_ABOVE_LOW=1` overrides).
+  - `global_illumination_quality` Ultra held at High by default (`LARP_RT_GI_ULTRA=1` overrides).
   - `tree_quality` / `imposter_quality` clamped to title default (`LARP_TREES_ABOVE_RETAIL=1` overrides).
-  - `alpha_transmission` clamped to title default to prevent magenta face noise (`LARP_THIN_LIGHT_ABOVE_RETAIL=1` overrides).
-  - `rt_local_shadows` clamped to title default to prevent blocky lamp tiles (`LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` overrides).
-  - `tree_tessellation_enabled` defaults to `off` when unset (explicit user choice still respected).
+  - `alpha_transmission` clamped to title default (`LARP_THIN_LIGHT_ABOVE_RETAIL=1` overrides).
+  - `rt_local_shadows` clamped to title default (`LARP_RT_LOCAL_SHADOWS_ABOVE_RETAIL=1` overrides).
+  - `tree_tessellation_enabled` defaults to `off` when unset (explicit choice respected).
   - Opt-in shadow clamps supported via `LARP_SUN_SHADOWS_MEDIUM=1` and `LARP_SOFT_SHADOWS_LOW=1`.
-- **Freed child-entity crash guard (`crates/larp-hle/src/crashguard.rs`, `LARP_CHILD_GUARD`):** ported null-vtable skip guard for freed composite child entities (`0xc0000005` read `0x28`); `LARP_CHILD_GUARD=0` disables.
+
+### Smoothness, frame pacing & multi-CPU threading (Tequila 0.2 DNA)
+- **Restored Tequila 0.2 smoothness defaults (`crates/larp-core/src/thread_policy.rs`, `crates/larp-gpu/src/list/thin.rs`, `submitahead.rs`):** `LARP_SMT_POLICY` defaults to `HybridAuto` (honoring `LARP_CORES=free`), `thin::own_table` replaces the Windows `100 µs` sleep with 64-round spin + yield, thin translator pool defaults to `quantum=4`, `priority=above`, `early_priority=0`, `largest_first=0`, `threads=(avail/2).clamp(2, 8)`, and `LARP_SUBMIT_AHEAD` defaults off (opt-in `1/on/true/yes`).
+- **Fixed double frame-capping & FSR/XeFG cap (`crates/larp-gpu/src/reflex.rs`, `frame.rs`, `host.rs`):** `LARP_REFLEX_FRAME_LIMIT` now defaults off (matching VODKA v0.7.7) so Reflex does not fight `frame::Clock`, `reflex::fg_now()` recognizes FSR FG and XeFG alongside DLSS-G, `frame::set_window_focused` is wired to `WM_ACTIVATE`/`WM_ACTIVATEAPP` (`LARP_UNFOCUSED_FPS`), and `host::vblanks` whole-refresh VSync is wired.
+- **Unified multi-CPU pool sizing & LP-E core exclusion (`dstorage.rs`, `mips.rs`, `texevents.rs`, `placement.rs`):** unified hybrid DStorage cap (`e_cores.min(4)`), `mips`/`texevents` sized from effective frame LPS, `LARP_MIPS_PRECREATE=0` on `<= 16` LPS, scaled `LARP_MIPS_BURST_MIN` and `BACKS_MOST`, and LP-E core exclusion in `placement.rs`.
+- **Fixed `subrender.rs` RT BLAS completeness bug (`apps/larp/src/subrender.rs`):** keeps 5 built-in recording workers unless the title's own `async_compute_enabled` is explicitly `off`, preventing context-slot collisions (`instances naming no host structure`).
+
+### Stability, crash guards & WDDM stall recovery
+- **Gated `ads2` direct-heap recovery (`crates/larp-gpu/src/heapfeed.rs`, `host.rs`):** `Feed::recover_direct` and its `pad=0`/flush hot-path changes are opt-in behind `LARP_HEAP_RECOVER=1` (off by default); `slow_submit` tracing and the submit-ahead meter fix remain active.
+- **Barrier & Wave 4 fast-path safety:** `VODKA_SCOPED_BARRIERS`, `LARP_TWIN_FAST`, `LARP_TWIN_OPT`, and the five Wave 4 flags (`LARP_HEAP_PASS_CLAIM`, `LARP_STORE_PROVENANCE`, `LARP_DEEP_BARRIERS`, `LARP_COPY_BATCH_BARRIERS`, `LARP_HOST_OFFLOCK_PREP`) are unconditionally opt-in (off by default).
+- **Ported LMB v0.6.3 stability guards (GPL-3.0-or-later):**
+  - Freed child-entity null-vtable crash guard (`crates/larp-hle/src/crashguard.rs`, `LARP_CHILD_GUARD`).
+  - Record-set 16-bit capacity truncation guard (`crates/larp-hle/src/recguard.rs`, `LARP_RECSET_GUARD`).
+  - Always-on RT Ultra Q3 NaN / 8×8 dot-grid / `SR_DESTROY` double-free guards + opt-in RT tuning (`crates/larp-hle/src/rtultra.rs`, `LARP_RT_ULTRA`).
+  - WDDM paging `SubmissionStall` watchdog lease wired into `pipeline/make.rs` `feeder()` (`crates/larp-gpu/src/stall.rs`).
+
+### Multi-GPU (NVIDIA / AMD / Intel Arc) & 8–10 GB VRAM safety
+- **Draw distance scale (`draw_scale`)** restored to **`100%`** by default (preventing 2.25×–2.95× CPU/VRAM spikes on 6–8C CPUs and 8–10 GB GPUs); `PS5_PRO_PRESET` lowered to `125%` with vendor/VRAM guards (AMD→FSR, Intel→XeSS, RR only NVIDIA `>= 11 GiB`).
+- **8–10 GB VRAM parity with VODKA v0.7.7 & LMB v0.6.3:** `LARP_REFUSAL_PARK=1` default (VODKA A3), `4000 MiB` 8–10 GB streaming cap (LMB), `LARP_ALIAS_SHARE` `< 10 GiB` default + WDDM spill texheap trim, VODKA `6cf4b1b`/`f6426ea` Bind-pool `32 MiB` tight cap + two-window cold `Spare::trim`, and `< 9.5 GiB` Ray Reconstruction VRAM guard (`LARP_RR_FORCE=1`).
+- **Vendor/architecture gating:** NVIDIA Wave32 gates on Ada `PROFILES`/`LMB_PROFILES` and Blackwell `STATIC_TUNE_TABLE`, `set_host_blackwell()` wired, `LARP_RT_TL_REFIT` Wine-only default, `LARP_RT_PARALLEL_BLAS` and `LARP_D3D_BG_WORK` NVIDIA-only defaults, native AMD opt-in `LARP_ALIAS_TILED=1`, Wave 7 `577248728544d74b` gated to NVIDIA + Wave32 `host_max_wave() >= 32` check + `LARP_SHADER_REPLACE=0` kill switch.
 
 ### Versioning & UI
 - Bumped workspace, engine (`apps/larp`), launcher (`package.json`, `src-tauri/Cargo.toml`, `tauri.conf.json`), and UI fallbacks to **`0.4.0`**.
-- Replaced the stale `"0.2.0-dev"` `TEQUILA_BUILD_ID` fallback in `apps/larp/build.rs` and `launcher/src-tauri/build.rs` with dynamic `concat!(env!("CARGO_PKG_VERSION"), "-dev")`.
-- Added the `v0.4.0` version string to the F10 overlay signature (`TEQUILA v0.4.0 · <theme>`).
+- Replaced the stale `"0.2.0-dev"` `TEQUILA_BUILD_ID` fallback with dynamic `concat!(env!("CARGO_PKG_VERSION"), "-dev")` and updated the F10 overlay signature to `TEQUILA v0.4.0`.
+- Added `ATTRIBUTION.md` documenting upstream GPL-3.0-or-later provenance from VODKA and larp-more-better.
 
 ## v0.3.0 (2026-12-16) — smoother frame times, lower memory, DLSS FG cap fix
 
