@@ -54,6 +54,8 @@ use crate::console::Console;
 use crate::object::This;
 
 mod bias_mask;
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
+mod mask_combine;
 pub mod nr;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -1292,6 +1294,8 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         }
     }
     drop(ctx);
+    // Fence-retired; the next combine remakes the ring.
+    mask_combine::clear();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1942,6 +1946,10 @@ const MASK_READ: u32 = 0x40; // D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
 const MASK_OFFSET: usize = 0xD8;
 const MASK_STATE: usize = MASK_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
 const _: () = assert!(MASK_STATE == 0x100);
+// The title's transparency/composition mask (rain, particles, vehicle glass), as LMB v0.7.0 reads it.
+const TRANSPARENCY_OFFSET: usize = 0x108;
+const TRANSPARENCY_STATE: usize = TRANSPARENCY_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
+const _: () = assert!(TRANSPARENCY_STATE == 0x130);
 
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
@@ -2010,6 +2018,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
     let title_mask = resource(MASK_OFFSET);
+    let title_transparency = resource(TRANSPARENCY_OFFSET);
     let jitter = signed_jitter(
         [read(desc, 0x168), read(desc, 0x16C)],
         dlss_negates(ctx.fsr.is_some(), ctx.xess.is_some(), NGX.get().map(|ngx| ngx.negate_jitter)),
@@ -2166,12 +2175,32 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             && crate::resource::host_side(title_mask).is_some())
             .then(|| read::<u32>(desc, MASK_STATE));
         let mask_alias = mask_state.and_then(|_| crate::resource::alias_of(title_mask));
-        let (reactive, restore_mask) = reactive_input(
+        let (reactive_tex, restore_mask) = reactive_input(
             mask_state,
             mask_alias.is_some(),
             |from, to| crate::barriers::title_transition(list, title_mask as usize, u32::MAX, from, to),
-            || resolved_input(list, title_mask, mask_alias).map(ID3D12Resource::as_raw),
+            || resolved_input(list, title_mask, mask_alias),
         );
+        // LMB v0.7.0 `mask_combine`: with a distinct transparency/composition
+        // mask, bind the DLSS guide's binary `max(reactive, transparency) >= 0.5`.
+        let transparency_state = (bias_mask::use_title()
+            && mask_combine::enabled()
+            && !title_transparency.is_null()
+            && title_transparency != title_mask
+            && crate::resource::host_side(title_transparency).is_some())
+        .then(|| read::<u32>(desc, TRANSPARENCY_STATE));
+        let transparency_alias = transparency_state.and_then(|_| crate::resource::alias_of(title_transparency));
+        let (transparency_tex, restore_transparency) = reactive_input(
+            transparency_state,
+            transparency_alias.is_some(),
+            |from, to| crate::barriers::title_transition(list, title_transparency as usize, u32::MAX, from, to),
+            || resolved_input(list, title_transparency, transparency_alias),
+        );
+        let combined = transparency_tex.and_then(|transparency| {
+            mask_combine::record(list, state, reactive_tex, Some(transparency), render, ctx.max_render)
+        });
+        let reactive = combined.or_else(|| reactive_tex.map(ID3D12Resource::as_raw));
+        let restore_masks = (restore_mask, restore_transparency);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2298,7 +2327,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
-        drop(restore_mask);
+        drop(restore_masks);
         if let Some(reset) = evaluated_reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
