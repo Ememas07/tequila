@@ -557,8 +557,6 @@ const SIDECARS: &[(&str, &[u8])] = bundled_sidecars!(
     "51ada146938b49a2.compute.views",
     "534b3645dd344ab2.compute.views",
     "559d9f0184e15fe3.compute.views",
-    "5630e9f88a7bf24d.pixel.cbvs",
-    "5630e9f88a7bf24d.pixel.tsrvs",
     "577248728544d74b.compute.cbvs",
     "577248728544d74b.compute.srvs",
     "577248728544d74b.compute.tsrvs",
@@ -1334,6 +1332,7 @@ mod tests {
         fs::create_dir_all(dir.join("nvidia-od")).unwrap();
         let mut names = release_shaders().to_vec();
         assert!(!names.contains(&"6697dff15287e544.compute.dxil"));
+        assert!(!names.contains(&"5630e9f88a7bf24d.pixel.dxil"));
         assert_eq!(
             names
                 .iter()

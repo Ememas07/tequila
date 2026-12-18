@@ -2191,6 +2191,9 @@ mod tests {
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
+        assert!(retired("5630e9f88a7bf24d.pixel.dxil"));
+        assert!(retired("5630e9f88a7bf24d.pixel.cbvs"));
+        assert!(!retired("5630e9f88a7bf24d.compute.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
