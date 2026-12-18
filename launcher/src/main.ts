@@ -4,7 +4,9 @@ import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import tequilaLogoUrl from './assets/tequila-logo.png'
-import heroBannerUrl from './assets/hero-banner.jpg'
+import cinemaStageUrl from './assets/cinema-stage.jpg'
+import { initLiquidGlass } from './liquid-glass'
+import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
   advancedGroup,
@@ -876,6 +878,9 @@ function updateChrome(): void {
   updateShaderDrawer()
   updateSyncPill()
   drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
@@ -4294,6 +4299,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-update':
       updateDismissed = true
       drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
       break
   }
 }
@@ -4375,10 +4383,16 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   if (manual && updateInfo?.updateAvailable && updateDismissed) {
     updateDismissed = false
     drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
     return
   }
   updateChecking = true
   drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   try {
     const info = await invoke<UpdateInfo>('check_update')
     updateInfo = info
@@ -4392,6 +4406,9 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   } finally {
     updateChecking = false
     drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   }
 }
 
@@ -4934,11 +4951,11 @@ function mountShell(): void {
       </header>
 
       <div class="workspace">
-        <div class="teq-ambient-bg" style="background-image:url('${heroBannerUrl}')" aria-hidden="true"></div>
+        <div class="teq-cinema-stage" style="background-image:url('${cinemaStageUrl}')" aria-hidden="true"></div>
         <main class="canvas" id="canvas">
           <div class="canvas-inner">
             <section class="teq-hero" id="teq-hero" aria-label="Tequila Command Center">
-              <div class="teq-hero-bg" style="background-image:url('${heroBannerUrl}')" aria-hidden="true"></div>
+              <div class="teq-hero-bg" style="background-image:url('${cinemaStageUrl}')" aria-hidden="true"></div>
               <div class="teq-hero-scrim" aria-hidden="true"></div>
               <div class="teq-hero-content">
                 <div class="teq-hero-left">
@@ -5046,6 +5063,9 @@ async function main(): Promise<void> {
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       updateProgress = payload
       drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
     }),
   ])
 
@@ -5070,6 +5090,9 @@ async function main(): Promise<void> {
     void refreshRuntimes(false)
   }
   drawUpdateUi()
+  initLiquidGlass()
+  const frameEl = el('app-frame')
+  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   window.setTimeout(() => {
     void checkForUpdates(false)
   }, 1200)
