@@ -318,23 +318,23 @@ mod tests {
     }
 
     #[test]
-    fn asked_with_keeps_built_workers_unless_the_title_turns_async_compute_off() {
-        // The title's setting on or unknown keeps 5 (None) whatever the host queue env says:
-        // the live run with LARP_ASYNC_COMPUTE=0 and the title's setting on took 8 workers.
-        for title in [None, Some(true)] {
-            for workers in [None, Some("auto"), Some("5"), Some("6"), Some("8"), Some("12"), Some("invalid")] {
-                for (env, one_q) in [
-                    (None, None),
-                    (Some("1"), None),
-                    (Some("0"), None),
-                    (Some("off"), None),
-                    (Some("Off"), None),
-                    (None, Some("1")),
-                    (None, Some("true")),
-                    (Some("1"), Some("1")),
-                ] {
-                    assert_eq!(asked_with(8, workers, env, one_q, title), None, "{workers:?} {env:?} {one_q:?} {title:?}");
-                }
+    fn asked_with_keeps_built_workers_when_user_explicitly_enables_async_compute() {
+        // Explicit `async_compute_enabled = on` keeps 5 (None) whatever the host queue env says:
+        // a run with LARP_ASYNC_COMPUTE=0 and the title's setting on took 8 workers
+        // (`1 + 8*2 = 17 > 12` slots) and dropped 55-298 RT BLAS instances a frame.
+        let title = Some(true);
+        for workers in [None, Some("auto"), Some("5"), Some("6"), Some("8"), Some("12"), Some("invalid")] {
+            for (env, one_q) in [
+                (None, None),
+                (Some("1"), None),
+                (Some("0"), None),
+                (Some("off"), None),
+                (Some("Off"), None),
+                (None, Some("1")),
+                (None, Some("true")),
+                (Some("1"), Some("1")),
+            ] {
+                assert_eq!(asked_with(8, workers, env, one_q, title), None, "{workers:?} {env:?} {one_q:?} {title:?}");
             }
         }
     }
@@ -349,7 +349,7 @@ mod tests {
         assert!(!host_async_off(Some("1"), None));
         assert!(!host_async_off(Some("Off"), None));
         assert!(!host_async_off(None, Some("true")));
-        assert!(async_compute_active(None));
+        assert!(!async_compute_active(None));
         assert!(async_compute_active(Some(true)));
         assert!(!async_compute_active(Some(false)));
     }
@@ -365,21 +365,22 @@ mod tests {
     }
 
     #[test]
-    fn auto_takes_every_worker_when_the_title_runs_no_async_compute() {
-        let off = Some(false);
-        assert_eq!(asked_with(8, Some("auto"), None, None, off), Some(8));
-        assert_eq!(asked_with(8, Some("auto"), Some("1"), None, off), Some(8));
-        assert_eq!(asked_with(8, Some("auto"), Some("0"), None, off), Some(8));
-        assert_eq!(asked_with(8, None, Some("1"), None, off), Some(8));
-        assert_eq!(asked_with(8, None, None, None, off), Some(8));
-        assert_eq!(asked_with(8, None, None, Some("1"), off), Some(8));
-        assert_eq!(asked_with(8, Some("6"), None, None, off), Some(6));
-        assert_eq!(asked_with(8, Some("6"), Some("0"), None, off), Some(6));
-        assert_eq!(asked_with(8, Some("12"), None, Some("1"), off), Some(8));
-        assert_eq!(asked_with(8, Some("5"), None, None, off), None);
-        assert_eq!(asked_with(8, Some("3"), None, None, off), None);
-        assert_eq!(asked_with(8, Some("invalid"), None, None, off), Some(8));
-        assert_eq!(asked_with(5, Some("auto"), None, None, off), None);
+    fn auto_takes_expanded_workers_when_async_compute_is_unset_or_off() {
+        for title in [None, Some(false)] {
+            assert_eq!(asked_with(8, Some("auto"), None, None, title), Some(8));
+            assert_eq!(asked_with(8, Some("auto"), Some("1"), None, title), Some(8));
+            assert_eq!(asked_with(8, Some("auto"), Some("0"), None, title), Some(8));
+            assert_eq!(asked_with(8, None, Some("1"), None, title), Some(8));
+            assert_eq!(asked_with(8, None, None, None, title), Some(8));
+            assert_eq!(asked_with(8, None, None, Some("1"), title), Some(8));
+            assert_eq!(asked_with(8, Some("6"), None, None, title), Some(6));
+            assert_eq!(asked_with(8, Some("6"), Some("0"), None, title), Some(6));
+            assert_eq!(asked_with(8, Some("12"), None, Some("1"), title), Some(8));
+            assert_eq!(asked_with(8, Some("5"), None, None, title), None);
+            assert_eq!(asked_with(8, Some("3"), None, None, title), None);
+            assert_eq!(asked_with(8, Some("invalid"), None, None, title), Some(8));
+            assert_eq!(asked_with(5, Some("auto"), None, None, title), None);
+        }
     }
 
     #[test]
@@ -5487,21 +5488,26 @@ fn host_async_off(async_compute_env: Option<&str>, one_queue_env: Option<&str>) 
         || matches!(async_compute_env.map(str::trim), Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO"))
 }
 
-/// Whether the title may still record async compute into its own context slots: anything
-/// but its `async_compute_enabled` read as off. The host queue (`LARP_ASYNC_COMPUTE=0`,
-/// `LARP_ONE_QUEUE=1`) does not decide this: the title records into its async contexts
-/// whatever queue we later send them to. One run with `LARP_ASYNC_COMPUTE=0` and the title's
-/// setting on took 8 workers (`1 + 8*2 = 17 > 12` slots) and dropped 55 to 298 RT BLAS
-/// instances a frame.
+/// Whether the user explicitly requested the title's async compute queue
+/// (`async_compute_enabled = on` in `settings.ini`).
+///
+/// When `async_compute_enabled` is unset or `off`, we match VODKA v0.7.7 and
+/// LMB v0.6.3 by expanding recording workers (6..=8 scaled by frame threads),
+/// patching `g_rdev_async_compute_enabled_q = 0`, and synchronizing the
+/// settings block field (`+0x4f0 = 0` via `settings::force_async_compute_off`)
+/// so the title uses 1 context slot per worker (`1 + N <= 9 <= 12`, zero RT
+/// BLAS drops). When the user explicitly sets `async_compute_enabled = on`,
+/// we keep the built-in 5 workers (`1 + 5*2 = 11 <= 12`) regardless of
+/// `LARP_ASYNC_COMPUTE` / `LARP_ONE_QUEUE`.
 fn async_compute_active(title: Option<bool>) -> bool {
-    title != Some(false)
+    title == Some(true)
 }
 
 /// Worker-count resolver (`None` keeps the title's built-in 5 workers and its async compute
-/// contexts). Ported from Whiskey (338eca2 and the 0.1.1 snapshot, GPL-3.0): beyond 5 workers
-/// the title's async compute contexts collide with the added graphics slots
-/// (`1 render + 5*2 = 11 <= 12` context slots, `1 + 6*2 = 13 > 12`), so the title's own
-/// `async_compute_enabled` must read off before any override can add workers.
+/// contexts). Beyond 5 workers the title's async compute contexts would collide with the
+/// added graphics slots (`1 render + 5*2 = 11 <= 12`, `1 + 6*2 = 13 > 12`), so an explicit
+/// `async_compute_enabled = on` keeps 5 workers; otherwise `place` turns off the title's
+/// async-compute switch and synchronizes `settings::force_async_compute_off`.
 fn asked_with(
     most: usize,
     workers: Option<&str>,
@@ -5510,14 +5516,13 @@ fn asked_with(
     title_async: Option<bool>,
 ) -> Option<usize> {
     if async_compute_active(title_async) {
-        let title = if title_async == Some(true) { "on" } else { "unknown" };
         if host_async_off(async_compute_env, one_queue_env) {
             tracing::warn!(
-                "recording threads: LARP_ASYNC_COMPUTE/LARP_ONE_QUEUE turn off only the host queue; the title's async_compute_enabled is {title}, so it still records into its async contexts: keeping {BUILT} workers (11 of 12 context slots). Turn async compute off in the title's settings for more"
+                "recording threads: LARP_ASYNC_COMPUTE/LARP_ONE_QUEUE turn off only the host queue; async_compute_enabled is explicitly on in settings, so the title keeps {BUILT} workers (11 of 12 context slots). Set async_compute_enabled=off or unset it for more"
             );
         } else {
             tracing::info!(
-                "recording threads: keeping {BUILT} workers for the title's async compute (async_compute_enabled {title}; 11 of 12 context slots)"
+                "recording threads: keeping {BUILT} workers for explicit async_compute_enabled=on (11 of 12 context slots)"
             );
         }
         return None;
@@ -5613,9 +5618,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
+            larp_hle::settings::force_async_compute_off();
             install_lpt_scheduler(blake3_hex, s, base, threads);
             tracing::info!(
-                "Tequila runtime workers={threads} recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+                "Tequila runtime workers={threads} recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off (synced with settings)"
             );
         }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}. Tequila runtime workers={BUILT}"),

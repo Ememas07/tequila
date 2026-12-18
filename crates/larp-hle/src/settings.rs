@@ -1074,7 +1074,29 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     )
 }
 
-fn effective_block_value(key: &str, explicit: Option<f64>, title: Option<f64>) -> Option<f64> {
+/// Forces the title's `async_compute_enabled` settings field (`+0x4f0`) to off
+/// whenever `subrender` expands recording workers past 5 and patches
+/// `g_rdev_async_compute_enabled_q = 0`. Keeps both switches synchronized so
+/// the title cannot re-enable async-compute contexts on top of >5 workers and
+/// overflow its 12 context slots (which drops RT BLAS instances).
+static FORCE_ASYNC_COMPUTE_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Called by `apps/larp::subrender` after it expands recording workers past 5
+/// and patches the title's internal async-compute switch off.
+pub fn force_async_compute_off() {
+    FORCE_ASYNC_COMPUTE_OFF.store(true, Ordering::Release);
+}
+
+fn effective_block_value_with(
+    key: &str,
+    explicit: Option<f64>,
+    title: Option<f64>,
+    force_async_off: bool,
+) -> Option<f64> {
+    if key == "async_compute_enabled" && force_async_off {
+        return Some(0.0);
+    }
     if key == "tree_tessellation_enabled" && explicit.is_none() {
         static NOTE: std::sync::Once = std::sync::Once::new();
         NOTE.call_once(|| {
@@ -1085,6 +1107,15 @@ fn effective_block_value(key: &str, explicit: Option<f64>, title: Option<f64>) -
         return Some(0.0);
     }
     floor(key, explicit, title)
+}
+
+fn effective_block_value(key: &str, explicit: Option<f64>, title: Option<f64>) -> Option<f64> {
+    effective_block_value_with(
+        key,
+        explicit,
+        title,
+        FORCE_ASYNC_COMPUTE_OFF.load(Ordering::Acquire),
+    )
 }
 
 /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
@@ -2375,5 +2406,14 @@ mod tests {
         assert_eq!(effective_block_value("tree_tessellation_enabled", None, Some(1.0)), Some(0.0));
         assert_eq!(effective_block_value("tree_tessellation_enabled", Some(1.0), Some(1.0)), Some(1.0));
         assert_eq!(effective_block_value("tree_tessellation_enabled", Some(0.0), Some(1.0)), Some(0.0));
+    }
+
+    #[test]
+    fn force_async_compute_off_holds_block_field_off_when_expanded_workers_active() {
+        assert_eq!(effective_block_value_with("async_compute_enabled", None, Some(1.0), false), None);
+        assert_eq!(effective_block_value_with("async_compute_enabled", Some(1.0), Some(1.0), false), Some(1.0));
+        assert_eq!(effective_block_value_with("async_compute_enabled", None, Some(1.0), true), Some(0.0));
+        assert_eq!(effective_block_value_with("async_compute_enabled", Some(1.0), Some(1.0), true), Some(0.0));
+        assert_eq!(effective_block_value_with("async_compute_enabled", Some(0.0), Some(1.0), true), Some(0.0));
     }
 }
