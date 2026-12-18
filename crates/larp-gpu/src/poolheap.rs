@@ -1212,8 +1212,13 @@ fn try_layout(
             Flags: flags[n],
         };
         let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+        // `LARP_COMMIT_GIVE_BACK`: one emergency reclaim and a single retry
+        // on an out-of-memory refusal (larp-more-better v0.7.0,
+        // GPL-3.0-or-later). No pool lock the reclaim takes is held here.
+        let made = crate::cardmem::commit::retry_d3d12_oom("alias pool heap", desc.SizeInBytes, || {
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }
+        });
         let Some(heap) = made.as_ref().ok().and(heap) else {
             tracing::warn!(
                 error = ?made.err(),

@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+pub(crate) mod commit;
 pub(crate) mod placeline;
 
 /// Extra space for frame generation allocations outside the current DXGI usage.
@@ -1284,7 +1285,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-    )
+    ) + &commit::summary_line()
 }
 
 #[cfg(test)]
