@@ -12,12 +12,15 @@
  * Instant skip on any click or keypress from millisecond 0 — never forced.
  */
 
+let splashPlayed = false
+
 export function playSignatureSplash(
   host: HTMLElement,
   logoUrl: string,
   backdropUrl?: string,
 ): void {
-  if (document.getElementById('teq-splash')) return
+  if (splashPlayed || document.getElementById('teq-splash')) return
+  splashPlayed = true
 
   const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
   if (reduceMotion) return
@@ -106,6 +109,6 @@ export function playSignatureSplash(
   splash.addEventListener('pointerdown', () => dismiss(true), { once: true })
   window.addEventListener('keydown', onKey, true)
 
-  // Auto-dismiss cleanly after the signature finishes and breathes for a beat.
-  autoTimer = window.setTimeout(() => dismiss(false), 4350)
+  // Auto-dismiss at exactly 2.0s right as the signature completes.
+  autoTimer = window.setTimeout(() => dismiss(false), 2000)
 }

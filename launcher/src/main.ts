@@ -878,9 +878,6 @@ function updateChrome(): void {
   updateShaderDrawer()
   updateSyncPill()
   drawUpdateUi()
-  initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
@@ -4299,9 +4296,6 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'dismiss-update':
       updateDismissed = true
       drawUpdateUi()
-  initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
       break
   }
 }
@@ -4383,16 +4377,10 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   if (manual && updateInfo?.updateAvailable && updateDismissed) {
     updateDismissed = false
     drawUpdateUi()
-  initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
     return
   }
   updateChecking = true
   drawUpdateUi()
-  initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   try {
     const info = await invoke<UpdateInfo>('check_update')
     updateInfo = info
@@ -4406,9 +4394,6 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   } finally {
     updateChecking = false
     drawUpdateUi()
-  initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
   }
 }
 
@@ -5065,9 +5050,6 @@ async function main(): Promise<void> {
     listen<UpdateProgress>('update-progress', ({ payload }) => {
       updateProgress = payload
       drawUpdateUi()
-  initLiquidGlass()
-  const frameEl = el('app-frame')
-  if (frameEl) playSignatureSplash(frameEl, tequilaLogoUrl, cinemaStageUrl)
     }),
   ])
 
