@@ -754,10 +754,12 @@ impl std::ops::Deref for PooledUav {
     }
 }
 
-/// An idle buffer in a transient pool, with its rounded capacity.
+/// An idle buffer in a transient pool, with its rounded capacity and the
+/// frame it went idle in ([`take_stale`]).
 struct SpareUav<T> {
     resource: T,
     cap: u64,
+    since: u64,
 }
 
 /// Bound on idle buffers per pool, and on their bytes.
@@ -766,6 +768,11 @@ const TRANSIENT_SPARES_MAX_BYTES: u64 = 64 << 20;
 /// Buffers over this many bytes are never pooled: a rare giant batch should
 /// not pin its memory.
 const TRANSIENT_POOLED_MOST: u64 = 32 << 20;
+/// Idle buffers no build took again in this many frames (five seconds at 60)
+/// are let go: a streaming burst's buffers do not stay pinned in ray tracing's
+/// card memory through the steady frames after it, which reuse theirs every
+/// frame and so never age.
+const TRANSIENT_IDLE_FRAMES: u64 = 300;
 
 /// Idle buffers and their total bytes.
 type TransientSpares<T> = Mutex<(Vec<SpareUav<T>>, u64)>;
@@ -807,6 +814,18 @@ fn give_spare<T>(pool: &TransientSpares<T>, spare: SpareUav<T>, limit: u64) -> O
     }
 }
 
+/// The buffers of `pool` idle for over `idle` frames at frame `now`, taken
+/// out of it (to be released with no lock held).
+fn take_stale<T>(pool: &TransientSpares<T>, now: u64, idle: u64) -> Vec<T> {
+    let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let stale: Vec<SpareUav<T>> = g.0.extract_if(.., |s| now.saturating_sub(s.since) > idle).collect();
+    g.1 = g.1.saturating_sub(stale.iter().map(|s| s.cap).sum());
+    stale.into_iter().map(|s| s.resource).collect()
+}
+
+/// The frame the transient pools were last aged in ([`trim_transients`]).
+static TRANSIENT_AGED: AtomicU64 = AtomicU64::new(0);
+
 /// The capacity a new pooled buffer is made with for `need` bytes: a power
 /// of two of at least 64 KiB, so near sizes share buffers; `None` over what
 /// the pools may hold now (`limit`, [`transient_limit`]).
@@ -837,13 +856,23 @@ fn transient_limit(tight: bool, pressure: u32, figures: Option<crate::cardmem::F
 static TRANSIENT_LIMIT: AtomicU64 = AtomicU64::new(TRANSIENT_SPARES_MAX_BYTES);
 
 /// Samples [`transient_limit`] (before any pool lock is taken) and, where it
-/// is zero, lets every idle transient buffer go once the GPU is past it.
+/// is zero, lets every idle transient buffer go once the GPU is past it;
+/// else, once a frame, those idle over [`TRANSIENT_IDLE_FRAMES`].
 fn trim_transients() -> u64 {
     let limit = transient_limit(tight_vram(), crate::cardmem::pressure_level(), crate::cardmem::figures());
     TRANSIENT_LIMIT.store(limit, Ordering::Relaxed);
     if limit == 0 {
         let (idle, _) = drain_transient_spares();
         retire_release_many(idle);
+    } else {
+        let now = crate::frame::current();
+        if TRANSIENT_AGED.swap(now, Ordering::Relaxed) != now {
+            let mut stale = take_stale(&TRANSIENT_SRV_SPARES, now, TRANSIENT_IDLE_FRAMES);
+            stale.extend(take_stale(&TRANSIENT_UAV_SPARES, now, TRANSIENT_IDLE_FRAMES));
+            if !stale.is_empty() {
+                retire_release_many(stale);
+            }
+        }
     }
     limit
 }
@@ -854,7 +883,7 @@ impl Drop for PooledUav {
         if self.poolable {
             // Released outside the pool's lock.
             let limit = TRANSIENT_LIMIT.load(Ordering::Relaxed);
-            drop(give_spare(transient_spares(self.srv), SpareUav { resource, cap: self.cap }, limit));
+            drop(give_spare(transient_spares(self.srv), SpareUav { resource, cap: self.cap, since: crate::frame::current() }, limit));
         }
     }
 }
@@ -12230,9 +12259,9 @@ mod wave6_rt_tests {
         let pool: TransientSpares<u32> = Mutex::new((Vec::new(), 0));
         let give_spare = |pool: &TransientSpares<u32>, spare| give_spare(pool, spare, TRANSIENT_SPARES_MAX_BYTES);
         assert!(take_spare(&pool, 1024).is_none());
-        assert!(give_spare(&pool, SpareUav { resource: 1, cap: 1 << 20 }).is_none());
-        assert!(give_spare(&pool, SpareUav { resource: 2, cap: 64 << 10 }).is_none());
-        assert!(give_spare(&pool, SpareUav { resource: 3, cap: 128 << 10 }).is_none());
+        assert!(give_spare(&pool, SpareUav { resource: 1, cap: 1 << 20, since: 0 }).is_none());
+        assert!(give_spare(&pool, SpareUav { resource: 2, cap: 64 << 10, since: 0 }).is_none());
+        assert!(give_spare(&pool, SpareUav { resource: 3, cap: 128 << 10, since: 0 }).is_none());
         assert_eq!(pool.lock().unwrap().1, (1 << 20) + (192 << 10));
         // The smallest that fits.
         assert_eq!(take_spare(&pool, 100 << 10).map(|s| s.resource), Some(3));
@@ -12245,15 +12274,36 @@ mod wave6_rt_tests {
 
         // At most TRANSIENT_SPARES_MAX idle buffers...
         for i in 0..TRANSIENT_SPARES_MAX as u32 {
-            assert!(give_spare(&pool, SpareUav { resource: i, cap: 64 << 10 }).is_none());
+            assert!(give_spare(&pool, SpareUav { resource: i, cap: 64 << 10, since: 0 }).is_none());
         }
-        assert_eq!(give_spare(&pool, SpareUav { resource: 99, cap: 64 << 10 }), Some(99));
+        assert_eq!(give_spare(&pool, SpareUav { resource: 99, cap: 64 << 10, since: 0 }), Some(99));
         pool.lock().unwrap().0.clear();
         pool.lock().unwrap().1 = 0;
         // ...and at most TRANSIENT_SPARES_MAX_BYTES of them.
-        assert!(give_spare(&pool, SpareUav { resource: 1, cap: TRANSIENT_SPARES_MAX_BYTES / 2 }).is_none());
-        assert!(give_spare(&pool, SpareUav { resource: 2, cap: TRANSIENT_SPARES_MAX_BYTES / 2 }).is_none());
-        assert_eq!(give_spare(&pool, SpareUav { resource: 3, cap: 64 << 10 }), Some(3));
+        assert!(give_spare(&pool, SpareUav { resource: 1, cap: TRANSIENT_SPARES_MAX_BYTES / 2, since: 0 }).is_none());
+        assert!(give_spare(&pool, SpareUav { resource: 2, cap: TRANSIENT_SPARES_MAX_BYTES / 2, since: 0 }).is_none());
+        assert_eq!(give_spare(&pool, SpareUav { resource: 3, cap: 64 << 10, since: 0 }), Some(3));
+    }
+
+    #[test]
+    fn idle_transients_age_out_and_reused_ones_stay() {
+        let pool: TransientSpares<u32> = Mutex::new((Vec::new(), 0));
+        let limit = TRANSIENT_SPARES_MAX_BYTES;
+        assert!(give_spare(&pool, SpareUav { resource: 1, cap: 64 << 10, since: 10 }, limit).is_none());
+        assert!(give_spare(&pool, SpareUav { resource: 2, cap: 128 << 10, since: 200 }, limit).is_none());
+        // Within the idle bound: nothing goes.
+        assert!(take_stale(&pool, 10 + TRANSIENT_IDLE_FRAMES, TRANSIENT_IDLE_FRAMES).is_empty());
+        // Past it: only the burst's buffer goes, and its bytes with it.
+        assert_eq!(take_stale(&pool, 11 + TRANSIENT_IDLE_FRAMES, TRANSIENT_IDLE_FRAMES), vec![1]);
+        assert_eq!(pool.lock().unwrap().1, 128 << 10);
+        // A buffer taken and given back is young again (steady frames reuse theirs).
+        let s = take_spare(&pool, 100 << 10).unwrap();
+        assert_eq!(s.resource, 2);
+        assert!(give_spare(&pool, SpareUav { since: 1000, ..s }, limit).is_none());
+        assert!(take_stale(&pool, 1000 + TRANSIENT_IDLE_FRAMES, TRANSIENT_IDLE_FRAMES).is_empty());
+        // A frame count that went back (a new device) never underflows into age.
+        assert!(take_stale(&pool, 0, TRANSIENT_IDLE_FRAMES).is_empty());
+        assert_eq!(pool.lock().unwrap().0.len(), 1);
     }
 
     #[test]
@@ -12282,9 +12332,9 @@ mod wave6_rt_tests {
         assert_eq!(transient_limit(true, 0, Some(none)), 16 << 20);
         // No limit: nothing pooled, every buffer one-shot.
         let pool: TransientSpares<u32> = Mutex::new((Vec::new(), 0));
-        assert_eq!(give_spare(&pool, SpareUav { resource: 1, cap: 64 << 10 }, 0), Some(1));
-        assert!(give_spare(&pool, SpareUav { resource: 2, cap: 8 << 20 }, 16 << 20).is_none());
-        assert_eq!(give_spare(&pool, SpareUav { resource: 3, cap: 16 << 20 }, 16 << 20), Some(3));
+        assert_eq!(give_spare(&pool, SpareUav { resource: 1, cap: 64 << 10, since: 0 }, 0), Some(1));
+        assert!(give_spare(&pool, SpareUav { resource: 2, cap: 8 << 20, since: 0 }, 16 << 20).is_none());
+        assert_eq!(give_spare(&pool, SpareUav { resource: 3, cap: 16 << 20, since: 0 }, 16 << 20), Some(3));
         assert_eq!(transient_cap(64 << 10, 0), None);
         assert_eq!(transient_cap(17 << 20, 16 << 20), None);
         assert_eq!(transient_cap(1 << 20, 16 << 20), Some(1 << 20));

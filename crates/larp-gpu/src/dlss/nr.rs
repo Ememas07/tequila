@@ -445,7 +445,9 @@ pub fn status() -> String {
         return String::new();
     }
     match PAUSE.load(Relaxed) {
-        MEMORY => return "Paused for GPU memory. Waiting for 300 stable frames.".into(),
+        MEMORY => {
+            return format!("Paused for GPU memory. Waiting for {RESUME_FRAMES} frames with room to spare.");
+        }
         DIRECT => return DIRECT_PAUSE.into(),
         _ => {}
     }
@@ -566,18 +568,38 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT, store: bool, sample: bool)
                 && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0))
 }
 
+/// Lower bound for the two proxy-sized textures and full-size resolve.
+/// NGX can still refuse creation if its own allocations do not fit.
+fn texture_bytes(size: [u32; 2], work: [u32; 2]) -> u64 {
+    let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    pixels(size)
+        .saturating_mul(4)
+        .saturating_add(pixels(work).saturating_mul(8))
+}
+
 fn fits_budget(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2]) -> bool {
-    // Lower bound for the two proxy-sized textures and full-size resolve.
-    // NGX can still refuse creation if its own allocations do not fit.
     let Some(crate::cardmem::Figures { budget, used, .. }) = memory else {
         return false;
     };
-    let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
-    budget > used
-        && budget - used
-            >= pixels(size)
-                .saturating_mul(4)
-                .saturating_add(pixels(work).saturating_mul(8))
+    budget > used && budget - used >= texture_bytes(size, work)
+}
+
+/// `memory` with the textures of `made`, still resident and about to be
+/// replaced, not counted: a resize is not charged for both sets at once.
+fn replacing(memory: Option<crate::cardmem::Figures>, made: Option<Made>) -> Option<crate::cardmem::Figures> {
+    let freed = made.map_or(0, |m| texture_bytes(m.size, m.work));
+    memory.map(|f| crate::cardmem::Figures { used: f.used.saturating_sub(freed), ..f })
+}
+
+/// [`fits_budget`] with [`RESUME_MARGIN`] to spare past the textures' own
+/// need: what a pause for memory waits for before NR comes back, so the
+/// textures it makes again do not put the card straight back at its budget.
+fn fits_to_resume(memory: Option<crate::cardmem::Figures>, size: [u32; 2], work: [u32; 2]) -> bool {
+    fits_budget(
+        memory.map(|f| crate::cardmem::Figures { used: f.used.saturating_add(RESUME_MARGIN), ..f }),
+        size,
+        work,
+    )
 }
 
 fn fresh_dispatch(serial: u64, last: u64) -> bool {
@@ -960,41 +982,123 @@ impl Recovery {
             self.good += 1;
         }
         self.last = Some(frame);
-        self.good >= 300
+        self.good >= RESUME_FRAMES
     }
 }
 
+/// Room past the NR textures' own need ([`fits_budget`]) a pause for memory
+/// waits for before resuming ([`fits_to_resume`]); also the card's headroom
+/// under which streaming pressure counts against NR ([`roomy`]).
+const RESUME_MARGIN: u64 = 256 << 20;
+/// Distinct frames with that room a pause for memory waits for.
+const RESUME_FRAMES: u16 = 120;
+/// How far past its budget the card must be for a frame to count against a
+/// running NR ([`CARD_FRAMES`]); a crossing within it is the budget's own
+/// wobble at a full card (RTX 50 / 12 GB at 4K).
+const OVER_SLACK: u64 = 64 << 20;
+/// Frames in a row over the budget by more than [`OVER_SLACK`] before a
+/// running NR lets its feature and textures go.
+const CARD_FRAMES: u16 = 3;
+/// Frames in a row of streaming pressure (level 3 and up) on a card short of
+/// [`RESUME_MARGIN`] before a running NR lets go. The level is the streamed
+/// textures' pool's (a menu or the in-game phone loading its pictures raises
+/// it, and it falls only after 150 calm frames): with the card's own room to
+/// spare it never counts, whatever it says.
+const LEVEL_FRAMES: u16 = 5;
+/// Over the budget by this much: a running NR lets go at once.
+const SEVERE_OVER: u64 = 256 << 20;
+
+/// The card has [`RESUME_MARGIN`] of its budget free. No figures: no room known.
+fn roomy(memory: Option<crate::cardmem::Figures>) -> bool {
+    memory.is_some_and(|f| f.budget != 0 && f.budget.saturating_sub(f.used) >= RESUME_MARGIN)
+}
+
+/// Streaming pressure that counts against NR: level 3 and up with the card
+/// short of room ([`roomy`]).
+fn streaming_tight(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
+    level >= 3 && !roomy(memory)
+}
+
+/// Pressure that keeps NR from starting or resuming: the card over its
+/// budget, or [`streaming_tight`].
 fn pressured(level: u32, memory: Option<crate::cardmem::Figures>) -> bool {
-    level >= 3 || memory.is_some_and(|f| f.over_budget())
+    streaming_tight(level, memory) || memory.is_some_and(|f| f.over_budget())
+}
+
+/// The card over its budget by more than `by`.
+fn over_by(memory: Option<crate::cardmem::Figures>, by: u64) -> bool {
+    memory.is_some_and(|f| f.budget != 0 && f.used > f.budget.saturating_add(by))
+}
+
+/// Pressured frames in a row, each frame counted once.
+#[derive(Clone, Copy, Default)]
+struct Strain {
+    frames: u16,
+    last: Option<u64>,
+}
+
+impl Strain {
+    const NEW: Self = Self { frames: 0, last: None };
+
+    fn observe(&mut self, frame: u64, bad: bool) -> u16 {
+        if !bad {
+            self.frames = 0;
+        } else if self.last != Some(frame) {
+            self.frames = self.frames.saturating_add(1);
+        }
+        self.last = Some(frame);
+        self.frames
+    }
 }
 
 struct Presenter {
     state: Option<State>,
     recovery: Option<Recovery>,
+    /// Frames in a row over the budget past [`OVER_SLACK`] ([`CARD_FRAMES`]).
+    card_strain: Strain,
+    /// Frames in a row of [`streaming_tight`] ([`LEVEL_FRAMES`]).
+    level_strain: Strain,
 }
 
 static STATE: Mutex<Presenter> = Mutex::new(Presenter {
     state: None,
     recovery: None,
+    card_strain: Strain::NEW,
+    level_strain: Strain::NEW,
 });
 
 impl Presenter {
+    /// Whether NR stays paused for memory this frame. `running`: NR's
+    /// feature and textures are made (they are kept through a short crossing
+    /// of the budget, and a pause resumes only once they are let go).
     fn memory_blocked(
         &mut self,
+        running: bool,
         frame: u64,
         level: u32,
         memory: Option<crate::cardmem::Figures>,
         size: [u32; 2],
         work: [u32; 2],
     ) -> bool {
+        let card_frames = self.card_strain.observe(frame, over_by(memory, OVER_SLACK));
+        let level_frames = self.level_strain.observe(frame, streaming_tight(level, memory));
         let bad = pressured(level, memory);
-        if bad {
-            self.recovery.get_or_insert_default();
+        if self.recovery.is_none() {
+            // A running NR is never charged for its own resident textures,
+            // and keeps them through a short crossing (a menu, the phone);
+            // pressure that lasts, or goes far past the budget, pauses it.
+            // One not yet running starts only without pressure.
+            let pause = if running {
+                over_by(memory, SEVERE_OVER) || card_frames >= CARD_FRAMES || level_frames >= LEVEL_FRAMES
+            } else {
+                bad
+            };
+            if !pause {
+                return false;
+            }
         }
-        let Some(recovery) = &mut self.recovery else {
-            return false;
-        };
-        let good = !bad && self.state.is_none() && fits_budget(memory, size, work);
+        let recovery = self.recovery.get_or_insert_default();
+        let good = !bad && !running && fits_to_resume(memory, size, work);
         if recovery.observe(frame, good) {
             self.recovery = None;
             return false;
@@ -1375,7 +1479,9 @@ pub(crate) fn present(
     }
     let mut presenter = held(&STATE);
     let frame = crate::frame::current();
+    let running = presenter.state.is_some();
     if guardrails() && presenter.memory_blocked(
+        running,
         frame,
         crate::cardmem::pressure_level(),
         crate::cardmem::figures(),
@@ -1536,10 +1642,13 @@ fn evaluate(
     };
     if s.made_for != Some(made) {
         // Another picture or working size: the feature and the textures
-        // are made again.
+        // are made again. Asked while the old textures are still resident
+        // and counted, which they are let go for.
+        let resident = s.made_for.filter(|_| s.textures.is_some());
+        let fits = fits_budget(replacing(crate::cardmem::fresh_figures(), resident), size, work);
         s.retire_made();
         s.reap();
-        if !fits_budget(crate::cardmem::fresh_figures(), size, work) {
+        if !fits {
             return if guardrails() {
                 pause(MEMORY)
             } else {
@@ -1958,40 +2067,137 @@ mod tests {
         })
     }
 
-    #[test]
-    fn recovery_requires_distinct_good_frames_and_room_for_the_current_size() {
-        let mut p = Presenter {
+    fn presenter() -> Presenter {
+        Presenter {
             state: None,
             recovery: None,
-        };
+            card_strain: Strain::NEW,
+            level_strain: Strain::NEW,
+        }
+    }
+
+    #[test]
+    fn recovery_requires_distinct_good_frames_and_room_for_the_current_size() {
+        let mut p = presenter();
         let size = [128, 128];
         let need = 128 * 128 * 12;
-        let fit = figures(need + 1, 1);
-        assert!(!p.memory_blocked(0, 2, None, size, size));
-        assert!(!p.memory_blocked(0, 2, figures(1, 1), size, size));
-        assert!(p.memory_blocked(0, 2, figures(1, 2), size, size));
-        for level in [3, 4] {
-            assert!(p.memory_blocked(0, level, fit, size, size));
+        let fit = figures(need + RESUME_MARGIN + 1, 1);
+        let last = u64::from(RESUME_FRAMES);
+        assert!(!p.memory_blocked(false, 0, 2, None, size, size));
+        assert!(!p.memory_blocked(false, 0, 2, figures(1, 1), size, size));
+        // Not yet running: any crossing of the budget keeps NR from starting.
+        assert!(p.memory_blocked(false, 0, 2, figures(1, 2), size, size));
+        for frame in 1..last {
+            assert!(p.memory_blocked(false, frame, 2, fit, size, size));
+            assert!(p.memory_blocked(false, frame, 2, fit, size, size));
         }
-        for frame in 1..=299 {
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
-        }
-        assert_eq!(p.recovery.as_ref().unwrap().good, 299);
-        assert!(p.memory_blocked(299, 3, fit, size, size));
-        assert!(p.memory_blocked(299, 2, fit, size, size));
+        assert_eq!(u64::from(p.recovery.as_ref().unwrap().good), last - 1);
+        // Streaming pressure on a card short of room starts the count again.
+        let short = figures(RESUME_MARGIN, 1);
+        assert!(p.memory_blocked(false, last, 3, short, size, size));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
-        for bad in [None, figures(0, 0), figures(1, 1), figures(need, 1)] {
-            assert!(p.memory_blocked(300, 2, bad, size, size));
+        // Room for the textures alone, with no margin, is not enough to resume.
+        for bad in [None, figures(0, 0), figures(1, 1), figures(need, 1), figures(need + 1, 1), short] {
+            assert!(p.memory_blocked(false, last + 1, 2, bad, size, size));
         }
-        assert!(p.memory_blocked(301, 2, fit, size, size));
-        assert!(p.memory_blocked(302, 2, fit, [256, 128], size));
+        assert!(p.memory_blocked(false, last + 2, 2, fit, [256, 128], size));
         assert_eq!(p.recovery.as_ref().unwrap().good, 0);
-        for frame in 303..602 {
-            assert!(p.memory_blocked(frame, 2, fit, size, size));
+        // While the paused textures are still being let go, nothing counts.
+        assert!(p.memory_blocked(true, last + 3, 2, fit, size, size));
+        assert_eq!(p.recovery.as_ref().unwrap().good, 0);
+        // The streamed textures' pool at level 3 or 4 with the card's room to
+        // spare counts as good: that pressure is not NR's.
+        for frame in last + 4..2 * last + 3 {
+            assert!(p.memory_blocked(false, frame, 3 + (frame % 2) as u32, fit, size, size));
         }
-        assert!(!p.memory_blocked(602, 2, fit, size, size));
+        assert!(!p.memory_blocked(false, 2 * last + 3, 2, fit, size, size));
         assert!(p.recovery.is_none());
+    }
+
+    #[test]
+    fn running_nr_rides_out_short_pressure_and_pauses_on_lasting_or_severe() {
+        let size = [128, 128];
+        let need = 128 * 128 * 12;
+        let budget = 13 << 30;
+        // Leo's RTX 5070 Ti: 12.3 of a 13.1 GB budget, the in-game phone
+        // raising the streaming level to 3 for well over 150 frames.
+        let phone = figures(budget, budget - (800 << 20));
+        let mut p = presenter();
+        for frame in 0..1000 {
+            assert!(!p.memory_blocked(true, frame, 3, phone, size, size));
+            assert!(!p.memory_blocked(true, frame, 4, phone, size, size));
+        }
+        assert!(p.recovery.is_none());
+
+        // Hovering at the budget (Toxik's RTX 50): crossings within the
+        // slack, or past it for two frames in a row, never tear NR down.
+        let wobble = figures(budget, budget + OVER_SLACK);
+        let over = figures(budget, budget + OVER_SLACK + 1);
+        let calm = figures(budget, budget - (100 << 20));
+        for round in 0..100u64 {
+            let at = 1000 + round * 3;
+            assert!(!p.memory_blocked(true, at, 0, over, size, size));
+            assert!(!p.memory_blocked(true, at + 1, 0, over, size, size));
+            assert!(!p.memory_blocked(true, at + 2, 0, wobble, size, size));
+        }
+        assert!(p.recovery.is_none());
+        // A repeated look in one frame counts that frame once; the third
+        // frame in a row past the slack pauses.
+        for _ in 0..5 {
+            assert!(!p.memory_blocked(true, 2000, 0, over, size, size));
+        }
+        assert!(!p.memory_blocked(true, 2001, 0, over, size, size));
+        assert!(p.memory_blocked(true, 2002, 0, over, size, size));
+        assert!(p.recovery.is_some());
+        // While paused, the textures still being let go never count as good.
+        assert!(p.memory_blocked(true, 2003, 0, calm, size, size));
+        assert_eq!(p.recovery.as_ref().unwrap().good, 0);
+
+        // Streaming pressure on a card short of room: the fifth frame in a row pauses.
+        let mut p = presenter();
+        for frame in 0..4 {
+            assert!(!p.memory_blocked(true, frame, 3, calm, size, size));
+        }
+        assert!(!p.memory_blocked(true, 4, 2, calm, size, size));
+        for frame in 5..9 {
+            assert!(!p.memory_blocked(true, frame, 3, calm, size, size));
+        }
+        assert!(p.memory_blocked(true, 9, 3, calm, size, size));
+
+        // Far past the budget pauses at once.
+        let mut p = presenter();
+        assert!(!p.memory_blocked(true, 0, 0, figures(budget, budget + SEVERE_OVER), size, size));
+        let mut p = presenter();
+        assert!(p.memory_blocked(true, 0, 0, figures(budget, budget + SEVERE_OVER + 1), size, size));
+        assert!(!over_by(figures(0, 1), 0));
+        assert!(!over_by(None, 0));
+        assert!(!roomy(None) && !roomy(figures(0, 0)));
+
+        // Resuming wants the margin past the textures' need, so making them
+        // again cannot put the card straight back at its budget.
+        assert!(!fits_to_resume(figures(need + RESUME_MARGIN - 1, 0), size, size));
+        assert!(fits_to_resume(figures(need + RESUME_MARGIN, 0), size, size));
+        assert!(fits_budget(figures(need + 1, 0), size, size));
+        assert!(!fits_to_resume(None, size, size));
+    }
+
+    #[test]
+    fn a_resize_is_not_charged_for_the_textures_it_replaces() {
+        let old = Made {
+            size: [128, 128],
+            work: [128, 128],
+            picture: picture(PROXY_FORMAT, false).unwrap(),
+        };
+        let held = texture_bytes(old.size, old.work);
+        let bigger = [256, 128];
+        let need = texture_bytes(bigger, bigger);
+        // Free room covers the new set only once the old one is counted out.
+        let memory = figures(need + held, held + 1);
+        assert!(!fits_budget(memory, bigger, bigger));
+        assert!(fits_budget(replacing(memory, Some(old)), bigger, bigger));
+        assert_eq!(replacing(memory, None).map(|f| f.used), Some(held + 1));
+        assert_eq!(replacing(figures(1, 0), Some(old)).map(|f| f.used), Some(0));
+        assert!(replacing(None, Some(old)).is_none());
     }
 
     #[test]
