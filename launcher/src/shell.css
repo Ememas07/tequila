@@ -13,6 +13,22 @@
  * ============================================================================ */
 
 @font-face {
+  font-family: "Big Shoulders Display";
+  src: url(./fonts/bigshoulders-latin.woff2) format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: Inter;
+  src: url(./fonts/inter-latin.woff2) format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
   font-family: "ViceScript";
   src: url(./fonts/yellowtail-latin.woff2) format("woff2");
   font-weight: 400;
@@ -47,8 +63,8 @@
 }
 
 :root {
-  --font-sans: Archivo, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
-  --font-display: Archivo, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Big Shoulders Display", Inter, "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   --r: 8px;
   --r-in: 6px;
   --radius-xs: var(--r-in);
@@ -1795,4 +1811,39 @@ select:disabled {
 :root[data-theme="sunset"] .verify-badge[data-status="Verified"] {
   background: rgba(94, 234, 212, 0.14);
   color: #5eead4;
+}
+
+/* ── Signage type ─────────────────────────────────────────────
+   Headings, tabs and buttons are set like a Miami sign: Big Shoulders
+   Display, capitals, a little tracking. Body text stays in Inter. */
+.titlebar-name,
+.topbar-title,
+.page-title,
+.section-title,
+.card-title,
+.drawer-head-title,
+.runtime-title,
+.onboarding-head h2,
+.live-stat-val,
+.shader-pct,
+.quick-label,
+.vodka-opt-title,
+.top-tab,
+.underline-tab,
+.nav-label,
+.btn,
+.btn-hero-play,
+.teq-play-cta {
+  font-family: var(--font-display) !important;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.top-tab,
+.underline-tab,
+.nav-label,
+.btn {
+  font-size: 1.08em;
+  letter-spacing: 0.06em;
 }

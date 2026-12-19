@@ -1024,7 +1024,7 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     for (i, (name, &rect)) in model.tabs.iter().zip(&layout.tab_rects).enumerate() {
         let active = i == model.active_tab;
         let hovered = model.hovered_tab == Some(i) && !active;
-        let style = if active { FontStyle::UiBold } else { FontStyle::UiSemi };
+        let style = FontStyle::UiBold;
         let fg = if active || hovered { p.fg } else { p.fg_muted };
         let (tw, th) = Canvas::measure_text(style, tab_font, name);
         canvas.draw_text(
@@ -1688,7 +1688,7 @@ fn paint_inspector_card(
         TextAlign::Left,
         "SELECTED SETTING",
     );
-    y += eh + 8.0 * s;
+    y += eh + 5.0 * s;
 
     let Some(sel) = model.selected_row() else {
         return;
@@ -1706,7 +1706,7 @@ fn paint_inspector_card(
         rgba(p.fg, 255),
         &sel.label,
     );
-    y += th + 10.0 * s;
+    y += th + 6.0 * s;
 
     // Current Value + Timing Pills
     let val_str: &str = match &sel.control {
@@ -1757,8 +1757,8 @@ fn paint_inspector_card(
     y += 12.0 * s;
 
     // Description (cleanly word-wrapped at exact proportional pixel width).
-    let desc_font = 13.0 * s;
-    let line_h = 18.5 * s;
+    let desc_font = 12.5 * s;
+    let line_h = 17.5 * s;
     let effect_box_h = 54.0 * s;
     let max_desc_h = (card.bottom() - 14.0 * s - effect_box_h - 10.0 * s - y).max(line_h);
     let max_desc_lines = (max_desc_h / line_h).floor().clamp(1.0, 4.0) as usize;
@@ -1879,7 +1879,7 @@ fn paint_advisor_card(
 
     // Advisor diagnosis + fix wrapped cleanly.
     let body_font = 13.0 * s;
-    let line_h = 18.5 * s;
+    let line_h = 17.5 * s;
     let display_limiter = model.limiter_text.replace(" - ", " \u{2014} ");
     let lines = Canvas::wrap_text(FontStyle::UiSemi, body_font, &display_limiter, content_w, 3);
     for (idx, line) in lines.iter().enumerate() {
