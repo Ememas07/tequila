@@ -19,7 +19,7 @@
 - **CPU Profile Auto on large Intel P+E CPUs (24+ threads, e.g. Core Ultra 9 275HX, i9-13900K):** Auto now picks 8 Subrender Workers with Async Compute Off, as for AMD X3D. A tester gained 3-4 base FPS with it. Smaller Intel hybrids keep 5 workers with Async Compute On. Custom settings are not touched.
 
 ### Credits
-- Thanks to **Yol** and **Mj** for testing the T-pose fix in game before release.
+- Thanks to **Yol**, **Mj** and **Toxik** for testing the T-pose fix in game before release, and to **Devcloud** for tracking down the ASI mod clash.
 
 ## v0.4.2 (2026-12-19) — NPC flicker fix, calmer CPU after an update
 

@@ -15,5 +15,6 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), v0.4.0 buil
 - **lobomfz** (`VIctory-xmem`): memory utilities.
 - **@ddxsuperman**: `LARP_HEAP_DIRECT` direct-heap path.
 - **tomk134**: experimental Reflex Frame Warp support.
-- **Yol** & **Mj**: in-game testing of the 0.4.3 T-pose fix.
+- **Yol**, **Mj** & **Toxik**: in-game testing of the 0.4.3 T-pose fix.
+- **Devcloud**: tracking down the 0.4.3 ASI mod clash.
 - **Community testers on Fluxer**: live testing, bug reports, and validation across 6–16 GB+ GPUs.
