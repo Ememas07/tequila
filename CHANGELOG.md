@@ -1,5 +1,31 @@
 # Changelog — Tequila
 
+## v0.5.0 (test build, not released)
+
+Built on v0.4.3. Nothing here is confirmed in game yet: every fix below needs a tester who had the bug.
+
+**Your shaders and pipelines will be rebuilt once:** the shader translator changed.
+
+### Fixed (needs in-game confirmation)
+- **Black squares / blotches in the sky and with DLSS below Native:** the ray-tile sort shaders now wait for the whole group before their wave scan (larp-more-better v0.7.0). `LARP_F1_FAST_SCAN=0` restores the v0.4.3 behaviour.
+- **Flickering object textures on RTX 50 cards:** constants read at a computed offset are no longer promoted to root constants, which had no bounds check. `LARP_PROMOTED_CBV_BOUNDS=0` turns the guard off.
+- **Moving light on trees and grass at night:** distant street lamps are sampled as cube arrays again.
+- **Crash or 30 s hang while working out at the gym:** the dynamic descriptor heap no longer fragments, and DLSS Frame Generation never presents without its depth and motion inputs.
+- **FPS drop when aiming with a scope or binoculars:** CPU fence waits no longer settle every frame in flight.
+- **XeSS Frame Generation:** starts on NVIDIA and AMD, falls back to FSR FG when Intel's proxy fails, and presents without tearing (`LARP_XESS_ALLOW_TEARING=1` restores tearing).
+- **Opening the phone paused DLSS 5** for 300 frames on 16 GB cards.
+- **Road textures loading late when driving fast.**
+- **Weather stuck on one cycle:** the weather fix (larp-more-better v0.7.0) is now on by default. `LARP_WEATHER_FIX=0` or the launcher toggle turns it off.
+
+### Improved
+- **VRAM on 8 GB and 12 GB cards and in long sessions:** VODKA v0.8.0/v0.8.1 memory changes, plus idle texture memory and unused pipelines released at dusk and night (`LARP_VRAM_TRIM=0`, `LARP_COLD_PSO_EVICT=0` turn them off).
+- **Performance:** about thirty replacement shaders tuned one by one, translator optimisations, VODKA v0.8.0 CPU and audio work.
+- **Ryzen with two CCDs (e.g. 9950X3D):** frame threads stay on the V-Cache CCD.
+- **Launcher:** portable mode (`tequila-portable.txt` beside the launcher), safer DLL loading, F9 shows fractional VRAM.
+- **Shader cache:** profiles imported from VODKA no longer write Tequila's shaders into VODKA's own cache folder.
+- **DualSense:** speaker peak limiter and live controller lighting.
+- **Opt-in, off by default:** raw sun and lamp shadows for Ray Reconstruction (`LARP_RAW_SHADOWS=1`), submit-ahead worker (`LARP_SUBMIT_AHEAD=1`), offline achievements.
+
 ## v0.4.3 (2026-12-19) — T-pose fix, DLSS 5 back, black squares fix
 
 0.4.2 said the NPC A-pose was fixed and it was not fully. This fix was tested in game by players before release.
