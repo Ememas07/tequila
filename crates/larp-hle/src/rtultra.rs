@@ -41,6 +41,13 @@ const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const GI_TIER: usize = 0x06B4_DEF4;
 const SR_UPSCALE: usize = 0x06B4_DF58;
 const PROBE_CLAMP: usize = 0x06B4_DC88;
+// The four GI quality rows (Low, Medium, High, Ultra = Q3; stride 0x100, the table
+// `apps/larp/src/gi_ultra.rs` repairs). Each row's +0x00 is its Screen Probes spacing.
+const GI_ROWS: usize = Q3 - 3 * 0x100;
+const GI_ROW: usize = 0x100;
+// 250 ms worker ticks a spacing mismatch must last before it is reported (2 s), so a
+// renderer reset caught between the tier write and the Screen Probes reset never counts.
+const SPACING_STRIKES: u32 = 8;
 // Adapted from NEAT v0.2.0, GPL-3.0-or-later. Screen Probes reset uses
 // cmp r15d, esi / cmovae r15d, esi to keep min(previous spacing, row[0]).
 // After Ultra -> High that can leave PROBE_CLAMP at 8 instead of 32.
@@ -295,6 +302,8 @@ static TUNING: AtomicBool = AtomicBool::new(false);
 static WROTE: AtomicU32 = AtomicU32::new(0);
 static LIVE_FIXES: AtomicU32 = AtomicU32::new(0);
 static DOUBLE_FREES: AtomicU32 = AtomicU32::new(0);
+static SPACING_DRIFT: AtomicU32 = AtomicU32::new(0);
+static SPACING_SAID: AtomicBool = AtomicBool::new(false);
 
 fn at<T: Copy>(base: usize, rva: usize) -> *mut T {
     (base + rva) as *mut T
@@ -378,6 +387,34 @@ unsafe fn guard_q3(base: usize) -> u32 {
         }
     }
     n
+}
+
+/// Whether the live Screen Probes spacing differs from the running GI tier's row.
+/// With the latch patched the reset copies the row unconditionally, so a lasting
+/// difference means probe state the tier did not allocate (the moving-light symptom).
+fn spacing_drifted(row: i32, live: i32) -> bool {
+    row > 0 && live > 0 && live != row
+}
+
+/// The running tier, its row spacing and the live spacing, where they differ.
+unsafe fn probe_spacing_drift(base: usize) -> Option<(i32, i32, i32)> {
+    unsafe {
+        let tier: i32 = read(base, GI_TIER);
+        let index = usize::try_from(tier).ok().filter(|&t| t <= 3)?;
+        let row: i32 = read(base, GI_ROWS + index * GI_ROW);
+        let live: i32 = read(base, PROBE_CLAMP);
+        spacing_drifted(row, live).then_some((tier, row, live))
+    }
+}
+
+/// Counts consecutive drifting ticks; true once, when the drift has lasted
+/// [`SPACING_STRIKES`] ticks. A matching tick clears the count.
+fn spacing_strike(drifting: bool, strikes: &AtomicU32, said: &AtomicBool) -> bool {
+    if !drifting {
+        strikes.store(0, Relaxed);
+        return false;
+    }
+    strikes.fetch_add(1, Relaxed) + 1 >= SPACING_STRIKES && !said.swap(true, Relaxed)
 }
 
 unsafe fn sync_upscale(base: usize) {
@@ -710,6 +747,17 @@ pub fn frame() {
             tracing::info!(n, "RT Ultra: patched degenerate ultra reflection vector to finite range");
         }
         sync_upscale(base);
+        let drift = probe_spacing_drift(base);
+        if spacing_strike(drift.is_some(), &SPACING_DRIFT, &SPACING_SAID)
+            && let Some((tier, row, live)) = drift
+        {
+            tracing::warn!(
+                tier,
+                row,
+                live,
+                "RT Ultra: Screen Probes spacing differs from the GI tier's row; GI probes can crawl as moving light on foliage at night until the next start"
+            );
+        }
     }
     // Only an opt-in RR override needs to poll the counters and serialize transitions.
     static RUNS: Mutex<RrRuns> = Mutex::new(RrRuns { last: None, streak: 0, denoising: false });
@@ -882,6 +930,38 @@ mod tests {
         }
         for on in [Some("1"), Some("on"), Some("ON"), Some("true"), Some(" 1 ")] {
             assert!(parse_probe_atlas_32(on), "{on:?}");
+        }
+    }
+
+    #[test]
+    fn gi_rows_are_the_gi_ultra_table() {
+        assert_eq!(GI_ROWS, 0x06B4_D760);
+        assert_eq!(GI_ROWS + 2 * GI_ROW, Q2);
+        assert_eq!(GI_ROWS + 3 * GI_ROW, Q3_PROBE_SPACING);
+    }
+
+    #[test]
+    fn spacing_drift_needs_a_lasting_mismatch_and_reports_once() {
+        // NEAT's case: High asks for 32 while the latch kept Ultra's 8.
+        assert!(spacing_drifted(32, 8));
+        assert!(!spacing_drifted(32, 32));
+        assert!(!spacing_drifted(0, 8));
+        assert!(!spacing_drifted(32, 0));
+        assert!(!spacing_drifted(-1, 8));
+
+        let strikes = AtomicU32::new(0);
+        let said = AtomicBool::new(false);
+        // A reset caught mid-way (shorter than the strike window) never reports.
+        for _ in 1..SPACING_STRIKES {
+            assert!(!spacing_strike(true, &strikes, &said));
+        }
+        assert!(!spacing_strike(false, &strikes, &said));
+        for _ in 1..SPACING_STRIKES {
+            assert!(!spacing_strike(true, &strikes, &said));
+        }
+        assert!(spacing_strike(true, &strikes, &said));
+        for _ in 0..3 * SPACING_STRIKES {
+            assert!(!spacing_strike(true, &strikes, &said));
         }
     }
 
