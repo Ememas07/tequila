@@ -293,6 +293,21 @@ fn exposure_uav_barrier_for(p: &crate::pipeline::host::HostPipeline) -> bool {
         && p.stages.first().is_some_and(|s| needs_exposure_uav_barrier(exposure_uav_barrier_enabled(), s.shader.hash.as_str()))
 }
 
+fn far_gather_barriers_for(p: &crate::pipeline::host::HostPipeline) -> crate::bvh::GatherBarriers {
+    if !p.compute {
+        return crate::bvh::GatherBarriers::default();
+    }
+    p.stages
+        .first()
+        .map(|s| {
+            crate::bvh::far_gather_barriers(
+                s.shader.hash.as_str(),
+                s.plan.structures || s.heap_structures || s.walks_listed,
+            )
+        })
+        .unwrap_or_default()
+}
+
 // W11 twins, `LARP_UBER_DUMP` and the store-provenance dispatch scope:
 // adapted from larp-more-better v0.6.3 (draw.rs `run_uber`, `record_uber`,
 // `bind_with_dispatch_scope`), GPL-3.0-or-later.
@@ -9260,8 +9275,10 @@ impl State {
         if exposure_uav_barrier_for(p) {
             crate::barriers::compute_uav(list);
         }
-        // TODO(post-merge): wire bvh::far_gather_barriers() here (sync_wait before and
-        // after the dispatch below, `LARP_GATHER_BARRIERS`); `crate::bvh` lands with o2.
+        let gather = far_gather_barriers_for(p);
+        if gather.before {
+            crate::barriers::sync_wait(list);
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -9281,6 +9298,9 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
+        }
+        if gather.after {
+            crate::barriers::sync_wait(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -13904,8 +13924,10 @@ impl State {
         if kind == DISPATCH && exposure_uav_barrier_for(p) {
             crate::barriers::compute_uav(list);
         }
-        // TODO(post-merge): wire bvh::far_gather_barriers() here (sync_wait around the
-        // indirect dispatch below, `LARP_GATHER_BARRIERS`); `crate::bvh` lands with o2.
+        let gather = if kind == DISPATCH { far_gather_barriers_for(p) } else { crate::bvh::GatherBarriers::default() };
+        if gather.before {
+            crate::barriers::sync_wait(list);
+        }
         if let Some((param, dword)) = parts {
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
@@ -13928,6 +13950,9 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
+        }
+        if gather.after {
+            crate::barriers::sync_wait(list);
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);

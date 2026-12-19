@@ -1382,10 +1382,11 @@ impl Read {
             // access, ahead of the copy into the twins, a scoped wait's
             // snapshot and every dispatch behind (whenever its views are
             // mirrored). Adapted from VODKA v0.8.0, GPL-3.0-or-later.
-            // TODO(post-merge): also require
-            // `crate::descriptor::host::has_registered_depth_plane_uav(r.resource)`
-            // (o5) so stencil-only unordered access makes no depth plane twin.
-            if unordered_layout(to) && twin.has_plane() && twin.plane_if_made().is_none() {
+            if unordered_layout(to)
+                && twin.has_plane()
+                && twin.plane_if_made().is_none()
+                && crate::descriptor::host::has_registered_depth_plane_uav(r.resource)
+            {
                 let _ = twin.plane_or_make();
             }
             if emit_global && scoped_twins() && pure_twin_wait(r) {

@@ -3075,7 +3075,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // always reports AMD and is not the host's adapter.
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
-        // TODO(post-merge): larp_shader::emit::set_host_wine(on_wine());
+        larp_shader::emit::set_host_wine(on_wine());
         larp_shader::emit::set_host_rdna2(rdna2);
         let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
         if amd {
