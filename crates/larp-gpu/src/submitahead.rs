@@ -36,7 +36,11 @@
 //! detached lists and are kept until the flight the worker's `execute_late`
 //! starts lands, whichever thread started it. `cardzones::frame()` runs on
 //! the title's present after the present drain, so no detached list can race
-//! it.
+//! it. A [`Work::Written`] submission (`LARP_SUBMIT_AHEAD_WAIT=worker`) holds
+//! its lists' recordings from the close on the title's thread until its
+//! lists of ours are detached here (`crate::list::ThinMade`): the title may
+//! reset its lists meanwhile, and a recording let go of earlier gives its
+//! list of ours, host list still attached, to the next recording.
 //!
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
 //! Logs a periodic summary line alongside the frame line ([`line`]).

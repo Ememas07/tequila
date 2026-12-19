@@ -3563,11 +3563,18 @@ impl ThinClosed {
     }
 
     /// What [`thin_submitted`] returns for the same lists: the lists of ours
-    /// made from them (each translated to its end), in order.
-    pub(crate) fn wait(self) -> Vec<This> {
+    /// made from them (each translated to its end), in order. Keep it until
+    /// their host lists are detached: it holds their recordings, without
+    /// which a title list reset meanwhile gives the lists of ours to the
+    /// next recordings ([`ThinMade`]).
+    pub(crate) fn wait(self) -> ThinMade {
         self.0.wait()
     }
 }
+
+/// [`ThinClosed::wait`]'s lists of ours (derefs to them), holding their
+/// recordings until dropped.
+pub(crate) use thin::Translated as ThinMade;
 
 /// [`thin_submitted`]'s first half: closes `lists` (calls written down) and
 /// marks them submitted, without waiting for their translation.

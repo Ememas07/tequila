@@ -2202,9 +2202,7 @@ fn promote_pending(
     queue: &Mutex<ReadyQueue>,
     by_size: bool,
 ) -> (Option<Arc<Recording>>, usize) {
-    if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
-    }
+    sort_pending(pending, by_size);
     if pending.len() >= BURST_MIN && burst_promote() {
         return promote_burst(pending, queue);
     }
@@ -2229,6 +2227,15 @@ fn promote_pending(
     }
     let wake = remaining.min(ready.idle);
     (first, wake)
+}
+
+/// The order a submission's pending recordings are promoted and waited for
+/// in: copies and compute ahead of graphics (and with `by_size` the most
+/// work first), equal ones in submission order.
+fn sort_pending(pending: &mut [Arc<Recording>], by_size: bool) {
+    if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
+        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+    }
 }
 
 /// [`promote_pending`]'s promotion of `pending` (in promotion order) in one
@@ -2339,9 +2346,38 @@ fn recheck_ready(notified: bool, pending: &[Arc<Recording>]) -> bool {
 
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are): [`close`]
-/// and [`Closed::wait`] on the calling thread.
+/// and [`Closed::wait`] on the calling thread. The title's thread is inside
+/// the submission, so the fronts keep their recordings (and the lists of
+/// ours) until it returns: only [`Translated`]'s lists are handed back.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    close(lists, true).wait()
+    close(lists, true).wait().lists
+}
+
+/// [`Closed::wait`]'s lists of ours, in submission order, with the
+/// recordings they were made for.
+///
+/// A recording's last reference gives its list of ours back to [`BACKS`]
+/// for the next recording ([`Recording`]'s drop). The title may reset a
+/// submitted list as soon as its `ExecuteCommandLists` returns, so with the
+/// wait on `larp-submit-ahead` (`LARP_SUBMIT_AHEAD_WAIT=worker`) the front
+/// often no longer holds the recording when the wait ends: the wait's own
+/// references were the last, and dropping them there let a translating
+/// thread take the list of ours (and RESET the host list still on it) while
+/// `crate::queue::run_written` detached and submitted it, which failed the
+/// host list's `Close` (E_FAIL, "a command recorded into it was invalid") on
+/// the first frame. Held here, they go only once the caller is done with the
+/// lists (after it detached their host lists).
+pub(crate) struct Translated {
+    lists: Vec<This>,
+    _kept: Vec<Arc<Recording>>,
+}
+
+impl std::ops::Deref for Translated {
+    type Target = [This];
+
+    fn deref(&self) -> &[This] {
+        &self.lists
+    }
 }
 
 /// A submission's title lists, closed and marked submitted on the title's
@@ -2362,6 +2398,10 @@ pub(crate) struct Closed {
     priority: Option<Submission>,
     /// The wait runs on the thread that closed them: the title's.
     here: bool,
+    /// [`Self::urgent`] put every queued one of `pending` at the front of
+    /// [`READY`], in [`work_key`] order: [`Self::wait`] does not promote
+    /// them a second time.
+    promoted: bool,
 }
 
 // SAFETY: the title's lists in `out` are only passed through, and the
@@ -2428,6 +2468,7 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
         pending,
         priority,
         here,
+        promoted: false,
     };
     if wait_help() {
         closed.urgent();
@@ -2465,6 +2506,9 @@ impl Closed {
         if !marked {
             return;
         }
+        // The order [`promote_pending`] would put them in (copies and
+        // compute first), so the wait claims from the front as it would.
+        sort_pending(&mut self.pending, largest_first());
         // Queued before they were required, they wait at the back: put them
         // at the front, in their order, for the threads to take.
         let ranks = PendingRanks::of(&self.pending);
@@ -2486,14 +2530,15 @@ impl Closed {
             // The waiter takes one itself.
             moved.saturating_sub(usize::from(self.here)).min(ready.idle)
         };
+        self.promoted = true;
         wake_workers(wake);
     }
 
     /// The lists of ours for the submission's title lists, in order, each
     /// translated to its end: the second half of [`submitted`], on whichever
     /// thread waits (the title's, or `larp-submit-ahead`'s).
-    pub(crate) fn wait(self) -> Vec<This> {
-        let Closed { t0: thin_t0, closed_us, lists, mut out, slots, mut pending, priority, here } = self;
+    pub(crate) fn wait(self) -> Translated {
+        let Closed { t0: thin_t0, closed_us, lists, mut out, slots, mut pending, priority, here, promoted } = self;
         let wait_t0 = std::time::Instant::now();
         let threshold = trace_us();
         let by_size = largest_first();
@@ -2523,11 +2568,20 @@ impl Closed {
             };
             // Claim the first (largest) queued recording and leave the rest at the
             // front of `READY` for workers, waking any idle workers immediately.
-            let (first, wake) = promote_pending(&mut pending, &READY, by_size);
-            wake_workers(wake);
-            if let Some(rec) = first {
-                run_inline(rec);
+            // Already at the front, in order, with workers woken ([`Self::urgent`],
+            // `LARP_THIN_WAIT_HELP`): the loop's first look claims the first, so
+            // `READY` is not taken and walked again for the same promotion.
+            if !promoted {
+                let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+                wake_workers(wake);
+                if let Some(rec) = first {
+                    run_inline(rec);
+                }
             }
+            // Ranked once: `pending` only loses finished recordings below, so
+            // the others keep their order, and a finished one is never queued
+            // ([`Recording::run_inner`] unschedules it at CLOSE).
+            let ranks = PendingRanks::of(&pending);
             // Drain all remaining incomplete recordings: prefer stealing any
             // queued item in this batch over sleeping on an in-flight item.
             let mut check_ready = true;
@@ -2550,7 +2604,6 @@ impl Closed {
                     // pending list: at 18-25k draws a frame a submission has many
                     // lists pending while every translating thread takes `READY`
                     // at its chunk boundaries.
-                    let ranks = PendingRanks::of(&pending);
                     let claimed = claim_ranked(&mut held(&READY).queue, |r| ranks.rank(r));
                     if let Some(rec) = claimed {
                         run_inline(rec);
@@ -2631,6 +2684,7 @@ impl Closed {
         // Resolve placeholders in submission order in the original output buffer.
         // Only a missing translated list removes a slot, so written never passes i.
         let mut written = 0;
+        let mut kept = Vec::with_capacity(slots.len());
         for (i, slot) in slots.into_iter().enumerate() {
             let list = match slot {
                 None => out[i],
@@ -2639,6 +2693,7 @@ impl Closed {
                     if back.is_null() {
                         continue;
                     }
+                    kept.push(recording);
                     back
                 }
             };
@@ -2664,7 +2719,7 @@ impl Closed {
                 t.report(thin_t0);
             }
         }
-        out
+        Translated { lists: out, _kept: kept }
     }
 }
 
@@ -4200,6 +4255,10 @@ mod scheduler_tests {
             for r in expected {
                 assert!(Arc::ptr_eq(&take_required(&mut queue, by_size).unwrap(), r));
             }
+            // [`Closed::urgent`] promotes in the order the wait claims in.
+            let mut sorted = pending.clone();
+            sort_pending(&mut sorted, by_size);
+            assert!(sorted.iter().zip(expected).all(|(got, want)| Arc::ptr_eq(got, want)));
             let queue = Mutex::new(ReadyQueue { queue: VecDeque::from(pending.clone()), idle: 3 });
             let (first, wake) = promote_pending(&mut pending, &queue, by_size);
             assert!(Arc::ptr_eq(&first.unwrap(), &compute));
@@ -4342,7 +4401,8 @@ mod scheduler_tests {
         // Ahead of the background list, in the submission's order.
         let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
         assert!(pa < pb && pb < pg, "{pa} {pb} {pg}");
-        assert_eq!(closed.wait(), [back_a as This, direct_ptr, back_b as This]);
+        assert!(closed.promoted, "promoted once, at the close");
+        assert_eq!(*closed.wait(), [back_a as This, direct_ptr, back_b as This]);
         for rec in [&a, &b] {
             assert!(rec.done());
             // Each chunk translated exactly once, by one thread.
@@ -4364,7 +4424,7 @@ mod scheduler_tests {
         let fa_ptr: This = (&raw mut *fa).cast_const().cast();
         let closed = close(&[fa_ptr, fa_ptr], false);
         assert_eq!(closed.lists(), 2);
-        let got: Vec<usize> = std::thread::spawn(move || closed.wait().into_iter().map(|l| l as usize).collect())
+        let got: Vec<usize> = std::thread::spawn(move || closed.wait().iter().map(|&l| l as usize).collect())
             .join()
             .unwrap();
         assert_eq!(got, [back_a, back_a], "a list submitted twice names its list of ours twice");
@@ -4372,6 +4432,76 @@ mod scheduler_tests {
         assert_eq!(a.translated.load(Acquire), a.handed.load(Acquire));
         drop(fa);
         reclaim(&a, back_a);
+    }
+
+    /// `LARP_SUBMIT_AHEAD=1` + `LARP_SUBMIT_AHEAD_WAIT=worker`: the title
+    /// resets a submitted list as soon as its `ExecuteCommandLists` returns,
+    /// before `larp-submit-ahead` waits for the translation. The wait's
+    /// lists of ours must stay with their recordings until the caller has
+    /// detached them: a last reference dropped inside the wait gave a list
+    /// of ours back to `BACKS` for the next recording to RESET while its
+    /// host list was still being submitted (E_FAIL at the host `Close`).
+    #[test]
+    fn a_submission_waited_after_a_title_reset_keeps_its_lists_of_ours_until_dropped() {
+        let (a, back_a) = not_required(2);
+        held(&READY).queue.push_back(a.clone());
+        let mut fa = front_of(&a);
+        let fa_ptr: This = (&raw mut *fa).cast_const().cast();
+        let closed = close(&[fa_ptr], false);
+        // The title resets its list: the front lets go of the recording,
+        // submitted, so not abandoned.
+        held(&fa.thin).leave();
+        assert!(held(&fa.thin).recording.is_none());
+        assert!(!a.abandoned.load(Acquire), "a submitted recording runs to its end");
+        let made = closed.wait();
+        assert_eq!(*made, [back_a as This]);
+        assert!(a.done() && in_ready(&a).is_none());
+        assert_eq!(a.translated.load(Acquire), a.handed.load(Acquire));
+        assert_eq!(Arc::strong_count(&a), 2, "held until the caller detached the lists of ours");
+        drop(made);
+        assert_eq!(Arc::strong_count(&a), 1, "then let go, for the list of ours to be used again");
+        drop(fa);
+        reclaim(&a, back_a);
+    }
+
+    /// A submission of more lists than [`PENDING_FEW`] promotes every queued
+    /// one at once at its close ([`Closed::urgent`]), ahead of later lists
+    /// and in its order; its wait does not promote them again and claims
+    /// them all itself (no thread of ours runs in tests), each once.
+    #[test]
+    fn a_large_submission_is_promoted_at_once_and_stolen_by_its_waiter() {
+        let background = job(false);
+        let recs: Vec<_> = (0..PENDING_FEW + 4).map(|i| not_required(i % 3 + 1)).collect();
+        {
+            let mut ready = held(&READY);
+            ready.queue.push_back(background.clone());
+            // Queued back to front: the promotion restores submission order.
+            ready.queue.extend(recs.iter().rev().map(|(r, _)| r.clone()));
+        }
+        let mut fronts: Vec<_> = recs.iter().map(|(r, _)| front_of(r)).collect();
+        let ptrs: Vec<This> = fronts.iter_mut().map(|f| (&raw mut **f).cast_const().cast()).collect();
+        let closed = close(&ptrs, false);
+        assert!(closed.promoted && closed.priority.is_some());
+        assert!(recs.iter().all(|(r, _)| r.required.load(Acquire)));
+        assert!(!background.required.load(Acquire));
+        let places: Vec<usize> = recs.iter().map(|(r, _)| in_ready(r).unwrap()).collect();
+        let behind = in_ready(&background).unwrap();
+        assert!(places.windows(2).all(|w| w[0] < w[1]), "submission order: {places:?}");
+        assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
+        let made = closed.wait();
+        let backs: Vec<This> = recs.iter().map(|&(_, b)| b as This).collect();
+        assert_eq!(*made, backs[..]);
+        for (rec, _) in &recs {
+            assert!(rec.done() && in_ready(rec).is_none());
+            assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
+        }
+        assert!(in_ready(&background).is_some(), "a later list keeps its place");
+        unqueue(&background);
+        drop(made);
+        drop(fronts);
+        for (rec, back) in &recs {
+            reclaim(rec, *back);
+        }
     }
 
     #[test]
@@ -4425,7 +4555,7 @@ mod scheduler_tests {
         let closed = close(&[fa_ptr], true);
         assert!(closed.priority.is_none() && closed.pending.is_empty());
         assert!(!a.required.load(Acquire));
-        assert_eq!(closed.wait(), [back_a as This]);
+        assert_eq!(*closed.wait(), [back_a as This]);
         drop(fa);
         reclaim(&a, back_a);
     }
