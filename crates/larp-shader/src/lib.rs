@@ -237,6 +237,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_SCALAR_TESTS",
     "LARP_WAVE_UNIFORM_OPT",
+    "LARP_W11C_DXIL_OPT",
     "LARP_WIDEN_32_GROUPS",
     // Native 4K FPS Wave 1 compiler passes (ports from larp-more-better v0.6.1, GPL-3.0-or-later)
     "LARP_BOUNDED_LOOPS",
