@@ -910,6 +910,13 @@ pub(crate) struct Read {
     /// twin ledger proving the twin already holds what it would copy
     /// ([`TwinLedger::step`], `LARP_STORE_PROVENANCE`).
     twin_skip: Vec<bool>,
+    /// The host textures of the call's entries that drop their contents
+    /// ([`Texture::discards_contents`]), each once: whose depth/twin sync
+    /// proofs the call ends ([`twin_discard_scope`]).
+    discarded: Vec<usize>,
+    /// Some texture of `discarded` lives in the alias pool's shared memory
+    /// ([`alias_pooled`]).
+    discarded_pooled: bool,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -941,6 +948,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.twin_waits.clear();
     read.twin_steps.clear();
     read.twin_skip.clear();
+    read.discarded.clear();
+    read.discarded_pooled = false;
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
@@ -2752,16 +2761,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        let mut invalidates_twin = false;
-        for (i, (at, texture, says)) in read.statements().enumerate() {
+        let versioned = crate::host::twin_versioning();
+        // (`Read::statements`, its fields borrowed apart.)
+        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
             // A texture given zeros is written in this list.
             let says = says || zero.contains(&i);
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-            invalidates_twin |= texture.discards_contents();
+            if texture.discards_contents() {
+                let host = &read.copies[at].texture;
+                let raw = host.as_raw() as usize;
+                if !read.discarded.contains(&raw) {
+                    read.discarded.push(raw);
+                    // Only asked where the answer can narrow the scope.
+                    read.discarded_pooled = read.discarded_pooled || (versioned && alias_pooled(host));
+                }
+            }
         }
-        if invalidates_twin {
-            list.invalidate_twin_contents();
-        }
+        let discard_scope = twin_discard_scope(read.discarded.len(), versioned, read.discarded_pooled);
+        invalidate_discarded_twins(list, &read.discarded, discard_scope);
         // `LARP_STORE_PROVENANCE`: the copies into twins that would copy
         // what the twins already hold are left out (the list's twin
         // ledger, [`TwinLedger`]); decided before any copy of the call.
@@ -2836,9 +2853,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
-        if invalidates_twin {
-            list.invalidate_twin_contents();
-        }
+        invalidate_discarded_twins(list, &read.discarded, discard_scope);
         for (i, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| t.0) {
             if read.twin_skip.get(i).copied().unwrap_or(false) {
                 twin_copy_left_out();
@@ -2853,9 +2868,60 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twin_waits.clear();
         read.twin_steps.clear();
         read.twin_skip.clear();
+        read.discarded.clear();
         zero.clear();
         read.orders_indirect
     }))
+}
+
+/// What a title barrier call's discards (entries that drop a texture's
+/// contents: the discard flag, or the undefined layout) end of the list's
+/// depth/twin sync proofs (`HostList::synced_twin`, which leaves out a copy
+/// between a depth texture and its twin that would copy what the other
+/// already holds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TwinDiscard {
+    /// The call discards nothing: every proof stands.
+    Untouched,
+    /// The proofs naming a discarded texture end
+    /// (`HostList::invalidate_twin_for`); those of the list's other pairs
+    /// stand, as they do behind a write to an unrelated texture.
+    Named,
+    /// Every proof of the list ends (`HostList::invalidate_twin_contents`).
+    Every,
+}
+
+/// [`TwinDiscard`] for a call discarding `discards` host textures, with
+/// per-pair proofs (`versioned`, `LARP_TWIN_VERSIONING`) and whether one
+/// of the discarded textures lives in the alias pool's shared memory
+/// (`pooled`, [`alias_pooled`]). A discard of a texture placed over memory
+/// another texture shares may change that other texture's bytes too (a
+/// layout's metadata initialised in place, with no command of its own), so
+/// there, as without per-pair proofs, every proof ends as it always did. A
+/// texture of memory of its own drops only its own contents: the depth
+/// textures and twins of other pairs hold what they held.
+fn twin_discard_scope(discards: usize, versioned: bool, pooled: bool) -> TwinDiscard {
+    match discards {
+        0 => TwinDiscard::Untouched,
+        _ if !versioned || pooled => TwinDiscard::Every,
+        _ => TwinDiscard::Named,
+    }
+}
+
+/// Ends the list's depth/twin sync proofs `scope` ([`twin_discard_scope`])
+/// says the discards of host textures `discarded` end: ahead of the copies
+/// out of the twins and again behind the call's barriers, ahead of the
+/// copies into them (`title_groups`).
+fn invalidate_discarded_twins(list: &HostList, discarded: &[usize], scope: TwinDiscard) {
+    match scope {
+        TwinDiscard::Untouched => {}
+        TwinDiscard::Named => {
+            for &raw in discarded {
+                list.invalidate_twin_for(raw);
+            }
+        }
+        TwinDiscard::Every => list.invalidate_twin_contents(),
+    }
 }
 
 /// `LARP_TWIN_COALESCE` (default on; `0`/`off`/`false`/`no` turns it off,
@@ -5487,6 +5553,68 @@ mod wave4_tests {
     const SRV: u32 = LAYOUT_SHADER_RESOURCE;
     const DSR: u32 = LAYOUT_DEPTH_STENCIL_READ;
     const DSW: u32 = LAYOUT_DEPTH_STENCIL_WRITE;
+
+    #[test]
+    fn discards_end_only_their_own_pairs_proofs_where_memory_is_their_own() {
+        // Nothing discarded: every proof stands.
+        for (versioned, pooled) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(twin_discard_scope(0, versioned, pooled), TwinDiscard::Untouched);
+        }
+        // Per-pair proofs and memory of its own: only the discarded
+        // textures' pairs are forgotten.
+        assert_eq!(twin_discard_scope(1, true, false), TwinDiscard::Named);
+        assert_eq!(twin_discard_scope(3, true, false), TwinDiscard::Named);
+        // An alias-pooled texture may share memory with a depth texture or
+        // twin; without per-pair proofs there is no narrower scope: all.
+        assert_eq!(twin_discard_scope(1, true, true), TwinDiscard::Every);
+        assert_eq!(twin_discard_scope(1, false, false), TwinDiscard::Every);
+        assert_eq!(twin_discard_scope(2, false, true), TwinDiscard::Every);
+    }
+
+    #[test]
+    fn copy_into_twin_comes_back_after_each_kind_of_depth_write() {
+        // Each layout the depth texture is written in (a depth target or
+        // clear, a copy's or resolve's destination, COMMON) and a discard
+        // in a read layout end the proof: the next copy in runs.
+        for (to, flags) in [
+            (DSW, 0),
+            (LAYOUT_COPY_DEST, 0),
+            (LAYOUT_RESOLVE_DEST, 0),
+            (LAYOUT_COMMON, 0),
+            (LAYOUT_RENDER_TARGET, 0),
+            (SRV, BARRIER_FLAG_DISCARD),
+        ] {
+            let mut ledger = TwinLedger::default();
+            assert_eq!(one(&mut ledger, UAV, SRV), [false]);
+            assert_eq!(one(&mut ledger, SRV, UAV), [true], "clean: the copy in is left out");
+            assert_eq!(one(&mut ledger, UAV, SRV), [false]);
+            call(&mut ledger, &[(DEPTH, SRV, to, WHOLE, flags, true)]);
+            assert!(!ledger.covers(DEPTH, WHOLE), "-> {to} flags {flags}");
+            assert_eq!(one(&mut ledger, to, UAV), [false], "written: the copy in runs ({to})");
+        }
+    }
+
+    #[test]
+    fn pairs_are_tracked_apart_and_stencil_ranges_prove_nothing() {
+        let mut ledger = TwinLedger::default();
+        // Two depth textures proved; a write to one leaves the other's proof.
+        call(&mut ledger, &[(DEPTH, UAV, SRV, WHOLE, 0, true), (OTHER, UAV, SRV, WHOLE, 0, true)]);
+        call(&mut ledger, &[(OTHER, SRV, DSW, WHOLE, 0, true)]);
+        assert!(ledger.covers(DEPTH, WHOLE));
+        assert!(!ledger.covers(OTHER, WHOLE));
+        assert_eq!(
+            call(&mut ledger, &[(DEPTH, SRV, UAV, WHOLE, 0, true), (OTHER, DSW, UAV, WHOLE, 0, true)]),
+            [true, false]
+        );
+        // A stencil plane's twin copied through a buffer: a range of it is
+        // no proof (`Twin::copies_keep_pair`), only the whole texture.
+        let mut ledger = TwinLedger::default();
+        call(&mut ledger, &[(DEPTH, UAV, SRV, MIP1, 0, false)]);
+        assert!(!ledger.covers(DEPTH, MIP1));
+        assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, false)]), [false]);
+        call(&mut ledger, &[(DEPTH, UAV, SRV, WHOLE, 0, true)]);
+        assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, WHOLE, 0, true)]), [true]);
+    }
 
     #[test]
     fn copy_into_twin_left_out_only_behind_read_only_layouts_since_the_copy_out() {
