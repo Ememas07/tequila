@@ -217,11 +217,34 @@ unsafe fn live_u32(addr: usize) -> u32 {
     unsafe { (*(addr as *const AtomicU32)).load(Relaxed) }
 }
 
-fn queued_from(cursors: &[(u32, u32)]) -> u32 {
-    cursors.iter().map(|&(push, pop)| push.wrapping_sub(pop)).filter(|&d| d <= 2048).sum()
+fn queued_from(cursors: impl IntoIterator<Item = (u32, u32)>) -> u32 {
+    cursors.into_iter().map(|(push, pop)| push.wrapping_sub(pop)).filter(|&d| d <= 2048).sum()
 }
 
-fn state(i: usize) -> Option<PoolState> {
+impl PoolState {
+    fn sample(n: u32, queued: u32, force: bool, count_busy: impl FnOnce() -> u32) -> Self {
+        // An empty pool without spill cannot cause a queued wake. Avoid
+        // pulling every worker's independently written cache line onto main.
+        let busy = if force || queued != 0 { count_busy() } else { 0 };
+        Self { n, busy, queued }
+    }
+
+    // Job_PoolWakeWorkers takes a target awake count. The futex hook claims
+    // individual slots and calls WakeByAddressSingle on each claimed word.
+    // Merge linked demand by max, as in the original two-plan merge, so
+    // overlapping demand never causes a second scan/wake on the same pool.
+    fn target(self, mode: Mode, spill: u32) -> u32 {
+        let demand = match mode {
+            Mode::All => self.n,
+            Mode::Queued => self.queued.max(spill),
+            Mode::Report => self.queued,
+            Mode::Off => 0,
+        };
+        (self.busy + demand).min(self.n)
+    }
+}
+
+fn state(i: usize, force: bool) -> Option<PoolState> {
     if !POOLS_OK.load(Relaxed) || i > 3 {
         return None;
     }
@@ -236,13 +259,19 @@ fn state(i: usize) -> Option<PoolState> {
         if workers == 0 || queues == 0 || index as usize != i || !(1..=64).contains(&n) || !(0..16).contains(&levels) {
             return None;
         }
-        let busy = (0..n as usize).map(|k| live_u32(workers + k * 0x40 + 0x10).min(1)).sum();
-        let mut cursors = [(0u32, 0u32); 16];
-        for (l, c) in cursors.iter_mut().enumerate().take(levels as usize + 1) {
-            let q = queues + l * 0x6008;
-            *c = (live_u32(q), live_u32(q + 4));
-        }
-        Some(PoolState { n, busy, queued: queued_from(&cursors[..levels as usize + 1]) })
+        // Pools 2 and 3 can only be spill destinations. Their own queue
+        // depths never enter the main thread's wake policy.
+        let queued = if i < 2 {
+            queued_from((0..=levels as usize).map(|l| {
+                let q = queues + l * 0x6008;
+                (live_u32(q), live_u32(q + 4))
+            }))
+        } else {
+            0
+        };
+        Some(PoolState::sample(n, queued, force, || {
+            (0..n as usize).map(|k| live_u32(workers + k * 0x40 + 0x10).min(1)).sum()
+        }))
     }
 }
 
@@ -260,6 +289,11 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
     if !ACTIVE.load(Relaxed) {
         return;
     }
+    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let main = MAIN_TID.load(Relaxed);
+    if main != 0 && main != tid {
+        return;
+    }
     let t = tsc();
     // SAFETY: `callhook`'s saved registers.
     let (graph, ret) = unsafe { ((*regs).rcx, (*regs).ret) };
@@ -274,7 +308,7 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
         )
     };
     let ret_off = ret.wrapping_sub(BASE.load(Relaxed) as u64);
-    entered(graph, ret_off, count, nodes, t);
+    entered(graph, ret_off, count, nodes, t, main, tid);
 }
 
 fn main_priority(raw: Option<&str>, before: i32, report_only: bool) -> Option<i32> {
@@ -311,9 +345,7 @@ fn identify_main() {
     }
 }
 
-fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
-    let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    let main = MAIN_TID.load(Relaxed);
+fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64, main: u32, tid: u32) {
     if main == 0 {
         if ret_off == MAIN_JOIN_RET {
             if MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed).is_err() {
@@ -326,8 +358,6 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
             }
             return;
         }
-    } else if main != tid {
-        return;
     }
     if count == 0 || nodes == 0 {
         return;
@@ -347,14 +377,26 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, t: u64) {
 
 fn pool_plan(m: Mode) -> [(usize, u32); 3] {
     let mut plan = [(0usize, 0u32); 3];
-    let s: [Option<PoolState>; 2] = [state(0), state(1)];
-    for i in 0..2 {
-        if s[i].is_some() {
-            SEEN_MADE[i].store(true, Relaxed);
-        } else if SEEN_MADE[i].load(Relaxed) {
-            C.bad_pool.fetch_add(1, Relaxed);
+    let first = state(0, m == Mode::All);
+    let mut spill = [0u32; 4];
+    if m == Mode::Queued && let Some(p) = first {
+        let excess = (p.busy + p.queued).saturating_sub(p.n);
+        if excess > 0 {
+            // SAFETY: pool 0 verified by state(). Resolve the link before
+            // sampling pool 1, which may need workers even when locally idle.
+            let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
+            if link != 0 {
+                match (0..4).find(|&k| pool_addr(k) == link) {
+                    Some(0) => {}
+                    Some(k) => spill[k] = excess,
+                    None => {
+                        C.bad_link.fetch_add(1, Relaxed);
+                    }
+                }
+            }
         }
     }
+    let s = [first, state(1, m == Mode::All || spill[1] != 0)];
     if s[0].is_some_and(|p| p.queued > 0) {
         C.queued0.fetch_add(1, Relaxed);
     }
@@ -364,52 +406,40 @@ fn pool_plan(m: Mode) -> [(usize, u32); 3] {
     if s.iter().flatten().any(|p| p.queued > 0 && p.busy < p.n) {
         C.could_help.fetch_add(1, Relaxed);
     }
-    for i in 0..2 {
-        if let Some(p) = s[i] {
-            let ask = match m {
-                Mode::All => p.n,
-                _ => (p.busy + p.queued).min(p.n),
-            };
-            let wake = ask.saturating_sub(p.busy);
-            if m == Mode::Report {
-                C.would_wake.fetch_add(u64::from((p.busy + p.queued).min(p.n).saturating_sub(p.busy)), Relaxed);
-            } else if wake > 0 {
-                plan[i] = (pool_addr(i), ask);
-                C.woken[i].fetch_add(u64::from(wake), Relaxed);
+    for (i, excess) in spill.into_iter().enumerate() {
+        let p = if i < 2 {
+            if s[i].is_some() && !SEEN_MADE[i].load(Relaxed) {
+                SEEN_MADE[i].store(true, Relaxed);
             }
+            s[i]
+        } else if excess > 0 {
+            state(i, true)
+        } else {
+            continue;
+        };
+        let Some(p) = p else {
+            if excess > 0 || (i < 2 && SEEN_MADE[i].load(Relaxed)) {
+                C.bad_pool.fetch_add(1, Relaxed);
+            }
+            continue;
+        };
+        let ask = p.target(m, excess);
+        let wake = ask - p.busy;
+        if wake == 0 {
+            continue;
         }
-    }
-    if m == Mode::Queued
-        && let Some(p) = s[0]
-    {
-        let excess = (p.busy + p.queued).saturating_sub(p.n);
-        if excess > 0 {
-            // SAFETY: pool 0 verified by `state()`.
-            let link = unsafe { ((pool_addr(0) + 0x28) as *const usize).read_volatile() };
-            if link != 0 {
-                match (0..4).find(|&k| pool_addr(k) == link) {
-                    Some(k) if k != 0 => {
-                        if let Some(q) = state(k) {
-                            let ask = (q.busy + excess).min(q.n);
-                            let wake = ask.saturating_sub(q.busy);
-                            if wake > 0 {
-                                if k == 1 && plan[1].0 != 0 {
-                                    plan[1].1 = plan[1].1.max(ask);
-                                } else {
-                                    plan[2] = (link, ask);
-                                }
-                                C.woken_spill.fetch_add(u64::from(wake), Relaxed);
-                            }
-                        } else {
-                            C.bad_pool.fetch_add(1, Relaxed);
-                        }
-                    }
-                    Some(_) => {}
-                    None => {
-                        C.bad_link.fetch_add(1, Relaxed);
-                    }
-                }
-            }
+        if m == Mode::Report {
+            C.would_wake.fetch_add(u64::from(wake), Relaxed);
+            continue;
+        }
+        // Pool 0 has just one link, so at most one of 2 and 3 can be used.
+        plan[i.min(2)] = (pool_addr(i), ask);
+        let local = p.target(m, 0) - p.busy;
+        if i < 2 && local != 0 {
+            C.woken[i].fetch_add(u64::from(local), Relaxed);
+        }
+        if wake > local {
+            C.woken_spill.fetch_add(u64::from(wake - local), Relaxed);
         }
     }
     plan
@@ -666,13 +696,39 @@ mod tests {
 
     #[test]
     fn queued_counts_only_plausible_ring_distances() {
-        assert_eq!(queued_from(&[]), 0);
-        assert_eq!(queued_from(&[(5, 2), (10, 10)]), 3);
+        assert_eq!(queued_from([]), 0);
+        assert_eq!(queued_from([(5, 2), (10, 10)]), 3);
         // Cursors wrap as u32: push past u32::MAX still counts 3.
-        assert_eq!(queued_from(&[(1, u32::MAX - 1)]), 3);
+        assert_eq!(queued_from([(1, u32::MAX - 1)]), 3);
         // A torn read (pop ahead of push) is a huge distance and is dropped.
-        assert_eq!(queued_from(&[(2, 5), (2048, 0)]), 2048);
-        assert_eq!(queued_from(&[(2049, 0)]), 0);
+        assert_eq!(queued_from([(2, 5), (2048, 0)]), 2048);
+        assert_eq!(queued_from([(2049, 0)]), 0);
+    }
+
+    #[test]
+    fn empty_pool_skips_worker_lines_unless_spill_or_all_needs_them() {
+        let empty = PoolState::sample(8, 0, false, || panic!("unexpected worker scan"));
+        assert_eq!(empty.target(Mode::Queued, 0), 0);
+        let idle = PoolState::sample(8, 0, true, || 3);
+        assert_eq!(idle.target(Mode::Queued, 1), 4);
+        assert_eq!(idle.target(Mode::All, 0), 8);
+    }
+
+    #[test]
+    fn merged_target_matches_capped_local_and_linked_wakes() {
+        for n in [1, 5, 8, 16, 64] {
+            for busy in 0..=n {
+                for queued in [0, 1, 3, 12, 2048] {
+                    for spill in [0, 1, 4, 9, 2048] {
+                        let p = PoolState::sample(n, queued, spill != 0, || busy);
+                        let wanted = ((busy + queued).min(n)).max((busy + spill).min(n)) - busy;
+                        assert_eq!(p.target(Mode::Queued, spill) - p.busy, wanted);
+                        assert_eq!(p.target(Mode::Report, spill) - p.busy, queued.min(n - busy));
+                        assert_eq!(p.target(Mode::Off, spill), p.busy);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
