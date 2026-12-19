@@ -350,11 +350,32 @@ const COMPACT_SLACK_BLOCKS: u64 = 3;
 /// them together is what gives whole heaps back. This takes the place of
 /// VODKA v0.7.7's two blocks past the budget (`7132b81`): a sample past the
 /// budget is what starts a recovery.
+///
+/// While an idle rollback runs (`crate::cardmem::idle_rollback`, Tequila
+/// v0.4.4 Wave D) the stranded space has stayed past its floor for seconds:
+/// three blocks of slack suffice, whatever the share of the pool. The
+/// rollback ends at its floor, so that much stays for the next textures.
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64) -> bool {
-    compaction_wanted_with(heaps, taken, block, card_over, budget, crate::cardmem::recovering())
+    compaction_wanted_with(
+        heaps,
+        taken,
+        block,
+        card_over,
+        budget,
+        crate::cardmem::recovering(),
+        crate::cardmem::idle_rollback(),
+    )
 }
 
-fn compaction_wanted_with(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64, recovering: bool) -> bool {
+fn compaction_wanted_with(
+    heaps: u64,
+    taken: u64,
+    block: u64,
+    card_over: bool,
+    budget: u64,
+    recovering: bool,
+    idle: bool,
+) -> bool {
     let compact = compact_budget(budget);
     let free = heaps.saturating_sub(taken);
     let over = card_over || recovering;
@@ -369,7 +390,7 @@ fn compaction_wanted_with(heaps: u64, taken: u64, block: u64, card_over: bool, b
     } else {
         quarter
     };
-    block != 0 && free / blocks >= block && (over || free >= preventive)
+    block != 0 && free / blocks >= block && (over || idle || free >= preventive)
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -567,7 +588,7 @@ mod tests {
     fn preventive_compaction_catches_large_fragmented_pools_before_a_spill() {
         let pool = 4 << 30;
         for budget in [8 << 30, 12 << 30, (12 << 30) + 1, 16 << 30, 24 << 30, 0] {
-            let wanted = |slack| compaction_wanted_with(pool, pool - slack, BLOCK_COMPACT, false, budget, false);
+            let wanted = |slack| compaction_wanted_with(pool, pool - slack, BLOCK_COMPACT, false, budget, false, false);
             assert!(!wanted((192 << 20) - 1));
             for mb in [192, 383, 384, 691, 991] {
                 assert_eq!(wanted(mb << 20), compact_budget(budget) || (budget > 12 << 30 && budget <= 16 << 30 && mb >= 384));
@@ -579,7 +600,7 @@ mod tests {
     fn a_spill_recovery_compacts_two_blocks_of_slack_on_any_card() {
         for b in [BLOCK_COMPACT, BLOCK, BLOCK_STREAMING] {
             for budget in [7 << 30, 10 << 30, 16 << 30] {
-                let wanted = |heaps, taken, over, recovering| compaction_wanted_with(heaps, taken, b, over, budget, recovering);
+                let wanted = |heaps, taken, over, recovering| compaction_wanted_with(heaps, taken, b, over, budget, recovering, false);
                 // Back under the target after the garage: two blocks free of
                 // forty are stranded space worth whole heaps.
                 assert!(!wanted(40 * b, 38 * b, false, false));
@@ -588,11 +609,36 @@ mod tests {
                 // Never for less than two blocks, nor for an allocator not made.
                 assert!(!wanted(40 * b, 38 * b + 1, false, true));
                 assert!(!wanted(40 * b, 38 * b + 1, true, true));
-                assert!(!compaction_wanted_with(10 * b, 0, 0, true, budget, true));
+                assert!(!compaction_wanted_with(10 * b, 0, 0, true, budget, true, false));
                 // Outside a recovery, exactly as before.
                 for (heaps, taken, over) in [(8 * b, 6 * b, false), (12 * b, 9 * b, false), (40 * b, 37 * b, true)] {
                     assert_eq!(wanted(heaps, taken, over, false), compaction_wanted(heaps, taken, b, over, budget));
                 }
+            }
+        }
+    }
+
+    /// Wave D idle rollback: three blocks of slack suffice while it runs,
+    /// whatever the share of the pool; never less (the warm reserve), never
+    /// without an allocator, and nothing changes once it ends.
+    #[test]
+    fn an_idle_rollback_compacts_three_blocks_of_slack_and_keeps_the_rest() {
+        let pool = 6 << 30;
+        for (b, budget) in [(BLOCK_COMPACT, 8 << 30), (BLOCK, 16 << 30), (BLOCK_STREAMING, 24 << 30)] {
+            let wanted = |slack, idle| compaction_wanted_with(pool, pool - slack, b, false, budget, false, idle);
+            // Stranded space a quarter of the pool would not reach on a large
+            // card: only the rollback compacts it.
+            assert!(!wanted(5 * b, false));
+            assert!(wanted(3 * b, true));
+            assert!(wanted(5 * b, true));
+            // Under three blocks stays: the allocator's spares and the next
+            // textures' room.
+            assert!(!wanted(3 * b - 1, true));
+            assert!(!wanted(0, true));
+            assert!(!compaction_wanted_with(pool, 0, 0, false, budget, false, true));
+            // Ended: as before.
+            for slack in [3 * b - 1, 3 * b, 5 * b, pool / 4] {
+                assert_eq!(wanted(slack, false), compaction_wanted(pool, pool - slack, b, false, budget));
             }
         }
     }
