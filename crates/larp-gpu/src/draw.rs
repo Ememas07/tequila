@@ -900,6 +900,11 @@ pub(crate) struct State {
     /// The pixels of the quad the draw being bound enables, for its pixel
     /// stage's dword (`larp_shader::emit::USER_QUAD_MASK`).
     quad_bits: u32,
+    /// The host list's scissors are empty for the draw being recorded: its
+    /// quad mask enables at most one pixel and its mask variant is not made
+    /// yet ([`State::quad_pipeline`]). The title's scissors are set back at
+    /// the next draw, scissor change or replay.
+    quad_hidden: bool,
     /// Diagnostics: a quad sample mask not all enabled was set and no draw has
     /// used it yet.
     #[cfg(feature = "diagnostics")]
@@ -6206,6 +6211,7 @@ impl State {
             quad_mask,
             quad_classed,
             quad_bits,
+            quad_hidden,
             #[cfg(feature = "diagnostics")]
             quad_unused,
             #[cfg(feature = "diagnostics")]
@@ -6311,6 +6317,7 @@ impl State {
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
+        *quad_hidden = false;
         #[cfg(feature = "diagnostics")]
         {
             *quad_unused = false;
@@ -6686,6 +6693,15 @@ impl State {
         missing
     }
 
+    /// [`State::quad_pipeline`], and whether the draw must draw no pixel: its
+    /// quad mask enables at most one pixel of the quad and it falls back to
+    /// the base pipeline (drawn whole otherwise).
+    fn quad_pipeline_hiding<'p>(&mut self, p: &'p HostPipeline) -> (&'p HostPipeline, bool) {
+        let faint = matches!(self.quad_class(p), Quad::Pixels(bits, _) if bits.count_ones() <= 1);
+        let chosen = self.quad_pipeline(p);
+        (chosen, faint && std::ptr::eq(chosen, p))
+    }
+
     /// Diagnostics: a draw used the quad sample mask set last.
     #[cfg(feature = "diagnostics")]
     fn quad_used(&mut self) {
@@ -6994,9 +7010,10 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if !self.pending_replay && rects_eq(&self.scissors, rects) {
+        if !self.pending_replay && !self.quad_hidden && rects_eq(&self.scissors, rects) {
             return;
         }
+        self.quad_hidden = false;
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         if !self.pending_replay {
@@ -7114,6 +7131,7 @@ impl State {
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
         }
+        self.quad_hidden = false;
         if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
         }
@@ -7328,7 +7346,10 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        if std::mem::take(&mut self.quad_hidden) {
+            crate::draw::scissors(list, &self.scissors);
+        }
+        let (p, hide) = self.quad_pipeline_hiding(p);
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Bind);
@@ -7338,6 +7359,16 @@ impl State {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(path, PrepFailure::Geometry);
             return false;
+        }
+        if hide {
+            // The title's mask leaves at most one pixel of each quad and the
+            // variant that applies it is still being made: the draw runs its
+            // vertex stage (what it stores still lands) and draws no pixel,
+            // instead of drawing its whole surface.
+            let empty = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let rects = [empty; 16];
+            crate::draw::scissors(list, &rects[..self.scissors.len().clamp(1, 16)]);
+            self.quad_hidden = true;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
