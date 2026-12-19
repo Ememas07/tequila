@@ -510,6 +510,53 @@ impl Ahead {
     }
 }
 
+/// `LARP_SUBMIT_AHEAD_WAIT=worker`: a title submission whose lists' calls are
+/// written down, closed on the title's thread ([`execute`]) and queued on
+/// `larp-submit-ahead` before their translation is done ([`run_written`]).
+pub(crate) struct WrittenDown {
+    queue: usize,
+    closed: crate::list::ThinClosed,
+}
+
+impl WrittenDown {
+    pub(crate) fn new(this: This, closed: crate::list::ThinClosed) -> Self {
+        WrittenDown { queue: this as usize, closed }
+    }
+
+    pub(crate) fn lists(&self) -> usize {
+        self.closed.lists()
+    }
+
+    pub(crate) fn run(self) {
+        run_written(self.queue as This, self.closed);
+    }
+}
+
+/// On `larp-submit-ahead`, in line with the queue's other calls: waits for
+/// the translation of a submission's lists ([`crate::list::ThinClosed::wait`],
+/// helping with it) and then submits the lists of ours as [`execute`] does
+/// with submit ahead on, there and then: anything queued behind it (a
+/// signal) is run after it, so it is not queued again ([`Ahead::run`]).
+pub(crate) fn run_written(this: This, closed: crate::list::ThinClosed) {
+    let made = closed.wait();
+    let lists = &made[..];
+    if crate::host::host().is_none() {
+        return;
+    }
+    let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+    if crate::hudless::wanted() {
+        for &list in lists {
+            crate::list::submit_hudless(list);
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::passes::submitted(this as usize, queue(this).kind, lists.iter().flat_map(|&l| crate::list::host_parts(l)));
+    tele(crate::queues::for_kind(queue(this).kind), T_SUBMITS, 1);
+    let ahead = Ahead::take(this, lists);
+    crate::dlssfg::submitted(lists);
+    ahead.run();
+}
+
 /// Keep the fast path in `release_held` in sync with every source of waits,
 /// including a queue waiting on its first fence (vodka-rdna 66a9a94).
 fn mark_waiting(this: This) {
@@ -1195,6 +1242,16 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
+            // `LARP_SUBMIT_AHEAD_WAIT=worker`: the lists are closed here and
+            // their translation is waited for on `larp-submit-ahead`, in
+            // line with this queue's other calls ([`run_written`]).
+            if !this.is_null() && crate::submitahead::waits_for_translation() {
+                let began = std::time::Instant::now();
+                larp_tracy::title_thread_name("title: submits");
+                let written = WrittenDown::new(this, crate::list::thin_close(lists));
+                crate::submitahead::push_written(written, began);
+                return;
+            }
             made = crate::list::thin_submitted(lists);
             &made[..]
         } else {

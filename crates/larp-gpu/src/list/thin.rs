@@ -396,8 +396,14 @@ impl Front {
         }
         // Not deferring: translated here, at once, as without the deferral
         // ([`adapt`]). Not while this thread rewrites a global table: the
-        // translation would wait for the rewrite it is inside.
-        if translate_inline(deferring(), REWRITING.get(), stream_pressure) {
+        // translation would wait for the rewrite it is inside. A whole list
+        // of a few commands, handed over only at its close, is translated
+        // here too ([`close_inline`]): its translation costs less than the
+        // wake of a thread of ours, and it is not left behind larger lists
+        // in [`READY`] for the submitter to wait on.
+        if translate_inline(deferring(), REWRITING.get(), stream_pressure)
+            || close_inline(tiny_at_close(), REWRITING.get(), self.closed && !self.handed_any, word_count)
+        {
             recording.clone().run_guarded();
             return;
         }
@@ -792,6 +798,44 @@ impl Drop for DetileQueued {
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref()))
+}
+
+/// `LARP_THIN_WAIT_HELP` (default on; `0`/`off`/`false`/`no` turns it off):
+/// a submission that has to wait for its lists' translation marks them
+/// `required` while it waits ([`Closed::urgent`]), as `LARP_THIN_EARLY_PRIORITY`
+/// does before closing them: busy threads of ours give a background list
+/// back at their next quantum ([`handoff`]) and take the submission's
+/// queued ones, in parallel with the submitter's own steals, instead of the
+/// submitter translating the whole queued batch alone; and a list it waits
+/// for is never handed back to [`READY`] behind later frames' lists. Lists
+/// of at most [`TINY_WORDS`] words are translated where they close
+/// ([`close_inline`]).
+fn wait_help() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = default_on_flag(std::env::var("LARP_THIN_WAIT_HELP").ok().as_deref());
+        tracing::info!(on, "perf: submissions' waited-for lists jump ahead of later lists (LARP_THIN_WAIT_HELP)");
+        on
+    })
+}
+
+/// The most words a whole list (one chunk, its CLOSE included) has for
+/// [`close_inline`] to translate it on the thread that closes it: a few
+/// commands (a barrier and a copy, a clear), less work than a thread's wake.
+const TINY_WORDS: u64 = 64;
+
+/// [`close_inline`]'s switch: [`wait_help`] (tests never make lists of ours
+/// on a device).
+fn tiny_at_close() -> bool {
+    !cfg!(test) && wait_help()
+}
+
+/// Whether a chunk of `words` words, handed over by a front that closes and
+/// had handed none over before (`whole`), is translated at once where it is
+/// handed over rather than queued for a thread of ours. Never while this
+/// thread rewrites a global table ([`translate_inline`]).
+fn close_inline(on: bool, rewriting: bool, whole: bool, words: u64) -> bool {
+    on && !rewriting && whole && words <= TINY_WORDS
 }
 
 struct Submission;
@@ -2294,25 +2338,48 @@ fn recheck_ready(notified: bool, pending: &[Arc<Recording>]) -> bool {
 }
 
 /// The lists of ours for the title lists of a submission, in order, each
-/// translated to its end (lists not written down as they are).
+/// translated to its end (lists not written down as they are): [`close`]
+/// and [`Closed::wait`] on the calling thread.
+pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+    close(lists, true).wait()
+}
+
+/// A submission's title lists, closed and marked submitted on the title's
+/// thread ([`close`]), their translation not yet waited for
+/// ([`Closed::wait`]). The wait can run on another thread
+/// (`LARP_SUBMIT_AHEAD_WAIT=worker`, `crate::queue::run_written`): it holds
+/// the recordings (and so their lists of ours) until it is done.
+pub(crate) struct Closed {
+    t0: std::time::Instant,
+    closed_us: u64,
+    lists: usize,
+    /// The lists as given, a null for each recording ([`Self::slots`]).
+    out: Vec<This>,
+    slots: Vec<Option<Arc<Recording>>>,
+    /// The recordings not done when they were closed.
+    pending: Vec<Arc<Recording>>,
+    /// [`SUBMITTING`] while the submission is waited for.
+    priority: Option<Submission>,
+    /// The wait runs on the thread that closed them: the title's.
+    here: bool,
+}
+
+// SAFETY: the title's lists in `out` are only passed through, and the
+// recordings are shared with threads of ours already. `Submission` is a count.
+unsafe impl Send for Closed {}
+
+/// Closes the lists of a submission (as written down), in order: the first
+/// half of [`submitted`]. `here`: the caller waits for them itself.
 ///
 /// Batch-aware submission drain (VODKA Wave 8 + v0.7.3): marks the entire batch
 /// `required` upfront so workers immediately preempt background/next-frame lists
 /// and inherit `ABOVE_NORMAL` priority on demand, promotes still-queued recordings
 /// largest-first to the front of [`READY`], wakes idle workers, and lets the
 /// submitting thread steal & translate queued work before waiting on in-flight lists.
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
+pub(crate) fn close(lists: &[This], here: bool) -> Closed {
     let thin_t0 = std::time::Instant::now();
-    let threshold = trace_us();
     let prioritize = early_priority();
-    let by_size = largest_first();
-    let demand_boost = priority_mode() == PriorityMode::Demand;
     let mut priority = None;
-    let mut inline_us = 0u64;
-    let mut sleep_us = 0u64;
-    let mut inline_lists = 0usize;
-    let mut waits = 0usize;
-    let mut takeovers = 0usize;
     let mut out = Vec::with_capacity(lists.len());
     let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
     let mut pending: Vec<Arc<Recording>> = Vec::new();
@@ -2352,163 +2419,253 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             slots.push(Some(recording));
         }
     }
-    let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
-    let incomplete = pending.len();
-    if !pending.is_empty() {
-        // Immediately elevate any worker already translating an in-flight
-        // recording from this batch so it runs in parallel with our inline work.
-        if demand_boost {
-            for rec in &pending {
-                boost_owner(rec, false);
-            }
+    let mut closed = Closed {
+        t0: thin_t0,
+        closed_us: 0,
+        lists: lists.len(),
+        out,
+        slots,
+        pending,
+        priority,
+        here,
+    };
+    if wait_help() {
+        closed.urgent();
+    }
+    closed.closed_us = thin_t0.elapsed().as_micros() as u64;
+    if !here {
+        // What the title's thread spent on the submission ([`Closed::wait`]
+        // runs elsewhere).
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, closed.closed_us);
+    }
+    closed
+}
+
+impl Closed {
+    /// The title's lists submitted.
+    pub(crate) fn lists(&self) -> usize {
+        self.lists
+    }
+
+    /// Marks the recordings still to translate `required` and counts the
+    /// submission in [`SUBMITTING`] until it has been waited for
+    /// ([`wait_help`]). Whoever takes [`READY`] next sees them first, and
+    /// a thread of ours on a background list gives it back for one of them
+    /// at its next quantum; a queued one goes to the front.
+    fn urgent(&mut self) {
+        self.pending.retain(|r| !r.done());
+        if self.pending.is_empty() {
+            return;
         }
-        let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
-            rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
-        };
-        // Claim the first (largest) queued recording and leave the rest at the
-        // front of `READY` for workers, waking any idle workers immediately.
-        let (first, wake) = promote_pending(&mut pending, &READY, by_size);
-        wake_workers(wake);
-        if let Some(rec) = first {
-            run_inline(rec);
+        let mut marked = false;
+        for rec in &self.pending {
+            marked |= !rec.required.swap(true, AcqRel);
         }
-        // Drain all remaining incomplete recordings: prefer stealing any
-        // queued item in this batch over sleeping on an in-flight item.
-        let mut check_ready = true;
-        let asks = ask_takeover();
-        // On alike cores only the serial tail is asked for; `pending` only
-        // shrinks, so once on this stays on (no stale `asked`).
-        let mode = takeover_mode();
-        let alike = !cfg!(test) && !hybrid_host();
-        // The recording asked for last (`takeover` set on it).
-        let mut asked: Option<Arc<Recording>> = None;
-        loop {
-            pending.retain(|r| !r.done());
-            if pending.is_empty() {
-                break;
-            }
-            let take_over = asks || (alike && alike_cores_tail(mode, false, pending.len()));
-            if check_ready {
-                // The ranks are made before `READY` is taken, and the queue is
-                // looked through once under it ([`claim_ranked`]), not once per
-                // pending list: at 18-25k draws a frame a submission has many
-                // lists pending while every translating thread takes `READY`
-                // at its chunk boundaries.
-                let ranks = PendingRanks::of(&pending);
-                let claimed = claim_ranked(&mut held(&READY).queue, |r| ranks.rank(r));
-                if let Some(rec) = claimed {
-                    run_inline(rec);
-                    continue;
+        self.priority.get_or_insert_with(Submission::begin);
+        if !marked {
+            return;
+        }
+        // Queued before they were required, they wait at the back: put them
+        // at the front, in their order, for the threads to take.
+        let ranks = PendingRanks::of(&self.pending);
+        let wake = {
+            let mut ready = held(&READY);
+            let mut ours = smallvec::SmallVec::<[(usize, Arc<Recording>); 8]>::new();
+            ready.queue.retain(|r| match ranks.rank(r) {
+                Some(rank) => {
+                    ours.push((rank, r.clone()));
+                    false
                 }
-                // All remaining recordings are closed and actively running on
-                // workers (none can be re-queued while `required` or with
-                // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
-                check_ready = false;
+                None => true,
+            });
+            ours.sort_by_key(|&(rank, _)| rank);
+            let moved = ours.len();
+            for (_, r) in ours.into_iter().rev() {
+                ready.queue.push_front(r);
             }
+            // The waiter takes one itself.
+            moved.saturating_sub(usize::from(self.here)).min(ready.idle)
+        };
+        wake_workers(wake);
+    }
+
+    /// The lists of ours for the submission's title lists, in order, each
+    /// translated to its end: the second half of [`submitted`], on whichever
+    /// thread waits (the title's, or `larp-submit-ahead`'s).
+    pub(crate) fn wait(self) -> Vec<This> {
+        let Closed { t0: thin_t0, closed_us, lists, mut out, slots, mut pending, priority, here } = self;
+        let wait_t0 = std::time::Instant::now();
+        let threshold = trace_us();
+        let by_size = largest_first();
+        let demand_boost = priority_mode() == PriorityMode::Demand;
+        let mut inline_us = 0u64;
+        let mut sleep_us = 0u64;
+        let mut inline_lists = 0usize;
+        let mut waits = 0usize;
+        let mut takeovers = 0usize;
+        pending.retain(|r| !r.done());
+        let incomplete = pending.len();
+        if !pending.is_empty() {
+            // Immediately elevate any worker already translating an in-flight
+            // recording from this batch so it runs in parallel with our inline work.
             if demand_boost {
                 for rec in &pending {
                     boost_owner(rec, false);
                 }
             }
-            // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait on the first (largest) one. Its serial tail is the
-            // submission's critical path: rather than sleep while a thread of
-            // ours translates it on a slower core, ask for it, and translate
-            // the rest here once that thread gives it up at its next chunk
-            // (`LARP_THIN_TAKEOVER`). Only this one is asked for, so the others
-            // keep running in parallel on their threads. One translated on a
-            // slower core (or already given up) is asked for before the first
-            // when that runs on a fast core ([`takeover_target`],
-            // `LARP_THIN_TAKEOVER_SLOW=0` keeps the first).
-            let target = if take_over && takeover_slow_first() {
-                takeover_target(&pending, asked.as_ref()).clone()
-            } else {
-                pending[0].clone()
+            let mut run_inline = |rec: Arc<Recording>| {
+                let start = (threshold != 0).then(std::time::Instant::now);
+                rec.run_guarded();
+                if let Some(start) = start {
+                    inline_us += start.elapsed().as_micros() as u64;
+                    inline_lists += 1;
+                }
             };
-            if take_over {
-                // Asked for one before: no longer, unless it was given up
-                // meanwhile (its thread looks under its lock), then it is
-                // taken here.
-                if let Some(old) = asked.take_if(|a| !Arc::ptr_eq(a, &target)) {
-                    old.takeover.store(false, Release);
-                    if !old.done() && held(&old.inner).take_yielded() {
-                        takeovers += 1;
-                        run_inline(old);
+            // Claim the first (largest) queued recording and leave the rest at the
+            // front of `READY` for workers, waking any idle workers immediately.
+            let (first, wake) = promote_pending(&mut pending, &READY, by_size);
+            wake_workers(wake);
+            if let Some(rec) = first {
+                run_inline(rec);
+            }
+            // Drain all remaining incomplete recordings: prefer stealing any
+            // queued item in this batch over sleeping on an in-flight item.
+            let mut check_ready = true;
+            let asks = ask_takeover();
+            // On alike cores only the serial tail is asked for; `pending` only
+            // shrinks, so once on this stays on (no stale `asked`).
+            let mode = takeover_mode();
+            let alike = !cfg!(test) && !hybrid_host();
+            // The recording asked for last (`takeover` set on it).
+            let mut asked: Option<Arc<Recording>> = None;
+            loop {
+                pending.retain(|r| !r.done());
+                if pending.is_empty() {
+                    break;
+                }
+                let take_over = asks || (alike && alike_cores_tail(mode, false, pending.len()));
+                if check_ready {
+                    // The ranks are made before `READY` is taken, and the queue is
+                    // looked through once under it ([`claim_ranked`]), not once per
+                    // pending list: at 18-25k draws a frame a submission has many
+                    // lists pending while every translating thread takes `READY`
+                    // at its chunk boundaries.
+                    let ranks = PendingRanks::of(&pending);
+                    let claimed = claim_ranked(&mut held(&READY).queue, |r| ranks.rank(r));
+                    if let Some(rec) = claimed {
+                        run_inline(rec);
                         continue;
                     }
+                    // All remaining recordings are closed and actively running on
+                    // workers (none can be re-queued while `required` or with
+                    // `SUBMITTING == 0`); skip re-locking `READY` unless a wait times out.
+                    check_ready = false;
                 }
-                if !target.takeover.load(Relaxed) {
-                    target.takeover.store(true, Release);
+                if demand_boost {
+                    for rec in &pending {
+                        boost_owner(rec, false);
+                    }
                 }
-                asked = Some(target.clone());
-            }
-            let mut inner = held(&target.inner);
-            if inner.take_yielded() {
-                drop(inner);
-                takeovers += 1;
-                run_inline(target);
-                continue;
-            }
-            if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
-                let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
-                // A pending list not marked `required` (early priority off)
-                // can be handed back to `READY` at a chunk boundary
-                // (`handoff`, `yield_excess`): look there again at once
-                // rather than after the next 5 ms timeout.
-                if recheck_ready(notified, &pending) {
-                    check_ready = true;
+                // All remaining recordings are actively running on `larp-list-*`
+                // threads; wait on the first (largest) one. Its serial tail is the
+                // submission's critical path: rather than sleep while a thread of
+                // ours translates it on a slower core, ask for it, and translate
+                // the rest here once that thread gives it up at its next chunk
+                // (`LARP_THIN_TAKEOVER`). Only this one is asked for, so the others
+                // keep running in parallel on their threads. One translated on a
+                // slower core (or already given up) is asked for before the first
+                // when that runs on a fast core ([`takeover_target`],
+                // `LARP_THIN_TAKEOVER_SLOW=0` keeps the first).
+                let target = if take_over && takeover_slow_first() {
+                    takeover_target(&pending, asked.as_ref()).clone()
+                } else {
+                    pending[0].clone()
+                };
+                if take_over {
+                    // Asked for one before: no longer, unless it was given up
+                    // meanwhile (its thread looks under its lock), then it is
+                    // taken here.
+                    if let Some(old) = asked.take_if(|a| !Arc::ptr_eq(a, &target)) {
+                        old.takeover.store(false, Release);
+                        if !old.done() && held(&old.inner).take_yielded() {
+                            takeovers += 1;
+                            run_inline(old);
+                            continue;
+                        }
+                    }
+                    if !target.takeover.load(Relaxed) {
+                        target.takeover.store(true, Release);
+                    }
+                    asked = Some(target.clone());
                 }
-                if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
-                }
-            }
-        }
-    }
-    drop(priority);
-    let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        trace::last_done(&slots, thin_t0)
-    } else {
-        None
-    };
-    // Resolve placeholders in submission order in the original output buffer.
-    // Only a missing translated list removes a slot, so written never passes i.
-    let mut written = 0;
-    for (i, slot) in slots.into_iter().enumerate() {
-        let list = match slot {
-            None => out[i],
-            Some(recording) => {
-                let back = recording.back();
-                if back.is_null() {
+                let mut inner = held(&target.inner);
+                if inner.take_yielded() {
+                    drop(inner);
+                    takeovers += 1;
+                    run_inline(target);
                     continue;
                 }
-                back
+                if !target.done() {
+                    let start = (threshold != 0).then(std::time::Instant::now);
+                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                    // A pending list not marked `required` (early priority off)
+                    // can be handed back to `READY` at a chunk boundary
+                    // (`handoff`, `yield_excess`): look there again at once
+                    // rather than after the next 5 ms timeout.
+                    if recheck_ready(notified, &pending) {
+                        check_ready = true;
+                    }
+                    if let Some(start) = start {
+                        sleep_us += start.elapsed().as_micros() as u64;
+                        waits += 1;
+                    }
+                }
             }
-        };
-        out[written] = list;
-        written += 1;
-    }
-    out.truncate(written);
-    let total_us = thin_t0.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if threshold != 0 && total_us >= threshold {
-        tracing::info!(
-            total_us, closed_us, inline_us, sleep_us, inline_lists, waits, takeovers, incomplete,
-            lists = lists.len(),
-            other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
-            "deferred lists: submission time on the calling thread"
-        );
-        if let Some(t) = last_done {
-            t.report(thin_t0);
         }
+        drop(priority);
+        let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
+            trace::last_done(&slots, thin_t0)
+        } else {
+            None
+        };
+        // Resolve placeholders in submission order in the original output buffer.
+        // Only a missing translated list removes a slot, so written never passes i.
+        let mut written = 0;
+        for (i, slot) in slots.into_iter().enumerate() {
+            let list = match slot {
+                None => out[i],
+                Some(recording) => {
+                    let back = recording.back();
+                    if back.is_null() {
+                        continue;
+                    }
+                    back
+                }
+            };
+            out[written] = list;
+            written += 1;
+        }
+        out.truncate(written);
+        let total_us = thin_t0.elapsed().as_micros() as u64;
+        if here {
+            crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        }
+        if threshold != 0 && total_us >= threshold {
+            // Away from the title's thread: from the close, the time it was
+            // queued for the waiting thread included.
+            let queued_us = ((wait_t0 - thin_t0).as_micros() as u64).saturating_sub(closed_us);
+            tracing::info!(
+                total_us, closed_us, queued_us, inline_us, sleep_us, inline_lists, waits, takeovers, incomplete,
+                lists, here,
+                other_us = total_us.saturating_sub(closed_us + queued_us + inline_us + sleep_us),
+                "deferred lists: submission time on the calling thread"
+            );
+            if let Some(t) = last_done {
+                t.report(thin_t0);
+            }
+        }
+        out
     }
-    out
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -4131,6 +4288,146 @@ mod scheduler_tests {
         let ready = held(&queue);
         assert!(Arc::ptr_eq(&ready.queue[0], &heavy_one_chunk));
         assert!(Arc::ptr_eq(&ready.queue[1], &tiny_one_chunk));
+    }
+
+    /// A title list written down whose recording is `rec` (`owned_recording`).
+    fn front_of(rec: &Arc<Recording>) -> Box<List> {
+        let mut list = super::upload_tests::closed_list();
+        list.object = Object::new(&THIN_FUNCTIONS);
+        held(&list.thin).recording = Some(rec.clone());
+        list
+    }
+
+    fn not_required(empty: usize) -> (Arc<Recording>, usize) {
+        let (rec, back) = owned_recording(empty);
+        rec.required.store(false, Release);
+        (rec, back)
+    }
+
+    fn in_ready(rec: &Arc<Recording>) -> Option<usize> {
+        held(&READY).queue.iter().position(|r| Arc::ptr_eq(r, rec))
+    }
+
+    /// Takes a test's recording back out of [`READY`] (shared by tests).
+    fn unqueue(rec: &Arc<Recording>) {
+        held(&READY).queue.retain(|r| !Arc::ptr_eq(r, rec));
+    }
+
+    #[test]
+    fn small_whole_lists_translate_where_they_close() {
+        assert!(close_inline(true, false, true, 1));
+        assert!(close_inline(true, false, true, TINY_WORDS));
+        assert!(!close_inline(true, false, true, TINY_WORDS + 1), "more than a few commands");
+        assert!(!close_inline(true, false, false, 1), "chunks went to a thread of ours before");
+        assert!(!close_inline(true, true, true, 1), "never inside a table rewrite");
+        assert!(!close_inline(false, false, true, 1), "LARP_THIN_WAIT_HELP=0");
+        assert!(!tiny_at_close(), "tests make no lists of ours on a device");
+    }
+
+    #[test]
+    fn a_waited_submission_jumps_its_queued_lists_ahead_and_translates_each_once() {
+        let background = job(false);
+        let (a, back_a) = not_required(2);
+        let (b, back_b) = not_required(5);
+        held(&READY).queue.extend([background.clone(), b.clone(), a.clone()]);
+        let (mut fa, mut fb) = (front_of(&a), front_of(&b));
+        let direct = super::upload_tests::closed_list();
+        let direct_ptr: This = (&raw const *direct).cast();
+        let fa_ptr: This = (&raw mut *fa).cast_const().cast();
+        let fb_ptr: This = (&raw mut *fb).cast_const().cast();
+        let closed = close(&[fa_ptr, direct_ptr, fb_ptr], true);
+        assert!(a.required.load(Acquire) && b.required.load(Acquire));
+        assert!(!background.required.load(Acquire), "later lists keep their place");
+        assert!(closed.priority.is_some() && SUBMITTING.load(Acquire) != 0);
+        // Ahead of the background list, in the submission's order.
+        let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
+        assert!(pa < pb && pb < pg, "{pa} {pb} {pg}");
+        assert_eq!(closed.wait(), [back_a as This, direct_ptr, back_b as This]);
+        for rec in [&a, &b] {
+            assert!(rec.done());
+            // Each chunk translated exactly once, by one thread.
+            assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
+            assert!(in_ready(rec).is_none());
+        }
+        assert!(in_ready(&background).is_some());
+        unqueue(&background);
+        drop((fa, fb));
+        reclaim(&a, back_a);
+        reclaim(&b, back_b);
+    }
+
+    #[test]
+    fn a_submission_closed_on_one_thread_is_waited_for_on_another() {
+        let (a, back_a) = not_required(3);
+        held(&READY).queue.push_back(a.clone());
+        let mut fa = front_of(&a);
+        let fa_ptr: This = (&raw mut *fa).cast_const().cast();
+        let closed = close(&[fa_ptr, fa_ptr], false);
+        assert_eq!(closed.lists(), 2);
+        let got: Vec<usize> = std::thread::spawn(move || closed.wait().into_iter().map(|l| l as usize).collect())
+            .join()
+            .unwrap();
+        assert_eq!(got, [back_a, back_a], "a list submitted twice names its list of ours twice");
+        assert!(a.done());
+        assert_eq!(a.translated.load(Acquire), a.handed.load(Acquire));
+        drop(fa);
+        reclaim(&a, back_a);
+    }
+
+    #[test]
+    fn concurrent_waits_on_shared_lists_never_translate_twice_or_deadlock() {
+        let recs: Vec<_> = (0..4).map(|i| not_required(i * 2 + 1)).collect();
+        let mut fronts: Vec<_> = recs.iter().map(|(r, _)| front_of(r)).collect();
+        let ptrs: Vec<usize> = fronts.iter_mut().map(|f| (&raw mut **f) as usize).collect();
+        held(&READY).queue.extend(recs.iter().map(|(r, _)| r.clone()));
+        let backs: Vec<usize> = recs.iter().map(|&(_, b)| b).collect();
+        std::thread::scope(|scope| {
+            // Another thread taking only this test's lists (as an inline
+            // caller: no hand-off of the shared queue's other lists).
+            let helper = scope.spawn(|| {
+                for (rec, _) in recs.iter().rev() {
+                    if rec.claim() {
+                        assert!(rec.run(false).is_none());
+                    }
+                }
+            });
+            let f = ptrs.clone();
+            let b: Vec<usize> = ptrs.iter().rev().copied().collect();
+            let one = scope.spawn(move || {
+                let lists: Vec<This> = f.iter().map(|&p| p as This).collect();
+                submitted(&lists).into_iter().map(|l| l as usize).collect::<Vec<_>>()
+            });
+            let two = scope.spawn(move || {
+                let lists: Vec<This> = b.iter().map(|&p| p as This).collect();
+                submitted(&lists).into_iter().map(|l| l as usize).collect::<Vec<_>>()
+            });
+            assert_eq!(one.join().unwrap(), backs);
+            assert_eq!(two.join().unwrap(), backs.iter().rev().copied().collect::<Vec<_>>());
+            helper.join().unwrap();
+        });
+        for (rec, _) in &recs {
+            assert!(rec.done());
+            assert_eq!(rec.translated.load(Acquire), rec.handed.load(Acquire));
+            assert!(in_ready(rec).is_none());
+        }
+        drop(fronts);
+        for (rec, back) in &recs {
+            reclaim(rec, *back);
+        }
+    }
+
+    #[test]
+    fn a_submission_with_everything_done_holds_no_priority() {
+        let (a, back_a) = not_required(0);
+        assert!(a.run(false).is_none());
+        let mut fa = front_of(&a);
+        let fa_ptr: This = (&raw mut *fa).cast_const().cast();
+        let closed = close(&[fa_ptr], true);
+        assert!(closed.priority.is_none() && closed.pending.is_empty());
+        assert!(!a.required.load(Acquire));
+        assert_eq!(closed.wait(), [back_a as This]);
+        drop(fa);
+        reclaim(&a, back_a);
     }
 
     #[test]
