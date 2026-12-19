@@ -1430,7 +1430,7 @@ impl HostHeap {
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let fast_pool = (!sampler && dynamic != 0 && v2_fast::env_enabled()).then(|| {
             let pool = v2_fast::AtomicSlotPool::new(dynamic);
-            assert_eq!(pool.alloc(fixed), Some(0));
+            assert!(pool.reserve(fixed));
             pool
         });
         let h = HostHeap {
