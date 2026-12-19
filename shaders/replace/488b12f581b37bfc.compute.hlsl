@@ -17,8 +17,11 @@ Texture2D<float4> motion : register(t4, space2);
 RWTexture2D<float4> maskTarget : register(u0, space2);
 RWTexture2D<float4> rejectionTarget : register(u1, space2);
 
-groupshared float tileDepth[100];
-groupshared uint tileMask[100];
+// A wave reads four rows of eight consecutive dwords per tap. A stride
+// of 24 maps their starts to banks 0, 24, 16, 8 on 32-bank shared memory.
+static const uint pitch = 24;
+groupshared float tileDepth[10 * pitch];
+groupshared uint tileMask[10 * pitch];
 static const float farthest = asfloat(0xff7fffff);
 
 float legacyMul(float a, float b)
@@ -38,20 +41,22 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     [loop]
     do
     {
-        int2 p = origin + uint2(i % 10, i / 10) - 1;
+        uint2 cell = uint2(i % 10, i / 10);
+        uint slot = cell.y * pitch + cell.x;
+        int2 p = origin + cell - 1;
         uint bits = material.Load(int3(p, 0)).y;
         // One nibble per low-three-bit material ID, low to high:
         // 8, 1, 4, 8, 8, 1, 8, 8.
-        tileMask[i] = (0x88188418u >> ((bits & 7) * 4)) & 15;
+        tileMask[slot] = (0x88188418u >> ((bits & 7) * 4)) & 15;
         bool valid = all(p >= 0) && !any(vp.xy <= float2(p));
-        tileDepth[i] = valid ? depth.Load(int3(p, 0)).x : farthest;
+        tileDepth[slot] = valid ? depth.Load(int3(p, 0)).x : farthest;
         i += 64;
     } while (i < 100);
     GroupMemoryBarrierWithGroupSync();
 
     uint2 local = uint2(lane & 7, lane >> 3);
     uint2 pixel = origin + local;
-    uint base = local.y * 10 + local.x;
+    uint base = local.y * pitch + local.x;
     uint mask = 0;
     float nearest = farthest;
     uint winner = 0;
@@ -59,7 +64,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     [unroll]
     for (uint tap = 0; tap < 9; ++tap)
     {
-        uint index = base + tap / 3 + 10 * (tap % 3);
+        uint index = base + tap / 3 + pitch * (tap % 3);
         mask |= tileMask[index];
         float z = tileDepth[index];
         // Both coordinates are constants after unrolling.
@@ -84,6 +89,8 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     // Keep the loop to stop DXC from reassociating the sum of four weights.
     // Row first for bilinear accumulation. A disjoint mask rejects the tap
     // without reading depth. Keep the reciprocal normalization at the end.
+    float threshold = rejection.y;
+    float negScale = -proj.x;
     float rejected = 0.0f;
     float total = 0.0f;
     [loop]
@@ -98,16 +105,16 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         [branch]
         if (weight == 0.0f) continue;
         int2 p = start + int2(corner);
-        bool reject = true;
+        float contribution = weight;
         [branch]
         if ((previousMask.Load(int3(p, 0)).x & mask) != 0)
         {
             float z = previousDepth.Load(int3(p, 0)).x;
             float inverse = rcp(offset - z);
-            float difference = saturate(mad(-proj.x, inverse, current));
-            reject = rejection.y < difference;
+            float difference = saturate(mad(negScale, inverse, current));
+            contribution = select(threshold < difference, weight, 0.0f);
         }
-        rejected += select(reject, weight, 0.0f);
+        rejected += contribution;
         total += weight;
     }
     maskTarget[pixel] = asfloat(mask).xxxx;
