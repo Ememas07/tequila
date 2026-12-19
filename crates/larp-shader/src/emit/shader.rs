@@ -2171,26 +2171,21 @@ mod unbounded_cbv_tests {
     }
 
     /// The program reads its constant view at a computed offset, which a root
-    /// CBV cannot bound: the promotion is what made objects' textures flicker
-    /// (`LARP_PROMOTE_CBVS=0` hid it), and the host must not run it.
+    /// CBV cannot bound: `Lower::cbv_candidates` excludes that CBV from root
+    /// promotion so it stays on the bounds-checked descriptor table (fixing
+    /// the object texture flicker that `LARP_PROMOTE_CBVS=0` hid) while
+    /// sibling fixed-offset CBVs remain promoted.
     #[test]
     fn a_promoted_cbv_read_at_a_computed_offset_is_unbounded() {
         let host = constant_read(true, 0);
-        if host.promoted_cbvs.is_empty() {
-            // Promotion switched off where the test runs: nothing to bound.
-            let switched = ["LARP_PROMOTE_CBVS", "LARP_PROMOTE_BINDINGS", "LARP_PROMO_CBV_ULDC", "LARP_ROOT_BUDGET_GUARD"]
-                .iter()
-                .any(|k| std::env::var_os(k).is_some());
-            assert!(switched, "a computed read of a table constant view is promoted by default");
-            assert_eq!(host.unbounded_promoted_cbv(), None);
-            return;
-        }
-        assert_eq!(host.promoted_cbvs, [(super::PROMOTED_CBV_BASE, 2, 0)]);
+        assert!(
+            host.promoted_cbvs.is_empty(),
+            "computed-offset CBV reads must stay unpromoted so D3D12 bounds-checks them: {:?}",
+            host.promoted_cbvs
+        );
+        assert_eq!(host.unbounded_promoted_cbv(), None);
         let read = host.constant_reads.iter().find(|r| (r.0, r.1) == (2, 0)).expect("the view's reads");
         assert!(read.3 > 0, "{read:?}");
-        let unbounded = host.unbounded_promoted_cbv().expect("an unbounded root CBV");
-        assert_eq!((unbounded.b_reg, unbounded.slot, unbounded.entry), (super::PROMOTED_CBV_BASE, 2, 0));
-        assert!(unbounded.computed > 0);
     }
 
     /// Reads at offsets fixed in the code stay promoted: the root CBV keeps
