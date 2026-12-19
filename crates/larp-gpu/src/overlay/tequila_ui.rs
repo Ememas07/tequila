@@ -107,17 +107,11 @@ impl TelemetrySnapshot {
 
         let upscaler_badge = crate::dlss::active_preset().map(|preset| format!("DLSS · {preset}"));
 
-        let fg_badge = if let Some((_, mult)) = crate::xefg::status() {
-            (mult > 1).then(|| format!("XeSS FG {mult}x"))
-        } else {
-            let extra = crate::dlssfg::generated_each();
-            if extra > 0 {
-                let name = crate::dlssfg::running().map_or("FG", crate::dlssfg::Generator::name);
-                Some(format!("{name} FG {}x", extra + 1))
-            } else {
-                None
-            }
-        };
+        let fg_badge = fg_badge(
+            crate::xefg::badge(),
+            crate::dlssfg::generated_each(),
+            crate::dlssfg::running().map_or("FG", crate::dlssfg::Generator::name),
+        );
 
         let rt_badge = if sample.is_some_and(|s| s.ray_reconstruction) {
             Some("RR ON".to_owned())
@@ -1819,6 +1813,28 @@ fn paint_settings_card(
     }
 }
 
+/// The top bar's frame generation pill: XeSS's while it is in play (its rate, or what holds it), else the layer's
+/// generator `name` at `extra` generated frames to each of the game's; none while nothing generates.
+fn fg_badge(xess: Option<String>, extra: u32, name: &str) -> Option<String> {
+    xess.or_else(|| (extra > 0).then(|| format!("{name} FG {}x", extra + 1)))
+}
+
+/// A status line a restart would change starts with this (`larp_gpu::xefg::menu_status`).
+const RESTART_PREFIX: &str = "restart required";
+
+/// The status card's heading for `note`, and whether it warns: a restart-required line is a banner, so F10 never
+/// shows a choice as running that only a restart can start.
+fn status_heading(note: &str) -> (&'static str, bool) {
+    let note = note.trim();
+    if note.is_empty() {
+        ("SESSION SNAPSHOT", false)
+    } else if note.get(..RESTART_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(RESTART_PREFIX)) {
+        ("RESTART REQUIRED", true)
+    } else {
+        ("ENGINE & STATUS", false)
+    }
+}
+
 fn compact_when<'a>(raw: &'a str, tone: Tone, theme: &GlassTheme) -> (&'a str, [u8; 3]) {
     let p = &theme.palette;
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -2154,22 +2170,30 @@ fn paint_status_card(
     let mut y = card.y + 14.0 * s;
 
     let has_note = !model.status_note.trim().is_empty();
-    let heading = if has_note { "ENGINE & STATUS" } else { "SESSION SNAPSHOT" };
+    let (heading, restart) = status_heading(&model.status_note);
     let eye_font = 10.5 * s;
     let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, heading);
+    if restart {
+        // A warning band behind the heading: the choice is saved, not running.
+        canvas.fill_rounded_rect(
+            Rect::new(card.x + pad_x - 6.0 * s, y - 3.0 * s, content_w + 12.0 * s, eh + 6.0 * s),
+            6.0 * s,
+            rgba(p.warn, if theme.is_light { 40 } else { 52 }),
+        );
+    }
     canvas.draw_text(
         card.x + pad_x,
         y,
         FontStyle::UiBold,
         eye_font,
-        rgba(theme.accent_warm, 240),
+        rgba(if restart { p.warn } else { theme.accent_warm }, 240),
         TextAlign::Left,
         heading,
     );
     y += eh + 10.0 * s;
 
     if has_note {
-        let note_rgb = tone_rgb(model.status_tone, theme);
+        let note_rgb = if restart { p.warn } else { tone_rgb(model.status_tone, theme) };
         let note_font = 12.5 * s;
         let line_h = 17.5 * s;
         for line in Canvas::wrap_text(FontStyle::UiSemi, note_font, &model.status_note, content_w, 3) {
@@ -3547,6 +3571,49 @@ mod tests {
         assert_eq!(straight.len(), 240 * 140);
         let solid = canvas.composite_over_rgb([7, 20, 43]);
         assert_eq!(solid.len(), 240 * 140);
+    }
+
+    #[test]
+    fn the_frame_generation_pill_never_claims_xess_while_it_does_not_generate() {
+        // XeSS is in play: its own word, whatever the layer's generator says.
+        assert_eq!(fg_badge(Some("XeSS FG 2x".into()), 0, "DLSS"), Some("XeSS FG 2x".into()));
+        assert_eq!(fg_badge(Some("XeSS FG waiting".into()), 0, "FG"), Some("XeSS FG waiting".into()));
+        assert_eq!(fg_badge(Some("XeSS FG failed".into()), 0, "FG"), Some("XeSS FG failed".into()));
+        // Not in play (or FSR stands in for it): the layer's generator at its rate, none at 1x.
+        assert_eq!(fg_badge(None, 1, "FSR"), Some("FSR FG 2x".into()));
+        assert_eq!(fg_badge(None, 3, "DLSS"), Some("DLSS FG 4x".into()));
+        assert_eq!(fg_badge(None, 0, "DLSS"), None);
+        // In a test run XeSS never presents: its pill is none.
+        assert_eq!(crate::xefg::badge(), None);
+    }
+
+    #[test]
+    fn a_restart_required_status_is_a_banner() {
+        assert_eq!(status_heading(""), ("SESSION SNAPSHOT", false));
+        assert_eq!(status_heading("   "), ("SESSION SNAPSHOT", false));
+        assert_eq!(status_heading("DLSS Preset K, 2x."), ("ENGINE & STATUS", false));
+        assert_eq!(status_heading("XeSS FG 3.0.2 generates 2x"), ("ENGINE & STATUS", false));
+        for note in [
+            "Restart required: XeSS FG 2x starts with the game.",
+            "  restart required: XeSS FG could not start this session (initialization (-3)).",
+            "RESTART REQUIRED",
+        ] {
+            assert_eq!(status_heading(note), ("RESTART REQUIRED", true), "{note}");
+        }
+        // Multi-byte text shorter than the prefix never panics.
+        assert_eq!(status_heading("Ré"), ("ENGINE & STATUS", false));
+        assert_eq!(status_heading("Restart"), ("ENGINE & STATUS", false));
+
+        // The F10 report: XeSS picked, the status line says why it is not running; the card renders it.
+        let mut panel = sample_panel_picture_page();
+        let note = "Restart required: XeSS FG could not start this session (initialization (-3)). FSR frame generation stands in until then.";
+        let rule = panel.rows.iter().rposition(|r| r.band == Band::Rule).unwrap();
+        panel.rows[rule - 1] = Row { band: Band::Plain, spans: vec![Span { column: 1, text: note.into(), tone: Tone::Later }] };
+        let model = MenuModel::from_panel(&panel, sample_telemetry()).unwrap();
+        assert_eq!(model.status_note, note);
+        assert_eq!(status_heading(&model.status_note), ("RESTART REQUIRED", true));
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        assert!(render_menu(&model, 1920, 1080, &theme).is_some());
     }
 
     #[test]
