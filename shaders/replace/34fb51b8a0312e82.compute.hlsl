@@ -314,13 +314,14 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // Two bits per material (low three flag bits), low index first.
     // Bit 6 clear: 0,1,2,3,0,1,0,0. Bit 6 set: 3,1,2,3,3,1,3,3.
-    uint classTable = select((matFlags & 64u) != 0u, 0xf7e7u, 0x04e4u);
-    uint matClass = (classTable >> ((matFlags & 7u) * 2u)) & 3u;
+    // Shift both tables by six so the class already occupies metadata bits 6..7.
+    uint classTable = select((matFlags & 64u) != 0u, 0xf7e7u << 6u, 0x04e4u << 6u);
+    uint classBits = (classTable >> ((matFlags & 7u) * 2u)) & 0xc0u;
 
     // Carry the roughness byte, exclusion mask, GI flags and class in one word.
     // Material 5 is always excluded, material 3 only with bit 4 clear.
     uint exclusions = select((matFlags & 16u) != 0u, 0x20u, 0x28u);
-    uint material = pack_u8(uint4(roughBits, exclusions >> (matFlags & 7u), giFlags, matClass));
+    uint material = pack_u8(uint4(roughBits, exclusions >> (matFlags & 7u), giFlags, classBits));
 
     // Linear depth is also an output. The rest of the camera basis is
     // needed only when a previous-frame tap matches.
@@ -366,7 +367,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // sets bit 6. Invalid taps also set bit 7, since only those must
         // be excluded from normal confidence. Clamp before packing so
         // arbitrary high metadata bits cannot alias a matching class.
-        uint4 classified = min(gPrevMeta ^ (matClass << 6u), 64u);
+        uint4 classified = min(gPrevMeta ^ classBits, 64u);
         history = pack_u8(select(tapValid, classified, 192u));
     }
 
@@ -420,7 +421,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float4 validDot = select(valid, ndot, -1.0f);
             float maxDot = max(max(validDot.x, validDot.y), max(validDot.z, validDot.w));
             float confidence = saturate(100.0f * ((0.00999999978f - normalMotionScale) + maxDot));
-            accNormalConf = select(((material >> 24u) - 1u) < 2u, confidence, 1.0f);
+            accNormalConf = select((material - 0x40000000u) < 0x80000000u, confidence, 1.0f);
             // Normal rejection sets the same exclusion bit as a class mismatch.
             history |= pack_u8(select(ndot < 0.75f, 64u, 0u));
         }
@@ -490,7 +491,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             float2 cbMain400 = asfloat(cbMain_d[25].xy);
             float rough4 = (float)(material & 15u) * 0.0666666701f;
-            bool  isMat1Or2 = ((material >> 24u) - 1u) < 2u;
+            bool  isMat1Or2 = ((material >> 30u) - 1u) < 2u;
             float roughMod4 = select(isMat1Or2 & (cbMain400.x > 0.0f), mad(cbMain400.y, 1.0f - rough4, rough4), rough4);
 
             float specHistScale = asfloat(cbMain_d[30].z); // +480 .z
@@ -568,9 +569,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     // For 3-bit r, floor(7*r/16) gives the same 0,0,0,1,1,2,2,3
     // as truncating r * 0.428571463. Keep the result in bits 4..5.
-    uint surfaceClass = material >> 24u;
+    uint surfaceClassBits = material >> 24u;
     uint rough2Packed = (((material >> 4u) & 7u) * 7u) & 0x30u;
-    uint metaWord = (surfaceClass << 6u) | rough2Packed | (uint)min(15, effHistCount);
+    uint metaWord = surfaceClassBits | rough2Packed | (uint)min(15, effHistCount);
     outMeta[pix] = asfloat(metaWord).xxxx;
 
     // 7. Half-resolution 6-5-5 temporal accumulation (even pixels only).
