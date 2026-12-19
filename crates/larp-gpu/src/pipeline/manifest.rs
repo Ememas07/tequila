@@ -546,6 +546,33 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ANIM_LPT_PRIO",
     "LARP_STREAM_BIT_TEST_OR",
     "LARP_RECORD_POOL",
+    // Wave C: switches read only by CPU waits, audio, input, achievements,
+    // texture decode, memory copies, frame pacing and the shader emitter's
+    // diagnostics. None changes a pipeline description.
+    "LARP_CS_SPIN_FLOOR",
+    "LARP_WAIT_SPIN_US",
+    "LARP_AUDIO_PACER_HIRES",
+    "LARP_APU_AHEAD",
+    "LARP_ASYNC_OPUS",
+    "LARP_NATIVE_OPUS",
+    "LARP_OPUS_AVX2_SILK",
+    "LARP_ACHIEVEMENT_TOASTS",
+    "LARP_ACHIEVEMENT_VOLUME",
+    "LARP_ACHIEVEMENT_PROGRESS",
+    "LARP_CONTROLLER_LED",
+    "LARP_XBOX_LED",
+    "LARP_BCPACK_STREAM",
+    "LARP_CACHE_MAX_GB",
+    "LARP_SAFECOPY_SSE2_CUTOFF",
+    "LARP_SAFECOPY_VEX128",
+    "LARP_DLSS_RR_SCALE",
+    "LARP_DLSS_RR_PRESET",
+    "LARP_REFLEX_CPU_SLEEP",
+    "LARP_SL_REFLEX_LIMIT",
+    "LARP_RECORD_POOL_FALLBACK",
+    "LARP_VERIFY",
+    "LARP_PRINT_AFTER",
+    "LARP_PASS_STATS",
 ];
 /// Nor do those with these prefixes.
 /// (`LARP_RECOMP_*`: the per-subsystem `larp-recomp` overrides of `LARP_RECOMP`.)
@@ -1422,6 +1449,10 @@ mod tests {
             "LARP_HDR_BRIGHTNESS", "LARP_MODS_KEEP_JOB_HOOKS", "LARP_HELD_RUN_MERGE",
             "LARP_RECOMP", "LARP_TLS_ELIDE", "LARP_TLS_KEEP_INDEX", "LARP_TLS_LEGACY_47118ED",
             "LARP_PSO_CACHE", "LARP_RECORD_POOL", "LARP_STREAM_BIT_TEST_OR",
+            "LARP_COLD_PSO_EVICT", "LARP_COLD_PSO_AFTER_S", "LARP_THIN_WAIT_HELP",
+            "LARP_SHORT_SLEEP_HIRES", "LARP_DS_SPEAKER", "LARP_CS_SPIN_FLOOR", "LARP_WAIT_SPIN_US",
+            "LARP_AUDIO_PACER_HIRES", "LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX", "LARP_JOIN_WAKE",
+            "LARP_JOINWAKE_5DF640", "LARP_PHASE_AWARE_SPIN", "LARP_SYSDEP_LINKED_RECHECK",
         ] {
             assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }

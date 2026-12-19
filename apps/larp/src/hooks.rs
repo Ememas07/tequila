@@ -2832,21 +2832,42 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+///
+/// A narrow field of view (Photo Mode zoom, a scope) can reach this only
+/// through `scale`, which carries the view's terms: a smaller product puts
+/// far textures in finer bands, so a fast zoom can ask for many levels at once.
+/// That is what the picture needs, so the band is left as the title chose
+/// it ([`title_band`]) and no zoom is clamped here. The throttle is the
+/// streaming pressure (`larp_hle::cardmem` `Pressure`), stepped once a frame
+/// with hysteresis from the card's use: when a burst fills the card it takes
+/// levels off the far bands first and the near ones last, then gives them
+/// back as the card calms, so normal play, where it stays at 0, is unchanged.
+/// A rate limit in this leaf (every band the title chooses goes through it)
+/// would cost every streamed texture a shared write and could not tell a
+/// zoom from a fast drive. A non-finite scale is not above any threshold,
+/// so it gives the coarsest band, as the title's own compare does.
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
     // With none the title reads nothing (the pointer need not be one).
-    let i = if n == 0 {
-        0
+    let thresholds = if n == 0 {
+        &[][..]
     } else {
         // SAFETY: the title's `n` thresholds, as the function it replaces
         // reads them.
-        let thresholds = unsafe { std::slice::from_raw_parts(thresholds, n as usize) };
-        thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+        unsafe { std::slice::from_raw_parts(thresholds, n as usize) }
     };
-    let band = 3u32.saturating_sub(i as u32);
+    let band = title_band(d2, thresholds, scale);
     // The player's texture detail, or the streaming pressure's thinning by
     // distance where that asks for more (`larp_hle::cardmem::band_drop`).
     band.saturating_sub(larp_hle::cardmem::band_drop(band))
+}
+
+/// The title's own band for a texture `d2` (squared distance) away
+/// (`larp_game::hooks` `Hooks::stream_band`): the first threshold above
+/// `d2 * scale`, an unordered compare not above, through {3, 2, 1, 0, ...}.
+fn title_band(d2: f32, thresholds: &[f32], scale: f32) -> u32 {
+    let x = d2 * scale;
+    let i = thresholds.iter().position(|&t| t > x).unwrap_or(thresholds.len());
+    3u32.saturating_sub(u32::try_from(i).unwrap_or(u32::MAX))
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -4136,6 +4157,32 @@ unsafe fn install_spin_sites(
                 original,
             ),
         ]
+    }
+}
+
+#[cfg(test)]
+mod stream_band_tests {
+    use super::title_band;
+
+    #[test]
+    fn the_band_follows_the_title_rule_at_any_zoom() {
+        let thresholds = [1.0, 4.0, 16.0];
+        // Near to far: one band each time the distance passes a threshold.
+        assert_eq!(title_band(0.5, &thresholds, 1.0), 3);
+        assert_eq!(title_band(2.0, &thresholds, 1.0), 2);
+        assert_eq!(title_band(4.0, &thresholds, 1.0), 1);
+        assert_eq!(title_band(100.0, &thresholds, 1.0), 0);
+        // A narrower view (smaller scale) pulls a far texture into finer bands.
+        assert_eq!(title_band(100.0, &thresholds, 0.03), 2);
+        assert_eq!(title_band(100.0, &thresholds, 0.0), 3);
+        // A non-finite product is not above any threshold: the coarsest band.
+        for scale in [f32::NAN, f32::INFINITY] {
+            assert_eq!(title_band(2.0, &thresholds, scale), 0);
+        }
+        // No thresholds: the finest, as the title's table gives for 0.
+        assert_eq!(title_band(100.0, &[], 1.0), 3);
+        // More thresholds than bands stays at the coarsest.
+        assert_eq!(title_band(100.0, &[1.0; 8], 1.0), 0);
     }
 }
 
