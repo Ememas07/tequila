@@ -892,6 +892,174 @@ impl SmtPlan {
     }
 }
 
+/// L3 (CCD) layout over a host's fastest-class logical processors, from the
+/// `GetLogicalProcessorInformationEx(RelationCache)` level-3 records.
+///
+/// Dual-CCD Ryzen parts expose one L3 record per CCD. On X3D parts with a
+/// single stacked die (7950X3D, 9950X3D, 7900X3D) the two records differ in
+/// size: the larger one is the V-Cache CCD. Frame-critical threads belong
+/// together inside one L3 domain; only latency-tolerant background work
+/// should run on the other CCD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CcdLayout {
+    /// One L3 domain covers every fast processor (9800X3D, 7800X3D, 9700X,
+    /// Intel desktop parts whose P-cores share one ring L3).
+    Single,
+    /// Several L3 domains of one size (7950X, 9950X, 7900X).
+    Symmetric {
+        /// Number of distinct L3 domains.
+        domains: usize,
+        /// Processors of the lowest-numbered domain.
+        first: u64,
+        /// Fast processors of every other domain.
+        other: u64,
+    },
+    /// Several L3 domains of different sizes (dual-CCD X3D).
+    Asymmetric {
+        /// Fast processors under the largest L3 (the V-Cache CCD).
+        vcache: u64,
+        /// Size in bytes of the largest L3.
+        vcache_size: u64,
+        /// Fast processors of every other L3 domain (the frequency CCD).
+        other: u64,
+        /// Size in bytes of the largest other L3.
+        other_size: u64,
+    },
+}
+
+impl CcdLayout {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "single-l3",
+            Self::Symmetric { .. } => "multi-ccd",
+            Self::Asymmetric { .. } => "multi-ccd-x3d",
+        }
+    }
+
+    /// Whether the fast processors span more than one L3 domain.
+    #[must_use]
+    pub fn is_multi_ccd(self) -> bool {
+        !matches!(self, Self::Single)
+    }
+
+    /// Processors of the L3 domain frame-critical threads should share: the
+    /// V-Cache CCD on asymmetric hosts, the lowest-numbered CCD on symmetric
+    /// hosts, `None` on single-L3 hosts (every fast processor qualifies).
+    #[must_use]
+    pub fn frame_domain(self) -> Option<u64> {
+        match self {
+            Self::Single => None,
+            Self::Symmetric { first, .. } => Some(first),
+            Self::Asymmetric { vcache, .. } => Some(vcache),
+        }
+    }
+
+    /// Fast processors outside [`Self::frame_domain`]: where background
+    /// decompression and in-world pipeline compiles can run without touching
+    /// the frame domain's L3. `None` on single-L3 hosts.
+    #[must_use]
+    pub fn background_domain(self) -> Option<u64> {
+        match self {
+            Self::Single => None,
+            Self::Symmetric { other, .. } | Self::Asymmetric { other, .. } => Some(other),
+        }
+    }
+}
+
+/// Classify the L3 layout over `fast_mask` from `(l3_size, lp_mask)` records.
+///
+/// Records that do not cover a fast processor, have no size, or duplicate
+/// another record's mask are ignored. Returns `None` when no record covers a
+/// fast processor, when two records partially overlap (an inconsistent
+/// report), or when the records leave some fast processor uncovered (a host
+/// that does not describe every L3 cannot be partitioned safely).
+#[must_use]
+pub fn classify_ccd_layout(l3_caches: &[(u64, u64)], fast_mask: u64) -> Option<CcdLayout> {
+    if fast_mask == 0 {
+        return None;
+    }
+    let mut domains: Vec<(u64, u64)> = Vec::new();
+    for &(size, mask) in l3_caches {
+        let mask = mask & fast_mask;
+        if size == 0 || mask == 0 {
+            continue;
+        }
+        if let Some(existing) = domains.iter_mut().find(|(_, m)| *m == mask) {
+            existing.0 = existing.0.max(size);
+            continue;
+        }
+        if domains.iter().any(|&(_, m)| m & mask != 0) {
+            return None;
+        }
+        domains.push((size, mask));
+    }
+    let covered = domains.iter().fold(0u64, |all, &(_, m)| all | m);
+    if domains.is_empty() || covered != fast_mask {
+        return None;
+    }
+    if domains.len() == 1 {
+        return Some(CcdLayout::Single);
+    }
+    domains.sort_by_key(|&(_, mask)| mask.trailing_zeros());
+    let largest = domains.iter().map(|&(size, _)| size).max().unwrap_or(0);
+    let smallest = domains.iter().map(|&(size, _)| size).min().unwrap_or(0);
+    if largest == smallest {
+        let first = domains[0].1;
+        return Some(CcdLayout::Symmetric {
+            domains: domains.len(),
+            first,
+            other: covered & !first,
+        });
+    }
+    let vcache = domains
+        .iter()
+        .filter(|&&(size, _)| size == largest)
+        .fold(0u64, |all, &(_, m)| all | m);
+    let other_size = domains
+        .iter()
+        .filter(|&&(size, _)| size != largest)
+        .map(|&(size, _)| size)
+        .max()
+        .unwrap_or(0);
+    Some(CcdLayout::Asymmetric {
+        vcache,
+        vcache_size: largest,
+        other: covered & !vcache,
+        other_size,
+    })
+}
+
+/// [`classify_ccd_layout`] over validated [`PhysicalCore`]s: the fast mask is
+/// the highest `EfficiencyClass`, and each core contributes its L3 domain.
+#[must_use]
+pub fn ccd_layout_from_cores(raw_cores: &[PhysicalCore]) -> Option<CcdLayout> {
+    let cores = sanitize_hardware_cores(raw_cores);
+    let fastest = cores.iter().map(|c| c.efficiency_class).max()?;
+    let fast: Vec<&PhysicalCore> = cores
+        .iter()
+        .filter(|c| c.efficiency_class == fastest)
+        .collect();
+    let fast_mask = fast.iter().fold(0u64, |all, c| all | lps_to_mask(&c.lps));
+    // (domain, size, processors) of each L3 domain over a fast core.
+    let mut domains: Vec<(u8, u64, u64)> = Vec::new();
+    for core in fast.iter().filter(|c| c.l3_size > 0) {
+        let mask = lps_to_mask(&core.lps);
+        match domains
+            .iter_mut()
+            .find(|(dom, _, _)| *dom == core.l3_domain)
+        {
+            Some(entry) => entry.2 |= mask,
+            None => domains.push((core.l3_domain, core.l3_size, mask)),
+        }
+    }
+    let caches: Vec<(u64, u64)> = domains
+        .iter()
+        .map(|&(_, size, mask)| (size, mask))
+        .collect();
+    classify_ccd_layout(&caches, fast_mask)
+}
+
 /// Intersect a role's assigned LPs from the single canonical [`SmtPlan`] with
 /// `live_eligible_mask = proc_mask & thread_mask & unparked_available_mask & existing_cpuset_mask`.
 #[must_use]
@@ -1424,6 +1592,7 @@ struct CanonicalPolicy {
     primary_group: u16,
     hybrid: Option<HybridTopology>,
     plan: Option<SmtPlan>,
+    ccd: Option<CcdLayout>,
 }
 
 #[cfg(windows)]
@@ -1496,6 +1665,22 @@ pub fn hybrid_topology() -> Option<&'static HybridTopology> {
     }
 }
 
+/// The discovered L3 (CCD) layout of the host's fastest cores on Windows.
+#[must_use]
+pub fn ccd_layout() -> Option<CcdLayout> {
+    #[cfg(windows)]
+    {
+        match canonical_policy() {
+            CanonicalLookup::Ready(c) => c.ccd,
+            CanonicalLookup::Unsupported | CanonicalLookup::TransientError => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// Return the single canonical process-wide plan when soft CPU-set placement is active
 /// (`Full` mode on any supported CPU, or `HybridAuto` on a hybrid CPU).
 #[must_use]
@@ -1536,12 +1721,22 @@ fn refresh_critical_placement(
 }
 
 /// Discover hardware once before workers start. Off and prio skip the OS queries.
+///
+/// `topology` is the discovered plan's family even where the effective mode
+/// only tiers priorities (homogeneous Ryzen under hybrid-auto); `soft_cpusets`
+/// says whether that plan's CPU sets are applied. `ccd` names the L3 layout.
 pub fn init() {
     let configured = mode();
     let effective = effective_mode();
+    let discovered = matches!(configured, SmtPolicyMode::HybridAuto | SmtPolicyMode::Full);
+    let topology = discovered.then(raw_plan).flatten().map(|p| p.kind.as_str());
+    let ccd = discovered.then(ccd_layout).flatten();
     tracing::info!(
-        mode = configured.as_str(), effective = effective.as_str(),
-        topology = ?plan().map(|p| p.kind),
+        mode = configured.as_str(),
+        effective = effective.as_str(),
+        topology = topology.unwrap_or("none"),
+        soft_cpusets = plan().is_some(),
+        ccd = ccd.map_or("unknown", CcdLayout::as_str),
         "thread policy: LARP_SMT_POLICY"
     );
 }
@@ -1688,6 +1883,7 @@ fn discover_canonical_policy() -> Result<CanonicalPolicy, DiscoveryError> {
         primary_group,
         hybrid: HybridTopology::from_cores(&cores, process_mask),
         plan: SmtPlan::from_cores(&cores, process_mask),
+        ccd: ccd_layout_from_cores(&cores),
     })
 }
 
@@ -2630,6 +2826,172 @@ mod tests {
             resolve_effective_mode(SmtPolicyMode::HybridAuto, Some(&plan_9800)),
             SmtPolicyMode::Prio
         );
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    /// 16C/32T dual-CCD: cores 0..8 on L3 domain 0, cores 8..16 on domain 1.
+    fn dual_ccd(ccd0_l3: u64, ccd1_l3: u64) -> Vec<PhysicalCore> {
+        (0..16u8)
+            .map(|c| {
+                let (dom, size) = if c < 8 { (0, ccd0_l3) } else { (1, ccd1_l3) };
+                smt_core(c * 2, c * 2 + 1, 0, dom, size)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ccd_layout_detects_dual_ccd_x3d_vcache_domain() {
+        // Ryzen 9 9950X3D / 7950X3D: V-Cache on CCD0.
+        let r9950x3d = dual_ccd(96 * MIB, 32 * MIB);
+        let layout = ccd_layout_from_cores(&r9950x3d).expect("9950X3D layout");
+        assert_eq!(
+            layout,
+            CcdLayout::Asymmetric {
+                vcache: 0x0000_FFFF,
+                vcache_size: 96 * MIB,
+                other: 0xFFFF_0000,
+                other_size: 32 * MIB,
+            }
+        );
+        assert_eq!(layout.as_str(), "multi-ccd-x3d");
+        assert!(layout.is_multi_ccd());
+        assert_eq!(layout.frame_domain(), Some(0x0000_FFFF));
+        assert_eq!(layout.background_domain(), Some(0xFFFF_0000));
+
+        // The same from raw RelationCache records, in either report order.
+        let fast = 0xFFFF_FFFF;
+        for caches in [
+            [(96 * MIB, 0x0000_FFFF), (32 * MIB, 0xFFFF_0000)],
+            [(32 * MIB, 0xFFFF_0000), (96 * MIB, 0x0000_FFFF)],
+        ] {
+            assert_eq!(classify_ccd_layout(&caches, fast), Some(layout));
+        }
+
+        // V-Cache die on CCD1: frame domain follows the larger L3, not CCD0.
+        let swapped = ccd_layout_from_cores(&dual_ccd(32 * MIB, 96 * MIB)).unwrap();
+        assert_eq!(swapped.frame_domain(), Some(0xFFFF_0000));
+        assert_eq!(swapped.background_domain(), Some(0x0000_FFFF));
+
+        // The canonical SmtPlan agrees: critical on the V-Cache CCD, background
+        // on the frequency CCD, never mixed.
+        let plan = SmtPlan::from_cores(&r9950x3d, 0xFFFF_FFFF).expect("9950X3D plan");
+        assert_eq!(plan.kind, SmtTopologyKind::MultiCcd);
+        assert_eq!(plan.critical_tick_lps, vec![0, 4, 8, 12]);
+        assert_eq!(plan.critical_render_lps, vec![2, 6, 10, 14]);
+        assert_eq!(plan.background_lps, (16..32u8).collect::<Vec<_>>());
+        let vcache = layout.frame_domain().unwrap();
+        for &lp in plan
+            .critical_tick_lps
+            .iter()
+            .chain(&plan.critical_render_lps)
+        {
+            assert_ne!(
+                vcache & (1 << lp),
+                0,
+                "critical LP {lp} must be on the V-Cache CCD"
+            );
+        }
+        for &lp in &plan.background_lps {
+            assert_eq!(
+                vcache & (1 << lp),
+                0,
+                "background LP {lp} must stay off the V-Cache CCD"
+            );
+        }
+        // hybrid-auto still only tiers priorities on homogeneous Ryzen.
+        assert_eq!(
+            resolve_effective_mode(SmtPolicyMode::HybridAuto, Some(&plan)),
+            SmtPolicyMode::Prio
+        );
+    }
+
+    #[test]
+    fn ccd_layout_symmetric_single_and_hybrid_hosts() {
+        // Ryzen 9 9950X: two equal 32 MiB CCDs.
+        let r9950x = ccd_layout_from_cores(&dual_ccd(32 * MIB, 32 * MIB)).unwrap();
+        assert_eq!(
+            r9950x,
+            CcdLayout::Symmetric {
+                domains: 2,
+                first: 0x0000_FFFF,
+                other: 0xFFFF_0000
+            }
+        );
+        assert_eq!(r9950x.as_str(), "multi-ccd");
+
+        // Ryzen 7 9800X3D / 7800X3D: one 96 MiB CCD.
+        let r9800x3d: Vec<PhysicalCore> = (0..8u8)
+            .map(|c| smt_core(c * 2, c * 2 + 1, 0, 0, 96 * MIB))
+            .collect();
+        let single = ccd_layout_from_cores(&r9800x3d).unwrap();
+        assert_eq!(single, CcdLayout::Single);
+        assert_eq!(single.as_str(), "single-l3");
+        assert!(!single.is_multi_ccd());
+        assert_eq!(
+            (single.frame_domain(), single.background_domain()),
+            (None, None)
+        );
+        assert_eq!(
+            SmtPlan::from_cores(&r9800x3d, 0xFFFF).unwrap().kind,
+            SmtTopologyKind::SingleCcdSmt
+        );
+
+        // Intel 8P/16T + 16E (i9-13900K class): one ring L3, only P-cores are fast.
+        let mut intel: Vec<PhysicalCore> = (0..8u8)
+            .map(|c| smt_core(c * 2, c * 2 + 1, 1, 0, 36 * MIB))
+            .collect();
+        intel.extend((16..32u8).map(|lp| single_core(lp, 0, 0, 36 * MIB)));
+        assert_eq!(ccd_layout_from_cores(&intel), Some(CcdLayout::Single));
+        assert_eq!(
+            classify_ccd_layout(&[(36 * MIB, 0xFFFF_FFFF)], 0xFFFF),
+            Some(CcdLayout::Single)
+        );
+        let plan = SmtPlan::from_cores(&intel, 0xFFFF_FFFF).expect("8P+16E plan");
+        assert_eq!(plan.kind, SmtTopologyKind::Hybrid);
+        assert_eq!(plan.background_lps, (16..32u8).collect::<Vec<_>>());
+        assert_eq!(
+            resolve_effective_mode(SmtPolicyMode::HybridAuto, Some(&plan)),
+            SmtPolicyMode::Full
+        );
+        let topo = HybridTopology::from_cores(&intel, 0xFFFF_FFFF).unwrap();
+        assert_eq!(topo.tier_mask(HybridTier::TierA), 0xFFFF);
+        assert_eq!(topo.tier_mask(HybridTier::TierC), 0xFFFF_0000);
+    }
+
+    #[test]
+    fn ccd_layout_rejects_incomplete_or_inconsistent_l3_records() {
+        let fast = 0xFFFF_FFFF;
+        assert_eq!(classify_ccd_layout(&[], fast), None);
+        assert_eq!(classify_ccd_layout(&[(32 * MIB, 0xFFFF)], 0), None);
+        // A CCD without an L3 record cannot be partitioned.
+        assert_eq!(classify_ccd_layout(&[(96 * MIB, 0x0000_FFFF)], fast), None);
+        // Partially overlapping L3 records.
+        assert_eq!(
+            classify_ccd_layout(&[(96 * MIB, 0x00FF_FFFF), (32 * MIB, 0xFFFF_0000)], fast),
+            None
+        );
+        // Zero-sized records are ignored; duplicates of one mask collapse.
+        assert_eq!(
+            classify_ccd_layout(
+                &[
+                    (0, 0xFFFF_FFFF),
+                    (96 * MIB, 0xFFFF),
+                    (96 * MIB, 0xFFFF),
+                    (32 * MIB, 0xFFFF_0000)
+                ],
+                fast
+            ),
+            ccd_layout_from_cores(&dual_ccd(96 * MIB, 32 * MIB))
+        );
+        // Slow processors outside the fast mask never form a CCD of their own.
+        assert_eq!(
+            classify_ccd_layout(&[(36 * MIB, 0xFFFF), (4 * MIB, 0xFFFF_0000)], 0xFFFF),
+            Some(CcdLayout::Single)
+        );
+        // L3-less (Wine flat) cores give no layout.
+        let flat: Vec<PhysicalCore> = (0..8u8).map(|c| single_core(c, 0, 0, 0)).collect();
+        assert_eq!(ccd_layout_from_cores(&flat), None);
     }
 
     #[test]

@@ -10,7 +10,19 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `split` (default, also `auto`): on multi-CCD AMD hosts the title keeps
+//! - `ccd` (default, also `auto`): on multi-CCD AMD hosts whose preferred L3
+//!   domain alone gives the console's fourteen processors (16-core 7950X3D /
+//!   9950X3D: the V-Cache CCD; 16-core 7950X / 9950X: the first CCD), the
+//!   title's threads and the layer's frame and audio workers share that one
+//!   L3 domain, as `fast` placed them in 0.3.0, so the producer/consumer
+//!   hand-offs of every frame never cross the Infinity Fabric and never wait
+//!   on a CCD the host's V-Cache driver parks. Only background decompression
+//!   and in-world pipeline compiles move to the other CCD (at least eight of
+//!   its processors), where they cannot evict the frame's L3 or preempt its
+//!   threads. Smaller dual-CCD parts (12-core 6+6, whose preferred CCD gives
+//!   only twelve processors) keep `split`. Single-CCD (7800X3D, 9800X3D)
+//!   and hybrid hosts are placed exactly as `fast`.
+//! - `split`: on multi-CCD AMD hosts the title keeps
 //!   its preferred L3 domain. When at least eight other logical processors
 //!   of the same fast class remain, the layer's frame and audio workers run
 //!   there, along with background decompression and in-world compiles.
@@ -262,7 +274,7 @@ fn shared_l3_mask(cores: &[(u8, u64)], caches: &[(u64, u64)], fast: u64) -> u64 
 /// span multiple CCDs; otherwise all of that class. Also return the L3
 /// coverage of the fast cores for background placement. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64)> {
+fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64, Vec<(u64, u64)>)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -278,13 +290,17 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64)> {
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
     let shared_l3 = shared_l3_mask(cores, &caches, fast);
-    Some((preferred, fast, shared_l3))
+    Some((preferred, fast, shared_l3, caches))
 }
 
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    /// `ccd` (default): multi-CCD AMD hosts keep every frame thread on one L3
+    /// domain and offload only background work to the other CCD
+    /// ([`select_cores`]); otherwise `split`.
+    Ccd,
     Split,
     Fast,
     /// `no-lpe`: as `fast`, and where the title's threads are not hard-bound
@@ -300,7 +316,8 @@ enum Mode {
 // Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later
 fn parse_mode(raw: Option<&str>) -> Option<Mode> {
     match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "auto" | "split" => Some(Mode::Split),
+        "" | "auto" | "ccd" => Some(Mode::Ccd),
+        "split" => Some(Mode::Split),
         "fast" => Some(Mode::Fast),
         // Wave 13B: after larp-more-better v0.7.0 Mode::NoLpe, GPL-3.0-or-later.
         "no-lpe" | "nolpe" | "no_lpe" => Some(Mode::NoLpe),
@@ -317,12 +334,12 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| {
         let raw = std::env::var("LARP_CORES").ok();
         let mode = parse_mode(raw.as_deref()).unwrap_or_else(|| {
-            tracing::warn!(?raw, "thread placement: unknown LARP_CORES, using fast (split, fast, no-lpe, primary, title or free)");
+            tracing::warn!(?raw, "thread placement: unknown LARP_CORES, using fast (ccd, split, fast, no-lpe, primary, title or free)");
             Mode::Fast
         });
         // Other vendors can have multiple L3 domains without Ryzen CCDs.
         use larp_core::thread_policy::{CpuVendor, cpu_vendor};
-        if (mode == Mode::Split && cpu_vendor() != CpuVendor::Amd)
+        if (matches!(mode, Mode::Ccd | Mode::Split) && cpu_vendor() != CpuVendor::Amd)
             || (mode == Mode::NoLpe && cpu_vendor() != CpuVendor::Intel)
         {
             return Mode::Fast;
@@ -408,7 +425,8 @@ pub(crate) fn background_ecores_count() -> usize {
 /// registered by the app. Also enforce the hard partition on split hosts.
 /// Hybrid and single-CCD workers keep their existing soft policy alone.
 pub fn bind_split_background(background: bool) {
-    if mode() == Mode::Split && placement().layer.is_some() {
+    let selected = placement();
+    if matches!(mode(), Mode::Ccd | Mode::Split) && (selected.layer.is_some() || selected.offload.is_some()) {
         bind_background_ecores(background);
     }
 }
@@ -439,7 +457,7 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Placement {
     /// Title mask. Frame threads share it unless a split is active.
     bound: Option<usize>,
@@ -457,6 +475,10 @@ struct Placement {
     no_lpe: Option<u64>,
     /// Soft P-core selection for identified title recording threads only.
     recording: Option<u64>,
+    /// `ccd`: the other CCD's processors, for background decompression and
+    /// in-world pipeline compiles only, while every frame thread shares
+    /// `bound`'s L3 domain.
+    offload: Option<u64>,
 }
 
 // The two 20T desktops have different P pools (12 LPs on 6 SMT cores,
@@ -526,12 +548,19 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     // are eligible. An asymmetric 6+6 X3D can split even though its larger
     // cache serves fewer than the console's fourteen logical processors.
     let rest = fast & allowed & !title;
-    // A process affinity override may expose just one sibling on the
-    // preferred CCD. Don't squeeze the title onto that remnant.
-    let split = mode == Mode::Split
-        && (title == preferred || title.count_ones() >= CONSOLE_PROCESSORS as u32)
+    let multi_ccd = matches!(mode, Mode::Ccd | Mode::Split)
         && rest.count_ones() >= 8
         && cores.iter().all(|&(_, mask)| mask & !fast == 0);
+    // `ccd`: a preferred L3 domain that alone gives the console's processors
+    // keeps the title and the layer's frame threads together (the render
+    // thread's lists are translated, relayed and submitted by them every
+    // frame), and the other CCD takes background work only.
+    let colocate = mode == Mode::Ccd && multi_ccd && title.count_ones() >= CONSOLE_PROCESSORS as u32;
+    // A process affinity override may expose just one sibling on the
+    // preferred CCD. Don't squeeze the title onto that remnant.
+    let split = multi_ccd
+        && !colocate
+        && (title == preferred || title.count_ones() >= CONSOLE_PROCESSORS as u32);
     let frame = if split { rest } else { title };
     let primaries = |mask: u64| {
         cores.iter().fold(0, |all, &(_, siblings)| {
@@ -546,8 +575,8 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     // Outside a split, keep Tequila's protection against oversubscribing
     // small P-core pools. Primary remains an explicit one-thread-per-core opt-in.
     let bound = match mode {
-        Mode::Split if split => restrict(title),
-        Mode::Split | Mode::Fast | Mode::NoLpe => {
+        Mode::Ccd | Mode::Split if split => restrict(title),
+        Mode::Ccd | Mode::Split | Mode::Fast | Mode::NoLpe => {
             restrict(title).filter(|mask| mask.count_ones() as usize >= CONSOLE_PROCESSORS)
         }
         Mode::Primary => restrict(primary).or_else(|| restrict(frame)),
@@ -555,7 +584,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     };
     let layer = split.then_some(frame as usize);
     let frame_threads = match mode {
-        Mode::Split | Mode::Fast | Mode::NoLpe | Mode::Primary => {
+        Mode::Ccd | Mode::Split | Mode::Fast | Mode::NoLpe | Mode::Primary => {
             layer.or(bound).or_else(|| restrict(frame)).map(|mask| mask.count_ones() as usize)
         }
         Mode::Title | Mode::Free => None,
@@ -569,6 +598,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         frame_threads,
         no_lpe: None,
         recording: None,
+        offload: (colocate && bound.is_some()).then_some(rest),
     }
 }
 
@@ -588,7 +618,7 @@ fn chosen() -> Placement {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
-    let Some((better, fast, shared_l3)) = better(&cores) else {
+    let Some((better, fast, shared_l3, caches)) = better(&cores) else {
         unbound_topology(0);
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
@@ -612,11 +642,29 @@ fn chosen() -> Placement {
         }
     }
     // Apply the four-spare threshold after excluding LP-E and unrelated
-    // cache domains. An AMD split already names its own equal-class pool.
-    let background = selected.layer.map_or_else(
-        || spare_cores(allowed as u64 & shared_l3, fast),
-        |layer| layer as u64,
-    );
+    // cache domains. An AMD split or CCD offload already names its own
+    // equal-class pool.
+    let background = match (selected.layer, selected.offload) {
+        (Some(layer), _) => layer as u64,
+        (None, Some(offload)) => offload,
+        (None, None) => spare_cores(allowed as u64 & shared_l3, fast),
+    };
+    if let (Some(offload), Some(frame)) = (selected.offload, selected.bound) {
+        let ccd = larp_core::thread_policy::classify_ccd_layout(&caches, fast & allowed as u64);
+        tracing::info!(
+            ccd = ccd.map_or("unknown", |c| c.as_str()),
+            frame = listed(frame as u64),
+            background = listed(offload),
+            l3 = %caches
+                .iter()
+                .map(|&(size, mask)| format!("{} MiB over {}", size >> 20, listed(mask)))
+                .collect::<Vec<_>>()
+                .join("; "),
+            "thread placement: multi-CCD host; title and layer frame threads share one L3 domain \
+             (the V-Cache CCD on X3D), background decompression and in-world compiles use the other CCD \
+             (LARP_CORES=split restores the hard frame split)"
+        );
+    }
     use larp_core::thread_policy::{self, CpuVendor, SmtPolicyMode};
     if mode() == Mode::Fast
         && thread_policy::cpu_vendor() == CpuVendor::Intel
@@ -634,9 +682,10 @@ fn chosen() -> Placement {
         return selected;
     }
     let physical = selected.physical;
-    // Split decompression shares the translator pool. It is not a spare
-    // E-core pool for the list scheduler's streaming-pressure decisions.
-    let spare = if selected.layer.is_some() { 0 } else { background_ecores_count() };
+    // Split decompression shares the translator pool, and a CCD offload pool
+    // is of the frame cores' own class. Neither is a spare E-core pool for
+    // the list scheduler's streaming-pressure decisions.
+    let spare = if selected.layer.is_some() || selected.offload.is_some() { 0 } else { background_ecores_count() };
     larp_gpu::list::set_stream_topology(physical, spare);
     let Some(wanted) = selected.bound else {
         match selected.frame_threads {
@@ -1632,9 +1681,10 @@ pub(crate) mod tests {
     #[test]
     fn split_is_automatic_and_respects_explicit_worker_policies() {
         use super::{auto_translators, parse_mode};
-        for raw in [None, Some(""), Some("auto"), Some(" Split ")] {
-            assert_eq!(parse_mode(raw), Some(Mode::Split));
+        for raw in [None, Some(""), Some("auto"), Some(" CCD ")] {
+            assert_eq!(parse_mode(raw), Some(Mode::Ccd));
         }
+        assert_eq!(parse_mode(Some(" Split ")), Some(Mode::Split));
         assert_eq!(parse_mode(Some("fast")), Some(Mode::Fast));
         assert_eq!(parse_mode(Some("PRIMARY")), Some(Mode::Primary));
         assert_eq!(parse_mode(Some("title")), Some(Mode::Title));
@@ -2105,8 +2155,8 @@ pub(crate) mod tests {
         for raw in ["no-lpe", " NoLpe ", "no_lpe"] {
             assert_eq!(parse_mode(Some(raw)), Some(Mode::NoLpe));
         }
-        // The default stays split (AMD) / fast (others): no-lpe is never automatic.
-        assert_eq!(parse_mode(None), Some(Mode::Split));
+        // The default stays ccd (AMD) / fast (others): no-lpe is never automatic.
+        assert_eq!(parse_mode(None), Some(Mode::Ccd));
 
         // Core Ultra 9 185H: 6P/12T + 8 ring E (shared L3) + 2 LP-E (no L3).
         let allowed = (1u64 << 22) - 1;
@@ -2144,5 +2194,128 @@ pub(crate) mod tests {
         assert_eq!((a.bound, a.layer, a.frame_threads), (b.bound, b.layer, b.frame_threads));
         assert_eq!(b.bound, None);
         assert_eq!(b.no_lpe, None);
+    }
+
+    /// `cores` of `n` SMT cores (two siblings each) from processor 0, fast class.
+    fn smt_cores(n: usize) -> Vec<(u8, u64)> {
+        (0..n).map(|i| (1u8, 3u64 << (i * 2))).collect()
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn ccd_keeps_9950x3d_frame_threads_on_the_vcache_ccd_and_offloads_background() {
+        use larp_core::thread_policy::{CcdLayout, classify_ccd_layout};
+        // Ryzen 9 9950X3D / 7950X3D: CCD0 (0..16) has 96 MiB, CCD1 (16..32) 32 MiB.
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let (ccd0, ccd1) = (0xffffu64, 0xffff_0000u64);
+        let caches = [(96 * MIB, ccd0), (32 * MIB, ccd1)];
+        let preferred = largest_cache_mask(&caches, fast);
+        assert_eq!(preferred, ccd0);
+        assert!(matches!(
+            classify_ccd_layout(&caches, fast),
+            Some(CcdLayout::Asymmetric { vcache, other, .. }) if vcache == ccd0 && other == ccd1
+        ));
+
+        let p = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
+        // Title and every layer frame thread share the V-Cache CCD (no split).
+        assert_eq!((p.bound, p.layer), (Some(ccd0 as usize), None));
+        assert_eq!((p.physical, p.frame_threads), (8, Some(16)));
+        assert_eq!(p.title_primary, Some(0x5555));
+        // Only background work moves to the frequency CCD.
+        assert_eq!(p.offload, Some(ccd1));
+        assert_eq!(p.offload.unwrap() & preferred, 0);
+        // Audio follows the frame threads onto the V-Cache CCD.
+        assert_eq!(AudioCores::Fast.mask(p), Some(ccd0 as usize));
+        assert_eq!(AudioCores::Primary.mask(p), Some(0x5555));
+
+        // V-Cache die reported second: everything mirrors onto CCD1.
+        let caches = [(32 * MIB, ccd0), (96 * MIB, ccd1)];
+        let preferred = largest_cache_mask(&caches, fast);
+        let mirrored = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
+        assert_eq!((mirrored.bound, mirrored.layer, mirrored.offload), (Some(ccd1 as usize), None, Some(ccd0)));
+
+        // Explicit `split` keeps the hard frame split onto the other CCD.
+        let split = select_cores(&cores, fast, ccd0, fast, Mode::Split);
+        assert_eq!((split.bound, split.layer, split.offload), (Some(ccd0 as usize), Some(ccd1 as usize), None));
+        // `fast` matches 0.3.0: frame threads on the V-Cache CCD, background free.
+        let fast_mode = select_cores(&cores, fast, ccd0, fast, Mode::Fast);
+        assert_eq!((fast_mode.bound, fast_mode.layer, fast_mode.offload), (p.bound, None, None));
+        assert_eq!(fast_mode.frame_threads, p.frame_threads);
+    }
+
+    #[test]
+    fn ccd_keeps_symmetric_16_core_frame_threads_on_one_ccd() {
+        use larp_core::thread_policy::{CcdLayout, classify_ccd_layout};
+        // Ryzen 9 9950X / 7950X: two equal 32 MiB CCDs.
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let caches = [(32 * MIB, 0xffff), (32 * MIB, 0xffff_0000)];
+        assert!(matches!(classify_ccd_layout(&caches, fast), Some(CcdLayout::Symmetric { domains: 2, .. })));
+        let preferred = largest_cache_mask(&caches, fast);
+        let p = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(0xffff), None, Some(0xffff_0000)));
+        assert_eq!(p.frame_threads, Some(16));
+    }
+
+    #[test]
+    fn ccd_respects_process_affinity_and_small_ccds() {
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let (ccd0, ccd1) = (0xffffu64, 0xffff_0000u64);
+        // One CCD0 sibling masked off still leaves 15 >= 14 frame processors.
+        let p = select_cores(&cores, fast & !2, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some((ccd0 & !2) as usize), None, Some(ccd1)));
+        // Fewer than eight other processors: no offload pool, placed as fast.
+        let p = select_cores(&cores, 0x7f_ffff, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(ccd0 as usize), None, None));
+        // Process limited to the frequency CCD: nothing to partition.
+        let p = select_cores(&cores, ccd1, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (None, None, None));
+        // A remnant of the preferred CCD keeps neither colocation nor split.
+        let p = select_cores(&cores, ccd1 | 1, ccd0, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (None, None, None));
+
+        // 7900X3D (6+6): the V-Cache CCD gives only twelve processors, so the
+        // existing split stays (title on 96 MiB, frame threads on the other).
+        let six = smt_cores(12);
+        let fast = 0xff_ffff;
+        let preferred = largest_cache_mask(&[(96 * MIB, 0xfff), (32 * MIB, 0xff_f000)], fast);
+        let p = select_cores(&six, fast, preferred, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(0xfff), Some(0xff_f000), None));
+        assert_eq!(p, select_cores(&six, fast, preferred, fast, Mode::Split));
+        // 7900X: two equal 12-processor CCDs keep their union, unbound.
+        let equal = largest_cache_mask(&[(32 * MIB, 0xfff), (32 * MIB, 0xff_f000)], fast);
+        let p = select_cores(&six, fast, equal, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (None, None, None));
+    }
+
+    #[test]
+    fn ccd_leaves_single_ccd_x3d_and_intel_hybrid_placement_unchanged() {
+        use larp_core::thread_policy::{CcdLayout, classify_ccd_layout};
+        // 9800X3D / 7800X3D: one 96 MiB CCD of 8C/16T. Same as fast and split.
+        let cores = smt_cores(8);
+        let fast = fastest_mask(&cores).unwrap();
+        assert_eq!(classify_ccd_layout(&[(96 * MIB, 0xffff)], fast), Some(CcdLayout::Single));
+        let preferred = largest_cache_mask(&[(96 * MIB, 0xffff)], fast);
+        for mode in [Mode::Ccd, Mode::Split, Mode::Fast] {
+            let p = select_cores(&cores, 0xffff, preferred, fast, mode);
+            assert_eq!((p.bound, p.layer, p.offload, p.frame_threads), (None, None, None, None), "{mode:?}");
+        }
+
+        // i9-13900K class 8P/16T + 16E, one ring L3: E-cores are never a CCD.
+        let mut cores = smt_cores(8);
+        cores.extend((16..32).map(|lp| (0u8, 1u64 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        assert_eq!(fast, 0xffff);
+        let all = 0xffff_ffffu64;
+        assert_eq!(classify_ccd_layout(&[(36 * MIB, all)], fast), Some(CcdLayout::Single));
+        let ccd = select_cores(&cores, all, fast, fast, Mode::Ccd);
+        let fast_mode = select_cores(&cores, all, fast, fast, Mode::Fast);
+        assert_eq!(ccd, fast_mode);
+        assert_eq!((ccd.bound, ccd.layer, ccd.offload, ccd.frame_threads), (Some(0xffff), None, None, Some(16)));
+        // Spare ring E-cores still take background work as before.
+        assert_eq!(super::spare_cores(all & super::shared_l3_mask(&cores, &[(36 * MIB, all)], fast), fast), 0xffff_0000);
     }
 }
