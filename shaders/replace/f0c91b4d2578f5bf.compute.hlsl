@@ -336,8 +336,12 @@ float water_depth(uint2 pix, float depth, float rayZ, float nearPlane, float far
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {
     // 8x8 Morton Z-order decode: every 4 contiguous lanes (4k..4k+3) form one 2x2 pixel quad.
-    const uint localX = (tid & 1u) | ((tid >> 1u) & 2u) | ((tid >> 2u) & 4u);
-    const uint localY = ((tid >> 1u) & 1u) | ((tid >> 2u) & 2u) | ((tid >> 3u) & 4u);
+    // Compact even and odd bits in parallel in separate bytes.
+    uint lanes = (tid | (tid << 7u)) & 0x1515u;
+    lanes = (lanes | (lanes >> 1u)) & 0x1313u;
+    lanes = (lanes | (lanes >> 2u)) & 0x0707u;
+    const uint localX = lanes & 7u;
+    const uint localY = lanes >> 8u;
     const uint2 pix = (gid.xy << 3u) + uint2(localX, localY);
 
     uint tileMaskEnable = cbTile_d[157].z; // +2512 .z
