@@ -294,10 +294,75 @@ fn wait_for_pressure(
     false
 }
 
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 /// Whether a mapped file is the driver's shader cache, by its path as the
 /// system gives it (`\Device\HarddiskVolumeN\...\NVIDIA\DXCache\x.nvph`).
+///
+/// @HombaGay420 (#3816): a relocated cache (`%LOCALAPPDATA%\NVIDIA\DXCache` as a junction or
+/// symlink to another folder, #3815) maps under its target's path instead, so
+/// views under the resolved cache folder count as well.
 fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+    in_driver_cache(path, resolved_cache_dir())
+}
+
+fn in_driver_cache(path: &str, resolved: Option<&str>) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("\\nvidia\\dxcache\\") || resolved.is_some_and(|dir| path.starts_with(dir))
+}
+
+/// `\Device\HarddiskVolumeN\...\` (lowercase, trailing backslash) of the
+/// folder `%LOCALAPPDATA%\NVIDIA\DXCache` finally resolves to, once. The
+/// system follows junctions and symlinks while opening (a reparse loop just
+/// fails to open), and this only widens which mapped views count. It never
+/// deletes or writes anything there; a trim only drops pages from our working set.
+fn resolved_cache_dir() -> Option<&'static str> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let local = std::env::var_os("LOCALAPPDATA")?;
+        let dir = std::path::Path::new(&local).join("NVIDIA").join("DXCache");
+        let resolved = final_nt_path(&dir)?;
+        tracing::debug!(dir = %dir.display(), %resolved, "driver shader cache folder");
+        Some(resolved)
+    })
+    .as_deref()
+}
+
+fn final_nt_path(dir: &std::path::Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const VOLUME_NAME_NT: u32 = 2;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(file: RawHandle, path: *mut u16, len: u32, flags: u32) -> u32;
+    }
+
+    // Follow reparse points with zero requested access and the default
+    // read/write/delete sharing. The File closes the handle on every exit.
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .ok()?;
+    let mut name = [0u16; 1024];
+    // SAFETY: a live file handle and space for name.len() UTF-16 words.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), name.as_mut_ptr(), name.len() as u32, VOLUME_NAME_NT)
+    };
+    let n = n as usize;
+    if n == 0 || n >= name.len() {
+        return None;
+    }
+    cache_prefix(&String::from_utf16_lossy(&name[..n]))
+}
+
+/// Lowercase with one trailing backslash, so `...\DXCache2` never matches.
+/// Refuses a bare volume root, which would accept every mapped file on it.
+fn cache_prefix(nt: &str) -> Option<String> {
+    let trimmed = nt.trim_end_matches('\\');
+    let rest = trimmed.strip_prefix("\\Device\\")?;
+    // At least volume plus one folder.
+    (rest.matches('\\').count() >= 1).then(|| format!("{}\\", trimmed.to_ascii_lowercase()))
 }
 
 /// Called before pipeline workers start and from periodic host maintenance.
@@ -1318,5 +1383,71 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn names_a_relocated_driver_cache() {
+        let dir = cache_prefix(r"\Device\HarddiskVolume7\Shaders\DXCache").unwrap();
+        assert_eq!(dir, r"\device\harddiskvolume7\shaders\dxcache\");
+        let dir = Some(dir.as_str());
+        assert!(in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\408da91c.nvph", dir));
+        assert!(in_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DXCache\a.nvph",
+            dir
+        ));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache2\a.nvph", dir));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\other.bin", dir));
+        assert!(!in_driver_cache(r"\Device\HarddiskVolume7\Shaders\DXCache\a.nvph", None));
+    }
+
+    #[test]
+    fn refuses_a_volume_root_as_the_cache_folder() {
+        assert_eq!(cache_prefix(r"\Device\HarddiskVolume7\"), None);
+        assert_eq!(cache_prefix(r"\Device\HarddiskVolume7"), None);
+        assert_eq!(cache_prefix(r"C:\Shaders\DXCache"), None);
+        assert_eq!(
+            cache_prefix(r"\Device\HarddiskVolume7\DXCache\").as_deref(),
+            Some(r"\device\harddiskvolume7\dxcache\")
+        );
+    }
+
+    #[test]
+    fn resolves_a_real_folder_through_a_junction() {
+        // Removes the junction itself first (never the target's contents through
+        // it), then the temp tree, even when an assert below fails.
+        struct Cleanup {
+            base: std::path::PathBuf,
+            link: std::path::PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir(&self.link);
+                let _ = std::fs::remove_dir_all(&self.base);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("larp-dxcache-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let target = base.join("Target").join("DXCache");
+        let link = base.join("Link");
+        let _cleanup = Cleanup { base: base.clone(), link: link.clone() };
+        std::fs::create_dir_all(&target).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .expect("cmd /C mklink /J could not be started");
+        // A junction needs no admin rights; failing here means the test checked nothing.
+        assert!(
+            made.status.success(),
+            "mklink /J failed ({}): {}{}",
+            made.status,
+            String::from_utf8_lossy(&made.stdout),
+            String::from_utf8_lossy(&made.stderr)
+        );
+        let via_link = final_nt_path(&link).unwrap();
+        assert_eq!(via_link, final_nt_path(&target).unwrap());
+        assert!(via_link.ends_with("\\target\\dxcache\\"), "{via_link}");
+        assert_eq!(final_nt_path(&base.join("missing")), None);
     }
 }

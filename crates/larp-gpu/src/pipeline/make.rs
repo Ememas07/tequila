@@ -2431,6 +2431,8 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             Some(shared(p))
         });
         let mut related_preloads = 0;
+        // Coordinator: when manifest::load publishes a nonempty Mode::On manifest, call warm_manifest_loaded there and remove this probe.
+        let mut check_warm = !lazy && super::manifest::mode() == super::manifest::Mode::On;
         let mut enqueue = |p: Arc<Pending>, variant: bool| {
             let reported = geometry::reported(&p);
             if (lazy && variant) || reported || drawn_keys.contains(p.key()) || geometry::first_visit(&p) {
@@ -2445,6 +2447,15 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             }
             if !preload_on_creation(lazy, p.computes(), p.preload_tier()) {
                 return;
+            }
+            // Use the first matching key until the loader exposes its entry count.
+            if check_warm {
+                if startup_cache_cold(uncached_creations()) {
+                    check_warm = false;
+                } else if super::manifest::expected(p.key()).is_some() {
+                    check_warm = false;
+                    warm_manifest_loaded();
+                }
             }
             geometry.protect(&p);
             queue(&p);
@@ -3054,6 +3065,27 @@ impl Queue {
         false
     }
 
+    /// Whether warm-start worker `worker` leaves because the cache it was
+    /// added for turned out cold ([`startup_cache_cold`]).
+    fn retire_warm_worker(&mut self, worker: usize, uncached: u64) -> bool {
+        if !startup_cache_cold(uncached) {
+            return false;
+        }
+        self.done(worker);
+        // An extra worker may have consumed the only wake for a queued job.
+        if self.has_jobs() {
+            Work::Any.signal().notify_one();
+        }
+        static TOLD: AtomicBool = AtomicBool::new(false);
+        if !TOLD.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                uncached,
+                "host pipeline workers: pipelines are compiled without a cached blob, the warm-start workers leave"
+            );
+        }
+        true
+    }
+
     fn pressure(&self, workers: usize) -> Option<Pressure> {
         // Parked reserves aren't evidence of low RAM or commit.
         let workers = self.recovery.as_ref().map_or(workers, |r| workers.min(r.slots));
@@ -3592,6 +3624,11 @@ fn next<'a>(
         if queue.retire_worker(worker, plan, startup_active()) {
             return None;
         }
+        // Only warm additions have indices beyond the original pool,
+        // including any recovery reserves counted in plan.spawn.
+        if worker >= plan.spawn && queue.retire_warm_worker(worker, uncached_creations()) {
+            return None;
+        }
         let bulk = bulk_building();
         let playing = in_play(bulk, crate::queue::presented());
         let capped = play_capped(playing, crate::host::recent_draws_per_frame());
@@ -3858,7 +3895,8 @@ fn worker_plan(
 
 /// `LARP_PIPELINE_WORKERS` (or `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU`:
 /// `low`, `medium`, `high`, `max`, or a number) overrides both counts.
-fn worker_count() -> WorkerPlan {
+/// Also returns the ceiling for additional warm startup workers.
+fn worker_count() -> (WorkerPlan, Option<usize>) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
     let env_val = std::env::var("LARP_PIPELINE_WORKERS")
@@ -3879,13 +3917,140 @@ fn worker_count() -> WorkerPlan {
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let amd = larp_shader::emit::host_is_amd();
+    let plan = worker_plan(logical, ram_gib, asked, amd, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
         "host pipeline workers: started"
     );
-    plan
+    (plan, warm_ceiling(logical, asked, amd, recover))
+}
+
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+/// Free memory budgeted for each warm-start worker. It mostly creates
+/// pipelines from their blobs, without the translation and compile that
+/// [`PHYS_PER_WORKER`] allows for. This still covers the driver's working
+/// set for the one compile it may have begun when the cache proves cold.
+const WARM_BYTES_PER_WORKER: u64 = 1 << 29;
+
+/// Pipelines this run may compile without a usable blob before the warm-start
+/// workers leave. A warm start has next to none. After a driver update every
+/// blob is refused, so the first jobs of the pool already pass this.
+const WARM_UNCACHED_LIMIT: u64 = 8;
+
+/// The most workers a warm start may run: one per logical processor, at
+/// most 24. `None` keeps the pool as planned: the count was asked for, the
+/// AMD driver caps it (larp #208), or the opt-in recovery grows it.
+fn warm_ceiling(logical: usize, asked: Option<usize>, amd: bool, recover: bool) -> Option<usize> {
+    (asked.is_none() && !amd && !recover).then(|| logical.clamp(2, 24))
+}
+
+/// Successful uncached creations in this run, including refused or damaged
+/// blobs rebuilt by the driver. The 0.4.3 counter advances on completion.
+fn uncached_creations() -> u64 {
+    // Coordinator: use blobs::cache_summary() no_entry + damaged + refused once exposed, to count before compilation.
+    super::blobs::MADE.load(Ordering::Relaxed)
+}
+
+fn startup_cache_cold(uncached: u64) -> bool {
+    uncached > WARM_UNCACHED_LIMIT
+}
+
+/// The pool [`workers`] started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pool {
+    plan: WorkerPlan,
+    ceiling: Option<usize>,
+    started: usize,
+    prebind: bool,
+}
+
+impl Pool {
+    /// The worker count for a warm start, never under those started. The
+    /// free `headroom` (physical or commit, the tighter) first keeps
+    /// [`PHYS_PER_WORKER`] for each worker already running and
+    /// [`RESUME_BYTES`] clear of the memory throttle. Only the rest is
+    /// shared out, so a 16 GB PC gains few workers or none.
+    fn warm_target(&self, holding: bool, uncached: u64, headroom: Option<u64>) -> usize {
+        let (Some(ceiling), Some(headroom)) = (self.ceiling, headroom) else { return self.started };
+        // A failed spawn is no reason to start more threads.
+        if !holding || self.started != self.plan.spawn || startup_cache_cold(uncached) {
+            return self.started;
+        }
+        let kept = self.started as u64 * PHYS_PER_WORKER + RESUME_BYTES;
+        let extra = usize::try_from(headroom.saturating_sub(kept) / WARM_BYTES_PER_WORKER).unwrap_or(usize::MAX);
+        self.started.saturating_add(extra).min(ceiling).max(self.started)
+    }
+}
+
+/// The pool's start and the warm manifest's load happen on different threads
+/// in either order. One lock holds both, so whichever comes second, and only
+/// that one, adds the warm-start workers.
+struct WarmStart {
+    pool: Option<Pool>,
+    manifest: bool,
+    taken: bool,
+}
+
+impl WarmStart {
+    const fn new() -> Self {
+        Self { pool: None, manifest: false, taken: false }
+    }
+
+    fn pool_started(&mut self, pool: Pool) -> Option<Pool> {
+        self.pool = Some(pool);
+        self.take()
+    }
+
+    fn manifest_loaded(&mut self) -> Option<Pool> {
+        self.manifest = true;
+        self.take()
+    }
+
+    fn take(&mut self) -> Option<Pool> {
+        if self.taken || !self.manifest {
+            return None;
+        }
+        let pool = self.pool?;
+        self.taken = true;
+        Some(pool)
+    }
+}
+
+static WARM_START: Mutex<WarmStart> = Mutex::new(WarmStart::new());
+
+/// The warm manifest has entries (`super::manifest::load`). The startup queue
+/// is then mostly blob loads, while the RAM caps on the pool are sized for
+/// compiles (#244), so more workers drain it sooner. They stop at the
+/// render-phase fence or with the startup hold ([`Queue::retire_worker`]),
+/// pause under memory pressure like the others ([`next`]), and leave if the
+/// cache proves cold ([`Queue::retire_warm_worker`]).
+pub(super) fn warm_manifest_loaded() {
+    let pool = WARM_START.lock().unwrap_or_else(|e| e.into_inner()).manifest_loaded();
+    if let Some(pool) = pool {
+        add_warm_start_workers(pool);
+    }
+}
+
+/// Called without `WARM_START` held.
+fn add_warm_start_workers(pool: Pool) {
+    // A phase that ends after this check retires them on their first poll.
+    let holding = startup_active() && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
+    let headroom = avail_memory_headroom().map(|(commit, phys)| commit.min(phys));
+    let target = pool.warm_target(holding, uncached_creations(), headroom);
+    let mut workers = pool.started;
+    while workers < target && spawn_worker(workers, pool.plan, pool.prebind).is_some() {
+        workers += 1;
+    }
+    if workers > pool.started {
+        tracing::info!(
+            added = workers - pool.started,
+            workers,
+            headroom_mb = ?headroom.map(|b| b >> 20),
+            "host pipeline workers: warm start, more until the startup queue is drained"
+        );
+    }
 }
 
 /// Tightest of Windows virtual commit headroom (`ullAvailPageFile`) and
@@ -4249,66 +4414,16 @@ fn workers() -> bool {
         if let Some(host) = host {
             super::roots::replay(&host.device);
         }
-        let plan = worker_count();
-        let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| {
-            (0..plan.spawn).map(|_| WorkerSlot::new()).collect()
+        let (plan, ceiling) = worker_count();
+        // A warm start can add workers up to `ceiling`. Each needs a slot.
+        PIPELINE_WORKER_SLOTS.get_or_init(|| {
+            (0..plan.spawn.max(ceiling.unwrap_or(0))).map(|_| WorkerSlot::new()).collect()
         });
-        let prebind_on_worker = prebind::enabled();
+        let prebind = prebind::enabled();
         for _ in 0..plan.spawn {
             // Failed spawns must not leave a hole at worker zero, the only
             // worker guaranteed to drain under critical memory pressure.
-            let i = started;
-            WORKERS.fetch_add(1, Ordering::Relaxed);
-            let spawned = super::worker_builder()
-                .name(format!("larp-pipelines-{i}"))
-                .spawn(move || {
-                    crate::host::disable_thread_power_throttling();
-                    // Its blobs wait for room in the writers' queue; a
-                    // title thread's do not (`super::blobs::queue`).
-                    super::blobs::waits_for_room();
-                    let _registration = slots[i].register_current_thread();
-                    let mut current_bulk = None;
-                    sync_worker_priority(bulk_building(), &mut current_bulk);
-                    // One worker, never worker zero (the one that always
-                    // drains), loads released pipelines while idle in play.
-                    let mut hydration = (i == 1).then(hydrate::Pass::new).flatten();
-                    loop {
-                        if leaves(i, plan.steady, startup_active()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                        let bulk = bulk_building();
-                        sync_worker_priority(bulk, &mut current_bulk);
-                        if !bulk {
-                            sync_driver_compiler_priority(false);
-                        }
-                        let asked = Instant::now();
-                        let job = match next(i, &plan, &mut current_bulk, hydration.as_mut()) {
-                            None => {
-                                WORKERS.fetch_sub(1, Ordering::Relaxed);
-                                return;
-                            }
-                            Some(Job::Hydrate(p)) => {
-                                if let Some(pass) = hydration.as_mut() {
-                                    pass.make(&p);
-                                }
-                                continue;
-                            }
-                            Some(Job::Make(job)) => job,
-                        };
-                        let mut job = job;
-                        job.prepare();
-                        worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
-                        // Check for memory pressure on workers every 128
-                        // translations or 30 s, never on a draw thread.
-                        super::maybe_shed_dxil();
-                    }
-                });
-            if let Err(e) = spawned {
-                WORKERS.fetch_sub(1, Ordering::Relaxed);
-                tracing::warn!(error = %e, "host pipeline workers: one not started");
-            } else {
+            if spawn_worker(started, plan, prebind).is_some() {
                 started += 1;
             }
         }
@@ -4317,8 +4432,71 @@ fn workers() -> bool {
         if plan.spawn > plan.initial {
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).finish_spawning(plan.initial, started);
         }
+        let pool = Pool { plan, ceiling, started, prebind };
+        let warm = WARM_START.lock().unwrap_or_else(|e| e.into_inner()).pool_started(pool);
+        if let Some(pool) = warm {
+            add_warm_start_workers(pool);
+        }
         started != 0
     })
+}
+
+/// Start worker i in an already allocated slot. Indices from plan.spawn
+/// onward are temporary warm workers, checked again at each queue poll.
+fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool) -> Option<std::thread::JoinHandle<()>> {
+    WORKERS.fetch_add(1, Ordering::Relaxed);
+    let spawned = super::worker_builder()
+        .name(format!("larp-pipelines-{i}"))
+        .spawn(move || {
+            crate::host::disable_thread_power_throttling();
+            // Its blobs wait for room in the writers' queue; a
+            // title thread's do not (`super::blobs::queue`).
+            super::blobs::waits_for_room();
+            let _registration = PIPELINE_WORKER_SLOTS.get().unwrap()[i].register_current_thread();
+            let mut current_bulk = None;
+            sync_worker_priority(bulk_building(), &mut current_bulk);
+            // One worker, never worker zero (the one that always
+            // drains), loads released pipelines while idle in play.
+            let mut hydration = (i == 1).then(hydrate::Pass::new).flatten();
+            loop {
+                if leaves(i, plan.steady, startup_active()) {
+                    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                    WORKERS.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                let bulk = bulk_building();
+                sync_worker_priority(bulk, &mut current_bulk);
+                if !bulk {
+                    sync_driver_compiler_priority(false);
+                }
+                let asked = Instant::now();
+                let job = match next(i, &plan, &mut current_bulk, hydration.as_mut()) {
+                    None => {
+                        WORKERS.fetch_sub(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Some(Job::Hydrate(p)) => {
+                        if let Some(pass) = hydration.as_mut() {
+                            pass.make(&p);
+                        }
+                        continue;
+                    }
+                    Some(Job::Make(job)) => job,
+                };
+                let mut job = job;
+                job.prepare();
+                worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
+                // Check for memory pressure on workers every 128
+                // translations or 30 s, never on a draw thread.
+                super::maybe_shed_dxil();
+            }
+        });
+    spawned
+        .inspect_err(|e| {
+            WORKERS.fetch_sub(1, Ordering::Relaxed);
+            tracing::warn!(error = %e, "host pipeline workers: one not started");
+        })
+        .ok()
 }
 
 /// A once-set slot that can be emptied again (Wave 6H): what
@@ -5836,6 +6014,161 @@ mod tests {
             assert!(queue.pause_for_memory(2, || Some((8 * GIB, COMMIT_LOW_BYTES))));
             assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        }
+    }
+
+    fn warm_pool(logical: usize, ram_gib: u64, asked: Option<usize>, amd: bool, recover: bool, avail: u64) -> Pool {
+        let plan = worker_plan(logical, Some(ram_gib), asked, amd, Some(avail), None, recover);
+        Pool { plan, ceiling: warm_ceiling(logical, asked, amd, recover), started: plan.spawn, prebind: false }
+    }
+
+    #[test]
+    fn a_warm_start_fills_the_cpu_when_memory_is_free() {
+        // (logical, installed GiB, free GiB) -> (pool, warm start).
+        for (logical, ram, free, pool, warm) in [
+            (16, 31, 20, 8, 16),
+            (12, 31, 20, 8, 12),
+            (12, 23, 16, 6, 12),
+            // Already one per logical processor.
+            (8, 31, 20, 8, 8),
+            (16, 63, 50, 16, 16),
+            // At most 24, whatever the CPU has.
+            (32, 63, 50, 16, 24),
+            (64, 127, 100, 24, 24),
+        ] {
+            let p = warm_pool(logical, ram, None, false, false, free * GIB);
+            assert_eq!(p.started, pool, "{logical} {ram} {free}");
+            assert_eq!(p.warm_target(true, 0, Some(free * GIB)), warm, "{logical} {ram} {free}");
+        }
+    }
+
+    #[test]
+    fn a_warm_start_keeps_memory_for_the_running_pool_and_the_throttle_margin() {
+        // 16 GB PCs: four workers hold 6 GiB and 3 GiB stay clear.
+        for logical in [8, 16] {
+            for (free, warm) in [(6, 4), (9, 4), (10, 6), (11, 8)] {
+                let p = warm_pool(logical, 15, None, false, false, free * GIB);
+                assert_eq!(p.started, 4);
+                assert_eq!(p.warm_target(true, 0, Some(free * GIB)), warm, "{logical} {free}");
+            }
+        }
+        // A 4C/8T CPU is never given more than its eight threads.
+        assert_eq!(warm_pool(8, 15, None, false, false, 15 * GIB).warm_target(true, 0, Some(15 * GIB)), 8);
+        // Little free, or not known: nothing added.
+        let p = warm_pool(16, 31, None, false, false, 20 * GIB);
+        assert_eq!(p.warm_target(true, 0, Some(15 * GIB)), 8);
+        assert_eq!(p.warm_target(true, 0, Some(15 * GIB + WARM_BYTES_PER_WORKER)), 9);
+        assert_eq!(p.warm_target(true, 0, Some(0)), 8);
+        assert_eq!(p.warm_target(true, 0, None), 8);
+        // Every budget stays inside what is free.
+        for logical in [2, 8, 12, 16, 32] {
+            for ram in [15, 23, 31, 63, 127] {
+                for free in 0..ram {
+                    let p = warm_pool(logical, ram, None, false, false, free * GIB);
+                    let target = p.warm_target(true, 0, Some(free * GIB));
+                    assert!(target >= p.started && target <= p.started.max(logical.min(24)));
+                    if target > p.started {
+                        let extra = (target - p.started) as u64 * WARM_BYTES_PER_WORKER;
+                        assert!(p.started as u64 * PHYS_PER_WORKER + extra + RESUME_BYTES <= free * GIB);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_warm_start_leaves_asked_capped_recovering_and_ended_pools_alone() {
+        let free = 100 * GIB;
+        let target = |p: Pool| p.warm_target(true, 0, Some(free));
+        for n in [1, 4, 32] {
+            assert_eq!(target(warm_pool(32, 127, Some(n), false, false, free)), n);
+            assert_eq!(target(warm_pool(32, 127, Some(n), true, false, free)), n);
+        }
+        // AMD stays at its cap, and under it where RAM set a lower count.
+        assert_eq!(target(warm_pool(32, 127, None, true, false, free)), 8);
+        assert_eq!(target(warm_pool(32, 15, None, true, false, free)), 4);
+        assert_eq!(target(warm_pool(16, 31, None, false, true, free)), 8);
+
+        let p = warm_pool(16, 31, None, false, false, free);
+        assert_eq!(p.warm_target(true, 0, Some(free)), 16);
+        assert_eq!(p.warm_target(false, 0, Some(free)), 8, "the startup phase is over");
+        assert_eq!(p.warm_target(true, WARM_UNCACHED_LIMIT + 1, Some(free)), 8, "already compiling");
+        for started in [0, 7] {
+            let partial = Pool { started, ..p };
+            assert_eq!(partial.warm_target(true, 0, Some(free)), started, "a spawn failed");
+        }
+    }
+
+    #[test]
+    fn warm_start_workers_are_added_once_in_either_order() {
+        let pool = warm_pool(16, 31, None, false, false, 20 * GIB);
+        let mut warm = WarmStart::new();
+        assert_eq!(warm.pool_started(pool), None, "no manifest with entries");
+        assert_eq!(warm.manifest_loaded(), Some(pool));
+        assert_eq!(warm.manifest_loaded(), None);
+        let mut warm = WarmStart::new();
+        assert_eq!(warm.manifest_loaded(), None);
+        assert_eq!(warm.pool_started(pool), Some(pool));
+        assert_eq!(warm.manifest_loaded(), None);
+
+        for _ in 0..200 {
+            let warm = Mutex::new(WarmStart::new());
+            let together = std::sync::Barrier::new(2);
+            let added = std::thread::scope(|s| {
+                let workers = s.spawn(|| {
+                    together.wait();
+                    warm.lock().unwrap().pool_started(pool).is_some()
+                });
+                together.wait();
+                let manifest = warm.lock().unwrap().manifest_loaded().is_some();
+                usize::from(manifest) + usize::from(workers.join().unwrap())
+            });
+            assert_eq!(added, 1);
+        }
+    }
+
+    #[test]
+    fn warm_start_workers_leave_a_cold_cache_and_the_finished_startup() {
+        let pool = warm_pool(16, 31, None, false, false, 20 * GIB);
+        let extras = pool.started..pool.warm_target(true, 0, Some(20 * GIB));
+        assert_eq!(extras, 8..16);
+
+        // A few new pipelines are normal. One refused round is not.
+        let mut queue = Queue::new();
+        queue.compiling.extend([(0, 10), (8, 11)]);
+        assert!(!queue.retire_warm_worker(8, 0));
+        assert!(!queue.retire_warm_worker(8, WARM_UNCACHED_LIMIT));
+        assert_eq!(queue.compiling.len(), 2);
+        assert!((WARM_UNCACHED_LIMIT as usize) < extras.end, "the first refused round is enough");
+        for worker in extras.clone() {
+            assert!(queue.retire_warm_worker(worker, WARM_UNCACHED_LIMIT + 1));
+        }
+        assert_eq!(queue.compiling, [(0, 10)], "shaders of a worker that left are free again");
+
+        // Low memory pauses them with the rest, and the hold ending or the
+        // render-phase fence retires them but not the planned pool.
+        let job = Arc::new(Pending::new(Vec::new(), None));
+        queue.push(&job, QUEUED);
+        assert!(queue.pause_for_memory(8, || Some((20 * GIB, COMMIT_LOW_BYTES - 1))));
+        for worker in extras.clone() {
+            assert!(!queue.retire_worker(worker, &pool.plan, true));
+            assert!(queue.retire_worker(worker, &pool.plan, false));
+        }
+        queue.end_phase(true);
+        for worker in 0..extras.end {
+            assert_eq!(queue.retire_worker(worker, &pool.plan, true), extras.contains(&worker));
+        }
+    }
+
+    #[test]
+    fn a_warm_start_worker_thread_ends_when_the_startup_is_over() {
+        // No startup is active in the tests: the case of a hold that ends
+        // between the check and the spawn.
+        assert!(!startup_active());
+        let slots = PIPELINE_WORKER_SLOTS.get_or_init(|| (0..24).map(|_| WorkerSlot::new()).collect());
+        let plan = WorkerPlan { steady: 1, initial: 1, spawn: 1 };
+        for i in 1..slots.len() {
+            spawn_worker(i, plan, false).expect("a thread").join().unwrap();
         }
     }
 

@@ -355,11 +355,58 @@ fn clean_hit(
     true
 }
 
-#[derive(Default)]
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+thread_local! {
+    static WATCH_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    static SUBS_SCRATCH: std::cell::Cell<Vec<cold_skip::Subpage>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+type ScratchKey<T> = &'static std::thread::LocalKey<std::cell::Cell<Vec<T>>>;
+
+/// Take the list out of TLS while reading title memory. Re-entry gets an
+/// independent empty list. Return it even on unwind, keeping at most
+/// [`crate::host::KEEP_BYTES`] bytes per list on this thread.
+struct Scratch<T: 'static> {
+    list: Vec<T>,
+    home: ScratchKey<T>,
+}
+
+impl<T> Scratch<T> {
+    fn take(home: ScratchKey<T>) -> Self {
+        // During thread teardown the TLS slot may already be gone.
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl<T> std::ops::Deref for Scratch<T> {
+    type Target = Vec<T>;
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+impl<T> std::ops::DerefMut for Scratch<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.list
+    }
+}
+
+impl<T> Drop for Scratch<T> {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
+}
+
 struct RefreshScratch {
-    marks: Vec<(usize, u64)>,
-    written: Vec<(usize, u64)>,
-    subs: Vec<cold_skip::Subpage>,
+    marks: Scratch<(usize, u64)>,
+    written: Scratch<(usize, u64)>,
+    subs: Scratch<cold_skip::Subpage>,
 }
 
 impl RefreshScratch {
@@ -374,27 +421,11 @@ impl RefreshScratch {
 }
 
 fn with_refresh_scratch<R>(run: impl FnOnce(&mut RefreshScratch) -> R) -> R {
-    thread_local! {
-        static SCRATCH: std::cell::Cell<RefreshScratch> = const { std::cell::Cell::new(RefreshScratch {
-            marks: Vec::new(), written: Vec::new(), subs: Vec::new(),
-        }) };
-    }
-    SCRATCH.with(|cell| {
-        // Lend the buffers without holding a TLS borrow across a copy.
-        let mut scratch = cell.take();
-        let result = run(&mut scratch);
-        scratch.marks.clear();
-        scratch.written.clear();
-        scratch.subs.clear();
-        cell.set(scratch);
-        result
+    run(&mut RefreshScratch {
+        marks: Scratch::take(&MARKS_SCRATCH),
+        written: Scratch::take(&WATCH_SCRATCH),
+        subs: Scratch::take(&SUBS_SCRATCH),
     })
-}
-
-thread_local! {
-    /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
-    /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
-    static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -805,7 +836,7 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -3577,20 +3608,20 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, stale)) = WATCH_SCRATCH.with(|cell| {
-                let mut written = cell.borrow_mut();
-                let now = crate::watch::writes_into(a, e, &mut written)?;
-                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                let stale: Vec<usize> = written
-                    .iter()
-                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|&(page, _)| page)
-                    .collect();
-                Some((now, stale))
-            }) else {
+            let mut written = Scratch::take(&WATCH_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
+            let stale: Vec<usize> = {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                written
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
+                    .collect()
+            };
+            drop(written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -7906,7 +7937,7 @@ mod snapshot_pool_tests {
 #[cfg(test)]
 mod wide_pool_tests {
     use super::cold_skip;
-    use super::wide_for_each;
+    use super::{MARKS_SCRATCH, Scratch, WATCH_SCRATCH, wide_for_each};
     use crate::watch::PAGE;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -7947,13 +7978,72 @@ mod wide_pool_tests {
     }
 
     #[test]
+    fn a_scratch_list_comes_back_empty_with_its_memory() {
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (at, capacity) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut list = Scratch::take(&WATCH_SCRATCH);
+            assert!(list.is_empty());
+            assert_eq!((list.as_ptr(), list.capacity()), (at, capacity));
+            list.push((7, 7));
+        }
+        // The marks' list is another.
+        let mut marks = Scratch::take(&MARKS_SCRATCH);
+        marks.push((1, 2));
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_used_inside_its_own_use_is_another_list() {
+        let mut outer = Scratch::take(&WATCH_SCRATCH);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&WATCH_SCRATCH);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+            assert_eq!(outer[..], [(1, 10)]);
+        }
+        outer.push((3, 30));
+        assert_eq!(outer[..], [(1, 10), (3, 30)]);
+        drop(outer);
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_is_usable_after_an_unwind() {
+        let unwound = std::panic::catch_unwind(|| {
+            let mut list = Scratch::take(&WATCH_SCRATCH);
+            list.push((1, 1));
+            panic!("inside a use");
+        });
+        assert!(unwound.is_err());
+        assert!(Scratch::take(&WATCH_SCRATCH).is_empty());
+    }
+
+    #[test]
+    fn a_scratch_list_grown_by_one_large_range_gives_its_memory_back() {
+        let most = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, u64)>();
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        list.reserve_exact(most);
+        assert_eq!(list.capacity(), most);
+        drop(list);
+        let mut list = Scratch::take(&WATCH_SCRATCH);
+        assert_eq!(list.capacity(), most);
+        list.reserve_exact(most + 1);
+        drop(list);
+        assert_eq!(Scratch::take(&WATCH_SCRATCH).capacity(), 0);
+    }
+
+    #[test]
     fn refresh_buffers_are_empty_reusable_and_reentrant() {
         let pointers = super::with_refresh_scratch(|s| {
             s.marks.push((1, 2));
             s.written.push((3, 4));
             s.subs.push((5, 6, 7, 8));
             super::with_refresh_scratch(|other| assert!(other.written.is_empty()));
-            assert_eq!(s.written, [(3, 4)]);
+            assert_eq!(s.written[..], [(3, 4)]);
             (s.marks.as_ptr(), s.written.as_ptr(), s.subs.as_ptr())
         });
         super::with_refresh_scratch(|s| {
