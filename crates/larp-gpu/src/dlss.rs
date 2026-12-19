@@ -2248,7 +2248,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         let depth_res = crate::resource::host_resource(title_depth);
         let rr_depth = crate::rr::DepthGuide::of(depth_res, planes, depth_inverted);
-        if let Some(guides) = crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth) {
+        // Tequila 0.4.4: a refused RR request stays refused until the request
+        // changes (`ensure_feature`), so its guides are not converted (five
+        // render-size passes) only to be dropped every frame.
+        let rr_refused = crate::rr::ready() && {
+            let rr_request = FeatureRequest { packed: crate::rr::packed(), ..request };
+            ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).refused == Some(rr_request)
+        };
+        if rr_refused {
+            crate::rr::refused_for_now();
+        }
+        let guides = if rr_refused { None } else { crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth) };
+        if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
             if let Some(feature) = feature {
@@ -2326,8 +2337,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if evaluated_reset.is_none() {
-            if !crate::rr::ready() && release_idle(&ctx.rr_feature, |_| true) {
-                crate::rr::release_guides();
+            if !crate::rr::ready() {
+                if release_idle(&ctx.rr_feature, |_| true) {
+                    crate::rr::release_guides();
+                } else {
+                    crate::rr::release_unused_targets();
+                }
             }
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.feature, raw, render, request);
             let Some(feature) = feature else {

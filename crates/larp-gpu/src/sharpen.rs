@@ -95,6 +95,38 @@ pub(crate) fn trim_disabled() {
     {
         drop(take_disabled_copy(&ASKED, &pass.copy));
     }
+    trim_idle();
+}
+
+/// Frames without a request after which the scratch target goes back: the
+/// upscaler switched to the title's own, or its context went, with
+/// sharpening still on (an output-size texture otherwise held for the run).
+const IDLE_FRAMES: u64 = 240;
+/// The request frame ([`LAST_REQUEST`]) whose idle target was last let go.
+static TRIMMED_AT: AtomicU64 = AtomicU64::new(0);
+
+fn idle_since(last: u64, now: u64) -> bool {
+    last != 0 && now.saturating_sub(last) > IDLE_FRAMES
+}
+
+/// At frame origin: a load and a compare, unless a target went idle.
+fn trim_idle() {
+    let last = LAST_REQUEST.load(Relaxed);
+    if TRIMMED_AT.load(Relaxed) == last || !idle_since(last, crate::frame::current()) {
+        return;
+    }
+    TRIMMED_AT.store(last, Relaxed);
+    let Some(Some(pass)) = PASS.get() else { return };
+    let mut copy = pass.copy.lock().unwrap_or_else(|e| e.into_inner());
+    // A request stores its frame before taking the lock: one under way keeps it.
+    if idle_since(LAST_REQUEST.load(Relaxed), crate::frame::current())
+        && let Some((target, _)) = copy.take()
+    {
+        drop(copy);
+        // Recorded lists hold their own references.
+        drop(target);
+        tracing::debug!("sharpening: no request for {IDLE_FRAMES} frames; scratch target released");
+    }
 }
 
 fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T> {
@@ -1071,6 +1103,14 @@ mod tests {
         assert_eq!(source(Mode::Rcas, false, true), source(Mode::Rcas, false, false));
         assert_eq!(source(Mode::Cas, false, true), source(Mode::Cas, false, false));
         assert_eq!(source(Mode::Cas, true, true), source(Mode::Cas, true, false));
+    }
+
+    #[test]
+    fn an_idle_scratch_target_goes_only_after_the_idle_frames() {
+        assert!(!idle_since(0, 10_000), "never requested: nothing to trim");
+        assert!(!idle_since(100, 100 + IDLE_FRAMES), "still within the idle frames");
+        assert!(idle_since(100, 101 + IDLE_FRAMES));
+        assert!(!idle_since(500, 100), "a request newer than the frame read keeps it");
     }
 
     #[test]

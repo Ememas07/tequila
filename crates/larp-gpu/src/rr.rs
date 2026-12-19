@@ -43,6 +43,8 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
+/// Whether converted guide targets ([`convert::record`]) may be resident.
+static TARGETS_LIVE: AtomicBool = AtomicBool::new(false);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
@@ -584,7 +586,34 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
 
 pub(crate) fn release_guides() {
     reset_guides(None);
+    TARGETS_LIVE.store(false, Relaxed);
     convert::release_targets();
+}
+
+/// Lets the converted guide targets go while no Ray Reconstruction feature
+/// reads them (deferred, turned off, or refused for this size), where
+/// [`release_guides`] went with the feature: a feature that was never made
+/// left five render-size targets resident on 8-12 GB cards. Lists that
+/// recorded a conversion keep their own references. A load once released.
+pub(crate) fn release_unused_targets() {
+    if TARGETS_LIVE.load(Relaxed) && TARGETS_LIVE.swap(false, Relaxed) {
+        convert::release_targets();
+    }
+}
+
+/// Whether the guides are bound packed (roughness in the normals' alpha), as
+/// [`gather`] gives them, for the feature request; `None` without a map.
+pub(crate) fn packed() -> Option<bool> {
+    let map = map()?.ok()?;
+    Some(map.converts() || map.roughness == Roughness::Packed)
+}
+
+/// NGX refused the Ray Reconstruction feature for this request, and the
+/// refusal is only retried with another one (a resize): the frame takes DLSS
+/// SR without converting guides no feature reads, and the targets go.
+pub(crate) fn refused_for_now() {
+    let _ = fallback("NGX refused Ray Reconstruction at this size; DLSS SR until the next resize");
+    release_unused_targets();
 }
 
 pub(crate) fn eval_failed(code: u32) {
@@ -729,6 +758,8 @@ pub(crate) fn gather(
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
         let hit_input = hit_snap.as_ref().map(|h| convert::HitInput { texture: &h.texture, size: h.size });
         let depth_input = depth.input(render);
+        // Set before recording: a failed record may already have made targets.
+        TARGETS_LIVE.store(true, Relaxed);
         let made = match convert::record(
             list,
             render,
