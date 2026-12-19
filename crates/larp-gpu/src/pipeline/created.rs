@@ -1097,8 +1097,12 @@ pub(crate) mod cold {
 
     use super::Key;
 
-    /// Seconds without a draw before a pipeline may be let go.
-    pub(crate) const COLD_AFTER_S: u64 = 180;
+    /// Seconds without a draw before a pipeline may be let go (180 before
+    /// 0.4.4): at dusk the title makes hundreds of night pipelines (street
+    /// lamps, emissives, night lighting) while the day's stay held; two
+    /// minutes undrawn under pressure is the day's, not a scene's that
+    /// comes back every minute or so.
+    pub(crate) const COLD_AFTER_S: u64 = 120;
     /// [`COLD_AFTER_S`] on a card of at most [`TIGHT_CARD`].
     pub(crate) const TIGHT_COLD_AFTER_S: u64 = 90;
     /// The least `LARP_COLD_PSO_AFTER_S` honoured: below it a pipeline a
@@ -1997,6 +2001,53 @@ mod tests {
     }
 
     #[test]
+    fn dusk_lets_the_days_pipelines_go_in_bounded_sweeps_and_keeps_every_night_one() {
+        let mut cold = Cold::default();
+        let dusk = 30 * MINUTE_US;
+        // The afternoon's: 3,000 pipelines last drawn between minutes 5 and 15.
+        let day = 3000u32;
+        for n in 0..day {
+            cold.made(&hex_key(n), n, 5 * MINUTE_US + u64::from(n) * 200_000);
+        }
+        // Dusk: 800 night pipelines made over the last 40 s, 200 drawn all day
+        // long (the HUD, roads), and one last drawn 20 s inside the cold age
+        // (longer than the sweeps take).
+        for n in day..day + 800 {
+            cold.made(&hex_key(n), n, dusk - 40_000_000 + u64::from(n - day) * 50_000);
+        }
+        for n in day + 800..day + 1000 {
+            cold.made(&hex_key(n), n, 0);
+            cold.drawn(&hex_key(n), dusk);
+        }
+        let edge = day + 1000;
+        cold.made(&hex_key(edge), edge, dusk - AFTER_US + 20 * SWEEP_EVERY_US);
+        // Under pressure, a sweep a second, each at most SWEEP_MOST, oldest first.
+        let mut retired = Vec::new();
+        let mut now = dusk;
+        let mut sweeps = 0;
+        loop {
+            let before = retired.len();
+            let gone = cold.sweep(now, AFTER_US, true, |h| retired.push(h));
+            assert!(gone <= SWEEP_MOST);
+            assert_eq!(cold.sweep(now + SWEEP_EVERY_US / 2, AFTER_US, true, |_| unreachable!()), 0);
+            if gone == 0 {
+                break;
+            }
+            let swept = &retired[before..];
+            assert!(swept.iter().all(|&n| n < day), "only the day's go");
+            let oldest = swept.iter().min().unwrap();
+            assert!(retired[..before].iter().all(|n| n < oldest), "the older ones went first");
+            sweeps += 1;
+            now += SWEEP_EVERY_US;
+        }
+        assert_eq!(sweeps, (day as usize).div_ceil(SWEEP_MOST));
+        retired.sort_unstable();
+        assert_eq!(retired, (0..day).collect::<Vec<_>>());
+        // Every night, hot and just-drawn pipeline stays: nothing made again.
+        assert_eq!(cold.len(), 1001);
+    }
+
+    #[test]
     fn the_cold_switches_read_their_settings() {
         // LARP_COLD_PSO_EVICT: on unless turned off.
         assert!(enabled_from(None));
@@ -2005,13 +2056,13 @@ mod tests {
         for off in ["0", "off", " FALSE ", "no"] {
             assert!(!enabled_from(Some(off)), "{off}");
         }
-        // LARP_COLD_PSO_AFTER_S: 180 s, 90 s on a tight card, at least 30 s.
-        assert_eq!(after_us_from(None, false), 180_000_000);
+        // LARP_COLD_PSO_AFTER_S: 120 s, 90 s on a tight card, at least 30 s.
+        assert_eq!(after_us_from(None, false), 120_000_000);
         assert_eq!(after_us_from(None, true), 90_000_000);
         assert_eq!(after_us_from(Some("600"), true), 600_000_000);
         assert_eq!(after_us_from(Some(" 240 "), false), 240_000_000);
         assert_eq!(after_us_from(Some("5"), false), LEAST_AFTER_S * 1_000_000);
-        assert_eq!(after_us_from(Some("soon"), false), 180_000_000);
+        assert_eq!(after_us_from(Some("soon"), false), 120_000_000);
         // A 12 GiB card is tight; an unknown budget or a 16 GB one not.
         assert!(tight(TIGHT_CARD));
         assert!(tight(8 << 30));

@@ -788,9 +788,16 @@ impl ReclaimState {
         }
     }
 
-    fn record_cycle(&mut self, now: Instant, shared_used: u64, evicted_any: bool) {
+    /// A cycle ran at `now` and refreshed or evicted `objects`. Any that it
+    /// touched are judged by the shared memory's drop at the next cycle
+    /// (backoff, then a false positive retired): `crate::cardmem` passes no
+    /// idle fence, so every cycle in play is a priority refresh, and judging
+    /// only evictions left a shared floor that rose with the evening's and
+    /// night's uploads counted as a spill for the session, refreshed every
+    /// [`RECLAIM_COOLDOWN`] and never rebased.
+    fn record_cycle(&mut self, now: Instant, shared_used: u64, objects: usize) {
         self.last_reclaim = Some(now);
-        if evicted_any {
+        if objects > 0 {
             self.awaiting_progress = true;
             self.shared_before_reclaim = shared_used;
         }
@@ -1080,7 +1087,7 @@ pub(crate) fn reclaim_spilled(
     {
         let mut state = RECLAIM_STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.cursor = start.wrapping_add(advanced.max(1)) % len;
-        state.record_cycle(now, sample.shared_used, evicted_any);
+        state.record_cycle(now, sample.shared_used, reclaimed_objects);
     }
     RECLAIM_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     RECLAIM_COUNTS[1].fetch_add(reclaimed_objects as u64, Ordering::Relaxed);
@@ -1343,8 +1350,8 @@ mod tests {
             st.step(sample(7, 8 << 30, 1200 << 20, false), true, false),
             ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: false }
         );
-        // Priority-only cycle still respects cooldown.
-        st.record_cycle(t0 + Duration::from_secs(7), 1200 << 20, false);
+        // A cycle that touched nothing still respects cooldown.
+        st.record_cycle(t0 + Duration::from_secs(7), 1200 << 20, 0);
         assert_eq!(st.step(sample(10, 8 << 30, 1200 << 20, true), true, false), ReclaimAction::None);
 
         // After cooldown, idle GPU permits eviction + make-resident.
@@ -1353,7 +1360,7 @@ mod tests {
             st.step(sample(t1, 8 << 30, 1200 << 20, true), true, false),
             ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: true }
         );
-        st.record_cycle(t0 + Duration::from_secs(t1), 1200 << 20, true);
+        st.record_cycle(t0 + Duration::from_secs(t1), 1200 << 20, 1);
 
         // No progress doubles cooldown.
         let t2 = t1 + RECLAIM_COOLDOWN.as_secs();
@@ -1362,7 +1369,7 @@ mod tests {
             ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: true }
         );
         assert_eq!(st.cooldown, RECLAIM_COOLDOWN * 2);
-        st.record_cycle(t0 + Duration::from_secs(t2), 1200 << 20, true);
+        st.record_cycle(t0 + Duration::from_secs(t2), 1200 << 20, 1);
 
         // Before doubled cooldown expires, stays idle.
         assert_eq!(st.step(sample(t2 + 15, 8 << 30, 1200 << 20, true), true, false), ReclaimAction::None);
@@ -1459,10 +1466,76 @@ mod tests {
                 assert_eq!(st.baseline_shared, Some(900 << 20));
                 break;
             }
-            st.record_cycle(t0 + Duration::from_secs(now_s), 900 << 20, true);
+            st.record_cycle(t0 + Duration::from_secs(now_s), 900 << 20, 1);
             now_s += cooldown.as_secs();
             cooldown = (cooldown * 2).min(RECLAIM_MAX_COOLDOWN);
             assert!(now_s < 1000, "backoff must converge and clear false positive");
         }
+    }
+
+    #[test]
+    fn priority_only_cycles_back_off_and_an_evening_shared_floor_is_rebased() {
+        use super::{RECLAIM_COOLDOWN, RECLAIM_MAX_COOLDOWN, ReclaimAction, ReclaimSample, ReclaimState};
+        let t0 = Instant::now();
+        // No idle fence, as `crate::cardmem` steps it: refreshes only.
+        let sample = |secs: u64, used: u64, shared: u64| ReclaimSample {
+            now: t0 + Duration::from_secs(secs),
+            local_budget: 13 << 30,
+            local_used: used,
+            shared_used: shared,
+            gpu_idle: false,
+        };
+        let refresh = ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: false };
+        // Day: a calm floor. Dusk: the night's uploads raise the shared
+        // floor to stay, the card keeping its headroom.
+        let mut st = ReclaimState::new();
+        assert_eq!(st.step(sample(0, 9 << 30, 200 << 20), true, false), ReclaimAction::None);
+        let mut now_s = 1;
+        let mut cycles = 0;
+        loop {
+            match st.step(sample(now_s, 9 << 30, 700 << 20), true, false) {
+                ReclaimAction::None if !st.spilled => break,
+                ReclaimAction::None => {}
+                act => {
+                    assert_eq!(act, refresh);
+                    st.record_cycle(t0 + Duration::from_secs(now_s), 700 << 20, 4);
+                    cycles += 1;
+                }
+            }
+            now_s += 1;
+            assert!(now_s < 600, "priority-only refreshes must back off and rebase");
+        }
+        // Refreshes 15 s, 30 s and 60 s apart, none showing a drop: the floor
+        // is the night's, not a spill.
+        assert_eq!(cycles, 3);
+        assert_eq!(st.baseline_shared, Some(700 << 20));
+        assert_eq!(st.cooldown, RECLAIM_COOLDOWN);
+        assert_eq!(st.step(sample(now_s + 1, 9 << 30, 720 << 20), true, false), ReclaimAction::None);
+
+        // A real spill past the budget: refreshes back off to the longest
+        // cooldown and keep going; one that shows a drop returns to the
+        // shortest.
+        let mut st = ReclaimState::new();
+        assert_eq!(st.step(sample(0, 9 << 30, 200 << 20), true, false), ReclaimAction::None);
+        assert_eq!(st.step(sample(1, 14 << 30, 1200 << 20), true, false), ReclaimAction::None);
+        let mut now_s = 2;
+        let mut last_shared = 1200 << 20;
+        while st.cooldown < RECLAIM_MAX_COOLDOWN {
+            if st.step(sample(now_s, 9 << 30, last_shared), true, false) == refresh {
+                st.record_cycle(t0 + Duration::from_secs(now_s), last_shared, 4);
+            }
+            now_s += 1;
+            assert!(now_s < 600);
+        }
+        assert!(st.spilled, "a spill seen past the budget is never rebased away");
+        last_shared -= 64 << 20;
+        loop {
+            if st.step(sample(now_s, 9 << 30, last_shared), true, false) == refresh {
+                break;
+            }
+            now_s += 1;
+            assert!(now_s < 900);
+        }
+        assert_eq!(st.cooldown, RECLAIM_COOLDOWN);
     }
 }
