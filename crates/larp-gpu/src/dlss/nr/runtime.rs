@@ -384,18 +384,57 @@ impl Evidence {
     pub(super) fn blocked(&self) -> bool {
         super::guardrails() && self.conflict(
             super::DIRECT_LEGACY.load(std::sync::atomic::Ordering::Relaxed),
-            crate::streamline::mfg_unlocker_resident(),
-            || dlss_fg(crate::dlssfg::dlss_wanted(), crate::dlssfg::running()),
+            // The MFG Unlocker, or the INT8 package's DLSS-G hook: either
+            // drives DLSS-G past what the card does natively.
+            crate::streamline::dlss_fg_unlocker_active(),
+            || {
+                dlss_fg_count(
+                    crate::dlssfg::dlss_wanted_count(),
+                    crate::dlssfg::running(),
+                    crate::dlssfg::generated_each(),
+                )
+            },
         )
     }
 
-    fn conflict(&self, allow: bool, resident: bool, fg: impl FnOnce() -> bool) -> bool {
-        self.card == Card::Legacy && self.route == Route::OpenNrDirect && !allow && resident && fg()
+    fn conflict(&self, allow: bool, resident: bool, generated: impl FnOnce() -> u32) -> bool {
+        if self.route != Route::OpenNrDirect || allow || !resident {
+            return false;
+        }
+        // Adapted from VODKA v0.8.0 PR #3790 (@HombaGay420), GPL-3.0-or-later:
+        // Ada generates one frame natively even with the MFG Unlocker
+        // resident. Only higher counts (3x/4x) go through the unlocker, which
+        // hangs the GPU with openNR (#2435/#3756).
+        match self.card {
+            Card::Legacy if ada(&self.model) => generated() > 1,
+            Card::Legacy => generated() > 0,
+            Card::Blackwell => false,
+        }
     }
 }
 
-fn dlss_fg(wanted: bool, running: Option<crate::dlssfg::Generator>) -> bool {
-    wanted || matches!(running, Some(crate::dlssfg::Generator::Dlss))
+/// Whether an NR-eligible NVIDIA adapter is an RTX 40 (Ada) one, which
+/// `vendor::card` counts with RTX 20/30 as [`Card::Legacy`]: a GeForce
+/// RTX 40x0 or a workstation card of the Ada family.
+fn ada(model: &str) -> bool {
+    let model = model.to_ascii_uppercase();
+    let words: Vec<&str> = model.trim_end_matches('\0').split_ascii_whitespace().collect();
+    if words.contains(&"ADA") {
+        return true;
+    }
+    words.windows(2).any(|pair| {
+        let digits = pair[1].strip_suffix("TI").or_else(|| pair[1].strip_suffix('D')).unwrap_or(pair[1]);
+        pair[0] == "RTX" && matches!(digits.as_bytes(), [b'4', b'0', b'1'..=b'9', b'0'..=b'9'])
+    })
+}
+
+// NR runs before the presenter applies a switch. Cover both sides of it.
+fn dlss_fg_count(wanted: u32, running: Option<crate::dlssfg::Generator>, active: u32) -> u32 {
+    if running == Some(crate::dlssfg::Generator::Dlss) {
+        wanted.max(active)
+    } else {
+        wanted
+    }
 }
 
 struct Selection {
@@ -722,15 +761,15 @@ mod tests {
             driver: Some(MIN_DRIVER),
             route: Route::OpenNrDirect,
         };
-        for (wanted, running, blocked) in [
-            (false, None, false), // FG off or XeSS
-            (true, None, true),
-            (false, Some(Dlss), true),
-            (true, Some(Fsr), true),
-            (false, Some(Fsr), false),
-            (false, None, false),
+        for (wanted, running, active, blocked) in [
+            (0, None, 0, false), // FG off or XeSS
+            (1, None, 0, true),
+            (0, Some(Dlss), 1, true),
+            (1, Some(Fsr), 1, true),
+            (0, Some(Fsr), 1, false),
+            (0, None, 3, false), // A stale count of a stopped generator.
         ] {
-            let fg = || dlss_fg(wanted, running);
+            let fg = || dlss_fg_count(wanted, running, active);
             assert_eq!(evidence.conflict(false, true, fg), blocked);
             assert!(!evidence.conflict(false, false, fg));
             assert!(!evidence.conflict(true, true, fg));
@@ -740,10 +779,50 @@ mod tests {
             assert!(description.contains(field));
         }
         evidence.route = Route::SignedNgx;
-        assert!(!evidence.conflict(false, true, || true));
+        assert!(!evidence.conflict(false, true, || 3));
         evidence.route = Route::OpenNrDirect;
         evidence.card = Card::Blackwell;
-        assert!(!evidence.conflict(false, true, || true));
+        assert!(!evidence.conflict(false, true, || 3));
+    }
+
+    #[test]
+    fn ada_is_told_from_rtx_20_and_30_by_its_name() {
+        for name in [
+            "NVIDIA GeForce RTX 4070 Ti",
+            "NVIDIA GeForce RTX 4090D",
+            "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "GeForce RTX 4080 SUPER\0",
+            "NVIDIA RTX 5000 Ada Generation",
+            "NVIDIA RTX 4000 SFF Ada Generation",
+        ] {
+            assert_eq!(card(0x10de, false, name).map(|_| ada(name)), Some(true), "{name}");
+        }
+        for name in ["NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2080 Ti", "NVIDIA RTX A4500", "NVIDIA GeForce RTX 5090"] {
+            assert!(!ada(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn ada_keeps_native_2x_dlss_fg_with_open_nr_and_pauses_unlocked_3x_4x() {
+        use crate::dlssfg::Generator::Dlss;
+        let mut evidence = Evidence {
+            model: "NVIDIA GeForce RTX 4070 Ti".into(),
+            card: Card::Legacy,
+            driver: Some(MIN_DRIVER),
+            route: Route::OpenNrDirect,
+        };
+        // Native 2x (one generated frame) runs with openNR, unlocker or not.
+        assert!(!evidence.conflict(false, true, || dlss_fg_count(1, Some(Dlss), 1)));
+        assert!(!evidence.conflict(false, false, || dlss_fg_count(3, Some(Dlss), 3)));
+        // 3x/4x through the unlocker pause openNR, also while switching up.
+        assert!(evidence.conflict(false, true, || dlss_fg_count(2, Some(Dlss), 2)));
+        assert!(evidence.conflict(false, true, || dlss_fg_count(3, Some(Dlss), 1)));
+        assert!(evidence.conflict(false, true, || dlss_fg_count(1, Some(Dlss), 3)));
+        // LARP_NR_DIRECT_LEGACY=1 forces it at the player's risk.
+        assert!(!evidence.conflict(true, true, || 3));
+        // RTX 20/30 have no native DLSS FG: any unlocked count pauses.
+        evidence.model = "NVIDIA GeForce RTX 3080".into();
+        assert!(evidence.conflict(false, true, || dlss_fg_count(1, Some(Dlss), 1)));
     }
 
     #[test]

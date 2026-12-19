@@ -1712,9 +1712,11 @@ enum SrBackoff {
 static SR_BACKOFF: Mutex<SrBackoff> = Mutex::new(SrBackoff::Armed);
 
 impl SrBackoff {
+    const RECREATE_WINDOW: Duration = Duration::from_secs(15);
+
     fn created(&mut self, started: Instant) {
         if let Self::Released(released) = *self && let Some(elapsed) = started.checked_duration_since(released) {
-            if elapsed < Duration::from_secs(15) {
+            if elapsed < Self::RECREATE_WINDOW {
                 *self = Self::Disabled;
                 tracing::info!("DLSS: SR needed again soon after release, keeping it resident for this session");
             } else {
@@ -1765,10 +1767,14 @@ impl SrIdle {
     }
 }
 
-// A resident SR already counts against usage. Keep it across RR runs so
-// aiming down sights can switch back without a synchronous NGX creation.
+// VODKA v0.8.0 #3238 (GPL-3.0-or-later): a resident feature needs less spare
+// memory than a speculative creation, but an unused SR while RR runs is
+// 150-300 MiB that 8 GB and tight 12 GB cards need for the title. Below a
+// 10 GiB budget, or with less than 1 GiB spare, it goes after three seconds of
+// steady RR; a fallback within 15 s keeps it for the session ([`SrBackoff`]),
+// and `LARP_DLSS_KEEP_SR=1` keeps it always.
 fn keep_sr_room(budget: u64, used: u64) -> bool {
-    budget.saturating_sub(used) >= 512 << 20
+    budget >= 10 << 30 && budget.saturating_sub(used) >= 1 << 30
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -1782,6 +1788,18 @@ fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRe
 
 fn prewarm_room(budget: u64, used: u64) -> bool {
     budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+}
+
+// VODKA v0.8.0 #3238: a fresh RR context can briefly have room for a standby
+// just after we released SR. Creating it now would disable auto-release for
+// the whole session without a single SR fallback. Real SR requests bypass this.
+fn should_prewarm_sr(budget: u64, used: u64, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
+    if !prewarm_room(budget, used) {
+        return false;
+    }
+    let state = backoff.lock().unwrap_or_else(|e| e.into_inner());
+    !matches!(*state, SrBackoff::Released(at)
+        if now.saturating_duration_since(at) < SrBackoff::RECREATE_WINDOW)
 }
 
 // Only the feature changes on success. A prior refusal belongs to the
@@ -2173,10 +2191,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // Tequila 0.4.3: DLSS reads clean copies of the colour and the motion
         // vectors; a NaN/Inf texel there spreads through DLSS's history into
-        // the black squares seen below Native and in the sky.
-        let color = sanitize::record(list, state, color, sanitize::Kind::Color, render).unwrap_or(color);
+        // the black squares seen below Native and in the sky. Both are
+        // cleaned in one pass (one flush, one heap bind, one state reset).
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
-        let vectors = sanitize::record(list, state, vectors, sanitize::Kind::Vectors, vector_area).unwrap_or(vectors);
+        let (clean_color, clean_vectors) = sanitize::record_pair(list, state, color, render, vectors, vector_area);
+        let color = clean_color.unwrap_or(color);
+        let vectors = clean_vectors.unwrap_or(vectors);
         let exposure = input(list, exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
@@ -2269,7 +2289,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     } else if keep != Some(false) && made && crate::enabled_by_default("LARP_RR_PREWARM_SR") {
                         let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
-                            && crate::cardmem::fresh_figures().is_some_and(|m| prewarm_room(m.budget, m.used))
+                            && crate::cardmem::fresh_figures().is_some_and(|m| {
+                                should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF)
+                            })
                         {
                             let standby = {
                                 let _held = lock();
@@ -2811,10 +2833,7 @@ mod tests {
         let start = Instant::now();
         let rr = |dispatch, ms| {
             release_idle(&slot, |idle| {
-                // Under pressure with only 256 MiB left in a 7 GiB Windows budget.
-                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || {
-                    keep_sr_room(7 << 30, (7 << 30) - (256 << 20))
-                })
+                idle.after_rr(dispatch, None, start + Duration::from_millis(ms), &backoff, || keep_sr_room(7 << 30, 5 << 30))
             })
         };
         assert!(!rr(1, 0));
@@ -2832,19 +2851,15 @@ mod tests {
     }
 
     #[test]
-    fn standby_sr_survives_long_rr_runs_on_small_budgets() {
+    fn unused_sr_goes_on_small_budgets_even_with_room() {
+        // #3238: an 8 GB card's ~7 GiB budget never keeps an idle SR, even with
+        // 2 GiB spare; a 10 GiB+ budget keeps it while 1 GiB is spare.
         use super::keep_sr_room;
-        let mut idle = SrIdle::default();
-        let backoff = Mutex::new(SrBackoff::Armed);
-        let start = Instant::now();
-        let budget = 7 << 30;
-        for dispatch in 1..=12 {
-            let now = start + Duration::from_secs(dispatch - 1);
-            let used = if dispatch <= 4 { 5 << 30 } else { budget - (512 << 20) };
-            assert!(!idle.after_rr(dispatch, None, now, &backoff, || keep_sr_room(budget, used)));
-        }
-        assert!(matches!(*backoff.lock().unwrap(), SrBackoff::Armed));
-        assert!(!keep_sr_room(budget, budget - (512 << 20) + 1));
+        let gb = 1u64 << 30;
+        assert!(!keep_sr_room(7 * gb, 5 * gb));
+        assert!(!keep_sr_room(10 * gb - 1, 0));
+        assert!(keep_sr_room(10 * gb, 9 * gb));
+        assert!(!keep_sr_room(10 * gb, 9 * gb + 1));
     }
 
     #[test]
@@ -2855,7 +2870,7 @@ mod tests {
         assert!(keep_sr_room(budget, used));
         assert!(!prewarm_room(budget, used));
         assert!(keep_sr_room(10 * gb, 9 * gb));
-        assert!(keep_sr_room(10 * gb - 1, 0));
+        assert!(!keep_sr_room(10 * gb - 1, 0));
         assert!(!keep_sr_room(budget, budget + 1));
         let mut idle = SrIdle::default();
         let backoff = Mutex::new(SrBackoff::Armed);
@@ -2870,7 +2885,7 @@ mod tests {
         }
         assert_eq!(queries, 1);
         assert!(idle.after_rr(62, None, start + Duration::from_millis(6100), &backoff, || {
-            keep_sr_room(budget, budget - gb / 2 + 1)
+            keep_sr_room(budget, budget - gb + 1)
         }));
     }
 
@@ -2891,6 +2906,56 @@ mod tests {
                 backoff.get_mut().unwrap().created(released + Duration::from_secs(60));
                 assert!(!run(released + Duration::from_secs(120), &backoff));
             }
+        }
+    }
+
+    #[test]
+    fn sr_standby_after_rr_reset_does_not_disarm_idle_release() {
+        let start = Instant::now();
+        let gb = 1u64 << 30;
+        let mut backoff = Mutex::new(SrBackoff::Armed);
+        let mut idle = SrIdle::default();
+        // 12 GiB card, 11 GiB budget. RR stays active and room runs low.
+        for n in 1..=4 {
+            let now = start + Duration::from_secs(n - 1);
+            let released = idle.after_rr(n, None, now, &backoff, || super::keep_sr_room(11 * gb, 10 * gb + 1));
+            assert_eq!(released, n == 4);
+        }
+        let released = start + Duration::from_secs(3);
+        // Replacing the RR context briefly restores 2 GiB of headroom.
+        // No frame has actually needed SR since the release.
+        let reset = released + Duration::from_secs(1);
+        if super::should_prewarm_sr(11 * gb, 9 * gb, reset, &backoff) {
+            backoff.get_mut().unwrap().created(reset);
+        }
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Released(_)));
+    }
+
+    #[test]
+    fn sr_standby_resumes_at_the_recreation_boundary_and_keeps_budget_checks() {
+        let start = Instant::now();
+        let gb = 1u64 << 30;
+        let allowed = |state, ms, used| {
+            super::should_prewarm_sr(11 * gb, used, start + Duration::from_millis(ms), &Mutex::new(state))
+        };
+        assert!(allowed(SrBackoff::Armed, 0, 9 * gb));
+        assert!(allowed(SrBackoff::Disabled, 0, 9 * gb));
+        assert!(!allowed(SrBackoff::Released(start), 14_999, 9 * gb));
+        assert!(allowed(SrBackoff::Released(start), 15_000, 9 * gb));
+        assert!(!allowed(SrBackoff::Released(start), 15_000, 9 * gb + 1));
+    }
+
+    #[test]
+    fn real_sr_fallback_still_disarms_auto_release_and_respects_explicit_keep() {
+        let released = Instant::now();
+        let mut backoff = Mutex::new(SrBackoff::Released(released));
+        let now = released + Duration::from_millis(14_999);
+        assert!(!super::should_prewarm_sr(11 << 30, 9 << 30, now, &backoff));
+        // A successful real SR request still reports creation directly.
+        backoff.get_mut().unwrap().created(now);
+        assert!(matches!(backoff.get_mut().unwrap(), SrBackoff::Disabled));
+        for keep in [true, false] {
+            assert_eq!(SrIdle::default().after_rr(1, Some(keep), now, &backoff, || unreachable!()), !keep);
         }
     }
 

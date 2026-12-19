@@ -424,6 +424,16 @@ pub(crate) fn mfg_unlocker_resident() -> bool {
     MFG_UNLOCKER_LOADED.load(Relaxed)
 }
 
+/// The DLSS INT8 proxy DLL was loaded with its frame-generation hook enabled.
+static DLSS_INT8_FG_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Adapted from VODKA v0.8.0 (GPL-3.0-or-later).
+/// Whether a non-native DLSS-G unlocker (MFG Unlocker or DLSS INT8 FG proxy)
+/// is resident in this process. Native RTX 40/50 DLSS-G returns false.
+pub(crate) fn dlss_fg_unlocker_active() -> bool {
+    mfg_unlocker_resident() || DLSS_INT8_FG_LOADED.load(Relaxed)
+}
+
 fn unlocker_multiplier(resident: bool, most: Option<&str>) -> bool {
     resident && most.map(str::trim) != Some("1")
 }
@@ -527,7 +537,11 @@ pub(crate) fn load_dlss_int8() {
             let error = std::io::Error::last_os_error();
             tracing::warn!(path = %dll.display(), %error, "DLSS INT8: could not load the DLL");
         } else {
-            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = dlss_int8_fg(), "DLSS INT8: DLL loaded");
+            let fg = dlss_int8_fg();
+            if fg {
+                DLSS_INT8_FG_LOADED.store(true, Relaxed);
+            }
+            tracing::info!(path = %dll.display(), sr_mode, rr_mode, frame_generation = fg, "DLSS INT8: DLL loaded");
         }
     });
 }
@@ -971,10 +985,34 @@ pub(crate) fn reflex_mode(mode: u32) -> bool {
     reflex_mode_with_limit(mode, override_interval_us(fps.as_deref()))
 }
 
+fn parse_markers_opt(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    })
+}
+
+/// VODKA v0.8.0 #4108 (GPL-3.0-or-later): match NVIDIA Streamline's
+/// `sl_reflex.h` default. Letting the driver optimize from the title's markers
+/// is opt-in (`LARP_SL_REFLEX_MARKERS_OPT=1`), and never with DLSS FG.
+fn markers_to_optimize() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_markers_opt(std::env::var("LARP_SL_REFLEX_MARKERS_OPT").ok().as_deref());
+        tracing::info!(
+            on,
+            unlocker = dlss_fg_unlocker_active(),
+            "Reflex: driver optimization from the title's markers (LARP_SL_REFLEX_MARKERS_OPT)"
+        );
+        on
+    })
+}
+
 /// `fg`: DLSS frame generation is on. The driver then neither optimizes from
 /// the title's markers, which follow its 60 Hz simulation and held the
 /// generated output with it, nor gets a limit (`crate::reflex`).
-fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>, fg: bool) -> ReflexOptions {
+/// `markers_opt`: [`markers_to_optimize`].
+fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>, fg: bool, markers_opt: bool) -> ReflexOptions {
     let disabled = switch.is_some_and(|v| {
         ["0", "off", "false", "no"].iter().any(|k| v.trim().eq_ignore_ascii_case(k))
     });
@@ -982,7 +1020,7 @@ fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>, fg: bool) -
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
         frame_limit_us: if mode == 0 || disabled { 0 } else { interval_us },
-        use_markers_to_optimize: !fg,
+        use_markers_to_optimize: markers_opt && !fg,
         virtual_key: 0,
         id_thread: 0,
     }
@@ -995,7 +1033,7 @@ fn reflex_options(mode: u32, interval_us: u32, switch: Option<&str>, fg: bool) -
 pub(crate) fn reflex_mode_with_limit(mode: u32, interval_us: u32) -> bool {
     let Some(api) = api() else { return false };
     let switch = std::env::var("LARP_REFLEX_FRAME_LIMIT").ok();
-    let options = reflex_options(mode, interval_us, switch.as_deref(), crate::dlssfg::dlss_wanted());
+    let options = reflex_options(mode, interval_us, switch.as_deref(), crate::dlssfg::dlss_wanted(), markers_to_optimize());
     // SAFETY: options of the SDK's layout, alive for the call.
     let result = unsafe { (api.reflex_set_options)(&options) };
     said("slReflexSetOptions", result);
@@ -1300,20 +1338,32 @@ mod tests {
     }
 
     #[test]
+    fn reflex_marker_optimization_requires_explicit_opt_in() {
+        assert!(!super::parse_markers_opt(None));
+        for value in ["0", "false", "off", "", "unknown"] {
+            assert!(!super::parse_markers_opt(Some(value)), "{value:?}");
+        }
+        for value in ["1", "on", "ON", "true", "TRUE", " 1 "] {
+            assert!(super::parse_markers_opt(Some(value)), "{value:?}");
+        }
+    }
+
+    #[test]
     fn reflex_interval_changes_preserve_mode_and_markers() {
         use super::reflex_options;
         for mode in [1, 2] {
             for us in [16_667, 25_000, 0, 8_333] {
-                let options = reflex_options(mode, us, None, false);
+                let options = reflex_options(mode, us, None, false, true);
                 assert_eq!((options.mode, options.frame_limit_us), (mode, us));
                 assert!(options.use_markers_to_optimize);
-                assert!(!reflex_options(mode, us, None, true).use_markers_to_optimize);
+                assert!(!reflex_options(mode, us, None, true, true).use_markers_to_optimize);
+                assert!(!reflex_options(mode, us, None, false, false).use_markers_to_optimize);
             }
             for switch in ["0", " Off ", "FALSE", "no"] {
-                assert_eq!(reflex_options(mode, 25_000, Some(switch), false).frame_limit_us, 0);
+                assert_eq!(reflex_options(mode, 25_000, Some(switch), false, false).frame_limit_us, 0);
             }
         }
-        assert_eq!(reflex_options(0, 25_000, Some("1"), false).frame_limit_us, 0);
+        assert_eq!(reflex_options(0, 25_000, Some("1"), false, false).frame_limit_us, 0);
     }
 
     #[test]
