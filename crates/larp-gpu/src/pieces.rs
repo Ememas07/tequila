@@ -54,9 +54,9 @@
 //!   to the copy queue ahead of the next host submission, which runs behind
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
-//!   them, at most a second. The table's lock protects the table: upload
-//!   memory is made with no lock held and installed under the lock
-//!   afterwards ([`upload`]). The ready queue has its own lock
+//!   them, at most a second. Upload memory is made with no lock held,
+//!   then installed under a separate cursor lock ([`upload`]).
+//!   The ready queue has its own lock
 //!   ([`PENDING`], VODKA v0.7.7 `d0ac26f`), so a submission's drain never
 //!   waits for the piece table. A queued copy pins its sparse mapping
 //!   through submission completion.
@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
@@ -769,11 +769,15 @@ impl RecordingGrace {
     }
 }
 
-struct Upload {
-    buffer: ID3D12Resource,
+struct Upload<R = ID3D12Resource> {
+    buffer: R,
     data: *mut u8,
     used: u64,
 }
+
+// SAFETY: the mapped D3D12 buffer is free-threaded. Each cut writes
+// only its own range and keeps the mapping alive via its resource.
+unsafe impl Send for Upload {}
 
 #[derive(Default)]
 struct State {
@@ -785,18 +789,16 @@ struct State {
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
     /// system ranges may meet each other's).
-    by_system: HashMap<usize, Vec<u64>>,
+    by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
-    by_object: HashMap<usize, u64>,
+    by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<Rest>,
     grace: RecordingGrace,
-    upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
     own_made: u64,
 }
-// SAFETY: D3D12 objects are free-threaded; the upload mapping is written
-// only by the thread that cut its range.
+// SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -828,20 +830,28 @@ impl State {
         self.pieces.range(..=address).next_back().filter(|(a, p)| address < **a + p.len.max(UNIT))
     }
 
+    fn at_mut(&mut self, address: u64) -> Option<&mut Piece> {
+        let (&start, piece) = self.pieces.range_mut(..=address).next_back()?;
+        (address < start + piece.len.max(UNIT)).then_some(piece)
+    }
+
     /// The live piece at `address` if it is still making `id`.
     fn current(&self, address: u64, id: u64) -> Option<&Piece> {
         self.pieces.get(&address).filter(|p| p.id == id)
     }
 
     /// Live pieces whose system range meets `[a, b)`, by address.
-    fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
-        let mut found = Vec::new();
+    fn meeting(&self, a: usize, b: usize) -> smallvec::SmallVec<[u64; 4]> {
+        let mut found = smallvec::SmallVec::new();
         for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            // A spanning piece is indexed on every page. Emit it only
+            // on the first page shared with this query.
+            found.extend(there.iter().copied().filter(|address| {
+                self.pieces.get(address).is_some_and(|p| p.system.max(a) / REACH == part && p.meets(a, b))
+            }));
         }
         found.sort_unstable();
-        found.dedup();
         found
     }
 
@@ -852,7 +862,7 @@ impl State {
     /// `release` still removes crossing pieces from neighbouring pages.
     fn take_for_release(&mut self, a: usize, b: usize) -> Vec<u64> {
         if !a.is_multiple_of(REACH) || !b.is_multiple_of(REACH) {
-            return self.meeting(a, b);
+            return self.meeting(a, b).into_vec();
         }
         let mut pages = (a / REACH..b / REACH).filter_map(|part| self.by_system.remove(&part));
         let mut found = pages.next().unwrap_or_default();
@@ -1048,93 +1058,55 @@ impl State {
         self.grace.released(crate::frame::current(), crate::slotfree::swap_buffers());
         self.resting.push_back(rest);
     }
+}
 
-    /// `len` bytes of upload memory, cut from the current upload buffer, or
-    /// what must be made first. `made`, memory made for an earlier `Want`
-    /// of the same `len`: a buffer of its own is taken; an upload buffer
-    /// replaces the current one only if that still lacks room. What is not
-    /// used any more (the made buffer, or the one it replaced) is handed
-    /// back, to be let go after the lock.
-    fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
-            return match made {
-                Some(Made::Own(buffer, data)) => Ok(((buffer, 0, data), None)),
-                _ => Err(Want::Own(len)),
-            };
+/// A cut of upload memory: the buffer, the offset in it, where the CPU writes.
+type Cut<R = ID3D12Resource> = (R, u64, *mut u8);
+
+impl<R: Clone> Upload<R> {
+    fn cut(&mut self, len: u64) -> Option<Cut<R>> {
+        let at = self.used;
+        let end = at + len.next_multiple_of(16);
+        if end > UPLOAD {
+            return None;
         }
-        let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
-            match made {
-                Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
-                _ => return Err(Want::Upload),
-            }
-        } else {
-            made
-        };
-        let a = self.upload.as_mut().ok_or(Want::Upload)?;
-        let at = a.used;
-        a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
-        Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+        self.used = end;
+        // SAFETY: the mapping covers UPLOAD bytes and the cut holds the buffer.
+        Some((self.buffer.clone(), at, unsafe { self.data.add(at as usize) }))
     }
 }
 
-/// Upload memory a cut lacks ([`State::cut`]): a buffer of its own of that
-/// many bytes, or a new upload buffer.
-enum Want {
-    Own(u64),
-    Upload,
+/// Reserve disjoint ranges independently of the piece table. Make and
+/// release buffers outside the cursor lock. A racing producer may already
+/// have installed a buffer with room while this one was being made.
+fn cut_upload<R: Clone>(cursor: &Mutex<Option<Upload<R>>>, len: u64, make: impl FnOnce() -> Option<Upload<R>>) -> Option<Cut<R>> {
+    let lock = || cursor.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cut) = lock().as_mut().and_then(|a| a.cut(len)) {
+        return Some(cut);
+    }
+    let made = make()?;
+    let mut current = lock();
+    if let Some(cut) = current.as_mut().and_then(|a| a.cut(len)) {
+        return Some(cut);
+    }
+    let old = current.replace(made);
+    let cut = current.as_mut()?.cut(len);
+    drop(current);
+    drop(old);
+    cut
 }
 
-/// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
-enum Made {
-    Own(ID3D12Resource, *mut u8),
-    Upload(Upload),
-}
-
-/// A cut of upload memory: the buffer, the offset in it, where the CPU
-/// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
-
-/// The upload memory `want` asks for. Called with no lock held: a creation
-/// is a driver call.
-fn make_upload(want: Want) -> Option<Made> {
-    let host = crate::host::host()?;
-    Some(match want {
-        Want::Own(len) => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, len)?;
-            Made::Own(buffer, data)
-        }
-        Want::Upload => {
-            let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
-            crate::host::name(&buffer, || "the pieces' upload memory".into());
-            Made::Upload(Upload { buffer, data, used: 0 })
-        }
-    })
-}
-
-/// `len` bytes of upload memory: the buffer, the offset in it, where the
-/// CPU writes them. `STATE` protects the table only: memory to be made (a
-/// new upload buffer, or a buffer of its own over [`OWN_UPLOAD`]) is made
-/// with the lock let go ([`make_upload`]), so that a submission's [`take`]
-/// is not held up by a creation; then the lock is taken again and the cut
-/// made with the new memory, which replaces the current buffer only if that
-/// still lacks room (another cut may have made one meanwhile; the spare is
-/// let go after the lock).
 fn upload(len: u64) -> Option<Cut> {
-    let want = {
-        let mut g = state();
-        match g.get_or_insert_with(State::default).cut(len, None) {
-            Ok((cut, _)) => return Some(cut),
-            Err(want) => want,
-        }
-    };
-    let made = make_upload(want)?;
-    let mut g = state();
-    let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
-    drop(g);
-    drop(spare);
-    Some(cut)
+    static CURSOR: Mutex<Option<Upload>> = Mutex::new(None);
+    if len > OWN_UPLOAD {
+        let (buffer, data) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Upload, len)?;
+        return Some((buffer, 0, data));
+    }
+    cut_upload(&CURSOR, len, || {
+        let (buffer, data) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
+        crate::host::name(&buffer, || "the pieces' upload memory".into());
+        Some(Upload { buffer, data, used: 0 })
+    })
 }
 
 /// `n` units from the first free run that has them.
@@ -1208,9 +1180,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.release(old);
             add(REMADE, 1);
         }
+        #[cfg(feature = "diagnostics")]
         let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
+        #[cfg(feature = "diagnostics")]
+        if !meeting.is_empty() {
             add(OVER_LIVE, 1);
             let twice: usize = meeting
                 .iter()
@@ -1219,7 +1192,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 .max()
                 .unwrap_or(0);
             add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
             for old in &meeting {
                 if let Some(p) = s.pieces.get(old) {
                     made_over(*old, p, s.next_id, object, vtable, system, len, bind);
@@ -1632,7 +1604,7 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found: smallvec::SmallVec<[(u64, u64, usize, usize, u64); 4]> = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
@@ -1697,6 +1669,25 @@ mod tests {
     }
 
     #[test]
+    fn upload_cursor_rechecks_after_racing_refill_and_preserves_alignment() {
+        let mut bytes = vec![0_u8; UPLOAD as usize];
+        let data = bytes.as_mut_ptr();
+        let cursor = Mutex::new(None);
+        let make = |buffer| Upload { buffer, data, used: 0 };
+        let (buffer, offset, ptr) = cut_upload(&cursor, 17, || {
+            let first = cut_upload(&cursor, 1, || Some(make(1))).unwrap();
+            assert_eq!(first, (1, 0, data));
+            Some(make(2))
+        }).unwrap();
+        assert_eq!((buffer, offset, ptr), (1, 16, data.wrapping_add(16)));
+        assert_eq!(cursor.lock().unwrap().as_ref().unwrap().used, 48);
+        cursor.lock().unwrap().as_mut().unwrap().used = UPLOAD - 16;
+        assert!(cut_upload(&cursor, 17, || None).is_none());
+        assert_eq!(cut_upload(&cursor, 16, || unreachable!()).unwrap().1, UPLOAD - 16);
+        assert_eq!(cut_upload(&cursor, 1, || Some(make(3))).unwrap(), (3, 0, data));
+    }
+
+    #[test]
     fn late_submission_pins_geometry_until_its_own_fence() {
         let mut grace = RecordingGrace::default();
         grace.released(10, 2);
@@ -1740,6 +1731,22 @@ mod tests {
     }
 
     #[test]
+    fn spanning_piece_meets_partial_queries_once_and_mutation_respects_gaps() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, 100, 5 * REACH);
+        let next = 8 * REACH as u64;
+        insert(&mut s, next, 3 * REACH, 0);
+        let found = s.meeting(2 * REACH + 17, 5 * REACH);
+        assert_eq!(found.as_slice(), [UNIT, next]);
+        assert!(!found.spilled());
+        let end = UNIT + 5 * REACH as u64;
+        s.at_mut(end - 1).unwrap().written = true;
+        assert!(s.at(UNIT).unwrap().1.written);
+        assert!(s.at_mut(end).is_none());
+        assert!(!s.at_mut(next).unwrap().written);
+    }
+
+    #[test]
     fn whole_pages_are_taken_once_in_address_order() {
         let mut s = State::default();
         insert(&mut s, 3 * UNIT, REACH - 1, 2);
@@ -1747,9 +1754,9 @@ mod tests {
         insert(&mut s, 2 * UNIT, 2 * REACH, 0);
         insert(&mut s, 4 * UNIT, 3 * REACH, 1);
         let expected = s.meeting(REACH, 3 * REACH);
-        assert_eq!(expected, [UNIT, 2 * UNIT, 3 * UNIT]);
+        assert_eq!(expected.as_slice(), [UNIT, 2 * UNIT, 3 * UNIT]);
         let taken = s.take_for_release(REACH, 3 * REACH);
-        assert_eq!(taken, expected);
+        assert_eq!(taken, expected.as_slice());
         assert!(!s.by_system.contains_key(&1));
         assert!(!s.by_system.contains_key(&2));
         assert_eq!(s.by_system[&0], [3 * UNIT]);
@@ -1790,7 +1797,7 @@ mod tests {
         }
         let expected = s.meeting(0, 3 * REACH);
         assert_eq!(expected.len(), 2048);
-        assert_eq!(s.take_for_release(0, 3 * REACH), expected);
+        assert_eq!(s.take_for_release(0, 3 * REACH), expected.as_slice());
         assert!(s.by_system.is_empty());
         for address in expected {
             s.release(address);
@@ -1813,8 +1820,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
         if let Some(s) = state().as_mut()
-            && let Some(address) = s.at(address).map(|(a, _)| *a)
-            && let Some(p) = s.pieces.get_mut(&address)
+            && let Some(p) = s.at_mut(address)
         {
             p.bound = true;
         }
@@ -1911,11 +1917,10 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 pub(crate) fn gpu_written(address: u64, len: u64) {
     let mut g = state();
     let Some(s) = g.as_mut() else { return };
-    let Some(a) = s.at(address).map(|(a, _)| *a) else {
+    let Some(p) = s.at_mut(address) else {
         add(WRITES_NO_PIECE, 1);
         return;
     };
-    let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
     #[cfg(feature = "diagnostics")]
     {
@@ -2031,6 +2036,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -2067,6 +2073,7 @@ mod at {
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;

@@ -94,12 +94,18 @@ fn allocator_flags() -> u32 {
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
-// retain an empty block and compaction waits for three top blocks of slack.
-// The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
-// below 10 GiB while streaming (#871), even with ample room at startup.
+// retain an empty block. The five pools together can keep 3.25 top
+// blocks empty. Use 32 MiB through 12 GiB even with room at launch
+// (104 MiB of spares instead of 208 before counting fragmented blocks).
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
+
+/// Heap sizing and trimming only. Keep the alias, mip cache and copy
+/// reuse thresholds independent of this policy.
+pub(crate) fn compact_budget(bytes: u64) -> bool {
+    bytes != 0 && bytes <= 12 << 30
+}
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>, adapter: u64) -> u64 {
     if let Some(raw) = override_mb
@@ -109,11 +115,9 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
-            BLOCK_COMPACT
-        }
+        Some(f) if f.budget == 0 || compact_budget(f.budget) || f.target().saturating_sub(f.used) < 4 << 30 => BLOCK_COMPACT,
         Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
-        None if adapter != 0 && adapter < 10 << 30 => BLOCK_COMPACT,
+        None if compact_budget(adapter) => BLOCK_COMPACT,
         _ => BLOCK,
     }
 }
@@ -332,9 +336,10 @@ pub(crate) fn tight_texture_budget(budget: u64) -> bool {
 
 const COMPACT_SLACK_BLOCKS: u64 = 3;
 
-/// Wait for three blocks of slack and a quarter of the pool free. Past
-/// the card target the block count alone decides, and tight cards can
-/// reclaim space with two blocks. (LarpCity PR #5691.)
+/// Wait for three blocks of slack and a quarter of the pool free. On a
+/// constrained budget, cap the fraction at 192 MiB (six compact blocks):
+/// otherwise even 691 MiB in a 3 GiB pool misses the preventive pass.
+/// Past the target, two blocks suffice on those cards. (LarpCity PR #5691.)
 ///
 /// While the card recovers from a spill past its budget
 /// (`crate::cardmem::recovering`, Wave 5L) it counts as past the target
@@ -349,11 +354,13 @@ pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: b
 }
 
 fn compaction_wanted_with(heaps: u64, taken: u64, block: u64, card_over: bool, budget: u64, recovering: bool) -> bool {
-    let tight = tight_texture_budget(budget);
+    let compact = compact_budget(budget);
     let free = heaps.saturating_sub(taken);
     let over = card_over || recovering;
-    let blocks = if (tight && card_over) || recovering { 2 } else { COMPACT_SLACK_BLOCKS };
-    block != 0 && free / blocks >= block && (over || free >= heaps.div_ceil(4))
+    let blocks = if (compact && card_over) || recovering { 2 } else { COMPACT_SLACK_BLOCKS };
+    let quarter = heaps.div_ceil(4);
+    let preventive = if compact { quarter.min(6 * BLOCK_COMPACT) } else { quarter };
+    block != 0 && free / blocks >= block && (over || free >= preventive)
 }
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
@@ -530,12 +537,12 @@ mod tests {
     }
 
     #[test]
-    fn only_tight_cards_over_target_can_compact_with_two_blocks() {
+    fn constrained_cards_over_target_can_compact_with_two_blocks() {
         for b in [BLOCK_COMPACT, BLOCK, BLOCK_STREAMING] {
-            for (budget, tight) in [(8 << 30, true), (10 << 30, true), (16 << 30, false)] {
+            for (budget, tight) in [(8 << 30, true), (10 << 30, true), (12 << 30, true), (16 << 30, false)] {
                 assert!(!compaction_wanted(8 * b, 6 * b, b, false, budget));
                 assert!(compaction_wanted(12 * b, 9 * b, b, false, budget));
-                assert!(!compaction_wanted(12 * b + 1, 9 * b + 1, b, false, budget));
+                assert_eq!(compaction_wanted(12 * b + 1, 9 * b + 1, b, false, budget), tight && 3 * b >= 192 << 20);
                 assert!(compaction_wanted(40 * b, 37 * b, b, true, budget));
                 assert_eq!(compaction_wanted(40 * b, 38 * b, b, true, budget), tight);
                 assert!(!compaction_wanted(40 * b, 38 * b + 1, b, true, budget));
@@ -545,6 +552,18 @@ mod tests {
         assert!(!compaction_wanted(pool, pool - (560 << 20), BLOCK_STREAMING, false, 16 << 30));
         assert!(compaction_wanted(pool, pool - (768 << 20), BLOCK_STREAMING, false, 16 << 30));
         assert!(!compaction_wanted(pool, pool + 1, BLOCK_STREAMING, true, 16 << 30));
+    }
+
+    #[test]
+    fn preventive_compaction_catches_large_fragmented_pools_before_a_spill() {
+        let pool = 4 << 30;
+        for budget in [8 << 30, 12 << 30, (12 << 30) + 1, 0] {
+            let wanted = |slack| compaction_wanted_with(pool, pool - slack, BLOCK_COMPACT, false, budget, false);
+            assert!(!wanted((192 << 20) - 1));
+            for mb in [192, 691, 991] {
+                assert_eq!(wanted(mb << 20), matches!(budget >> 30, 8 | 12) && budget <= 12 << 30);
+            }
+        }
     }
 
     #[test]
@@ -575,14 +594,16 @@ mod tests {
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None, 0), BLOCK);
         assert_eq!(select_block_size(None, None, 8 * GIB), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, None, 10 * GIB), BLOCK);
+        assert_eq!(select_block_size(None, None, 10 * GIB), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, None, 12 * GIB), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, None, 12 * GIB + 1), BLOCK);
         assert_eq!(select_block_size(Some("128"), None, 8 * GIB), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB), 0), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0), 0), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(10 * GIB, 0), 0), BLOCK);
-        assert_eq!(select_block_size(None, card(12 * GIB, 0), 0), BLOCK);
+        assert_eq!(select_block_size(None, card(10 * GIB, 0), 0), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card(12 * GIB, 0), 0), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(12 * GIB + 1, 0), 0), BLOCK_STREAMING);
-        for (budget, expected) in [(11 * GIB, BLOCK), (16 * GIB, BLOCK_STREAMING)] {
+        for (budget, expected) in [(11 * GIB, BLOCK_COMPACT), (16 * GIB, BLOCK_STREAMING)] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
             assert_eq!(select_block_size(None, card(budget, used), 0), expected);
             assert_eq!(select_block_size(None, card(budget, used + 1), 0), BLOCK_COMPACT);
@@ -600,10 +621,11 @@ mod tests {
             used: 1295 << 20,
         };
         let block = select_block_size(None, Some(launch), 0);
-        assert_eq!(block, BLOCK);
+        assert_eq!(block, BLOCK_COMPACT);
         assert!(compaction_wanted(1408 << 20, 1033 << 20, block, true, 9864 << 20));
         assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 9864 << 20));
-        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, launch.budget));
+        assert!(compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, launch.budget));
+        assert!(!compaction_wanted(1408 << 20, 1033 << 20, BLOCK_STREAMING, true, 16 << 30));
     }
 
     #[test]

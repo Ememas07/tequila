@@ -36,9 +36,9 @@
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers (uploads keep a bounded burst reserve): made and let go every frame, they would
 //! otherwise make and release a heap at the boundary. When memory use
-//! reaches the target on a tight-budget card, the sweep can release each
-//! idle card spare. Past the budget, it shortens the wait on any card.
-//! Otherwise large cards shed surplus spares after twelve idle seconds.
+//! reaches the target through 12 GiB, or pressure rises on any card,
+//! the sweep can release each idle card spare. Past the budget it
+//! shortens the wait. Large cards shed surplus spares after twelve idle seconds.
 //! A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -131,13 +131,20 @@ const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeome
 /// heap that still fits [`MOST`] to let a heap empty sooner.
 /// (LarpCity PR #5691.)
 const SMALL_CARD_HEAP: u64 = 32 << 20;
+const MEDIUM_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
 /// (LarpCity PR #5691.)
 fn heap_size_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+    if dedicated != 0 && dedicated < SMALL_CARD {
+        SMALL_CARD_HEAP
+    } else if crate::texheap::compact_budget(dedicated) {
+        MEDIUM_CARD_HEAP
+    } else {
+        HEAP
+    }
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
@@ -182,7 +189,7 @@ fn selected_heap_size_with(
         }
         Kind::Card => card.unwrap_or_else(automatic),
         // Preserve system memory heap sizing and the upload refill window.
-        Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
+        Kind::Upload | Kind::ReadBack | Kind::Shared => if automatic() == SMALL_CARD_HEAP { 64 << 20 } else { HEAP },
     }
 }
 
@@ -225,13 +232,16 @@ struct Heap<H = ID3D12Heap> {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// Number of whole MOST-sized allocations still possible, accounting
+    /// for holes. Keep prefill checks out of the individual free lists.
+    large_slots: u64,
     /// When a DEFAULT or upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
 }
 
 impl<H> Heap<H> {
     fn first_fit(&self, len: u64) -> Option<(u64, u64)> {
-        if self.free_bytes < len {
+        if self.free_bytes < len || (len == MOST && self.large_slots == 0) {
             return None;
         }
         self.free.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
@@ -242,6 +252,7 @@ impl<H> Heap<H> {
         if n > len {
             self.free.insert(at + len, n - len);
         }
+        self.large_slots -= n / MOST - (n - len) / MOST;
         self.free_bytes -= len;
         self.empty_since = None;
     }
@@ -250,13 +261,17 @@ impl<H> Heap<H> {
         self.free_bytes += len;
         // Remove the right neighbour once, then extend the left one in place.
         if let Some(right) = self.free.remove(&(at + len)) {
+            self.large_slots -= right / MOST;
             len += right;
         }
         if let Some((&left, width)) = self.free.range_mut(..at).next_back()
             && left + *width == at
         {
+            self.large_slots -= *width / MOST;
             *width += len;
+            self.large_slots += *width / MOST;
         } else {
+            self.large_slots += len / MOST;
             self.free.insert(at, len);
         }
     }
@@ -421,14 +436,9 @@ fn needs_room(pool: &Pool) -> bool {
     }
     let mut chunks = 0u64;
     for h in pool.heaps.iter().flatten() {
-        if h.free_bytes < MOST {
-            continue;
-        }
-        for &n in h.free.values() {
-            chunks += n / MOST;
-            if chunks >= 2 {
-                return false;
-            }
+        chunks += h.large_slots;
+        if chunks >= 2 {
+            return false;
         }
     }
     true
@@ -507,8 +517,15 @@ fn card_needs_room<H>(growth: Growth, heaps: &[Option<Heap<H>>], heap: u64) -> b
     if growth != Growth::Ready {
         return false;
     }
-    let free: u64 = heaps.iter().flatten().map(|h| h.free_bytes).sum();
-    free < heap || !heaps.iter().flatten().any(|h| h.free_bytes >= MOST && h.free.values().any(|&n| n >= MOST))
+    let (mut free, mut fits) = (0, false);
+    for h in heaps.iter().flatten() {
+        free += h.free_bytes;
+        fits |= h.large_slots != 0;
+        if free >= heap && fits {
+            return false;
+        }
+    }
+    true
 }
 
 /// When a card heap was last asked for ahead ([`CARD_PREFILL_EVERY_MS`]).
@@ -864,13 +881,19 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if free_bytes > 0 {
         free.insert(len, free_bytes);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made = Heap {
+        heap: heap.clone(), size, free, free_bytes, large_slots: free_bytes / MOST,
+        empty_since: (len == 0).then(crate::host::now_ms),
+    };
     let mut pool = pool(kind);
     // Returns or a pressure sweep can race a speculative CreateHeap.
-    if len == 0 && kind == Kind::Upload
-        && (!upload_growth_allowed()
-            || pool.heaps.iter().flatten().filter(|h| h.empty()).count() >= UPLOAD_SPARES.load(Ordering::Relaxed))
-    {
+    if len == 0 && match kind {
+        Kind::Upload => !upload_growth_allowed()
+            || pool.heaps.iter().flatten().filter(|h| h.empty()).count() >= UPLOAD_SPARES.load(Ordering::Relaxed),
+        Kind::Card => crate::cardmem::pressure_level() >= 1 || crate::cardmem::recovering()
+            || !card_needs_room(pool.growth, &pool.heaps, size),
+        _ => false,
+    } {
         drop(pool);
         release(kind, Some(made));
         return None;
@@ -957,10 +980,10 @@ enum CardTrim {
 /// recovers from a spill (`crate::cardmem::recovering`, Wave 5L) even once
 /// back under it, a spare empty for one sweep goes: what the system moved to
 /// the PC's memory needs that room to come back.
-fn card_trim(f: crate::cardmem::Figures, tight: bool, recovering: bool) -> Option<CardTrim> {
+fn card_trim(f: crate::cardmem::Figures, tight: bool, recovering: bool, level: u32) -> Option<CardTrim> {
     if f.over_budget() || (recovering && f.budget != 0) {
         Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS))
-    } else if tight && f.budget != 0 && f.used >= f.target() {
+    } else if f.budget != 0 && (level >= 1 || ((tight || crate::texheap::compact_budget(f.budget)) && f.used >= f.target())) {
         Some(CardTrim::Pressure(SPARE_IDLE_MS))
     } else if !tight && f.budget != 0 {
         Some(CardTrim::Surplus)
@@ -986,8 +1009,7 @@ fn take_spare(kind: Kind, now: u64, idle_ms: u64, keep: usize) -> Option<Heap> {
 fn take_cold_spare<H>(
     heaps: &mut [Option<Heap<H>>], growth: Growth, now: u64, idle_ms: u64, keep: usize,
 ) -> Option<Heap<H>> {
-    let empty = heaps.iter().flatten().filter(|h| h.empty()).count();
-    if empty <= keep {
+    if keep != 0 && heaps.iter().flatten().filter(|h| h.empty()).nth(keep).is_none() {
         return None;
     }
     heaps.iter_mut()
@@ -1001,7 +1023,7 @@ fn take_cold_spare<H>(
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
-    let idle_ms = match card_trim(f, crate::cardmem::tight_budget(), crate::cardmem::recovering()) {
+    let idle_ms = match card_trim(f, crate::cardmem::tight_budget(), crate::cardmem::recovering(), crate::cardmem::pressure_level()) {
         None => return,
         Some(CardTrim::Surplus) => {
             // This sweep runs under the submission lock. Let the reaper
@@ -1066,7 +1088,7 @@ mod tests {
 
         for kind in ALL_KINDS {
             let mut heap = Heap {
-                heap: kind, size: 64, free: BTreeMap::from([(0, 64)]), free_bytes: 64, empty_since: Some(0),
+                heap: kind, size: 64, free: BTreeMap::from([(0, 64)]), free_bytes: 64, large_slots: 0, empty_since: Some(0),
             };
             for len in [16, 32] {
                 let (at, n) = heap.first_fit(len).unwrap();
@@ -1086,7 +1108,31 @@ mod tests {
     fn card_heap(size: u64, pieces: &[(u64, u64)]) -> Option<Heap<()>> {
         let free: BTreeMap<u64, u64> = pieces.iter().copied().collect();
         let free_bytes = free.values().sum();
-        Some(Heap { heap: (), size, free, free_bytes, empty_since: None })
+        let large_slots = free.values().map(|&n| n / MOST).sum();
+        Some(Heap { heap: (), size, free, free_bytes, large_slots, empty_since: None })
+    }
+
+    #[test]
+    fn prefill_capacity_matches_free_runs_after_mixed_returns() {
+        let mut h = card_heap(HEAP, &[(0, HEAP)]).unwrap();
+        let mut live = Vec::new();
+        let check = |h: &Heap<()>| {
+            assert_eq!(h.free_bytes, h.free.values().sum::<u64>());
+            assert_eq!(h.large_slots, h.free.values().map(|&n| n / MOST).sum::<u64>());
+            assert_eq!(h.first_fit(MOST).is_some(), h.large_slots != 0);
+        };
+        for len in [STEP, MOST, MOST - STEP, MOST / 2, STEP, MOST / 2 - STEP, MOST] {
+            let (at, n) = h.first_fit(len).unwrap();
+            h.cut(at, n, len);
+            live.push((at, len));
+            check(&h);
+        }
+        for i in [1, 3, 0, 2, 6, 4, 5] {
+            let (at, len) = live[i];
+            h.give_back(at, len);
+            check(&h);
+        }
+        assert_eq!(h.first_fit(HEAP), Some((0, HEAP)));
     }
 
     #[test]
@@ -1321,12 +1367,25 @@ mod tests {
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = Some(if tight { CardTrim::Pressure(SPARE_IDLE_MS) } else { CardTrim::Surplus });
-            let policy = |used| card_trim(Figures { used, ..f }, tight, false);
+            let policy = |used| card_trim(Figures { used, ..f }, tight, false, 0);
             assert_eq!(policy(f.target() - 1), (!tight).then_some(CardTrim::Surplus));
             assert_eq!(policy(f.target()), normal);
             assert_eq!(policy(budget), normal);
             assert_eq!(policy(budget + 1), Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS)));
-            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight, false), None);
+            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight, false, 0), None);
+        }
+    }
+
+    #[test]
+    fn twelve_gib_or_pressure_trims_the_last_cold_card_spare() {
+        use crate::cardmem::Figures;
+        for budget in [12_u64 << 30, 16 << 30] {
+            let f = Figures { budget, system: budget, used: 0 };
+            let trim = |used, level| card_trim(Figures { used, ..f }, false, false, level);
+            let cold = Some(CardTrim::Pressure(SPARE_IDLE_MS));
+            assert_eq!(trim(0, 0), Some(CardTrim::Surplus));
+            assert_eq!(trim(0, 1), cold);
+            assert_eq!(trim(f.target(), 0), if budget == 12 << 30 { cold } else { Some(CardTrim::Surplus) });
         }
     }
 
@@ -1337,11 +1396,11 @@ mod tests {
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             for used in [0, f.target() - 1, f.target(), budget] {
-                let trim = card_trim(Figures { used, ..f }, tight, true);
+                let trim = card_trim(Figures { used, ..f }, tight, true, 0);
                 assert_eq!(trim, Some(CardTrim::Pressure(OVER_BUDGET_IDLE_MS)), "{used}");
             }
             // No usable budget: nothing to recover toward.
-            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight, true), None);
+            assert_eq!(card_trim(Figures { budget: 0, system: 0, used: 1 }, tight, true, 0), None);
         }
         // The pressure sweep keeps no spare (`keep` 0): the last empty heap
         // goes one sweep after it emptied; a heap with a live piece stays.
@@ -1399,8 +1458,7 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(selected_heap_size(Kind::Card, heap_size, None), heap_size());
-        // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
-        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
+        assert!(matches!(heap_size(), HEAP | MEDIUM_CARD_HEAP | SMALL_CARD_HEAP));
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
@@ -1544,7 +1602,9 @@ mod tests {
     fn small_card_heap_is_32_mib_and_fits_most() {
         assert_eq!(heap_size_for(8 << 30), 32 << 20);
         assert_eq!(heap_size_for(SMALL_CARD - 1), SMALL_CARD_HEAP);
-        assert_eq!(heap_size_for(SMALL_CARD), HEAP);
+        assert_eq!(heap_size_for(SMALL_CARD), MEDIUM_CARD_HEAP);
+        assert_eq!(heap_size_for(12 << 30), MEDIUM_CARD_HEAP);
+        assert_eq!(heap_size_for((12 << 30) + 1), HEAP);
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
