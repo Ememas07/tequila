@@ -319,6 +319,11 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
             hash.update(value.as_bytes());
             hash.update(&[0]);
         }
+        // RDNA#164: `LARP_JOIN_EDGES` defaults on for native AMD (off under Wine) and
+        // changes the emitted CFG, so cached DXIL from the other setting must not be reused.
+        // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+        hash.update(b"LARP_JOIN_EDGES=");
+        hash.update(&[u8::from(larp_shader::emit::join_edges_enabled())]);
     }
 }
 
@@ -366,6 +371,12 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // And whether the ray-tile sorts scan behind a group barrier or through LDS
+        // (`LARP_F1_FAST_SCAN`, larp-more-better v0.7.0, GPL-3.0-or-later): the effective
+        // setting, so a run with the off-switch is never served the other form.
+        // Coordinator hook: also list "LARP_F1_FAST_SCAN" in `larp_shader::SWITCHES` (lib.rs).
+        hash.update(b"LARP_F1_FAST_SCAN=");
+        hash.update(&[u8::from(larp_shader::emit::f1_fast_scan_enabled())]);
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()

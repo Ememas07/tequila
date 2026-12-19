@@ -150,6 +150,9 @@ pub use lower::{
 };
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (RDNA#164).
+pub use lower::{host_on_wine, set_host_wine};
+pub use bitcode::join_edges_enabled;
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
@@ -2495,6 +2498,20 @@ wave4_switch!(
     /// instead of taking a dedicated non-uniform handle (which only AMD's compiler needs).
     nv_uniform_size_view_enabled, with_nv_uniform_size_view, NV_UNIFORM_SIZE_VIEW_OVR,
     "LARP_NV_UNIFORM_SIZE_VIEW", false
+);
+
+// Adapted from larp-more-better v0.7.0 (862f596), GPL-3.0-or-later.
+wave4_switch!(
+    /// `LARP_F1_FAST_SCAN` (default on; `0`/`off` restores the 0.6.3 LDS-scratch scan): in the
+    /// ray-tile sorts and their siblings (`lower::FAST_SCAN_BARRIER_HASHES` only, every other
+    /// program translates as before), a wave reduction behind a loop each lane leaves on its
+    /// own stays the host's wave operation, behind a group barrier in its own block that
+    /// brings every lane of the wave together again (`Lower::scan_meets`), instead of going
+    /// through one LDS dword per thread between two barriers (`Lower::lds_reduction`). Past a
+    /// loop a lane may abort early, it goes through LDS still
+    /// (`Lower::scan_through_lds_past_aborting_loops`). Fixes the black/grey squares under
+    /// native DLSS and around the sun and horizon.
+    f1_fast_scan_enabled, with_f1_fast_scan, F1_FAST_SCAN_OVR, "LARP_F1_FAST_SCAN", true
 );
 
 /// Whether a stage takes part in the ULDC promotions ([`promo_cbv_uldc_enabled`],
