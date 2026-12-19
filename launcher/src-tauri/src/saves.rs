@@ -1,6 +1,6 @@
 //! Read-only discovery and staged replacement on the active save volume.
 //! Wave 8O from tequila-smooth. Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
-//! Coordinator hook: serialize import and restore with launcher operations and require a stopped game.
+//! The command layer serializes access and requires a stopped game for replacements.
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -177,6 +177,7 @@ fn candidates(path: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 pub fn resolve_saves_dir(path: &Path) -> Result<PathBuf> {
+    crate::config::absolute(path)?;
     candidates(path)
         .next()
         .context("Choose a port, data, 7952987A or saves folder containing saves")?
@@ -312,12 +313,17 @@ fn scan(
     .flatten()
     {
         for sibling in children(parent) {
-            if let Some(path) = source_root(live(&sibling.join("data"))) {
-                add(path, kind(&sibling).unwrap_or("Port Folder"), false, false);
+            if let Some(port) = kind(&sibling) {
+                for path in candidates(&sibling) {
+                    add(path, port, false, false);
+                }
+            } else if let Some(path) = source_root(live(&sibling.join("data"))) {
+                add(path, "Port Folder", false, false);
             }
         }
     }
     for path in extra {
+        crate::config::absolute(path)?;
         for candidate in candidates(path) {
             add(candidate, "Custom", false, true);
         }
@@ -595,6 +601,30 @@ mod tests {
             );
             assert!(s.has_existing_target_saves && s.stats.newest_unix > 0);
         }
+    }
+
+    #[test]
+    fn sibling_port_configs_and_browse_return_importable_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ports = tmp.path().join("ports");
+        let exe = ports.join("Tequila");
+        let data = exe.join("data");
+        fixture(&data, b"old");
+        let vodka = ports.join("VODKA");
+        fixture(&vodka.join("profile"), b"vodka");
+        fs::write(vodka.join("launcher-config.json"), r#"{"dataDir":"profile"}"#).unwrap();
+        let lmb = fixture(&ports.join("LMB"), b"lmb");
+        fixture(&ports.join("Tequila-old/data"), b"tequila");
+
+        let found = scan(&data, &exe, &[lmb], []).unwrap();
+        assert_eq!(found.sources.len(), 3);
+        assert_eq!(found.sources[0].port_kind, "LarpCity / LMB");
+        assert_eq!(found.selected, [found.sources[0].saves_dir.clone()]);
+        for src in found.sources {
+            assert_eq!(resolve_saves_dir(&src.saves_dir).unwrap(), src.saves_dir);
+        }
+        assert!(scan(&data, &exe, &[PathBuf::new()], []).is_err());
+        assert!(import_saves_universal(Path::new("saves"), &data).is_err());
     }
 
     #[test]

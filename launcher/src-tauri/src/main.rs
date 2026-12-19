@@ -9,7 +9,6 @@ mod mods;
 mod pcsetup;
 mod process;
 mod runtimes;
-#[allow(dead_code)]
 mod saves;
 mod settings;
 mod support;
@@ -159,7 +158,7 @@ fn start_process(
     let _operation = state
         .operations
         .try_lock()
-        .map_err(|_| "Runtime installation is in progress".to_owned())?;
+        .map_err(|_| "Another launcher operation is in progress".to_owned())?;
     let _settings = state.settings_io.lock().unwrap();
     reply(state.runner.start(app, &state.base, config, kind, changes))
 }
@@ -187,7 +186,7 @@ fn runtime_operation(
     let _operation = state
         .operations
         .try_lock()
-        .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
+        .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
     ensure!(
         !state.runner.busy(),
         "Stop the current LARP operation before installing runtimes"
@@ -251,7 +250,7 @@ async fn install_update(
             let _operation = state
                 .operations
                 .try_lock()
-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+                .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
             ensure!(
                 !state.runner.busy(),
                 "Stop TEQUILA before installing an update"
@@ -301,10 +300,99 @@ fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSou
     pcsetup::find_saves(&data_dir, extra.as_deref())
 }
 
+#[derive(Clone, Copy)]
+enum SaveAccess {
+    Inspect,
+    Replace,
+}
+
+// Take the same lock as start_process *before* checking the runner. Keep it
+// through promotion and rollback. Readers must not see a half-finished swap.
+fn with_saves<T>(state: &Launcher, access: SaveAccess, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _operation = state
+        .operations
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Another launcher operation is in progress"))?;
+    if matches!(access, SaveAccess::Replace) {
+        ensure!(!state.runner.busy(), "Stop TEQUILA before replacing saves");
+    }
+    action()
+}
+
+#[test]
+fn save_replacement_excludes_launch_and_scan_until_rollback_finishes() {
+    let state = Launcher {
+        base: PathBuf::new(),
+        operations: Arc::default(),
+        settings_io: Arc::default(),
+        runner: process::Runner::default(),
+    };
+    let result: Result<()> = with_saves(&state, SaveAccess::Replace, || {
+        assert!(state.operations.try_lock().is_err());
+        for access in [SaveAccess::Inspect, SaveAccess::Replace] {
+            assert!(with_saves(&state, access, || Ok(())).is_err());
+        }
+        anyhow::bail!("simulated rollback")
+    });
+    assert!(result.is_err());
+    with_saves(&state, SaveAccess::Inspect, || Ok(())).unwrap();
+}
+
+async fn save_operation<T: Send + 'static>(
+    state: State<'_, Launcher>,
+    access: SaveAccess,
+    action: impl FnOnce(&Launcher) -> Result<T> + Send + 'static,
+) -> Reply<T> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || reply(with_saves(&state, access, || action(&state))))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
-fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    let _settings = state.settings_io.lock().unwrap();
-    reply(pcsetup::import_saves(&source, &data_dir))
+async fn discover_external_saves(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    larp_exe: Option<PathBuf>,
+    extra: Option<PathBuf>,
+) -> Reply<saves::Scan> {
+    save_operation(state, SaveAccess::Inspect, move |state| {
+        let root = larp_exe.as_deref().and_then(Path::parent).unwrap_or(&state.base);
+        saves::scan_save_sources(&data_dir, root, extra.as_slice())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn import_external_save(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |_| {
+        saves::import_saves_universal(&source, &data_dir)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn list_save_backups(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Vec<saves::Backup>> {
+    save_operation(state, SaveAccess::Inspect, move |_| saves::list_save_backups(&data_dir)).await
+}
+
+#[tauri::command]
+async fn restore_save_backup(state: State<'_, Launcher>, data_dir: PathBuf, name: String) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |_| saves::restore_save_backup(&data_dir, &name)).await
+}
+
+#[tauri::command]
+async fn open_saves_folder(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<()> {
+    save_operation(state, SaveAccess::Inspect, move |_| saves::open_saves_folder(&data_dir)).await
+}
+
+#[tauri::command]
+async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
+    save_operation(state, SaveAccess::Replace, move |state| {
+        let _settings = state.settings_io.lock().unwrap();
+        pcsetup::import_saves(&source, &data_dir)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -317,19 +405,18 @@ fn inspect_vodka_profile(
 }
 
 #[tauri::command]
-fn import_from_vodka(
+async fn import_from_vodka(
     state: State<'_, Launcher>,
     config: Config,
     source_dir: PathBuf,
     options: migrate::VodkaImportOptions,
 ) -> Reply<migrate::VodkaImportReport> {
-    let _settings = state.settings_io.lock().unwrap();
-    reply(migrate::import_from_vodka(
-        &state.base,
-        config,
-        &source_dir,
-        &options,
-    ))
+    let access = if options.saves { SaveAccess::Replace } else { SaveAccess::Inspect };
+    save_operation(state, access, move |state| {
+        let _settings = state.settings_io.lock().unwrap();
+        migrate::import_from_vodka(&state.base, config, &source_dir, &options)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -462,6 +549,11 @@ fn main() {
             pc_fix,
             find_saves,
             import_saves,
+            discover_external_saves,
+            import_external_save,
+            list_save_backups,
+            restore_save_backup,
+            open_saves_folder,
             inspect_vodka_profile,
             import_from_vodka,
             mods::list_mods,

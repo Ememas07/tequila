@@ -22,6 +22,10 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+#[cfg(test)]
+#[path = "panel.rs"]
+mod panel_tests;
+
 /// The panel's size: off, simple (FPS, frame time, 1% low), or full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
@@ -425,7 +429,7 @@ mod sampler {
         legacy_menu_forced, mark_shown, prepare_corner, prepare_corner_tequila,
     };
     use crate::console::Console;
-    use crate::hostmem::{Place, Pool};
+    use crate::hostmem::{self, NoPoolHint, Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, StallFilter, TOGGLES, frame_gen_value, toggles};
 
     /// The panel's width in characters. The graph has a bar for each three
@@ -790,6 +794,89 @@ mod sampler {
         if bytes >= 1 << 30 { format!("{:.1} GB", gb(bytes)) } else { format!("{} MB", bytes >> 20) }
     }
 
+    const NO_POOL_DETAIL: u64 = 512 << 20;
+
+    // Same breakdown as nopool_hint_now, using this refresh's account and
+    // PSO count so we don't acquire the allocator budget lock a second time.
+    fn pool_hint(account: &hostmem::Account, used: u64, budget: u64, pipelines: u64) -> Option<NoPoolHint> {
+        (used.saturating_sub(account.total(Place::Card)) >= NO_POOL_DETAIL)
+            .then(|| hostmem::nopool_hint(account, used, budget, pipelines))
+    }
+
+    fn top_contributor(hint: &NoPoolHint) -> String {
+        let tags = &hint.breakdown;
+        let (name, bytes) = hostmem::NO_POOL_KINDS
+            .iter()
+            .map(|&k| (k.name(), tags.bytes[k as usize], tags.counts[k as usize]))
+            .filter(|&(_, bytes, _)| bytes > 0)
+            .max_by_key(|&(_, bytes, count)| (bytes, count))
+            .map(|(name, bytes, _)| (name, bytes))
+            .unwrap_or(("unattributed", hint.unattributed_bytes.max(0) as u64));
+        if bytes < 1 << 20 {
+            format!("{name} <1MB")
+        } else if bytes < 1 << 30 {
+            format!("{name} {}MB", bytes >> 20)
+        } else {
+            format!("{name} {:.1}GB", gb(bytes))
+        }
+    }
+
+    fn counter(n: u64) -> String {
+        if n > 99_999 { "99999+".into() } else { n.to_string() }
+    }
+
+    // Keep the existing advisor and its advice. Reclaim totals are historical,
+    // so they never contribute to the live VRAM stack or displace a pool.
+    fn memory_notes(limiter: &mut Option<LimiterInfo>, hint: Option<&NoPoolHint>, counts: [u64; 5]) {
+        use super::super::advisor::Diagnosis;
+        use std::fmt::Write;
+
+        let [cycles, _, bytes, fallbacks, failures] = counts;
+        if hint.is_none() && cycles == 0 {
+            return;
+        }
+        let info = limiter.get_or_insert_with(|| LimiterInfo::from_diagnosis(&Diagnosis::Measuring));
+        if info.headline == "-" {
+            info.headline.clear();
+        } else {
+            info.headline.push_str("  ·  ");
+        }
+        if let Some(hint) = hint {
+            let tip = info.tip.get_or_insert_default();
+            if !tip.is_empty() {
+                tip.push_str("  ·  ");
+            }
+            let _ = write!(tip, "NoPool: {}", top_contributor(hint));
+            // The pipelines tile always shows this count. Give recovery
+            // priority in the headline once it has run.
+            if cycles == 0 {
+                let _ = write!(info.headline, "{} PSOs", hint.pipelines);
+            }
+        }
+        if cycles > 0 {
+            let _ = write!(info.headline, "WDDM {}x {}", counter(cycles), size(bytes));
+            if failures > 0 {
+                let _ = write!(info.headline, ", {} failed", counter(failures));
+            } else if fallbacks > 0 {
+                let _ = write!(info.headline, ", {} fallback", counter(fallbacks));
+            } else {
+                info.headline.push_str(" reclaimed");
+            }
+        }
+    }
+
+    fn reclaim_rows(rows: &mut Vec<Row>, [cycles, objects, bytes, fallbacks, failures]: [u64; 5]) {
+        if cycles == 0 {
+            return;
+        }
+        let pair = |a, b| format!("{} / {}", counter(a), counter(b));
+        rows.push(line("WDDM reclaim", size(bytes), Tone::Value));
+        rows.push(line("cycles / objs", pair(cycles, objects), Tone::Dim));
+        if fallbacks > 0 || failures > 0 {
+            rows.push(line("fallback/fail", pair(fallbacks, failures), Tone::Fixed));
+        }
+    }
+
     /// A pool's colour, harmonized with the VODKA launcher theme palette.
     fn colour(pool: Pool) -> [u8; 3] {
         match pool {
@@ -821,7 +908,7 @@ mod sampler {
     /// row for each of these of [`ROW_LEAST`] or more, its name in its
     /// colour and its size, with a bar of its share of the same scale
     /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
+    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64, pipelines: u64) {
         let free = super::super::free_rgb();
         let other = super::super::other_rgb();
         let unnamed_c = super::super::unnamed_rgb();
@@ -858,6 +945,9 @@ mod sampler {
             let spans = vec![span(0, name, tone), right(size(bytes), Tone::Text)];
             rows.push(Row { band: Band::Plain, spans });
             rows.push(meter(vec![(share(bytes), c)], None, 2));
+        }
+        if let Some(hint) = pool_hint(&a, used, budget, pipelines) {
+            rows.push(line("NoPool", top_contributor(&hint), Tone::Value));
         }
     }
 
@@ -995,15 +1085,17 @@ mod sampler {
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
-                memory(&mut rows, g[0][0], g[0][1]);
+                memory(&mut rows, g[0][0], g[0][1], made + loaded);
                 if g[1][1] >= 1 << 29 {
                     let tone = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
                 }
             }
+            reclaim_rows(&mut rows, crate::residency::reclaim_counts());
             // Reflex 2 Frame Warp metrics (only shown in the expanded panel when enabled).
             if let Some(fw) = crate::framewarp::overlay_stats() {
                 for (label, value, tone) in framewarp_rows(fw) {
@@ -1013,8 +1105,7 @@ mod sampler {
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line("pipelines", format!("{}", made + loaded), Tone::Value));
+            rows.push(line("pipelines (PSOs)", format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
@@ -1123,7 +1214,7 @@ mod sampler {
                 Console::SeriesS => "XSS",
             };
 
-            let limiter = super::super::advisor::latest().map(|d| LimiterInfo::from_diagnosis(&d));
+            let mut limiter = super::super::advisor::latest().map(|d| LimiterInfo::from_diagnosis(&d));
 
             // GPU busy & copy bus MB/frame.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -1167,6 +1258,10 @@ mod sampler {
                 });
 
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            if mode == HudMode::Full {
+                let hint = vram.as_ref().and_then(|v| pool_hint(&account, v.used_bytes, v.budget_bytes, made + loaded));
+                memory_notes(&mut limiter, hint.as_ref(), crate::residency::reclaim_counts());
+            }
             let framewarp = (mode == HudMode::Full)
                 .then(|| crate::framewarp::overlay_stats().map(FrameWarpInfo::from_stats))
                 .flatten();
@@ -1257,6 +1352,93 @@ mod sampler {
     mod tests {
         use super::*;
         use crate::framewarp::{OverlayStats, WarpState};
+
+        #[test]
+        fn full_memory_notes_start_at_512_mib_and_preserve_advice() {
+            use crate::hostmem::NoPoolKind;
+            use crate::overlay::advisor::{Diagnosis, VramFix};
+
+            let account = hostmem::now();
+            let threshold = account.total(Place::Card) + NO_POOL_DETAIL;
+            assert!(pool_hint(&account, threshold - 1, 12 << 30, 42).is_none());
+            let mut hint = pool_hint(&account, threshold, 12 << 30, 42).unwrap();
+            hint.breakdown = Default::default();
+            hint.unattributed_bytes = hint.no_pool_bytes;
+            assert_eq!(top_contributor(&hint), "unattributed 512MB");
+            hint.breakdown.bytes[NoPoolKind::SwapChain as usize] = 96 << 20;
+            hint.breakdown.bytes[NoPoolKind::DescriptorHeaps as usize] = 128 << 20;
+            let d = Diagnosis::VramFull { usage: None, fix: VramFix::RayReconstruction };
+            let mut limiter = Some(LimiterInfo::from_diagnosis(&d));
+            memory_notes(&mut limiter, None, [0; 5]);
+            assert_eq!(limiter, Some(LimiterInfo::from_diagnosis(&d)));
+            memory_notes(&mut limiter, Some(&hint), [0; 5]);
+            let info = limiter.unwrap();
+            assert!(info.headline.contains("42 PSOs") && !info.headline.contains("WDDM"));
+            assert_eq!(info.tip.unwrap(), format!("{}  ·  NoPool: descriptor heaps 128MB", d.tip().unwrap()));
+
+            let mut rows = Vec::new();
+            for kind in hostmem::NO_POOL_KINDS {
+                hint.breakdown.bytes[kind as usize] = 12 << 30;
+                rows.push(line("NoPool", top_contributor(&hint), Tone::Value));
+                hint.breakdown.bytes[kind as usize] = 0;
+            }
+            reclaim_rows(&mut rows, [u64::MAX; 5]);
+            for row in rows {
+                assert!(row.spans[0].text.len() < row.spans[1].column as usize, "{row:?}");
+            }
+        }
+
+        #[test]
+        fn recovery_is_visible_without_a_current_spill_or_pool_hint() {
+            let counts = [3, 47, 768 << 20, 2, 1];
+            let mut rows = Vec::new();
+            reclaim_rows(&mut rows, [0; 5]);
+            assert!(rows.is_empty());
+            reclaim_rows(&mut rows, counts);
+            assert_eq!(rows[0].spans[1].text, "768 MB");
+            assert_eq!(rows[1].spans[1].text, "3 / 47");
+            assert_eq!(rows[2].spans[1].text, "2 / 1");
+            let mut limiter = None;
+            memory_notes(&mut limiter, None, counts);
+            let info = limiter.unwrap();
+            assert_eq!(info.headline, "WDDM 3x 768 MB, 1 failed");
+            assert!(info.tip.is_none());
+        }
+
+        #[test]
+        fn full_memory_notes_fit_the_advisor_banner() {
+            use crate::overlay::{
+                advisor::{Diagnosis, Usage, VramFix},
+                canvas::{Canvas, FontStyle},
+                tequila_perf::HudLayout,
+                theme::glass_theme,
+            };
+            let account = hostmem::now();
+            let mut hint = hostmem::nopool_hint(&account, 12 << 30, 11 << 30, 41234);
+            hint.breakdown = Default::default();
+            hint.breakdown.bytes[hostmem::NoPoolKind::DescriptorHeaps as usize] = 512 << 20;
+            let d = Diagnosis::VramFull {
+                usage: Some(Usage { used: 12 << 30, budget: 11 << 30 }),
+                fix: VramFix::RayReconstruction,
+            };
+            let mut snap = PerfSnapshot {
+                mode: HudMode::Full,
+                limiter: Some(LimiterInfo::from_diagnosis(&d)),
+                ..Default::default()
+            };
+            memory_notes(&mut snap.limiter, Some(&hint), [123, 4567, 16 << 30, 12, 0]);
+            let info = snap.limiter.as_ref().unwrap();
+            for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                let layout = HudLayout::compute(&snap, w, h, 96, h, 100, glass_theme()).unwrap();
+                let s = layout.scale;
+                let badge = Canvas::measure_text(FontStyle::Numeric, 9.0 * s, info.tag).0;
+                let head = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, &info.headline).0;
+                let tip = Canvas::measure_text(FontStyle::Ui, 10.0 * s, info.tip.as_ref().unwrap()).0;
+                assert!(layout.limiter_two_line);
+                assert!(head + badge + 41.0 * s <= layout.limiter_card.w, "headline {head}, badge {badge} at {w}");
+                assert!(tip + 21.0 * s <= layout.limiter_card.w, "tip {tip} at {w}");
+            }
+        }
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
