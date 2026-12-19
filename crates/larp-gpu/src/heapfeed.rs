@@ -330,7 +330,7 @@ fn staged_offset(at: u64, len: u64, room: u64, next: u64, bytes: u64) -> Option<
 }
 
 /// Extending into staging padding bypasses push_queued. Protect the new
-/// tail too, since its destination can be in the next 64 KiB stripe.
+/// tail too, since its destination can be in the next stripe.
 fn extend_staged(
     at: u64,
     len: &mut u64,
@@ -2699,8 +2699,8 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
-// Same granularity as the mapping's COPY and DIRECT marks. These locks
-// order only overlapping CPU memcpys. The marks, epoch and cut continue
+// Same granularity as the mapping's DIRECT marks (its COPY marks are
+// finer, 4 KiB pages). These locks order only overlapping CPU memcpys. The marks, epoch and cut continue
 // to order all writes against GPU reads, independently of these locks.
 const DIRECT_STRIPE: usize = 64 << 10;
 type DirectGuards<'a> = smallvec::SmallVec<[std::sync::MutexGuard<'a, ()>; 4]>;
@@ -3971,7 +3971,8 @@ static RECOVERED: AtomicU64 = AtomicU64::new(0);
 
 // Only refine destinations within the *current* submission, once all
 // earlier readers have retired. Never use these smaller pages to infer
-// which bytes a shader in flight can read. COPY and DIRECT stay at 64 KiB.
+// which bytes a shader in flight can read: DIRECT stays at 64 KiB. (COPY
+// marks the bytes a queued copy writes, so its 4 KiB pages guess nothing.)
 const RECOVERY_PAGE: usize = 4096;
 
 fn destination_pages(at: u64, len: u64) -> std::ops::Range<usize> {
