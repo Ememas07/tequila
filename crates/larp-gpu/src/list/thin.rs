@@ -65,18 +65,19 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
+/// Whether list calls are only written down (opt-in `LARP_DEFER_LISTS=1`, with a
 /// host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
         let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        // Default OFF in Tequila 0.5: a warm-cache A/B on a 5800X3D + RTX 4070
+        // (2026-12-19) went from 29.8 to 11.9 hitches/min (141 thin_wait to 0),
+        // pacing d95 27.1 to 15.7 ms, CPU prep 9.34 to 7.47 ms, peak VRAM -512 MB,
+        // average FPS 25.85 to 26.00 (light scenes lose ~13%). Opt in with
+        // `LARP_DEFER_LISTS=1`/`on`, or `auto`.
+        let enabled = matches!(asked.as_deref(), Some("1" | "on" | "true" | "yes" | "auto"));
         if !enabled {
             return false;
         }
