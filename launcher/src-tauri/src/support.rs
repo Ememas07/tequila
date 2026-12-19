@@ -39,6 +39,10 @@ const KEY_MARKERS: &[&str] = &[
     "crash",
     "device removed",
     "exit code",
+    "mods:",
+    "mod loaded",
+    "mod failed",
+    "mod left to",
 ];
 const REDACTED: &str = "<REDACTED>";
 const SECRET_WORDS: &[&str] = &[

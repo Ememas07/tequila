@@ -259,7 +259,49 @@ pub fn load_mods() {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
         return;
     }
-    load_from(&mod_dirs(), load_library, report);
+    let mut loaded = 0usize;
+    load_from(&mod_dirs(), load_library, |event| {
+        if matches!(event, ModEvent::Loaded(_) | ModEvent::LeftToHost { .. }) {
+            loaded += 1;
+        }
+        report(event);
+    });
+    if loaded > 0 {
+        for key in quiet_job_hooks(|key| std::env::var_os(key).is_some(), std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok().as_deref()) {
+            // SAFETY: Windows guards its environment block; the switches are
+            // read later, when the title's hooks are placed.
+            unsafe { std::env::set_var(key, "0") };
+        }
+    }
+}
+
+/// The job-system hooks (from larp-more-better) that clash with most ASI
+/// mods: with them off, a tester's mods worked again (Tequila 0.4.3).
+const JOB_HOOKS: &[&str] = &[
+    "LARP_JOB_FUTEX",
+    "LARP_TTAS_SPINFIX",
+    "LARP_JOIN_WAKE",
+    "LARP_JOINWAKE_5DF640",
+    "LARP_PHASE_AWARE_SPIN",
+    "LARP_SYSDEP_LINKED_RECHECK",
+];
+
+/// With mods loaded, the [`JOB_HOOKS`] the user did not set are turned off,
+/// unless `LARP_MODS_KEEP_JOB_HOOKS=1`. Returns the switches to set to `0`.
+fn quiet_job_hooks(is_set: impl Fn(&str) -> bool, keep: Option<&str>) -> Vec<&'static str> {
+    if keep.is_some_and(|v| v.trim() == "1") {
+        tracing::info!("mods: job-system hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        return Vec::new();
+    }
+    let off: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(|key| !is_set(key)).collect();
+    if !off.is_empty() {
+        tracing::info!(
+            off = ?off,
+            "mods: job-system hooks off, they clash with ASI mods (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them)"
+        );
+        eprintln!("mods: job-system CPU hooks are off while mods are loaded (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them).");
+    }
+    off
 }
 
 /// Logs one mod event and prints its line.
@@ -300,8 +342,17 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{ModEvent, error_meaning, load_folders, load_from};
+    use super::{JOB_HOOKS, ModEvent, error_meaning, load_folders, load_from, quiet_job_hooks};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn mods_turn_off_the_job_hooks_the_user_did_not_set() {
+        let off = quiet_job_hooks(|key| key == "LARP_JOB_FUTEX", None);
+        assert!(!off.contains(&"LARP_JOB_FUTEX"));
+        assert!(off.contains(&"LARP_TTAS_SPINFIX"));
+        assert_eq!(off.len(), JOB_HOOKS.len() - 1);
+        assert!(quiet_job_hooks(|_| false, Some("1")).is_empty());
+    }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
         let folders = folders.into_iter().map(|f| (Vec::new(), f.into_iter().map(PathBuf::from).collect())).collect();
