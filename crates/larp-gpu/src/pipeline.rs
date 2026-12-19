@@ -1578,6 +1578,17 @@ pub(crate) fn startup_active() -> bool {
 pub(crate) use make::{
     avail_memory_headroom, drawn_preload_floor, recovering_preloads, resample_drawn_preloads,
 };
+
+/// Lets host pipelines no draw has used for minutes go under memory
+/// pressure (`created::cold`, `make::sweep_cold`): their slots emptied,
+/// the host pipelines retired behind every recording and submission that
+/// may name them, made again from their blobs at their next draw. Sweeps at
+/// most once a second whoever calls (the pipelines' own sweeper thread, a
+/// 1 Hz memory tick), a load and a clock read otherwise; never from a draw
+/// thread. How many were let go.
+pub(crate) fn sweep_cold_now() -> usize {
+    make::sweep_cold()
+}
 pub use make::with_render_phase_preloads;
 
 #[test]
