@@ -1024,7 +1024,7 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     for (i, (name, &rect)) in model.tabs.iter().zip(&layout.tab_rects).enumerate() {
         let active = i == model.active_tab;
         let hovered = model.hovered_tab == Some(i) && !active;
-        let style = if active { FontStyle::UiBold } else { FontStyle::UiSemi };
+        let style = FontStyle::UiBold;
         let fg = if active || hovered { p.fg } else { p.fg_muted };
         let (tw, th) = Canvas::measure_text(style, tab_font, name);
         canvas.draw_text(
