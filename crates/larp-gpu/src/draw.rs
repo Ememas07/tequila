@@ -1313,7 +1313,9 @@ fn vertex_span(fresh: bool, slots: u32, todo: u32) -> Option<std::ops::Range<usi
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
-struct HeldResource(#[allow(dead_code)] ID3D12Resource);
+/// A host resource a list's held views show, with the direct slab slice
+/// it pins (`crate::descriptor::host::KeptResource`), until the list ends.
+struct HeldResource(#[allow(dead_code)] crate::descriptor::host::KeptResource);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
 
@@ -1715,7 +1717,7 @@ impl TableSnapshot {
         single_read: bool,
         mut handle: impl FnMut(u32) -> u64,
     ) {
-        use crate::descriptor::{read_records_handles, read_records_table_batch};
+        use crate::descriptor::{read_records_handles, read_records_handles_uninit, read_records_table_batch_uninit};
         use crate::tablefill::INDEX;
         self.single = None;
         self.handles.clear();
@@ -1725,13 +1727,22 @@ impl TableSnapshot {
                 self.capture_halves(halves, handle);
                 return;
             }
-            self.entries.resize(built.entries.len(), [0; 4]);
-            if let Some(table) = full_table {
-                read_records_table_batch(table, &built.entries, INDEX, &mut self.entries);
+            // Every record is written by the batch read: no zero-fill first
+            // (VODKA v0.8.0 `_uninit` reads, GPL-3.0-or-later).
+            let len = built.entries.len();
+            self.entries.clear();
+            self.entries.reserve(len);
+            let out = &mut self.entries.spare_capacity_mut()[..len];
+            // One striped-lock pass over the table's 32-byte records
+            // (`LARP_DESC_BATCH_32`, as larp-more-better v0.7.0 names it).
+            if let Some(table) = full_table.filter(|_| crate::perf_flags::desc_batch_32()) {
+                read_records_table_batch_uninit(table, &built.entries, INDEX, out);
             } else {
                 self.handles.extend(built.entries.iter().map(|&e| handle(e & INDEX)));
-                read_records_handles(&self.handles, &mut self.entries);
+                read_records_handles_uninit(&self.handles, out);
             }
+            // SAFETY: the batch read initialized all `len` records.
+            unsafe { self.entries.set_len(len) };
         } else {
             // A standing list only visits named or selected slots. Keep the
             // walk sparse even when one slot of a large table is owed.
@@ -1802,8 +1813,12 @@ impl TableSnapshot {
     fn capture_halves(&mut self, halves: &[u32], mut handle: impl FnMut(u32) -> u64) {
         self.handles.clear();
         self.handles.extend(halves.iter().map(|&dword| handle(dword / 8)));
-        self.halves.resize(halves.len(), [0; 4]);
-        crate::descriptor::read_records_handles(&self.handles, &mut self.halves);
+        let n = halves.len();
+        self.halves.clear();
+        self.halves.reserve(n);
+        crate::descriptor::read_records_handles_uninit(&self.handles, &mut self.halves.spare_capacity_mut()[..n]);
+        // SAFETY: the batch read initialized all `n` records.
+        unsafe { self.halves.set_len(n) };
     }
 }
 
@@ -9245,6 +9260,8 @@ impl State {
         if exposure_uav_barrier_for(p) {
             crate::barriers::compute_uav(list);
         }
+        // TODO(post-merge): wire bvh::far_gather_barriers() here (sync_wait before and
+        // after the dispatch below, `LARP_GATHER_BARRIERS`); `crate::bvh` lands with o2.
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -10425,7 +10442,7 @@ impl State {
     ) {
         // State owns both the dynamic allocation and its COM reference.
         // A cut forgets the pointer index only, never the earlier list's holds.
-        self.held_raw_bufs.hold(buffer.as_raw() as usize, || self.held.push(HeldResource(buffer.clone())));
+        self.held_raw_bufs.hold(buffer.as_raw() as usize, || self.held.push(HeldResource(buffer.clone().into())));
         host.raw_at_fast(slot, buffer, offset, len, write_shadow, false);
     }
 
@@ -10439,6 +10456,11 @@ impl State {
         key: (usize, usize, u64, u64, bool),
         make: impl FnOnce(&mut Self) -> Option<u32>,
     ) -> Option<(u32, bool)> {
+        // `LARP_CONST_RAW_SRV_CACHE` (default on, larp-more-better v0.7.0's
+        // name for this per-list dedup): off makes a fresh slot every time.
+        if !crate::perf_flags::const_raw_srv_cache() {
+            return Some((make(self)?, true));
+        }
         if let Some(&slot) = self.table_const_raw_srv.get(&key) {
             #[cfg(feature = "diagnostics")]
             TABLE_CONST_RAW_HITS.fetch_add(1, Ordering::Relaxed);
@@ -10954,14 +10976,33 @@ impl State {
             return Some(first);
         }
         let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
-        // The unused tail still belongs to this list. Keep it available for
-        // single descriptors rather than stranding it behind the next bundle.
+        self.hold_bundle_batch(heap_key, first, n, taken);
+        Some(first)
+    }
+
+    /// Records a bundle's grant of `taken` slots from `first` (of which it
+    /// uses `n`) and keeps the better unused tails for later bundles and
+    /// singles. Adapted from VODKA v0.8.0 (#4007), GPL-3.0-or-later.
+    fn hold_bundle_batch(&mut self, heap_key: usize, first: u32, n: u32, taken: u32) {
+        self.dynamic.push((heap_key, first, taken));
+        // An exact allocation (e.g. a 48-view SRV bundle) has no tail to
+        // cache. Replacing either cursor would strand its slots until reset.
+        if taken == n {
+            return;
+        }
+        // The unused tail still belongs to this list. Keep the larger old
+        // tail for singles rather than stranding it behind the next bundle.
         if self.bundle_slots.remaining.len() > self.singles.remaining.len() {
             std::mem::swap(&mut self.singles, &mut self.bundle_slots);
         }
-        self.dynamic.push((heap_key, first, taken));
-        self.bundle_slots = SingleSlots { heap: heap_key, remaining: first + n..first + taken };
-        Some(first)
+        // Under pressure the heap grants less than a full batch: a fresh
+        // tail shorter than the displaced one of the same heap stays unused
+        // (still recorded above until the list retires) rather than strand it.
+        let remaining = first + n..first + taken;
+        if self.bundle_slots.heap == heap_key && self.bundle_slots.remaining.len() > remaining.len() {
+            return;
+        }
+        self.bundle_slots = SingleSlots { heap: heap_key, remaining };
     }
 
     /// Sample after the record read. A prior binding can have moved or
@@ -11285,7 +11326,8 @@ impl State {
                 }
                 self.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), stage::seq());
                 let key = (heap_key, address, size);
-                if let Some(&slot) = self.const_raw_srv.get(&key) {
+                let cache = crate::perf_flags::const_raw_srv_cache();
+                if cache && let Some(&slot) = self.const_raw_srv.get(&key) {
                     inc_promoted_table_srv(9);
                     return Some((slot, 0));
                 }
@@ -11295,7 +11337,9 @@ impl State {
                     let slot = self.single(heap_key, host)?;
                     // const_raw_srv is shared by direct and bundled bindings.
                     self.write_raw_srv(host, slot, &buf, off, u64::from(size), true);
-                    self.const_raw_srv.insert(key, slot);
+                    if cache {
+                        self.const_raw_srv.insert(key, slot);
+                    }
                     inc_promoted_table_srv(3);
                     return Some((slot, 0));
                 }
@@ -13860,6 +13904,8 @@ impl State {
         if kind == DISPATCH && exposure_uav_barrier_for(p) {
             crate::barriers::compute_uav(list);
         }
+        // TODO(post-merge): wire bvh::far_gather_barriers() here (sync_wait around the
+        // indirect dispatch below, `LARP_GATHER_BARRIERS`); `crate::bvh` lands with o2.
         if let Some((param, dword)) = parts {
             unsafe {
                 for part in 0..crate::indirect::SPLIT {
@@ -14865,6 +14911,61 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_bundle_refill_preserves_both_unused_descriptor_ranges() {
+        let mut state = State::default();
+        // One single from a batch of 16, then a 25-view bundle from a batch of 64.
+        state.dynamic.push((7, 2, 16));
+        state.singles = SingleSlots { heap: 7, remaining: 3..18 };
+        state.hold_bundle_batch(7, 18, 25, 64);
+        // Neither tail fits 48. The new allocation has no tail of its own.
+        state.hold_bundle_batch(7, 82, 48, 48);
+        assert_eq!(state.dynamic, [(7, 2, 16), (7, 18, 64), (7, 82, 48)]);
+        assert_eq!(state.singles.remaining.len() + state.bundle_slots.remaining.len(), 54);
+        assert_eq!(state.singles.run(7, 15), Some(3));
+        assert_eq!(state.bundle_slots.run(7, 39), Some(43));
+        assert_eq!(state.singles.take(7), None);
+        assert_eq!(state.bundle_slots.run(7, 1), None);
+    }
+
+    #[test]
+    fn partial_bundle_refill_keeps_the_two_larger_same_heap_ranges() {
+        for (used, next, single, bundle) in [(1, 25, 3, 68), (2, 24, 67, 4)] {
+            let mut state = State::default();
+            state.dynamic.push((7, 2, 16));
+            state.singles = SingleSlots { heap: 7, remaining: 2 + used..18 };
+            state.hold_bundle_batch(7, 18, 25, 64);
+            assert_eq!(state.bundle_slots.run(7, next), Some(43));
+            // Both old tails (15 and 14) are too short for 24. Under pressure
+            // the heap grants 32, so caching the fresh 8 would strand 14.
+            state.hold_bundle_batch(7, 82, 24, 32);
+            assert_eq!(state.dynamic, [(7, 2, 16), (7, 18, 64), (7, 82, 32)]);
+            assert_eq!(state.bundle_slots.run(7, 15), None);
+            assert_eq!(state.bundle_slots.run(7, 14), Some(bundle));
+            assert_eq!(state.singles.run(7, 15), Some(single));
+            assert_eq!(state.bundle_slots.take(7), None);
+            assert_eq!(state.singles.take(7), None);
+        }
+    }
+
+    #[test]
+    fn partial_bundle_refill_compares_only_the_displaced_range_on_this_heap() {
+        // The fresh 8 wins a tie, replaces 7, and replaces a foreign 14.
+        // Keep a local 14 even when the single cursor is on another heap.
+        let cases = [(7, 7, 31, 106), (7, 7, 32, 106), (8, 7, 25, 68), (7, 8, 25, 106)];
+        for (single_heap, bundle_heap, next, start) in cases {
+            let mut state = State::default();
+            state.dynamic.push((single_heap, 2, 16));
+            state.singles = SingleSlots { heap: single_heap, remaining: 3..18 };
+            state.hold_bundle_batch(bundle_heap, 18, 25, 64);
+            assert_eq!(state.bundle_slots.run(bundle_heap, next), Some(43));
+            state.hold_bundle_batch(7, 82, 24, 32);
+            assert_eq!(state.bundle_slots.run(8, 1), None);
+            assert_eq!(state.bundle_slots.run(7, 8), Some(start));
+            assert_eq!(state.singles.run(single_heap, 15), Some(3));
+        }
+    }
 
     #[test]
     fn rr_resolve_reads_compute_srv_and_optional_dimensions_within_heap() {
