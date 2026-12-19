@@ -1059,7 +1059,15 @@ const C_REFUSED: usize = 54;
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
 const C_PREBUILD_ZERO: usize = C_REFUSED + Refusal::ALL.len();
-static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64::new(0) }; C_PREBUILD_ZERO + Refusal::ALL.len()];
+/// Recordings of builds ([`record_jobs`]) holding a top level: the title's
+/// top-level builds a frame are spread over these, each behind its own wait
+/// for the title's prior shading ([`prepare_builds`]).
+const C_TOP_BATCHES: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
+/// Ordering barriers between the builds of one recording ([`BuildBatch`]).
+const C_BUILD_BARRIERS: usize = C_TOP_BATCHES + 1;
+/// Prebuilt compaction copies recorded ahead of top-level builds ([`compact_prebuilt`]).
+const C_PREBUILT_COPIES: usize = C_BUILD_BARRIERS + 1;
+static C: [AtomicU64; C_PREBUILT_COPIES + 1] = [const { AtomicU64::new(0) }; C_PREBUILT_COPIES + 1];
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -5049,9 +5057,39 @@ fn claim_compactions(
     copies
 }
 
+/// The frame and the prebuilt compaction copies it has spent ([`compact_budget`]).
+static COMPACT_FRAME: Mutex<(u64, usize)> = Mutex::new((u64::MAX, 0));
+
+/// Prebuilt compaction copies `most` a frame, not a top-level recording: a
+/// busy route records 25 of them a frame, and each walked at least 1024 names
+/// of the map under its read lock (blocking publishers on other recording
+/// threads) and could add `most` copies of its own ahead of its builds. The
+/// whole budget is reserved here; [`compact_refund`] gives back what the walk
+/// did not find. A copy abandoned for its allocation stays spent (it is
+/// retried the next frame).
+fn compact_budget(state: &mut (u64, usize), frame: u64, most: usize) -> usize {
+    if state.0 != frame {
+        *state = (frame, 0);
+    }
+    let left = most.saturating_sub(state.1);
+    state.1 += left;
+    left
+}
+
+fn compact_refund(state: &mut (u64, usize), frame: u64, unused: usize) {
+    if state.0 == frame {
+        state.1 = state.1.saturating_sub(unused);
+    }
+}
+
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
+    let frame = crate::frame::current();
+    let budget = compact_budget(&mut COMPACT_FRAME.lock().unwrap_or_else(|e| e.into_inner()), frame, compact_most());
+    // (no lock held across the walk: it takes MAP and COPY_ACCESS)
+    let found = candidates(budget);
+    compact_refund(&mut COMPACT_FRAME.lock().unwrap_or_else(|e| e.into_inner()), frame, budget - found.len());
     let mut taken = Vec::new();
-    for (name, build, size, title) in candidates(compact_most()) {
+    for (name, build, size, title) in found {
         // May allocate a new slab. Never hold MAP or COPY_ACCESS here.
         let Some(new) = Lease::take_in(SlabPool::Compact, size, title) else {
             ABANDONED.fetch_add(1, Ordering::Relaxed);
@@ -5071,6 +5109,7 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     if copies.is_empty() {
         return;
     }
+    C[C_PREBUILT_COPIES].fetch_add(copies.len() as u64, Ordering::Relaxed);
     let before = scoped_uav_barriers(copies.iter().flat_map(|c| [&c.old.resource, &c.new.resource]));
     let after = scoped_uav_barriers(copies.iter().map(|c| &c.new.resource));
     crate::host::trail(|| {
@@ -7001,6 +7040,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         return finish_preparation();
     }
     let pure_level = descs.iter().all(|(_, k, _)| jobs[*k].top == jobs[descs[0].1].top);
+    if descs.iter().any(|(_, k, _)| jobs[*k].top) {
+        C[C_TOP_BATCHES].fetch_add(1, Ordering::Relaxed);
+    }
     if scratch_len != 0 && !pure_level && coalesce {
         scratch_len = pack_level_scratch(descs.iter().zip(build_memory.iter_mut()).map(|((_, k, _), m)| (jobs[*k].top, m)));
     }
@@ -7172,6 +7214,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }) {
                 // A TLAS may read any BLAS. Order the entire preceding
                 // segment once, including scratch reused by the next one.
+                C[C_BUILD_BARRIERS].fetch_add(1, Ordering::Relaxed);
                 if coalesce && parallel_rt {
                     order_build_segment(l);
                 } else if coalesce {
@@ -8141,6 +8184,69 @@ mod build_batch_tests {
         assert!(batch.push(true, 0x2000, 0x100, 0xA000, 0x100));
         assert!(!batch.push(true, 0x2100, 0x100, 0xA100, 0x100));
         assert!(batch.push(false, 0x3000, 0x100, 0xB000, 0x100));
+    }
+
+    /// A busy route's 25 top levels a frame on one shared title scratch: the
+    /// plan moves all but the first to the layer's ring, and recording the
+    /// final addresses then orders none of them against another.
+    #[test]
+    fn top_levels_on_one_title_scratch_record_without_ordering_barriers() {
+        const BASE: u64 = 0x10_0000;
+        let mut builds: Vec<(bool, u64, BuildMemory)> = (0..25).map(|i| (true, 0x1000 + 0x400 * i, build(0x300))).collect();
+        let plan = builds.iter_mut().map(|(top, dest, memory)| (*top, *dest, memory));
+        assert_eq!(parallel_scratch(plan, true, true, Some), Some(24 * 0x300));
+        let mut batch = BuildBatch::default();
+        let barriers = builds
+            .iter()
+            .filter(|(top, dest, m)| batch.push(*top, *dest, m.size, m.scratch.address(BASE), m.need))
+            .count();
+        assert_eq!(barriers, 0);
+        // Without parallel top levels every one after the first waits.
+        let mut builds: Vec<(bool, u64, BuildMemory)> = (0..25).map(|i| (true, 0x1000 + 0x400 * i, build(0x300))).collect();
+        let plan = builds.iter_mut().map(|(top, dest, memory)| (*top, *dest, memory));
+        assert_eq!(parallel_scratch(plan, true, false, Some), None);
+        let mut batch = BuildBatch::default();
+        let barriers = builds
+            .iter()
+            .filter(|(top, dest, m)| batch.push(*top, *dest, m.size, m.scratch.address(BASE), m.need))
+            .count();
+        assert_eq!(barriers, 24);
+    }
+
+    /// A mixed recording orders its top levels once behind its bottom levels,
+    /// however many top levels follow.
+    #[test]
+    fn a_mixed_recording_orders_its_top_levels_once() {
+        let mut batch = BuildBatch::default();
+        let blas = (0..3u64).filter(|i| batch.push(false, 0x1000 + 0x100 * i, 0x100, 0x8000 + 0x100 * i, 0x100)).count();
+        let tlas = (0..6u64).filter(|i| batch.push(true, 0x2000 + 0x100 * i, 0x100, 0x9000 + 0x100 * i, 0x100)).count();
+        assert_eq!((blas, tlas), (0, 1));
+    }
+}
+
+#[cfg(test)]
+mod compact_budget_tests {
+    use super::{compact_budget, compact_refund};
+
+    #[test]
+    fn prebuilt_compaction_is_bounded_per_frame_not_per_recording() {
+        let mut state = (u64::MAX, 0);
+        // The first top-level recording of frame 7 reserves the whole budget
+        // and gives back what its walk did not find.
+        assert_eq!(compact_budget(&mut state, 7, 64), 64);
+        compact_refund(&mut state, 7, 64 - 40);
+        // Later recordings of the frame share the rest, then walk nothing.
+        assert_eq!(compact_budget(&mut state, 7, 64), 24);
+        compact_refund(&mut state, 7, 0);
+        assert_eq!(compact_budget(&mut state, 7, 64), 0);
+        compact_refund(&mut state, 7, 0);
+        // A refund for a frame gone by never feeds the next one.
+        assert_eq!(compact_budget(&mut state, 8, 64), 64);
+        compact_refund(&mut state, 7, 64);
+        assert_eq!(compact_budget(&mut state, 8, 64), 0);
+        // A larger budget under memory pressure applies at once.
+        assert_eq!(compact_budget(&mut state, 8, 256), 192);
+        assert_eq!(compact_budget(&mut state, 9, 0), 0);
     }
 }
 
@@ -9822,11 +9928,15 @@ pub(crate) fn completeness(frames: f64) {
     let gaps = refused + c[C_NO_MEMORY] + c[C_NO_LIST] + u64::from(misses);
     let per = |n: u64| n as f64 / frames.max(1.0);
     let line = format!(
-        "ray tracing completeness per frame: builds {:.1}, top-level builds {:.1}; instances naming no host \
+        "ray tracing completeness per frame: builds {:.1}, top-level builds {:.1} (in {:.1} recordings, {:.1} \
+         ordering barriers between builds, {:.1} prebuilt compaction copies); instances naming no host \
          structure {:.2} (nonzero mask {:.2}, already masked {:.2}); builds refused {:.2} ({}); \
          without memory {:.2}, without a list {:.2}; updates without a structure {:.2}",
         per(c[C_BUILDS]),
         per(c[C_TOPS]),
+        per(c[C_TOP_BATCHES]),
+        per(c[C_BUILD_BARRIERS]),
+        per(c[C_PREBUILT_COPIES]),
         per(u64::from(misses)),
         per(u64::from(active)),
         per(u64::from(masked)),
