@@ -85,7 +85,12 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
+    /// Set once the weather fix was checked against the 0.4.4 default.
+    /// Missing in older files: those are checked once by [`review_weather_fix`].
+    #[serde(default)]
+    pub weather_fix_reviewed: bool,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -186,7 +191,8 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
-            weather_fix: false,
+            weather_fix: true,
+            weather_fix_reviewed: true,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -333,6 +339,14 @@ impl Config {
                         eprintln!(
                             "launcher: quad prewarm turned off: profiles before 0.4.1 enabled it from 24 GiB, \
                              it now defaults on only above 32 GiB of RAM; it can be turned back on in Settings"
+                        );
+                    }
+                    dirty = true;
+                }
+                if !config.launch.weather_fix_reviewed {
+                    if review_weather_fix(&mut config.launch) {
+                        eprintln!(
+                            "launcher: dynamic weather fix turned on: profiles before 0.4.4 saved it off by default,                              it is now on by default; it can be turned back off in Settings"
                         );
                     }
                     dirty = true;
@@ -634,6 +648,17 @@ fn review_prewarm(launch: &mut LaunchOptions, ram: u64) -> bool {
     changed
 }
 
+/// One-time check of profiles written before 0.4.4, which saved the weather
+/// fix off by default. The value is indistinguishable from a choice, so it is
+/// set once to the new default; a later choice to turn it off is kept.
+/// Returns whether the value changed.
+fn review_weather_fix(launch: &mut LaunchOptions) -> bool {
+    launch.weather_fix_reviewed = true;
+    let changed = !launch.weather_fix;
+    launch.weather_fix = true;
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,6 +736,40 @@ mod tests {
         assert!(new.prewarm_reviewed);
         let saved = serde_json::to_string(&Config::default()).unwrap();
         assert!(saved.contains("\"prewarmReviewed\":true"));
+    }
+
+    #[test]
+    fn weather_fix_defaults_on_for_new_profiles() {
+        let new = LaunchOptions::default();
+        assert!(new.weather_fix);
+        assert!(new.weather_fix_reviewed);
+        let saved = serde_json::to_string(&Config::default()).unwrap();
+        assert!(saved.contains("\"weatherFix\":true"));
+        assert!(saved.contains("\"weatherFixReviewed\":true"));
+        // A file without the key gets the new default.
+        let cfg: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(cfg.launch.weather_fix);
+    }
+
+    #[test]
+    fn inherited_weather_fix_off_turns_on_once() {
+        // A 0.4.3 profile: weatherFix saved off by default, no review marker.
+        let mut old: Config =
+            serde_json::from_str(r#"{"launch":{"weatherFix":false}}"#).unwrap();
+        assert!(!old.launch.weather_fix_reviewed);
+        assert!(review_weather_fix(&mut old.launch));
+        assert_eq!((old.launch.weather_fix, old.launch.weather_fix_reviewed), (true, true));
+        // An opted-in 0.4.3 profile stays on and is marked reviewed.
+        let mut on: Config =
+            serde_json::from_str(r#"{"launch":{"weatherFix":true}}"#).unwrap();
+        assert!(!review_weather_fix(&mut on.launch));
+        assert!(on.launch.weather_fix && on.launch.weather_fix_reviewed);
+        // A later explicit choice to turn it off survives a save and reload.
+        old.launch.weather_fix = false;
+        let saved = serde_json::to_string(&old).unwrap();
+        let reloaded: Config = serde_json::from_str(&saved).unwrap();
+        assert!(reloaded.launch.weather_fix_reviewed);
+        assert!(!reloaded.launch.weather_fix);
     }
 
     #[test]

@@ -555,9 +555,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
             workers, workers
         );
     }
-    if launch.weather_fix {
-        child.env("LARP_WEATHER_FIX", "1");
-    }
+    // Set both ways: the engine's weather fix is on when the variable is unset,
+    // so turning it off in the launcher must reach the engine as `0`.
+    child.env("LARP_WEATHER_FIX", if launch.weather_fix { "1" } else { "0" });
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
     if !launch.ds_triggers {
@@ -1367,6 +1367,37 @@ mod tests {
             env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
             Some(runtime.as_os_str())
         );
+    }
+
+    #[test]
+    fn play_sets_weather_fix_environment_both_ways() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let weather = |config: &Config| {
+            let child = prepare_command(config, &root, Kind::Play).unwrap();
+            child
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new("LARP_WEATHER_FIX"))
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+
+        assert!(config.launch.weather_fix, "on by default");
+        assert_eq!(weather(&config).as_deref(), Some("1"));
+        config.launch.weather_fix = false;
+        assert_eq!(weather(&config).as_deref(), Some("0"));
     }
 
     #[test]
