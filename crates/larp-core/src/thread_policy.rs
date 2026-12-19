@@ -430,6 +430,138 @@ impl HybridTopology {
     }
 }
 
+// CPU vendor + Intel long-`PAUSE` classification (Wave 13B).
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+
+/// Host x86 CPU vendor string classification from CPUID leaf 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuVendor {
+    Intel,
+    Amd,
+    Other,
+}
+
+impl CpuVendor {
+    #[must_use]
+    pub fn from_cpuid_vendor(bytes: &[u8; 12]) -> Self {
+        match bytes {
+            b"GenuineIntel" => Self::Intel,
+            b"AuthenticAMD" => Self::Amd,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Cached CPU vendor detected once via CPUID leaf 0.
+#[must_use]
+pub fn cpu_vendor() -> CpuVendor {
+    static VENDOR: OnceLock<CpuVendor> = OnceLock::new();
+    *VENDOR.get_or_init(|| {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::__cpuid;
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::__cpuid;
+            let leaf0 = __cpuid(0);
+            let mut bytes = [0u8; 12];
+            bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+            bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+            bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+            CpuVendor::from_cpuid_vendor(&bytes)
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            CpuVendor::Other
+        }
+    })
+}
+
+/// Pure classifier for Intel hybrid / 12th-gen+ CPUs whose P-core `PAUSE`
+/// latency (~140 cycles) is ~2.2x AMD Zen 4/5 (~65 cycles).
+#[must_use]
+pub fn is_intel_hybrid_or_12th_plus(
+    vendor: CpuVendor,
+    is_hybrid: bool,
+    cpuid_leaf1_eax: u32,
+    cpuid_leaf7_edx: u32,
+) -> bool {
+    if vendor != CpuVendor::Intel {
+        return false;
+    }
+    // CPUID.(EAX=07H, ECX=0):EDX[15] marks hybrid Intel parts.
+    if is_hybrid || (cpuid_leaf7_edx & (1 << 15)) != 0 {
+        return true;
+    }
+    let base_family = (cpuid_leaf1_eax >> 8) & 0xF;
+    let ext_family = (cpuid_leaf1_eax >> 20) & 0xFF;
+    let family = if base_family == 0xF {
+        base_family + ext_family
+    } else {
+        base_family
+    };
+    if family > 6 {
+        return true;
+    }
+    if family != 6 {
+        return false;
+    }
+    let base_model = (cpuid_leaf1_eax >> 4) & 0xF;
+    let ext_model = (cpuid_leaf1_eax >> 16) & 0xF;
+    let model = (ext_model << 4) | base_model;
+    // Intel 12th gen+ (Alder Lake 0x97/0x9A/0xBE, Raptor Lake 0xB7/0xBA/0xBF,
+    // Meteor Lake 0xAA/0xAC, Arrow Lake 0xB5/0xC5/0xC6, Lunar Lake 0xBD,
+    // Panther Lake+ >= 0xCC). Explicitly excludes 10th/11th gen (0xA5/0xA7).
+    matches!(
+        model,
+        0x97 | 0x9A | 0xAA | 0xAC | 0xB5 | 0xB7 | 0xBA | 0xBD | 0xBE | 0xBF | 0xC5 | 0xC6
+            | 0xCC..=0xFF
+    )
+}
+
+/// True on `GenuineIntel` hybrid or 12th-gen+ hosts (i9-12900K among them),
+/// for calibrating spin-loop caps to Intel's ~140-cycle `PAUSE`. Detected once.
+#[must_use]
+pub fn is_intel_long_pause_cpu() -> bool {
+    static LONG_PAUSE: OnceLock<bool> = OnceLock::new();
+    *LONG_PAUSE.get_or_init(|| {
+        let vendor = cpu_vendor();
+        if vendor != CpuVendor::Intel {
+            return false;
+        }
+        let is_hybrid = hybrid_topology().is_some_and(|t| t.is_hybrid);
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let (leaf1_eax, leaf7_edx) = {
+            #[cfg(target_arch = "x86")]
+            use core::arch::x86::{__cpuid, __cpuid_count};
+            #[cfg(target_arch = "x86_64")]
+            use core::arch::x86_64::{__cpuid, __cpuid_count};
+            let max_leaf = __cpuid(0).eax;
+            let l1 = if max_leaf >= 1 { __cpuid(1).eax } else { 0 };
+            let l7 = if max_leaf >= 7 {
+                __cpuid_count(7, 0).edx
+            } else {
+                0
+            };
+            (l1, l7)
+        };
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let (leaf1_eax, leaf7_edx) = (0u32, 0u32);
+        is_intel_hybrid_or_12th_plus(vendor, is_hybrid, leaf1_eax, leaf7_edx)
+    })
+}
+
+/// Scales a spin budget tuned for AMD's ~65-cycle `PAUSE` to roughly the
+/// same wall time on Intel long-`PAUSE` hosts (halve nonzero budgets, retaining at least one probe).
+#[must_use]
+pub fn pause_calibrated_spins(amd_spins: u32) -> u32 {
+    if amd_spins != 0 && is_intel_long_pause_cpu() {
+        (amd_spins / 2).max(1)
+    } else {
+        amd_spins
+    }
+}
+
 /// Scheduling role for a thread governed by `LARP_SMT_POLICY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadRole {
@@ -1313,6 +1445,39 @@ fn raw_plan() -> Option<&'static SmtPlan> {
     {
         None
     }
+}
+
+/// Soft-selects the group-0 processors of `mask` for `thread` with
+/// `SetThreadSelectedCpuSets`, keeping parked processors of the mask eligible
+/// so Windows may unpark them. Never a hard affinity. Used by
+/// `LARP_CORES=no-lpe` (Wave 13B; after larp-more-better v0.7.0,
+/// GPL-3.0-or-later).
+#[cfg(windows)]
+pub fn apply_soft_cpuset_mask_to_thread(
+    thread: *mut std::ffi::c_void,
+    name: &str,
+    mask: u64,
+) -> PlacementOutcome {
+    if mask == 0 {
+        return PlacementOutcome::Unsupported;
+    }
+    let canon = match canonical_policy() {
+        CanonicalLookup::Ready(c) => c,
+        CanonicalLookup::Unsupported => return PlacementOutcome::Unsupported,
+        CanonicalLookup::TransientError => return PlacementOutcome::ApiError,
+    };
+    let lps: Vec<u8> = (0..64u8).filter(|lp| mask >> lp & 1 == 1).collect();
+    select_cpu_sets(canon.primary_group, thread, &lps, name, None, true).0
+}
+
+/// Non-Windows hosts have no CPU sets.
+#[cfg(not(windows))]
+pub fn apply_soft_cpuset_mask_to_thread(
+    _thread: *mut std::ffi::c_void,
+    _name: &str,
+    _mask: u64,
+) -> PlacementOutcome {
+    PlacementOutcome::Unsupported
 }
 
 /// Return the canonical discovered [`HybridTopology`] when available on Windows.
@@ -2773,5 +2938,42 @@ mod tests {
         );
         drop(policy);
         assert_eq!(unsafe { GetThreadPriority(thread) }, 0);
+    }
+
+    // Adapted from larp-more-better v0.7.0 (862f596), GPL-3.0-or-later.
+    #[test]
+    fn cpu_vendor_and_intel_long_pause_classification() {
+        assert_eq!(CpuVendor::from_cpuid_vendor(b"GenuineIntel"), CpuVendor::Intel);
+        assert_eq!(CpuVendor::from_cpuid_vendor(b"AuthenticAMD"), CpuVendor::Amd);
+        assert_eq!(CpuVendor::from_cpuid_vendor(b"OtherVendor!"), CpuVendor::Other);
+
+        // Intel Family 6 extended model encoded into CPUID leaf 1 EAX.
+        let fam6 =
+            |model: u32| -> u32 { (6u32 << 8) | ((model & 0xF) << 4) | (((model >> 4) & 0xF) << 16) };
+        // AMD Zen 5 must never be classified as Intel long-PAUSE.
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Amd, false, 0x00B4_0F40, 0));
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Amd, true, 0x00B4_0F40, 1 << 15));
+        // Intel 10th/11th gen non-hybrid (Comet Lake 0xA5, Rocket Lake 0xA7).
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(0xA5), 0));
+        assert!(!is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(0xA7), 0));
+        // Intel 12th+ gen & hybrids (Alder/Raptor/Meteor/Arrow/Lunar Lake).
+        for model in [0x97, 0x9A, 0xB7, 0xBA, 0xBF, 0xAA, 0xC5, 0xC6, 0xBD] {
+            assert!(
+                is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(model), 0),
+                "model {model:#x}"
+            );
+        }
+        assert!(is_intel_hybrid_or_12th_plus(CpuVendor::Intel, true, fam6(0xA7), 0));
+        assert!(is_intel_hybrid_or_12th_plus(CpuVendor::Intel, false, fam6(0xA7), 1 << 15));
+
+        assert_eq!(pause_calibrated_spins(0), 0);
+        // The host answer is self-consistent with the vendor gate.
+        if cpu_vendor() != CpuVendor::Intel {
+            assert!(!is_intel_long_pause_cpu());
+            assert_eq!(pause_calibrated_spins(1024), 1024);
+        } else if is_intel_long_pause_cpu() {
+            assert_eq!(pause_calibrated_spins(1024), 512);
+            assert_eq!(pause_calibrated_spins(1), 1);
+        }
     }
 }

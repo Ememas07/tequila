@@ -23,6 +23,10 @@
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
+// `insertq` sites patched into calls to SSE2 thunks (Wave 13B).
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+mod insertq_thunk;
+
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -490,7 +494,7 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// Serializes `clwb` and `insertq` patches, including protection changes on shared pages.
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -516,6 +520,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         // which Windows said is readable.
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
+    }
+    // A different thread may have installed the call while we copied the
+    // instruction window. Check the live opcode before trusting the decode.
+    // SAFETY: the processor fetched the byte at RIP on this page.
+    if unsafe { std::ptr::read_volatile(rip as *const u8) } == 0xE8 && insertq_thunk::resumes(rip) {
+        return -1;
     }
     let Some(op) = decoded.op else { return 0 };
     // SAFETY: forwarded from the caller.
@@ -626,6 +636,12 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: `ctx.Rip` is the instruction the processor ran,
+                // `next` the address after it. A failed patch leaves the
+                // site emulated, as below.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };
@@ -1132,6 +1148,9 @@ pub(crate) unsafe fn patch_clzero_loops(
     base: usize,
     info: &larp_pe::ImageInfo,
 ) -> anyhow::Result<usize> {
+    // Reads `LARP_PATCH_INSERTQ` (default on) before any title code runs,
+    // so the exception path never touches the environment.
+    insertq_thunk::configure();
     if host_has_clzero() {
         return Ok(0);
     }
