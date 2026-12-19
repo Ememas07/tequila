@@ -57,6 +57,15 @@
     // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets.
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace and
+    // CS_GenerateShadowMasks_SampleHairScreenSpace: the same 8 x 8 tile reductions and
+    // first-lane atomic epilogue as CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b).
+    // 0x2889 took lane pairs before (larp-more-better #67/#88, list below): two console lanes
+    // a host thread doubled the live registers (18,634 insts, peak 317) and spilled on NVIDIA;
+    // WaveWide drops it to 10,268 insts, peak 184, with the idle-LDS guard (`idle_lds_reads.rs`).
+    // Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer, 0a8b11c), GPL-3.0-or-later.
+    (0x888a_f37a_584a_cf98, Rule::WaveWide),
+    (0x2889_c213_28c6_9e58, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
@@ -308,11 +317,18 @@
     (0xedb8_e662_37fc_38e6, Rule::WaveWide), // CS_RayPrePass_Alpha_SSR
     (0x0494_59e0_c78e_0d50, Rule::WaveWide), // CS_RayPrePass_Water
     (0x1127_6d0c_8bbe_180a, Rule::WaveWide), // CS_RayPrePass_Water_SSR
+    // CS_ResolveVolumetrics and CS_MaterialTilesInitial: 64-lane tile-wide reductions and
+    // classification that split across host half-waves without WaveWide. 0xbad0 took lane
+    // pairs before (4,898 insts, peak 103; WaveWide drops it to 2,069 insts, peak 53); its
+    // idle LDS reads keep their guard (`idle_lds_reads.rs`, #3531 / #2410). Adapted from NEAT
+    // v0.2.0 (0a8b11c), GPL-3.0-or-later.
+    (0x89ed_0b98_1f99_573c, Rule::WaveWide), // CS_ResolveVolumetrics
+    (0xbad0_1f53_f532_48e5, Rule::WaveWide), // CS_MaterialTilesInitial
     // larp-more-better (GPL-3.0-or-later), #67 and #88. Preserve whole-wave
     // allocation, visibility and rank calculations on 32-lane hosts.
+    // (0x2889_c213_28c6_9e58 and 0xbad0_1f53_f532_48e5 moved to Rule::WaveWide above.)
     (0x0c02_8454_b585_43f0, Rule::LanePairs),
     (0x2809_db6c_31de_483d, Rule::LanePairs),
-    (0x2889_c213_28c6_9e58, Rule::LanePairs),
     (0x369c_be90_6ea7_2764, Rule::LanePairs),
     (0x5567_9a05_4764_9d0b, Rule::LanePairs),
     (0x5dc3_b259_8662_2949, Rule::LanePairs),
@@ -320,7 +336,6 @@
     (0x9d1d_228b_02e5_6a96, Rule::LanePairs),
     (0xa64f_464c_720e_baed, Rule::LanePairs),
     (0xa929_1095_52ce_1e84, Rule::LanePairs),
-    (0xbad0_1f53_f532_48e5, Rule::LanePairs),
     // CSVegetationPtFxOBBGpuSpawn
     (0xe75a_b410_050a_e3e0, Rule::LanePairs),
     (0xfd46_5200_3220_8bed, Rule::LanePairs),

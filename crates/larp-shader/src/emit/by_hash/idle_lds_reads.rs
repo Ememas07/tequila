@@ -23,6 +23,9 @@
     0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
     0xbc76c37f9fa3672b, // CS_GenerateShadowMasks
     0x12b0005a30bc18a9, // CS_GenerateShadowMasks_Raytraced
+    // SampleHairScreenSpace siblings (WaveWide in whole.rs; NEAT v0.2.0 0a8b11c, GPL-3.0-or-later).
+    0x888af37a584acf98, // CS_GenerateShadowMasksHairOnly_SampleHairScreenSpace
+    0x2889c21328c69e58, // CS_GenerateShadowMasks_SampleHairScreenSpace
     0x2cc4c197ee29e291, // CS_Tiling_Generate_Opaque
     // - CS_TraceShadowRays_ScreenSpaceOnlyFullRes (whole.rs, WaveWide): the read of LDS[0] at
     //   0x6324, whose address v1 is set to 0 at 0x631c under the EXEC of 0x6318 only.

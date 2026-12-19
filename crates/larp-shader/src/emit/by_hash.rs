@@ -87,6 +87,29 @@ const SUN_TILE_PACK: &[Code] = &[
         words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
         every_host: true,
     },
+    // 6298cb5bfeb38e94 (CS_DepthProcessing, the non-HBO sibling of 2f03a2df10503cef): the
+    // same material-flag packing bug. `s10` is already masked with 15 or set to 2; `s16` can
+    // carry bit 5. Mask `s16` into `s11` at 0x0c6c (`s_lshl_b32 s11, s16, 4`) and combine with
+    // `s_lshl4_add_u32 s44, s11, s10` at 0x0ca4 (`s_or_b32 s44, s10, s11`). Both SCC results
+    // are dead before `s_lshl_b32 s2, s42, 16` at 0x0cd4; `s11` is overwritten by
+    // `s_load_dwordx8 s[8:15]` at 0x0ca8. Adapted from NEAT v0.2.0
+    // (clemthohere/NEAT-Xbox-compatibility-layer, 326e4a7), GPL-3.0-or-later.
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0x0c6c,
+        to: 0x0c70,
+        words: &[0x870B_8F10], // s_and_b32 s11, s16, 15
+        every_host: true,
+    },
+    Code {
+        len: 5376,
+        fnv: 0xef59_5edc_73bc_edba,
+        from: 0x0ca4,
+        to: 0x0ca8,
+        words: &[0x98AC_0A0B], // s_lshl4_add_u32 s44, s11, s10
+        every_host: true,
+    },
 ];
 
 // Only the matching program's feed_code digest depends on this experiment.
@@ -2006,33 +2029,86 @@ mod sun_tile_pack_words {
 
     #[test]
     fn packed_tile_writes_are_single_word_scalar_edits() {
-        let mut bytes = Vec::new();
-        for (patch, offset) in SUN_TILE_PACK.iter().zip([0x1330, 0x1354]) {
-            assert_eq!((patch.len, patch.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
-            assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
-            bytes.extend(patch.words[0].to_le_bytes());
+        // DepthProcessingHBO (2f03a2df10503cef) and DepthProcessing (6298cb5bfeb38e94).
+        let expected = [
+            (7424usize, 0x7c6d_ae8c_1b0c_607bu64, [0x1330usize, 0x1354]),
+            (5376, 0xef59_5edc_73bc_edba, [0x0c6c, 0x0ca4]),
+        ];
+        assert_eq!(SUN_TILE_PACK.len(), expected.len() * 2);
+        for (pair, (len, fnv, offsets)) in SUN_TILE_PACK.chunks_exact(2).zip(expected) {
+            let mut bytes = Vec::new();
+            for (patch, offset) in pair.iter().zip(offsets) {
+                assert_eq!((patch.len, patch.fnv), (len, fnv));
+                assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
+                bytes.extend(patch.words[0].to_le_bytes());
+            }
+            bytes.extend(0xbf81_0000u32.to_le_bytes());
+            let ins = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(ins[0].name(), Some("s_and_b32"));
+            assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
+            assert_eq!(ins[2].name(), Some("s_endpgm"));
         }
-        bytes.extend(0xbf81_0000u32.to_le_bytes());
-        let ins = crate::gfx10::decode(&bytes).unwrap();
-        assert_eq!(ins[0].name(), Some("s_and_b32"));
-        assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
-        assert_eq!(ins[2].name(), Some("s_endpgm"));
     }
 
     #[test]
     fn material_bits_cannot_set_unrelated_shadow_flags() {
-        let [mask, pack] = SUN_TILE_PACK else { panic!("expected two edits") };
+        let [mask_hbo, pack_hbo, mask_std, pack_std] = SUN_TILE_PACK else {
+            panic!("expected four edits (DepthProcessingHBO + DepthProcessing)")
+        };
         // SOP2 destination and two scalar source encodings.
         let regs = |w: u32| ((w >> 16) & 127, w & 255, (w >> 8) & 255);
-        let (dst, src, literal) = regs(mask.words[0]);
-        let (out, high, low) = regs(pack.words[0]);
-        assert_eq!((dst, src, literal), (9, 20, 128 + 15));
-        assert_eq!((out, high, low), (46, dst, 8));
-        for any in 0..=255u32 {
-            for all in 0..=15 {
-                let packed = ((any & (literal - 128)) << 4) + all;
-                assert_eq!(packed.min(255), ((any << 4) | all) & 255);
-                assert_eq!(packed & 2, all & 2);
+        for (mask, pack, want_mask, want_pack) in [
+            (mask_hbo, pack_hbo, (9, 20, 128 + 15), (46, 9, 8)),
+            (mask_std, pack_std, (11, 16, 128 + 15), (44, 11, 10)),
+        ] {
+            let (dst, src, literal) = regs(mask.words[0]);
+            let (out, high, low) = regs(pack.words[0]);
+            assert_eq!((dst, src, literal), want_mask);
+            assert_eq!((out, high, low), want_pack);
+            assert_eq!(high, dst, "the pack reads the masked register");
+            for any in 0..=255u32 {
+                for all in 0..=15 {
+                    let packed = ((any & (literal - 128)) << 4) + all;
+                    assert_eq!(packed.min(255), ((any << 4) | all) & 255);
+                    assert_eq!(packed & 2, all & 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn depth_processing_non_hbo_sibling_replaces_only_shift_and_or() {
+        use super::{apply_code_rules, code_rules_with, lds_rule};
+        const STD_LEN: usize = 5376;
+        const STD_FNV: u64 = 0xef59_5edc_73bc_edba; // 6298cb5bfeb38e94
+        const STD_EDITS: [(usize, u32); 2] = [(0x0c6c, 0x870B_8F10), (0x0ca4, 0x98AC_0A0B)];
+        let mut code = vec![0xa5; STD_LEN];
+        code[0x0c6c..0x0c70].copy_from_slice(&0x8F0B_8410u32.to_le_bytes()); // s_lshl_b32 s11, s16, 4
+        code[0x0ca4..0x0ca8].copy_from_slice(&0x882C_0B0Au32.to_le_bytes()); // s_or_b32 s44, s10, s11
+        for (at, text) in [(0x0c6c, "s_lshl_b32 s11, s16, 4"), (0x0ca4, "s_or_b32 s44, s10, s11")] {
+            let mut bytes = code[at..at + 4].to_vec();
+            bytes.extend(0xBF81_0000u32.to_le_bytes());
+            assert_eq!(crate::gfx10::decode(&bytes).unwrap()[0].text(false), text);
+        }
+        let mut expected = code.clone();
+        apply_code_rules(&mut code, code_rules_with(STD_LEN, STD_FNV, || false));
+        assert_eq!(code, expected, "LARP_SUN_TILE_PACK=0 leaves the title's code");
+        for (at, word) in STD_EDITS {
+            expected[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        apply_code_rules(&mut code, code_rules_with(STD_LEN, STD_FNV, || true));
+        assert_eq!(code, expected);
+        assert_eq!(lds_rule(STD_LEN, STD_FNV), None);
+        for ((at, _), text) in STD_EDITS
+            .into_iter()
+            .zip(["s_and_b32 s11, s16, 15", "s_lshl4_add_u32 s44, s11, s10"])
+        {
+            let mut bytes = code[at..at + 4].to_vec();
+            bytes.extend(0xBF81_0000u32.to_le_bytes());
+            let insts = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(insts.len(), 2);
+            for wave64 in [false, true] {
+                assert_eq!(insts[0].text(wave64), text);
             }
         }
     }
@@ -2046,10 +2122,11 @@ mod local_wave_body_tests {
     /// wave-local on Wave32 while preserving full 64-lane `WaveWide` epilogues (PR #1850).
     #[test]
     fn local_wave_body_names_the_three_shadow_mask_programs_only() {
+        // Block-start bounds (NEAT v0.2.0): the light-loop entry block and the epilogue join.
         let expected = [
-            (0x0a5ecfee6b79e13b, 0x1138, 0x7040),
-            (0xbc76_c37f_9fa3_672b, 0x1108, 0x7010),
-            (0x12b0_005a_30bc_18a9, 0x12a0, 0x6fb0),
+            (0x0a5ecfee6b79e13b, 0x10b0, 0x7048),
+            (0xbc76_c37f_9fa3_672b, 0x1080, 0x7018),
+            (0x12b0_005a_30bc_18a9, 0x1250, 0x6fb8),
         ];
         assert_eq!(LOCAL_WAVE_BODY.len(), expected.len());
         for (h, from, to) in expected {
@@ -2343,6 +2420,20 @@ mod wave5_tests {
         ] {
             assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
             assert!(idle_lds_reads_of(h) && stripped_gone_of(h), "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn hair_shadow_and_material_tile_siblings_take_wave_wide() {
+        for (h, in_idle) in [
+            (0x888a_f37a_584a_cf98, true),
+            (0x2889_c213_28c6_9e58, true),
+            (0x89ed_0b98_1f99_573c, false),
+            (0xbad0_1f53_f532_48e5, true),
+        ] {
+            assert_eq!(WHOLE.iter().filter(|e| e.0 == h).count(), 1, "{h:016x}");
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            assert_eq!(idle_lds_reads_of(h), in_idle, "{h:016x}");
         }
     }
 
