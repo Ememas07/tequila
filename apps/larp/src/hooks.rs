@@ -2866,8 +2866,10 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// `d2 * scale`, an unordered compare not above, through {3, 2, 1, 0, ...}.
 fn title_band(d2: f32, thresholds: &[f32], scale: f32) -> u32 {
     let x = d2 * scale;
+    // Every index from three onward maps to band zero, even for unordered inputs.
+    let thresholds = &thresholds[..thresholds.len().min(3)];
     let i = thresholds.iter().position(|&t| t > x).unwrap_or(thresholds.len());
-    3u32.saturating_sub(u32::try_from(i).unwrap_or(u32::MAX))
+    3 - i as u32
 }
 
 /// Replaces the title's band choice of streamed textures in the image at
@@ -3836,9 +3838,6 @@ fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMu
     // SAFETY: `lock` is a live, 8-aligned critical section of the title.
     let owner_word = unsafe { &*(lock as *const AtomicU64) };
     let recursion = (lock + 0x10) as *mut u32;
-    // SAFETY: as above.
-    let spin_cap = unsafe { *((lock + 0x1C) as *const u32) };
-
     let mut observed = owner_word.load(Ordering::Relaxed);
     if (observed >> 32) as u32 == tid {
         // SAFETY: this thread holds it: only it writes the count.
@@ -3856,6 +3855,8 @@ fn acquire_critical_section_ttas(lock: usize, tid: u32, mut slow_wait: impl FnMu
             Err(current) => observed = current,
         }
     }
+    // SAFETY: the live lock's spin count is only needed after contention.
+    let spin_cap = unsafe { *((lock + 0x1C) as *const u32) };
     let mut remaining = spin_cap.min(cs_ttas_spin_cap().unwrap_or(CS_TTAS_SPIN_CAP_DEFAULT));
     let mut backoff = 1u32;
     while remaining > 0 {
@@ -4067,18 +4068,21 @@ fn frameheap_bump_cas(state_slot: &AtomicU64, size32: u32, is_reverse: bool, del
 /// class, caller_align, heap)`: the same bump without the `DIV`s; anything
 /// it does not cover (a full heap, a zero alignment) goes to the original.
 extern "system" fn frameheap_alloc_hook(size: u64, is_reverse: u64, class_idx: u64, caller_align: u64, heap_idx: u64) -> u64 {
-    // SAFETY: the trampoline the detour stored before the title ran.
-    let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(FRAMEHEAP_ALLOC_ORIG.load(Ordering::Acquire)) };
+    let fallback = || {
+        // SAFETY: the trampoline the detour stored before the title ran.
+        let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(FRAMEHEAP_ALLOC_ORIG.load(Ordering::Acquire)) };
+        original(size, is_reverse, class_idx, caller_align, heap_idx)
+    };
     let Some(state) = SPIN_FIX_STATE.get() else {
-        return original(size, is_reverse, class_idx, caller_align, heap_idx);
+        return fallback();
     };
     let f = &state.fixes;
     let class = (class_idx as u32) as usize;
     // SAFETY: the title's table of `u64` alignments by class.
     let table_align = unsafe { *((state.base + f.frameheap_align_table + class * 8) as *const u64) };
     let Some(lcm) = frameheap_lcm_exact(table_align, caller_align) else {
-        return original(size, is_reverse, class_idx, caller_align, heap_idx);
+        return fallback();
     };
     let heap = (heap_idx as u32) as usize;
     // SAFETY: the title's `g_frameheap` arrays, indexed by heap.
@@ -4091,7 +4095,7 @@ extern "system" fn frameheap_alloc_hook(size: u64, is_reverse: u64, class_idx: u
     };
     match frameheap_bump_cas(state_slot, size as u32, (is_reverse as u8) != 0, delta, lcm) {
         Some(offset) => u64::from(offset).wrapping_add(heap_base),
-        None => original(size, is_reverse, class_idx, caller_align, heap_idx),
+        None => fallback(),
     }
 }
 
@@ -4183,6 +4187,8 @@ mod stream_band_tests {
         assert_eq!(title_band(100.0, &[], 1.0), 3);
         // More thresholds than bands stays at the coarsest.
         assert_eq!(title_band(100.0, &[1.0; 8], 1.0), 0);
+        assert_eq!(title_band(1.0, &[f32::NAN, 0.0, 1.0, 2.0], 1.0), 0);
+        assert_eq!(title_band(1.0, &[f32::NAN, 0.0], 1.0), 1);
     }
 }
 
