@@ -32,7 +32,8 @@
 //! running. A group barrier met after the stores (the program's own, an LDS meeting, another
 //! exchange's) serves as the gathered exchange's meeting.
 //!
-//! Only with ping-pong banks: without them (`LARP_PINGPONG_EXCHANGE=0`, LDS too full, host
+//! Only with ping-pong banks (opt-in since VODKA v0.8.0 #2835, `LARP_PINGPONG_EXCHANGE=1`):
+//! without them (unset or `0`, LDS too full, host
 //! waves on their own) every exchange keeps its own two meetings, as before.
 
 #![allow(clippy::wildcard_imports)]
@@ -627,6 +628,50 @@ impl Lower<'_> {
         !self.local && self.scan.as_ref().is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
     }
 
+    /// `LARP_F1_FAST_SCAN` safety: a host wave scan behind a group barrier
+    /// ([`Self::scan_meets`]) brings back only the lanes still running. Past a loop that a
+    /// lane may leave by aborting the program (a loop counter whose latch jumps back, with no
+    /// limit folded into its own exit test, `lower::guard_exits`), the scan goes through LDS
+    /// as before (larp-more-better v0.6.3): its dwords added now if the LDS array is not
+    /// declared yet and they fit, else no LDS scan at all. Adapted from larp-more-better
+    /// v0.7.0 (862f596), GPL-3.0-or-later.
+    pub(super) fn scan_through_lds_past_aborting_loops(&mut self) {
+        let st = self.x.st;
+        let jump_latched = |h: usize| {
+            (0..st.exits.len()).any(|q| {
+                self.rpo[q] != usize::MAX
+                    && self.rpo[h] <= self.rpo[q]
+                    && matches!(st.exits[q], LaneExit::Jump(t) if t == h)
+            })
+        };
+        let aborts = self.counters.keys().any(|&h| jump_latched(h) && !self.folds.values().any(|&(folded, _)| folded == h));
+        let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
+        let lds_declared = self.s.m.declares_global("lds", 3);
+        let Some((slot @ None, width, _)) = &mut self.scan else { return };
+        if !aborts {
+            return;
+        }
+        let scratch = group.next_multiple_of(*width);
+        if !lds_declared && self.s.lds_dwords.saturating_add(scratch) <= 8000 {
+            *slot = Some(self.s.lds_dwords);
+            self.s.lds_dwords += scratch;
+        } else {
+            self.scan = None;
+        }
+    }
+
+    /// `LARP_F1_FAST_SCAN`: a group barrier in the current block before a host wave scan
+    /// there ([`lower::scan_blocks`]), unless the block met the group already: every lane of
+    /// the wave is together again behind it. Adapted from larp-more-better v0.7.0 (862f596),
+    /// GPL-3.0-or-later.
+    pub(super) fn scan_meets(&mut self) {
+        self.close_span();
+        let c = self.cur;
+        if self.scan_met != Some(c) {
+            self.group_sync(c);
+        }
+    }
+
     /// A wave reduction (`prefix`: a prefix sum, inclusive or not) of `x` (each lane's term,
     /// `ident` in the lanes outside the mask, a dword; a float's bits) over the console wave of
     /// this thread, through LDS ([`scan_blocks`]): each thread stores its term to its own
@@ -636,7 +681,7 @@ impl Lower<'_> {
     /// again before the dwords are written anew. A dword, as [`Self::shape`] gives it. Ported
     /// from larp-more-better v0.6.3 (GPL-3.0-or-later).
     pub(super) fn lds_reduction(&mut self, op: Op, x: V, prefix: Option<bool>, ident: u32) -> V {
-        let (slot, width) = self.scan.as_ref().map(|&(slot, width, _)| (slot, width)).expect("scans");
+        let (slot, width) = self.scan.as_ref().and_then(|&(slot, width, _)| Some((slot?, width))).expect("scans");
         #[cfg(test)]
         stat(|s| s.lds_scans += 1);
         self.close_span();
@@ -1264,6 +1309,8 @@ mod tests {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let wave32 = super::super::TEST_HOST_WAVE32.replace(Some(true));
+        // (gathering needs the ping-pong banks, opt-in since VODKA v0.8.0 #2835)
+        let ping_pong = super::super::TEST_PING_PONG.replace(Some(true));
         let gather = TEST_GATHER.replace(Some(on));
         let r = (|| {
             let p = ir::build(&native.code, native.wave64, native.vgprs)?;
@@ -1287,6 +1334,7 @@ mod tests {
             })
         })();
         super::super::TEST_HOST_WAVE32.set(wave32);
+        super::super::TEST_PING_PONG.set(ping_pong);
         TEST_GATHER.set(gather);
         let lowered = r?;
         let gathered = stats();

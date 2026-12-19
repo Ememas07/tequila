@@ -1412,6 +1412,14 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Whether an external global `name` in address space `space` is declared already ([`Self::global`]):
+    /// the group's LDS array (`lds`, space 3) is sized once declared, so no dwords may be added
+    /// behind it then (`Lower::scan_through_lds_past_aborting_loops`, larp-more-better v0.7.0,
+    /// GPL-3.0-or-later).
+    pub(crate) fn declares_global(&self, name: &str, space: u32) -> bool {
+        self.globals.iter().any(|g| g.space == space && g.init.is_none() && !g.private && g.name == name)
+    }
+
     /// A per-invocation variable (an internal, written global, `static` in
     /// HLSL terms), first undefined.
     pub fn private_global(&mut self, name: &str, ty: Ty) -> V {
@@ -2023,7 +2031,11 @@ impl Module {
                                     false
                                 }
                                 Op::Call(f, _) => {
-                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone | Attr::ReadOnly))
+                                    // A `ReadOnly` call (a buffer or texture load) may observe
+                                    // writes the anchor's barrier orders, so it never moves
+                                    // ahead of that barrier. Adapted from VODKA v0.8.0,
+                                    // GPL-3.0-or-later.
+                                    matches!(self.funcs[*f as usize].attr, Some(Attr::ReadNone))
                                         || self.dx_code(id).is_some_and(|code| {
                                             matches!(code, 1..=46 | 59 | 82..=102 | 111..=122 | 131 | 132 | 216..=218)
                                         })
@@ -2621,11 +2633,26 @@ impl std::ops::Deref for Succs {
     }
 }
 
-/// `LARP_JOIN_EDGES=1` (VODKA v0.7.7: on by default only on native AMD hosts; off on
-/// NVIDIA): [`Module::skip_empty_edges`] before the latches are repaired.
-fn join_edges_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::lower::env_opt_in("LARP_JOIN_EDGES"))
+/// `LARP_JOIN_EDGES` (VODKA v0.7.7, `RDNA#164`): [`Module::skip_empty_edges`] before the
+/// latches are repaired. On by default only on native AMD hosts (not under Wine/Proton,
+/// [`super::lower::set_host_wine`]); off on NVIDIA. `LARP_JOIN_EDGES=1|0` overrides either
+/// way. The host part is read on every call (not latched), so a translation made before
+/// `set_host_amd`/`set_host_wine` cannot pin the default; larp-gpu's shader cache key hashes
+/// it (`shader_cache::hash_amd_settings`). Adapted from VODKA v0.8.0 / larp-more-better
+/// v0.7.0, GPL-3.0-or-later.
+pub fn join_edges_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| join_edges_asked(std::env::var("LARP_JOIN_EDGES").ok().as_deref()));
+    asked.unwrap_or_else(|| super::lower::host_is_amd() && !super::lower::host_on_wine())
+}
+
+/// An explicit `LARP_JOIN_EDGES` setting (`None`: unset or not a recognised value).
+fn join_edges_asked(value: Option<&str>) -> Option<bool> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 fn successors(term: Option<Term>) -> Succs {
@@ -2763,6 +2790,59 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_edges_setting_overrides_either_way_and_ignores_noise() {
+        assert_eq!(join_edges_asked(None), None);
+        assert_eq!(join_edges_asked(Some(" ON ")), Some(true));
+        assert_eq!(join_edges_asked(Some("1")), Some(true));
+        assert_eq!(join_edges_asked(Some("0")), Some(false));
+        assert_eq!(join_edges_asked(Some("off")), Some(false));
+        assert_eq!(join_edges_asked(Some("auto")), None);
+    }
+
+    /// VODKA v0.8.0 (GPL-3.0-or-later): a `ReadOnly` buffer load between two exchanges'
+    /// barriers feeds the second exchange's store; coalescing must not hoist it above the
+    /// anchor's barrier, so the block stays as it was.
+    #[test]
+    fn coalesce_exchanges_keeps_readonly_buffer_load_after_barrier() {
+        use crate::emit::shader::Shader;
+
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let mode = s.m.i32(9);
+        let lds = s.lds();
+        let exchange = |s: &mut Shader, value| {
+            let base = s.m.bin(b, Bin::Add, zero, zero);
+            let ptr = s.m.element(b, lds, base);
+            let store = s.m.store_id(b, ptr, value);
+            let void = s.t.void;
+            let sync = s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            s.m.load(b, ptr);
+            let trail = s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            let (V::Inst(bank_add), V::Inst(raw_sync), V::Inst(trailing_sync)) = (base, sync, trail) else {
+                unreachable!()
+            };
+            ExchangeSite { block: b, bank_add, stores: [store, 0], store_count: 1, raw_sync, trailing_sync, pairs: 1 }
+        };
+        let anchor = exchange(&mut s, zero);
+        let handle = s.m.undef(s.t.handle);
+        let offset = s.m.undef(s.t.i32);
+        let ret = s.m.named_struct("dx.types.ResRet.i32", vec![s.t.i32; 5]);
+        let load = s.op(b, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[handle, zero, offset]);
+        let value = s.m.extract(b, load, 0);
+        let candidate = exchange(&mut s, value);
+        let sites = [anchor, candidate];
+        let mut banks = HashSet::from(sites.map(|site| site.bank_add));
+        let mut trailing = HashSet::from(sites.map(|site| site.trailing_sync));
+        let before = s.m.blocks[b].body.clone();
+
+        s.m.coalesce_exchanges(2, &sites, &mut banks, &mut trailing);
+
+        assert_eq!(s.m.blocks[b].body, before);
+        assert!(banks.contains(&candidate.bank_add));
+    }
 
     fn is_strict(strict: &[bool], value: V) -> bool {
         let V::Inst(i) = value else { unreachable!() };

@@ -1783,8 +1783,15 @@ struct Lower<'a> {
     lds_bounds: Option<(u32, HashSet<Value>)>,
     /// [`scan_blocks`]: the first of the LDS dwords (one per thread of the group, rounded up to
     /// `width`) the wave reductions there go through, the console wave's width they are taken
-    /// over, and the blocks by IR block ([`Self::lds_reduction`], `LARP_LDS_SCAN`).
-    scan: Option<(u32, u32, Vec<bool>)>,
+    /// over, and the blocks by IR block ([`Self::lds_reduction`], `LARP_LDS_SCAN`). No LDS
+    /// dwords (`None`) for the programs of [`FAST_SCAN_BARRIER_HASHES`] with
+    /// `LARP_F1_FAST_SCAN` on: the host's wave operation behind a group barrier instead
+    /// ([`Self::scan_meets`]), unless a lane may abort a loop before it
+    /// ([`Self::scan_through_lds_past_aborting_loops`]).
+    scan: Option<(Option<u32>, u32, Vec<bool>)>,
+    /// The DXIL block whose group barrier was emitted last ([`Self::scan_meets`]: a block
+    /// that met the group already needs no barrier of its own before a host wave scan).
+    scan_met: Option<usize>,
     /// [`guard_exits`]: by test block, the header of the loop whose limit the test takes and
     /// where it leaves the loop to; and by header, the next count the latch carries back
     /// (`LARP_GUARD_EXITS`).
@@ -2436,6 +2443,27 @@ pub(super) fn scan_blocks(p: &Program, st: &Structured, every: &[bool], met: boo
 fn lds_scan_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_switch_on("LARP_LDS_SCAN"))
+}
+
+/// The programs whose [`scan_blocks`] wave reductions take the host's wave operation behind
+/// a group barrier of their block (`LARP_F1_FAST_SCAN`, [`Lower::scan_meets`]) instead of
+/// going through LDS: the two ray-tile radix sorts (CS_SortRayTiles,
+/// `by_hash::SORT_RAY_TILES`) and their three siblings that scan after a lane loop. Every
+/// other program translates exactly as before. The black/grey squares under native DLSS and
+/// around the sun and horizon. Adapted from larp-more-better v0.7.0 (862f596),
+/// GPL-3.0-or-later.
+pub(super) const FAST_SCAN_BARRIER_HASHES: [u64; 5] = [
+    0xa1bf_269d_5b19_f025,
+    0xb131_7a69_b110_72be,
+    0x1f1f_bd86_759b_3da2,
+    0x0f93_82de_7390_1605,
+    0x926c_46ba_b3b8_6bd6,
+];
+
+/// Whether the program of hash `h` takes its [`scan_blocks`] wave reductions behind a group
+/// barrier ([`FAST_SCAN_BARRIER_HASHES`], with `LARP_F1_FAST_SCAN` on).
+pub(super) fn fast_scan_barrier_applies(h: u64) -> bool {
+    FAST_SCAN_BARRIER_HASHES.contains(&h) && super::f1_fast_scan_enabled()
 }
 
 /// Which compute programs take their loops' limits at the loops' own exit tests
@@ -4198,6 +4226,21 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_ON_WINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host runs under Wine/Proton (vkd3d-proton): the
+/// native-AMD-only defaults (`LARP_JOIN_EDGES`, `RDNA#164`) stay off there. Adapted from
+/// VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+// Coordinator hook: larp-gpu's host setup calls this beside `set_host_amd` (not in this file set).
+pub fn set_host_wine(on: bool) {
+    HOST_ON_WINE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_wine`] said the host runs under Wine/Proton.
+pub fn host_on_wine() -> bool {
+    HOST_ON_WINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is an RX 6000 card (RDNA 2,
@@ -4340,6 +4383,10 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: `LARP_PINGPONG_EXCHANGE` as if set on (`Some(true)`) or off
+    /// (`Some(false)`), whatever the environment says (the exchange-gathering tests need the
+    /// opt-in banks, `exchanges`).
+    pub(super) static TEST_PING_PONG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -4880,7 +4927,7 @@ impl<'a> Lower<'a> {
         // by hash: the title's LDS dwords that group-indexed accesses stay inside
         let mut lds_bounds: Option<(u32, HashSet<Value>)> = None;
         // the wave reductions behind loops each lane leaves on its own, through LDS (`scan_blocks`)
-        let mut scan: Option<(u32, u32, Vec<bool>)> = None;
+        let mut scan: Option<(Option<u32>, u32, Vec<bool>)> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             // (by hash: more than the header's, for code that keeps more there: `LDS_BYTES`)
@@ -5152,15 +5199,25 @@ impl<'a> Lower<'a> {
                 Some((_, small, all)) => (!small).then(|| all.clone()),
                 None => sized.then(|| shared.whole_blocks(x.st).map(<[bool]>::to_vec)).flatten(),
             };
+            //
+            // larp-more-better v0.7.0 (862f596, GPL-3.0-or-later) `LARP_F1_FAST_SCAN`: in the
+            // programs of `FAST_SCAN_BARRIER_HASHES` alone, the host's own wave operation behind
+            // a group barrier of its block (`Self::scan_meets`) instead, with no LDS scratch:
+            // the barrier brings every lane of the wave together again. Every other program
+            // translates as before.
             if lds_scan_enabled()
                 && !own_barriers
                 && !LOCAL_WAVES.get()
                 && let Some(every) = every
                 && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
-                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= 8000
             {
-                scan = Some((s.lds_dwords, width, blocks));
-                s.lds_dwords += group.next_multiple_of(width);
+                let scratch = group.next_multiple_of(width);
+                if fast_scan_barrier_applies(super::by_hash::current_hash()) {
+                    scan = Some((None, width, blocks));
+                } else if s.lds_dwords.saturating_add(scratch) <= 8000 {
+                    scan = Some((Some(s.lds_dwords), width, blocks));
+                    s.lds_dwords += scratch;
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -5368,6 +5425,7 @@ impl<'a> Lower<'a> {
             split_join_needed: false,
             lds_bounds,
             scan,
+            scan_met: None,
             folds: HashMap::new(),
             fold_next: HashMap::new(),
             rr_blend: rr_blend_cap().map(|cap| RrBlend::new(p, cap)),
@@ -5785,8 +5843,13 @@ impl<'a> Lower<'a> {
         }
         // behind a loop each lane leaves on its own: over the console wave through LDS
         // (`scan_blocks`; a prefix of a sum only, the rest is refused below as before)
+        // (`LARP_F1_FAST_SCAN`, larp-more-better v0.7.0: with no LDS scratch, the host's wave
+        // operation behind a group barrier of this block instead, `Self::scan_meets`)
         if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
-            return Ok(self.lds_reduction(op, x, prefix, ident));
+            if self.scan.as_ref().is_some_and(|s| s.0.is_some()) {
+                return Ok(self.lds_reduction(op, x, prefix, ident));
+            }
+            self.scan_meets();
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
@@ -6150,6 +6213,7 @@ impl<'a> Lower<'a> {
             headers.sort_unstable();
             self.folds = beside_latches(guard_exits(self.x.st, &self.rpo, &headers), &self.latch_guards);
         }
+        self.scan_through_lds_past_aborting_loops();
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
             // (every region lies behind its branch, `ir::unfit`)
@@ -8506,6 +8570,7 @@ impl<'a> Lower<'a> {
         if block == self.cur {
             // (an exchange being gathered: its stores are behind this barrier)
             self.met();
+            self.scan_met = Some(block);
         }
         #[cfg(test)]
         exchanges::stat(|s| s.barriers += 1);
@@ -8526,17 +8591,17 @@ impl<'a> Lower<'a> {
             .unwrap_or(self.cur_ir)
     }
 
-    /// Whether Wave64-on-Wave32 2-bank ping-pong LDS exchanges are active
-    /// (default ON; disable with `LARP_PINGPONG_EXCHANGE=0`).
+    /// Whether Wave64-on-Wave32 2-bank ping-pong LDS exchanges are active: opt-in
+    /// (`LARP_PINGPONG_EXCHANGE=1`). Off by default per VODKA v0.8.0 PR #2835 (adapted,
+    /// GPL-3.0-or-later): doubled/smeared reflections and a `CS_IrradianceCache_Shade`
+    /// slowdown on NVIDIA Wave32 (#2264, #2222, #2662, #2789, #2185).
     fn ping_pong_exchange_enabled() -> bool {
+        #[cfg(test)]
+        if let Some(on) = TEST_PING_PONG.get() {
+            return on;
+        }
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| match std::env::var("LARP_PINGPONG_EXCHANGE") {
-            Ok(raw) => {
-                let s = raw.trim();
-                !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false"))
-            }
-            Err(_) => true,
-        })
+        *ENABLED.get_or_init(|| env_opt_in("LARP_PINGPONG_EXCHANGE"))
     }
 
     /// Returns the active bank base (`pair + p`, patched by
@@ -10836,6 +10901,7 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                self.scan_met = Some(self.cur);
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -22515,6 +22581,33 @@ mod finite_math_tests {
         }
         for v in [None, Some("0"), Some("off"), Some(""), Some("2")] {
             assert!(!opt_in_value(v), "{v:?}");
+        }
+    }
+
+    /// VODKA v0.8.0 PR #2835: with `LARP_PINGPONG_EXCHANGE` unset, the translator leaves the
+    /// Wave64-on-Wave32 ping-pong banks off.
+    #[test]
+    fn ping_pong_exchange_is_off_when_unset() {
+        if std::env::var_os("LARP_PINGPONG_EXCHANGE").is_some() {
+            return;
+        }
+        assert!(!Lower::ping_pong_exchange_enabled());
+    }
+
+    /// `LARP_F1_FAST_SCAN` reaches the five ray-tile sort programs alone, and its off-switch
+    /// puts them back on the LDS scan.
+    #[test]
+    fn fast_scan_barrier_is_scoped_to_its_five_programs() {
+        use crate::emit::by_hash::SORT_RAY_TILES;
+        for h in SORT_RAY_TILES {
+            assert!(FAST_SCAN_BARRIER_HASHES.contains(&h), "{h:016x}");
+        }
+        for h in FAST_SCAN_BARRIER_HASHES {
+            assert!(super::super::with_f1_fast_scan(true, || fast_scan_barrier_applies(h)), "{h:016x}");
+            assert!(!super::super::with_f1_fast_scan(false, || fast_scan_barrier_applies(h)), "{h:016x}");
+        }
+        for h in [0u64, 0x8bbc_bda6_008e_aa37, 0x6318_f669_e4f1_7d65] {
+            assert!(!super::super::with_f1_fast_scan(true, || fast_scan_barrier_applies(h)), "{h:016x}");
         }
     }
 
