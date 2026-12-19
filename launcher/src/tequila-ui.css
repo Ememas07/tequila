@@ -391,6 +391,10 @@
 
 .top-tab:hover:not(:disabled) {
   color: var(--fg);
+  background: linear-gradient(180deg, transparent 34%, color-mix(in srgb, var(--accent) 12%, transparent) 100%);
+}
+
+:root[data-theme="sunset"] .top-tab:hover:not(:disabled) {
   background: linear-gradient(180deg, transparent 34%, rgba(124, 140, 255, 0.12) 100%);
 }
 
@@ -1008,6 +1012,10 @@
   font-stretch: 108%;
   letter-spacing: 0.18em;
   text-transform: uppercase;
+  color: var(--fg-muted);
+}
+
+:root[data-theme="sunset"] .teq-shell .section-title {
   color: rgba(214, 224, 255, 0.72);
 }
 
@@ -1105,8 +1113,12 @@
   font-weight: 400;
   letter-spacing: 0.01em;
   text-transform: none;
-  color: #8896be;
+  color: var(--fg-muted);
   opacity: 0.95;
+}
+
+:root[data-theme="sunset"] .teq-shell .quick-hint {
+  color: #8896be;
 }
 
 .teq-shell .quick-pair {
@@ -1245,16 +1257,14 @@
   box-shadow: 0 4px 14px rgba(4, 6, 22, 0.50);
 }
 
-:root[data-theme="paper"] .teq-shell .seg-glass-thumb,
-:root[data-theme="chalk"] .teq-shell .seg-glass-thumb {
-  background: #ffffff;
-  box-shadow:
-    0 1px 4px rgba(0, 0, 0, 0.12),
-    0 0 0 0.5px rgba(0, 0, 0, 0.06);
+:root:not([data-theme="sunset"]) .teq-shell .seg-glass-thumb,
+:root:not([data-theme="sunset"]) .teq-shell .seg-glass-thumb.is-sliding {
+  background: var(--accent);
+  backdrop-filter: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
 }
 
-:root[data-theme="paper"] .teq-shell .seg-glass-thumb::after,
-:root[data-theme="chalk"] .teq-shell .seg-glass-thumb::after {
+:root:not([data-theme="sunset"]) .teq-shell .seg-glass-thumb::after {
   display: none;
 }
 
@@ -1306,6 +1316,15 @@
   color: #ffffff;
   font-weight: 700;
   box-shadow: none;
+}
+
+:root:not([data-theme="sunset"]) .teq-shell .seg-btn[aria-pressed="true"] {
+  color: var(--accent-fg);
+  font-weight: 700;
+}
+
+:root:not([data-theme="sunset"]) .teq-shell .segmented:not(.has-glass-thumb) .seg-btn[aria-pressed="true"] {
+  background: var(--accent);
 }
 
 :root[data-theme="sunset"] .teq-shell .segmented:not(.has-glass-thumb) .seg-btn[aria-pressed="true"] {
@@ -1531,7 +1550,7 @@
   padding: 12px 14px;
   border-radius: 9px;
   border: 1px solid var(--teq-rim);
-  background: #080a12;
+  background: var(--teq-surface);
   cursor: pointer;
   transition: border-color 150ms ease, background 150ms ease;
 }
@@ -1543,7 +1562,11 @@
 
 .vodka-opt-tile.is-checked {
   border-color: var(--teq-rim-hi);
-  background: #141728;
+  background: var(--teq-surface-hi);
+}
+
+:where(:root[data-theme="sunset"]) .vodka-opt-tile {
+  background: #080a12;
 }
 
 .vodka-opt-tile.is-disabled {
