@@ -6072,7 +6072,7 @@ impl Sent {
 /// stores (always the scratch tables and ray-tracing structures); promoted
 /// table SRVs and bundles by their range flags. Constants, samplers and
 /// UAVs carry no static data. Parameters past 63 are never elided.
-fn static_data_params(stages: &[crate::pipeline::host::Stage]) -> u64 {
+pub(crate) fn static_data_params(stages: &[crate::pipeline::host::Stage]) -> u64 {
     use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
     let stores = stages.iter().any(|s| s.translated().stores);
     let mut data = 0u64;
@@ -7879,7 +7879,7 @@ impl State {
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
         } else {
-            self.sent.sync_epochs(compute, sent_epochs, || static_data_params(&p.stages));
+            self.sent.sync_epochs(compute, sent_epochs, || p.static_data_params);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -8044,7 +8044,7 @@ impl State {
             } else {
                 None
             };
-            self.sent.sync_epochs(compute, epochs(), || static_data_params(&p.stages));
+            self.sent.sync_epochs(compute, epochs(), || p.static_data_params);
             let has_promoted_views = !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
                 || !stage.promoted_table_uavs.is_empty()
@@ -8517,7 +8517,15 @@ impl State {
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
-        self.sent.sync_epochs(compute, epochs(), || static_data_params(&p.stages));
+        // RenoDX (`LARP_RENODX=1`): the layer's constants (`b13 space50`) as they are now,
+        // for a pipeline a stage of which declares them (`HostPipeline::layer_constants`;
+        // always `None` otherwise). A bind cache hit keeps this bind's upload and argument.
+        if let Some(param) = p.layer_constants
+            && !self.layer_constants(list, compute, param)
+        {
+            return false;
+        }
+        self.sent.sync_epochs(compute, epochs(), || p.static_data_params);
         self.sent.finish(list, compute);
         if fast_bind && snapshot == Some(key(self)) {
             self.bind_cache[ci].key = snapshot;
@@ -8533,6 +8541,26 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        true
+    }
+
+    /// Uploads the layer's constants (`crate::tonemap::constants`, 32 dwords) to the list's
+    /// scratch memory and sets them as root CBV `param`. False (the draw dropped) without
+    /// scratch space.
+    fn layer_constants(&mut self, list: &HostList, compute: bool, param: u32) -> bool {
+        let values = crate::tonemap::constants();
+        let bytes = std::mem::size_of_val(&values);
+        let Some((gpu, mapped)) = list.scratch(bytes as u64) else {
+            once!("draw: dropped, no scratch space for the layer's constants (b13 space50)");
+            return false;
+        };
+        // SAFETY: `mapped` is `bytes` (256-byte aligned) of upload memory the list holds
+        // until it is reset; an open list with the root signature of `param` set.
+        unsafe {
+            std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), mapped, bytes);
+            self.sent.set(list, compute, param, Arg::Cbv, gpu);
+        }
+        crate::tonemap::DRAWS.fetch_add(1, Ordering::Relaxed);
         true
     }
 
