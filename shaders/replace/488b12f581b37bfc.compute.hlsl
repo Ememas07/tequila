@@ -37,13 +37,14 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     float4 vp = viewport;
     // Cull invalid depths once at load time. The mask includes the border
     // even when it lies outside the viewport (texture loads return zero).
+    uint2 border = origin - 1;
     uint i = lane;
     [loop]
     do
     {
         uint2 cell = uint2(i % 10, i / 10);
         uint slot = cell.y * pitch + cell.x;
-        int2 p = origin + cell - 1;
+        int2 p = border + cell;
         uint bits = material.Load(int3(p, 0)).y;
         // One nibble per low-three-bit material ID, low to high:
         // 8, 1, 4, 8, 8, 1, 8, 8.
@@ -59,7 +60,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint base = local.y * pitch + local.x;
     uint mask = 0;
     float nearest = farthest;
-    uint winner = 0;
+    int winner = -4; // Pack the signed x offset above the two row bits.
     // Column first, strict comparison. On equal depths the first tap wins.
     [unroll]
     for (uint tap = 0; tap < 9; ++tap)
@@ -68,11 +69,11 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         mask |= tileMask[index];
         float z = tileDepth[index];
         // Both coordinates are constants after unrolling.
-        winner = select(z > nearest, ((tap / 3) << 2) | (tap % 3), winner);
+        winner = select(z > nearest, 4 * (int(tap / 3) - 1) + int(tap % 3), winner);
         nearest = max(z, nearest);
     }
 
-    uint2 source = select(nearest > farthest, pixel + uint2(winner >> 2, winner & 3) - 1, 0u);
+    uint2 source = select(nearest > farthest, pixel + uint2(winner >> 2, (winner & 3) - 1), 0u);
     float2 delta = motion.Load(int3(source, 0)).xy;
     uint bias = (ud[1].z & 3) * 4;
     float2 proj = asfloat(projection.Load2(8 + bias));
