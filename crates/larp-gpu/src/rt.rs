@@ -2906,6 +2906,10 @@ pub(crate) fn trim_live_tables() {
         crate::host::retire((old, parts));
     }
     drop_evicted_parts();
+    // Age the transient pools here too: they otherwise age only when a build
+    // asks for a buffer, so a burst's buffers stayed pinned through a quiet
+    // stretch after it (a dusk or night change of the streamed set).
+    trim_transients();
     // Spare slabs and idle transient buffers are kept for the next burst
     // only while the card has room for them.
     if card_memory_tight() {
@@ -3506,20 +3510,26 @@ fn retire_spares(slabs: Vec<Slab>, mut buffers: Vec<ID3D12Resource>) {
     retire_release_many(buffers);
 }
 
-/// Retires every spare slab and every idle transient buffer
-/// ([`take_transient_uav`]) now: the number of buffers let go. For memory
+/// Retires every spare slab, every idle transient buffer
+/// ([`take_transient_uav`]) and every build scratch no recording holds
+/// ([`pooled_scratch`]) now: the number of buffers let go. For memory
 /// pressure (`crate::cardmem` spills); the periodic sweep calls it only while
 /// the card's use is near its target ([`trim_live_tables`]).
 pub(crate) fn trim_spare_slabs() -> usize {
     let slabs = slabs().drain_spares();
-    let (transient, bytes) = drain_transient_spares();
+    let (mut transient, bytes) = drain_transient_spares();
+    let (scratch, scratch_bytes) = drain_idle_scratch(&SCRATCH_POOL);
+    let scratch_count = scratch.len();
+    transient.extend(scratch);
     let n = slabs.len() + transient.len();
     if n != 0 {
         tracing::debug!(
             slabs = slabs.len(),
-            transient = transient.len(),
+            transient = transient.len() - scratch_count,
             transient_mb = bytes >> 20,
-            "host ray tracing: spare slabs and idle transient buffers let go"
+            scratch = scratch_count,
+            scratch_mb = scratch_bytes >> 20,
+            "host ray tracing: spare slabs, idle transient buffers and idle build scratch let go"
         );
     }
     retire_spares(slabs, transient);
@@ -4986,14 +4996,48 @@ impl Drop for Landed {
     }
 }
 
-fn compact_most() -> usize {
+fn compact_most(figures: Option<crate::cardmem::Figures>) -> usize {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     LIMIT.get_or_init(|| std::env::var("LARP_RT_COMPACT_MOST").ok()?.trim().parse().ok())
-        .unwrap_or_else(|| default_compact_most(crate::cardmem::figures()))
+        .unwrap_or_else(|| default_compact_most(figures))
+}
+
+/// The card's use is over its target (a zero budget gives no signal).
+fn compact_over_target(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.used > f.target())
 }
 
 fn default_compact_most(figures: Option<crate::cardmem::Figures>) -> usize {
-    if figures.is_some_and(|f| f.budget != 0 && f.used > f.target()) { 256 } else { 64 }
+    if compact_over_target(figures) { 256 } else { 64 }
+}
+
+/// Compacted bytes the prebuilt compaction copies of one frame may write:
+/// a streaming burst (a dusk or night change of the lit set) can make dozens
+/// of large bottom levels compactable at once, and the copy count alone let
+/// 64 of them into one frame's first top-level recording. Paced,
+/// the same copies spread over the next frames; over the card's target the
+/// memory they give back wins, so the pace is four times faster.
+const COMPACT_BYTES: u64 = 16 << 20;
+const COMPACT_BYTES_OVER_TARGET: u64 = 64 << 20;
+
+fn compact_bytes_most(figures: Option<crate::cardmem::Figures>) -> u64 {
+    if compact_over_target(figures) { COMPACT_BYTES_OVER_TARGET } else { COMPACT_BYTES }
+}
+
+/// The compacted bytes a walk may still take ([`compact_budget`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactBytes {
+    left: u64,
+    /// Nothing was reserved yet this frame: its first copy goes even over
+    /// `left`, so a structure larger than the whole budget is not starved.
+    fresh: bool,
+}
+
+impl CompactBytes {
+    /// Whether a copy of `size` compacted bytes fits after `spent` of them.
+    fn admits(self, spent: u64, size: u64) -> bool {
+        spent.saturating_add(size) <= self.left || (self.fresh && spent == 0)
+    }
 }
 
 /// Test the count under the same read guard used by the walk or claim.
@@ -5005,12 +5049,15 @@ fn compaction_map() -> Option<std::sync::RwLockReadGuard<'static, Option<Structu
 /// Bound the walk as well as the copy count. Continue after the last name
 /// inspected so a large stable map or a failing allocation cannot starve
 /// later entries. Only scalar values escape this first inspection.
-fn candidates(most: usize) -> Vec<(u64, u64, u64, bool)> {
+/// A candidate over the byte allowance ends the walk there, and the next
+/// walk starts at it, so a paced copy is the first one taken next frame.
+fn candidates(most: usize, bytes: CompactBytes) -> Vec<(u64, u64, u64, bool)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut found = Vec::new();
     if most == 0 {
         return found;
     }
+    let mut spent = 0u64;
     let Some(guard) = compaction_map() else { return found };
     let Some(m) = guard.as_ref() else { return found };
     let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
@@ -5019,6 +5066,11 @@ fn candidates(most: usize) -> Vec<(u64, u64, u64, bool)> {
     for (&name, v) in m.range(start..).chain(m.range(..start)).take(most.max(1024)) {
         next = name.wrapping_add(1);
         if let Some((old, size)) = candidate(v, active.get(&name)) {
+            if !bytes.admits(spent, size) {
+                next = name;
+                break;
+            }
+            spent += size;
             found.push((name, v.build, size, old.title));
             if found.len() == most {
                 break;
@@ -5057,37 +5109,61 @@ fn claim_compactions(
     copies
 }
 
-/// The frame and the prebuilt compaction copies it has spent ([`compact_budget`]).
-static COMPACT_FRAME: Mutex<(u64, usize)> = Mutex::new((u64::MAX, 0));
+/// A frame and the prebuilt compaction copies and compacted bytes it has
+/// spent ([`compact_budget`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactFrame {
+    frame: u64,
+    copies: usize,
+    bytes: u64,
+}
+
+static COMPACT_FRAME: Mutex<CompactFrame> = Mutex::new(CompactFrame { frame: u64::MAX, copies: 0, bytes: 0 });
 
 /// Prebuilt compaction copies `most` a frame, not a top-level recording: a
 /// busy route records 25 of them a frame, and each walked at least 1024 names
 /// of the map under its read lock (blocking publishers on other recording
 /// threads) and could add `most` copies of its own ahead of its builds. The
-/// whole budget is reserved here; [`compact_refund`] gives back what the walk
-/// did not find. A copy abandoned for its allocation stays spent (it is
-/// retried the next frame).
-fn compact_budget(state: &mut (u64, usize), frame: u64, most: usize) -> usize {
-    if state.0 != frame {
-        *state = (frame, 0);
+/// whole budget, copies and compacted bytes ([`COMPACT_BYTES`]), is reserved
+/// here; [`compact_refund`] gives back what the walk did not take. A copy
+/// abandoned for its allocation stays spent (it is retried the next frame).
+fn compact_budget(state: &mut CompactFrame, frame: u64, most: usize, most_bytes: u64) -> (usize, CompactBytes) {
+    if state.frame != frame {
+        *state = CompactFrame { frame, copies: 0, bytes: 0 };
     }
-    let left = most.saturating_sub(state.1);
-    state.1 += left;
-    left
+    let fresh = state.copies == 0 && state.bytes == 0;
+    let copies = most.saturating_sub(state.copies);
+    let left = most_bytes.saturating_sub(state.bytes);
+    state.copies += copies;
+    state.bytes += left;
+    (copies, CompactBytes { left, fresh })
 }
 
-fn compact_refund(state: &mut (u64, usize), frame: u64, unused: usize) {
-    if state.0 == frame {
-        state.1 = state.1.saturating_sub(unused);
+fn compact_refund(state: &mut CompactFrame, frame: u64, copies: usize, bytes: u64) {
+    if state.frame == frame {
+        state.copies = state.copies.saturating_sub(copies);
+        state.bytes = state.bytes.saturating_sub(bytes);
     }
 }
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let frame = crate::frame::current();
-    let budget = compact_budget(&mut COMPACT_FRAME.lock().unwrap_or_else(|e| e.into_inner()), frame, compact_most());
+    let figures = crate::cardmem::figures();
+    let (budget, bytes) = compact_budget(
+        &mut COMPACT_FRAME.lock().unwrap_or_else(|e| e.into_inner()),
+        frame,
+        compact_most(figures),
+        compact_bytes_most(figures),
+    );
     // (no lock held across the walk: it takes MAP and COPY_ACCESS)
-    let found = candidates(budget);
-    compact_refund(&mut COMPACT_FRAME.lock().unwrap_or_else(|e| e.into_inner()), frame, budget - found.len());
+    let found = candidates(budget, bytes);
+    let spent: u64 = found.iter().map(|c| c.2).sum();
+    compact_refund(
+        &mut COMPACT_FRAME.lock().unwrap_or_else(|e| e.into_inner()),
+        frame,
+        budget - found.len(),
+        bytes.left.saturating_sub(spent),
+    );
     let mut taken = Vec::new();
     for (name, build, size, title) in found {
         // May allocate a new slab. Never hold MAP or COPY_ACCESS here.
@@ -7538,6 +7614,19 @@ fn pooled_scratch<T>(pool: &ScratchPool<T>, bytes: u64, make: impl FnOnce(u64) -
     Some(resource)
 }
 
+/// Takes every slot of `pool` no recording holds (the same `get_mut` proof
+/// [`pooled_scratch`] reuses a slot on): the buffers, to be retired with no
+/// lock held, and their bytes. Slots a recording holds stay in the pool.
+fn drain_idle_scratch<T>(pool: &ScratchPool<T>) -> (Vec<T>, u64) {
+    let idle: Vec<(u64, Arc<T>)> = {
+        let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
+        slots.extract_if(.., |(_, r)| Arc::get_mut(r).is_some()).collect()
+    };
+    let bytes = idle.iter().map(|s| s.0).sum();
+    // (out of the pool, each Arc is the only one)
+    (idle.into_iter().filter_map(|(_, r)| Arc::into_inner(r)).collect(), bytes)
+}
+
 /// When every build of one level aliases the same title scratch, leave the
 /// largest one there. This can fit an entire segment in the bounded pool
 /// even when redirecting the second build alone would exhaust it.
@@ -7887,6 +7976,25 @@ mod build_batch_tests {
     }
 
     #[test]
+    fn pressure_drains_only_idle_scratch_and_the_pool_refills() {
+        let pool = super::ScratchPool::default();
+        let held = super::pooled_scratch(&pool, 1, |n| Some(n)).unwrap();
+        drop(super::pooled_scratch(&pool, 256 << 10, |n| Some(n)).unwrap());
+        drop(super::pooled_scratch(&pool, 1 << 20, |n| Some(n)).unwrap());
+        // The idle slots go, with their bytes; the one a recording holds stays.
+        let (idle, bytes) = super::drain_idle_scratch(&pool);
+        assert_eq!((idle.len(), bytes), (2, (256 << 10) + (1 << 20)));
+        assert_eq!(pool.lock().unwrap().len(), 1);
+        assert!(super::drain_idle_scratch(&pool).0.is_empty());
+        // Released by its recording, the held slot drains on the next trim.
+        drop(held);
+        assert_eq!(super::drain_idle_scratch(&pool), (vec![64 << 10], 64 << 10));
+        // An emptied pool makes and keeps scratch again.
+        assert_eq!(*super::pooled_scratch(&pool, 1, |n| Some(n)).unwrap(), 64 << 10);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn larger_spawn_can_replace_an_idle_small_slot() {
         let pool = super::ScratchPool::default();
         let busy: Vec<_> = (0..super::SCRATCH_SLOTS).map(|_| super::pooled_scratch(&pool, 1, Some).unwrap()).collect();
@@ -8226,27 +8334,88 @@ mod build_batch_tests {
 
 #[cfg(test)]
 mod compact_budget_tests {
-    use super::{compact_budget, compact_refund};
+    use super::{
+        COMPACT_BYTES, COMPACT_BYTES_OVER_TARGET, CompactBytes, CompactFrame, compact_budget, compact_bytes_most,
+        compact_refund,
+    };
+
+    const MB: u64 = 1 << 20;
+
+    fn start() -> CompactFrame {
+        CompactFrame { frame: u64::MAX, copies: 0, bytes: 0 }
+    }
 
     #[test]
     fn prebuilt_compaction_is_bounded_per_frame_not_per_recording() {
-        let mut state = (u64::MAX, 0);
+        let mut state = start();
+        let copies = |state: &mut CompactFrame, frame, most| compact_budget(state, frame, most, u64::MAX).0;
         // The first top-level recording of frame 7 reserves the whole budget
         // and gives back what its walk did not find.
-        assert_eq!(compact_budget(&mut state, 7, 64), 64);
-        compact_refund(&mut state, 7, 64 - 40);
+        assert_eq!(copies(&mut state, 7, 64), 64);
+        compact_refund(&mut state, 7, 64 - 40, 0);
         // Later recordings of the frame share the rest, then walk nothing.
-        assert_eq!(compact_budget(&mut state, 7, 64), 24);
-        compact_refund(&mut state, 7, 0);
-        assert_eq!(compact_budget(&mut state, 7, 64), 0);
-        compact_refund(&mut state, 7, 0);
+        assert_eq!(copies(&mut state, 7, 64), 24);
+        compact_refund(&mut state, 7, 0, 0);
+        assert_eq!(copies(&mut state, 7, 64), 0);
+        compact_refund(&mut state, 7, 0, 0);
         // A refund for a frame gone by never feeds the next one.
-        assert_eq!(compact_budget(&mut state, 8, 64), 64);
-        compact_refund(&mut state, 7, 64);
-        assert_eq!(compact_budget(&mut state, 8, 64), 0);
+        assert_eq!(copies(&mut state, 8, 64), 64);
+        compact_refund(&mut state, 7, 64, 0);
+        assert_eq!(copies(&mut state, 8, 64), 0);
         // A larger budget under memory pressure applies at once.
-        assert_eq!(compact_budget(&mut state, 8, 256), 192);
-        assert_eq!(compact_budget(&mut state, 9, 0), 0);
+        assert_eq!(copies(&mut state, 8, 256), 192);
+        assert_eq!(copies(&mut state, 9, 0), 0);
+    }
+
+    #[test]
+    fn compaction_bytes_are_paced_per_frame_and_refunded() {
+        let mut state = start();
+        // Frame 3's first walk reserves all 16 MiB and copies 10 of them.
+        let (_, bytes) = compact_budget(&mut state, 3, 64, 16 * MB);
+        assert_eq!(bytes, CompactBytes { left: 16 * MB, fresh: true });
+        compact_refund(&mut state, 3, 63, 6 * MB);
+        // The next recording of the frame shares the 6 left and is not fresh.
+        let (_, bytes) = compact_budget(&mut state, 3, 64, 16 * MB);
+        assert_eq!(bytes, CompactBytes { left: 6 * MB, fresh: false });
+        assert!(bytes.admits(0, 6 * MB));
+        assert!(!bytes.admits(0, 6 * MB + 1));
+        assert!(!bytes.admits(4 * MB, 3 * MB));
+        compact_refund(&mut state, 3, 64, 6 * MB);
+        // A walk that found nothing gives all back: the frame is fresh again.
+        let mut idle = start();
+        let (n, b) = compact_budget(&mut idle, 4, 64, 16 * MB);
+        compact_refund(&mut idle, 4, n, b.left);
+        assert!(compact_budget(&mut idle, 4, 64, 16 * MB).1.fresh);
+        // A new frame starts over.
+        let (_, bytes) = compact_budget(&mut state, 4, 64, 16 * MB);
+        assert_eq!(bytes, CompactBytes { left: 16 * MB, fresh: true });
+    }
+
+    #[test]
+    fn a_frames_first_copy_goes_over_the_whole_allowance_only_once() {
+        let mut state = start();
+        let (_, bytes) = compact_budget(&mut state, 5, 64, 16 * MB);
+        // One 40 MiB structure is never starved: it is the frame's first copy.
+        assert!(bytes.admits(0, 40 * MB));
+        // Nothing joins it once it went over.
+        assert!(!bytes.admits(40 * MB, 256));
+        compact_refund(&mut state, 5, 63, bytes.left.saturating_sub(40 * MB));
+        // The frame is spent for every later recording.
+        let (_, later) = compact_budget(&mut state, 5, 64, 16 * MB);
+        assert_eq!(later, CompactBytes { left: 0, fresh: false });
+        assert!(!later.admits(0, 256));
+    }
+
+    #[test]
+    fn over_target_cards_compact_faster() {
+        let mut f = crate::cardmem::Figures { budget: 0, system: 0, used: 1 };
+        assert_eq!(compact_bytes_most(None), COMPACT_BYTES);
+        assert_eq!(compact_bytes_most(Some(f)), COMPACT_BYTES);
+        f.budget = 8 << 30;
+        f.used = f.target();
+        assert_eq!(compact_bytes_most(Some(f)), COMPACT_BYTES);
+        f.used += 1;
+        assert_eq!(compact_bytes_most(Some(f)), COMPACT_BYTES_OVER_TARGET);
     }
 }
 
@@ -11124,6 +11293,8 @@ mod prebuilt_tests {
 
     const NAME: u64 = 0x7A5E_CA00_0000;
     static SLAB_TEST: Mutex<()> = Mutex::new(());
+    /// A walk with no byte pacing ([`CompactBytes`]).
+    const UNPACED: CompactBytes = CompactBytes { left: u64::MAX, fresh: true };
 
     fn submitted() -> (Versions<u32>, u64) {
         let mut v = Versions::<u32>::new();
@@ -11506,16 +11677,16 @@ mod prebuilt_tests {
             let first = record(source(old.clone()));
             check_count(0);
             assert!(compaction_map().is_none(), "skip the walk before COPY_ACCESS");
-            assert!(candidates(64).is_empty());
+            assert!(candidates(64, UNPACED).is_empty());
             first.submit();
             check_count(1);
             assert!(compaction_map().is_some());
-            assert!(candidates(64).iter().any(|c| c.0 == NAME));
+            assert!(candidates(64, UNPACED).iter().any(|c| c.0 == NAME));
             let mut no_query = source(old.clone());
             no_query.compacted = None;
             let pending = record(no_query);
             check_count(1);
-            assert!(!candidates(64).iter().any(|c| c.0 == NAME));
+            assert!(!candidates(64, UNPACED).iter().any(|c| c.0 == NAME));
             drop(pending);
             check_count(1);
             let mut replacement = source(old);
@@ -11532,6 +11703,39 @@ mod prebuilt_tests {
             assert!(current(NAME).unwrap().lease.as_ref().unwrap().title);
             let removed = gone(map().as_mut().unwrap(), NAME);
             drop(removed);
+            check_count(0);
+        });
+    }
+
+    #[test]
+    fn a_byte_paced_walk_resumes_at_the_copy_it_stopped_at() {
+        with_slabs(|device| {
+            let mut batch = Recordings::default();
+            {
+                let mut guard = map();
+                let m = guard.get_or_insert_with(BTreeMap::new);
+                batch.put(m, NAME, 31, source(lease(device, 1024, false)));
+                batch.put(m, NAME + 1, 31, source(lease(device, 1024, false)));
+            }
+            batch.submit();
+            check_count(2);
+            // A spent frame's walk takes no copy over what is left.
+            let spent = CompactBytes { left: 511, fresh: false };
+            assert!(candidates(64, spent).is_empty());
+            // Room for one 512-byte copy: the next walk takes the other one.
+            let one = CompactBytes { left: 600, fresh: false };
+            let first = candidates(64, one);
+            let second = candidates(64, one);
+            assert_eq!((first.len(), second.len()), (1, 1));
+            assert_eq!(first[0].2, 512);
+            assert_ne!(first[0].0, second[0].0, "the paced copy is taken first next frame");
+            // A frame's first copy goes over the whole allowance.
+            assert_eq!(candidates(64, CompactBytes { left: 0, fresh: true }).len(), 1);
+            assert_eq!(candidates(64, UNPACED).len(), 2);
+            for at in [NAME, NAME + 1] {
+                let removed = gone(map().as_mut().unwrap(), at);
+                drop(removed);
+            }
             check_count(0);
         });
     }
@@ -11560,7 +11764,7 @@ mod prebuilt_tests {
             }
             check_count(1);
             let mut access = ListAccess::new(2);
-            let found = candidates(64);
+            let found = candidates(64, UNPACED);
             assert_eq!(found, [(NAME, build, 512, title)]);
             let new = lease(device, found[0].2, found[0].3);
             assert!(claim_compactions(&mut access, &[(NAME, build, 256, new.clone())]).is_empty());
