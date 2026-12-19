@@ -3550,6 +3550,31 @@ pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
     thin::submitted(lists)
 }
 
+/// A submission's title lists closed on the title's thread, their
+/// translation waited for later, possibly on another thread
+/// ([`ThinClosed::wait`]; `LARP_SUBMIT_AHEAD_WAIT=worker`). It keeps their
+/// recordings, and so the lists of ours they go to, until then.
+pub(crate) struct ThinClosed(thin::Closed);
+
+impl ThinClosed {
+    /// The title's lists submitted.
+    pub(crate) fn lists(&self) -> usize {
+        self.0.lists()
+    }
+
+    /// What [`thin_submitted`] returns for the same lists: the lists of ours
+    /// made from them (each translated to its end), in order.
+    pub(crate) fn wait(self) -> Vec<This> {
+        self.0.wait()
+    }
+}
+
+/// [`thin_submitted`]'s first half: closes `lists` (calls written down) and
+/// marks them submitted, without waiting for their translation.
+pub(crate) fn thin_close(lists: &[This]) -> ThinClosed {
+    ThinClosed(thin::close(lists, false))
+}
+
 /// Title lists closed with only state recorded that were never translated,
 /// reset or closed on the host (VODKA v0.7.7 B5), since the start.
 pub(crate) fn empty_lists_elided() -> u64 {

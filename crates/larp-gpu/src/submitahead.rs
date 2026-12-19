@@ -130,12 +130,9 @@ fn wait_here(asked: Option<&str>) -> bool {
 }
 
 /// Whether written-down submissions wait for their translation on
-/// `larp-submit-ahead` ([`wait_here`]). Read once, only while submit ahead
-/// is on.
-// TODO(post-merge): queue.rs ExecuteCommandLists routes written submissions
-// through a `Work::Written` push when this is true (needs list::ThinClosed and
-// queue::run_written); register LARP_SUBMIT_AHEAD_WAIT in manifest RUNTIME_ONLY.
-#[allow(dead_code)]
+/// `larp-submit-ahead` ([`wait_here`]): `ExecuteCommandLists` closes them
+/// and queues a [`Work::Written`] ([`push_written`]). Read once, only while
+/// submit ahead is on.
 pub(crate) fn waits_for_translation() -> bool {
     static HERE: OnceLock<bool> = OnceLock::new();
     *HERE.get_or_init(|| {
@@ -183,6 +180,9 @@ static OUTSTANDING: AtomicU64 = AtomicU64::new(0);
 enum Work {
     /// A detached title submission.
     Lists(crate::queue::Ahead),
+    /// A title submission whose lists' translation is waited for here
+    /// before it is detached (`LARP_SUBMIT_AHEAD_WAIT=worker`).
+    Written(crate::queue::WrittenDown),
     /// A queue `Signal` or `Wait`.
     Call(Box<dyn FnOnce() + Send>),
 }
@@ -332,7 +332,7 @@ fn push(work: Work) {
         line.blocked_producers -= 1;
     }
     let idle = line.done == line.pushed;
-    if matches!(work, Work::Lists(_)) {
+    if work.submits() {
         OUTSTANDING.fetch_add(1, Relaxed);
     }
     let at = Instant::now();
@@ -356,6 +356,16 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
     push(Work::Lists(ahead));
+    add(TAKE_US, began.elapsed().as_micros() as u64);
+}
+
+/// Enqueues a title submission closed on the title's thread whose lists'
+/// translation is waited for on `larp-submit-ahead` (closed starting at
+/// `began`; [`waits_for_translation`]).
+pub(crate) fn push_written(written: crate::queue::WrittenDown, began: Instant) {
+    add(CALLS, 1);
+    add(LISTS, written.lists() as u64);
+    push(Work::Written(written));
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
@@ -397,7 +407,15 @@ fn wait_all(why: Drain) {
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(),
+        Work::Written(written) => written.run(),
         Work::Call(call) => call(),
+    }
+}
+
+impl Work {
+    /// A title submission (counted in [`OUTSTANDING`]).
+    fn submits(&self) -> bool {
+        matches!(self, Work::Lists(_) | Work::Written(_))
     }
 }
 
@@ -463,7 +481,7 @@ fn worker() {
             delay_sum += delay;
             delay_max = delay_max.max(delay);
             late += u64::from(delay > LATE_US);
-            let lists = matches!(work, Work::Lists(_));
+            let lists = work.submits();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
                 // Mirror the title-thread FFI boundary where unwinding is impossible.
                 tracing::error!(
@@ -650,6 +668,20 @@ mod tests {
     }
 
     /// `LARP_SUBMIT_AHEAD_WAIT` keeps the title's thread unless `worker`.
+    #[test]
+    fn a_written_submission_counts_as_one_and_waits_for_nothing_closed() {
+        let closed = crate::list::thin_close(&[]);
+        let written = super::Work::Written(crate::queue::WrittenDown::new(std::ptr::null(), closed));
+        assert!(written.submits(), "outstanding like a detached submission");
+        assert!(!super::Work::Call(Box::new(|| {})).submits());
+        let super::Work::Written(written) = written else { unreachable!() };
+        assert_eq!(written.lists(), 0);
+        // No title list closed: nothing to wait for, nothing submitted.
+        let closed = crate::list::thin_close(&[]);
+        assert_eq!(closed.lists(), 0);
+        assert!(closed.wait().is_empty());
+    }
+
     #[test]
     fn translation_wait_stays_on_the_title_thread_unless_worker() {
         assert!(!super::wait_here(None), "unset: title");
