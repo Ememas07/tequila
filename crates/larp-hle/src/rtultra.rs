@@ -41,6 +41,13 @@ const LIVE_REMAP: [usize; 3] = [0x0876_E160, 0x0876_E170, 0x0876_E180];
 const GI_TIER: usize = 0x06B4_DEF4;
 const SR_UPSCALE: usize = 0x06B4_DF58;
 const PROBE_CLAMP: usize = 0x06B4_DC88;
+// Adapted from NEAT v0.2.0, GPL-3.0-or-later. Screen Probes reset uses
+// cmp r15d, esi / cmovae r15d, esi to keep min(previous spacing, row[0]).
+// After Ultra -> High that can leave PROBE_CLAMP at 8 instead of 32.
+// Keep the flags and take the selected row unconditionally (mov r15d, esi / nop).
+const PROBE_LATCH: usize = 0x01EE_805E;
+const PROBE_LATCH_OLD: [u8; 7] = [0x41, 0x39, 0xF7, 0x44, 0x0F, 0x43, 0xFE];
+const PROBE_LATCH_NEW: [u8; 7] = [0x41, 0x39, 0xF7, 0x41, 0x89, 0xF7, 0x90];
 const TILE_BUF_A: usize = 0x0876_E640;
 const TILE_VIEW_A: usize = 0x0876_E660;
 const TILE_BUF_B: usize = 0x0876_E680;
@@ -404,22 +411,27 @@ unsafe fn write_q2_row(base: usize, atlas_32: bool) {
     }
 }
 
-unsafe fn write_q3_row(base: usize, reset_clamp: bool) {
-    let (spacing, mult, scale) = q3_probes();
+// The fallback thread can change reflection passes as RR comes and goes.
+// Only the title's Screen Probes reset should commit live probe spacing.
+unsafe fn write_q3_caps(base: usize) {
     let (cap, passes) = if denoise_active_now() { (2, 2) } else { (1, 0) };
     unsafe {
-        write(base, Q3_PROBE_SPACING, spacing);
-        write(base, Q3_PROBE_MULT, mult);
-        write(base, Q3_PROBE_SCALE, scale);
         write(base, Q3_CAPS[0], cap);
         write(base, Q3_CAPS[1], cap);
         write(base, Q3_CAPS[2], passes);
+    }
+}
+
+unsafe fn write_q3_row(base: usize) {
+    let (spacing, mult, scale) = q3_probes();
+    unsafe {
+        write_q3_caps(base);
+        write(base, Q3_PROBE_SPACING, spacing);
+        write(base, Q3_PROBE_MULT, mult);
+        write(base, Q3_PROBE_SCALE, scale);
         // Retail Q3 starts at 32. Restore the mirror-safe width on every SR reset.
         if !probe_atlas_32_enabled() {
             write(base, Q3 + PROBE_ATLAS, 16i32);
-        }
-        if reset_clamp {
-            write(base, PROBE_CLAMP, spacing.max(8));
         }
     }
 }
@@ -429,7 +441,7 @@ unsafe extern "C" fn on_sr_reset(_regs: *mut larp_loader::callhook::Regs) {
     unsafe {
         guard_q3(base);
         if Q3_READY.load(Relaxed) {
-            write_q3_row(base, true);
+            write_q3_row(base);
         }
         sync_upscale(base);
     }
@@ -457,6 +469,14 @@ unsafe extern "C" fn on_sr_destroy(_regs: *mut larp_loader::callhook::Regs) {
     }
 }
 
+// SAFETY: site is mapped code, seven bytes long, with no title threads running.
+unsafe fn patch_probe_latch(site: usize) {
+    // patch_bytes verifies both instructions and restores page protection.
+    if let Err(e) = unsafe { larp_loader::callhook::patch_bytes(site, &PROBE_LATCH_OLD, &PROBE_LATCH_NEW) } {
+        tracing::warn!("RT Ultra: Screen Probes spacing patch skipped ({e})");
+    }
+}
+
 /// Installs always-on Q3 guards, SR_RESET/SR_DESTROY hooks, and optional Experimental RT / live preset.
 pub fn install(base: usize) {
     BASE.store(base, Relaxed);
@@ -466,6 +486,8 @@ pub fn install(base: usize) {
     if upscale != 1 {
         tracing::warn!(upscale, "RT Ultra: SR_UPSCALE is not retail 1; leaving upscale switch alone");
     }
+    // SAFETY: run.rs selects the retail image before starting any title thread.
+    unsafe { patch_probe_latch(base + PROBE_LATCH) };
     let reset = unsafe { larp_loader::callhook::hook_entry(base + SR_RESET, &SR_RESET_ENTRY, on_sr_reset) };
     let destroy = unsafe { larp_loader::callhook::hook_entry(base + SR_DESTROY, &SR_DESTROY_ENTRY, on_sr_destroy) };
     if let Err(e) = &reset {
@@ -511,7 +533,7 @@ pub fn install(base: usize) {
         if !q3_bad.is_empty() {
             tracing::warn!("RT Ultra: full-res Q3 mismatch ({}); Q2+ active only", q3_bad.join(", "));
         } else if reset.is_ok() && destroy.is_ok() && UPSCALE_OK.load(Relaxed) {
-            unsafe { write_q3_row(base, true) };
+            unsafe { write_q3_row(base) };
             Q3_READY.store(true, Relaxed);
         }
         let (spacing, ..) = q3_probes();
@@ -711,7 +733,7 @@ pub fn frame() {
             unsafe { apply_tune(base, t) };
             if WROTE.swap(which, Relaxed) != which {
                 if Q3_READY.load(Relaxed) {
-                    unsafe { write_q3_row(base, false) };
+                    unsafe { write_q3_caps(base) };
                 }
                 tracing::info!(
                     preset = preset_log_name(which),
@@ -726,7 +748,7 @@ pub fn frame() {
                     unsafe { write_globals(base, stock) };
                 }
                 if Q3_READY.load(Relaxed) {
-                    unsafe { write_q3_row(base, false) };
+                    unsafe { write_q3_caps(base) };
                 }
                 tracing::info!("RT Ultra: restored stock reflection denoiser while DLSS Ray Reconstruction is not denoising");
             }
@@ -864,6 +886,31 @@ mod tests {
     }
 
     #[test]
+    fn probe_latch_requires_the_exact_retail_instructions() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: isolated page, never executed. Exercise the same checked
+        // patch and page-protection path used at install.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!page.is_null());
+            let site = page.cast::<[u8; 7]>();
+            let mut wrong = PROBE_LATCH_OLD;
+            wrong[6] ^= 1;
+            site.write(wrong);
+            patch_probe_latch(site as usize);
+            assert_eq!(site.read(), wrong);
+            site.write(PROBE_LATCH_OLD);
+            patch_probe_latch(site as usize);
+            assert_eq!(site.read(), [0x41, 0x39, 0xF7, 0x41, 0x89, 0xF7, 0x90]);
+            patch_probe_latch(site as usize);
+            assert_eq!(site.read(), PROBE_LATCH_NEW);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
     fn experimental_rows_keep_ssr_steps_independent_of_the_mirror_guard() {
         // Aligned backing for both quality rows through the spacing clamp.
         let mut rows = vec![0u32; (PROBE_CLAMP - Q2) / 4 + 1];
@@ -875,13 +922,24 @@ mod tests {
             assert_eq!(read::<i32>(base, Q2 + PROBE_ATLAS), 16);
             write_q2_row(base, true);
             assert_eq!(read::<i32>(base, Q2 + PROBE_ATLAS), 32);
-            for reset in [true, false] {
-                write(base, Q3 + PROBE_ATLAS, 32i32);
-                write_q3_row(base, reset);
-                let width = if probe_atlas_32_enabled() { 32 } else { 16 };
-                assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), width);
-                assert_eq!(read::<i32>(base, PROBE_CLAMP), q3_probes().0.max(8));
-            }
+            write(base, Q3 + PROBE_ATLAS, 32i32);
+            write(base, PROBE_CLAMP, 16i32);
+            write_q3_row(base);
+            let width = if probe_atlas_32_enabled() { 32 } else { 16 };
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), width);
+            assert_eq!(read::<i32>(base, Q3_PROBE_SPACING), q3_probes().0);
+            assert_eq!(read::<i32>(base, PROBE_CLAMP), 16);
+
+            // A denoiser transition must leave both the table layout and the
+            // live spacing alone, including when another tier is active.
+            write(base, Q3_PROBE_SPACING, 8i32);
+            write(base, Q3 + PROBE_ATLAS, 32i32);
+            write(base, Q3_CAPS[0], 16i32);
+            write_q3_caps(base);
+            assert_ne!(read::<i32>(base, Q3_CAPS[0]), 16);
+            assert_eq!(read::<i32>(base, Q3_PROBE_SPACING), 8);
+            assert_eq!(read::<i32>(base, Q3 + PROBE_ATLAS), 32);
+            assert_eq!(read::<i32>(base, PROBE_CLAMP), 16);
         }
     }
 

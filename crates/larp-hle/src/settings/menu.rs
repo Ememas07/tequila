@@ -1271,6 +1271,29 @@ fn dof_enabled() -> bool {
     (picture().dof.expect("live depth of field").read)() > 0.0
 }
 
+impl super::Opt {
+    // A frame reset rebuilds render targets but does not guarantee fresh GI
+    // probe state. Keep the running tier through unrelated settings applies.
+    // Use this policy for both saving and every menu indication of timing.
+    fn menu_when(&self, live: bool) -> When {
+        if self.def.key == "global_illumination_quality" {
+            When::Start("changing GI during play can cause moving lights")
+        } else {
+            self.when(live)
+        }
+    }
+
+    fn running_text(&self) -> String {
+        // A saved Ultra is held at High unless explicitly enabled at launch.
+        if self.def.key == "global_illumination_quality"
+            && let Some(tier) = super::effective_block_value(self.def.key, self.written(), self.title)
+        {
+            return self.number(tier);
+        }
+        self.text(self.running)
+    }
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
@@ -1303,7 +1326,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     opt.wanted = to;
     let saved = format!("written to {}", s.path.display());
-    let when = match (dof, opt.when(s.live)) {
+    let when = match (dof, opt.menu_when(s.live)) {
         _ if vignette => {
             opt.running = to;
             Vignette::apply(opt.written());
@@ -1787,12 +1810,12 @@ fn show(s: &mut State) {
                     format!("< {} >", opt.text(pick(e))),
                     Tone::Value,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
+                let (w, t) = when_text(opt.menu_when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
                 spans.push(span(VALUE_AT, opt.text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
+                let (w, t) = when_text(opt.menu_when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
         }
@@ -1849,14 +1872,14 @@ fn show(s: &mut State) {
                 ("Applies now and saves to settings.ini. Launch overrides still take priority.".into(), Tone::Now, status.into())
             }
             _ => {
-                let when = o.when(s.live);
+                let when = o.menu_when(s.live);
                 let tone = if matches!(when, When::Now | When::Reset) {
                     Tone::Now
                 } else {
                     Tone::Later
                 };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
+                    format!("This run: {}.", o.running_text())
                 } else {
                     super::ours_status(o.def)
                 };
@@ -2671,15 +2694,30 @@ mod tests {
 
     #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
+        check_restart_quality("reflection_quality", 0x4c4, 3);
+    }
+
+    #[test]
+    fn gi_quality_waits_for_restart_in_both_directions() {
+        check_restart_quality("global_illumination_quality", 0x4a8, 3);
+    }
+
+    #[test]
+    fn gi_restart_preserves_the_default_ultra_clamp() {
+        check_restart_quality("global_illumination_quality", 0x4a8, 2);
+    }
+
+    fn check_restart_quality(key: &str, offset: usize, ultra: i32) {
         use crate::settings::{BLOCK_SIZE, applying, load};
         use std::sync::atomic::Ordering;
 
         // load and applying touch process-wide settings shared with other tests.
-        const CHILD: &str = "LARP_TEST_REFLECTION_RESTART";
+        const CHILD: &str = "LARP_TEST_QUALITY_RESTART";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
                 .env(CHILD, "1")
+                .env("LARP_RT_GI_ULTRA", if ultra == 3 { "1" } else { "0" })
                 .output()
                 .unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2691,22 +2729,23 @@ mod tests {
             return;
         }
 
-        let root = std::env::temp_dir().join(format!("larp-reflections-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("larp-quality-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("settings.ini");
-        std::fs::write(&path, "[untested]\nreflection_quality = default\n").unwrap();
+        std::fs::write(&path, format!("[untested]\n{key} = default\n")).unwrap();
         let apply = |title: i32| {
             let mut block = [0u8; BLOCK_SIZE];
-            block[0x4c4..0x4c8].copy_from_slice(&title.to_le_bytes());
+            block[offset..offset + 4].copy_from_slice(&title.to_le_bytes());
             // SAFETY: this test owns a complete, writable settings block.
             unsafe { applying(block.as_mut_ptr()) };
-            i32::from_le_bytes(block[0x4c4..0x4c8].try_into().unwrap())
+            i32::from_le_bytes(block[offset..offset + 4].try_into().unwrap())
         };
         load(path.clone());
         assert_eq!(apply(0), 0);
         for (actions, saved, title, current, next) in [
-            (&[LEFT][..], "ultra", 0, 0, 3),
-            (&[RIGHT, RIGHT][..], "low", 1, 3, 0),
+            (&[LEFT][..], "ultra", 0, 0, ultra),
+            (&[LEFT][..], "high", 1, ultra, 2),
+            (&[RIGHT, RIGHT, RIGHT][..], "low", 1, 2, 0),
             (&[LEFT][..], "default", 1, 0, 1),
         ] {
             {
@@ -2716,7 +2755,7 @@ mod tests {
                 s.menu.page = UNTESTED_PAGE;
                 let rows = on_page(s, UNTESTED_PAGE);
                 let row = rows.iter()
-                    .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.key == "reflection_quality"))
+                    .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.key == key))
                     .unwrap();
                 s.menu.cursor[UNTESTED_PAGE] = row;
                 act_on(s, CONFIRM);
@@ -2728,15 +2767,18 @@ mod tests {
                     unreachable!()
                 };
                 let opt = &s.opts[i];
-                assert_eq!(when_text(opt.when(s.live)).0, "next start");
+                assert_eq!(when_text(opt.menu_when(s.live)).0, "next start");
                 assert_ne!(opt.wanted, opt.running);
+                if opt.running.is_some() {
+                    assert_eq!(opt.running_text(), opt.number(f64::from(current)));
+                }
                 assert_eq!(opt.queued, None);
                 assert!(!QUEUED.load(Ordering::Acquire));
             }
             assert_eq!(apply(title), current);
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
-                format!("[untested]\nreflection_quality = {saved}\n")
+                format!("[untested]\n{key} = {saved}\n")
             );
             load(path.clone());
             assert_eq!(apply(1), next);
@@ -2747,7 +2789,7 @@ mod tests {
         s.live = true;
         for (key, when) in [("mirror_quality", When::Reset), ("particle_quality", When::Now)] {
             let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
-            assert_eq!(s.opts[i].when(s.live), when);
+            assert_eq!(s.opts[i].menu_when(s.live), when);
             change(s, i, Some(1));
             assert_eq!(s.opts[i].queued, Some(Some(1)));
             assert!(QUEUED.swap(false, Ordering::AcqRel));
@@ -2819,7 +2861,7 @@ mod tests {
         let mut request = 0_u8;
         larp_gpu::dlss::reset_hooked(&raw mut request as usize);
         larp_gpu::dlss::render_thread_hooked();
-        assert_eq!(s.opts[i].when(s.live), When::Reset);
+        assert_eq!(s.opts[i].menu_when(s.live), When::Reset);
         let performance = s.opts[i].wanted;
         for choice in [None, performance, None] {
             change(&mut s, i, choice);
