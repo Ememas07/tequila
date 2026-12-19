@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Buffers of streamed memory on the card: pieces of the layer's own
 //! buffers, named by addresses of the layer's.
 //!
@@ -36,10 +37,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on [`chunk_size`], not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -111,7 +112,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -127,12 +128,9 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
-/// The bytes of a large buffer that get their memory together: large enough
-/// that the pieces made and released each frame map and unmap few of them
-/// (a mapping is an operation on the graphics queue, which the copy queue
-/// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
-pub(crate) const CHUNK: u64 = 4 << 20;
+/// Sparse geometry chunks, in bytes. Both divide LARGE into whole tiles.
+pub(crate) const CHUNK_NORMAL: u64 = 4 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -141,6 +139,49 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+fn parse_chunk_override(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1" => Some(1 << 20),
+        "2" => Some(2 << 20),
+        "4" => Some(4 << 20),
+        _ => None,
+    }
+}
+
+fn chunk_size_for(tight: bool, override_bytes: Option<u64>) -> u64 {
+    override_bytes.unwrap_or(if tight { CHUNK_TIGHT } else { CHUNK_NORMAL })
+}
+
+/// Latch the chunk size and heap policy together. A size override does not
+/// change how many chunks a heap holds. Do not keep a pre-host default.
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: OnceLock<(u64, bool)> = OnceLock::new();
+    if let Some(&sizing) = SIZING.get() {
+        return sizing;
+    }
+    // Coordinator: register LARP_GEOMETRY_CHUNK_MB in pipeline/manifest.rs RUNTIME_ONLY.
+    let override_bytes = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|raw| {
+        let parsed = parse_chunk_override(&raw);
+        if parsed.is_none() {
+            tracing::warn!("LARP_GEOMETRY_CHUNK_MB expects 1, 2 or 4, using automatic sizing");
+        }
+        parsed
+    });
+    if crate::host::host().is_none() {
+        return (chunk_size_for(false, override_bytes), false);
+    }
+    *SIZING.get_or_init(|| {
+        let tight = crate::heaps::geometry_tight();
+        let size = chunk_size_for(tight, override_bytes);
+        tracing::info!(chunk_mb = size >> 20, tight, overridden = override_bytes.is_some(), "pieces: geometry sparse chunk size");
+        (size, tight)
+    })
+}
+
+pub(crate) fn chunk_size() -> u64 {
+    geometry_sizing().0
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -890,7 +931,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk_size(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -950,6 +991,8 @@ impl State {
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
+        // Keep first-fit within geometry buffers. VODKA's experimental
+        // fullest-first placement increased peak VRAM on fast drives.
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
             let Some(free) = b.free.as_mut() else { continue };
@@ -1261,6 +1304,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         return;
     }
     let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
+    // Overlap fetching the source's first lines with the upload allocation.
+    crate::safecopy::prefetch_range(system as *const u8, len);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
@@ -1634,6 +1679,22 @@ pub(crate) fn released(system: usize, len: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_size_for_selects_2mib_on_tight_and_honors_valid_overrides() {
+        for (tight, default) in [(true, 2 << 20), (false, 4 << 20)] {
+            assert_eq!(chunk_size_for(tight, None), default);
+            for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
+                let chunk = chunk_size_for(tight, parse_chunk_override(raw));
+                assert_eq!(chunk, mib << 20);
+                assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk));
+            }
+            for invalid in ["", "0", "3", "8", "16", "-1", "2MB"] {
+                assert_eq!(parse_chunk_override(invalid), None);
+                assert_eq!(chunk_size_for(tight, parse_chunk_override(invalid)), default);
+            }
+        }
+    }
 
     #[test]
     fn late_submission_pins_geometry_until_its_own_fence() {
@@ -2250,10 +2311,10 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK_NORMAL];
+    let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
+        let mut held = [0u64; STEPS.len()];
+        let mut next = [0u64; STEPS.len()];
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
@@ -2268,15 +2329,16 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks of {} MiB mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -2286,6 +2348,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);
