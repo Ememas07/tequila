@@ -7,7 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use reqwest::blocking::Client;
+use reqwest::{
+    StatusCode, Url,
+    blocking::{Client, Response},
+    redirect::Policy,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
@@ -238,6 +242,13 @@ fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 || !allowed_update_url(attempt.url().as_str()) {
+                attempt.error("Unexpected updater redirect")
+            } else {
+                attempt.follow()
+            }
+        }))
         .user_agent(format!("TEQUILA-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
@@ -284,23 +295,96 @@ pub fn check() -> Result<UpdateInfo> {
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
-    let url = source.latest_api();
     let client = http_client(Duration::from_secs(20))?;
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if source == Source::GitHub {
-        request = request
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
-    }
-    let name = source.name();
-    let response = request
+    let response = client
+        .get(source.latest_api())
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .with_context(|| format!("Checking {name} for TEQUILA updates"))?;
+        .with_context(|| format!("Checking {} for TEQUILA updates", source.name()))?;
+    // Follow /latest without fetching the release HTML or spending another API request.
+    check_response(source, response, || {
+        client.head(source.latest_page()).send()
+    })
+}
+
+// Only accept one version segment from the configured repository. Never splice
+// arbitrary redirect paths, credentials or query strings into download URLs.
+fn github_release_tag<'a>(repo: &str, url: &'a Url) -> Option<&'a str> {
+    if url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let (prefix, tag) = path.rsplit_once("/releases/tag/")?;
+    if !prefix.strip_prefix('/')?.eq_ignore_ascii_case(repo)
+        || !tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || tag.ends_with('-')
+    {
+        return None;
+    }
+    parse_semver(tag)?;
+    Some(tag)
+}
+
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+// Pin both downloads to the same tag. The normal SHA-256 check is mandatory
+// even when the REST API could not supply asset metadata.
+fn github_page_info(page: Response) -> Result<UpdateInfo> {
     ensure!(
-        response.status().is_success(),
-        "{name} returned HTTP {}",
-        response.status()
+        page.status().is_success(),
+        "GitHub releases page returned HTTP {}",
+        page.status()
     );
+    let tag = github_release_tag(REPO, page.url())
+        .context("GitHub did not redirect to a valid release tag for this repository")?;
+    let version = tag.trim_start_matches(['v', 'V']);
+    let releases = format!("https://github.com/{REPO}/releases");
+    Ok(UpdateInfo {
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version: version.to_owned(),
+        update_available: is_newer(CURRENT_VERSION, version),
+        release_name: tag.to_owned(),
+        release_url: format!("{releases}/tag/{tag}"),
+        notes: String::new(),
+        asset_url: Some(format!("{releases}/download/{tag}/{ASSET_NAME}")),
+        asset_size: None,
+        checksums_url: Some(format!("{releases}/download/{tag}/{CHECKSUMS_NAME}")),
+        source: Source::GitHub.name().to_owned(),
+    })
+}
+
+fn check_response(
+    source: Source,
+    response: Response,
+    latest_page: impl FnOnce() -> reqwest::Result<Response>,
+) -> Result<UpdateInfo> {
+    let name = source.name();
+    let status = response.status();
+    if !status.is_success() {
+        if matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        ) || response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v == "0")
+        {
+            return latest_page()
+                .context("Resolving the latest GitHub release")
+                .and_then(github_page_info)
+                .map_err(|e| {
+                    anyhow!("{name} API returned HTTP {status}. Release fallback failed: {e:#}")
+                });
+        }
+        bail!("{name} returned HTTP {status}");
+    }
     let body = response
         .text()
         .with_context(|| format!("Reading the {name} release response"))?;
@@ -955,7 +1039,132 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::ResponseBuilderExt;
+    use tauri::http;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn latest_redirect_extracts_the_original_version_segment() {
+        for (suffix, tag) in [
+            ("v0.4.4", "v0.4.4"),
+            ("V1.2.3-rc.1/", "V1.2.3-rc.1"),
+            ("1.2.3?ref=latest#notes", "1.2.3"),
+        ] {
+            let url = Url::parse(&format!(
+                "https://github.com/Owner/Port/releases/tag/{suffix}"
+            ))
+            .unwrap();
+            assert_eq!(github_release_tag("owner/port", &url), Some(tag));
+        }
+    }
+
+    #[test]
+    fn latest_redirect_rejects_wrong_origin_repo_and_unsafe_tags() {
+        for raw in [
+            "http://github.com/o/p/releases/tag/v1",
+            "https://github.com.evil.example/o/p/releases/tag/v1",
+            "https://evil@github.com/o/p/releases/tag/v1",
+            "https://github.com:8443/o/p/releases/tag/v1",
+            "https://github.com/other/p/releases/tag/v1",
+            "https://github.com/o/p2/releases/tag/v1",
+            "https://github.com/o/p/releases/latest",
+            "https://github.com/o/p/releases/tag/",
+            "https://github.com/o/p/releases/tag/nightly",
+            "https://github.com/o/p/releases/tag/v1.2.3-/file",
+            "https://github.com/o/p/releases/tag/v1.2.3-rc%2Ffile",
+            "https://github.com/o/p/releases/tag/v1.2.3-rc%5Cfile",
+            "https://github.com/o/p/releases/tag/v1.2.3-",
+        ] {
+            assert_eq!(
+                github_release_tag("o/p", &Url::parse(raw).unwrap()),
+                None,
+                "{raw}"
+            );
+        }
+    }
+
+    fn page_response(status: u16, path: &str) -> Response {
+        http::Response::builder()
+            .status(status)
+            .url(Url::parse(&format!("https://github.com/{REPO}/releases/{path}")).unwrap())
+            .body("")
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn github_rate_limit_pins_both_downloads_to_the_redirect_tag() {
+        for status in [403, 429, 503] {
+            let mut api = http::Response::builder().status(status);
+            if status == 503 {
+                api = api.header("x-ratelimit-remaining", "0");
+            }
+            let info = check_response(Source::GitHub, api.body("limited").unwrap().into(), || {
+                Ok(page_response(200, "tag/v99.1.2?ref=latest"))
+            })
+            .unwrap();
+            let base = format!("https://github.com/{REPO}/releases");
+            assert!(info.update_available);
+            assert_eq!(info.latest_version, "99.1.2");
+            assert_eq!(info.release_name, "v99.1.2");
+            assert_eq!(info.release_url, format!("{base}/tag/v99.1.2"));
+            assert_eq!(
+                info.asset_url.unwrap(),
+                format!("{base}/download/v99.1.2/tequila-win64.zip")
+            );
+            assert_eq!(
+                info.checksums_url.unwrap(),
+                format!("{base}/download/v99.1.2/SHA256SUMS.txt")
+            );
+            assert_eq!(info.asset_size, None);
+            assert_eq!(info.source, Source::GitHub.name());
+        }
+        for version in ["0.0.0", CURRENT_VERSION] {
+            let page = page_response(200, &format!("tag/v{version}"));
+            assert!(!github_page_info(page).unwrap().update_available);
+        }
+    }
+
+    #[test]
+    fn github_fallback_reports_both_failures() {
+        for (page, expected) in [
+            (page_response(404, "tag/v1"), "404"),
+            (page_response(200, "latest"), "valid release tag"),
+        ] {
+            let api = http::Response::builder().status(403).body("").unwrap();
+            let err = check_response(Source::GitHub, api.into(), || Ok(page)).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("403") && message.contains(expected),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn github_preserves_successful_metadata_and_unrelated_errors() {
+        let no_page = || panic!("unexpected release fallback");
+        let body = r#"{"tag_name":"v99.1.2","body":"notes","assets":[
+            {"name":"tequila-win64.zip","browser_download_url":"https://github.com/zip","size":42}
+        ]}"#;
+        // The final request in the quota is still a successful API response.
+        let api = http::Response::builder()
+            .header("x-ratelimit-remaining", "0")
+            .body(body)
+            .unwrap();
+        let info = check_response(Source::GitHub, api.into(), no_page).unwrap();
+        assert_eq!(info.notes, "notes");
+        assert_eq!(info.asset_size, Some(42));
+        assert_eq!(info.asset_url.as_deref(), Some("https://github.com/zip"));
+        assert!(info.checksums_url.is_none());
+        for status in [200, 401, 404, 500, 503] {
+            let api = http::Response::builder()
+                .status(status)
+                .body("invalid")
+                .unwrap();
+            assert!(check_response(Source::GitHub, api.into(), no_page).is_err());
+        }
+    }
 
     #[test]
     fn semver_ordering_handles_v_prefix_and_prereleases() {
@@ -1211,10 +1420,32 @@ mod tests {
     #[test]
     #[ignore]
     fn github_release_is_usable() {
-        let info = check_source(Source::GitHub).expect("github answers");
-        assert_eq!(info.source, "github.com");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("github latest v{} {:?}", info.latest_version, info.asset_url);
+        let source = Source::GitHub;
+        let client = http_client(Duration::from_secs(20)).unwrap();
+        let limited = http::Response::builder().status(403).body("").unwrap();
+        let fallback = check_response(source, limited.into(), || {
+            client.head(source.latest_page()).send()
+        })
+        .expect("GitHub release redirect");
+        for url in [&fallback.asset_url, &fallback.checksums_url] {
+            let response = client.head(url.as_deref().unwrap()).send().unwrap();
+            assert!(response.status().is_success(), "{}", response.status());
+        }
+        for info in [
+            fallback,
+            check_source(source).expect("GitHub release check"),
+        ] {
+            assert_eq!(info.source, source.name());
+            assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
+            assert!(
+                info.checksums_url
+                    .as_deref()
+                    .is_some_and(allowed_update_url)
+            );
+            println!(
+                "github latest v{} {:?}",
+                info.latest_version, info.asset_url
+            );
+        }
     }
 }
