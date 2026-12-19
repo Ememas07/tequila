@@ -99,6 +99,7 @@ float filter_voxels(ByteAddressBuffer matBuf, uint matBase, uint foundBfOff,
                     uint3 foundDims, float3 foundGridPos, float falloffExp)
 {
     const bool positive = falloffExp > 0.0f;
+    const uint sliceStride = foundDims.x * foundDims.y;
     int3 baseCell = int3(floor(foundGridPos));
     float3 fracOff = 0.5f - foundGridPos;
     const float NEG_TWO_THIRDS = asfloat(0xbf2aaaabu);
@@ -122,6 +123,7 @@ float filter_voxels(ByteAddressBuffer matBuf, uint matBase, uint foundBfOff,
             float dy = fracOff.y + float(cy);
             float dxy2 = mad(dy, dy, dx2);
             if (positive & (dxy2 >= 2.25f)) continue;
+            uint rowBit = uint(cy) * foundDims.x + uint(cx);
 
             for (int oz = -1; oz <= 1; ++oz)
             {
@@ -134,18 +136,17 @@ float filter_voxels(ByteAddressBuffer matBuf, uint matBase, uint foundBfOff,
                     float d2 = mad(dz, dz, dxy2);
                     if (positive & (d2 >= 2.25f)) continue;
                     float t = saturate((sqrt(d2) - 1.5f) * NEG_TWO_THIRDS);
+                    bool linearWeight = falloffExp == 1.0f;
                     [branch]
-                    if (falloffExp == 1.0f)
-                        w = t;
-                    else if (falloffExp == 2.0f)
-                        w = t * t;
+                    if (linearWeight | (falloffExp == 2.0f))
+                        w = select(linearWeight, t, t * t);
                     else
                         w = exp2(falloffExp * log2(t));
                 }
 
                 if (inXY & (uint(cz) < foundDims.z))
                 {
-                    uint bitIdx = (uint(cz) * foundDims.y + uint(cy)) * foundDims.x + uint(cx);
+                    uint bitIdx = uint(cz) * sliceStride + rowBit;
                     uint wordOff = (bitIdx >> 5u) << 2u;
                     uint bits = matBuf.Load(raw_off(matBase, foundBfOff + wordOff));
                     if ((bits & (1u << (bitIdx & 31u))) != 0u)
@@ -160,7 +161,7 @@ float filter_voxels(ByteAddressBuffer matBuf, uint matBase, uint foundBfOff,
 }
 
 float voxel_visibility(uint tabA, uint tabB, ByteAddressBuffer matBuf, uint matBase,
-                       float3 position, ByteAddressBuffer voxCfgBuf, uint voxCfgBase,
+                       float3 position, ByteAddressBuffer voxCfgBuf, uint voxCfgBase, float maxDist,
                        ByteAddressBuffer objVoxBuf, uint objVoxBase, uint objOff)
 {
     uint volCount = min(objVoxBuf.Load(raw_off(objVoxBase, objOff)), 128u);
@@ -175,7 +176,6 @@ float voxel_visibility(uint tabA, uint tabB, ByteAddressBuffer matBuf, uint matB
 
     uint voxDescBase;
     ByteAddressBuffer voxDescBuf = open_raw(tabA, 2272u, voxDescBase);
-    float maxDist = max(asfloat(voxCfgBuf.Load(raw_off(voxCfgBase, 32u))), 0.0f);
 
     for (uint vi = 0u; vi < volCount; ++vi)
     {
@@ -310,10 +310,7 @@ PSOutput main(PSInput inp)
     float2 nTS_xy = mad(normRG, 2.0f, -1.0f);
     float nTS_z = sqrt(max(asfloat(0x38d1b717u), mad(-nTS_xy.x, nTS_xy.x, mad(-nTS_xy.y, nTS_xy.y, 1.0f))));
 
-    if (c84.x != 1.0f)
-    {
-        nTS_xy *= c84.x;
-    }
+    nTS_xy *= c84.x;
 
     const float faceSign = front ? 1.0f : -1.0f;
     float3 vtxN = inp.tc1 * faceSign;
@@ -365,7 +362,11 @@ PSOutput main(PSInput inp)
     // roughness before the volume walk so their inputs die outside the loops.
     uint voxCfgBase;
     ByteAddressBuffer voxCfgBuf = open_raw(tabA, 288u, voxCfgBase);
-    uint voxGlobalFlags = voxCfgBuf.Load(raw_off(voxCfgBase, 40u));
+    // +32 and +40 share a 16-byte block for heap bases. A wrapped
+    // address falls back to its own offset, a clamped one repeats X.
+    uint cfgAddr = raw_off(voxCfgBase, 32u);
+    uint3 cfg = voxCfgBuf.Load3(cfgAddr);
+    uint voxGlobalFlags = select(cfgAddr == RAW_MAX_OFFSET, cfg.x, cfg.z);
     bool useVolumes = (voxGlobalFlags & 1u) != 0u;
 
     // Only voxel tests and distance fade use the object record. Both
@@ -430,25 +431,11 @@ PSOutput main(PSInput inp)
 
     float invPrevW = rcp(inp.tc6.w);
     float2 mv = mad(jitterDelta, 0.5f, mad(inp.tc6.xy, invPrevW, -inp.svPos.xy));
-    if (applyFade)
-        mv *= motionFade;
+    mv *= motionFade;
 
     uint ditherInvBase;
     ByteAddressBuffer ditherInvBuf = open_raw(tabB, 32u, ditherInvBase); // 0x20
     bool invert = ditherInvBuf.Load(raw_off(ditherInvBase, 32u)) != 0u;
-
-    float voxOcc = 1.0f;
-    [branch]
-    if (useVolumes && (objFlags & 16u) == 0u)
-    {
-        ByteAddressBuffer objVoxBuf = ResourceDescriptorHeap[objSlot];
-        voxOcc = voxel_visibility(tabA, tabB, matBuf, matBase, inp.tc4, voxCfgBuf, voxCfgBase,
-                                  objVoxBuf, objVoxBase, objOff);
-    }
-
-    float opacity = voxOcc * inp.color3;
-    if (applyFade)
-        opacity *= opacityFade;
 
     uint ditherCfgBase;
     ByteAddressBuffer ditherCfgBuf = open_raw(tabA, 1600u, ditherCfgBase); // 0x640
@@ -458,12 +445,23 @@ PSOutput main(PSInput inp)
     float2 dither = asfloat(ditherCfgBuf.Load4(fadeOffset).xw);
     float ditherFadeW = dither.x;
     float alphaMul = fadeOffset == RAW_MAX_OFFSET ? dither.x : dither.y;
+    float alphaVal = saturate(scaledAlpha * alphaMul);
 
+    float voxOcc = 1.0f;
+    [branch]
+    if (useVolumes && (objFlags & 16u) == 0u)
+    {
+        ByteAddressBuffer objVoxBuf = ResourceDescriptorHeap[objSlot];
+        voxOcc = voxel_visibility(tabA, tabB, matBuf, matBase, inp.tc4, voxCfgBuf, voxCfgBase,
+                                  max(asfloat(cfg.x), 0.0f), objVoxBuf, objVoxBase, objOff);
+    }
+
+    float opacity = voxOcc * inp.color3;
+    if (applyFade)
+        opacity *= opacityFade;
     float invOp = 1.0f - opacity;
     float fadeFactor = select(invert, ditherFadeW * invOp, mad(-ditherFadeW, invOp, 1.0f));
-    float alphaVal = saturate(scaledAlpha * alphaMul);
-    if (ign > alphaVal * fadeFactor)
-        discard;
+    clip(-int(ign > alphaVal * fadeFactor));
 
     float invSpecR = 1.0f - specSample.r;
 
