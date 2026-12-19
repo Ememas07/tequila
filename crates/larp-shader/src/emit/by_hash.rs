@@ -22,8 +22,8 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`], [`LOOPS_OPEN`], with [`TILED_SHADOW_PAIRS`] and [`HAIR_SHADOWS`] for
-//!   the tiled shadow switches): a
+//!   [`CUBE_ARRAYS`], [`DECAL_GUARDED_RECIPROCALS`], [`STRIPPED_GONE`], [`LOOPS_OPEN`],
+//!   with [`TILED_SHADOW_PAIRS`] and [`HAIR_SHADOWS`] for the tiled shadow switches): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`], [`loops_open`]: the lists' analyses are general, the
 //!   lists say for which programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -761,6 +761,22 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// Partition the froxel columns between adjacent 8x8 groups.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+/// Lamp profile reads encode face + 8 * slice in the third coordinate of an
+/// `image_sample_lz`. Only the indicated instruction uses a cube-array view.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+/// Byte offsets of decal reciprocals that need finite input and output guards.
+/// The rsq/sqrt guards apply throughout both decal programs independently.
+const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[
+    (0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0]),
+];
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -776,6 +792,10 @@ pub(super) struct Lowering {
     pub chosen_samplers: bool,
     pub rounded_points: bool,
     pub submerged_volume_columns: bool,
+    // Coordinator: wire VODKA lower.rs array_kind and cube_direction plus shader.rs TextureCubeArray (kind 9).
+    pub cube_array_sample: Option<usize>,
+    // Coordinator: in lower.rs restrict level-2 decal rcp guards to these offsets, retaining the root guards.
+    pub decal_guarded_reciprocals: &'static [usize],
     /// [`OWN_BARRIERS`]: the dwords of LDS the program's own arrays take.
     pub own_barriers: Option<u32>,
     /// [`ORDERED_VIEWS`].
@@ -817,6 +837,8 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
+        decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
@@ -894,6 +916,8 @@ thread_local! {
             chosen_samplers: false,
             rounded_points: false,
             submerged_volume_columns: false,
+            cube_array_sample: None,
+            decal_guarded_reciprocals: &[],
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
@@ -1432,7 +1456,7 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
-            lds_title_bounds,
+            lds_title_bounds, cube_array_sample, decal_guarded_reciprocals,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1467,6 +1491,14 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
             f.u64(11);
             f.usize(from);
             f.usize(to);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(u64::from_le_bytes(*b"cube_arr"));
+            f.usize(offset);
+        }
+        if !decal_guarded_reciprocals.is_empty() {
+            f.u64(22);
+            f.list(decal_guarded_reciprocals, |f, &at| f.usize(at));
         }
         if lds_title_bounds {
             f.u64(LDS_TITLE_BOUNDS_TAG);
@@ -1802,7 +1834,9 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 22] = [
+        let tables: [(&str, Vec<u64>); 24] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
+            ("DECAL_GUARDED_RECIPROCALS", DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect()),
             ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
             ("HAIR_SHADOWS", HAIR_SHADOWS.to_vec()),
             ("RT_OPAQUE", RT_OPAQUE.to_vec()),
@@ -2248,6 +2282,67 @@ mod wave5_tests {
             let (raw, half) = (digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0)), digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.5)));
             assert!(raw.is_some() && half.is_some());
             assert_ne!(raw, half);
+        }
+    }
+
+    #[test]
+    fn decal_reciprocal_guards_are_scoped_to_three_machine_offsets() {
+        let decal = lowering_of(0xc418_3d3c_bee2_8e8e);
+        assert_eq!(decal.decal_guarded_reciprocals, &[0x33c, 0x2e64, 0x2ed0]);
+        let _entered = enter_lowering(decal);
+        for h in [0xb968_8048_2a17_f632, 0xc418_3d3c_bee2_8e8f, 0] {
+            let _other = enter_lowering(lowering_of(h));
+            assert!(current_lowering().decal_guarded_reciprocals.is_empty());
+        }
+        assert_eq!(current_lowering().decal_guarded_reciprocals, decal.decal_guarded_reciprocals);
+    }
+
+    #[test]
+    fn cube_array_samples_are_scoped_to_the_six_lamp_programs() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            let _lamp = enter_lowering(lowering_of(h));
+            assert_eq!(current_lowering().cube_array_sample, cube_arrays_on().then_some(offset));
+            assert_eq!(lowering_of(h ^ 1).cube_array_sample, None);
+        }
+        assert_eq!(current_lowering().cube_array_sample, None);
+    }
+
+    #[test]
+    fn each_lamp_profile_offset_keys_only_its_shader() {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24] = 32;
+        let container = Container::parse(&bytes).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for &(h, _) in CUBE_ARRAYS {
+            let key = rules_for_tune(&container, h, None);
+            if cube_arrays_on() {
+                assert_ne!(key, NO_RULES);
+                assert!(seen.insert(key), "distinct sample offsets must have distinct keys");
+            } else {
+                assert_eq!(key, NO_RULES);
+            }
+            assert_eq!(rules_for_tune(&container, h ^ 1, None), NO_RULES);
+        }
+    }
+
+    #[test]
+    fn alpha_water_and_portal_tiling_take_console_branches() {
+        for h in [0xa14c_1da4_be7b_9837, 0x5e7c_d6d3_557a_6c35, 0xac11_be2c_8599_804e] {
+            assert_eq!(rule_of(h), Some(Rule::ConsoleBranches), "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn all_reflection_ray_prepasses_keep_the_wave_and_guard_idle_lds_reads() {
+        for h in [
+            0xfd83_93c7_f4e0_e3da, 0x7168_dd78_1ca7_efb9,
+            0xd2b1_69b8_2f67_ec5b, 0xedb8_e662_37fc_38e6,
+            0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a,
+        ] {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            assert!(idle_lds_reads_of(h) && stripped_gone_of(h), "{h:016x}");
         }
     }
 
