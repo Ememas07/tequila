@@ -500,23 +500,8 @@ fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
                 ..ShaderTuneVec::EMPTY
             },
         )),
-        // Foliage (was NoFixedRemat): 8624/164 -> 8471/158, raw loads 431 -> 412,
-        // loop 2146 -> 1988, loop reads 148 -> 132.
-        0xadc5_c689_b055_2cc2 => Some((
-            OptProfile::BalancedRemat,
-            ShaderTuneVec {
-                licm_mode: Some(LicmMode::GuaranteedReads),
-                sink_lca: Some(SinkLcaMode::Off),
-                load_vec_span: Some(32),
-                ..TUNE_MESH_BYTE_EARLY
-            },
-        )),
-        // Mesh (RematOnly as in the NVIDIA Wave32 block): 6585/159 -> 6447/158, raw loads
-        // 340 -> 329, loop 1987 -> 1845, loop reads 140 -> 126.
-        0xdf4b_2c77_98c1_4c90 => Some((
-            OptProfile::RematOnly,
-            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), load_vec_span: Some(0), ..TUNE_MESH_BYTE_EARLY },
-        )),
+        // Foliage: 8506/185 -> 8421/182, loop reads 135 -> 132.
+        0xadc5_c689_b055_2cc2 => Some((OptProfile::NoFixedRemat, TUNE_MESH_BYTE_EARLY)),
         // Pixel (translation only; its HLSL stays retired; was PROFILES Standard): 1172/57 -> 1141/50,
         // raw loads 44 -> 40, loop 462 -> 423, loop reads 28 -> 23.
         0x6539_386a_badf_88c7 => Some((
@@ -1270,7 +1255,6 @@ mod tests {
             0x5630_e9f8_8a7b_f24d,
             0x3989_71d1_222d_8f95,
             0xadc5_c689_b055_2cc2,
-            0xdf4b_2c77_98c1_4c90,
             0x6539_386a_badf_88c7,
         ] {
             TEST_TUNED_HOST.set(Some(true));
@@ -1282,9 +1266,9 @@ mod tests {
             assert_eq!(tune_for(h), Some(tv), "{h:016x}");
             TEST_TUNED_HOST.set(Some(false));
             assert_eq!(measured_default(h), None, "{h:016x}");
-            // 89a6, 5630 and df4b also have the same profile in `opt_profile_of`'s NVIDIA
+            // 89a6 and 5630 also have the same profile in `opt_profile_of`'s NVIDIA
             // Wave32 block, which reads the process-wide host flags other tests set.
-            if !matches!(h, 0x89a6_2261_7919_c92a | 0x5630_e9f8_8a7b_f24d | 0xdf4b_2c77_98c1_4c90) {
+            if !matches!(h, 0x89a6_2261_7919_c92a | 0x5630_e9f8_8a7b_f24d) {
                 assert_eq!(opt_profile_of(h), super::super::OptProfile::Auto, "{h:016x}");
             }
             assert_eq!(tune_for(h), None, "{h:016x}");

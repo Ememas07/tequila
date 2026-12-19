@@ -59,9 +59,11 @@
 //   its descriptor table s5 +0x40 (0x38); readfirstlane 0x5C), the word _702 the path picks from
 //   cb +0x2C4 (s28 or s29 by s66 = (s13 == 1), 0x2D0, 0x308-0x374; readfirstlane 0x398) and the
 //   mask _742 (0xC5 or 0xD5 by s12 = (s13 == 2), 0x2DC-0x304, 0x390, 0x430; readfirstlane 0x46C).
-//   The two remaining broadcasts select the first pending bin (console 0xB7F0-0xB8FC and
-//   0xB950-0xBA5C). Its lane always matches, so WaveIsFirstLane elects the same writer as
-//   the lowest matching ballot bit. WaveActiveCountBits counts the same 32-lane mask;
+//   Of the three left, two are the title's: the loops after the paths that add each bin's count of
+//   lanes once a wave (WaveReadLaneFirst of the lane's bin and WaveActiveBallot; console
+//   0xB7F0-0xB8FC and 0xB950-0xBA5C) pass data between lanes. The third, the translation's lane id
+//   _165 from the first lane's thread index (the console compares its v0 at 0x6C), has a thread id
+//   for its root and stays;
 // - the translation's exact float forms are the host's plain form where the listing shows the two give the
 //   same result (70). The select that orders -0 below +0 in min and max goes where its operands cannot be
 //   zeros of opposite sign: a max with a constant of nonzero magnitude (1e-4 at 0x90AC; 1e-5, four, at
@@ -206,9 +208,11 @@ SamplerState _70 : register(s0, space0);
 SamplerState _71 : register(s1, space0);
 
 static uint3 gl_WorkGroupID;
+static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
+    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 
@@ -233,8 +237,8 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _154 = asuint(_67_m0[3u]);
-    // The first thread index contributes only multiples of 32, discarded by modulo 32.
-    uint _165 = WaveGetLaneIndex();
+    uint _159 = WaveReadLaneFirst(gl_LocalInvocationIndex);
+    uint _165 = ((_159 & 4294967264u) + WaveGetLaneIndex()) % 32u;
     uint4 _170 = asuint(_67_m0[1u]);
     uint _171 = _170.y;
     uint _191 = _170.z;
@@ -11944,15 +11948,15 @@ void comp_main()
             bool matches = first_bin == _29451;
             if (first_bin != 65535u)
             {
-                uint matching_count = WaveActiveCountBits(matches);
-                if (WaveIsFirstLane())
+                uint matching_lanes = WaveActiveBallot(matches).x;
+                if (firstbitlow(matching_lanes) == WaveGetLaneIndex())
                 {
                     uint _29492;
                     uint tl_171_352 = _50.Load<uint>(((_171 + 352u) >> 5u) << 2u);
                     uint s_171_352 = min(tl_171_352, 999999u);
                     RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
                     uint sh_171_352 = view_shifts.Load<uint>(s_171_352 << 2u);
-                    h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), matching_count, _29492);
+                    h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(matching_lanes), _29492);
                 }
             }
             pending_bin = !matches;
@@ -11969,15 +11973,15 @@ void comp_main()
             bool matches = first_bin == _29450;
             if (first_bin != 65535u)
             {
-                uint matching_count = WaveActiveCountBits(matches);
-                if (WaveIsFirstLane())
+                uint matching_lanes = WaveActiveBallot(matches).x;
+                if (firstbitlow(matching_lanes) == WaveGetLaneIndex())
                 {
                     uint _29542;
                     uint tl_171_480 = _50.Load<uint>(((_171 + 480u) >> 5u) << 2u);
                     uint s_171_480 = min(tl_171_480, 999999u);
                     RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
                     uint sh_171_480 = view_shifts.Load<uint>(s_171_480 << 2u);
-                    h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), matching_count, _29542);
+                    h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(matching_lanes), _29542);
                 }
             }
             pending_second_bin = !matches;
@@ -11990,5 +11994,6 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
+    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

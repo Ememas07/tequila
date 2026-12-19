@@ -160,7 +160,7 @@ float chroma_g(float3 c)
     return mad(-0.25f, c.b, mad(c.g, 0.5f, -0.25f * c.r));
 }
 
-float preload(uint tid, uint2 lane, int2 haloOrigin, float gain, float tone, bool useLight)
+float preload(uint tid, uint2 lane, int2 origin, float gain, float tone, bool useLight)
 {
     // Load each lane's centre first so its depth is available for the
     // group vote before the halo barrier. Only threads 0..35 loop back.
@@ -170,7 +170,7 @@ float preload(uint tid, uint2 lane, int2 haloOrigin, float gain, float tone, boo
     [loop]
     do
     {
-        int3 p = int3(haloOrigin + int2(xy), 0);
+        int3 p = int3(origin - 1 + int2(xy), 0);
         uint slot = xy.x + 10 * xy.y;
         float depth = depthTex.Load(p).x;
         precise float4 c = max(0.0f, gain * colourTex.Load(p));
@@ -487,6 +487,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     uint wave = index >> 5;
     uint2 lane = uint2(index & 7, index >> 3);
     int2 origin = int2(group.xy << 3);
+    int2 pixel = origin + int2(lane);
     motionParams = params[10];
     toneParams = params[11];
     biases = ud[1].z;
@@ -495,8 +496,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float tone = mad(toneParams.y, toneSample, toneParams.z);
     float2 gains = asfloat(exposure.Load2(srv_bias(0)));
 
-    float centre = preload(index, lane, origin - 1, gains.x, tone, useLight);
-    int2 pixel = origin + int2(lane);
     outputSize = params[2];
     sourceSize = params[0];
     float2 pos = float2(uint2(pixel)) + 0.5f;
@@ -504,6 +503,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     precise float2 coord = sourceSize.xy * uv;
     int2 src = int2(floor(coord));
     float2 centreMotion = motion(src);
+    float centre = preload(index, lane, origin, gains.x, tone, useLight);
     float centreSpeed = saturate(velocity(centreMotion));
     float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
 

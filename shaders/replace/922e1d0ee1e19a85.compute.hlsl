@@ -1355,17 +1355,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         k22 = exec;
                         if (exec) {
                             // 00c64 buffer_load_dwordx3 v[58:60], v54, s[0:3], 0 idxen
-                            // The first four words end at most 12 + 12 bytes into a 32-byte block.
-                            // MAX_BYTE is block-aligned, so all four clamp together. The last
-                            // word at offset 20 can wrap independently with a 12-byte bias.
-                            uint addr = min(v54 * 32u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE);
-                            uint4 words = t1.Load4(addr);
-                            if (addr == MAX_BYTE) words = words.xxxx;
-                            v58 = words.x;
-                            v59 = words.y;
-                            v60 = words.z;
+                            v58 = t1.Load(min(v54 * 32u + 0u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                            v59 = t1.Load(min(v54 * 32u + 4u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                            v60 = t1.Load(min(v54 * 32u + 8u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             // 00c6c buffer_load_dwordx3 v[50:52], v54, s[0:3], 0 idxen offset:12
-                            v50 = words.w;
+                            v50 = t1.Load(min(v54 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v51 = t1.Load(min(v54 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v52 = t1.Load(min(v54 * 32u + 20u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v55 = asuint((asfloat(v59) * asfloat(v51)));   // 00c78
@@ -12351,17 +12345,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k22 = exec;
                             if (exec) {
                                 // 0b8a8 buffer_load_dwordx3 v[54:56], v42, s[0:3], 0 idxen
-                                // The first four words end at most 12 + 12 bytes into a 32-byte block.
-                                // MAX_BYTE is block-aligned, so all four clamp together. The last
-                                // word at offset 20 can wrap independently with a 12-byte bias.
-                                uint addr = min(v42 * 32u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE);
-                                uint4 words = t1.Load4(addr);
-                                if (addr == MAX_BYTE) words = words.xxxx;
-                                v54 = words.x;
-                                v55 = words.y;
-                                v56 = words.z;
+                                v54 = t1.Load(min(v42 * 32u + 0u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                                v55 = t1.Load(min(v42 * 32u + 4u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                                v56 = t1.Load(min(v42 * 32u + 8u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 // 0b8b0 buffer_load_dwordx3 v[50:52], v42, s[0:3], 0 idxen offset:12
-                                v50 = words.w;
+                                v50 = t1.Load(min(v42 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v51 = t1.Load(min(v42 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v52 = t1.Load(min(v42 * 32u + 20u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v47 = asuint(lmul(asfloat(v55), asfloat(v51)));   // 0b8bc

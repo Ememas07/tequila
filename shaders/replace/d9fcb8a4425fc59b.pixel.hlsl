@@ -111,7 +111,7 @@ bool ge_zero_bits(float x)
 bool le_zero_bits(float x)
 {
     const uint b = asuint(x);
-    return ge_zero_bits(asfloat(b ^ SIGN));
+    return or(b == 0u, and(b >= SIGN, b <= 0xff800000u));
 }
 
 // IEEE `x == 0` (either zero; false for NaN) on the bits.
@@ -203,6 +203,18 @@ PSOutput main(PSInput i)
         return o;
     }
 
+    // Octahedral vertex normal from the packed halves of pk.z.
+    const float ox = mad(f16tof32(i.pk.z), 2.0f, -1.0f);
+    const float oy = mad(f16tof32(i.pk.z >> 16u), 2.0f, -1.0f);
+    const float oz = (1.0f - abs(ox)) - abs(oy);
+    const uint sb = asuint(saturate(-oz));
+    const float vny = asfloat((0.0f <= oy) ? (sb ^ SIGN) : sb) + oy;
+    const float vnx = asfloat((0.0f <= ox) ? (sb ^ SIGN) : sb) + ox;
+    const float vr = rsqrt(max(mad(oz, oz, mad(vnx, vnx, vny * vny)), FLT_MIN_N));
+    const float vNy = vny * vr;
+    const float vNx = vnx * vr;
+    const float vNz = vr * oz;
+
     // Material texture indices (raw table SRV, each offset clamped as the translation does).
     const uint ids_lim = RAW_MAX_OFFSET - sh_ids;
     const uint id_alb  = tex_ids.Load(min(mat, ids_lim) + sh_ids);
@@ -250,18 +262,6 @@ PSOutput main(PSInput i)
     const float mnx = mad(tnz, sx, mad(tx, tnx, bx * tny));
     const float mny = mad(tnz, sy, mad(ty, tnx, by * tny));
     const float mnz = mad(tnz, sz, mad(tz, tnx, bz * tny));
-
-    // Octahedral vertex normal from the packed halves of pk.z.
-    const float ox = mad(f16tof32(i.pk.z), 2.0f, -1.0f);
-    const float oy = mad(f16tof32(i.pk.z >> 16u), 2.0f, -1.0f);
-    const float oz = (1.0f - abs(ox)) - abs(oy);
-    const uint sb = asuint(saturate(-oz));
-    const float vny = asfloat((0.0f <= oy) ? (sb ^ SIGN) : sb) + oy;
-    const float vnx = asfloat((0.0f <= ox) ? (sb ^ SIGN) : sb) + ox;
-    const float vr = rsqrt(max(mad(oz, oz, mad(vnx, vnx, vny * vny)), FLT_MIN_N));
-    const float vNy = vny * vr;
-    const float vNx = vnx * vr;
-    const float vNz = vr * oz;
 
     const float3 spec = tex_spec.Sample(samp_mat, i.uv).xyz;
     const float4 alb = tex_alb.Sample(samp_alb, i.uv);
