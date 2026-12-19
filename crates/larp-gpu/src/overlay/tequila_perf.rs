@@ -955,12 +955,18 @@ pub(super) fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &Glas
         theme.shadow_rgb,
         (theme.shadow_alpha * 0.55).min(0.40) * (opacity / GLASS_OPACITY).min(1.0),
     );
-    canvas.fill_rounded_rect_grad_v(
-        shell,
-        radius,
-        faded(theme.shell_top, opacity),
-        faded(theme.shell_bottom, opacity),
-    );
+    match theme.shell_vice {
+        Some(stops) => {
+            let stops = stops.map(|(t, c)| (t, faded(c, opacity * (220.0 / 255.0))));
+            canvas.fill_rounded_rect_stops_angle(shell, radius, 165.0, &stops);
+        }
+        None => canvas.fill_rounded_rect_grad_v(
+            shell,
+            radius,
+            faded(theme.shell_top, opacity),
+            faded(theme.shell_bottom, opacity),
+        ),
+    }
     canvas.fill_radial_glow(
         shell.x + 40.0 * s,
         shell.y + 10.0 * s,
@@ -1276,8 +1282,9 @@ fn paint_graph(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gla
     let (top_ms, median_ms) = graph_scale_and_median(&snap.frame_times_ms);
     let guide = rgba(p.fg_subtle, if theme.is_light { 90 } else { 55 });
     let guides = [(16.667, guide), (33.333, guide)];
-    // Monochrome curve: steady frames in the metric blue, hitches brighten.
-    let hitch = blend(theme.metric, p.fg, 0.55);
+    // Steady frames in the metric blue (or the theme's neon gradient);
+    // hitches brighten (amber on the neon line).
+    let hitch = if theme.graph_stops.is_some() { theme.accent_warm } else { blend(theme.metric, p.fg, 0.55) };
     c.draw_frametime_graph(
         r,
         2.0 * s,
@@ -1291,6 +1298,7 @@ fn paint_graph(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gla
         theme.metric,
         hitch,
         p.fg,
+        theme.graph_stops.as_ref().map(|s| s.as_slice()),
     );
     c.fill_hline(r.x, r.bottom().round(), r.w, 1.0, theme.divider);
     let lf = 8.5 * s;

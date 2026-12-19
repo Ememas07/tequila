@@ -1872,3 +1872,20 @@ select:disabled {
   min-width: 0;
   overflow-wrap: break-word;
 }
+
+/* Vice night surfaces: navy into violet into plum, like the in-game panels. */
+:root[data-theme="sunset"] {
+  --vice-surface: linear-gradient(165deg, rgba(11, 16, 48, 0.94) 0%, rgba(27, 15, 52, 0.94) 55%, rgba(64, 22, 56, 0.94) 100%);
+}
+
+:root[data-theme="sunset"] .card,
+:root[data-theme="sunset"] .hero-card,
+:root[data-theme="sunset"] .runtimes-header-bar,
+:root[data-theme="sunset"] .quick-grid,
+:root[data-theme="sunset"] .live-stat,
+:root[data-theme="sunset"] .setup-step,
+:root[data-theme="sunset"] .vodka-migrate-card,
+:root[data-theme="sunset"] .console-surface,
+:root[data-theme="sunset"] .drawer {
+  background: var(--vice-surface);
+}

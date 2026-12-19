@@ -329,6 +329,11 @@ pub(crate) struct GlassTheme {
     // (never recoloured by value).
     pub(crate) metric: [u8; 3],
     pub(crate) meter_track: [u8; 4],
+    /// Optional Vice backdrop for the shell (165deg stops, alpha scaled
+    /// by the shell opacity); `None` keeps the plain vertical glass.
+    pub(crate) shell_vice: Option<[(f32, [u8; 4]); 3]>,
+    /// Optional neon gradient for the frame-time line.
+    pub(crate) graph_stops: Option<[(f32, [u8; 4]); 3]>,
 }
 
 impl GlassTheme {
@@ -351,11 +356,11 @@ impl GlassTheme {
                 header_top: [0x06, 0x0f, 0x24, 120],
                 header_bottom: [0x0b, 0x1c, 0x42, 96],
                 footer_bg: [0x05, 0x0d, 0x20, 110],
-                card_top: [0x0d, 0x21, 0x4d, 178],
-                card_bottom: [0x08, 0x16, 0x35, 196],
-                card_nested: [0x11, 0x2a, 0x5c, 184],
-                pill_rail_bg: [0x05, 0x0d, 0x20, 212],
-                pill_bg: [0x0e, 0x23, 0x50, 192],
+                card_top: [0x1f, 0x17, 0x4a, 150],
+                card_bottom: [0x17, 0x10, 0x38, 170],
+                card_nested: [0x26, 0x1b, 0x56, 170],
+                pill_rail_bg: [0x0e, 0x0a, 0x26, 200],
+                pill_bg: [0x24, 0x19, 0x4e, 190],
                 border_outer: [0xb4, 0xd6, 0xff, 54],
                 border_card: [0xb4, 0xd6, 0xff, 40],
                 border_focus: [0xff, 0x8a, 0xca, 148],
@@ -377,24 +382,35 @@ impl GlassTheme {
                 glow_tl: [0xff, 0x74, 0xbe, 36],
                 glow_tr: [0xff, 0xb3, 0x47, 22],
                 glow_br: [0x3b, 0x82, 0xf6, 30],
-                row_alt: [0x0f, 0x25, 0x54, 48],
+                row_alt: [0x22, 0x18, 0x4c, 48],
                 row_hover: [0x38, 0x82, 0xf6, 46],
                 row_sel_left: [0xff, 0x74, 0xbe, 52],
                 row_sel_right: [0x25, 0x63, 0xeb, 38],
                 row_sel_border: [0xff, 0x94, 0xd0, 118],
                 toggle_on_start: pink,
                 toggle_on_end: amber,
-                toggle_off_bg: [0x13, 0x29, 0x52, 220],
+                toggle_off_bg: [0x26, 0x1c, 0x52, 220],
                 toggle_thumb: [0xff, 0xff, 0xff],
-                slider_track: [0x14, 0x2c, 0x5a, 230],
+                slider_track: [0x2a, 0x1e, 0x58, 230],
                 slider_fill_start: pink,
                 slider_fill_end: amber,
-                keycap_bg: [0x11, 0x29, 0x54, 215],
+                keycap_bg: [0x24, 0x19, 0x4e, 215],
                 keycap_border: [0xb4, 0xd6, 0xff, 64],
                 shadow_rgb: [0x02, 0x05, 0x12],
                 shadow_alpha: 0.62,
                 metric: sky,
-                meter_track: [0x14, 0x2c, 0x5a, 200],
+                meter_track: [0x2a, 0x1e, 0x58, 200],
+                // Vice night: navy into violet into plum, like a Miami sky after dusk.
+                shell_vice: Some([
+                    (0.00, [0x0b, 0x10, 0x30, 255]),
+                    (0.55, [0x1b, 0x0f, 0x34, 255]),
+                    (1.00, [0x40, 0x16, 0x38, 255]),
+                ]),
+                graph_stops: Some([
+                    (0.00, [0x3b, 0x82, 0xf6, 255]),
+                    (0.55, [0xff, 0x74, 0xbe, 255]),
+                    (1.00, [0xff, 0xb3, 0x47, 255]),
+                ]),
             };
         }
 
@@ -454,6 +470,8 @@ impl GlassTheme {
                 shadow_alpha: 0.34,
                 metric: [0x25, 0x63, 0xeb],
                 meter_track: rgba(p.border, 240),
+                shell_vice: None,
+                graph_stops: None,
             };
         }
 
@@ -512,6 +530,8 @@ impl GlassTheme {
             shadow_alpha: 0.60,
             metric: [0x60, 0xa5, 0xfa],
             meter_track: rgba(p.surface_hover, 210),
+            shell_vice: None,
+            graph_stops: None,
         }
     }
 }

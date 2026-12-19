@@ -546,6 +546,43 @@ impl Canvas {
         }
     }
 
+    /// Multi-stop gradient along a CSS-style angle (`deg`, 180 = top to
+    /// bottom, 90 = left to right), like `linear-gradient(165deg, ...)`.
+    pub(crate) fn fill_rounded_rect_stops_angle(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        deg: f32,
+        stops: &[(f32, [u8; 4])],
+    ) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || stops.is_empty() {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.pixel_bounds(rect, 1.0) else {
+            return;
+        };
+        let (dx, dy) = (deg.to_radians().sin(), -deg.to_radians().cos());
+        // CSS gradient line: long enough that the corners land on 0 and 1.
+        let half = (rect.w * dx.abs() + rect.h * dy.abs()) * 0.5;
+        let (cx, cy) = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let inv = 1.0 / (2.0 * half).max(1.0);
+        for y in y0..y1 {
+            let py = y as f32 + 0.5;
+            for x in x0..x1 {
+                let px = x as f32 + 0.5;
+                let cov = (0.5 - sdf_rounded_rect(px, py, rect, radius)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let t = (((px - cx) * dx + (py - cy) * dy + half) * inv).clamp(0.0, 1.0);
+                let c = sample_stops(stops, t);
+                if c[3] > 0 {
+                    self.blend_pixel(x, y, [c[0], c[1], c[2]], (f32::from(c[3]) / 255.0) * cov);
+                }
+            }
+        }
+    }
+
     /// Elliptical ambient radial glow clipped cleanly inside `clip_rect` with `clip_radius`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fill_radial_glow(
@@ -1222,6 +1259,7 @@ impl Canvas {
         moderate_rgb: [u8; 3],
         warn_rgb: [u8; 3],
         danger_rgb: [u8; 3],
+        neon: Option<&[(f32, [u8; 4])]>,
     ) {
         if rect.w <= 4.0 || rect.h <= 4.0 || top_ms <= 0.0 {
             return;
@@ -1297,7 +1335,16 @@ impl Canvas {
             .map(|(i, &ms)| {
                 let x = first_x + i as f32 * step_x;
                 let y = ms_to_y(ms);
-                (x, y, classify_rgb(ms))
+                let mut rgb = classify_rgb(ms);
+                // Neon line: steady frames follow the gradient across the
+                // plot; hitches keep their warning colour.
+                if let Some(stops) = neon
+                    && rgb == smooth_rgb
+                {
+                    let c = sample_stops(stops, ((x - plot_x) / plot_w).clamp(0.0, 1.0));
+                    rgb = [c[0], c[1], c[2]];
+                }
+                (x, y, rgb)
             })
             .collect();
 
@@ -1333,7 +1380,7 @@ impl Canvas {
                 }
 
                 // Translucent vertical gradient area fill underneath the curve.
-                if in_fill_x && py >= curve_y && py <= rect.bottom() {
+                if neon.is_none() && in_fill_x && py >= curve_y && py <= rect.bottom() {
                     let depth = ((py - curve_y) / fill_span).clamp(0.0, 1.0);
                     let area_a = (0.34 * (1.0 - depth).powf(1.35) + 0.03) * clip_cov;
                     if area_a > 0.002 {
@@ -1354,6 +1401,14 @@ impl Canvas {
                     }
                 }
                 let line_cov = (half_stroke + 0.5 - min_d).clamp(0.0, 1.0);
+                if neon.is_some() {
+                    // Soft glow around the neon line.
+                    let glow_r = half_stroke + 3.5;
+                    if min_d < glow_r && line_cov < 1.0 {
+                        let g = 1.0 - (min_d / glow_r).clamp(0.0, 1.0);
+                        self.blend_pixel(x, y, stroke_rgb, 0.30 * g * g * clip_cov);
+                    }
+                }
                 if line_cov > 0.0 {
                     // Bright crisp core stroke.
                     let bright = blend(stroke_rgb, [255, 255, 255], 0.16);
