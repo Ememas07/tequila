@@ -3884,8 +3884,11 @@ fn scan_threshold(mode: CompactionMode, budget: u64, placement: u64) -> u64 {
 // after a transition. Periodically let the worker drain these too. Keep
 // regular passes so heaps in that band still serve as destinations for
 // sparser sources (the shim partitions sources and destinations by cutoff).
-fn sparse_cutoff(mode: CompactionMode, budget: u64, pressure: bool, frame: u64) -> u64 {
-    if mode == CompactionMode::Worker && pressure && crate::texheap::compact_budget(budget) && frame.is_multiple_of(4) {
+fn sparse_cutoff(mode: CompactionMode, budget: u64, pressure: bool, recovery: bool, frame: u64) -> u64 {
+    // During spill recovery reuse the existing periodic pass on every
+    // card. No extra scan or handles-lock acquisition within a pass.
+    let drain = recovery || (pressure && crate::texheap::compact_budget(budget));
+    if mode == CompactionMode::Worker && drain && frame.is_multiple_of(4) {
         625
     } else {
         SPARSE_MILLI
@@ -3909,7 +3912,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let recovery = mode == CompactionMode::Worker && budget != 0 && crate::cardmem::recovering();
     let card_over = compaction_pressure(figures, always || recovery)?;
     let level = crate::cardmem::pressure_level();
-    let cutoff = sparse_cutoff(mode, budget, card_over || recovery || level > 0, crate::frame::current());
+    let cutoff = sparse_cutoff(mode, budget, card_over || level > 0, recovery, crate::frame::current());
     let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;
@@ -6233,17 +6236,20 @@ mod kept_limit_tests {
     }
 
     #[test]
-    fn denser_sources_are_only_sampled_on_pressured_constrained_workers() {
+    fn denser_sources_require_worker_pressure_or_spill_recovery() {
         use super::{sparse_cutoff, SPARSE_MILLI};
         use CompactionMode::{UnderPressure, Worker};
         for budget in [8 * GIB, 12 * GIB] {
-            assert_eq!(sparse_cutoff(Worker, budget, true, 4), 625);
-            assert_eq!(sparse_cutoff(Worker, budget, true, 5), SPARSE_MILLI);
-            assert_eq!(sparse_cutoff(Worker, budget, false, 4), SPARSE_MILLI);
-            assert_eq!(sparse_cutoff(UnderPressure, budget, true, 4), SPARSE_MILLI);
+            assert_eq!(sparse_cutoff(Worker, budget, true, false, 4), 625);
+            assert_eq!(sparse_cutoff(Worker, budget, true, false, 5), SPARSE_MILLI);
+            assert_eq!(sparse_cutoff(Worker, budget, false, false, 4), SPARSE_MILLI);
+            assert_eq!(sparse_cutoff(UnderPressure, budget, true, false, 4), SPARSE_MILLI);
         }
+        assert_eq!(sparse_cutoff(Worker, 16 * GIB, false, true, 4), 625);
+        assert_eq!(sparse_cutoff(Worker, 16 * GIB, false, true, 5), SPARSE_MILLI);
+        assert_eq!(sparse_cutoff(UnderPressure, 16 * GIB, false, true, 4), SPARSE_MILLI);
         for budget in [0, 12 * GIB + 1, 16 * GIB] {
-            assert_eq!(sparse_cutoff(Worker, budget, true, 4), SPARSE_MILLI);
+            assert_eq!(sparse_cutoff(Worker, budget, true, false, 4), SPARSE_MILLI);
         }
     }
 

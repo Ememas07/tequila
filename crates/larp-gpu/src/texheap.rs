@@ -96,7 +96,8 @@ fn allocator_flags() -> u32 {
 // Larger blocks amortize driver heap creation, but each size pool can
 // retain an empty block. The five pools together can keep 3.25 top
 // blocks empty. Use 32 MiB through 12 GiB even with room at launch
-// (104 MiB of spares instead of 208 before counting fragmented blocks).
+// (104 MiB of spares). Through 16 GiB use 64 MiB, bounding empty
+// spares at 208 MiB instead of 416 without removing the reuse block.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
@@ -116,7 +117,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     }
     match figures {
         Some(f) if f.budget == 0 || compact_budget(f.budget) || f.target().saturating_sub(f.used) < 4 << 30 => BLOCK_COMPACT,
-        Some(f) if f.budget > 12 << 30 => BLOCK_STREAMING,
+        Some(f) if f.budget > 16 << 30 => BLOCK_STREAMING,
         None if compact_budget(adapter) => BLOCK_COMPACT,
         _ => BLOCK,
     }
@@ -359,7 +360,15 @@ fn compaction_wanted_with(heaps: u64, taken: u64, block: u64, card_over: bool, b
     let over = card_over || recovering;
     let blocks = if (compact && card_over) || recovering { 2 } else { COMPACT_SLACK_BLOCKS };
     let quarter = heaps.div_ceil(4);
-    let preventive = if compact { quarter.min(6 * BLOCK_COMPACT) } else { quarter };
+    // Bound stranded space on midrange cards too, while leaving six
+    // blocks for reuse even with a larger explicit launch size.
+    let preventive = if compact {
+        quarter.min(6 * BLOCK_COMPACT)
+    } else if budget > 12 << 30 && budget <= 16 << 30 {
+        quarter.min(block.max(BLOCK).saturating_mul(6))
+    } else {
+        quarter
+    };
     block != 0 && free / blocks >= block && (over || free >= preventive)
 }
 
@@ -557,11 +566,11 @@ mod tests {
     #[test]
     fn preventive_compaction_catches_large_fragmented_pools_before_a_spill() {
         let pool = 4 << 30;
-        for budget in [8 << 30, 12 << 30, (12 << 30) + 1, 0] {
+        for budget in [8 << 30, 12 << 30, (12 << 30) + 1, 16 << 30, 24 << 30, 0] {
             let wanted = |slack| compaction_wanted_with(pool, pool - slack, BLOCK_COMPACT, false, budget, false);
             assert!(!wanted((192 << 20) - 1));
-            for mb in [192, 691, 991] {
-                assert_eq!(wanted(mb << 20), matches!(budget >> 30, 8 | 12) && budget <= 12 << 30);
+            for mb in [192, 383, 384, 691, 991] {
+                assert_eq!(wanted(mb << 20), compact_budget(budget) || (budget > 12 << 30 && budget <= 16 << 30 && mb >= 384));
             }
         }
     }
@@ -602,8 +611,9 @@ mod tests {
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0), 0), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0), 0), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(12 * GIB, 0), 0), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0), 0), BLOCK_STREAMING);
-        for (budget, expected) in [(11 * GIB, BLOCK_COMPACT), (16 * GIB, BLOCK_STREAMING)] {
+        assert_eq!(select_block_size(None, card(12 * GIB + 1, 0), 0), BLOCK);
+        assert_eq!(select_block_size(None, card(16 * GIB + 1, 0), 0), BLOCK_STREAMING);
+        for (budget, expected) in [(11 * GIB, BLOCK_COMPACT), (16 * GIB, BLOCK), (24 * GIB, BLOCK_STREAMING)] {
             let used = card(budget, 0).unwrap().target() - 4 * GIB;
             assert_eq!(select_block_size(None, card(budget, used), 0), expected);
             assert_eq!(select_block_size(None, card(budget, used + 1), 0), BLOCK_COMPACT);
@@ -637,6 +647,6 @@ mod tests {
         assert_eq!(select_block_size(Some("128"), None, 0), BLOCK_STREAMING);
         assert_eq!(select_block_size(Some("auto"), None, 0), BLOCK);
         assert_eq!(select_block_size(Some("7"), small, 0), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy, 0), BLOCK_STREAMING);
+        assert_eq!(select_block_size(Some("257"), roomy, 0), BLOCK);
     }
 }
