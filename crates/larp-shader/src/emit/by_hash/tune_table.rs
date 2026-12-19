@@ -588,6 +588,47 @@ fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
         )),
         // CS_AlphTransmissionPrefilterMip (no loops): 1020/40 -> 1019/39, same reads (15) & barriers (12).
         0x2da4_beb3_8650_9b77 => Some((OptProfile::Balanced, ShaderTuneVec::EMPTY)),
+        // Hot translated-only programs of the open-world capture (Wave C, insts/peak live SSA,
+        // raw loads). Each wins on both counts against its shipped form and passes dxil.dll.
+        // Foliage mesh, 15 draws a frame: 9195/161 -> 8981/159, raw loads 467 -> 447.
+        0x89a6_2261_7919_c92a => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(32),
+                ..TUNE_MESH_BYTE_EARLY
+            },
+        )),
+        // Mesh (was Auto): 4727/142 -> 4674/129, raw loads 213 -> 211.
+        0x4d13_d75c_51c8_ffca => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                sink_lca: Some(SinkLcaMode::Off),
+                load_vec_span: Some(0),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Foliage G-buffer pixel (was Auto): 1182/52 -> 1132/51, raw loads 44 -> 40.
+        0x64ea_0f34_28db_6a24 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { load_vec_span: Some(0), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute (was Auto): 1169/53 -> 1169/51, same reads (6).
+        0xb2b1_ea29_bc39_87db => Some((
+            OptProfile::Balanced,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel (translation only; its HLSL stays retired): 6456/163 -> 6446/161, same reads (132).
+        0x5630_e9f8_8a7b_f24d => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..TUNE_NO_PRESSURE_HOIST },
+        )),
+        // Pixel (PROFILES NoHoist): 4723/161 -> 4713/159, same reads (54).
+        0x21e7_1a82_55a2_3fba => Some((
+            OptProfile::NoHoist,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
         _ => None,
     }
 }
@@ -1200,6 +1241,12 @@ mod tests {
             0x1cd9_bc63_4417_a981,
             0x48e7_4d16_cbfa_45e3,
             0x1442_4944_0a4b_420e,
+            0x89a6_2261_7919_c92a,
+            0x4d13_d75c_51c8_ffca,
+            0x64ea_0f34_28db_6a24,
+            0xb2b1_ea29_bc39_87db,
+            0x5630_e9f8_8a7b_f24d,
+            0x21e7_1a82_55a2_3fba,
         ] {
             TEST_TUNED_HOST.set(Some(true));
             crate::emit::set_host_native_16bit(false);
@@ -1210,7 +1257,11 @@ mod tests {
             assert_eq!(tune_for(h), Some(tv), "{h:016x}");
             TEST_TUNED_HOST.set(Some(false));
             assert_eq!(measured_default(h), None, "{h:016x}");
-            assert_eq!(opt_profile_of(h), super::super::OptProfile::Auto, "{h:016x}");
+            // 89a6 and 5630 also have the same profile in `opt_profile_of`'s NVIDIA Wave32
+            // block, which reads the process-wide host flags other tests set.
+            if !matches!(h, 0x89a6_2261_7919_c92a | 0x5630_e9f8_8a7b_f24d) {
+                assert_eq!(opt_profile_of(h), super::super::OptProfile::Auto, "{h:016x}");
+            }
             assert_eq!(tune_for(h), None, "{h:016x}");
         }
     }
