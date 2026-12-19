@@ -363,8 +363,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             f.dir = product3(f.weight * n, rsqrt(l2));
             f.lengthSum = f.lo * f.weight;
         }
-        int dx = (y & 1) ? -1 : 1;
-        uint side = clamp(int(x) + dx, 0, 7) * 8 + y;
+        // One column spans eight entries. Both unsigned underflow and
+        // overflow past the last column select the center at tile edges.
+        uint adjacent = i + 8u - ((i & 1u) << 4);
+        uint side = adjacent < 64u ? adjacent : i;
         addNeighbor(f, side, pairZ, threshold);
         addNeighbor(f, i + uint(y < 7), pairZ, threshold);
         addNeighbor(f, i - uint(y > 0), pairZ, threshold);
