@@ -367,7 +367,9 @@ dependencies = [
 name = "larp-recomp"
 version = "0.4.3"
 dependencies = [
+ "blake3",
  "tracing",
+ "windows-sys",
 ]
 
 [[package]]
