@@ -1,3 +1,5 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// Adapted from larp-more-better v0.6.3, GPL-3.0-or-later
 //! Dedicated Opus and convolution workers. LARP_AUDIO_LOGICAL_CAP limits
 //! only pool sizing. LARP_AUDIO_TIMING=1 instruments the two queues without
 //! changing the normal job layout or reading clocks on the normal path.
@@ -29,10 +31,11 @@ pub(crate) enum Pool {
 impl Pool {
     fn count(self, config: &Config) -> usize {
         match self {
-            // Keep four Opus workers on 8C/16T. Convolution needs a second
-            // queue only when there are at least sixteen physical cores.
+            // Use LMB's logical scaling within Tequila's fast-core placement.
+            // Avoid a second convolution worker on small or restricted hosts.
             Self::Apu => (config.logical / 4).clamp(1, 4),
-            Self::Dsp => (config.physical / 8).clamp(1, 2),
+            Self::Dsp if config.physical < 8 => 1,
+            Self::Dsp => (config.logical / 4).clamp(1, 2),
         }
     }
 }
@@ -114,13 +117,20 @@ impl<J: Send + 'static> Workers<J> {
     /// Each stream maps to one FIFO. Sender is Sync, so unrelated streams
     /// on the same worker need no additional producer lock.
     pub(crate) fn send(&self, stream: usize, job: J) -> Result<(), J> {
-        fn sender<J>(queues: &Queues<J>, stream: usize) -> &Sender<J> {
-            &queues[stream % queues.len()]
+        fn sender<J>(queues: &Queues<J>, stream: usize) -> Option<&Sender<J>> {
+            Some(&queues[stream.checked_rem(queues.len())?])
         }
         match self {
-            Self::Plain(q) => sender(q, stream).send(job).map_err(|e| e.0),
+            Self::Plain(q) => {
+                let Some(queue) = sender(q, stream) else {
+                    return Err(job);
+                };
+                queue.send(job).map_err(|e| e.0)
+            }
             Self::Timed(q) => {
-                let queue = sender(q, stream);
+                let Some(queue) = sender(q, stream) else {
+                    return Err(job);
+                };
                 let sent = Instant::now();
                 queue.send((sent, job)).map_err(|e| e.0.1)?;
                 producer::submitted(sent);
@@ -137,19 +147,30 @@ where
 {
     use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
     (0..count)
-        .map(|i| {
+        .filter_map(|i| {
+            // Only publish queues with a live consumer. A partial pool still
+            // has stable stream ownership; an empty pool runs jobs inline.
             let (tx, rx) = channel();
             let mut run = init(i);
-            std::thread::Builder::new()
+            let result = std::thread::Builder::new()
                 .name(format!("larp-{name}-{i}"))
                 .spawn(move || {
-                    let _audio = placement::audio_thread(Some(THREAD_PRIORITY_HIGHEST), name, placement::audio_mmcss());
+                    let _audio = placement::audio_thread(
+                        Some(THREAD_PRIORITY_HIGHEST),
+                        name,
+                        placement::audio_mmcss(),
+                    );
                     while let Ok(job) = rx.recv() {
                         run(job);
                     }
-                })
-                .expect("audio worker thread");
-            tx
+                });
+            match result {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    tracing::warn!(pool = name, worker = i, %error, "audio worker could not start");
+                    None
+                }
+            }
         })
         .collect()
 }
@@ -260,10 +281,10 @@ mod tests {
         for (logical, expected) in [
             (1, (1, 1)),
             (7, (1, 1)),
-            (8, (2, 1)),
-            (11, (2, 1)),
-            (12, (3, 1)),
-            (15, (3, 1)),
+            (8, (2, 2)),
+            (11, (2, 2)),
+            (12, (3, 2)),
+            (15, (3, 2)),
             (16, (4, 2)),
             (18, (4, 2)),
             (24, (4, 2)),
@@ -271,9 +292,9 @@ mod tests {
         ] {
             assert_eq!(sizes(logical, None), expected);
         }
-        assert_eq!(sizes(16, Some(" 8 ")), (2, 1));
-        assert_eq!(sizes(24, Some("12")), (3, 1));
-        assert_eq!(sizes(8, Some("16")), (2, 1));
+        assert_eq!(sizes(16, Some(" 8 ")), (2, 2));
+        assert_eq!(sizes(24, Some("12")), (3, 2));
+        assert_eq!(sizes(8, Some("16")), (2, 2));
         for invalid in ["", "0", "-1", "bad"] {
             assert_eq!(sizes(16, Some(invalid)), (4, 2));
         }
@@ -283,19 +304,23 @@ mod tests {
     fn pool_sizing_respects_fast_logical_and_physical_cores() {
         for (cores, smt, efficiency, cap, expected) in [
             (6, false, 0, None, (1, 1)),
-            (8, false, 0, None, (2, 1)),
+            (8, false, 0, None, (2, 2)),
             (6, true, 0, None, (3, 1)),
             (6, false, 8, None, (1, 1)),
-            (8, true, 0, None, (4, 1)),
+            (8, true, 0, None, (4, 2)),
+            (8, true, 8, None, (4, 2)),
             (6, true, 8, None, (3, 1)),
             (16, true, 0, None, (4, 2)),
             (8, true, 0, Some("4"), (1, 1)),
-            (16, true, 0, Some("8"), (2, 1)),
+            (16, true, 0, Some("8"), (2, 2)),
             (16, true, 0, Some("16"), (4, 2)),
         ] {
             let (frame, physical) = placement::tests::frame_counts(cores, smt, efficiency);
             let config = Config::parse(frame, physical, cap, false);
-            assert_eq!((Pool::Apu.count(&config), Pool::Dsp.count(&config)), expected);
+            assert_eq!(
+                (Pool::Apu.count(&config), Pool::Dsp.count(&config)),
+                expected
+            );
         }
     }
 
@@ -339,6 +364,13 @@ mod tests {
                 i < REPORTS_PER_WORKER
             );
             now = end;
+        }
+    }
+
+    #[test]
+    fn no_successful_spawns_fall_back_to_inline_in_both_modes() {
+        for pool in [Workers::Plain(Vec::new()), Workers::Timed(Vec::new())] {
+            assert_eq!(pool.send(usize::MAX, 42), Err(42));
         }
     }
 
