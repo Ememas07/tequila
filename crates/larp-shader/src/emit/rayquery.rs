@@ -359,13 +359,14 @@ impl<'a> Lower<'a> {
     /// array of the top level bound to structure view `view` ([`sites::SLOT_INSTANCES`]: the
     /// copy's byte offset in the pool for each instance index, or all ones for none). Where
     /// there is none (no hit, an instance whose bottom level has no copy, a geometry or
-    /// triangle past the copy's counts), the stand-in corners ([`Self::synthetic_triangle`]).
-    /// Nothing is read unless the counts before it say it is in the copy. Ends in a block of
-    /// its own (`self.cur`).
+    /// triangle past the copy's counts), the stand-in corners ([`Self::synthetic_triangle`]),
+    /// built in a block of their own that only those paths reach, so a hit read from the copy
+    /// carries none of their ALU or registers (adapted from larp-more-better v0.7.0,
+    /// GPL-3.0-or-later). Nothing is read unless the counts before it say it is in the copy.
+    /// Ends in a block of its own (`self.cur`).
     fn committed_corners(&mut self, rq: V, hit: V, view: u32) -> [V; 9] {
         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
         let c = self.cur;
-        let stand_in = self.synthetic_triangle(c, rq);
         let array = self.s.root_uav_handle(sites::SLOT_INSTANCES + view as u8);
         let pool = self.s.root_uav_handle(sites::SLOT_POOL);
         let (undef, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
@@ -378,9 +379,15 @@ impl<'a> Lower<'a> {
             let f = load(l, block, handle, byte, 1)[0];
             l.s.m.cast(block, Cast::Bitcast, f, i32t)
         };
-        let (instance, header, extent, read, join) =
-            (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::CondBr(hit, instance, join));
+        let (instance, header, extent, read, none, join) = (
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+            self.s.m.new_block(),
+        );
+        self.s.m.terminate(c, Term::CondBr(hit, instance, none));
         let four = self.s.m.i32(4);
         // The copy's offset: the instance array's dword of the committed instance index.
         let index = self.s.op(instance, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 207, &[rq]);
@@ -389,12 +396,12 @@ impl<'a> Lower<'a> {
         // (all ones is no copy; its counts lie below the 2 GiB of the corners' reads too)
         let early = self.s.m.i32(0x7fff_0000);
         let has = self.s.m.cmp(instance, pred::IULT, at, early);
-        self.s.m.terminate(instance, Term::CondBr(has, header, join));
+        self.s.m.terminate(instance, Term::CondBr(has, header, none));
         // Its geometries, the committed geometry among them.
         let geometries = dword(self, header, pool, at, &mut load);
         let geometry = self.s.op(header, "rayQuery_StateScalar.i32", Attr::NoUnwind, i32t, 209, &[rq]);
         let in_copy = self.s.m.cmp(header, pred::IULT, geometry, geometries);
-        self.s.m.terminate(header, Term::CondBr(in_copy, extent, join));
+        self.s.m.terminate(header, Term::CondBr(in_copy, extent, none));
         // The geometry's first triangle and the copy's triangles, the committed one among them.
         let one = self.s.m.i32(1);
         let g = self.s.m.bin(extent, Bin::Add, geometry, one);
@@ -421,7 +428,7 @@ impl<'a> Lower<'a> {
         let most = self.s.m.i32(0x7fff_ffc0 - 36);
         let below = self.s.m.cmp(extent, pred::IULE, tri, most);
         let in_copy = self.s.m.bin(extent, Bin::And, in_copy, below);
-        self.s.m.terminate(extent, Term::CondBr(in_copy, read, join));
+        self.s.m.terminate(extent, Term::CondBr(in_copy, read, none));
         let mut corners = Vec::with_capacity(3);
         for k in 0..3u32 {
             let off = self.s.m.i32(12 * k);
@@ -430,11 +437,13 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(read, Term::Br(join));
         let real: Vec<V> = CORNERS.iter().flat_map(|&k| corners[k].clone()).collect();
+        // (the stand-in only where nothing was read: a miss or no copy)
+        let stand_in = self.synthetic_triangle(none, rq);
+        self.s.m.terminate(none, Term::Br(join));
         self.cur = join;
         std::array::from_fn(|k| {
             let phi = self.s.m.phi(join, f32t);
-            let s = stand_in[k];
-            self.s.m.set_phi(phi, vec![(real[k], read), (s, c), (s, instance), (s, header), (s, extent)]);
+            self.s.m.set_phi(phi, vec![(real[k], read), (stand_in[k], none)]);
             phi
         })
     }
