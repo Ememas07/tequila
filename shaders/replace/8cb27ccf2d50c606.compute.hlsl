@@ -417,7 +417,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     {
         int xo = -r, yo = -r;
         uint k = 0u;
-        uint cells = r == 1 ? 9u : 25u; // (2r+1)^2
         [loop]
         for (;;)
         {
@@ -540,10 +539,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 }
             }
             bool more = live && (yo | xo) == 0 && !ownLast && k + 1u < listLimit;
-            cells -= more ? 0u : 1u;
-            if (cells == 0u || count == 0)
+            // Only the center can extend its list, so the last row always advances.
+            if ((xo == r && yo == r) || count == 0)
                 break;
-            bool nextColumn = !more && yo == r;
+            bool nextColumn = yo == r;
             xo += nextColumn ? 1 : 0;
             yo = nextColumn ? -r : (more ? yo : yo + 1);
             k = more ? k + 1u : 0u;
