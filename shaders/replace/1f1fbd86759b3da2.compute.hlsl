@@ -298,12 +298,19 @@ groupshared uint mask_words[4];
 // 0xec4-0xfb0: the sums of the 64 lanes' positions, as the console's reduction adds them: a pairwise
 // tree over the lanes in order (float addition commutes exactly, so each step's operand order does not
 // matter, only the grouping).
-float3 tree_sum()
+// The sum of the 64 slots' positions (an invalid slot holds +0), and in `valid` the slots' valid words
+// (0 or 1) as a mask of 64 bits, lane j at bit j & 31 of word j >> 5: one read of each slot for both.
+float3 tree_sum(out uint2 valid)
 {
+    valid = uint2(0u, 0u);
     float3 s8[8];
     [unroll] for (uint g = 0u; g < 8u; g++) {
         float3 x[8];
-        [unroll] for (uint k = 0u; k < 8u; k++) x[k] = asfloat(lane_pos[8u * g + k].xyz);
+        [unroll] for (uint k = 0u; k < 8u; k++) {
+            uint4 r = lane_pos[8u * g + k];
+            x[k] = asfloat(r.xyz);
+            valid[g >> 2u] |= r.w << (((g & 3u) << 3u) | k);
+        }
         s8[g] = ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]));
     }
     float3 r = ((s8[0] + s8[1]) + (s8[2] + s8[3])) + ((s8[4] + s8[5]) + (s8[6] + s8[7]));
@@ -353,17 +360,15 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     if (inside) {
-        // 0xfb4, 0x1044: the valid lanes' count and the first of them.
-        uint count = 0u, first = 64u;
-        [loop] for (uint j = 0u; j < 64u; j++) {
-            uint w = lane_pos[j].w;
-            count += w;
-            if (w != 0u && first == 64u) first = j;
-        }
+        // 0xec4-0xfb0: the sums of the positions; 0xfb4, 0x1044: the valid lanes' count and the first of
+        // them (read only when there is one), from the same reads of the slots.
+        uint2 valid;
+        float3 sum = tree_sum(valid);
+        uint count = countbits(valid.x) + countbits(valid.y);
+        uint first = valid.x != 0u ? firstbitlow(valid.x) : 32u + firstbitlow(valid.y);
         // 0x108c-0x1098: the decals are tested when a lane is valid.
         if (count != 0u) {
-            // 0xec4-0xfc8: the mean position.
-            float3 sum = tree_sum();
+            // 0xfc0-0xfc8: the mean position.
             float rc = 1.0f / float(count & 0xffu);   // v_cvt_f32_ubyte0, v_rcp_iflag_f32
             float3 mean = sum * rc;
             // 0xfcc-0x1038, 0x1058: the radius, the largest distance of a valid lane from the mean.

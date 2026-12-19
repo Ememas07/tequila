@@ -212,21 +212,6 @@ PSOutput main(PSInput i)
 
     const float2 jit = asfloat(jit_buf.Load2(68u + sh131));
 
-    // Tangent frame: bitangent = sign * cross(tan_v, tan_u), scaled by the normal strength.
-    const float cz = mad(i.tan_u.y, i.tan_v.x, -(i.tan_u.x * i.tan_v.y));
-    const float cx = mad(i.tan_u.z, i.tan_v.y, -(i.tan_u.y * i.tan_v.z));
-    const float cy = mad(i.tan_u.x, i.tan_v.z, -(i.tan_u.z * i.tan_v.x));
-    const float bsign = f16tof32(i.pk.w >> 16u);
-    const float nstr = asfloat(mat_cb[2].w);
-    const float tx = nstr * i.tan_v.x;
-    const float ty = nstr * i.tan_v.y;
-    const float tz = nstr * i.tan_v.z;
-    // Kept products: dxc would reassociate (nstr * (bsign * c)) * tny into
-    // ((nstr * bsign) * tny) * c.
-    const float bx = mul_kept(nstr, mul_kept(bsign, cx));
-    const float by = mul_kept(nstr, mul_kept(bsign, cy));
-    const float bz = mul_kept(nstr, mul_kept(bsign, cz));
-
     // The material is draw-uniform. Keep heap reads uniform across surviving
     // quads on RDNA 2 and keep malformed IDs out of the host's reserved slots.
     Texture2D<float4> tex_alb  = ResourceDescriptorHeap[min(WaveReadLaneFirst(id_alb & TITLE_INDEX_MASK), TITLE_LIMIT)];
@@ -260,6 +245,22 @@ PSOutput main(PSInput i)
 
     // Tangent-space normal map (BC5-style xy, z = fast sqrt bit trick of the console code).
     const float2 nm = tex_nrm.Sample(samp_mat, i.uv).xy;
+    // Tangent frame: bitangent = sign * cross(tan_v, tan_u), scaled by the normal strength. Made after
+    // the second kill and the normal map's sample is issued, so its six values are not live across
+    // the kill or the sample's wait (the attributes are read where they are used).
+    const float cz = mad(i.tan_u.y, i.tan_v.x, -(i.tan_u.x * i.tan_v.y));
+    const float cx = mad(i.tan_u.z, i.tan_v.y, -(i.tan_u.y * i.tan_v.z));
+    const float cy = mad(i.tan_u.x, i.tan_v.z, -(i.tan_u.z * i.tan_v.x));
+    const float bsign = f16tof32(i.pk.w >> 16u);
+    const float nstr = asfloat(mat_cb[2].w);
+    const float tx = nstr * i.tan_v.x;
+    const float ty = nstr * i.tan_v.y;
+    const float tz = nstr * i.tan_v.z;
+    // Kept products: dxc would reassociate (nstr * (bsign * c)) * tny into
+    // ((nstr * bsign) * tny) * c.
+    const float bx = mul_kept(nstr, mul_kept(bsign, cx));
+    const float by = mul_kept(nstr, mul_kept(bsign, cy));
+    const float bz = mul_kept(nstr, mul_kept(bsign, cz));
     const float tny = mad(nm.y, 2.0f, -1.0f);
     const float tnx = mad(nm.x, 2.0f, -1.0f);
     const float tnz2 = max(asfloat(0x38d1b717u), mad(-tnx, tnx, mad(-tny, tny, 1.0f)));
