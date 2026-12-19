@@ -6,7 +6,7 @@
 //! Committed texture tiers adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
@@ -209,11 +209,12 @@ struct PagingFence {
     value: u64,
 }
 
-/// Keep the resource alive until its fence signals. Record a wait only
+/// Keep the pageable alive until its fence signals. Record a wait only
 /// once per queue, even across concurrent command list submissions.
 #[must_use = "publish before exposing the texture to a list, slot or upload"]
 pub(crate) struct Pending {
-    resource: ID3D12Resource,
+    key: usize,
+    _object: ID3D12Pageable,
     fence: ID3D12Fence,
     value: u64,
     waited: Vec<usize>,
@@ -304,7 +305,12 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     // Over the budget the runtime refuses at once instead of evicting the
     // frame's targets; the caller then creates the texture resident.
     let asked = unsafe {
-        paging_device.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &[Some(pageable)], &f.fence, value)
+        paging_device.EnqueueMakeResident(
+            D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
+            &[Some(pageable.clone())],
+            &f.fence,
+            value,
+        )
     };
     if let Err(e) = asked {
         paging().free.push(f);
@@ -316,7 +322,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
         return None;
     }
     ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    Some(Pending { resource: resource.clone(), fence: f.fence, value, waited: Vec::new() })
+    Some(Pending { key: resource.as_raw() as usize, _object: pageable, fence: f.fence, value, waited: Vec::new() })
 }
 
 impl Pending {
@@ -332,13 +338,13 @@ impl Pending {
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
+fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Pageable>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
         if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
             let done = p.pending.swap_remove(i);
-            retired.push(done.resource);
+            retired.push(done._object);
             p.free.push(PagingFence {
                 fence: done.fence,
                 value: done.value,
@@ -501,7 +507,7 @@ fn settle_pending(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Opt
         prune(&mut p, &mut retired);
         p.pending
             .iter()
-            .find(|e| e.resource.as_raw() as usize == key)
+            .find(|e| e.key == key)
             .map(|e| PublicationFence { fence: e.fence.clone(), value: e.value })
     };
     drop(retired);
@@ -591,6 +597,517 @@ fn wait_until(
 /// enqueues refused, views that waited, queue waits.
 pub(crate) fn async_counts() -> [u64; 4] {
     ASYNC_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// WDDM spilled-VRAM recovery (`LARP_RESIDENCY_RECLAIM`, default on).
+//
+// Once WDDM demotes active card-local allocations into shared system memory
+// (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL.CurrentUsage`, `pc_shared_mb`), it
+// often leaves them there even after local VRAM headroom returns. This
+// state machine detects a spill (explicit over-budget OR sustained shared
+// growth above baseline), waits for hysteresis headroom + cooldown, and:
+// - Always re-asserts `SetResidencyPriority` on active Critical/Elevated heaps.
+// - Only calls `Evict` -> `EnqueueMakeResident` when the caller supplies a
+//   fence proving the GPU is idle past every submission touching those
+//   allocations (`completed >= safe_value && completed != u64::MAX`).
+// - Never leaves an active object evicted: if `DENY_OVERBUDGET` is refused
+//   right after `Evict`, it immediately retries with `NONE` and then falls
+//   back to synchronous `MakeResident`.
+
+/// Minimum free local VRAM headroom required before pulling spilled heaps back.
+const RECLAIM_HEADROOM_MIN: u64 = 512 << 20;
+/// Percentage of local budget that must remain free before reclaiming.
+const RECLAIM_HEADROOM_PCT: u64 = 5;
+/// Shared-memory growth above the calm baseline that signals a likely spill.
+const RECLAIM_SPILL_SHARED_DELTA: u64 = 64 << 20;
+/// Floor below which shared-memory usage is treated as normal driver/upload baseline.
+const RECLAIM_SHARED_MIN: u64 = 128 << 20;
+/// Shared-memory drop required after a cycle to count as progress (resets backoff).
+const RECLAIM_PROGRESS_BYTES: u64 = 32 << 20;
+/// Consecutive calm samples with headroom before a reclaim cycle fires.
+const RECLAIM_CALM_SAMPLES: u32 = 3;
+/// Initial and maximum cooldown between reclaim cycles.
+const RECLAIM_COOLDOWN: Duration = Duration::from_secs(15);
+const RECLAIM_MAX_COOLDOWN: Duration = Duration::from_secs(120);
+/// Per-cycle work caps to prevent residency churn spikes.
+const RECLAIM_BATCH_BYTES: u64 = 256 << 20;
+const RECLAIM_BATCH_MAX: usize = 4;
+
+/// `LARP_RESIDENCY_RECLAIM` (default on; `0`/`off`/`false`/`no` turns it off).
+#[allow(dead_code)]
+pub(crate) fn reclaim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on(std::env::var("LARP_RESIDENCY_RECLAIM").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReclaimSample {
+    now: Instant,
+    local_budget: u64,
+    local_used: u64,
+    shared_used: u64,
+    gpu_idle: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimAction {
+    None,
+    Reclaim {
+        max_bytes: u64,
+        max_items: usize,
+        allow_evict: bool,
+    },
+}
+
+#[derive(Debug)]
+struct ReclaimState {
+    baseline_shared: Option<u64>,
+    spilled: bool,
+    observed_local_over: bool,
+    shared_at_spill_start: u64,
+    peak_shared: u64,
+    calm_samples: u32,
+    cooldown: Duration,
+    last_reclaim: Option<Instant>,
+    awaiting_progress: bool,
+    shared_before_reclaim: u64,
+    cursor: usize,
+}
+
+impl ReclaimState {
+    const fn new() -> Self {
+        Self {
+            baseline_shared: None,
+            spilled: false,
+            observed_local_over: false,
+            shared_at_spill_start: 0,
+            peak_shared: 0,
+            calm_samples: 0,
+            cooldown: RECLAIM_COOLDOWN,
+            last_reclaim: None,
+            awaiting_progress: false,
+            shared_before_reclaim: 0,
+            cursor: 0,
+        }
+    }
+
+    fn required_headroom(local_budget: u64) -> u64 {
+        RECLAIM_HEADROOM_MIN.max(local_budget.saturating_mul(RECLAIM_HEADROOM_PCT) / 100)
+    }
+
+    fn step(&mut self, sample: ReclaimSample, enabled: bool, paging_backoff: bool) -> ReclaimAction {
+        if !enabled || sample.local_budget == 0 {
+            return ReclaimAction::None;
+        }
+        if sample.local_used >= sample.local_budget {
+            if !self.spilled {
+                self.spilled = true;
+                self.shared_at_spill_start =
+                    self.baseline_shared.map_or(0, |base| base.min(sample.shared_used));
+                self.peak_shared = sample.shared_used;
+            } else {
+                self.peak_shared = self.peak_shared.max(sample.shared_used);
+            }
+            self.observed_local_over = true;
+            self.calm_samples = 0;
+            return ReclaimAction::None;
+        }
+
+        let headroom = sample.local_budget.saturating_sub(sample.local_used);
+        let has_headroom = headroom >= Self::required_headroom(sample.local_budget);
+        if !has_headroom {
+            self.calm_samples = 0;
+            return ReclaimAction::None;
+        }
+
+        // Update calm baseline when no spill is active.
+        if !self.spilled {
+            let base = match self.baseline_shared {
+                Some(b) => b.min(sample.shared_used),
+                None => sample.shared_used,
+            };
+            self.baseline_shared = Some(base);
+            if sample.shared_used >= RECLAIM_SHARED_MIN
+                && sample.shared_used >= base.saturating_add(RECLAIM_SPILL_SHARED_DELTA)
+            {
+                self.spilled = true;
+                self.observed_local_over = false;
+                self.shared_at_spill_start = base;
+                self.peak_shared = sample.shared_used;
+                self.calm_samples = 1;
+            } else {
+                self.calm_samples = 0;
+                return ReclaimAction::None;
+            }
+        } else {
+            self.peak_shared = self.peak_shared.max(sample.shared_used);
+            self.calm_samples = self.calm_samples.saturating_add(1);
+        }
+
+        if sample.shared_used < RECLAIM_SHARED_MIN
+            || sample.shared_used <= self.shared_at_spill_start.saturating_add(RECLAIM_PROGRESS_BYTES)
+        {
+            self.clear_spill(sample.shared_used);
+            return ReclaimAction::None;
+        }
+
+        if paging_backoff || self.calm_samples < RECLAIM_CALM_SAMPLES {
+            return ReclaimAction::None;
+        }
+
+        if let Some(last) = self.last_reclaim
+            && sample.now.saturating_duration_since(last) < self.cooldown
+        {
+            return ReclaimAction::None;
+        }
+
+        // Evaluate the previous cycle once its cooldown has elapsed.
+        if self.awaiting_progress {
+            self.awaiting_progress = false;
+            if sample.shared_used.saturating_add(RECLAIM_PROGRESS_BYTES) <= self.shared_before_reclaim {
+                self.cooldown = RECLAIM_COOLDOWN;
+            } else {
+                self.cooldown = self.cooldown.saturating_mul(2).min(RECLAIM_MAX_COOLDOWN);
+                if (!self.observed_local_over || self.baseline_shared.is_none())
+                    && self.cooldown == RECLAIM_MAX_COOLDOWN
+                {
+                    // Shared growth never fell after max backoff and either no local
+                    // budget breach was seen or no calm baseline existed beforehand:
+                    // treat the steady floor as legitimate L0 usage.
+                    self.clear_spill(sample.shared_used);
+                    return ReclaimAction::None;
+                }
+            }
+        }
+
+        ReclaimAction::Reclaim {
+            max_bytes: RECLAIM_BATCH_BYTES.min(headroom.saturating_sub(RECLAIM_HEADROOM_MIN / 2)),
+            max_items: RECLAIM_BATCH_MAX,
+            allow_evict: sample.gpu_idle,
+        }
+    }
+
+    fn record_cycle(&mut self, now: Instant, shared_used: u64, evicted_any: bool) {
+        self.last_reclaim = Some(now);
+        if evicted_any {
+            self.awaiting_progress = true;
+            self.shared_before_reclaim = shared_used;
+        }
+    }
+
+    fn clear_spill(&mut self, new_baseline: u64) {
+        self.spilled = false;
+        self.observed_local_over = false;
+        self.calm_samples = 0;
+        self.awaiting_progress = false;
+        self.cooldown = RECLAIM_COOLDOWN;
+        self.baseline_shared = Some(new_baseline);
+        self.shared_at_spill_start = new_baseline;
+        self.peak_shared = new_baseline;
+    }
+}
+
+struct ReclaimSlot {
+    pageable: Mutex<Option<ID3D12Pageable>>,
+    priority: Priority,
+    bytes: u64,
+}
+
+// SAFETY: D3D12 pageables are free-threaded; the mutex guards slot clearing on drop.
+unsafe impl Send for ReclaimSlot {}
+unsafe impl Sync for ReclaimSlot {}
+
+/// RAII registration for an active card-local heap or committed resource
+/// eligible for spilled-VRAM recovery. Dropping the handle clears the COM
+/// pointer immediately so the registry never leaks VRAM.
+#[allow(dead_code)]
+pub(crate) struct ReclaimHandle(Arc<ReclaimSlot>);
+
+impl Drop for ReclaimHandle {
+    fn drop(&mut self) {
+        *self.0.pageable.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+static RECLAIM_STATE: Mutex<ReclaimState> = Mutex::new(ReclaimState::new());
+static RECLAIM_SLOTS: Mutex<Vec<Weak<ReclaimSlot>>> = Mutex::new(Vec::new());
+/// `[cycles, objects_reclaimed, bytes_reclaimed, fallbacks, failures]`.
+static RECLAIM_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Registers an active card-local pageable (`Priority::Critical` or `Elevated`)
+/// for spilled-VRAM recovery. `Low` and zero-byte objects are ignored.
+#[allow(dead_code)]
+pub(crate) fn register_reclaimable(pageable: ID3D12Pageable, priority: Priority, bytes: u64) -> Option<ReclaimHandle> {
+    if !matches!(priority, Priority::Critical | Priority::Elevated) || bytes == 0 {
+        return None;
+    }
+    let slot = Arc::new(ReclaimSlot {
+        pageable: Mutex::new(Some(pageable)),
+        priority,
+        bytes,
+    });
+    let mut slots = RECLAIM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.retain(|w| w.strong_count() > 0);
+    slots.push(Arc::downgrade(&slot));
+    Some(ReclaimHandle(slot))
+}
+
+#[allow(dead_code)]
+pub(crate) fn register_reclaimable_heap(heap: &ID3D12Heap, priority: Priority, bytes: u64) -> Option<ReclaimHandle> {
+    register_reclaimable(heap.cast::<ID3D12Pageable>().ok()?, priority, bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn register_reclaimable_resource(
+    resource: &ID3D12Resource,
+    priority: Priority,
+    bytes: u64,
+) -> Option<ReclaimHandle> {
+    register_reclaimable(resource.cast::<ID3D12Pageable>().ok()?, priority, bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EvictReclaimResult<E> {
+    EnqueuedDenyOverbudget,
+    EnqueuedAllowOverbudget,
+    SyncFallback,
+    EvictFailed(E),
+    FailedAfterEvict(E),
+}
+
+/// Executes `SetResidencyPriority` -> `Evict` -> `EnqueueMakeResident(DENY_OVERBUDGET)`
+/// with immediate `NONE` and synchronous `MakeResident` fallbacks so an active
+/// allocation is never left evicted on refusal.
+fn evict_then_make_resident<E>(
+    set_priority: impl FnOnce(),
+    evict: impl FnOnce() -> Result<(), E>,
+    enqueue_deny: impl FnOnce() -> Result<(), E>,
+    enqueue_allow: impl FnOnce() -> Result<(), E>,
+    sync_make_resident: impl FnOnce() -> Result<(), E>,
+) -> EvictReclaimResult<E> {
+    set_priority();
+    if let Err(err) = evict() {
+        return EvictReclaimResult::EvictFailed(err);
+    }
+    if enqueue_deny().is_ok() {
+        return EvictReclaimResult::EnqueuedDenyOverbudget;
+    }
+    if enqueue_allow().is_ok() {
+        return EvictReclaimResult::EnqueuedAllowOverbudget;
+    }
+    match sync_make_resident() {
+        Ok(()) => EvictReclaimResult::SyncFallback,
+        Err(err) => EvictReclaimResult::FailedAfterEvict(err),
+    }
+}
+
+/// Result of one [`reclaim_spilled`] attempt.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReclaimOutcome {
+    pub(crate) ran: bool,
+    pub(crate) evicted: bool,
+    pub(crate) objects: usize,
+    pub(crate) bytes: u64,
+}
+
+fn fence_is_idle(fence: &ID3D12Fence, value: u64) -> bool {
+    // SAFETY: plain query (`u64::MAX` means the device is removed).
+    let done = unsafe { fence.GetCompletedValue() };
+    done != u64::MAX && done >= value
+}
+
+/// Reclaims spilled card-local heaps/resources back from PCIe shared memory
+/// once VRAM headroom returns and cooldown/hysteresis are satisfied.
+///
+/// `groups` matches `Host::video_memory_groups()` (`[local, non_local]`).
+/// `safe_fence` MUST only be `Some((fence, value))` when every GPU queue that
+/// could reference registered pageables has completed at least `value`; when
+/// `None` (or not yet completed), this function only refreshes residency
+/// priorities and never calls `Evict`.
+#[allow(dead_code)]
+pub(crate) fn reclaim_spilled(
+    device: &ID3D12Device,
+    groups: [[u64; 4]; 2],
+    safe_fence: Option<(&ID3D12Fence, u64)>,
+) -> ReclaimOutcome {
+    let now = Instant::now();
+    let gpu_idle = safe_fence.is_some_and(|(fence, value)| fence_is_idle(fence, value));
+    let sample = ReclaimSample {
+        now,
+        local_budget: groups[0][0],
+        local_used: groups[0][1],
+        shared_used: groups[1][1],
+        gpu_idle,
+    };
+    let (action, cursor) = {
+        let mut state = RECLAIM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let action = state.step(sample, reclaim_on(), PAGING_BACKOFF.load(Ordering::Acquire));
+        (action, state.cursor)
+    };
+    let ReclaimAction::Reclaim { max_bytes, max_items, allow_evict } = action else {
+        return ReclaimOutcome::default();
+    };
+
+    // Snapshot and prune live candidates outside the paging lock.
+    let mut candidates: Vec<(ID3D12Pageable, Priority, u64)> = {
+        let mut slots = RECLAIM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        slots.retain(|weak| {
+            let Some(slot) = weak.upgrade() else {
+                return false;
+            };
+            let guard = slot.pageable.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pageable) = guard.as_ref() else {
+                return false;
+            };
+            out.push((pageable.clone(), slot.priority, slot.bytes));
+            true
+        });
+        out
+    };
+    if candidates.is_empty() || max_items == 0 || max_bytes == 0 {
+        return ReclaimOutcome::default();
+    }
+
+    // Highest priority first, largest first, rotated by cursor so repeated cycles sweep all heaps.
+    candidates.sort_by_key(|&(_, prio, bytes)| (prio.bucket(), std::cmp::Reverse(bytes)));
+    let len = candidates.len();
+    let start = cursor % len;
+    candidates.rotate_left(start);
+
+    let device3 = allow_evict.then(|| device.cast::<ID3D12Device3>().ok()).flatten();
+    let mut reclaimed_objects = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    let mut evicted_any = false;
+    let mut advanced = 0usize;
+
+    for (pageable, priority, bytes) in candidates {
+        if reclaimed_objects >= max_items {
+            break;
+        }
+        if reclaimed_objects > 0 && reclaimed_bytes.saturating_add(bytes) > max_bytes {
+            continue;
+        }
+        advanced += 1;
+
+        if let Some(dev3) = &device3 {
+            let free = paging().free.pop();
+            let pf = match free {
+                Some(f) => f,
+                // SAFETY: plain fence creation.
+                None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
+                    Ok(fence) => PagingFence { fence, value: 0 },
+                    Err(_) => {
+                        set_pageable(device, pageable, priority);
+                        RECLAIM_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                },
+            };
+            let value = pf.value + 1;
+            let objects = [Some(pageable.clone())];
+            let outcome = evict_then_make_resident(
+                || set_pageable(device, pageable.clone(), priority),
+                // SAFETY: caller proved GPU idle past every submission touching registered pageables.
+                || unsafe { device.Evict(&objects) },
+                // SAFETY: live pageable and dedicated paging fence.
+                || unsafe {
+                    dev3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &objects, &pf.fence, value)
+                },
+                // SAFETY: immediate fallback so an active heap is never left evicted.
+                || unsafe {
+                    dev3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_NONE, &objects, &pf.fence, value)
+                },
+                // SAFETY: last-resort synchronous residency restore.
+                || unsafe { device.MakeResident(&objects) },
+            );
+            match outcome {
+                EvictReclaimResult::EnqueuedDenyOverbudget => {
+                    Pending {
+                        key: pageable.as_raw() as usize,
+                        _object: pageable,
+                        fence: pf.fence,
+                        value,
+                        waited: Vec::new(),
+                    }
+                    .publish();
+                    evicted_any = true;
+                    reclaimed_objects += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                }
+                EvictReclaimResult::EnqueuedAllowOverbudget => {
+                    Pending {
+                        key: pageable.as_raw() as usize,
+                        _object: pageable,
+                        fence: pf.fence,
+                        value,
+                        waited: Vec::new(),
+                    }
+                    .publish();
+                    RECLAIM_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                    evicted_any = true;
+                    reclaimed_objects += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                }
+                EvictReclaimResult::SyncFallback => {
+                    paging().free.push(pf);
+                    RECLAIM_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                    evicted_any = true;
+                    reclaimed_objects += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                }
+                EvictReclaimResult::EvictFailed(e) => {
+                    paging().free.push(pf);
+                    RECLAIM_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                    tracing::debug!(error = %e, bytes, "residency reclaim: Evict failed");
+                }
+                EvictReclaimResult::FailedAfterEvict(e) => {
+                    paging().free.push(pf);
+                    RECLAIM_COUNTS[4].fetch_add(1, Ordering::Relaxed);
+                    tracing::error!(error = %e, bytes, "residency reclaim: MakeResident fallback failed after Evict");
+                }
+            }
+        } else {
+            // No idle fence (or no ID3D12Device3): refresh priority only, never evict in-flight work.
+            set_pageable(device, pageable, priority);
+            reclaimed_objects += 1;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+        }
+    }
+
+    {
+        let mut state = RECLAIM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.cursor = start.wrapping_add(advanced.max(1)) % len;
+        state.record_cycle(now, sample.shared_used, evicted_any);
+    }
+    RECLAIM_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    RECLAIM_COUNTS[1].fetch_add(reclaimed_objects as u64, Ordering::Relaxed);
+    RECLAIM_COUNTS[2].fetch_add(reclaimed_bytes, Ordering::Relaxed);
+    if reclaimed_objects > 0 {
+        tracing::debug!(
+            evicted = evicted_any,
+            objects = reclaimed_objects,
+            mb = reclaimed_bytes >> 20,
+            local_used_mb = sample.local_used >> 20,
+            local_budget_mb = sample.local_budget >> 20,
+            shared_used_mb = sample.shared_used >> 20,
+            "residency reclaim: refreshed spilled VRAM allocations"
+        );
+    }
+    ReclaimOutcome {
+        ran: true,
+        evicted: evicted_any,
+        objects: reclaimed_objects,
+        bytes: reclaimed_bytes,
+    }
+}
+
+/// `[cycles, objects_reclaimed, bytes_reclaimed, fallbacks, failures]`.
+#[allow(dead_code)]
+pub(crate) fn reclaim_counts() -> [u64; 5] {
+    RECLAIM_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -779,6 +1296,173 @@ mod tests {
             assert_eq!(error.code(), ERROR_TIMEOUT.to_hresult());
             assert!(began.elapsed() >= limit);
             assert!(began.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn reclaim_state_waits_for_spill_hysteresis_headroom_and_cooldown() {
+        use super::{
+            RECLAIM_CALM_SAMPLES, RECLAIM_COOLDOWN, RECLAIM_MAX_COOLDOWN, ReclaimAction, ReclaimSample, ReclaimState,
+        };
+
+        let t0 = Instant::now();
+        let budget = 10 << 30;
+        let sample = |secs: u64, used: u64, shared: u64, gpu_idle: bool| ReclaimSample {
+            now: t0 + Duration::from_secs(secs),
+            local_budget: budget,
+            local_used: used,
+            shared_used: shared,
+            gpu_idle,
+        };
+
+        let mut st = ReclaimState::new();
+        // Disabled or missing budget never acts.
+        assert_eq!(st.step(sample(0, 11 << 30, 500 << 20, true), false, false), ReclaimAction::None);
+        let mut zero_budget = sample(0, 5 << 30, 500 << 20, true);
+        zero_budget.local_budget = 0;
+        assert_eq!(st.step(zero_budget, true, false), ReclaimAction::None);
+
+        // Calm baseline never triggers reclaim.
+        assert_eq!(st.step(sample(1, 8 << 30, 200 << 20, true), true, false), ReclaimAction::None);
+
+        // Explicit local over-budget marks spill, does not reclaim while over budget.
+        assert_eq!(st.step(sample(2, 10500 << 20, 1200 << 20, true), true, false), ReclaimAction::None);
+        assert!(st.spilled && st.observed_local_over);
+
+        // Tight headroom (below max(512 MiB, 5% = 512 MiB)) keeps waiting.
+        assert_eq!(st.step(sample(3, (10 << 30) - (256 << 20), 1200 << 20, true), true, false), ReclaimAction::None);
+
+        // Calm samples with headroom wait for RECLAIM_CALM_SAMPLES; paging backoff blocks firing.
+        for s in 0..RECLAIM_CALM_SAMPLES {
+            let act = st.step(sample(4 + u64::from(s), 8 << 30, 1200 << 20, true), true, true);
+            assert_eq!(act, ReclaimAction::None);
+        }
+
+        // Clearing backoff triggers priority-only when GPU isn't idle.
+        assert_eq!(
+            st.step(sample(7, 8 << 30, 1200 << 20, false), true, false),
+            ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: false }
+        );
+        // Priority-only cycle still respects cooldown.
+        st.record_cycle(t0 + Duration::from_secs(7), 1200 << 20, false);
+        assert_eq!(st.step(sample(10, 8 << 30, 1200 << 20, true), true, false), ReclaimAction::None);
+
+        // After cooldown, idle GPU permits eviction + make-resident.
+        let t1 = 7 + RECLAIM_COOLDOWN.as_secs();
+        assert_eq!(
+            st.step(sample(t1, 8 << 30, 1200 << 20, true), true, false),
+            ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: true }
+        );
+        st.record_cycle(t0 + Duration::from_secs(t1), 1200 << 20, true);
+
+        // No progress doubles cooldown.
+        let t2 = t1 + RECLAIM_COOLDOWN.as_secs();
+        assert_eq!(
+            st.step(sample(t2, 8 << 30, 1200 << 20, true), true, false),
+            ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: true }
+        );
+        assert_eq!(st.cooldown, RECLAIM_COOLDOWN * 2);
+        st.record_cycle(t0 + Duration::from_secs(t2), 1200 << 20, true);
+
+        // Before doubled cooldown expires, stays idle.
+        assert_eq!(st.step(sample(t2 + 15, 8 << 30, 1200 << 20, true), true, false), ReclaimAction::None);
+
+        // Measurable drop (>= 32 MiB) resets cooldown to base.
+        let t3 = t2 + (RECLAIM_COOLDOWN * 2).as_secs();
+        assert_eq!(
+            st.step(sample(t3, 8 << 30, 1100 << 20, true), true, false),
+            ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: true }
+        );
+        assert_eq!(st.cooldown, RECLAIM_COOLDOWN);
+        assert!(st.cooldown <= RECLAIM_MAX_COOLDOWN);
+
+        // Over-budget seen before any calm sample still reclaims instead of
+        // mistaking the already-spilled shared usage for baseline.
+        let mut cold = ReclaimState::new();
+        assert_eq!(cold.step(sample(0, 11 << 30, 1200 << 20, true), true, false), ReclaimAction::None);
+        for s in 1..RECLAIM_CALM_SAMPLES {
+            assert_eq!(cold.step(sample(u64::from(s), 8 << 30, 1200 << 20, true), true, false), ReclaimAction::None);
+        }
+        assert_eq!(
+            cold.step(sample(u64::from(RECLAIM_CALM_SAMPLES), 8 << 30, 1200 << 20, true), true, false),
+            ReclaimAction::Reclaim { max_bytes: 256 << 20, max_items: 4, allow_evict: true }
+        );
+    }
+
+    #[test]
+    fn evict_then_make_resident_never_leaves_object_evicted_on_refusal() {
+        use super::{EvictReclaimResult, evict_then_make_resident};
+        let mut prio = false;
+        let r = evict_then_make_resident(
+            || prio = true,
+            || Ok::<_, &str>(()),
+            || Ok(()),
+            || unreachable!(),
+            || unreachable!(),
+        );
+        assert!(prio);
+        assert_eq!(r, EvictReclaimResult::EnqueuedDenyOverbudget);
+
+        let r2 = evict_then_make_resident(
+            || {},
+            || Ok::<_, &str>(()),
+            || Err("overbudget"),
+            || Ok(()),
+            || unreachable!(),
+        );
+        assert_eq!(r2, EvictReclaimResult::EnqueuedAllowOverbudget);
+
+        let r3 = evict_then_make_resident(
+            || {},
+            || Ok::<_, &str>(()),
+            || Err("overbudget"),
+            || Err("async failed"),
+            || Ok(()),
+        );
+        assert_eq!(r3, EvictReclaimResult::SyncFallback);
+
+        let r4 = evict_then_make_resident(
+            || {},
+            || Err("evict failed"),
+            || unreachable!(),
+            || unreachable!(),
+            || unreachable!(),
+        );
+        assert_eq!(r4, EvictReclaimResult::EvictFailed("evict failed"));
+    }
+
+    #[test]
+    fn reclaim_state_detects_silent_shared_spike_and_retires_false_positive() {
+        use super::{
+            RECLAIM_CALM_SAMPLES, RECLAIM_COOLDOWN, RECLAIM_MAX_COOLDOWN, ReclaimAction, ReclaimSample, ReclaimState,
+        };
+        let t0 = Instant::now();
+        let sample = |secs: u64, shared: u64| ReclaimSample {
+            now: t0 + Duration::from_secs(secs),
+            local_budget: 12 << 30,
+            local_used: 8 << 30,
+            shared_used: shared,
+            gpu_idle: true,
+        };
+        let mut st = ReclaimState::new();
+        assert_eq!(st.step(sample(0, 180 << 20), true, false), ReclaimAction::None);
+        // Shared jumps above 180 + 64 MiB without observed local breach.
+        for s in 1..RECLAIM_CALM_SAMPLES {
+            assert_eq!(st.step(sample(u64::from(s), 900 << 20), true, false), ReclaimAction::None);
+        }
+        let mut now_s = u64::from(RECLAIM_CALM_SAMPLES);
+        let mut cooldown = RECLAIM_COOLDOWN;
+        loop {
+            let act = st.step(sample(now_s, 900 << 20), true, false);
+            if act == ReclaimAction::None {
+                assert!(!st.spilled, "false positive rebased once max backoff showed no drop");
+                assert_eq!(st.baseline_shared, Some(900 << 20));
+                break;
+            }
+            st.record_cycle(t0 + Duration::from_secs(now_s), 900 << 20, true);
+            now_s += cooldown.as_secs();
+            cooldown = (cooldown * 2).min(RECLAIM_MAX_COOLDOWN);
+            assert!(now_s < 1000, "backoff must converge and clear false positive");
         }
     }
 }
