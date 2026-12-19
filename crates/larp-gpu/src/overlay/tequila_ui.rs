@@ -54,6 +54,8 @@ pub(crate) const SHELL_W: f32 = 1260.0;
 pub(crate) const SHELL_H: f32 = 760.0;
 const SHADOW_PAD: f32 = 24.0;
 const VISIBLE_ROWS: usize = 14;
+/// The menu keeps a little more of the glass than F9: it holds more text.
+const MENU_OPACITY: f32 = 0.90;
 
 /// Live GPU/system telemetry displayed in the Tequila F10 top bar and ribbon.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -592,6 +594,7 @@ pub(crate) struct MenuLayout {
     pub(crate) right_advisor: Rect,
     pub(crate) right_status: Rect,
     pub(crate) footer: Rect,
+    #[allow(dead_code)]
     pub(crate) tab_rail: Rect,
     pub(crate) tab_rects: smallvec::SmallVec<[Rect; 16]>,
     pub(crate) row_rects: smallvec::SmallVec<[Rect; 16]>,
@@ -916,110 +919,11 @@ fn backdrop_canvas(layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
     let mut canvas = Canvas::new(layout.canvas_w, layout.canvas_h);
     let s = layout.scale;
 
-    // 1. Soft multi-layer ambient drop shadow behind the floating glass shell.
-    let shell_r = metrics::RADIUS_SHELL * s;
-    canvas.drop_shadow_rounded_rect(
-        layout.shell,
-        shell_r,
-        22.0 * s,
-        6.0 * s,
-        theme.shadow_rgb,
-        theme.shadow_alpha,
-    );
-
-    // 2. Main Glassmorphism Shell backdrop + Tequila ambient corner glows.
-    canvas.fill_rounded_rect_grad_v(layout.shell, shell_r, theme.shell_top, theme.shell_bottom);
-    canvas.fill_radial_glow(
-        layout.shell.x + 80.0 * s,
-        layout.shell.y + 40.0 * s,
-        420.0 * s,
-        260.0 * s,
-        theme.glow_tl,
-        layout.shell,
-        shell_r,
-    );
-    canvas.fill_radial_glow(
-        layout.shell.right() - 120.0 * s,
-        layout.shell.y + 60.0 * s,
-        340.0 * s,
-        220.0 * s,
-        theme.glow_tr,
-        layout.shell,
-        shell_r,
-    );
-    canvas.fill_radial_glow(
-        layout.shell.right() - 140.0 * s,
-        layout.shell.bottom() - 80.0 * s,
-        440.0 * s,
-        280.0 * s,
-        theme.glow_br,
-        layout.shell,
-        shell_r,
-    );
-
-    // 3. Top Header Bar surface (clipped to upper shell).
-    canvas.push_clip(Rect::new(
-        layout.shell.x,
-        layout.shell.y,
-        layout.shell.w,
-        layout.header.h,
-    ));
-    canvas.fill_rounded_rect_grad_h(
-        layout.shell,
-        shell_r,
-        theme.header_top,
-        theme.header_bottom,
-    );
-    canvas.pop_clip();
-
-    // Signature 2.5px Tequila Chrome-Pink-Cobalt-Amber Horizon Beam across the top edge.
-    canvas.push_clip(Rect::new(
-        layout.shell.x + 12.0 * s,
-        layout.shell.y,
-        layout.shell.w - 24.0 * s,
-        (2.8 * s).max(2.0),
-    ));
-    canvas.fill_rounded_rect_stops_h(
-        Rect::new(
-            layout.shell.x + 12.0 * s,
-            layout.shell.y,
-            layout.shell.w - 24.0 * s,
-            (2.8 * s).max(2.0),
-        ),
-        1.4 * s,
-        &theme.horizon_stops,
-    );
-    canvas.pop_clip();
-
-    // Bottom footer subtle tint clipped to bottom shell.
-    canvas.push_clip(layout.footer);
-    canvas.fill_rounded_rect(layout.shell, shell_r, theme.footer_bg);
-    canvas.pop_clip();
-
-    // Crisp outer glass specular border.
-    canvas.stroke_glass_rect(
-        layout.shell,
-        shell_r,
-        (1.2 * s).max(1.0),
-        theme.border_outer,
-        theme.top_sheen,
-    );
-
-    // Header & Footer 1px hairlines.
-    canvas.fill_hline(
-        layout.shell.x + 1.0,
-        layout.header.bottom(),
-        layout.shell.w - 2.0,
-        1.0,
-        theme.divider,
-    );
-    canvas.fill_hline(
-        layout.shell.x + 1.0,
-        layout.footer.y,
-        layout.shell.w - 2.0,
-        1.0,
-        theme.divider,
-    );
+    // Same quiet shell as F9: translucent midnight glass, the horizon beam
+    // on top and a hairline rim; hairlines mark the header and footer.
+    super::tequila_perf::paint_shell(&mut canvas, layout.shell, s, theme, MENU_OPACITY);
+    canvas.fill_hline(layout.shell.x + 1.0, layout.header.bottom().round(), layout.shell.w - 2.0, 1.0, theme.divider);
+    canvas.fill_hline(layout.shell.x + 1.0, layout.footer.y.round(), layout.shell.w - 2.0, 1.0, theme.divider);
 
     let mut guard = BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(BackdropCache {
@@ -1109,157 +1013,60 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     let p = &theme.palette;
     let cy = layout.header.center_y() + 1.0 * s;
 
-    // Chrome Tequila script logo + F10 pill.
-    let logo_h = 52.0 * s;
+    // Chrome Tequila script logo.
+    let logo_h = 40.0 * s;
     let logo_w = logo_h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
-    let logo_rect = Rect::new(
-        layout.shell.x + 20.0 * s,
-        cy - logo_h * 0.5,
-        logo_w,
-        logo_h,
-    );
-    canvas.draw_premul_rgba_bilinear(
-        logo_rect,
-        TEQUILA_LOGO_W,
-        TEQUILA_LOGO_H,
-        tequila_logo_pixels(),
-    );
+    let logo_rect = Rect::new(layout.shell.x + 22.0 * s, cy - logo_h * 0.5, logo_w, logo_h);
+    canvas.draw_premul_rgba_bilinear(logo_rect, TEQUILA_LOGO_W, TEQUILA_LOGO_H, tequila_logo_pixels());
 
-    // Compact "F10" badge pill beside the Tequila logo.
-    let badge_text = "F10";
-    let badge_font = 10.5 * s;
-    let (btw, bth) = Canvas::measure_text(FontStyle::Numeric, badge_font, badge_text);
-    let badge_w = btw + 14.0 * s;
-    let badge_h = 20.0 * s;
-    let badge_rect = Rect::new(
-        logo_rect.right() + 12.0 * s,
-        cy - badge_h * 0.5,
-        badge_w,
-        badge_h,
-    );
-    canvas.fill_rounded_rect(
-        badge_rect,
-        badge_h * 0.5,
-        rgba(theme.accent_primary, if theme.is_light { 24 } else { 42 }),
-    );
-    canvas.stroke_rounded_rect(
-        badge_rect,
-        badge_h * 0.5,
-        1.0,
-        rgba(theme.accent_primary, if theme.is_light { 120 } else { 130 }),
-    );
-    canvas.draw_text(
-        badge_rect.x + badge_rect.w * 0.5,
-        badge_rect.center_y() - bth * 0.5,
-        FontStyle::Numeric,
-        badge_font,
-        rgba(
-            if theme.is_light { p.fg } else { blend(p.fg, theme.accent_primary, 0.25) },
-            255,
-        ),
-        TextAlign::Center,
-        badge_text,
-    );
-
-    // Centered floating glass tab pill rail.
-    let rail_r = layout.tab_rail.h * 0.5;
-    canvas.fill_rounded_rect(layout.tab_rail, rail_r, theme.pill_rail_bg);
-    canvas.stroke_glass_rect(
-        layout.tab_rail,
-        rail_r,
-        1.0,
-        theme.border_card,
-        theme.top_sheen,
-    );
-
+    // Text tabs: the active one in white over a slim horizon-gradient line.
     let tab_font = 13.5 * s;
     for (i, (name, &rect)) in model.tabs.iter().zip(&layout.tab_rects).enumerate() {
         let active = i == model.active_tab;
         let hovered = model.hovered_tab == Some(i) && !active;
-        let r = rect.h * 0.5;
-        if active {
-            canvas.fill_rounded_rect_grad_diag(
-                rect,
-                r,
-                rgba(theme.active_tab_start, 255),
-                rgba(theme.active_tab_end, 255),
-            );
-            canvas.stroke_glass_rect(rect, r, 1.0, [255, 255, 255, 42], [255, 255, 255, 130]);
-        } else if hovered {
-            canvas.fill_rounded_rect(rect, r, theme.row_hover);
-        }
         let style = if active { FontStyle::UiBold } else { FontStyle::UiSemi };
-        let fg = if active {
-            theme.active_tab_fg
-        } else if hovered {
-            p.fg
-        } else {
-            blend(p.fg_muted, p.fg, 0.22)
-        };
-        let (_, th) = Canvas::measure_text(style, tab_font, name);
+        let fg = if active || hovered { p.fg } else { p.fg_muted };
+        let (tw, th) = Canvas::measure_text(style, tab_font, name);
         canvas.draw_text(
             rect.x + rect.w * 0.5,
-            rect.center_y() - th * 0.5,
+            rect.center_y() - th * 0.5 - 1.0 * s,
             style,
             tab_font,
             rgba(fg, 255),
             TextAlign::Center,
             name,
         );
+        if active {
+            let line_h = (2.0 * s).max(2.0);
+            let line = Rect::new(rect.x + (rect.w - tw) * 0.5, rect.bottom() - line_h, tw, line_h);
+            canvas.fill_rounded_rect_stops_h(line, line_h * 0.5, &theme.horizon_stops);
+        }
     }
 
-    // Right hero FPS / frame-time pill.
-    let hero_h = 34.0 * s;
-    let hero_font = 14.0 * s;
-    let sub_font = 12.5 * s;
-    // FPS is always drawn in the single metric blue, whatever its value.
-    let dot_color = theme.metric;
-    let (primary_txt, secondary_txt, primary_rgb) = match (model.telemetry.fps, model.telemetry.frame_ms) {
-        (Some(fps), Some(ms)) => (draw_text!("{fps:.1} FPS"), draw_text!("{ms:.1} ms"), theme.metric),
-        _ => (draw_text!("LIVE"), draw_text!("F10 MENU"), p.fg),
-    };
-    let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, hero_font, &primary_txt);
-    let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &secondary_txt);
-    let hero_w = 14.0 * s + 8.0 * s + 8.0 * s + pw + 14.0 * s + sw + 14.0 * s;
-    let hero_rect = Rect::new(
-        layout.shell.right() - 22.0 * s - hero_w,
-        cy - hero_h * 0.5,
-        hero_w,
-        hero_h,
-    );
-    canvas.fill_rounded_rect(hero_rect, hero_h * 0.5, theme.pill_rail_bg);
-    canvas.stroke_glass_rect(
-        hero_rect,
-        hero_h * 0.5,
-        1.0,
-        theme.border_card,
-        theme.top_sheen,
-    );
-    let dot_x = hero_rect.x + 15.0 * s;
-    canvas.fill_circle(dot_x, hero_rect.center_y(), 5.5 * s, rgba(dot_color, 55));
-    canvas.fill_circle(dot_x, hero_rect.center_y(), 3.2 * s, rgba(dot_color, 255));
-    let px_start = dot_x + 10.0 * s;
-    canvas.draw_text(
-        px_start,
-        hero_rect.center_y() - ph * 0.5,
-        FontStyle::Numeric,
-        hero_font,
-        rgba(primary_rgb, 255),
-        TextAlign::Left,
-        &primary_txt,
-    );
-    // Subtle vertical divider dot
-    let mid_x = px_start + pw + 7.0 * s;
-    canvas.fill_circle(mid_x, hero_rect.center_y(), 1.5 * s, rgba(p.fg_subtle, 220));
-    canvas.draw_text(
-        mid_x + 7.0 * s,
-        hero_rect.center_y() - sh * 0.5,
-        FontStyle::Numeric,
-        sub_font,
-        rgba(p.fg_muted, 255),
-        TextAlign::Left,
-        &secondary_txt,
-    );
+    // Live FPS and frame time on the right, as plain text.
+    let right = layout.shell.right() - 24.0 * s;
+    match (model.telemetry.fps, model.telemetry.frame_ms) {
+        (Some(fps), Some(ms)) => {
+            let ms_txt = draw_text!("{ms:.1} ms");
+            let ms_font = 12.5 * s;
+            let (mw, mh) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_txt);
+            canvas.draw_text(right, cy - mh * 0.5, FontStyle::Numeric, ms_font, rgba(p.fg_muted, 245), TextAlign::Right, &ms_txt);
+            let unit_font = 10.5 * s;
+            let (uw, uh) = Canvas::measure_text(FontStyle::UiBold, unit_font, "FPS");
+            let unit_x = right - mw - 14.0 * s - uw;
+            let unit_rgb = if theme.is_light { p.accent } else { theme.accent_primary };
+            let fps_txt = draw_text!("{fps:.0}");
+            let fps_font = 20.0 * s;
+            let (_, fh) = Canvas::measure_text(FontStyle::Numeric, fps_font, &fps_txt);
+            let fps_y = cy - fh * 0.5;
+            canvas.draw_text(unit_x, fps_y + fh - uh - 3.0 * s, FontStyle::UiBold, unit_font, rgba(unit_rgb, 255), TextAlign::Left, "FPS");
+            canvas.draw_text(unit_x - 5.0 * s, fps_y, FontStyle::Numeric, fps_font, rgba(p.fg, 255), TextAlign::Right, &fps_txt);
+        }
+        _ => {
+            let (_, th) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, "Settings");
+            canvas.draw_text(right, cy - th * 0.5, FontStyle::UiSemi, 12.0 * s, rgba(p.fg_muted, 240), TextAlign::Right, "Settings");
+        }
+    }
 }
 
 fn paint_telemetry_ribbon(
@@ -1286,9 +1093,7 @@ fn paint_telemetry_ribbon(
         let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, font_val, &val_txt);
         let bar_w = 56.0 * s;
         let pill_w = 12.0 * s + lw + 7.0 * s + vw + 10.0 * s + bar_w + 12.0 * s;
-        let rect = Rect::new(x, py, pill_w, pill_h);
-        canvas.fill_rounded_rect(rect, pill_h * 0.5, theme.pill_bg);
-        canvas.stroke_rounded_rect(rect, pill_h * 0.5, 1.0, theme.border_card);
+        let rect = Rect::new(x - 12.0 * s, py, pill_w, pill_h);
 
         let mut cx = rect.x + 12.0 * s;
         canvas.draw_text(
@@ -1400,25 +1205,10 @@ fn draw_status_chip(
     let (tw, th) = Canvas::measure_text(FontStyle::Numeric, font, label);
     let w = 12.0 * s + 6.0 * s + 7.0 * s + tw + 12.0 * s;
     let rect = Rect::new(x, y, w, h);
-    let fill = if tinted {
-        rgba(dot_rgb, if theme.is_light { 26 } else { 36 })
-    } else {
-        theme.pill_bg
-    };
-    let border = if tinted {
-        rgba(dot_rgb, if theme.is_light { 120 } else { 112 })
-    } else {
-        theme.border_card
-    };
-    canvas.fill_rounded_rect(rect, h * 0.5, fill);
-    canvas.stroke_rounded_rect(rect, h * 0.5, 1.0, border);
+    let _ = tinted;
     let dot_x = rect.x + 12.0 * s;
     canvas.fill_circle(dot_x, rect.center_y(), 3.0 * s, rgba(dot_rgb, 255));
-    let fg = if tinted && !theme.is_light {
-        blend(theme.palette.fg, dot_rgb, 0.25)
-    } else {
-        theme.palette.fg
-    };
+    let fg = theme.palette.fg;
     canvas.draw_text(
         dot_x + 9.0 * s,
         rect.center_y() - th * 0.5,
@@ -1432,8 +1222,9 @@ fn draw_status_chip(
 }
 
 fn draw_glass_card(canvas: &mut Canvas, rect: Rect, radius: f32, theme: &GlassTheme) {
-    canvas.fill_rounded_rect_grad_v(rect, radius, theme.card_top, theme.card_bottom);
-    canvas.stroke_glass_rect(rect, radius, 1.0, theme.border_card, theme.top_sheen);
+    use super::tequila_perf::faded;
+    canvas.fill_rounded_rect(rect, radius, faded(theme.card_bottom, 0.45));
+    canvas.stroke_rounded_rect(rect, radius, 1.0, faded(theme.border_card, 0.75));
 }
 
 fn paint_settings_card(
@@ -1480,15 +1271,13 @@ fn paint_settings_card(
         count_pill_w,
         count_pill_h,
     );
-    canvas.fill_rounded_rect(count_rect, count_pill_h * 0.5, theme.pill_rail_bg);
-    canvas.stroke_rounded_rect(count_rect, count_pill_h * 0.5, 1.0, theme.border_card);
     canvas.draw_text(
-        count_rect.x + count_rect.w * 0.5,
+        count_rect.right(),
         count_rect.center_y() - ch * 0.5,
         FontStyle::Numeric,
         11.5 * s,
-        rgba(p.fg_muted, 255),
-        TextAlign::Center,
+        rgba(p.fg_subtle, 255),
+        TextAlign::Right,
         &count_txt,
     );
 
@@ -1533,13 +1322,7 @@ fn paint_settings_card(
     for (i, (row, &rect)) in model.rows.iter().zip(&layout.row_rects).enumerate() {
         let row_r = metrics::RADIUS_TILE * s;
         if row.selected {
-            canvas.fill_rounded_rect_grad_h(
-                rect,
-                row_r,
-                theme.row_sel_left,
-                theme.row_sel_right,
-            );
-            canvas.stroke_rounded_rect(rect, row_r, 1.0, theme.row_sel_border);
+            canvas.fill_rounded_rect(rect, row_r, rgba(theme.accent_primary, if theme.is_light { 18 } else { 24 }));
             // Left vertical Sunset pink->amber active bar.
             let bar_w = 3.5 * s;
             let bar_h = rect.h - 10.0 * s;
@@ -1551,8 +1334,6 @@ fn paint_settings_card(
             );
         } else if row.hovered {
             canvas.fill_rounded_rect(rect, row_r, theme.row_hover);
-        } else if i % 2 == 1 {
-            canvas.fill_rounded_rect(rect, row_r, theme.row_alt);
         }
 
         // Setting Label (left column).
@@ -1624,13 +1405,6 @@ fn paint_settings_card(
                         84.0 * s,
                         23.0 * s,
                     );
-                    canvas.fill_rounded_rect(val_pill, metrics::RADIUS_INNER * s, theme.pill_rail_bg);
-                    canvas.stroke_rounded_rect(
-                        val_pill,
-                        metrics::RADIUS_INNER * s,
-                        1.0,
-                        if row.selected { theme.border_focus } else { theme.border_card },
-                    );
                     let (_, vh) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, value_text);
                     canvas.draw_text(
                         val_pill.x + val_pill.w * 0.5,
@@ -1647,11 +1421,6 @@ fn paint_settings_card(
 
                     // Clickable [Reset] pill
                     let rr = sl.reset_rect;
-                    canvas.fill_rounded_rect(
-                        rr,
-                        rr.h * 0.5,
-                        if *reset_enabled { theme.pill_bg } else { theme.pill_rail_bg },
-                    );
                     canvas.stroke_rounded_rect(
                         rr,
                         rr.h * 0.5,
@@ -1768,15 +1537,10 @@ fn paint_settings_card(
                 let (vw, vh) = Canvas::measure_text(style, val_font, value);
                 let pill_w = (vw + 24.0 * s).clamp(58.0 * s, max_w);
                 let pill = Rect::new(ctrl_x1 - pill_w, rect.center_y() - pill_h * 0.5, pill_w, pill_h);
-                let pill_bg = if row.selected { theme.card_nested } else { theme.pill_rail_bg };
-                let pill_border = if row.selected { theme.border_focus } else { theme.border_card };
-                canvas.fill_rounded_rect(pill, metrics::RADIUS_INNER * s, pill_bg);
-                canvas.stroke_rounded_rect(pill, metrics::RADIUS_INNER * s, 1.0, pill_border);
-                let val_rgb = if row.selected {
-                    if theme.is_light { p.fg } else { blend(p.fg, theme.accent_primary, 0.20) }
-                } else {
-                    blend(p.fg, theme.accent_cool, if theme.is_light { 0.0 } else { 0.25 })
-                };
+                if row.selected {
+                    canvas.stroke_rounded_rect(pill, metrics::RADIUS_INNER * s, 1.0, theme.border_focus);
+                }
+                let val_rgb = if row.selected { p.fg } else { blend(p.fg, p.fg_muted, 0.25) };
                 if vw <= pill.w - 18.0 * s {
                     canvas.draw_text(
                         pill.x + pill.w * 0.5,
@@ -2299,7 +2063,7 @@ fn draw_mini_tile(
     theme: &GlassTheme,
 ) {
     let p = &theme.palette;
-    canvas.fill_rounded_rect(rect, metrics::RADIUS_TILE * s, theme.pill_rail_bg);
+    canvas.fill_rounded_rect(rect, metrics::RADIUS_TILE * s, super::tequila_perf::faded(theme.pill_rail_bg, 0.5));
     canvas.stroke_rounded_rect(rect, metrics::RADIUS_TILE * s, 1.0, theme.border_card);
     canvas.draw_text(
         rect.x + 11.0 * s,

@@ -15,8 +15,6 @@ use std::sync::OnceLock;
 /// read as one family. Radii mirror the launcher's `--teq-radius` (14px) and
 /// `--teq-radius-sm` (8px).
 pub(crate) mod metrics {
-    /// Outer floating shell corner radius.
-    pub(crate) const RADIUS_SHELL: f32 = 14.0;
     /// Large bento card radius (hero card, settings / inspector cards).
     pub(crate) const RADIUS_CARD: f32 = 12.0;
     /// Small tile / row / nested well radius.
@@ -266,6 +264,8 @@ impl OverlayPalette {
 
 /// Full Glassmorphism UI palette derived from an [`OverlayPalette`].
 #[derive(Debug, Clone, Copy)]
+// Every preset fills the full token set; the minimal panels use a subset.
+#[allow(dead_code)]
 pub(crate) struct GlassTheme {
     pub(crate) palette: OverlayPalette,
     pub(crate) is_light: bool,

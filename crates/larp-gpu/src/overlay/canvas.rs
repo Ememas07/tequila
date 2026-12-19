@@ -450,6 +450,7 @@ impl Canvas {
     }
 
     /// Antialiased rounded rectangle with 135-degree diagonal gradient (`--album-grad`).
+    #[allow(dead_code)]
     pub(crate) fn fill_rounded_rect_grad_diag(
         &mut self,
         rect: Rect,

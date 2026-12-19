@@ -938,13 +938,13 @@ pub(crate) fn clear_backdrop_cache() {
 /// shows through a little, as in VODKA's F9, while text stays readable.
 const GLASS_OPACITY: f32 = 0.80;
 
-fn faded([r, g, b, a]: [u8; 4], factor: f32) -> [u8; 4] {
+pub(super) fn faded([r, g, b, a]: [u8; 4], factor: f32) -> [u8; 4] {
     [r, g, b, (f32::from(a) * factor).round().clamp(0.0, 255.0) as u8]
 }
 
 /// The shared Tequila shell: soft shadow, translucent midnight glass, a faint
 /// warm glow, the signature horizon beam on top and a hairline rim.
-fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &GlassTheme) {
+pub(super) fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &GlassTheme, opacity: f32) {
     let radius = 12.0 * s;
     canvas.drop_shadow_rounded_rect(
         shell,
@@ -957,8 +957,8 @@ fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &GlassTheme) {
     canvas.fill_rounded_rect_grad_v(
         shell,
         radius,
-        faded(theme.shell_top, GLASS_OPACITY),
-        faded(theme.shell_bottom, GLASS_OPACITY),
+        faded(theme.shell_top, opacity),
+        faded(theme.shell_bottom, opacity),
     );
     canvas.fill_radial_glow(
         shell.x + 40.0 * s,
@@ -1002,7 +1002,7 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
 
     let mut canvas = Canvas::new(layout.canvas_w, layout.canvas_h);
     let s = layout.scale;
-    paint_shell(&mut canvas, layout.shell, s, theme);
+    paint_shell(&mut canvas, layout.shell, s, theme, GLASS_OPACITY);
     if let Some(header) = layout.section(Section::Header) {
         let logo_h = if layout.mode == HudMode::Simple { 14.0 } else { 16.0 } * s;
         draw_logo(&mut canvas, header.x - 1.0 * s, header.center_y(), logo_h);
@@ -1732,7 +1732,7 @@ pub(crate) fn render_pipeline_progress_for_output(
     }
     .unwrap_or_else(|| {
         let mut c = Canvas::new(canvas_w, canvas_h);
-        paint_shell(&mut c, shell, scale, theme);
+        paint_shell(&mut c, shell, scale, theme, GLASS_OPACITY);
         let logo = draw_logo(&mut c, x - s(1.0), title_cy, s(15.0));
         let tx = logo.right() + s(9.0);
         c.fill_hline(tx - s(5.0), title_cy - s(5.0), 1.0, s(10.0), theme.divider);
@@ -1910,7 +1910,7 @@ pub(crate) fn render_alert_for_output(
     let canvas_w = ((shell.w + 2.0 * pad) as u32).min(out_w);
     let canvas_h = ((shell.h + 2.0 * pad) as u32).min(out_h);
     let mut c = Canvas::new(canvas_w, canvas_h);
-    paint_shell(&mut c, shell, scale, theme);
+    paint_shell(&mut c, shell, scale, theme, GLASS_OPACITY);
 
     let x = shell.x + s(14.0);
     let tx = shell.x + s(text_x);
