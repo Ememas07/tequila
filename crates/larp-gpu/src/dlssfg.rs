@@ -74,7 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -198,7 +198,9 @@ static DLSS_MOST: AtomicU32 = AtomicU32::new(0);
 /// is more: a transient 1 (or 0) on resume or on a first poll never lowers
 /// a 4x it said before.
 fn raise_most(known: &AtomicU32, most: u32) {
-    known.fetch_max(most, Relaxed);
+    if most > known.load(Relaxed) {
+        known.fetch_max(most, Relaxed);
+    }
 }
 
 /// `offered`, what [`prepare`] found for `generator`, or for DLSS what
@@ -677,11 +679,41 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
+// Immutable metadata only. Weak keys keep the allocation addresses unique
+// even after destruction, without retaining a title texture or its VRAM.
+// Never cache layouts, guide contents or Streamline's frame-scoped tags.
+struct GuidePair<T> {
+    depth: Weak<T>,
+    vectors: Weak<T>,
+    descs: [D3D12_RESOURCE_DESC; 2],
+    distinct: bool,
+}
+
+fn guide_pair<T>(
+    cache: &mut [Option<GuidePair<T>>; 4],
+    depth: &Arc<T>,
+    vectors: &Arc<T>,
+    query: impl FnOnce() -> ([D3D12_RESOURCE_DESC; 2], bool),
+) -> ([D3D12_RESOURCE_DESC; 2], bool) {
+    if let Some(pair) = cache.iter().flatten().find(|p| {
+        p.depth.as_ptr() == Arc::as_ptr(depth) && p.vectors.as_ptr() == Arc::as_ptr(vectors)
+    }) {
+        return (pair.descs, pair.distinct);
+    }
+    let (descs, distinct) = query();
+    cache.rotate_right(1);
+    cache[0] = Some(GuidePair {
+        depth: Arc::downgrade(depth),
+        vectors: Arc::downgrade(vectors),
+        descs,
+        distinct,
+    });
+    (descs, distinct)
+}
+
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all slots are held by lists or presents, this frame skips generation.
-fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
-    let (depth_desc, depth_key) = describe(depth);
-    let (vectors_desc, vectors_key) = describe(vectors);
+fn input_copies(epoch: u64, descs: [D3D12_RESOURCE_DESC; 2]) -> Option<Arc<InputCopies>> {
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -689,7 +721,7 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
         desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         desc
     };
-    let made_for = [like(depth_desc), like(vectors_desc)];
+    let made_for = descs.map(like);
     let mut pool = current_inputs(&COPIES, &INPUT_EPOCH, epoch)?;
     if !wants_inputs() {
         return None;
@@ -708,8 +740,8 @@ fn input_copies(epoch: u64, depth: &ID3D12Resource, vectors: &ID3D12Resource) ->
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
-        depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
-        motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+        depth = format_args!("{}x{} format {}", descs[0].Width, descs[0].Height, descs[0].Format.0),
+        motion_vectors = format_args!("{}x{} format {}", descs[1].Width, descs[1].Height, descs[1].Format.0),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
     if let Some(index) = replace {
@@ -763,13 +795,25 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         missed_upscale_for(epoch, Some(title_list));
         return;
     };
-    let Some(copies) = input_copies(epoch, &depth.texture, &vectors.texture) else {
+    // A small per-recorder ring covers rotating guide buffers. COM identity
+    // (which can require two QueryInterface calls) is also stable for the pair.
+    thread_local! {
+        static GUIDES: std::cell::RefCell<[Option<GuidePair<crate::resource::HostTexture>>; 4]> =
+            const { std::cell::RefCell::new([const { None }; 4]) };
+    }
+    let (descs, distinct) = GUIDES.with_borrow_mut(|cache| {
+        guide_pair(cache, &depth, &vectors, || {
+            ([describe(&depth.texture).0, describe(&vectors.texture).0], depth.texture != vectors.texture)
+        })
+    });
+    let Some(copies) = input_copies(epoch, descs) else {
         missed_upscale_for(epoch, Some(title_list));
         return;
     };
     use crate::barriers::{ACCESS_COPY_SOURCE, ACCESS_SHADER_RESOURCE, around, holds, record_textures};
-    let (mut read, mut restore) = (Vec::new(), Vec::new());
-    let distinct_vectors = (depth.texture != vectors.texture).then_some(&vectors);
+    let mut read = smallvec::SmallVec::<[crate::barriers::Texture; 4]>::new();
+    let mut restore = smallvec::SmallVec::<[crate::barriers::Texture; 4]>::new();
+    let distinct_vectors = distinct.then_some(&vectors);
     for source in std::iter::once(&depth).chain(distinct_vectors) {
         // HostList::uses manages legacy states for layer-owned resources.
         if source.rest().is_some() {
@@ -994,21 +1038,24 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
         || wanted().1 != 0
         || generated_each() != 0
         || crate::framewarp::active();
-    read_nr(&mut held(&SUBMITTED), taken_later, |i| {
-        if i.nr_epoch != epoch {
-            return None;
-        }
-        Some(NrInputs {
-            depth: i.copies.depth.clone(),
-            vectors: i.copies.vectors.clone(),
-            render: i.render,
-            vectors_size: i.vectors_size,
-            vectors_scale: i.vectors_scale,
-            reset: i.reset,
-            depth_inverted: i.depth_inverted,
-            serial: i.serial,
-            hold: Box::new(i.copies.clone()),
-        })
+    // Pin the pool slot before releasing SUBMITTED. COM AddRef and the
+    // list's lifetime allocation can then run outside the submission lock.
+    let (copies, render, vectors_size, vectors_scale, reset, depth_inverted, serial) =
+        read_nr(&mut held(&SUBMITTED), taken_later, |i| {
+            (i.nr_epoch == epoch).then(|| (
+                i.copies.clone(), i.render, i.vectors_size, i.vectors_scale, i.reset, i.depth_inverted, i.serial,
+            ))
+        })?;
+    Some(NrInputs {
+        depth: copies.depth.clone(),
+        vectors: copies.vectors.clone(),
+        render,
+        vectors_size,
+        vectors_scale,
+        reset,
+        depth_inverted,
+        serial,
+        hold: Box::new(copies),
     })
 }
 
@@ -1428,7 +1475,7 @@ impl Presenting {
         unsafe { self.fence.GetCompletedValue() }
     }
 
-    fn reap(&mut self) -> u64 {
+    fn reap(&mut self) -> Finished {
         let value = self.observe();
         let Some(done) = completion(value) else {
             // COORDINATOR (VODKA #3716): switch to crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, ..) once host.rs has it (DRED reason).
@@ -1438,7 +1485,7 @@ impl Presenting {
             crate::framewarp::finish_private(&self.fence, done.0);
         }
         retire_completed(&mut self.retiring, done);
-        done.0
+        done
     }
 
     fn release_images(&mut self) {
@@ -1462,19 +1509,16 @@ impl Presenting {
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
-    /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        self.run_if(host, record, |_| true)
-    }
-
+    /// not run. Pass the completion from this owner's reap under the same
+    /// lock. A submission number alone is never proof of completion.
     fn run_if(
         &mut self,
         host: &Host,
+        finished: Finished,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
         submit: impl FnOnce(&Cadence) -> bool,
     ) -> bool {
-        let finished = self.reap();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
+        let index = match self.lists.iter().position(|l| l.sent <= finished.0) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -1555,7 +1599,8 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run_if(host, |list| {
+        let finished = self.reap();
+        let ran = self.run_if(host, finished, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1830,7 +1875,7 @@ fn clean_idle_inputs() {
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+    if presenting.as_mut().is_some_and(|p| p.reap().0 >= p.sent) {
         *presenting = None;
     }
 }
@@ -1956,7 +2001,7 @@ pub(crate) fn present(
     if next != Some(Generator::Dlss)
         && let Some(side) = held(&SL_SIDE).as_mut()
         && (!side.retiring.is_empty() || side.pictures.is_some() || side.stretched.is_some() || side.warp_field.is_some())
-        && side.reap() >= side.sent
+        && side.reap().0 >= side.sent
     {
         side.release_images();
     }
@@ -1981,9 +2026,7 @@ pub(crate) fn present(
     }
     let Some(p) = presenting.as_mut() else { return false };
     let caught_up = p.catch_up(host);
-    if !caught_up {
-        p.reap();
-    }
+    let finished = p.reap();
     if GAVE_UP[Generator::Fsr.index()].get().is_some() {
         return false;
     }
@@ -2065,7 +2108,7 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = step.as_secs_f32() * 1000.0;
-    let ran = p.run(host, |list| {
+    let ran = p.run_if(host, finished, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -2096,19 +2139,16 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
             if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                list.ResourceBarrier(&to_write);
+                // FSR 2x has exactly one generated output.
+                let output = &pictures.generated[0];
+                list.ResourceBarrier(&[transition(output, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: &inputs.copies.depth,
                     vectors: &inputs.copies.vectors,
                     picture: &pictures.kept,
-                    output: &pictures.generated[0],
+                    output,
                     size,
                     format,
                     render: inputs.render,
@@ -2124,16 +2164,11 @@ pub(crate) fn present(
                     forward,
                 };
                 failure = feature.context.generate(list, &frame).err();
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                list.ResourceBarrier(&to_show);
+                list.ResourceBarrier(&[transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST)]);
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-    });
+    }, |_| true);
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
     // NR can release its output on the very next present. Its own fence
@@ -2210,8 +2245,8 @@ pub(crate) fn present(
 /// DLSS-G; our lists (and the HUD-less picture) for the tags, which are not
 /// shown by us and start no pacer.
 static SL_EACH: AtomicU32 = AtomicU32::new(0);
-static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
+static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
 
 /// Consecutive presents DLSS-G was wanted on and had no tagged inputs for.
 static SL_UNTAGGED: AtomicU32 = AtomicU32::new(0);
@@ -2325,7 +2360,11 @@ fn streamline_off() {
     set_generated_each(0);
     RUNNING.store(0, Relaxed);
     invalidate_inputs(true);
-    *held(&SL_EARLIER) = None;
+    SL_WAS_ON.store(false, Relaxed);
+    SL_UNTAGGED.store(0, Relaxed);
+    if let Some(p) = held(&SL_SIDE).as_mut() {
+        p.cut();
+    }
     tracing::info!("DLSS frame generation: off; the title's frames are presented as they are");
 }
 
@@ -2408,17 +2447,16 @@ fn streamline_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = take_submitted();
     let frame = crate::reflex::presenting_frame();
-    let mut earlier = held(&SL_EARLIER);
     let mut side = held(&SL_SIDE);
-    if let Some(p) = side.as_mut() {
-        p.reap();
-    }
-    static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+    // Reap even on a pause. No submission can intervene under SL_SIDE,
+    // so the same completion is safe for list reuse below.
+    // Take history first: only a successful frame publishes a new view.
+    let finished = side.as_mut().map(Presenting::reap);
+    let earlier = side.as_mut().and_then(|p| p.earlier.take());
+    let off = |counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         SL_UNTAGGED.store(0, Relaxed);
-        *earlier = None;
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
@@ -2427,17 +2465,15 @@ fn streamline_frame(
     };
     // A transient untagged present: held on within the grace
     // (`LARP_SL_TAG_DROP_GRACE`), the next tagged one reset; else off.
-    let untagged = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+    let untagged = |counter: &AtomicU64, reason: &'static str| {
         let drop = decide_tag_drop(SL_WAS_ON.load(Relaxed), frame != 0, SL_UNTAGGED.load(Relaxed), tag_drop_grace());
         if !drop.hold_on {
-            return off(earlier, counter, reason);
+            return off(counter, reason);
         }
         SL_UNTAGGED.store(drop.next_streak, Relaxed);
         counter.fetch_add(1, Relaxed);
         SL_GRACE_HELD.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
-        // No interpolation across the gap: the next tagged frame resets.
-        *earlier = None;
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::info!(
@@ -2450,17 +2486,17 @@ fn streamline_frame(
         false
     };
     if plain {
-        return off(&mut earlier, &STEPPED_ASIDE, "plain");
+        return off(&STEPPED_ASIDE, "plain");
     }
     // Pause DLSS-G while the F10 settings menu is open so Optical Flow never
     // interpolates/smears menu tabs across generated frames (F9 HUD stays on).
     if crate::overlay::menu_shown() {
         static MENU_ASIDE: AtomicU64 = AtomicU64::new(0);
-        return off(&mut earlier, &MENU_ASIDE, "f10_menu");
+        return off(&MENU_ASIDE, "f10_menu");
     }
-    let Some(inputs) = inputs else { return untagged(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(inputs) = inputs else { return untagged(&NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return untagged(&mut earlier, &NO_CAMERA, "no_camera");
+        return untagged(&NO_CAMERA, "no_camera");
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -2469,25 +2505,19 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "no_reflex");
+        return off(&FAILED[Generator::Dlss.index()], "no_reflex");
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
     let focused = focused_window(swap_chain);
     static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
-    let focus_regained = focused && !WAS_FOCUSED.swap(true, Relaxed);
-    if !focused {
-        WAS_FOCUSED.store(false, Relaxed);
-    }
-    if focus_regained {
-        *earlier = None;
-    }
+    let focus_regained = !WAS_FOCUSED.swap(focused, Relaxed) && focused;
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
-    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset);
+    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset || focus_regained);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -2501,7 +2531,7 @@ fn streamline_frame(
         // vector scale Streamline is given (a suspected cause of double
         // images when it is not one texel per unit; Streamline issue 63).
         static SAID_SCALE: AtomicBool = AtomicBool::new(false);
-        if !SAID_SCALE.swap(true, Relaxed) {
+        if !SAID_SCALE.load(Relaxed) && !SAID_SCALE.swap(true, Relaxed) {
             tracing::info!(
                 render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
                 vectors = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
@@ -2525,12 +2555,14 @@ fn streamline_frame(
     constants.motion_vectors_3d = 0;
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()], "set_constants");
+        return off(&FAILED[Generator::Dlss.index()], "set_constants");
     }
     if side.is_none() {
         *side = Presenting::new(Generator::Dlss, host, swap_chain, (window, format));
     }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], "presenting_new") };
+    let Some(p) = side.as_mut() else { return off(&FAILED[Generator::Dlss.index()], "presenting_new") };
+    // A brand-new fence can already report device removal at sent zero.
+    let finished = finished.unwrap_or_else(|| p.reap());
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -2557,7 +2589,7 @@ fn streamline_frame(
     let mut field = p.warp_field.take();
     let mut field_recorded = false;
     let mut field_failed = false;
-    let ran = p.run(host, |list| {
+    let ran = p.run_if(host, finished, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
@@ -2633,6 +2665,9 @@ fn streamline_frame(
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
+        // ONLY_VALID_NOW tags belong to this frame token and recording.
+        // Reusing a texture does not carry its contents across frames.
+        let _zone = larp_tracy::zone!("frame generation: slSetTagForFrame");
         tagged = crate::streamline::tag(
             frame,
             list,
@@ -2657,15 +2692,13 @@ fn streamline_frame(
                 extent: extent(f.size[0], f.size[1]),
             }),
         );
-    });
+    }, |_| true);
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
-    p.retire(Box::new((hudless, inputs.copies.clone())));
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
-    if shown.rest().is_some() {
-        p.retire(Box::new(shown.texture.clone()));
-    }
+    let nr_output = shown.rest().map(|_| shown.texture.clone());
+    p.retire(Box::new((hudless, inputs.copies, nr_output)));
     if work.output.is_some() || field_recorded {
         p.retire(Box::new((work, field.as_ref().filter(|_| field_recorded).cloned())));
     }
@@ -2677,7 +2710,7 @@ fn streamline_frame(
         p.warp_field = field;
     }
     if !ran || !tagged {
-        *held(&SL_WARPED) = None;
+        drop(side);
         if ran && SL_WAS_ON.load(Relaxed) {
             // This frame's camera went to Streamline before its tags were
             // refused: say it again as a reset, so a grace-held DLSS-G does
@@ -2685,15 +2718,15 @@ fn streamline_frame(
             constants.reset = 1;
             let _ = crate::streamline::set_constants(frame, &constants);
         }
-        return untagged(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
+        return untagged(&FAILED[Generator::Dlss.index()], "tag_failed");
     }
     SL_UNTAGGED.store(0, Relaxed);
-    *held(&SL_WARPED) = warped_for_present;
-    static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
-    const POST_REARM_GRACE: u32 = 5;
+    if warped_for_present.is_some() {
+        *held(&SL_WARPED) = warped_for_present;
+    }
     static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
-    let rearm = |requested, grace| {
+    let rearm = |requested| {
         SL_PRESENTS.store(0, Relaxed);
         SKIP_PREVIOUS.store(true, Relaxed);
         let result = crate::streamline::dlssg_rearm(requested);
@@ -2701,12 +2734,10 @@ fn streamline_frame(
             SL_EACH.store(actual, Relaxed);
             set_generated_each(actual);
         }
-        // Only allow estimated presentations after a successful off call.
-        REARM_GRACE.store(if result.is_some() { grace } else { 0 }, Relaxed);
         result
     };
     let active_count = if focus_regained {
-        let Some(rearmed) = rearm(count, POST_REARM_GRACE) else {
+        let Some(rearmed) = rearm(count) else {
             // Focus recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
             FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
@@ -2724,7 +2755,7 @@ fn streamline_frame(
         rearmed
     } else {
         let Some(active) = crate::streamline::dlssg(true, count) else {
-            return off(&mut earlier, &FAILED[Generator::Dlss.index()], "dlssg_on_failed");
+            return off(&FAILED[Generator::Dlss.index()], "dlssg_on_failed");
         };
         active
     };
@@ -2734,36 +2765,36 @@ fn streamline_frame(
         set_generated_each(active_count);
     }
     let continuous = continuous && focused && !changed && active_count == count;
-    *earlier = Some(view);
-    RESETS.fetch_add(u64::from(reset), Relaxed);
+    p.earlier = Some(view);
+    drop(side);
+    if reset {
+        RESETS.fetch_add(1, Relaxed);
+    }
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
     // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
     // next frame), at most SL_STUCK_TRIES times until it shows more again.
-    let state = crate::streamline::dlssg_state();
-    // This reading covers the preceding interval. Exclude transitions and
-    // record it before F9 applies its post-rearm grace estimate.
+    let state = {
+        let _zone = larp_tracy::zone!("frame generation: slDLSSGGetState");
+        crate::streamline::dlssg_state()
+    };
+    // This reading covers the preceding interval. Exclude transitions.
     SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
     let (status, presented) = if let Some((status, presented, most)) = state {
         // The panel's shown rate (F9) counts only the frames Streamline reports as
         // presented. Tequila: no estimate from the requested count after a re-arm
         // (VODKA 0.7.0 added `active_count` for 5 presents); a window the SDK
         // reports as one frame reads as 1x until it reports more (BuildWatch, item E).
-        REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).ok();
-        let extra = if presented >= 2 {
-            REARM_GRACE.store(0, Relaxed);
-            presented - 1
-        } else {
-            0
-        };
+        let extra = presented.saturating_sub(1);
         crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
         static STATUS: AtomicU32 = AtomicU32::new(0);
-        if STATUS.swap(status, Relaxed) != status {
+        if STATUS.load(Relaxed) != status {
+            STATUS.store(status, Relaxed);
             tracing::warn!(
                 status = format_args!("{status:#x}"),
                 "DLSS frame generation: DLSS-G status changed (0 fine; bits: 1 resolution too low, \
@@ -2798,8 +2829,10 @@ fn streamline_frame(
     const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
     if focus_regained || presented >= 2 {
         STUCK.store(0, Relaxed);
-        TRIES.store(0, Relaxed);
-        *held(&LAST_RETRY) = None;
+        if TRIES.load(Relaxed) != 0 {
+            TRIES.store(0, Relaxed);
+            *held(&LAST_RETRY) = None;
+        }
     } else if !focused {
         // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
         // never burn retry attempts while unfocused.
@@ -2811,7 +2844,7 @@ fn streamline_frame(
             let tries = TRIES.fetch_add(1, Relaxed) + 1;
             *held(&LAST_RETRY) = Some(Instant::now());
             // During stuck retries keep reporting only observed presentations.
-            let outcome = if rearm(active_count, 0).is_some() {
+            let outcome = if rearm(active_count).is_some() {
                 "DLSS-G re-enable scheduled"
             } else {
                 "DLSS-G re-arm failed"
@@ -2833,8 +2866,10 @@ fn streamline_frame(
             STUCK.store(0, Relaxed);
             TRIES.store(0, Relaxed);
             *held(&LAST_RETRY) = Some(Instant::now());
-            *earlier = None;
-            match rearm(active_count, POST_REARM_GRACE) {
+            if let Some(p) = held(&SL_SIDE).as_mut() {
+                p.cut();
+            }
+            match rearm(active_count) {
                 Some(rearmed) => tracing::info!(
                     generated_each = rearmed,
                     state_ok = state.is_some(),
@@ -2880,7 +2915,8 @@ pub(crate) fn before_resize() {
         if let Some(p) = dlss.as_mut() { p.resize_ready(done[1]); }
     }
     *held(&SL_WARPED) = None;
-    *held(&SL_EARLIER) = None;
+    SL_WAS_ON.store(false, Relaxed);
+    SL_UNTAGGED.store(0, Relaxed);
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         crate::streamline::resizing();
@@ -2901,13 +2937,11 @@ fn wake_pacer() {
     }
 }
 
-const DEFAULT_FG_SPIN_US: u64 = 750;
-const MAX_FG_SPIN_US: u64 = 3000;
-
-/// `LARP_FG_SPIN_US` (0..=3000, default 750): the last microseconds before a
-/// generated picture's time the pacer spins for instead of sleeping.
+/// `LARP_FG_SPIN_US` (0..=500, default 500): maximum spin at the end of
+/// the FSR worker's wait. Zero keeps the whole wait interruptible.
 fn parse_fg_spin_us(raw: Option<&str>) -> u64 {
-    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(DEFAULT_FG_SPIN_US, |us| us.min(MAX_FG_SPIN_US))
+    let max = crate::pacing::MAX_FG_SPIN.as_micros() as u64;
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(max).min(max)
 }
 
 fn fg_spin_margin() -> Duration {
@@ -2920,12 +2954,6 @@ fn fg_spin_margin() -> Duration {
         }
         Duration::from_micros(us)
     })
-}
-
-/// What part of a wait of `duration` is slept, the rest spun.
-fn split_wait(duration: Duration, spin: Duration) -> (Duration, Duration) {
-    let sleep = duration.saturating_sub(spin);
-    (sleep, duration - sleep)
 }
 
 /// A high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`,
@@ -2951,17 +2979,29 @@ impl PacerTimer {
     fn wait(&self, deadline: Instant, wake: usize) {
         use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
         use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer, WaitForMultipleObjects};
-        let (sleep, _) = split_wait(deadline.saturating_duration_since(Instant::now()), fg_spin_margin());
-        if !sleep.is_zero() {
-            let ticks = -((sleep.as_nanos() / 100).max(1) as i64);
+        let margin = fg_spin_margin();
+        loop {
+            // Recheck QPC even on timer success. An early wake must never
+            // turn the entire remaining interval into a busy wait.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (sleep, _) = crate::pacing::fg_wait_parts(remaining, margin);
+            if sleep.is_zero() {
+                break;
+            }
+            let ticks = -(sleep.as_nanos().div_ceil(100) as i64);
             // SAFETY: a relative due time; both handles live for the wait.
-            unsafe {
-                if SetWaitableTimer(self.0, &ticks, 0, None, std::ptr::null(), 0) == 0 {
-                    std::thread::sleep(sleep);
-                } else if WaitForMultipleObjects(2, [self.0, wake as HANDLE].as_ptr(), 0, INFINITE) != WAIT_OBJECT_0 {
-                    // Woken (or failed): the caller looks again.
-                    return;
+            let result = unsafe {
+                if SetWaitableTimer(self.0, &ticks, 0, None, std::ptr::null(), 0) != 0 {
+                    Some(WaitForMultipleObjects(2, [self.0, wake as HANDLE].as_ptr(), 0, INFINITE))
+                } else {
+                    None
                 }
+            };
+            match result {
+                Some(WAIT_OBJECT_0) => continue,
+                Some(n) if n == WAIT_OBJECT_0 + 1 => return,
+                // An invalid wait must not turn into a tight retry loop.
+                _ => std::thread::sleep(sleep),
             }
         }
         // Instant is QPC on Windows.
@@ -3348,6 +3388,48 @@ mod tests {
     }
 
     #[test]
+    fn rotating_guide_pairs_reuse_metadata_without_allocating_or_retaining_textures() {
+        let mut cache = [const { None }; 4];
+        let depth = Arc::new(1);
+        let vectors = [Arc::new(2), Arc::new(3), Arc::new(4)];
+        let mut queries = 0;
+        let (_, allocations) = crate::pacing::counting::allocations(|| {
+            for v in vectors.iter().cycle().take(120) {
+                let (descs, distinct) = super::guide_pair(&mut cache, &depth, v, || {
+                    queries += 1;
+                    let mut descs = [super::D3D12_RESOURCE_DESC::default(); 2];
+                    descs[1].Width = **v;
+                    (descs, true)
+                });
+                assert!(distinct);
+                assert_eq!(descs[1].Width, **v);
+            }
+        });
+        assert_eq!((queries, allocations), (3, 0));
+        assert_eq!(Arc::strong_count(&depth), 1);
+        let old = Arc::downgrade(&depth);
+        drop(depth);
+        assert!(old.upgrade().is_none());
+        let (_, distinct) = super::guide_pair(&mut cache, &vectors[0], &vectors[0], || {
+            (Default::default(), false)
+        });
+        assert!(!distinct);
+    }
+
+    #[test]
+    fn nr_snapshot_pins_the_slot_after_fg_takes_the_same_submission() {
+        let pool = [Arc::new(7)];
+        let mut slot = Some(Some(pool[0].clone()));
+        let snapshot = super::read_nr(&mut slot, true, |pair| Some(pair.clone())).unwrap();
+        let fg = slot.take().flatten().unwrap();
+        assert!(Arc::ptr_eq(&fg, &snapshot));
+        drop(fg);
+        assert_eq!(copy_slot(&pool, |_| true), Some(CopySlot::New));
+        drop(snapshot);
+        assert_eq!(copy_slot(&pool, |_| true), Some(CopySlot::Reuse(0)));
+    }
+
+    #[test]
     fn nr_preserves_warp_only_inputs_and_explicit_misses() {
         for value in [Some(7), None] {
             let mut slot = Some(value);
@@ -3558,17 +3640,14 @@ mod tests {
 
     #[test]
     fn fg_spin_us_parses_default_and_clamps_range() {
-        use super::{Duration, parse_fg_spin_us, split_wait};
-        assert_eq!(parse_fg_spin_us(None), 750);
-        assert_eq!(parse_fg_spin_us(Some("")), 750);
-        assert_eq!(parse_fg_spin_us(Some("bad")), 750);
+        use super::parse_fg_spin_us;
+        assert_eq!(parse_fg_spin_us(None), 500);
+        assert_eq!(parse_fg_spin_us(Some("")), 500);
+        assert_eq!(parse_fg_spin_us(Some("bad")), 500);
         assert_eq!(parse_fg_spin_us(Some(" 0 ")), 0);
-        assert_eq!(parse_fg_spin_us(Some("1200")), 1200);
-        assert_eq!(parse_fg_spin_us(Some("99999")), 3000);
-        let us = Duration::from_micros;
-        assert_eq!(split_wait(us(8000), us(750)), (us(7250), us(750)));
-        assert_eq!(split_wait(us(500), us(750)), (us(0), us(500)), "a short wait is spun whole");
-        assert_eq!(split_wait(us(8000), us(0)), (us(8000), us(0)));
+        assert_eq!(parse_fg_spin_us(Some("125")), 125);
+        assert_eq!(parse_fg_spin_us(Some("1200")), 500);
+        assert_eq!(parse_fg_spin_us(Some("99999")), 500);
     }
 
     #[test]

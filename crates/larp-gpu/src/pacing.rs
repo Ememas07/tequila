@@ -9,6 +9,16 @@ use std::time::Duration;
 
 pub const ENV: &str = "LARP_FRAME_CAP";
 
+// Only the local FSR worker spaces a generated/real pair. Streamline
+// schedules its own presents and must never enter this wait. Bound the
+// HIGHEST-priority tail even when a legacy setting asks for milliseconds.
+pub(crate) const MAX_FG_SPIN: Duration = Duration::from_micros(500);
+
+pub(crate) fn fg_wait_parts(remaining: Duration, requested: Duration) -> (Duration, Duration) {
+    let spin = remaining.min(requested).min(MAX_FG_SPIN);
+    (remaining - spin, spin)
+}
+
 /// An optional background throttle is a title-clock constraint, so it
 /// participates in owner selection instead of adding a second limiter.
 fn parse_unfocused_fps(raw: Option<&str>) -> Option<u32> {
@@ -932,6 +942,32 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fg_wait_caps_the_tail_and_preserves_the_deadline() {
+        let us = Duration::from_micros;
+        for remaining in [0, 1, 499, 500, 501, 8_333, 50_000] {
+            for requested in [0, 100, 500, 750, 3000, u64::MAX] {
+                let (sleep, spin) = fg_wait_parts(us(remaining), us(requested));
+                assert_eq!(sleep + spin, us(remaining));
+                assert_eq!(spin, us(remaining.min(requested).min(500)));
+            }
+        }
+    }
+
+    #[test]
+    fn dlss_2x_vendor_pacing_never_arms_a_second_limiter() {
+        for reflex in [true, false] {
+            for title_ns in [UNLIMITED_TITLE_NS, 16_666_667, 33_333_334] {
+                let mut seen = seen(1, 1, reflex, title_ns);
+                seen.vendor_pacer = true;
+                let p = plan(CapRequest::Auto, seen, 1, CapPolicy::default());
+                assert_eq!(p.resolved.unwrap().multiplier, 2);
+                assert_eq!(p.owner, Owner::Off);
+                assert_eq!((p.reflex_interval_us(), p.clock_override()), (0, None));
+            }
+        }
+    }
 
     fn auto(hz: Refresh, m: u32) -> Resolved {
         resolve_cap(CapRequest::Auto, Some(hz), m, CapPolicy::default()).unwrap()

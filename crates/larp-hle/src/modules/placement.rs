@@ -20,15 +20,13 @@
 //!   host's better cores ([`better`]) when those give at least the console's
 //!   fourteen processors (a 6P+8E or 8P+16E hybrid's twelve or eight P-core
 //!   processors would be oversubscribed: there the title's threads stay free
-//!   and the host scheduler prefers the P-cores itself), with the layer's threads that do a
-//!   frame's work and the audio workers beside them. The host's scheduler
-//!   spreads them over those cores, ignoring the title's masks. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, storage workers, and the host libraries'
-//!   threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
+//!   of hard affinity). On Intel hybrids with 20 or more P + ring E processors
+//!   and a smaller P pool, hybrid-auto soft-selects the P pool for identified
+//!   Render and Subrender workers. On hard-bound hosts the title shares
+//!   its processors with the layer's frame and audio workers. The host's
+//!   scheduler spreads them over those cores, ignoring the title's masks.
+//!   Background workers have a separate policy below. Host libraries and
+//!   driver threads retain the process mask. The process itself is not bound: a thread's mask
 //!   must lie inside its process's. A new thread starts with its process's
 //!   mask, not its creator's (on Windows; Wine's server does the same), so
 //!   each thread is bound by itself, before it runs anything of its own:
@@ -250,12 +248,21 @@ fn fastest_mask(cores: &[(u8, u64)]) -> Option<u64> {
     Some(cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1))
 }
 
+/// Only known processors sharing L3 with a fast core qualify for offload.
+fn shared_l3_mask(cores: &[(u8, u64)], caches: &[(u64, u64)], fast: u64) -> u64 {
+    let known = cores.iter().fold(0, |all, &(_, mask)| all | mask);
+    caches.iter()
+        .filter(|&&(size, mask)| size != 0 && mask & fast != 0)
+        .fold(0, |all, &(_, mask)| all | (mask & known))
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
+/// span multiple CCDs; otherwise all of that class. Also return the L3
+/// coverage of the fast cores for background placement. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
+fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -266,12 +273,12 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64)> {
         .iter()
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
-    Some((preferred, fast))
+    let shared_l3 = shared_l3_mask(cores, &caches, fast);
+    Some((preferred, fast, shared_l3))
 }
 
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
@@ -359,12 +366,6 @@ fn auto_translators(raw: Option<&str>) -> bool {
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
-fn l3_covered_mask() -> u64 {
-    const CACHE: u32 = 2;
-    described(CACHE).unwrap_or_default().iter()
-        .filter(|entry| entry.len() >= 56 && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .fold(0, |mask, entry| mask | word(entry, 40, 8))
-}
 
 fn spare_cores(allowed: u64, fast: u64) -> u64 {
     let slow = allowed & !fast;
@@ -372,8 +373,8 @@ fn spare_cores(allowed: u64, fast: u64) -> u64 {
 }
 
 fn background_ecores_allowed(free: bool, asked: Option<&str>) -> bool {
-    let forced = asked.is_some_and(|v| v.trim() == "1");
-    (forced || !free) && !matches!(asked.map(str::trim), Some("0" | "off" | "false" | "OFF" | "FALSE"))
+    let asked = asked.unwrap_or_default().trim();
+    (!free || asked == "1") && !["0", "off", "false", "no"].iter().any(|v| asked.eq_ignore_ascii_case(v))
 }
 
 fn background_ecores_enabled() -> bool {
@@ -454,6 +455,23 @@ struct Placement {
     /// `no-lpe`: the processors (P + ring E) title and frame threads are
     /// soft-kept on when they are not hard-bound ([`no_lpe_mask`]).
     no_lpe: Option<u64>,
+    /// Soft P-core selection for identified title recording threads only.
+    recording: Option<u64>,
+}
+
+// The two 20T desktops have different P pools (12 LPs on 6 SMT cores,
+// 8 LPs on 8 non-SMT cores). Never infer the P mask from a thread count,
+// compress the entire title onto it, or promote a restricted remnant.
+fn recording_pool(selected: Placement, allowed: u64, fast: u64, background: u64) -> Option<u64> {
+    (selected.bound.is_none()
+        && selected.layer.is_none()
+        && selected.physical >= 6
+        && fast.count_ones() >= 8
+        && selected.frame_threads == Some(fast.count_ones() as usize)
+        && fast & allowed == fast
+        && background.count_ones() >= 8
+        && (fast | background).count_ones() >= 20)
+        .then_some(fast)
 }
 
 /// The soft CPU-set mask `LARP_CORES=no-lpe` keeps threads on: the processors
@@ -550,6 +568,7 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         physical: primary.count_ones() as usize,
         frame_threads,
         no_lpe: None,
+        recording: None,
     }
 }
 
@@ -569,7 +588,7 @@ fn chosen() -> Placement {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
-    let Some((better, fast)) = better(&cores) else {
+    let Some((better, fast, shared_l3)) = better(&cores) else {
         unbound_topology(0);
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
@@ -592,10 +611,19 @@ fn chosen() -> Placement {
             ),
         }
     }
+    // Apply the four-spare threshold after excluding LP-E and unrelated
+    // cache domains. An AMD split already names its own equal-class pool.
     let background = selected.layer.map_or_else(
-        || spare_cores(allowed as u64, fast) & l3_covered_mask(),
+        || spare_cores(allowed as u64 & shared_l3, fast),
         |layer| layer as u64,
     );
+    use larp_core::thread_policy::{self, CpuVendor, SmtPolicyMode};
+    if mode() == Mode::Fast
+        && thread_policy::cpu_vendor() == CpuVendor::Intel
+        && thread_policy::mode() == SmtPolicyMode::HybridAuto
+    {
+        selected.recording = recording_pool(selected, allowed as u64, fast, background);
+    }
     BACKGROUND_MASK.store(background, Relaxed);
     let background = background_ecores_mask().map(|m| listed(m as u64));
     if unbound_mode {
@@ -614,6 +642,7 @@ fn chosen() -> Placement {
         match selected.frame_threads {
             Some(frame) => tracing::info!(
                 better = listed(better & allowed as u64),
+                recording = ?selected.recording.map(listed),
                 frame,
                 ?background,
                 "thread placement: the better cores give fewer than the console's {CONSOLE_PROCESSORS} processors; \
@@ -658,7 +687,11 @@ fn bind(thread: *mut c_void, side: Side) {
     };
     let Some(mask) = mask else {
         if let Some(no_lpe) = selected.no_lpe {
-            bind_no_lpe(thread, side, no_lpe);
+            let label = match side {
+                Side::Title => "title-no-lpe",
+                Side::Layer => "frame-no-lpe",
+            };
+            bind_soft(thread, side, no_lpe, label);
         }
         return;
     };
@@ -675,14 +708,10 @@ fn bind(thread: *mut c_void, side: Side) {
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 
-/// `LARP_CORES=no-lpe`: soft CPU sets (P + ring E) for a thread that is not
-/// hard-bound. After larp-more-better v0.7.0, GPL-3.0-or-later.
-fn bind_no_lpe(thread: *mut c_void, side: Side, mask: u64) {
+/// Soft CPU sets for a thread without a hard binding.
+/// After larp-more-better v0.7.0, GPL-3.0-or-later.
+fn bind_soft(thread: *mut c_void, side: Side, mask: u64, label: &'static str) {
     use larp_core::thread_policy::{PlacementOutcome, apply_soft_cpuset_mask_to_thread};
-    let label = match side {
-        Side::Title => "title-no-lpe",
-        Side::Layer => "frame-no-lpe",
-    };
     match apply_soft_cpuset_mask_to_thread(thread, label, mask) {
         PlacementOutcome::Applied => {
             BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
@@ -692,7 +721,8 @@ fn bind_no_lpe(thread: *mut c_void, side: Side, mask: u64) {
             if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(
                     error = %std::io::Error::last_os_error(),
-                    "thread placement: SetThreadSelectedCpuSets unavailable for no-lpe; leaving the OS default"
+                    label,
+                    "thread placement: SetThreadSelectedCpuSets unavailable; leaving the OS default"
                 );
             }
         }
@@ -934,6 +964,7 @@ pub(crate) fn console_float_mode() {
 struct Start {
     start: extern "system" fn(*mut c_void) -> u32,
     parameter: *mut c_void,
+    recording: Option<u64>,
 }
 
 /// Where a title image's new thread starts: the console's floating point
@@ -941,7 +972,7 @@ struct Start {
 extern "system" fn title_start(start: *mut c_void) -> u32 {
     // SAFETY: made by `CreateThread` below with `Box::into_raw`, for this
     // thread alone.
-    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    let Start { start, parameter, recording } = *unsafe { Box::from_raw(start.cast::<Start>()) };
     console_float_mode();
     // The title sets audio priority on suspended threads before ResumeThread.
     // MMCSS is caller-only. Read our own priority here, avoiding stale thread
@@ -953,7 +984,9 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
     }
     // `no-lpe` binds nothing before start: the thread soft-selects its CPU
     // sets itself, before any title code.
-    if placement().no_lpe.is_some() {
+    if let Some(mask) = recording {
+        bind_soft(current_thread(), Side::Title, mask, "title-recording");
+    } else if placement().no_lpe.is_some() {
         bind(current_thread(), Side::Title);
     }
     let result = start(parameter);
@@ -1008,7 +1041,8 @@ pub extern "system" fn CreateThread(
     let (start, parameter, wrapped) = if !start.is_null() {
         // SAFETY: the title passes a thread start routine with this signature.
         let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
-        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        let recording = placement().recording.filter(|_| recording_entry(entry));
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter, recording }));
         (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
     } else {
         (start, parameter, None)
@@ -1044,6 +1078,10 @@ const TITLE_SUBRENDER_ENTRY: usize = 0x43C_4140;
 const TITLE_RENDER_ENTRIES: [usize; 2] = [0x23C_EFB0, 0x23C_EFE0];
 /// Shared by SysDependency job workers (+2) and the audio mixer (time critical).
 const TITLE_JOB_WORKER_ENTRY: usize = 0x221_C1F0;
+
+fn recording_entry(entry: Option<usize>) -> bool {
+    entry.is_some_and(|rva| rva == TITLE_SUBRENDER_ENTRY || TITLE_RENDER_ENTRIES.contains(&rva))
+}
 
 /// Real guest entry RVA of a title thread started through the title's
 /// trampoline (`title + 0x2215ea0`), else `None`. Ported from larp-more-better
@@ -1098,8 +1136,7 @@ fn thread_entry_rva(thread: *mut c_void) -> Option<usize> {
 fn title_priority_for_entry(rva: Option<usize>, priority: i32) -> i32 {
     use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL};
     match rva {
-        Some(TITLE_SUBRENDER_ENTRY) if priority < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
-        Some(rva) if TITLE_RENDER_ENTRIES.contains(&rva) && priority < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
+        _ if recording_entry(rva) && priority < THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_HIGHEST,
         Some(TITLE_JOB_WORKER_ENTRY) if priority == THREAD_PRIORITY_HIGHEST => THREAD_PRIORITY_NORMAL,
         _ => priority,
     }
@@ -1510,6 +1547,86 @@ pub(crate) mod tests {
         assert!(!super::background_ecores_allowed(true, Some("0")));
         assert!(super::background_ecores_allowed(true, Some("1")));
         assert!(super::background_ecores_allowed(false, None));
+        for value in ["Off", " false ", "NO", "0"] {
+            assert!(!super::background_ecores_allowed(false, Some(value)));
+        }
+    }
+
+    #[test]
+    fn intel_20t_recorders_and_background_workers_use_disjoint_pools() {
+        use super::{recording_pool, spare_cores};
+        use larp_core::thread_policy::{SmtPlan, build_cores_from_masks};
+        // Physical P, LPs per P, E, expected P mask, expected E mask.
+        // Also compare 24T Arrow Lake and 32T 13900K/14900K.
+        for (physical, width, e, p_mask, e_mask) in [
+            (6, 2, 8, 0xfff, 0xf_f000),
+            (8, 1, 12, 0xff, 0xf_ff00),
+            (8, 1, 16, 0xff, 0xff_ff00),
+            (8, 2, 16, 0xffff, 0xffff_0000),
+        ] {
+            let mut cores: Vec<_> = (0..physical)
+                .map(|i| (1, ((1u64 << width) - 1) << (i * width)))
+                .collect();
+            cores.extend((0..e).map(|i| (0, 1u64 << (physical * width + i))));
+            let allowed = p_mask | e_mask;
+            let fast = fastest_mask(&cores).unwrap();
+            let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+            assert_eq!(fast, p_mask);
+            assert_eq!(selected.physical, physical);
+            assert_eq!(selected.frame_threads, Some(physical * width));
+            assert_eq!(selected.layer, None);
+            let caches = [(32 << 20, allowed)];
+            let shared = super::shared_l3_mask(&cores, &caches, fast);
+            let background = spare_cores(allowed & shared, fast);
+            assert_eq!(background, e_mask);
+            // The GPU callback registered before placement uses the soft
+            // SMT plan. DirectStorage uses our hard mask. They must agree.
+            let hardware = build_cores_from_masks(&cores, &caches).unwrap();
+            let plan = SmtPlan::from_cores(&hardware, allowed).unwrap();
+            let soft = plan.background_lps.iter().fold(0u64, |m, lp| m | (1u64 << lp));
+            assert_eq!(soft, background);
+            let recording = recording_pool(selected, allowed, fast, background);
+            if physical * width >= CONSOLE_PROCESSORS {
+                assert_eq!((selected.bound, recording), (Some(p_mask as usize), None));
+            } else {
+                assert_eq!((selected.bound, recording), (None, Some(p_mask)));
+            }
+            assert_eq!(background & p_mask, 0);
+        }
+    }
+
+    #[test]
+    fn background_excludes_unknown_and_non_shared_processors_before_counting_spares() {
+        let cores: Vec<_> = (0..20).map(|i| (u8::from(i < 8), 1u64 << i)).collect();
+        let fast = fastest_mask(&cores).unwrap();
+        let caches = [(32, 0x10_0fff), (8, 0xf_f000)];
+        let shared = super::shared_l3_mask(&cores, &caches, fast);
+        assert_eq!(shared, 0xfff);
+        assert_eq!(super::spare_cores(shared, fast), 0xf00);
+        assert_eq!(super::spare_cores(shared & !0x100, fast), 0);
+        assert_eq!(super::shared_l3_mask(&cores, &[], fast), 0);
+    }
+
+    #[test]
+    fn recording_preference_respects_role_and_restricted_or_small_pools() {
+        use super::{TITLE_JOB_WORKER_ENTRY, TITLE_RENDER_ENTRIES, TITLE_SUBRENDER_ENTRY, recording_entry, recording_pool};
+        for entry in TITLE_RENDER_ENTRIES.into_iter().chain([TITLE_SUBRENDER_ENTRY]) {
+            assert!(recording_entry(Some(entry)));
+        }
+        for entry in [None, Some(0), Some(TITLE_JOB_WORKER_ENTRY)] {
+            assert!(!recording_entry(entry));
+        }
+        // E cores first, P cores last. Masking off P cores cannot promote E cores.
+        let cores: Vec<_> = (0..20).map(|i| (u8::from(i >= 12), 1u64 << i)).collect();
+        let fast = fastest_mask(&cores).unwrap();
+        let choose = |allowed| {
+            let selected = select_cores(&cores, allowed, fast, fast, Mode::Fast);
+            recording_pool(selected, allowed, fast, super::spare_cores(allowed, fast))
+        };
+        assert_eq!(choose(0xf_ffff), Some(0xff000));
+        assert_eq!(choose(0x7_ffff), None);
+        assert_eq!(choose(0xf_f00f), None);
+        assert_eq!(choose(0xfff), None);
     }
 
     #[test]
