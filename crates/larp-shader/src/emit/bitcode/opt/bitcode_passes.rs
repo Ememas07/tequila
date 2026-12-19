@@ -21,8 +21,15 @@
 //!   monotone, whole-function unsigned upper-bound lattice (loop-carried
 //!   values included) removes `UMin(x, K)` clamps that can never act.
 //!
+//! - Wave 11C known bits ([`Module::known_bits`], ported from
+//!   tequila-smooth v0.4.0 `LARP_W11C_DXIL_OPT`, GPL-3.0-or-later): integer
+//!   operations and compares whose known-zero/known-one bits decide them, and
+//!   `UMin` clamps whose known-zero high bits prove them inactive, inside
+//!   [`Module::simplify_integer`] and [`Module::strip_redundant_u32_clamps`].
+//!
 //! `LARP_BITCODE_PASSES` (default on; `0`, `off`, `false` or `no` turns all
-//! four off).
+//! four off, the known-bits folds included). `LARP_W11C_DXIL_OPT` (default
+//! on) turns the known-bits folds alone off.
 
 use std::cell::Cell;
 
@@ -984,6 +991,10 @@ impl Module {
         if !bitcode_passes_enabled() {
             return None;
         }
+        // Wave 11C: bits known in every lane (`LARP_W11C_DXIL_OPT`).
+        if let Some(v) = self.fold_known_bits(i) {
+            return Some(v);
+        }
         let inst = &self.insts[i as usize];
         match inst.op {
             Op::Cmp(pred::IULT, sum, base) => {
@@ -1258,7 +1269,8 @@ impl Module {
                 }
                 if let Some((x, limit)) = self.umin_limit(&inst.op)
                     && self.int_bits(self.type_of(x)) == Some(32)
-                    && u64::from(bound_of(self, x, &hi)) <= limit
+                    && (u64::from(bound_of(self, x, &hi)) <= limit
+                        || self.known_max(x, 32) <= limit)
                 {
                     repl[i as usize] = Some(x);
                 } else if let Op::Bin(Bin::And, a, b) = inst.op {
@@ -1285,6 +1297,320 @@ impl Module {
         self.rewrite_values(&repl);
         self.resolve_md_values(&repl);
         true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 11C known bits. Ported from tequila-smooth v0.4.0
+// `opt/bitcode_passes.rs` (`LARP_W11C_DXIL_OPT`), itself adapted from
+// VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later. Only the integer
+// folds are carried over; they run inside `simplify_integer` and
+// `strip_redundant_u32_clamps`.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static W11C_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `LARP_W11C_DXIL_OPT` (default on; `0`, `off`, `false` or `no` turns it
+/// off): the Wave 11C known-bits folds ([`Module::fold_known_bits`]). Every
+/// one is exact: a value is only replaced by a constant or by an operand
+/// proven equal to it in every lane.
+fn w11c_enabled() -> bool {
+    if let Some(on) = W11C_OVERRIDE.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_default_on(std::env::var("LARP_W11C_DXIL_OPT").ok().as_deref()))
+}
+
+/// Runs `f` with [`w11c_enabled`] forced on this thread.
+#[cfg(test)]
+fn with_w11c<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            W11C_OVERRIDE.with(|o| o.set(self.0));
+        }
+    }
+    let _reset = Reset(W11C_OVERRIDE.with(|o| o.replace(Some(on))));
+    f()
+}
+
+/// How deep [`Module::known_bits`] looks through operands.
+const KNOWN_DEPTH: u32 = 6;
+
+/// The bits of an integer value known to be zero and known to be one in
+/// every lane (never both).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KnownBits {
+    zero: u64,
+    one: u64,
+}
+
+impl KnownBits {
+    const UNKNOWN: Self = Self { zero: 0, one: 0 };
+
+    fn constant(k: u64, all: u64) -> Self {
+        Self { zero: !k & all, one: k & all }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            zero: self.zero & other.zero,
+            one: self.one & other.one,
+        }
+    }
+
+    /// The value, when every one of the low `all` bits is known.
+    fn value(self, all: u64) -> Option<u64> {
+        ((self.zero | self.one) & all == all).then_some(self.one & all)
+    }
+
+    /// Known-zero high bits, as a count.
+    fn leading_zeros(self, bits: u32) -> u32 {
+        let mut n = 0;
+        while n < bits && self.zero & (1 << (bits - 1 - n)) != 0 {
+            n += 1;
+        }
+        n
+    }
+
+    /// Known-zero low bits, as a count.
+    fn trailing_zeros(self, bits: u32) -> u32 {
+        (self.zero | !mask(bits)).trailing_ones().min(bits)
+    }
+
+    /// LLVM's `KnownBits::computeForAddCarry`: `x + y + carry` with the carry
+    /// in known zero, known one or neither, modulo `2^bits`.
+    fn add_carry(x: Self, y: Self, carry_zero: bool, carry_one: bool, all: u64) -> Self {
+        let sum_zero = ((!x.zero & all) + (!y.zero & all) + u64::from(!carry_zero)) & all;
+        let sum_one = (x.one + y.one + u64::from(carry_one)) & all;
+        let carry_known_zero = !(sum_zero ^ x.zero ^ y.zero);
+        let carry_known_one = sum_one ^ x.one ^ y.one;
+        let known =
+            (x.zero | x.one) & (y.zero | y.one) & (carry_known_zero | carry_known_one) & all;
+        Self {
+            zero: !sum_zero & known,
+            one: sum_one & known,
+        }
+    }
+
+    fn high_zeros(lead: u32, bits: u32) -> Self {
+        Self {
+            zero: !mask(bits - lead.min(bits)) & mask(bits),
+            one: 0,
+        }
+    }
+}
+
+impl Module {
+    /// Bits of the `bits`-wide integer `v` known in every lane, looking
+    /// `depth` definitions deep (a loop's phi stops at the depth: unknown).
+    fn known_bits(&self, v: V, bits: u32, depth: u32) -> KnownBits {
+        let all = mask(bits);
+        if let Some((_, k)) = self.int_k(v) {
+            return KnownBits::constant(k, all);
+        }
+        let V::Inst(id) = v else {
+            return KnownBits::UNKNOWN;
+        };
+        let Some(next) = depth.checked_sub(1) else {
+            return KnownBits::UNKNOWN;
+        };
+        let inst = &self.insts[id as usize];
+        if self.int_bits(inst.ty) != Some(bits) {
+            return KnownBits::UNKNOWN;
+        }
+        let of = |x: V| self.known_bits(x, bits, next);
+        let shift = |s: V| self.int_k(s).map(|(_, s)| s).filter(|&s| s < u64::from(bits));
+        let known = match &inst.op {
+            &Op::Bin(Bin::And, a, b) => {
+                let (x, y) = (of(a), of(b));
+                KnownBits { zero: x.zero | y.zero, one: x.one & y.one }
+            }
+            &Op::Bin(Bin::Or, a, b) => {
+                let (x, y) = (of(a), of(b));
+                KnownBits { zero: x.zero & y.zero, one: x.one | y.one }
+            }
+            &Op::Bin(Bin::Xor, a, b) => {
+                let (x, y) = (of(a), of(b));
+                KnownBits {
+                    zero: (x.zero & y.zero) | (x.one & y.one),
+                    one: (x.zero & y.one) | (x.one & y.zero),
+                }
+            }
+            &Op::Bin(Bin::Shl, a, s) => match shift(s) {
+                Some(s) => {
+                    let x = of(a);
+                    KnownBits {
+                        zero: (x.zero << s) | mask(s as u32),
+                        one: x.one << s,
+                    }
+                }
+                None => KnownBits::UNKNOWN,
+            },
+            &Op::Bin(Bin::LShr, a, s) => match shift(s) {
+                Some(s) => {
+                    let x = of(a);
+                    KnownBits {
+                        zero: (x.zero >> s) | (!(all >> s) & all),
+                        one: x.one >> s,
+                    }
+                }
+                None => KnownBits::UNKNOWN,
+            },
+            &Op::Bin(Bin::Add, a, b) => KnownBits::add_carry(of(a), of(b), true, false, all),
+            &Op::Bin(Bin::Sub, a, b) => {
+                let y = of(b);
+                let not_y = KnownBits { zero: y.one, one: y.zero };
+                KnownBits::add_carry(of(a), not_y, false, true, all)
+            }
+            &Op::Bin(Bin::Mul, a, b) => {
+                let low = (of(a).trailing_zeros(bits) + of(b).trailing_zeros(bits)).min(bits);
+                KnownBits { zero: mask(low), one: 0 }
+            }
+            &Op::Cast(Cast::ZExt, src) => match self.int_bits(self.type_of(src)) {
+                Some(sb) if sb < bits => {
+                    let x = self.known_bits(src, sb, next);
+                    KnownBits {
+                        zero: x.zero | (!mask(sb) & all),
+                        one: x.one,
+                    }
+                }
+                _ => KnownBits::UNKNOWN,
+            },
+            &Op::Cast(Cast::Trunc, src) => match self.int_bits(self.type_of(src)) {
+                Some(sb) if sb > bits && sb <= 32 => self.known_bits(src, sb, next),
+                _ => KnownBits::UNKNOWN,
+            },
+            &Op::Select(_, t, f) => of(t).intersect(of(f)),
+            Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => incoming
+                .iter()
+                .map(|&(x, _)| of(x))
+                .reduce(KnownBits::intersect)
+                .unwrap_or(KnownBits::UNKNOWN),
+            Op::Call(f, args) if bits == 32 => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let code = args.first().and_then(|&c| self.int_value(c));
+                match (name, code, args.as_slice()) {
+                    // Ubfe(width, offset, x) keeps `width` low bits.
+                    ("dx.op.tertiary.i32", Some(52), &[_, w, _, _]) => {
+                        match self.int_k(w).map(|(_, w)| w & 31) {
+                            Some(w) if w > 0 => KnownBits::high_zeros(32 - w as u32, 32),
+                            _ => KnownBits::UNKNOWN,
+                        }
+                    }
+                    // UMin is at most either operand, UMax at most the larger.
+                    ("dx.op.binary.i32", Some(40), &[_, a, b]) => {
+                        let lead = of(a).leading_zeros(32).max(of(b).leading_zeros(32));
+                        KnownBits::high_zeros(lead, 32)
+                    }
+                    ("dx.op.binary.i32", Some(39), &[_, a, b]) => {
+                        let lead = of(a).leading_zeros(32).min(of(b).leading_zeros(32));
+                        KnownBits::high_zeros(lead, 32)
+                    }
+                    // Countbits is at most 32.
+                    ("dx.op.unaryBits.i32", Some(31), _) => KnownBits::high_zeros(26, 32),
+                    // D3D12 waves have fewer than 128 lanes, groups at most
+                    // 1024 threads.
+                    ("dx.op.waveGetLaneIndex", _, _) => KnownBits::high_zeros(25, 32),
+                    ("dx.op.flattenedThreadIdInGroup.i32", _, _)
+                    | ("dx.op.threadIdInGroup.i32", _, _) => KnownBits::high_zeros(22, 32),
+                    _ => KnownBits::UNKNOWN,
+                }
+            }
+            _ => KnownBits::UNKNOWN,
+        };
+        KnownBits {
+            zero: known.zero & all,
+            one: known.one & all & !known.zero,
+        }
+    }
+
+    /// The largest value the `bits`-wide integer `v` can take, from the bits
+    /// known zero.
+    fn known_max(&self, v: V, bits: u32) -> u64 {
+        if !w11c_enabled() {
+            return mask(bits);
+        }
+        !self.known_bits(v, bits, KNOWN_DEPTH).zero & mask(bits)
+    }
+
+    /// Wave 11C: the known-bits folds of instruction `i`, for
+    /// [`Self::simplify_integer`]. `None`: no fold.
+    fn fold_known_bits(&mut self, i: u32) -> Option<V> {
+        if !w11c_enabled() {
+            return None;
+        }
+        match self.insts[i as usize].op {
+            Op::Bin(..) => self.fold_known_bits_bin(i),
+            Op::Cmp(p, a, b) => self.fold_known_bits_cmp(p, a, b),
+            ref op @ Op::Call(..) => {
+                // A clamp whose input's known-zero high bits keep it at or
+                // below the limit never acts.
+                let (x, limit) = self.umin_limit(op)?;
+                (self.int_bits(self.type_of(x)) == Some(32) && self.known_max(x, 32) <= limit)
+                    .then_some(x)
+            }
+            _ => None,
+        }
+    }
+
+    /// An integer `and`, `or`, `xor`, shift, sum or difference whose known
+    /// bits fix every bit is that constant; an `and` with a constant clearing
+    /// only bits known zero, or an `or` with a constant setting only bits
+    /// known one, is its other operand.
+    fn fold_known_bits_bin(&mut self, i: u32) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        let bits = self.int_bits(ty).filter(|b| (2..=32).contains(b))?;
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        if !matches!(op, Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::Add | Bin::Sub) {
+            return None;
+        }
+        let all = mask(bits);
+        if let Some(k) = self.known_bits(V::Inst(i), bits, KNOWN_DEPTH).value(all) {
+            return Some(self.k(ty, bits, k));
+        }
+        for (x, kv) in [(a, b), (b, a)] {
+            let Some((_, k)) = self.int_k(kv) else { continue };
+            let known = self.known_bits(x, bits, KNOWN_DEPTH - 1);
+            match op {
+                Bin::And if !k & all & !known.zero == 0 => return Some(x),
+                Bin::Or if k & all & !known.one == 0 => return Some(x),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// An integer equality or unsigned compare that the known bits of its
+    /// operands decide.
+    fn fold_known_bits_cmp(&mut self, p: u8, a: V, b: V) -> Option<V> {
+        let bits = self.int_bits(self.type_of(a)).filter(|b| (2..=32).contains(b))?;
+        let all = mask(bits);
+        let (x, y) = (self.known_bits(a, bits, KNOWN_DEPTH), self.known_bits(b, bits, KNOWN_DEPTH));
+        let differ = (x.zero & y.one) | (x.one & y.zero) != 0;
+        let both = x.value(all).zip(y.value(all));
+        let (x_min, x_max, y_min, y_max) = (x.one, !x.zero & all, y.one, !y.zero & all);
+        let holds = match p {
+            pred::EQ | pred::NE => {
+                let equal = if differ { Some(false) } else { both.map(|(u, v)| u == v) };
+                equal.map(|e| e == (p == pred::EQ))
+            }
+            pred::IULT if x_max < y_min => Some(true),
+            pred::IULT if x_min >= y_max => Some(false),
+            pred::IULE if x_max <= y_min => Some(true),
+            pred::IULE if x_min > y_max => Some(false),
+            pred::IUGT if x_min > y_max => Some(true),
+            pred::IUGT if x_max <= y_min => Some(false),
+            pred::IUGE if x_min >= y_max => Some(true),
+            pred::IUGE if x_max < y_min => Some(false),
+            _ => None,
+        }?;
+        Some(self.bool(holds))
     }
 }
 
@@ -1718,5 +2044,94 @@ mod tests {
         m.terminate(join, Term::Ret);
         assert!(!m.retype_float_joins());
         assert_eq!(m.insts[inst(phi) as usize].ty, i32t);
+    }
+
+    /// Wave 11C: masks, `Ubfe` compares and clamps that only the known bits
+    /// decide, in `simplify_integer` and the lattice strip, and none of them
+    /// with `LARP_W11C_DXIL_OPT` off.
+    #[test]
+    fn known_bits_decide_masks_field_compares_and_clamps() {
+        let _on = on();
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let ptr = s.m.global("offset", i32t, 3);
+        let x = s.m.load(b, ptr);
+        let bit = s.m.i32(0x100);
+        let set = s.m.bin(b, Bin::Or, x, bit);
+        let kept = s.m.bin(b, Bin::And, set, bit);
+        let (width, offset) = (s.m.i32(4), s.m.i32(8));
+        let field = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[width, offset, x]);
+        let sixteen = s.m.i32(16);
+        let eq = s.m.cmp(b, pred::EQ, field, sixteen);
+        let ult = s.m.cmp(b, pred::IULT, field, sixteen);
+        let low = s.m.i32(0xF);
+        let nibble = s.m.bin(b, Bin::And, x, low);
+        let sub = s.m.bin(b, Bin::Sub, bit, nibble);
+        // 0x100 - (x & 15) is in 0xF1..=0x100: known bits give at most 0x1FF.
+        let clamp = umin(&mut s, b, sub, 0x1FF);
+        let tight = umin(&mut s, b, sub, 0x1FE);
+        for v in [kept, clamp, tight] {
+            s.m.store(b, ptr, v);
+        }
+        s.m.terminate(b, Term::Ret);
+        let (no, yes) = (s.m.bool(false), s.m.bool(true));
+        let k = s.m.k(i32t, 32, 0x100);
+        with_w11c(false, || {
+            for v in [kept, eq, ult, clamp, tight] {
+                assert_eq!(s.m.simplify_integer(inst(v), &mut false), None);
+            }
+            assert!(!s.m.strip_redundant_u32_clamps());
+        });
+        with_w11c(true, || {
+            for (v, expected) in
+                [(kept, Some(k)), (eq, Some(no)), (ult, Some(yes)), (clamp, Some(sub)), (tight, None)]
+            {
+                assert_eq!(s.m.simplify_integer(inst(v), &mut false), expected);
+            }
+            assert!(s.m.strip_redundant_u32_clamps());
+        });
+        let clamps = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&i| s.m.umin_limit(&s.m.insts[i as usize].op).is_some())
+            .count();
+        assert_eq!(clamps, 1, "only the clamp the known bits cannot prove stays");
+        assert_eq!(s.m.verify(), Ok(()));
+    }
+
+    /// Every concrete sum and difference of values that fit two partially
+    /// known 3-bit operands fits their known bits.
+    #[test]
+    fn known_bits_of_sums_and_differences_are_sound() {
+        let all = mask(3);
+        let partial: Vec<KnownBits> = (0..27u32)
+            .map(|n| {
+                let (mut zero, mut one) = (0, 0);
+                for bit in 0..3 {
+                    match n / 3u32.pow(bit) % 3 {
+                        1 => zero |= 1 << bit,
+                        2 => one |= 1 << bit,
+                        _ => {}
+                    }
+                }
+                KnownBits { zero, one }
+            })
+            .collect();
+        let fits = |k: KnownBits, v: u64| v & k.zero == 0 && v & k.one == k.one;
+        for &x in &partial {
+            for &y in &partial {
+                let sum = KnownBits::add_carry(x, y, true, false, all);
+                let not_y = KnownBits { zero: y.one, one: y.zero };
+                let diff = KnownBits::add_carry(x, not_y, false, true, all);
+                assert_eq!(sum.zero & sum.one, 0);
+                for u in (0..8).filter(|&u| fits(x, u)) {
+                    for v in (0..8).filter(|&v| fits(y, v)) {
+                        assert!(fits(sum, (u + v) & all), "{x:?} + {y:?}");
+                        assert!(fits(diff, u.wrapping_sub(v) & all), "{x:?} - {y:?}");
+                    }
+                }
+            }
+        }
     }
 }
