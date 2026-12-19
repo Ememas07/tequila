@@ -568,8 +568,10 @@ mod tests {
         assert_eq!(target_of(SITE_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_POP_LOCK), 0x04E9_B640);
         assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
+        assert_eq!(target_of(SITE_LIGHT_VP), 0x0500_3EE0);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_5120), 0x050C_CB70);
+        assert_eq!(target_of(SITE_MIRROR_WEIGHTS), MIRROR_UPLOAD.rva);
         assert_eq!(target_of(SITE_LIGHT_47), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_48), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49), 0x0036_9A50);
@@ -578,6 +580,105 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_6D), 0x0036_9A50);
+        let request = P11_TARGET_CHECKS.iter().find(|c| c.rva == 0x0125_9248).unwrap();
+        let cleanup = P11_TARGET_CHECKS.iter().find(|c| c.rva == P11_CLEANUP).unwrap();
+        let call_target = |check: &ByteCheck, offset: usize| {
+            target_of(CallSitePatch {
+                name: check.name,
+                rva: check.rva + offset,
+                expected: check.expected[offset..offset + 5].try_into().unwrap(),
+            })
+        };
+        assert_eq!(call_target(cleanup, 0), 0x0200_F610);
+        assert_eq!(call_target(request, 3), 0x0542_5710);
+        assert_eq!(call_target(request, 0x48), 0x04DB_CE00);
+    }
+
+    #[test]
+    fn mirror_checks_reject_changed_helpers_and_caller_bytes() {
+        let before = LIGHT_2WAY_TARGET_CHECKS.iter().find(|c| c.rva == 0x025E_851B).unwrap();
+        let after = LIGHT_2WAY_TARGET_CHECKS.iter().find(|c| c.rva == 0x025E_8533).unwrap();
+        // Together with the call itself, the checks cover the whole block.
+        assert_eq!(before.rva + before.expected.len(), SITE_MIRROR_WEIGHTS.rva);
+        assert_eq!(SITE_MIRROR_WEIGHTS.rva + 5, after.rva);
+        assert_eq!(after.rva + after.expected.len(), 0x025E_854A);
+        assert_eq!(after.expected[8], 0xE8);
+        let rel = i32::from_le_bytes(after.expected[9..13].try_into().unwrap());
+        assert_eq!((after.rva + 13).wrapping_add_signed(rel as isize), MIRROR_NOTIFY.rva);
+
+        for helper in [&MIRROR_UPLOAD, &MIRROR_NOTIFY, before, after] {
+            let check = LIGHT_2WAY_TARGET_CHECKS.iter().find(|c| c.rva == helper.rva).unwrap();
+            let local = ByteCheck { rva: 0, ..*check };
+            let mut image = helper.expected.to_vec();
+            let verify = |bytes: &[u8]| {
+                assert_eq!(bytes.len(), local.expected.len());
+                // SAFETY: the fixture maps the entire range at offset zero.
+                unsafe { verify_byte_checks(bytes.as_ptr() as usize, &[local]) }
+            };
+            verify(&image).unwrap();
+            for i in 0..image.len() {
+                image[i] ^= 1;
+                assert!(verify(&image).unwrap_err().contains(helper.name));
+                image[i] ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn mirror_weights_are_copied_once_for_the_current_split() {
+        for role in [1, 4] {
+            let mut src = std::array::from_fn::<u8, MIRROR_BYTES, _>(|i| i as u8);
+            let original = src;
+            let mut pending = MirrorWeights::capture(role, 23, 9, &src);
+            src.fill(0);
+            let weights = MirrorWeights::take_for(&mut pending, 23).unwrap();
+            assert_eq!(weights.id, 9);
+            assert_eq!(weights.bytes, original);
+            assert!(MirrorWeights::take_for(&mut pending, 23).is_none());
+
+            // B skipped the mirror block last frame. Never reuse the old taps.
+            let mut skipped = Some(weights);
+            assert!(MirrorWeights::take_for(&mut skipped, 24).is_none());
+        }
+        let data = [0; MIRROR_BYTES];
+        for role in [0, 2, 3] {
+            assert!(MirrorWeights::capture(role, 23, 9, &data).is_none());
+        }
+        assert!(MirrorWeights::capture(1, 23, 0, &data).is_none());
+        assert!(MirrorWeights::capture(1, 23, u32::MAX, &data).is_none());
+        assert!(MirrorWeights::capture(1, 23, 9, &data[..47]).is_none());
+    }
+
+    #[test]
+    fn mirror_weights_reupload_and_notify_the_consuming_context() {
+        extern "system" fn upload(ctx: usize, id: u32, src: *const u8, size: usize) -> usize {
+            // SAFETY: the fixture reserves the first 64 bytes for the call trace.
+            unsafe {
+                (ctx as *mut u32).write(id);
+                if size == MIRROR_BYTES {
+                    std::ptr::copy_nonoverlapping(src, (ctx + 16) as *mut u8, size);
+                }
+            }
+            ctx + 16
+        }
+
+        extern "system" fn notify(ctx: usize, id: u32, data: usize) {
+            // SAFETY: as in upload, the trace is in the fixture's first 64 bytes.
+            unsafe {
+                ((ctx + 4) as *mut u32).write(id);
+                ((ctx + 8) as *mut usize).write(data);
+            }
+        }
+
+        let mut context = vec![u64::MAX; 0x7100 / 8];
+        let ctx = context.as_mut_ptr() as usize;
+        let weights = MirrorWeights::capture(4, 23, 9, &[0xAB; MIRROR_BYTES]).unwrap();
+        // SAFETY: context covers the slot flags and is live throughout both calls.
+        unsafe { weights.bind(ctx, upload, notify) };
+        assert_eq!(context[0], 9 | (9 << 32));
+        assert_eq!(context[1], (ctx + 16) as u64);
+        assert_eq!(&context[2..8], &[0xABAB_ABAB_ABAB_ABAB; 6]);
+        assert_eq!(context[0x70C0 / 8], 0xFFFF_0000_FFFF_FFFF);
     }
 
     struct Credits {
@@ -998,6 +1099,20 @@ mod tests {
     }
 
     #[test]
+    fn four_way_lighting_promotes_short_a1_without_reordering_the_other_tasks() {
+        // A warm A1 (~1.8ms) can lose every initial hoist to heavier phases.
+        let tasks = [(5, 3_500, 0), (2, 6_000, 1), (3, 5_500, 2), (4, 4_000, 3), (1, 1_800, 4)];
+        let mut out = [0; 5];
+        assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 4, &mut out), 4);
+        assert_eq!(out, [2, 3, 4, 5, 1]);
+        order_lighting_first(&mut out, 1);
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+        order_lighting_first(&mut out, 1);
+        order_lighting_first(&mut out, 42);
+        assert_eq!(out, [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
     fn five_worker_lighting_wave_launches_all_four_parts_without_parking_or_deadlock() {
         let (a2, b, c) = (PART_A2_PHASE.addr(), PART_B_PHASE.addr(), PART_C_PHASE.addr());
         let a1 = 12;
@@ -1026,13 +1141,14 @@ mod tests {
             let mut out = vec![0usize; tasks.len()];
             let hoisted = lpt_schedule_wave(&tasks, LptMode::Dynamic, initial_hoist_limit(LptMode::Dynamic, 128, room), &mut out);
             order.order_wave(&mut out, tasks.iter().map(|&(task, _, _)| (task, phase_of(task))));
+            order_lighting_first(&mut out, 1);
             (out, hoisted)
         };
 
-        // New default: one FIFO worker, all four parts start together, A2 first.
+        // Cold-start weights, one FIFO worker, A1 first.
         let (ring, hoisted) = schedule(fifo_reserve(5, true, false));
         assert_eq!(hoisted, 4);
-        assert_eq!(&ring[..4], &[2, 3, 1, 4], "A2 swapped ahead of B");
+        assert_eq!(&ring[..4], &[1, 2, 3, 4], "A1 first, then A2 ahead of B and C");
         let (started, parked) = simulate_wave(&ring, 5, dur, waits_on, 1_000).expect("no deadlock");
         assert_eq!(started.len(), tasks.len());
         for part in [1, 2, 3, 4] {
@@ -1049,7 +1165,7 @@ mod tests {
 
         // Even with B popped ahead of A2 (A2-first opted out) the wave drains.
         let mut b_first = ring.clone();
-        b_first.swap(0, 1);
+        b_first.swap(1, 2);
         assert!(simulate_wave(&b_first, 5, dur, waits_on, 1_000).is_some());
         // With a single worker the producer-first order still drains.
         assert!(simulate_wave(&ring, 1, dur, waits_on, 1_000).is_some());
@@ -1385,8 +1501,12 @@ mod tests {
         Box::new(RagePhase { dep_sem, fn_ptr, this_ptr: 0x7700, arg_u32: 3, phase_id, _pad: [0; 4] })
     }
 
+    // Both tests reset the process-wide lighting epoch.
+    static LIGHT_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn lighting_split_tracks_exact_source_instance_and_waits_for_drain() {
+        let _guard = LIGHT_TEST.lock().unwrap();
         let base = 0x10_0000_0000usize;
         let light_fn = base + 0x015B_4AA0;
         let others: Vec<_> = (0..3).map(|n| fake_phase(0, base + 0x100 * n, 40 + n as u32)).collect();
@@ -1428,6 +1548,67 @@ mod tests {
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert!(take_split_source(&LIGHT_SRC_PHASE, at(&first)));
         LIGHT_IN_FLIGHT.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn lighting_c_observes_a1_and_its_own_markers_with_bounded_waits() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let _guard = LIGHT_TEST.lock().unwrap();
+        let soon = Duration::from_millis(20);
+        let late = Duration::from_secs(5);
+        let waiter = |epoch, mode, timeout| {
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+                light_wait_part_c(mode, Some(timeout));
+                tx.send(()).unwrap();
+            });
+            (worker, rx)
+        };
+        let reset = |pending| {
+            let epoch = light_sync_reset(pending);
+            TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+            epoch
+        };
+
+        // A2 finishing first cannot release C until A1 reaches its redirect.
+        let epoch = reset(true);
+        light_signal_past_46();
+        let (worker, rx) = waiter(epoch, ThreeWaySync::Past46, late);
+        assert_eq!(rx.recv_timeout(soon), Err(mpsc::RecvTimeoutError::Timeout));
+        TLS_LIGHT_TIER.with(|c| c.set(4));
+        TLS_LIGHT_ROLE.with(|c| c.set(1));
+        assert_ne!(on_light_at_5120(), 0);
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+        TLS_LIGHT_TIER.with(|c| c.set(0));
+        rx.recv_timeout(late).unwrap();
+        worker.join().unwrap();
+
+        // A task returning early also signals A1, independently of A2 and B.
+        let epoch = reset(true);
+        light_signal_part_a1_done();
+        let (worker, rx) = waiter(epoch, ThreeWaySync::Full, late);
+        light_signal_part_a_done();
+        assert_eq!(rx.recv_timeout(soon), Err(mpsc::RecvTimeoutError::Timeout));
+        light_signal_part_b_done();
+        rx.recv_timeout(late).unwrap();
+        worker.join().unwrap();
+
+        // A stale waiter must leave even when the next epoch also needs A1.
+        let (worker, rx) = waiter(reset(true), ThreeWaySync::None, late);
+        assert_eq!(rx.recv_timeout(soon), Err(mpsc::RecvTimeoutError::Timeout));
+        let epoch = reset(true);
+        rx.recv_timeout(late).unwrap();
+        worker.join().unwrap();
+        // An abandoned producer cannot strand C at shutdown.
+        let (worker, rx) = waiter(epoch, ThreeWaySync::None, soon);
+        rx.recv_timeout(late).unwrap();
+        worker.join().unwrap();
+        assert!(PART_A1_PENDING.load(Ordering::Acquire));
+        reset(false);
+        assert!(!PART_A1_PENDING.load(Ordering::Acquire));
     }
 
     #[test]
@@ -1554,6 +1735,143 @@ mod tests {
         ] {
             // SAFETY: `TLS_LIGHT_ROLE == 0`, so `larp_light_at_3f` takes the passthrough path.
             assert_eq!(unsafe { larp_test_site_3f(a, b, rbx_v, rdi_v) }, a.wrapping_mul(3) ^ b);
+        }
+    }
+
+    std::arch::global_asm!(
+        "
+        .globl larp_test_site_vp
+    larp_test_site_vp:
+        push rbx
+        sub rsp, 0xa0
+        mov rbx, rdx
+        mov [rsp + 0x98], rcx
+        call larp_light_vp
+        mov rdx, [rsp + 0x98]
+        mov [rbx], rdx
+        add rsp, 0xa0
+        pop rbx
+        ret
+        "
+    );
+
+    unsafe extern "C" {
+        fn larp_test_site_vp(original: usize, saved: *mut usize) -> usize;
+    }
+
+    #[test]
+    fn lighting_viewport_stub_redirects_both_references_and_isolates_writes() {
+        extern "system" fn fake_set_vp(vp: usize) -> usize {
+            vp
+        }
+        LIGHT_SET_VP_TARGET.store(fake_set_vp as *const () as usize, Ordering::Release);
+        let original = [0xABu8; LIGHT_VIEWPORT_SIZE];
+        let source = original.as_ptr() as usize;
+        let mut saved = 0;
+        // SAFETY: the stub's caller has the checked stack layout and the
+        // source covers a full viewport. Role zero must pass through.
+        assert_eq!(unsafe { larp_test_site_vp(source, &mut saved) }, source);
+        assert_eq!(saved, source);
+        let mut copies = [0usize; 4];
+        for role in 1..=4u8 {
+            TLS_LIGHT_ROLE.with(|r| r.set(role));
+            // SAFETY: this test alone invokes the stub with split roles.
+            let vp = unsafe { larp_test_site_vp(source, &mut saved) };
+            TLS_LIGHT_ROLE.with(|r| r.set(0));
+            assert_eq!(vp, saved);
+            assert_ne!(vp, source);
+            assert_eq!(vp % 64, 0);
+            copies[usize::from(role - 1)] = vp;
+            // SAFETY: each role owns a full private viewport.
+            unsafe {
+                assert_eq!(std::slice::from_raw_parts(vp as *const u8, LIGHT_VIEWPORT_SIZE), original);
+                std::ptr::write_bytes(vp as *mut u8, role, LIGHT_VIEWPORT_SIZE);
+            }
+        }
+        for (i, vp) in copies.into_iter().enumerate() {
+            // SAFETY: static storage is retained after the stub returns.
+            let copy = unsafe { std::slice::from_raw_parts(vp as *const u8, LIGHT_VIEWPORT_SIZE) };
+            assert!(copy.iter().all(|&b| b == i as u8 + 1));
+        }
+        assert_eq!(original, [0xAB; LIGHT_VIEWPORT_SIZE]);
+    }
+
+    #[test]
+    fn p11_scene_tracking_uses_view_range_and_valid_texture_ids_only() {
+        extern "system" fn record(ctx: usize, write: u8, tex: usize, range: *const u8, code: u16) {
+            // SAFETY: the test context starts with four aligned scratch words.
+            unsafe {
+                let saved = ctx as *mut [usize; 4];
+                *saved = [tex, write as usize, code as usize, range.cast::<u64>().read_unaligned() as usize];
+            }
+        }
+        let mut context = vec![0usize; 0x12200 / 8];
+        let ctx = context.as_mut_ptr() as usize;
+        let mut texture = [0u16; 10];
+        let tex = texture.as_mut_ptr() as usize;
+        let mut view = [0usize, 0, 0x0605_0403_0201_FFFF];
+        let vp = view.as_mut_ptr() as usize;
+        // SAFETY: the fixtures cover every field in the verified request.
+        unsafe {
+            p11_track_scene_uav(ctx, 0, 7, record);
+            p11_track_scene_uav(ctx, vp, 7, record);
+            *((vp + 8) as *mut usize) = tex;
+            for id in [0, 8, u16::MAX] {
+                *((tex + 0x12) as *mut u16) = id;
+                p11_track_scene_uav(ctx, vp, 7, record);
+            }
+            assert!(context.iter().all(|&word| word == 0));
+            *((tex + 0x12) as *mut u16) = 7;
+            p11_track_scene_uav(ctx, vp, 7, record);
+            assert_eq!(context[..4], [tex, 1, 0x105, 0x0605_0403_0201]);
+            assert_eq!(*((ctx + 0x121A4) as *const u8), 1);
+        }
+    }
+
+    #[test]
+    fn unsynchronized_part_c_is_never_injected() {
+        for value in ["none", "0", "OFF"] {
+            assert!(!allow_three_way(parse_three_way_sync(Some(value)), None));
+        }
+        for mode in [ThreeWaySync::Past46, ThreeWaySync::Past47, ThreeWaySync::Full] {
+            assert!(allow_three_way(mode, None));
+            assert!(!allow_three_way(mode, Some("0")));
+            assert!(!allow_three_way(mode, Some(" off ")));
+        }
+    }
+
+    #[test]
+    fn mirror_weights_survive_an_unsplit_frame_while_b_is_pending() {
+        let _guard = LIGHT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let in_flight = AtomicU32::new(0);
+        let two = LIGHT_PART_A | LIGHT_PART_B;
+        let three = two | LIGHT_PART_C;
+        for (role, mask) in [(1, two), (1, three), (4, three | LIGHT_PART_A2)] {
+            assert!(claim_split_set(&in_flight, mask));
+            let epoch = light_sync_reset(false);
+            TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+            TLS_LIGHT_ROLE.with(|c| c.set(role));
+            record_mirror_weights(role, 9, &[role; MIRROR_BYTES]);
+            light_signal_past_46();
+            assert!(take_mirror_weights().is_none(), "only B may consume the weights");
+            release_split_part(&in_flight, mask & !LIGHT_PART_B);
+
+            // Delay B until the next frame has tried to split and uploaded
+            // different weights on the unsplit path (role 0).
+            assert!(!claim_split_set(&in_flight, mask));
+            TLS_LIGHT_ROLE.with(|c| c.set(0));
+            record_mirror_weights(0, 10, &[0xFF; MIRROR_BYTES]);
+            let b = std::thread::spawn(move || {
+                TLS_LIGHT_ROLE.with(|c| c.set(2));
+                TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+                let first = take_mirror_weights().unwrap();
+                assert!(take_mirror_weights().is_none());
+                first
+            });
+            let weights = b.join().unwrap();
+            assert_eq!(weights.id, 9);
+            assert_eq!(weights.bytes, [role; MIRROR_BYTES]);
+            release_split_part(&in_flight, LIGHT_PART_B);
         }
     }
 
@@ -2090,8 +2408,13 @@ const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
     },
 ];
 
+// Adapted from VODKA v0.8.0, GPL-3.0-or-later (#3051 per-role lighting
+// viewport, #3543 mirror filter weights).
+const SITE_LIGHT_VP: CallSitePatch = CallSitePatch { name: "light_vp", rva: 0x015B_4B3A, expected: [0xE8, 0xA1, 0xF3, 0xA4, 0x03] };
 const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x015B_4B71, expected: [0xE8, 0xDA, 0x4E, 0xDB, 0xFE] };
 const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x015B_5120, expected: [0xE8, 0x4B, 0x7A, 0xB1, 0x03] };
+const SITE_MIRROR_WEIGHTS: CallSitePatch =
+    CallSitePatch { name: "mirror_weights", rva: 0x025E_852E, expected: [0xE8, 0x2D, 0x4F, 0x85, 0x02] };
 const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x015B_58AE, expected: [0xE8, 0x9D, 0x41, 0xDB, 0xFE] };
 const SITE_LIGHT_48: CallSitePatch = CallSitePatch { name: "light_at_48", rva: 0x015B_5C14, expected: [0xE8, 0x37, 0x3E, 0xDB, 0xFE] };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x015B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
@@ -2099,7 +2422,46 @@ const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva:
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
-const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
+// Both mirror helpers are short wrappers. Check each entire entry, including
+// the final jump, before installing any part of the lighting split. They are
+// also the upload/notify pair `rebind_deferred_mirror_cbvs` calls.
+const MIRROR_UPLOAD: ByteCheck = ByteCheck {
+    name: "mirror weights upload",
+    rva: 0x04E3_D460,
+    expected: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x54, 0xA4, 0x1F, 0xFB],
+};
+const MIRROR_NOTIFY: ByteCheck = ByteCheck {
+    name: "mirror weights notify",
+    rva: 0x04DA_8E20,
+    expected: &[0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02, 0xE9, 0xE2, 0xDC, 0x25, 0xFB],
+};
+const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 7] = [
+    MIRROR_UPLOAD,
+    MIRROR_NOTIFY,
+    // The title uploads the 48-byte mirror constants from the stack, then
+    // notifies the context with the returned pointer and clears its slot flag.
+    ByteCheck {
+        name: "mirror weights upload arguments",
+        rva: 0x025E_851B,
+        expected: &[
+            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x30, 0x00, 0x00, 0x00,
+            0x89, 0xF2, 0xC1, 0xEB, 0x02, 0x48, 0x89, 0xF9,
+        ],
+    },
+    ByteCheck {
+        name: "mirror weights notify and clear",
+        rva: 0x025E_8533,
+        expected: &[
+            0x48, 0x89, 0xF9, 0x89, 0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xE0, 0x08, 0x7C, 0x02,
+            0x66, 0xC7, 0x84, 0x5F, 0xC0, 0x70, 0x00, 0x00, 0x00, 0x00,
+        ],
+    },
+    // lea rcx, [rbx + 0x780] / mov [rsp + 0x98], rcx before SITE_LIGHT_VP.
+    ByteCheck {
+        name: "lighting viewport and saved slot",
+        rva: 0x015B_4B2B,
+        expected: &[0x48, 0x8D, 0x8B, 0x80, 0x07, 0x00, 0x00, 0x48, 0x89, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00],
+    },
     ByteCheck { name: "lighting body", rva: 0x015B_4AB0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
     ByteCheck { name: "lighting epilog", rva: 0x015B_6D84, expected: &[0xE8, 0xF7, 0x65, 0xA7, 0x00, 0xE8, 0xD2, 0xD3, 0xA4, 0x03] },
 ];
@@ -2257,10 +2619,34 @@ const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
 
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
-const P11_TARGET_CHECKS: [ByteCheck; 4] = [
+/// `0x1259370: call 0x200f610`, right before the Phase 11 epilog: flushes the
+/// worker batch and clears the viewport and TLS state (`0x12b8`, `0x972`).
+/// Adapted from VODKA v0.8.0, GPL-3.0-or-later (Phase 11 Part A cleanup).
+const P11_CLEANUP: usize = 0x0125_9370;
+const P11_TARGET_CHECKS: [ByteCheck; 7] = [
+    // Part B's scene colour UAV request (`p11_track_scene_uav`): the UAV
+    // getter, the tracker, and the title's own request in B
+    // (0x1259248..0x1259295) whose arguments it copies. Adapted from VODKA
+    // v0.8.0, GPL-3.0-or-later.
+    ByteCheck { name: "p11 scene UAV getter", rva: 0x0542_5710, expected: &[0x48, 0x8B, 0x05, 0x41, 0x04, 0x24, 0x02, 0xC3] },
+    ByteCheck { name: "p11 track request", rva: 0x04DB_CE00, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53] },
+    ByteCheck {
+        name: "p11 scene UAV request",
+        rva: 0x0125_9248,
+        expected: &[
+            0x49, 0x8B, 0x3F, 0xE8, 0xC0, 0xC4, 0x1C, 0x04, 0x48, 0x85, 0xC0, 0x74, 0x40, 0x4C, 0x8B, 0x40, 0x08, 0x41, 0x0F, 0xB7, 0x48, 0x12, 0xFF,
+            0xC9, 0x66, 0x3B, 0x0D, 0x51, 0xA8, 0x6E, 0x09, 0x73, 0x2C, 0x0F, 0xB7, 0x48, 0x16, 0x4C, 0x8D, 0x4C, 0x24, 0x48, 0xB2, 0x01, 0x66, 0x41,
+            0x89, 0x49, 0x04, 0x48, 0x89, 0xF9, 0x8B, 0x40, 0x12, 0x41, 0x89, 0x01, 0xC6, 0x87, 0xA4, 0x21, 0x01, 0x00, 0x01, 0x66, 0xC7, 0x44, 0x24,
+            0x20, 0x05, 0x01, 0xE8, 0x6B, 0x3B, 0xB6, 0x03,
+        ],
+    },
     ByteCheck { name: "p11 body", rva: 0x0125_8AE0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
     ByteCheck { name: "p11 0x6d target", rva: 0x0125_90B2, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
-    ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
+    ByteCheck {
+        name: "p11 cleanup and epilog",
+        rva: P11_CLEANUP,
+        expected: &[0xE8, 0x9B, 0x62, 0xDB, 0x00, 0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F],
+    },
     // `EndRenderTargets` (`0x4addf0`): clears `byte [rcx + 0x1237c]` from 1 to 0, replicated in `on_p11_at_6d`.
     ByteCheck {
         name: "p11 end_rt",
@@ -2408,6 +2794,25 @@ fn a2_first_enabled() -> bool {
         tracing::info!("perf: four-way lighting A2-before-B producer ordering (LARP_SUBRENDER_A2_FIRST) on={on}");
         on
     })
+}
+
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (PR #245).
+// Heavy-first scheduling can leave the short A1 behind C. Start it early
+// so C rarely has to park while A1 finishes the tiled sun-shadow mask.
+fn a1_first_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_SUBRENDER_A1_FIRST").ok().as_deref()))
+}
+
+fn c_after_a1_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_LIGHTING_4WAY_C_AFTER_A1").ok().as_deref()))
+}
+
+fn order_lighting_first(tasks: &mut [usize], first: usize) {
+    if let Some(at) = tasks.iter().position(|&task| task == first) {
+        tasks[..=at].rotate_right(1);
+    }
 }
 
 /// The three-way producer is the exact Part A instance, until a worker takes it.
@@ -2937,8 +3342,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     let split_3way = SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let split_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let order = LightingOrder::current(split_3way, split_4way);
+    let a1_first = split_4way && a1_first_enabled();
     let mode = lpt_mode();
-    if mode != LptMode::Off && (room > 0 || order.is_some()) {
+    if mode != LptMode::Off && (room > 0 || order.is_some() || a1_first) {
         // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
         unsafe {
             let ring = (base + 0x9C3_BA30) as *mut usize;
@@ -2961,6 +3367,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut dep_neg = 0u32;
                 let mut dep_zero = 0u32;
                 let mut dep_pos = 0u32;
+                let mut a1 = None;
                 for j in 0..count {
                     let ptr = ring.add((read_idx + 1 + j) % 128).read();
                     let weight: u32 = if ptr != 0 {
@@ -2997,9 +3404,13 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                         0
                                     };
                                     let fn_rva = fn_ptr.wrapping_sub(base);
+                                    let kind = phase_seed_kind(phase);
+                                    if a1_first && kind == PhaseSeedKind::LightA {
+                                        a1 = Some(ptr);
+                                    }
                                     lpt_resolve_weight(
                                         ema,
-                                        phase_seed_kind(phase),
+                                        kind,
                                         split_3way,
                                         split_4way,
                                         p11_split,
@@ -3038,6 +3449,11 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                         (task, (task as *const usize).read())
                     });
                     order.order_wave(&mut out[..count], ready);
+                }
+                // Only the ready split source, inside this unpinned segment.
+                // Rotation preserves the A2-before-B/C order and credit count.
+                if let Some(task) = a1 {
+                    order_lighting_first(&mut out[..count], task);
                 }
                 grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
@@ -3308,14 +3724,18 @@ fn lighting_split_enabled() -> bool {
     })
 }
 
+/// Adapted from VODKA v0.8.0, GPL-3.0-or-later: a request for no wait
+/// (`LARP_LIGHTING_3WAY_SYNC=none`) disables the dependent split, since
+/// running C concurrently with the pre-`0x47` writes is never safe.
+fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
+    sync != ThreeWaySync::None && !matches!(toggle.map(str::trim), Some("0" | "false" | "off" | "no"))
+}
+
 fn lighting_split_3way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         lighting_split_enabled()
-            && !matches!(
-                std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref().map(str::trim),
-                Some("0" | "false" | "off" | "no")
-            )
+            && allow_three_way(lighting_3way_sync(), std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref())
     })
 }
 
@@ -3395,7 +3815,8 @@ fn lighting_prof_enabled() -> bool {
 // Phase 11 (`phase=11`, `0x1258ad0`/`0x1258ae0`)
 // ============================================================================
 // Splits `0x15b4ab0` at exact RT-depth=0, crossing-branches=0 boundaries:
-//   - Part A1 (`0x3e..0x15b511b`): depth copy + `UnlockRT`, jumps to Epilog.
+//   - Part A1 (`0x3e..0x15b511b`): depth copy + `UnlockRT`, releases C at
+//     `0x15b5120` and jumps to Epilog.
 //   - Part A2 (`0x15b5120..0x48`): binds per-thread `gctx` globals, signals
 //     `PAST_46` at `0x47`, `PAST_47` at `0x48`, `PART_A_DONE` at `0x49`, then
 //     jumps to Epilog (`0x15b6d84`).
@@ -3543,14 +3964,20 @@ static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
 static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
 static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
 static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (PR #245).
+// Written under LIGHT_SYNC. A1 never publishes A2's marker or completion.
+static PART_A1_PENDING: AtomicBool = AtomicBool::new(false);
 // (epoch, past_46, past_47, part_a_done, part_b_done)
-static LIGHT_SYNC: (Mutex<(u64, bool, bool, bool, bool)>, Condvar) =
-    (Mutex::new((0, true, true, true, true)), Condvar::new());
+type LightSync = (u64, bool, bool, bool, bool);
+static LIGHT_SYNC: (Mutex<LightSync>, Condvar) = (Mutex::new((0, true, true, true, true)), Condvar::new());
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static LIGHT_MARKER_TARGET: AtomicUsize = AtomicUsize::new(0);
+/// The lighting viewport setter `0x5003ee0` (`larp_light_vp` tail-jumps there).
+#[unsafe(no_mangle)]
+static LIGHT_SET_VP_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 static LIGHT_5120_TARGET: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
@@ -3616,7 +4043,7 @@ unsafe fn read_tls_base() -> usize {
     }
 }
 
-fn light_sync_reset() -> u64 {
+fn light_sync_reset(wait_for_a1: bool) -> u64 {
     let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.0 = g.0.wrapping_add(1);
     g.1 = false;
@@ -3629,9 +4056,21 @@ fn light_sync_reset() -> u64 {
     PAST_47_FAST.store(false, Ordering::Release);
     PART_A_DONE_FAST.store(false, Ordering::Release);
     PART_B_DONE_FAST.store(false, Ordering::Release);
+    PART_A1_PENDING.store(wait_for_a1, Ordering::Release);
     // A waiter of an older epoch (none once the set has drained) must see it.
     LIGHT_SYNC.1.notify_all();
     epoch
+}
+
+fn light_signal_part_a1_done() {
+    if !PART_A1_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+    if g.0 == TLS_LIGHT_EPOCH.with(Cell::get) {
+        PART_A1_PENDING.store(false, Ordering::Release);
+        LIGHT_SYNC.1.notify_all();
+    }
 }
 
 fn light_signal_past_46() {
@@ -3705,26 +4144,33 @@ fn part_c_released_fast(mode: ThreeWaySync) -> bool {
     }
 }
 
-fn light_wait_part_c() {
-    let mode = lighting_3way_sync();
-    if mode == ThreeWaySync::None {
-        return;
-    }
-    if !part_c_released_fast(mode) {
+fn light_wait_part_c(mode: ThreeWaySync, timeout: Option<std::time::Duration>) {
+    // Even sync=none only opts out of the A2/B markers. A1 owns the
+    // shadow mask and has its own opt-out, sampled at split injection.
+    if PART_A1_PENDING.load(Ordering::Acquire) || !part_c_released_fast(mode) {
         let start = light_prof_now_us();
         let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch
-            && !match mode {
+        let g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
+        let waiting = |g: &mut LightSync| {
+            let markers_ready = match mode {
                 ThreeWaySync::None => true,
                 ThreeWaySync::Past46 => g.1,
                 ThreeWaySync::Past47 => g.2,
                 ThreeWaySync::Full => g.3 && g.4,
+            };
+            g.0 == my_epoch && (!markers_ready || PART_A1_PENDING.load(Ordering::Acquire))
+        };
+        if let Some(timeout) = timeout {
+            // One four-way deadline across spurious wakes and all markers,
+            // even if teardown abandons a producer before its task can return.
+            let (g, result) = LIGHT_SYNC.1.wait_timeout_while(g, timeout, waiting).unwrap_or_else(|e| e.into_inner());
+            drop(g);
+            if result.timed_out() {
+                tracing::warn!(epoch = my_epoch, ?mode, "lighting split: timed out waiting for Part C's producers");
             }
-        {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        } else {
+            drop(LIGHT_SYNC.1.wait_while(g, waiting).unwrap_or_else(|e| e.into_inner()));
         }
-        drop(g);
         let elapsed = light_prof_now_us().saturating_sub(start);
         TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
         if lighting_prof_enabled() {
@@ -3903,7 +4349,7 @@ fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
         let src_arg = ((src_phase + 0x18) as *const u32).read();
 
         LIGHT_TIER.store(if want_4way { 4 } else if want_3way { 3 } else { 2 }, Ordering::Relaxed);
-        light_sync_reset();
+        light_sync_reset(want_4way && c_after_a1_enabled());
         // Only this exact instance becomes Part A (`lpt_exec_task`).
         LIGHT_SRC_PHASE.store(src_phase, Ordering::Release);
 
@@ -4075,6 +4521,34 @@ unsafe fn bind_static_cbv(base: usize, gctx: usize, id_rva: usize, cbv_rva: usiz
     }
 }
 
+// Adapted from VODKA v0.8.0, GPL-3.0-or-later (#3051).
+// Unlike Phase 11, lighting uses one mutable grcViewport at this + 0x780.
+// Matrix updates (0x4e3d5c0) and jitter changes (0x4fa0510) can overlap
+// another part's upload (0x4fa2d00), even with a Full wait at 0x15b63b4.
+const LIGHT_VIEWPORT_SIZE: usize = 0x730;
+#[repr(align(64))]
+struct LightViewport(UnsafeCell<[u8; LIGHT_VIEWPORT_SIZE]>);
+
+// SAFETY: one worker per role, with the same lifetime as the static phases.
+// LIGHT_IN_FLIGHT prevents reuse until all parts have exited the title.
+unsafe impl Sync for LightViewport {}
+static LIGHT_VIEWPORTS: [LightViewport; 4] = [const { LightViewport(UnsafeCell::new([0; LIGHT_VIEWPORT_SIZE])) }; 4];
+
+/// Called by `larp_light_vp` (`0x15b4b3a: call 0x5003ee0`, the lighting
+/// viewport setter). A split part (`role` 1..=4) gets its own aligned copy of
+/// the phase's viewport; an unsplit frame (`role == 0`) passes through.
+extern "C" fn on_light_vp(original: usize) -> usize {
+    let role = TLS_LIGHT_ROLE.with(Cell::get);
+    if original == 0 || !(1..=4).contains(&role) {
+        return 0;
+    }
+    let dst = LIGHT_VIEWPORTS[usize::from(role - 1)].0.get().cast::<u8>();
+    // SAFETY: every split part redirects before installing the viewport.
+    // The source stays read-only and the role owns its aligned copy.
+    unsafe { std::ptr::copy_nonoverlapping(original as *const u8, dst, LIGHT_VIEWPORT_SIZE) };
+    dst as usize
+}
+
 /// Part A2's `dil` predicate, published by the Render thread per injected
 /// 4-way set (see `lighting_dil_snapshot`).
 static PART_A2_DIL: AtomicBool = AtomicBool::new(false);
@@ -4169,7 +4643,7 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
             // were only bound on Part A's `gctx`; without them planar and
             // interior mirrors resolve black under 3/4-way split lighting.
             if role == 3 && gctx != 0 {
-                rebind_deferred_mirror_cbvs(base, gctx);
+                rebind_deferred_mirror_cbvs(base, gctx, None);
             }
         }
         // Part A2 (`0x15b5120..0x15b59ea`) tests `dil` computed in Part A1
@@ -4198,6 +4672,7 @@ extern "C" fn on_light_at_5120() -> usize {
         return 0;
     }
     if TLS_LIGHT_ROLE.with(Cell::get) == 1 {
+        light_signal_part_a1_done();
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     0
@@ -4248,13 +4723,53 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         bind_cbv_1();
         bind_cbv_2();
         bind_gi_cbv();
+        if gctx != 0 {
+            let scene_uav: extern "system" fn() -> usize = std::mem::transmute(base + 0x0542_5710);
+            let track: TrackScene = std::mem::transmute(base + 0x04DB_CE00);
+            let limit = *((base + 0x0A94_3AB8) as *const u16);
+            p11_track_scene_uav(gctx, scene_uav(), limit, track);
+        }
     }
     base + 0x0125_90B2
 }
 
+type TrackScene = extern "system" fn(usize, u8, usize, *const u8, u16);
+
+/// The sky dispatch at 0x1185f13 writes scene colour without tracking it.
+/// Its preceding UAV request (0x93d998) ends up on A's list. Repeat the
+/// title's request at 0x1259248 on B so the list fixup cannot move the
+/// later UAV-to-RT transition ahead of the sky. Adapted from VODKA v0.8.0,
+/// GPL-3.0-or-later (Phase 11 Part B).
+///
+/// # Safety
+/// B's list is open, gctx is its context, and view is null or the live
+/// scene UAV. The byte-checked tracker consumes the range during this call.
+unsafe fn p11_track_scene_uav(gctx: usize, view: usize, limit: u16, track: TrackScene) {
+    if view == 0 {
+        return;
+    }
+    // SAFETY: the view, texture and context layouts are checked at
+    // 0x1259248..0x1259295 before the Phase 11 hooks can be installed.
+    unsafe {
+        let tex = *((view + 8) as *const usize);
+        if tex == 0 || (*((tex + 0x12) as *const u16)).wrapping_sub(1) >= limit {
+            return;
+        }
+        let mut range = 0u64;
+        let bytes = (&raw mut range).cast::<u8>();
+        std::ptr::copy_nonoverlapping((view + 0x12) as *const u8, bytes, 6);
+        *((gctx + 0x121A4) as *mut u8) = 1;
+        track(gctx, 1, tex, bytes, 0x105);
+    }
+}
+
 /// Called by `larp_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
 /// For P11 Part A (`role == 1`), closes the render-target active flag set at
-/// `0x1258f70` (`EndRenderTargets`, `0x4addf0`) and returns Epilog (`0x1259375`).
+/// `0x1258f70` (`EndRenderTargets`, `0x4addf0`), then resumes at the
+/// `0x200f610` call before the epilog ([`P11_CLEANUP`]): it flushes the
+/// worker batch and clears the viewport and TLS state (`0x12b8`, `0x972`)
+/// even when B runs on another worker. Adapted from VODKA v0.8.0,
+/// GPL-3.0-or-later.
 extern "C" fn on_p11_at_6d() -> usize {
     if TLS_P11_ROLE.with(Cell::get) == 1 {
         // SAFETY: P11 Part A runs on a subrender worker with live TLS and `gctx`.
@@ -4263,7 +4778,7 @@ extern "C" fn on_p11_at_6d() -> usize {
             let gctx = *((tls + 0x12A8) as *const usize);
             clear_p11_rt_active_flag(gctx);
         }
-        return LPT_BASE.load(Ordering::Relaxed) + 0x0125_9375;
+        return LPT_BASE.load(Ordering::Relaxed) + P11_CLEANUP;
     }
     0
 }
@@ -4272,10 +4787,11 @@ extern "C" fn on_p11_at_6d() -> usize {
 /// `LockRT(1)` + `Marker 0x4e..0x53`, at exact RT-depth=0).
 /// - In 3/4-way split mode, Part B (`role == 2`) signals `PART_B_DONE` and jumps
 ///   directly to Epilog (`0x15b6d84`).
-/// - Part C (`role == 3`) waits for the configured sync point before calling
+/// - Part C (`role == 3`) waits for A1 in four-way and the configured sync point before calling
 ///   `0x52d22e0` (`LockRT(1)`) and executing `0x4e..0x53`.
 extern "C" fn on_light_at_63b4() -> usize {
-    if TLS_LIGHT_TIER.with(Cell::get) < 3 {
+    let tier = TLS_LIGHT_TIER.with(Cell::get);
+    if tier < 3 {
         return 0;
     }
     let role = TLS_LIGHT_ROLE.with(Cell::get);
@@ -4284,7 +4800,7 @@ extern "C" fn on_light_at_63b4() -> usize {
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     if role == 3 {
-        light_wait_part_c();
+        light_wait_part_c(lighting_3way_sync(), (tier == 4).then_some(std::time::Duration::from_secs(1)));
     }
     0
 }
@@ -4311,14 +4827,104 @@ extern "system" fn light_at_48(ctx: usize, marker_id: u32) -> u64 {
     f(ctx, marker_id)
 }
 
+// Adapted from VODKA v0.8.0, GPL-3.0-or-later (#3543).
+// The mirror setup at 0x15b5532 uploads the temporal filter weights to
+// A's (four-way: A2's) context. The resolve at 0x15b621b runs on B.
+// Carry just the constants across the existing past-46 handoff. The upload
+// allocation and descriptor belong to their worker and cannot be shared.
+const MIRROR_BYTES: usize = 48;
+type UploadConstants = extern "system" fn(usize, u32, *const u8, usize) -> usize;
+type NotifyConstants = extern "system" fn(usize, u32, usize);
+
+#[derive(Clone, Copy)]
+struct MirrorWeights {
+    epoch: u64,
+    id: u32,
+    bytes: [u8; MIRROR_BYTES],
+}
+
+static MIRROR_WEIGHTS: Mutex<Option<MirrorWeights>> = Mutex::new(None);
+
+impl MirrorWeights {
+    fn capture(role: u8, epoch: u64, id: u32, data: &[u8]) -> Option<Self> {
+        // Same global CBV array as bind_static_cbv. Only A/A2 run this setup.
+        if !matches!(role, 1 | 4) || id == 0 || (id >> 2) >= (0x70C0 - 0x5540) / 8 {
+            return None;
+        }
+        Some(Self { epoch, id, bytes: data.try_into().ok()? })
+    }
+
+    fn take_for(pending: &mut Option<Self>, epoch: u64) -> Option<Self> {
+        pending.take().filter(|w| w.epoch == epoch)
+    }
+
+    /// SAFETY: gctx is B's active context. The two functions must implement
+    /// the title's upload and notification ABI checked at 0x25e851b..0x25e854a.
+    unsafe fn bind(&self, gctx: usize, upload: UploadConstants, notify: NotifyConstants) {
+        let slot = (self.id >> 2) as usize;
+        let data = upload(gctx, self.id, self.bytes.as_ptr(), MIRROR_BYTES);
+        notify(gctx, self.id, data);
+        // SAFETY: same global id and context layout as the original upload.
+        unsafe { ((gctx + 0x70C0 + slot * 2) as *mut u16).write(0) };
+    }
+}
+
+fn record_mirror_weights(role: u8, id: u32, data: &[u8]) {
+    if let Some(weights) = MirrorWeights::capture(role, TLS_LIGHT_EPOCH.with(Cell::get), id, data) {
+        *MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(weights);
+    }
+}
+
+/// Replaces `0x25e852e: call 0x4e3d460` (the mirror weights upload): a
+/// split part A / A2 keeps an exact copy of the 48 bytes for Part B.
+extern "system" fn light_mirror_weights(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: the original call and its stack source are checked before installation.
+    let upload: UploadConstants = unsafe { std::mem::transmute(base + MIRROR_UPLOAD.rva) };
+    let role = TLS_LIGHT_ROLE.with(Cell::get);
+    if role != 0 && len == MIRROR_BYTES && !src.is_null() {
+        // SAFETY: the checked caller initializes the entire block at rsp + 0x20.
+        let data = unsafe { std::slice::from_raw_parts(src, len) };
+        record_mirror_weights(role, id, data);
+    }
+    upload(ctx, id, src, len)
+}
+
+/// Part B only: waits for `PAST_46` (A / A2 is then past its mirror setup)
+/// and takes this split's weights, never an older split's.
+fn take_mirror_weights() -> Option<MirrorWeights> {
+    if TLS_LIGHT_ROLE.with(Cell::get) != 2 {
+        return None;
+    }
+    light_wait_past_46();
+    let epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    MirrorWeights::take_for(&mut MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()), epoch)
+}
+
+fn bind_mirror_weights(weights: MirrorWeights) {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    // SAFETY: called on B's worker inside the mirror block with live TLS.
+    unsafe {
+        let gctx = *((read_tls_base() + 0x12A8) as *const usize);
+        if gctx != 0 {
+            let upload: UploadConstants = std::mem::transmute(base + MIRROR_UPLOAD.rva);
+            let notify: NotifyConstants = std::mem::transmute(base + MIRROR_NOTIFY.rva);
+            weights.bind(gctx, upload, notify);
+        }
+    }
+}
+
 /// Replaces `0x15b6207: call 0x3298510` (`49b`). Part B waits for `PAST_46`
-/// before `0x25eed00` could touch ping-pong history `0x076b9000`.
-/// Part B then rebinds the deferred mirror UAV + CBVs on its own `gctx`
-/// (`#22`): `49b` leaves them bound only where Part A recorded them.
+/// before `0x25eed00` could touch ping-pong history `0x076b9000`, and binds
+/// the exact mirror filter weights A / A2 uploaded to its own context
+/// (`#3543`). After `49b`, Part B rebinds the deferred mirror UAV + CBVs on
+/// its own `gctx` (`#22`): `49b` leaves them bound only where Part A recorded
+/// them. A CBV the exact copy already bound is not recomputed.
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     let part_b = TLS_LIGHT_ROLE.with(Cell::get) == 2;
-    if part_b {
-        light_wait_past_46();
+    let exact = take_mirror_weights();
+    if let Some(weights) = exact {
+        bind_mirror_weights(weights);
     }
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x0329_8510` is the byte-verified `49b` target.
@@ -4326,7 +4932,7 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     let result = f(a, b, c, d);
     if part_b {
         // SAFETY: Part B's subrender worker with live TLS and `gctx`.
-        unsafe { rebind_deferred_mirror_state(base) };
+        unsafe { rebind_deferred_mirror_state(base, exact.map(|w| w.id)) };
     }
     result
 }
@@ -4357,7 +4963,8 @@ fn deferred_mirror_blend(
 /// Rebinds the deferred mirror UAV (`0x0202_E7D0(gctx, 0)`) and both mirror
 /// CBVs onto the calling worker's `gctx` (Part B). Ported from
 /// larp-more-better (GPL-3.0-or-later) `rebind_deferred_mirror_state`.
-unsafe fn rebind_deferred_mirror_state(base: usize) {
+/// `exact` is a CBV id Part B already bound from A's exact bytes.
+unsafe fn rebind_deferred_mirror_state(base: usize, exact: Option<u32>) {
     // SAFETY: called on a subrender worker with live TLS; the UAV binder is a
     // pure per-`gctx` binding at a byte-verified address.
     unsafe {
@@ -4368,19 +4975,20 @@ unsafe fn rebind_deferred_mirror_state(base: usize) {
         }
         let bind_uav: extern "system" fn(usize, u8) = std::mem::transmute(base + 0x0202_E7D0);
         bind_uav(gctx, 0);
-        rebind_deferred_mirror_cbvs(base, gctx);
+        rebind_deferred_mirror_cbvs(base, gctx, exact);
     }
 }
 
 /// Uploads + binds the deferred mirror flags (`0x0765_8A00` / `0x0765_8974`)
 /// and blend (`0x0765_8A02`) CBVs on `gctx`. Ported from larp-more-better
-/// (GPL-3.0-or-later) `rebind_deferred_mirror_cbvs`.
-unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize) {
+/// (GPL-3.0-or-later) `rebind_deferred_mirror_cbvs`. Skips the CBV `exact`
+/// names (already bound from Part A's exact bytes, `#3543`).
+unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize, exact: Option<u32>) {
     // SAFETY: byte-verified retail CBV upload/notify helpers and globals; all
     // writes go to the caller's own `gctx`.
     unsafe {
-        let upload_cbv: extern "system" fn(usize, u32, *const u8, usize) -> usize = std::mem::transmute(base + 0x04E3_D460);
-        let notify_cbv: extern "system" fn(usize, u32, usize) = std::mem::transmute(base + 0x04DA_8E20);
+        let upload_cbv: UploadConstants = std::mem::transmute(base + MIRROR_UPLOAD.rva);
+        let notify_cbv: NotifyConstants = std::mem::transmute(base + MIRROR_NOTIFY.rva);
         let bind_cbv = |id: u16, data: *const u8, len: usize| {
             let dst = upload_cbv(gctx, u32::from(id), data, len);
             notify_cbv(gctx, u32::from(id), dst);
@@ -4388,13 +4996,13 @@ unsafe fn rebind_deferred_mirror_cbvs(base: usize, gctx: usize) {
         };
 
         let id0 = *((base + 0x0765_8A00) as *const u16);
-        if id0 != 0 {
+        if id0 != 0 && exact != Some(u32::from(id0)) {
             let flags = deferred_mirror_flags(*((base + 0x0765_8974) as *const u32));
             bind_cbv(id0, flags.0.as_ptr().cast(), size_of_val(&flags));
         }
 
         let id2 = *((base + 0x0765_8A02) as *const u16);
-        if id2 != 0 {
+        if id2 != 0 && exact != Some(u32::from(id2)) {
             let get_weights: extern "system" fn() -> *const f32 = std::mem::transmute(base + 0x025E_85C0);
             let get_tau: extern "system" fn() -> f32 = std::mem::transmute(base + 0x025E_6980);
             let title_expf: extern "system" fn(f32) -> f32 = std::mem::transmute(base + 0x05F4_0780);
@@ -4420,6 +5028,7 @@ extern "system" fn light_at_4e(ctx: usize, marker_id: u32) -> u64 {
 }
 
 unsafe extern "C" {
+    fn larp_light_vp();
     fn larp_light_at_3f();
     fn larp_light_at_5120();
     fn larp_light_at_49();
@@ -4427,6 +5036,30 @@ unsafe extern "C" {
     fn larp_p11_at_58();
     fn larp_p11_at_6d();
 }
+
+// Adapted from VODKA v0.8.0, GPL-3.0-or-later (#3051).
+// The viewport stub replaces a call. Its return address shifts the saved
+// viewport from [rsp+0x98] to [rsp+0xa0]. Pass the same copy to the setter
+// and to later reloads. Tail-jump so the original setter returns to the title.
+std::arch::global_asm!(
+    "
+    .globl larp_light_vp
+larp_light_vp:
+    push rcx
+    sub rsp, 0x20
+    call {on_vp}
+    add rsp, 0x20
+    pop rcx
+    test rax, rax
+    jz 1f
+    mov rcx, rax
+    mov [rsp + 0xa0], rax
+1:
+    jmp qword ptr [rip + {set_vp_target}]
+    ",
+    on_vp = sym on_light_vp,
+    set_vp_target = sym LIGHT_SET_VP_TARGET,
+);
 
 // The six split stubs are entered by a `jmp` written over a title `call`
 // (`install_sites`, `SiteHook::Jump`), so no return address is pushed on
@@ -4922,8 +5555,10 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
 
     if is_lighting {
-        // Deadlock-proof safety net: if Part A/A2 or Part B exits by any path, always unblock waiters.
-        if (light_kind == 1 && !is_4way) || light_kind == 5 {
+        // Release waiters even when a task returned without reaching its marker.
+        if light_kind == 1 && is_4way {
+            light_signal_part_a1_done();
+        } else if light_kind == 1 || light_kind == 5 {
             light_signal_part_a_done();
         } else if light_kind == 2 {
             light_signal_part_b_done();
@@ -5019,6 +5654,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
         None => false,
     };
     LIGHT_MARKER_TARGET.store(base + 0x0036_9A50, Ordering::Release);
+    LIGHT_SET_VP_TARGET.store(base + 0x0500_3EE0, Ordering::Release);
     LIGHT_5120_TARGET.store(base + 0x050C_CB70, Ordering::Release);
     LIGHT_63B4_TARGET.store(base + 0x052D_22E0, Ordering::Release);
     LIGHT_3F_RESUME.store(base + SITE_LIGHT_3F.rva + 5, Ordering::Release);
@@ -5122,7 +5758,9 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                     install_sites(
                         base,
                         &[
+                            (SITE_LIGHT_VP, call(larp_light_vp as *const () as usize)),
                             (SITE_LIGHT_3F, jump(larp_light_at_3f as *const () as usize)),
+                            (SITE_MIRROR_WEIGHTS, call(light_mirror_weights as *const () as usize)),
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
