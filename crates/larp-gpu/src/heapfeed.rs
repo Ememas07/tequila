@@ -855,6 +855,8 @@ struct Feed {
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
     pending_max_end: u64,
+    /// `LARP_HEAP_DIRECT`: the stripes of `pending_small` ([`direct::Held`]).
+    pending_stripes: direct::Held,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
@@ -884,6 +886,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
     pending_max_end: 0,
+    pending_stripes: direct::Held::new(),
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
@@ -1145,6 +1148,7 @@ impl Feed {
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
+        self.pending_stripes.clear();
     }
 
     fn recompute_pending_bounds(&mut self) {
@@ -1152,6 +1156,9 @@ impl Feed {
         for w in &self.pending_small {
             self.pending_min_at = self.pending_min_at.min(w.at);
             self.pending_max_end = self.pending_max_end.max(w.at + u64::from(w.len));
+            if self.direct != 0 {
+                self.pending_stripes.hold(w.at as usize, (w.at + u64::from(w.len)) as usize);
+            }
         }
     }
 
@@ -1335,6 +1342,9 @@ impl Feed {
             }
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
+            if self.direct != 0 {
+                self.pending_stripes.hold(from - start, to - start);
+            }
             self.pending_small.push(SmallWrite {
                 at,
                 scratch_off: scratch_off as u32,
@@ -1425,13 +1435,19 @@ impl Feed {
             if !self.pending_small.is_empty() && !parallel_direct() {
                 self.flush_pending(made)?;
             }
-        } else {
-            // Keep consecutive copy-only announcements in cached scratch.
-            // A candidate in-place write must still pass the full stripe test
-            // AFTER pending uploads have been flushed and marked.
-            if parallel_direct() && !self.pending_small.is_empty() && !direct::may(from - start, to - start) {
+        } else if parallel_direct() {
+            // Keep the cached scratch whole until the drain. A candidate in
+            // a stripe the scratch holds is queued behind it, as the
+            // scratch's flush would have marked that stripe pending; one in
+            // no such stripe shares no byte with it, so its flush is not
+            // needed for the marks the test below reads ([`direct::Held`]).
+            // Gap bridging stays off on this path (`flush_pending`), so a
+            // later flush never reads over bytes written in place here.
+            if self.pending_stripes.holds(from - start, to - start) {
+                direct::held_back(from - start, to - start);
                 return Ok(false);
             }
+        } else {
             self.flush_pending(made)?;
         }
         if !direct::may(from - start, to - start) {
