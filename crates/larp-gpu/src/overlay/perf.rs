@@ -1436,12 +1436,20 @@ mod sampler {
             for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
                 let layout = HudLayout::compute(&snap, w, h, 96, h, 100, glass_theme()).unwrap();
                 let s = layout.scale;
-                let badge = Canvas::measure_text(FontStyle::Numeric, 9.0 * s, info.tag).0;
-                let head = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, &info.headline).0;
-                let tip = Canvas::measure_text(FontStyle::Ui, 10.0 * s, info.tip.as_ref().unwrap()).0;
+                // The advisor block: dot, title ("VRAM full"), headline; tip under them.
+                // A headline this long takes its own line under the title.
+                let head = Canvas::measure_text(FontStyle::Ui, 10.0 * s, &info.headline).0;
+                // Each "  ·  " note of the tip takes a line of its own.
+                let tip = info
+                    .tip
+                    .as_ref()
+                    .unwrap()
+                    .split("  \u{00B7}  ")
+                    .map(|t| Canvas::measure_text(FontStyle::Ui, 10.0 * s, t).0)
+                    .fold(0.0f32, f32::max);
                 assert!(layout.limiter_two_line);
-                assert!(head + badge + 41.0 * s <= layout.limiter_card.w, "headline {head}, badge {badge} at {w}");
-                assert!(tip + 21.0 * s <= layout.limiter_card.w, "tip {tip} at {w}");
+                assert!(head + 33.0 * s <= layout.limiter_card.w, "headline {head} at {w}");
+                assert!(tip + 33.0 * s <= layout.limiter_card.w, "tip {tip} at {w}");
             }
         }
 

@@ -2179,8 +2179,10 @@ fn advisor_tag(summary: &str) -> &'static str {
     let up = summary.to_ascii_uppercase();
     if up.contains("VRAM") {
         "VRAM FULL"
-    } else if up.contains("LOW MEMORY") {
-        "LOW RAM"
+    } else if up.contains("SHARED GPU MEMORY") {
+        "SHARED FULL"
+    } else if up.contains("VIRTUAL MEMORY") {
+        "LOW MEMORY"
     } else if up.contains("COMPILING") {
         "SHADERS"
     } else if up.contains("CAP") {

@@ -23,10 +23,6 @@ pub(crate) mod metrics {
     pub(crate) const RADIUS_TILE: f32 = 8.0;
     /// Tight inner radius (graph well, value pills, keycaps).
     pub(crate) const RADIUS_INNER: f32 = 6.0;
-    /// Inner padding between the shell edge and its content.
-    pub(crate) const PAD: f32 = 12.0;
-    /// Standard gap between stacked cards and tiles.
-    pub(crate) const GAP: f32 = 8.0;
     /// Height of the slim single-colour usage meters (GPU, VRAM).
     pub(crate) const METER_H: f32 = 5.0;
 }

@@ -502,10 +502,10 @@ impl Diagnosis {
                 }
             }
             Diagnosis::LowMemory { left, shared: false } => {
-                format!("LOW MEMORY ({:.1} GB left) - close background apps", gb(left))
+                format!("LOW VIRTUAL MEMORY ({:.1} GB left) - close apps / grow page file", gb(left))
             }
             Diagnosis::LowMemory { left, shared: true } => {
-                format!("LOW MEMORY ({:.1} GB shared GPU left) - close background apps", gb(left))
+                format!("SHARED GPU MEMORY LOW ({:.1} GB left) - close background apps", gb(left))
             }
             Diagnosis::CompilingShaders { left } => format!("Compiling shaders ({left} left)"),
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
@@ -538,7 +538,11 @@ impl Diagnosis {
             Diagnosis::Measuring => "-".into(),
             Diagnosis::VramFull { usage: Some(u), .. } => format!("VRAM {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
             Diagnosis::VramFull { usage: None, .. } => "VRAM full".into(),
-            Diagnosis::LowMemory { left, shared: false } => format!("RAM {:.1} GB left", gb(left)),
+            Diagnosis::LowMemory { left, shared: false } => if gb(left) < 99.95 {
+                format!("pagefile {:.1} GB left", gb(left))
+            } else {
+                format!("pagefile {:.0} GB left", gb(left).min(9999.0))
+            },
             Diagnosis::LowMemory { left, shared: true } => format!("shared {:.1} GB left", gb(left)),
             Diagnosis::CompilingShaders { left } => format!("shaders {} left", left.min(99_999)),
             Diagnosis::FrameCap { cap } => format!("FPS cap {cap}"),
@@ -556,7 +560,8 @@ impl Diagnosis {
                 VramFix::RayReconstruction => "lower Texture detail or off RR",
                 VramFix::TextureDetail => "lower Texture detail or DLSS",
             },
-            Diagnosis::LowMemory { .. } => "close background apps",
+            Diagnosis::LowMemory { shared: false, .. } => "close apps / grow page file",
+            Diagnosis::LowMemory { shared: true, .. } => "close background apps",
             Diagnosis::CompilingShaders { .. } => "clears by itself",
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "no higher cap in F10",
             Diagnosis::FrameCap { .. } => "raise the cap in F10",
@@ -784,7 +789,7 @@ fn alert_lines_for_card(cause: Cause, physical: u64) -> [String; 3] {
     const BUDGET_GAP: u64 = 1536 << 20;
     const VRAM_EFFECT: &str = "FPS drops, stutters & slow/blurry textures";
     const MEMORY_EFFECT: &str = "risk of heavy stutters or crash";
-    const MEMORY_FIX: &str = "Fix: Close browser/background apps, or free disk space for Windows pagefile";
+    const MEMORY_FIX: &str = "Fix: Close browser/background apps, or free disk space for the Windows page file";
     let (what, fix) = match cause {
         Cause::Vram { usage: Some(u), fix } if u.budget > 0 && physical.saturating_sub(u.budget) >= BUDGET_GAP => {
             // Keep the Windows allowance and card size together within 84 columns.
@@ -817,7 +822,7 @@ fn alert_lines_for_card(cause: Cause, physical: u64) -> [String; 3] {
             },
         ),
         Cause::LowCommit { left } => {
-            (format!("LOW MEMORY ({:.1} GB RAM + pagefile left) - {MEMORY_EFFECT}", gb(left)), MEMORY_FIX)
+            (format!("LOW VIRTUAL MEMORY ({:.1} GB RAM + page file left) - {MEMORY_EFFECT}", gb(left)), MEMORY_FIX)
         }
         Cause::SharedFull { usage } => (
             format!(
@@ -1434,7 +1439,7 @@ mod tests {
         }
         assert_eq!(alerts.shown, Some(AlertKind::Memory));
         let said = alerts.banner(Mode::Auto, &diagnose(&low)).unwrap().rows[0].spans[0].text.clone();
-        assert!(said.starts_with("LOW MEMORY (1.4 GB RAM + pagefile left)"), "{said}");
+        assert!(said.starts_with("LOW VIRTUAL MEMORY (1.4 GB RAM + page file left)"), "{said}");
         // Solved: while the alert clears it says the same, never something
         // made of the healthy sample's figures.
         let fine = healthy();
@@ -1452,7 +1457,7 @@ mod tests {
         }
         alerts.step(t0 + TICK * 11, conditions(&lower), Mode::Auto);
         let banner = alerts.banner(Mode::Auto, &diagnose(&lower)).unwrap();
-        assert!(banner.rows[0].spans[0].text.starts_with("LOW MEMORY (0.5 GB"));
+        assert!(banner.rows[0].spans[0].text.starts_with("LOW VIRTUAL MEMORY (0.5 GB"));
     }
 
     #[test]
@@ -1708,7 +1713,7 @@ mod tests {
             ]
         );
         let low = Cause::LowCommit { left: (1.4 * GB as f64) as u64 };
-        assert_eq!(alert_lines(low)[0], "LOW MEMORY (1.4 GB RAM + pagefile left) - risk of heavy stutters or crash");
+        assert_eq!(alert_lines(low)[0], "LOW VIRTUAL MEMORY (1.4 GB RAM + page file left) - risk of heavy stutters or crash");
         let shared = Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } };
         assert!(alert_lines(shared)[0].starts_with("GPU SHARED MEMORY NEARLY FULL (15.0 / 16.0 GB)"));
         let shaders = Cause::Shaders { left: 42 };

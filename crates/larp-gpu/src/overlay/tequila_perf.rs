@@ -1,12 +1,11 @@
-//! Tequila Glassmorphism F9 Performance & Diagnostic Telemetry HUD.
+//! Tequila F9 Performance HUD.
 //!
-//! Renders a modern, low-footprint corner telemetry overlay matching the
-//! Tequila F10 Glassmorphism Bento aesthetic (deep translucent midnight glass,
-//! Chrome-Pink-Cobalt-Amber top Horizon Beam, specular glass borders, embedded
-//! Chrome Tequila script logo, antialiased frame-time curve, single-colour
-//! VRAM bar with its pool breakdown, and full bug-clip / benchmark diagnostic
-//! metadata). The simple panel shows only the essentials: FPS, frame time,
-//! the frame-time graph, GPU load, VRAM and the 1% low.
+//! One quiet, slightly see-through panel in the corner (in the spirit of
+//! VODKA's F9) that keeps Tequila's identity: the chrome script logo, the
+//! pink-cobalt-amber horizon beam along the top edge and the midnight glass
+//! palette. The simple view shows FPS, frame time, the frame-time graph, GPU
+//! load, VRAM and the 1% low; the full view adds the config line, lows, the
+//! advisor, usage meters, VRAM pools, pipelines and Frame Warp.
 //!
 //! ## Zero-Impact Performance Architecture
 //! - Always rasterized off-present on the `larp-perf-overlay` background worker
@@ -26,7 +25,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::advisor::Diagnosis;
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
-use super::theme::{GlassTheme, blend, metrics, rgba};
+use super::theme::{GlassTheme, blend, rgba};
 use crate::framewarp::{OverlayStats as FrameWarpStats, WarpState};
 use crate::hostmem::Pool;
 
@@ -56,11 +55,8 @@ fn tequila_logo_pixels() -> &'static [[u8; 4]] {
 }
 
 /// Logical widths (before outer drop-shadow padding and DPI/panel scaling).
-pub(crate) const SIMPLE_W: f32 = 360.0;
-pub(crate) const FULL_W: f32 = 416.0;
-/// The compact F9 view keeps its content but is drawn smaller than the Full
-/// view so it covers less of the game.
-pub(crate) const SIMPLE_SIZE: f32 = 0.8;
+pub(crate) const SIMPLE_W: f32 = 232.0;
+pub(crate) const FULL_W: f32 = 316.0;
 /// Soft drop-shadow margin around the floating glass shell (logical px).
 const SHADOW_PAD: f32 = 10.0;
 /// Desired visual clearance from the top-left output edge (logical px).
@@ -108,7 +104,7 @@ impl LimiterInfo {
                 ("SHARED FULL", "SHARED FULL".to_owned(), LimiterSeverity::Danger)
             }
             Diagnosis::LowMemory { shared: false, .. } => {
-                ("LOW RAM", "LOW RAM".to_owned(), LimiterSeverity::Danger)
+                ("LOW MEMORY", "LOW MEMORY".to_owned(), LimiterSeverity::Danger)
             }
             Diagnosis::CompilingShaders { left } => (
                 "SHADERS",
@@ -572,12 +568,23 @@ macro_rules! draw_text {
 }
 pub(super) use draw_text;
 
-#[derive(Debug, Clone)]
-struct ChipSpec {
-    label: DrawText,
-    dot_rgb: [u8; 3],
-    tinted: bool,
-    width: f32,
+// ============================================================================
+// Minimal Tequila F9: one translucent panel, a flowing column of sections
+// ============================================================================
+
+/// The F9 panel's parts, top to bottom (used by layout tests and the backdrop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Header,
+    Hero,
+    Config,
+    Graph,
+    Lows,
+    Limiter,
+    Meters,
+    Vram,
+    Footer,
+    Alert,
 }
 
 #[derive(Debug, Clone)]
@@ -588,26 +595,19 @@ pub(crate) struct HudLayout {
     pub(crate) canvas_w: u32,
     pub(crate) canvas_h: u32,
     pub(crate) shell: Rect,
-    pub(crate) header: Rect,
-    // Simple & Full shared sections
-    chip_rows: smallvec::SmallVec<[PositionedRow; 2]>,
-    pub(crate) hero_card: Rect,
-    pub(crate) plot_rect: Rect,
-    pub(crate) low_tiles: [Rect; 3],
-    // Simple footer
-    pub(crate) simple_footer: Rect,
-    // Full sections
+    pub(crate) sections: smallvec::SmallVec<[(Section, Rect); 12]>,
+    /// The advisor block (zero-sized when there is none).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) limiter_card: Rect,
+    /// Whether the advisor block has its tip on a second line.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) limiter_two_line: bool,
-    pub(crate) gpu_tile: Rect,
-    pub(crate) cpu_tile: Rect,
-    pub(crate) ram_tile: Rect,
-    pub(crate) pso_tile: Rect,
-    pub(crate) vram_card: Option<Rect>,
-    pub(crate) vram_bar: Option<Rect>,
-    pub(crate) vram_grid_top: f32,
-    pub(crate) vram_shared_y: Option<f32>,
-    pub(crate) fw_card: Option<Rect>,
+}
+
+impl HudLayout {
+    pub(crate) fn section(&self, which: Section) -> Option<Rect> {
+        self.sections.iter().find(|(s, _)| *s == which).map(|&(_, r)| r)
+    }
 }
 
 /// Computes the natural DPI + resolution-aware scale factor for the Tequila F9
@@ -664,210 +664,195 @@ pub(crate) fn compute_scale(
     Some((scale, inset))
 }
 
-type PositionedRow = smallvec::SmallVec<[(Rect, ChipSpec, f32); 8]>;
-type ChipRow = smallvec::SmallVec<[ChipSpec; 8]>;
-
-fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> ChipRow {
-    let p = &theme.palette;
-    let mut chips = ChipRow::new();
-
-    // 1. Resolution stamp (exact render -> output for bug clips).
-    let res_text = match (snap.render_size, snap.output_size) {
-        (Some((rw, rh)), Some((ow, oh))) if rw > 0 && rh > 0 && ow > 0 && oh > 0 => {
-            if rw == ow && rh == oh {
-                draw_text!("{ow}\u{00D7}{oh} Native")
-            } else {
-                draw_text!("{rw}\u{00D7}{rh} \u{2192} {ow}\u{00D7}{oh}")
-            }
-        }
-        (_, Some((ow, oh))) if ow > 0 && oh > 0 => draw_text!("{ow}\u{00D7}{oh}"),
-        _ => DrawText::default(),
-    };
-    if !res_text.is_empty() {
-        chips.push(ChipSpec {
-            label: res_text,
-            dot_rgb: theme.accent_cool,
-            tinted: false,
-            width: 0.0,
-        });
-    }
-
-    // 2. Upscaler + preset (e.g. DLSS K, FSR 3.1, XeSS).
-    if let Some(up) = &snap.upscaler
-        && !up.is_empty()
-    {
-        let label = match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => draw_text!("{up} {pr}"),
-            _ => draw_text!("{up}"),
-        };
-        chips.push(ChipSpec {
-            label,
-            dot_rgb: theme.accent_primary,
-            tinted: false,
-            width: 0.0,
-        });
-    }
-
-    // 3. Active rendering / latency feature pills.
-    if snap.rt_active {
-        chips.push(ChipSpec {
-            label: draw_text!("RT"),
-            dot_rgb: p.danger,
-            tinted: true,
-            width: 0.0,
-        });
-    }
-    if snap.ray_reconstruction {
-        chips.push(ChipSpec {
-            label: draw_text!("RR"),
-            dot_rgb: p.ok,
-            tinted: true,
-            width: 0.0,
-        });
-    }
-    if snap.neural_rendering {
-        chips.push(ChipSpec {
-            label: draw_text!("NR"),
-            dot_rgb: [0xc0, 0x84, 0xfc],
-            tinted: true,
-            width: 0.0,
-        });
-    }
-    if let Some(mult) = snap.fg_multiplier
-        && mult >= 1.2
-    {
-        let fg_lbl = match &snap.fg_backend {
-            Some(b) if !b.is_empty() => draw_text!("{b} FG {mult:.0}\u{00D7}"),
-            _ => draw_text!("FG {mult:.0}\u{00D7}"),
-        };
-        chips.push(ChipSpec {
-            label: fg_lbl,
-            dot_rgb: p.ok,
-            tinted: true,
-            width: 0.0,
-        });
-    }
-    if snap.hdr_active {
-        chips.push(ChipSpec {
-            label: draw_text!("HDR10"),
-            dot_rgb: theme.accent_warm,
-            tinted: true,
-            width: 0.0,
-        });
-    }
-    if let Some(ref rx) = snap.reflex_label
-        && !rx.is_empty()
-    {
-        chips.push(ChipSpec {
-            label: draw_text!("{rx}"),
-            dot_rgb: theme.accent_cool,
-            tinted: false,
-            width: 0.0,
-        });
-    }
-    if let Some(ref fw) = snap.framewarp {
-        chips.push(ChipSpec {
-            label: if fw.active { draw_text!("FW ON") } else { draw_text!("FW") },
-            dot_rgb: if fw.ok { p.ok } else { p.warn },
-            tinted: fw.active,
-            width: 0.0,
-        });
-    }
-
-    chips
-}
-
-/// Packs chips into 1–2 tidy rows inside `max_w` (at logical scale `1.0`).
-fn pack_chip_rows(mut chips: ChipRow, max_w: f32, font_px: f32, gap: f32) -> smallvec::SmallVec<[ChipRow; 2]> {
-    if chips.is_empty() {
-        return smallvec::SmallVec::new();
-    }
-    for c in &mut chips {
-        let (tw, _) = Canvas::measure_text(FontStyle::Numeric, font_px, &c.label);
-        // left pad 7 + dot 4.5 + gap 5 + text + right pad 8
-        c.width = (tw + 24.5).min(max_w);
-    }
-    let mut rows: smallvec::SmallVec<[ChipRow; 2]> = smallvec::smallvec![ChipRow::new()];
-    let mut row_w = 0.0f32;
-    for c in chips {
-        let need = if rows.last().unwrap().is_empty() {
-            c.width
-        } else {
-            gap + c.width
-        };
-        if row_w + need <= max_w + 0.5 || rows.last().unwrap().is_empty() {
-            row_w += need;
-            rows.last_mut().unwrap().push(c);
-        } else if rows.len() < 2 {
-            row_w = c.width;
-            rows.push(smallvec::smallvec![c]);
-        } else {
-            // Stay cleanly capped at 2 rows to keep HUD height compact.
-            break;
-        }
-    }
-    rows
-}
-
-fn estimate_logical_height(
-    snap: &PerfSnapshot,
-    theme: &GlassTheme,
-    chip_row_count: usize,
-    limiter_two_line: bool,
-) -> f32 {
-    if snap.mode == HudMode::Simple {
-        // Header(32) + gap(8) + Hero+Graph(88) + gap(8) + Tiles(42)
-        // + [gap(8) + memory alert(26)] + bottom pad(12)
-        let alert = if simple_shows_alert(snap) { 8.0 + 26.0 } else { 0.0 };
-        return 32.0 + 8.0 + 88.0 + 8.0 + 42.0 + alert + 12.0;
-    }
-
-    let _ = theme;
-    let mut h = 36.0; // Header
-    if chip_row_count > 0 {
-        h += 7.0 + chip_row_count as f32 * 20.0 + (chip_row_count.saturating_sub(1)) as f32 * 5.0;
-    }
-    h += 8.0 + 139.0; // Hero FPS + Graph + 3-col Lows
-    h += 7.0 + if limiter_two_line { 44.0 } else { 32.0 }; // Limiter Banner
-    h += 7.0 + 54.0 + 6.0 + 46.0; // 2x2 Hardware Bento Grid (GPU/CPU + RAM/Pipelines)
-
-    if let Some(ref vram) = snap.vram {
-        let pool_rows = vram.pools.len().div_ceil(2).clamp(1, 4);
-        let shared_extra = if vram.shared_used_bytes >= (512 << 20) { 21.0 } else { 0.0 };
-        // top pad(10) + header(20) + gap(5) + bar(10) + gap(9) + rows(pool_rows * 17) + shared + bot(9)
-        let vram_h = 63.0 + pool_rows as f32 * 17.0 + shared_extra;
-        h += 7.0 + vram_h;
-    }
-
-    if snap.framewarp.is_some() {
-        h += 7.0 + 26.0;
-    }
-
-    h + 10.0
-}
-
-/// The simple panel keeps only the essentials; its limiter line appears only
-/// for a memory problem (the full panel always shows the advisor banner).
+/// The simple panel keeps only the essentials; its alert line appears only
+/// for a memory problem (the full panel always shows the advisor block).
 fn simple_shows_alert(snap: &PerfSnapshot) -> bool {
     snap.limiter.as_ref().is_some_and(|l| l.is_memory)
 }
 
-fn limiter_needs_two_lines(limiter: Option<&LimiterInfo>, inner_w: f32) -> bool {
-    let Some(lim) = limiter else {
-        return false;
-    };
-    let Some(ref tip) = lim.tip else {
-        return false;
-    };
-    if tip.is_empty() {
-        return false;
+fn limiter_has_tip(limiter: &LimiterInfo) -> bool {
+    limiter.tip.as_ref().is_some_and(|t| !t.is_empty())
+}
+
+/// Whether the advisor's headline fits on the title line of a block
+/// `inner_w` logical pixels wide (else it takes a line of its own).
+fn limiter_headline_inline(limiter: &LimiterInfo, inner_w: f32) -> bool {
+    let (tw, _) = Canvas::measure_text(FontStyle::UiBold, 11.0, &tag_title(limiter.tag));
+    let (hw, _) = Canvas::measure_text(FontStyle::Ui, 10.5, &limiter.headline);
+    23.0 + tw + 8.0 + hw + 10.0 + 6.0 <= inner_w
+}
+
+fn limiter_block_h(limiter: &LimiterInfo, inner_w: f32) -> f32 {
+    let mut h = 26.0;
+    if !limiter_headline_inline(limiter, inner_w) {
+        h += 15.0;
     }
-    let (tag_w, _) = Canvas::measure_text(FontStyle::Numeric, 9.5, lim.tag);
-    let (head_w, _) = Canvas::measure_text(FontStyle::UiSemi, 11.5, &lim.headline);
-    let (tip_w, _) = Canvas::measure_text(FontStyle::Ui, 10.5, tip);
-    let badge_w = tag_w + 16.0;
-    let total_one_line = 12.0 + badge_w + 8.0 + head_w + 14.0 + tip_w + 10.0;
-    total_one_line > inner_w
+    h + 15.0 * tip_lines(limiter).count() as f32
+}
+
+/// The advisor's tip, one line per "  ·  "-separated note.
+fn tip_lines(limiter: &LimiterInfo) -> impl Iterator<Item = &str> {
+    limiter.tip.as_deref().unwrap_or("").split("  \u{00B7}  ").map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// Lays the panel out top to bottom and, given a canvas, paints it. The
+/// same pass measures the height (no canvas, scale 1) and places sections.
+struct Pen<'c> {
+    canvas: Option<&'c mut Canvas>,
+    s: f32,
+    x: f32,
+    w: f32,
+    y: f32,
+    sections: smallvec::SmallVec<[(Section, Rect); 12]>,
+}
+
+impl Pen<'_> {
+    fn gap(&mut self, logical: f32) {
+        self.y += logical * self.s;
+    }
+
+    fn block(&mut self, which: Section, logical_h: f32) -> Rect {
+        let rect = Rect::new(self.x, self.y, self.w, logical_h * self.s);
+        self.sections.push((which, rect));
+        self.y += rect.h;
+        rect
+    }
+
+    fn divider(&mut self, theme: &GlassTheme) {
+        self.gap(9.0);
+        let (x, y, w) = (self.x, self.y.round(), self.w);
+        if let Some(c) = self.canvas.as_deref_mut() {
+            c.fill_hline(x, y, w, 1.0, theme.divider);
+        }
+        self.gap(10.0);
+    }
+}
+
+fn pad_x(mode: HudMode) -> f32 {
+    match mode {
+        HudMode::Simple => 12.0,
+        HudMode::Full => 14.0,
+    }
+}
+
+fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let full = snap.mode == HudMode::Full;
+    let s = pen.s;
+    pen.gap(if full { 12.0 } else { 10.0 });
+
+    let r = pen.block(Section::Header, if full { 16.0 } else { 14.0 });
+    if let Some(c) = pen.canvas.as_deref_mut() {
+        paint_header(c, r, s, snap, theme);
+    }
+    pen.gap(if full { 9.0 } else { 7.0 });
+
+    let r = pen.block(Section::Hero, if full { 38.0 } else { 30.0 });
+    if let Some(c) = pen.canvas.as_deref_mut() {
+        paint_hero(c, r, s, snap, theme);
+    }
+
+    if full {
+        pen.gap(5.0);
+        let r = pen.block(Section::Config, 14.0);
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_config_line(c, r, s, snap, theme);
+        }
+    }
+
+    pen.gap(if full { 10.0 } else { 7.0 });
+    let r = pen.block(Section::Graph, if full { 42.0 } else { 26.0 });
+    if let Some(c) = pen.canvas.as_deref_mut() {
+        paint_graph(c, r, s, snap, theme);
+    }
+
+    if !full {
+        pen.gap(9.0);
+        let r = pen.block(Section::Lows, 27.0);
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_simple_trio(c, r, s, snap, theme);
+        }
+        if simple_shows_alert(snap)
+            && let Some(lim) = snap.limiter.as_ref()
+        {
+            pen.gap(8.0);
+            let r = pen.block(Section::Alert, 22.0);
+            if let Some(c) = pen.canvas.as_deref_mut() {
+                paint_simple_alert(c, r, s, lim, theme);
+            }
+        }
+        pen.gap(10.0);
+        return;
+    }
+
+    pen.gap(10.0);
+    let r = pen.block(Section::Lows, 29.0);
+    if let Some(c) = pen.canvas.as_deref_mut() {
+        paint_lows(c, r, s, snap, theme);
+    }
+
+    if let Some(lim) = snap.limiter.as_ref() {
+        pen.gap(12.0);
+        let inner = pen.w / pen.s;
+        let r = pen.block(Section::Limiter, limiter_block_h(lim, inner));
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_limiter(c, r, s, lim, theme);
+        }
+        pen.gap(12.0);
+    } else {
+        pen.divider(theme);
+    }
+
+    let r = pen.block(Section::Meters, 4.0 * 15.0 + 3.0 * 5.0);
+    if let Some(c) = pen.canvas.as_deref_mut() {
+        paint_meters(c, r, s, snap, theme);
+    }
+
+    if let Some(vram) = snap.vram.as_ref() {
+        pen.divider(theme);
+        let r = pen.block(Section::Vram, vram_block_h(vram));
+        if let Some(c) = pen.canvas.as_deref_mut() {
+            paint_vram(c, r, s, vram, theme);
+        }
+    }
+
+    pen.divider(theme);
+    let footer_h = if snap.framewarp.is_some() { 15.0 + 5.0 + 15.0 } else { 15.0 };
+    let r = pen.block(Section::Footer, footer_h);
+    if let Some(c) = pen.canvas.as_deref_mut() {
+        paint_footer(c, r, s, snap, theme);
+    }
+    pen.gap(13.0);
+}
+
+fn vram_rows(vram: &VramInfo) -> usize {
+    vram.pools.len().div_ceil(2).clamp(1, 4)
+}
+
+fn vram_has_shared(vram: &VramInfo) -> bool {
+    vram.shared_used_bytes >= (512 << 20)
+}
+
+fn vram_block_h(vram: &VramInfo) -> f32 {
+    // Title(15) + gap(6) + bar(6) + gap(9) + legend rows + shared row.
+    let shared = if vram_has_shared(vram) { 16.0 } else { 0.0 };
+    36.0 + vram_rows(vram) as f32 * 15.0 + shared
+}
+
+fn logical_height(snap: &PerfSnapshot, theme: &GlassTheme) -> f32 {
+    let w = match snap.mode {
+        HudMode::Simple => SIMPLE_W,
+        HudMode::Full => FULL_W,
+    };
+    let mut pen = Pen {
+        canvas: None,
+        s: 1.0,
+        x: 0.0,
+        w: w - 2.0 * pad_x(snap.mode),
+        y: 0.0,
+        sections: smallvec::SmallVec::new(),
+    };
+    flow(&mut pen, snap, theme);
+    pen.y.ceil()
 }
 
 impl HudLayout {
@@ -884,212 +869,49 @@ impl HudLayout {
             HudMode::Simple => SIMPLE_W,
             HudMode::Full => FULL_W,
         };
-        let inner_logical_w = logical_w - 24.0;
-
-        let logical_chips = if snap.mode == HudMode::Full {
-            pack_chip_rows(build_full_chips(snap, theme), inner_logical_w, 10.0, 5.0)
-        } else {
-            smallvec::SmallVec::new()
-        };
-        let limiter_two_line = snap.mode == HudMode::Full
-            && limiter_needs_two_lines(snap.limiter.as_ref(), inner_logical_w);
-        let logical_h = estimate_logical_height(snap, theme, logical_chips.len(), limiter_two_line);
-
-        let (mut scale, mut inset) =
+        let logical_h = logical_height(snap, theme);
+        let (scale, inset) =
             compute_scale(logical_w, logical_h, out_w, out_h, dpi, client_height, panel_percent)?;
-        if snap.mode == HudMode::Simple {
-            // Same 1/16 quantization as compute_scale; never below its 0.5 floor.
-            scale = (((scale * SIMPLE_SIZE) * 16.0).floor() / 16.0).max(0.5).min(scale);
-            let shadow = (SHADOW_PAD * scale).round();
-            inset = ((CORNER_MARGIN * scale).round() - shadow).max(2.0) as u32;
-        }
-        let s = |v: f32| v * scale;
 
         let pad = (SHADOW_PAD * scale).round();
         let sw = (logical_w * scale).round();
         let sh = (logical_h * scale).round();
         let canvas_w = ((sw + 2.0 * pad).round() as u32).min(out_w);
         let canvas_h = ((sh + 2.0 * pad).round() as u32).min(out_h);
-
         let shell = Rect::new(pad, pad, sw, sh);
-        let pad_x = s(metrics::PAD);
-        let inner_x = shell.x + pad_x;
-        let inner_w = shell.w - 2.0 * pad_x;
 
-        if snap.mode == HudMode::Simple {
-            let gap = s(metrics::GAP);
-            let header = Rect::new(shell.x, shell.y, shell.w, s(32.0));
-            let hero_card = Rect::new(inner_x, header.bottom() + gap, inner_w, s(88.0));
-            let plot_rect = Rect::new(
-                hero_card.x + s(10.0),
-                hero_card.y + s(46.0),
-                hero_card.w - s(20.0),
-                s(32.0),
-            );
-            // Essentials row: GPU load, VRAM, 1% low.
-            let tiles_y = hero_card.bottom() + gap;
-            let tiles_h = s(42.0);
-            let tile_w = (inner_w - 2.0 * gap) / 3.0;
-            // Give the two decimal VRAM figures room by narrowing the GPU percentage tile.
-            let gpu_w = tile_w - s(24.0);
-            let low_tiles = [
-                Rect::new(inner_x, tiles_y, gpu_w, tiles_h),
-                Rect::new(inner_x + gpu_w + gap, tiles_y, 2.0 * tile_w - gpu_w, tiles_h),
-                Rect::new(inner_x + 2.0 * (tile_w + gap), tiles_y, tile_w, tiles_h),
-            ];
-            // Collapsed (zero height) unless a memory problem must be shown.
-            let footer_h = if simple_shows_alert(snap) { s(26.0) } else { 0.0 };
-            let simple_footer = Rect::new(inner_x, tiles_y + tiles_h + gap, inner_w, footer_h);
-
-            return Some(Self {
-                mode: HudMode::Simple,
-                scale,
-                inset,
-                canvas_w,
-                canvas_h,
-                shell,
-                header,
-                chip_rows: smallvec::SmallVec::new(),
-                hero_card,
-                plot_rect,
-                low_tiles,
-                simple_footer,
-                limiter_card: Rect::default(),
-                limiter_two_line: false,
-                gpu_tile: Rect::default(),
-                cpu_tile: Rect::default(),
-                ram_tile: Rect::default(),
-                pso_tile: Rect::default(),
-                vram_card: None,
-                vram_bar: None,
-                vram_grid_top: 0.0,
-                vram_shared_y: None,
-                fw_card: None,
-            });
-        }
-
-        // Full Diagnostic Mode geometry.
-        let header = Rect::new(shell.x, shell.y, shell.w, s(36.0));
-        let mut y = header.bottom();
-
-        let mut chip_rows = smallvec::SmallVec::new();
-        if !logical_chips.is_empty() {
-            y += s(7.0);
-            let chip_h = s(20.0);
-            let chip_gap = s(5.0);
-            for row in logical_chips {
-                let mut cx = inner_x;
-                let mut positioned = PositionedRow::new();
-                for mut spec in row {
-                    // Re-measure at exact pixel scale so text never clips.
-                    let (tw, th) = Canvas::measure_text(FontStyle::Numeric, s(10.0), &spec.label);
-                    let w = (tw + s(24.0)).min((inner_x + inner_w - cx).max(s(24.0)));
-                    spec.width = w;
-                    let r = Rect::new(cx, y, w, chip_h);
-                    positioned.push((r, spec, th));
-                    cx += w + chip_gap;
-                }
-                chip_rows.push(positioned);
-                y += chip_h + chip_gap;
-            }
-            y -= chip_gap;
-        }
-
-        y += s(8.0);
-        let hero_card = Rect::new(inner_x, y, inner_w, s(139.0));
-        let plot_rect = Rect::new(
-            hero_card.x + s(10.0),
-            hero_card.y + s(46.0),
-            hero_card.w - s(20.0),
-            s(46.0),
-        );
-        let lows_y = plot_rect.bottom() + s(6.0);
-        let lows_h = s(33.0);
-        let lows_gap = s(6.0);
-        let lows_inner_w = hero_card.w - s(20.0);
-        let low_w = (lows_inner_w - 2.0 * lows_gap) / 3.0;
-        let low_tiles = [
-            Rect::new(hero_card.x + s(10.0), lows_y, low_w, lows_h),
-            Rect::new(hero_card.x + s(10.0) + low_w + lows_gap, lows_y, low_w, lows_h),
-            Rect::new(
-                hero_card.x + s(10.0) + 2.0 * (low_w + lows_gap),
-                lows_y,
-                low_w,
-                lows_h,
-            ),
-        ];
-
-        y = hero_card.bottom() + s(7.0);
-        let limiter_h = s(if limiter_two_line { 44.0 } else { 32.0 });
-        let limiter_card = Rect::new(inner_x, y, inner_w, limiter_h);
-
-        y = limiter_card.bottom() + s(7.0);
-        let col_gap = s(8.0);
-        let half_w = (inner_w - col_gap) * 0.5;
-        let row1_h = s(54.0);
-        let gpu_tile = Rect::new(inner_x, y, half_w, row1_h);
-        let cpu_tile = Rect::new(inner_x + half_w + col_gap, y, half_w, row1_h);
-
-        y += row1_h + s(6.0);
-        let row2_h = s(46.0);
-        let ram_tile = Rect::new(inner_x, y, half_w, row2_h);
-        let pso_tile = Rect::new(inner_x + half_w + col_gap, y, half_w, row2_h);
-        y += row2_h;
-
-        let (vram_card, vram_bar, vram_grid_top, vram_shared_y) = if let Some(ref vram) = snap.vram {
-            y += s(7.0);
-            let pool_rows = vram.pools.len().div_ceil(2).clamp(1, 4);
-            let has_shared = vram.shared_used_bytes >= (512 << 20);
-            let shared_extra = if has_shared { s(21.0) } else { 0.0 };
-            let vram_h = s(63.0) + pool_rows as f32 * s(17.0) + shared_extra;
-            let card = Rect::new(inner_x, y, inner_w, vram_h);
-            let bar = Rect::new(card.x + s(11.0), card.y + s(35.0), card.w - s(22.0), s(10.0));
-            let grid_top = bar.bottom() + s(9.0);
-            let shared_y = has_shared.then(|| grid_top + pool_rows as f32 * s(17.0) + s(4.0));
-            y = card.bottom();
-            (Some(card), Some(bar), grid_top, shared_y)
-        } else {
-            (None, None, 0.0, None)
+        let px = (pad_x(snap.mode) * scale).round();
+        let mut pen = Pen {
+            canvas: None,
+            s: scale,
+            x: shell.x + px,
+            w: shell.w - 2.0 * px,
+            y: shell.y,
+            sections: smallvec::SmallVec::new(),
         };
-
-        let fw_card = if snap.framewarp.is_some() {
-            y += s(7.0);
-            let card = Rect::new(inner_x, y, inner_w, s(26.0));
-            Some(card)
-        } else {
-            None
-        };
-
+        flow(&mut pen, snap, theme);
+        let sections = pen.sections;
+        let limiter_card = sections
+            .iter()
+            .find(|(s, _)| *s == Section::Limiter)
+            .map_or_else(Rect::default, |&(_, r)| r);
+        let limiter_two_line = snap.mode == HudMode::Full && snap.limiter.as_ref().is_some_and(limiter_has_tip);
         Some(Self {
-            mode: HudMode::Full,
+            mode: snap.mode,
             scale,
             inset,
             canvas_w,
             canvas_h,
             shell,
-            header,
-            chip_rows,
-            hero_card,
-            plot_rect,
-            low_tiles,
-            simple_footer: Rect::default(),
+            sections,
             limiter_card,
             limiter_two_line,
-            gpu_tile,
-            cpu_tile,
-            ram_tile,
-            pso_tile,
-            vram_card,
-            vram_bar,
-            vram_grid_top,
-            vram_shared_y,
-            fw_card,
         })
     }
 }
 
 // ============================================================================
-// 2-Slot Static Glass Shell Backdrop Cache (Zero Re-SDF / Zero Logo Resample)
+// 2-Slot Static Shell Backdrop Cache
 // ============================================================================
 
 #[derive(Clone)]
@@ -1112,6 +934,56 @@ pub(crate) fn clear_backdrop_cache() {
         .clear();
 }
 
+/// How much of the theme's glass opacity the minimal panels keep: the game
+/// shows through a little, as in VODKA's F9, while text stays readable.
+const GLASS_OPACITY: f32 = 0.80;
+
+fn faded([r, g, b, a]: [u8; 4], factor: f32) -> [u8; 4] {
+    [r, g, b, (f32::from(a) * factor).round().clamp(0.0, 255.0) as u8]
+}
+
+/// The shared Tequila shell: soft shadow, translucent midnight glass, a faint
+/// warm glow, the signature horizon beam on top and a hairline rim.
+fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &GlassTheme) {
+    let radius = 12.0 * s;
+    canvas.drop_shadow_rounded_rect(
+        shell,
+        radius,
+        8.0 * s,
+        2.0 * s,
+        theme.shadow_rgb,
+        (theme.shadow_alpha * 0.55).min(0.40),
+    );
+    canvas.fill_rounded_rect_grad_v(
+        shell,
+        radius,
+        faded(theme.shell_top, GLASS_OPACITY),
+        faded(theme.shell_bottom, GLASS_OPACITY),
+    );
+    canvas.fill_radial_glow(
+        shell.x + 40.0 * s,
+        shell.y + 10.0 * s,
+        180.0 * s,
+        90.0 * s,
+        faded(theme.glow_tl, 0.6),
+        shell,
+        radius,
+    );
+    let beam_h = (1.6 * s).max(1.5);
+    let beam = Rect::new(shell.x + radius, shell.y, shell.w - 2.0 * radius, beam_h);
+    canvas.push_clip(beam);
+    canvas.fill_rounded_rect_stops_h(beam, beam_h * 0.5, &theme.horizon_stops);
+    canvas.pop_clip();
+    canvas.stroke_rounded_rect(shell, radius, 1.0, faded(theme.border_outer, 0.9));
+}
+
+fn draw_logo(canvas: &mut Canvas, x: f32, cy: f32, h: f32) -> Rect {
+    let w = h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
+    let rect = Rect::new(x, cy - h * 0.5, w, h);
+    canvas.draw_premul_rgba_bilinear(rect, TEQUILA_LOGO_W, TEQUILA_LOGO_H, tequila_logo_pixels());
+    rect
+}
+
 fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
     let scale_bits = layout.scale.to_bits();
     let theme_name = theme.palette.name;
@@ -1130,128 +1002,11 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
 
     let mut canvas = Canvas::new(layout.canvas_w, layout.canvas_h);
     let s = layout.scale;
-    let p = &theme.palette;
-    let shell = layout.shell;
-    let shell_r = metrics::RADIUS_SHELL * s;
-
-    // 1. Soft analytical drop shadow.
-    canvas.drop_shadow_rounded_rect(
-        shell,
-        shell_r,
-        10.0 * s,
-        3.0 * s,
-        theme.shadow_rgb,
-        (theme.shadow_alpha * 0.85).min(0.65),
-    );
-
-    // 2. Deep translucent Glassmorphism shell body + signature Tequila ambient glows.
-    canvas.fill_rounded_rect_grad_v(shell, shell_r, theme.shell_top, theme.shell_bottom);
-    canvas.fill_radial_glow(
-        shell.x + 48.0 * s,
-        shell.y + 24.0 * s,
-        210.0 * s,
-        130.0 * s,
-        theme.glow_tl,
-        shell,
-        shell_r,
-    );
-    canvas.fill_radial_glow(
-        shell.right() - 60.0 * s,
-        shell.y + 36.0 * s,
-        170.0 * s,
-        115.0 * s,
-        theme.glow_tr,
-        shell,
-        shell_r,
-    );
-    canvas.fill_radial_glow(
-        shell.right() - 70.0 * s,
-        shell.bottom() - 50.0 * s,
-        220.0 * s,
-        140.0 * s,
-        theme.glow_br,
-        shell,
-        shell_r,
-    );
-
-    // 3. Header glass tint clipped to upper shell.
-    canvas.push_clip(Rect::new(shell.x, shell.y, shell.w, layout.header.h));
-    canvas.fill_rounded_rect_grad_h(shell, shell_r, theme.header_top, theme.header_bottom);
-    canvas.pop_clip();
-
-    // 4. Signature 2.4px Tequila Chrome-Pink-Cobalt-Amber Horizon Beam along top edge.
-    let beam_h = (2.4 * s).max(2.0);
-    let beam_rect = Rect::new(shell.x + 10.0 * s, shell.y, shell.w - 20.0 * s, beam_h);
-    canvas.push_clip(beam_rect);
-    canvas.fill_rounded_rect_stops_h(beam_rect, beam_h * 0.5, &theme.horizon_stops);
-    canvas.pop_clip();
-
-    // 5. Crisp outer specular glass rim + header hairline divider.
-    canvas.stroke_glass_rect(
-        shell,
-        shell_r,
-        (1.1 * s).max(1.0),
-        theme.border_outer,
-        theme.top_sheen,
-    );
-    canvas.fill_hline(
-        shell.x + 1.0,
-        layout.header.bottom(),
-        shell.w - 2.0,
-        1.0,
-        theme.divider,
-    );
-
-    // 6. Embedded Chrome Tequila script logo + F9 pill (cached once in backdrop!).
-    let logo_h = (if layout.mode == HudMode::Simple { 20.0 } else { 22.0 }) * s;
-    let logo_w = logo_h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
-    let head_cy = layout.header.center_y() + 0.5 * s;
-    let logo_rect = Rect::new(shell.x + 11.0 * s, head_cy - logo_h * 0.5, logo_w, logo_h);
-    canvas.draw_premul_rgba_bilinear(
-        logo_rect,
-        TEQUILA_LOGO_W,
-        TEQUILA_LOGO_H,
-        tequila_logo_pixels(),
-    );
-
-    let badge_txt = if layout.mode == HudMode::Simple { "F9" } else { "F9 FULL" };
-    let badge_font = 9.0 * s;
-    let (btw, bth) = Canvas::measure_text(FontStyle::Numeric, badge_font, badge_txt);
-    let badge_w = btw + 11.0 * s;
-    let badge_h = 16.0 * s;
-    let badge_rect = Rect::new(
-        logo_rect.right() + 7.0 * s,
-        head_cy - badge_h * 0.5,
-        badge_w,
-        badge_h,
-    );
-    canvas.fill_rounded_rect(
-        badge_rect,
-        badge_h * 0.5,
-        rgba(theme.accent_primary, if theme.is_light { 24 } else { 42 }),
-    );
-    canvas.stroke_rounded_rect(
-        badge_rect,
-        badge_h * 0.5,
-        1.0,
-        rgba(theme.accent_primary, if theme.is_light { 120 } else { 132 }),
-    );
-    canvas.draw_text(
-        badge_rect.x + badge_rect.w * 0.5,
-        badge_rect.center_y() - bth * 0.5,
-        FontStyle::Numeric,
-        badge_font,
-        rgba(
-            if theme.is_light {
-                p.fg
-            } else {
-                blend(p.fg, theme.accent_primary, 0.25)
-            },
-            255,
-        ),
-        TextAlign::Center,
-        badge_txt,
-    );
+    paint_shell(&mut canvas, layout.shell, s, theme);
+    if let Some(header) = layout.section(Section::Header) {
+        let logo_h = if layout.mode == HudMode::Simple { 14.0 } else { 16.0 } * s;
+        draw_logo(&mut canvas, header.x - 1.0 * s, header.center_y(), logo_h);
+    }
 
     let mut guard = PERF_BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 2 {
@@ -1272,8 +1027,8 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
 // Main Renderer Entry Points
 // ============================================================================
 
-/// Renders the Tequila Glassmorphism F9 HUD sized cleanly for a live D3D12
-/// output `(out_w, out_h)` respecting monitor DPI, stretch, and `LARP_PANEL_SCALE`.
+/// Renders the Tequila F9 HUD sized cleanly for a live D3D12 output
+/// `(out_w, out_h)` respecting monitor DPI, stretch, and `LARP_PANEL_SCALE`.
 pub(crate) fn render_perf_hud_for_output(
     snap: &PerfSnapshot,
     out_w: u32,
@@ -1288,8 +1043,8 @@ pub(crate) fn render_perf_hud_for_output(
     Some((canvas, layout.inset))
 }
 
-/// Renders the Tequila Glassmorphism F9 HUD and returns both the premultiplied
-/// [`Canvas`] and its computed [`HudLayout`] (used by layout/visual tests).
+/// Renders the F9 HUD and returns both the premultiplied [`Canvas`] and its
+/// computed [`HudLayout`] (used by layout/visual tests).
 #[cfg(test)]
 pub(crate) fn render_perf_hud_with_layout(
     snap: &PerfSnapshot,
@@ -1307,87 +1062,65 @@ pub(crate) fn render_perf_hud_with_layout(
 
 fn paint_hud(snap: &PerfSnapshot, layout: &HudLayout, theme: &GlassTheme) -> Canvas {
     let mut canvas = backdrop_canvas(layout, theme);
-    paint_header_right(&mut canvas, snap, layout, theme);
-
-    match layout.mode {
-        HudMode::Simple => {
-            paint_hero_card(&mut canvas, snap, layout, theme, false);
-            paint_simple_tiles(&mut canvas, snap, layout, theme);
-            if layout.simple_footer.h > 0.0 {
-                paint_simple_footer(&mut canvas, snap, layout, theme);
-            }
-        }
-        HudMode::Full => {
-            paint_config_chips(&mut canvas, layout, theme);
-            paint_hero_card(&mut canvas, snap, layout, theme, true);
-            paint_low_tiles(&mut canvas, snap, layout, theme, true);
-            paint_limiter_banner(&mut canvas, snap, layout, theme);
-            paint_hardware_grid(&mut canvas, snap, layout, theme);
-            if let Some(ref vram) = snap.vram {
-                paint_vram_card(&mut canvas, vram, layout, theme);
-            }
-            if let Some(ref fw) = snap.framewarp {
-                paint_framewarp_card(&mut canvas, fw, layout, theme);
-            }
-        }
-    }
-
+    let px = (pad_x(layout.mode) * layout.scale).round();
+    let mut pen = Pen {
+        canvas: Some(&mut canvas),
+        s: layout.scale,
+        x: layout.shell.x + px,
+        w: layout.shell.w - 2.0 * px,
+        y: layout.shell.y,
+        sections: smallvec::SmallVec::new(),
+    };
+    flow(&mut pen, snap, theme);
     canvas
 }
 
-fn draw_bento_card(canvas: &mut Canvas, rect: Rect, radius: f32, theme: &GlassTheme) {
-    canvas.fill_rounded_rect_grad_v(rect, radius, theme.card_top, theme.card_bottom);
-    canvas.stroke_glass_rect(rect, radius, 1.0, theme.border_card, theme.top_sheen);
+// ============================================================================
+// Section painters
+// ============================================================================
+
+fn text_top(cy: f32, style: FontStyle, size: f32, text: &str) -> f32 {
+    cy - Canvas::measure_text(style, size, text).1 * 0.5
 }
 
-/// Slim single-colour usage meter (GPU load, VRAM): one blue fill on a
-/// recessed track, never recoloured by value.
-fn draw_metric_meter(canvas: &mut Canvas, rect: Rect, fraction: f32, theme: &GlassTheme) {
-    canvas.draw_progress_bar(rect, fraction, theme.metric, theme.metric, theme.meter_track);
-}
-
-fn paint_header_right(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
+/// Label left, value right, on one line centred on `cy`.
+#[allow(clippy::too_many_arguments)]
+fn label_value(
+    c: &mut Canvas,
+    x: f32,
+    right: f32,
+    cy: f32,
+    s: f32,
+    label: &str,
+    value: &str,
+    label_rgb: [u8; 3],
+    value_rgb: [u8; 3],
 ) {
-    let s = layout.scale;
+    let lf = 10.5 * s;
+    let vf = 11.0 * s;
+    let (vw, _) = Canvas::measure_text(FontStyle::Numeric, vf, value);
+    c.draw_text(right, text_top(cy, FontStyle::Numeric, vf, value), FontStyle::Numeric, vf, rgba(value_rgb, 250), TextAlign::Right, value);
+    let max_w = (right - x - vw - 8.0 * s).max(8.0);
+    c.draw_text_ellipsis(x, text_top(cy, FontStyle::Ui, lf, label), max_w, FontStyle::Ui, lf, rgba(label_rgb, 235), label);
+}
+
+fn paint_header(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
-    let head_cy = layout.header.center_y() + 0.5 * s;
-
-    // Reserve left space cleanly past logo + F9 badge so header text never collides.
-    let left_clear = layout.shell.x + (if layout.mode == HudMode::Simple { 104.0 } else { 134.0 }) * s;
-    let right_edge = layout.shell.right() - 12.0 * s;
-    let avail_w = (right_edge - left_clear).max(20.0);
-
-    let stamp = if layout.mode == HudMode::Simple {
+    let logo_w = (if snap.mode == HudMode::Simple { 14.0 } else { 16.0 }) * s * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
+    let left = r.x + logo_w + 10.0 * s;
+    let font = 9.5 * s;
+    let stamp = if snap.mode == HudMode::Simple {
         build_compact_config_stamp(snap)
     } else {
-        draw_text!("v{} · {}", snap.build_version, snap.console_profile)
+        draw_text!("v{}", snap.build_version)
     };
-    let font = (if layout.mode == HudMode::Simple { 10.0 } else { 10.0 }) * s;
-    let (tw, th) = Canvas::measure_text(FontStyle::Numeric, font, &stamp);
-    if tw <= avail_w {
-        canvas.draw_text(
-            right_edge,
-            head_cy - th * 0.5,
-            FontStyle::Numeric,
-            font,
-            rgba(p.fg_muted, 240),
-            TextAlign::Right,
-            &stamp,
-        );
+    let (tw, _) = Canvas::measure_text(FontStyle::Numeric, font, &stamp);
+    let y = text_top(r.center_y(), FontStyle::Numeric, font, &stamp);
+    let avail = r.right() - left;
+    if tw <= avail {
+        c.draw_text(r.right(), y, FontStyle::Numeric, font, rgba(p.fg_subtle, 235), TextAlign::Right, &stamp);
     } else {
-        canvas.draw_text_ellipsis(
-            left_clear,
-            head_cy - th * 0.5,
-            avail_w,
-            FontStyle::Numeric,
-            font,
-            rgba(p.fg_muted, 240),
-            &stamp,
-        );
+        c.draw_text_ellipsis(left, y, avail, FontStyle::Numeric, font, rgba(p.fg_subtle, 235), &stamp);
     }
 }
 
@@ -1401,7 +1134,7 @@ fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
             Some((rw, rh)) if rw > 0 && rh > 0 && (rw != ow || rh != oh) => {
                 parts.append_part(format_args!("{} \u{2192} {}", short_res(rw, rh), short_res(ow, oh)));
             }
-            _ => parts.append_part(format_args!("{} Native", short_res(ow, oh))),
+            _ => parts.append_part(format_args!("{} native", short_res(ow, oh))),
         }
     }
     if let Some(ref up) = snap.upscaler
@@ -1412,244 +1145,398 @@ fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
             _ => parts.append_part(format_args!("{up}")),
         }
     }
-    if snap.rt_active {
-        parts.append_part(format_args!("RT"));
-    }
     if let Some(mult) = snap.fg_multiplier
         && mult >= 1.2
     {
         parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
     }
     if parts.is_empty() {
-        draw_text!("v{} · {}", snap.build_version, snap.console_profile)
+        draw_text!("v{}", snap.build_version)
     } else {
         parts
     }
 }
 
-fn paint_config_chips(canvas: &mut Canvas, layout: &HudLayout, theme: &GlassTheme) {
-    let s = layout.scale;
-    let font = 10.0 * s;
-    for row in &layout.chip_rows {
-        for (rect, spec, th) in row {
-            let r = rect.h * 0.5;
-            let fill = if spec.tinted {
-                rgba(spec.dot_rgb, if theme.is_light { 26 } else { 38 })
-            } else {
-                theme.pill_bg
-            };
-            let border = if spec.tinted {
-                rgba(spec.dot_rgb, if theme.is_light { 125 } else { 118 })
-            } else {
-                theme.border_card
-            };
-            canvas.fill_rounded_rect(*rect, r, fill);
-            canvas.stroke_rounded_rect(*rect, r, 1.0, border);
-            let dot_x = rect.x + 8.5 * s;
-            canvas.fill_circle(dot_x, rect.center_y(), 2.3 * s, rgba(spec.dot_rgb, 255));
-            let fg = if spec.tinted && !theme.is_light {
-                blend(theme.palette.fg, spec.dot_rgb, 0.25)
-            } else {
-                theme.palette.fg
-            };
-            let max_w = (rect.w - 19.0 * s).max(8.0);
-            canvas.draw_text_ellipsis(
-                dot_x + 6.5 * s,
-                rect.center_y() - th * 0.5,
-                max_w,
-                FontStyle::Numeric,
-                font,
-                rgba(fg, 255),
-                &spec.label,
-            );
+fn valid(v: Option<f32>) -> Option<f32> {
+    v.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn paint_hero(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let full = snap.mode == HudMode::Full;
+    let shown = valid(snap.fg_shown_fps);
+    let real = valid(snap.fps);
+    let (big, real_line) = match shown {
+        Some(shown) => (Some(shown), real),
+        None => (real, None),
+    };
+
+    // Big FPS: the presented rate, in plain white like the rest of the text.
+    let big_font = if full { 36.0 } else { 28.0 } * s;
+    let big_txt = big.map_or_else(|| draw_text!("--"), |v| draw_text!("{v:.0}"));
+    let (bw, bh) = Canvas::measure_text(FontStyle::Numeric, big_font, &big_txt);
+    let big_y = r.center_y() - bh * 0.5;
+    let big_rgb = if big.is_some() { p.fg } else { p.fg_muted };
+    c.draw_text(r.x, big_y, FontStyle::Numeric, big_font, rgba(big_rgb, 255), TextAlign::Left, &big_txt);
+
+    // "FPS" in the Tequila accent, with the real rate under it when frame
+    // generation adds frames.
+    let unit_font = if full { 11.0 } else { 9.5 } * s;
+    let unit_x = r.x + bw + 6.0 * s;
+    let (_, uh) = Canvas::measure_text(FontStyle::UiBold, unit_font, "FPS");
+    let unit_rgb = if theme.is_light { p.accent } else { theme.accent_primary };
+    match real_line {
+        Some(real) => {
+            let real_txt = draw_text!("{real:.0} real");
+            let rf = if full { 10.5 } else { 9.0 } * s;
+            let (_, rh) = Canvas::measure_text(FontStyle::Ui, rf, &real_txt);
+            let block = uh + 2.0 * s + rh;
+            let top = r.center_y() - block * 0.5;
+            c.draw_text(unit_x, top, FontStyle::UiBold, unit_font, rgba(unit_rgb, 255), TextAlign::Left, "FPS");
+            c.draw_text(unit_x, top + uh + 2.0 * s, FontStyle::Ui, rf, rgba(p.fg_muted, 240), TextAlign::Left, &real_txt);
+        }
+        None => {
+            let y = big_y + bh - uh - (if full { 5.0 } else { 4.0 }) * s;
+            c.draw_text(unit_x, y, FontStyle::UiBold, unit_font, rgba(unit_rgb, 255), TextAlign::Left, "FPS");
+        }
+    }
+
+    // Frame time on the right.
+    let ms_font = if full { 15.0 } else { 13.0 } * s;
+    let ms_txt = valid(snap.frame_ms).map_or_else(|| draw_text!("-- ms"), |ms| draw_text!("{} ms", fmt_ms(ms)));
+    let (_, mh) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_txt);
+    let cap_font = if full { 9.5 } else { 8.5 } * s;
+    let cap = match snap.jitter_ms {
+        Some(j) if full => draw_text!("\u{00B1}{j:.1} ms jitter"),
+        _ => draw_text!("frame time"),
+    };
+    let (_, ch) = Canvas::measure_text(FontStyle::Ui, cap_font, &cap);
+    let block = mh + 2.0 * s + ch;
+    let top = r.center_y() - block * 0.5;
+    c.draw_text(r.right(), top, FontStyle::Numeric, ms_font, rgba(p.fg, 250), TextAlign::Right, &ms_txt);
+    c.draw_text(r.right(), top + mh + 2.0 * s, FontStyle::Ui, cap_font, rgba(p.fg_subtle, 235), TextAlign::Right, &cap);
+}
+
+fn paint_config_line(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let font = 10.5 * s;
+    let res = match (snap.render_size, snap.output_size) {
+        (Some((rw, rh)), Some((ow, oh))) if rw > 0 && ow > 0 && (rw != ow || rh != oh) => {
+            draw_text!("{rw}\u{00D7}{rh} \u{2192} {ow}\u{00D7}{oh}")
+        }
+        (_, Some((ow, oh))) if ow > 0 => draw_text!("{ow}\u{00D7}{oh} native"),
+        _ => DrawText::default(),
+    };
+    let mut feats = DrawText::default();
+    if let Some(ref up) = snap.upscaler
+        && !up.is_empty()
+    {
+        match &snap.upscaler_preset {
+            Some(pr) if !pr.is_empty() => feats.append_part(format_args!("{up} {pr}")),
+            _ => feats.append_part(format_args!("{up}")),
+        }
+    }
+    if snap.rt_active {
+        feats.append_part(format_args!("RT"));
+    }
+    if snap.ray_reconstruction {
+        feats.append_part(format_args!("RR"));
+    }
+    if snap.neural_rendering {
+        feats.append_part(format_args!("NR"));
+    }
+    if let Some(m) = snap.fg_multiplier
+        && m >= 1.2
+    {
+        feats.append_part(format_args!("FG {m:.0}\u{00D7}"));
+    }
+    if snap.hdr_active {
+        feats.append_part(format_args!("HDR"));
+    }
+    let y = text_top(r.center_y(), FontStyle::Numeric, font, "0");
+    let (rw, _) = Canvas::measure_text(FontStyle::Numeric, font, &res);
+    c.draw_text(r.x, y, FontStyle::Numeric, font, rgba(p.fg_muted, 240), TextAlign::Left, &res);
+    if !feats.is_empty() {
+        let left = r.x + rw + 12.0 * s;
+        let (fw, _) = Canvas::measure_text(FontStyle::Numeric, font, &feats);
+        if left + fw <= r.right() {
+            c.draw_text(r.right(), y, FontStyle::Numeric, font, rgba(p.fg, 235), TextAlign::Right, &feats);
+        } else {
+            c.draw_text_ellipsis(left, y, r.right() - left, FontStyle::Numeric, font, rgba(p.fg, 235), &feats);
         }
     }
 }
 
-fn paint_hero_card(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-    is_full: bool,
-) {
-    let s = layout.scale;
+fn paint_graph(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
-    let card = layout.hero_card;
-    draw_bento_card(canvas, card, metrics::RADIUS_CARD * s, theme);
-
-    let pad_x = 12.0 * s;
-    let top_h = 44.0 * s;
-    let top_cy = card.y + top_h * 0.5 + 1.0 * s;
-
-    // Right side: frame time (ms) + jitter or build tag.
-    let right_x = card.right() - pad_x;
-    let ms_text = snap
-        .frame_ms
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or_else(|| draw_text!("--.- ms"), |ms| draw_text!("{} ms", fmt_ms(ms)));
-    let ms_font = 15.0 * s;
-    let (ms_w, ms_h) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_text);
-    let ms_y = card.y + 9.0 * s;
-    canvas.draw_text(
-        right_x,
-        ms_y,
-        FontStyle::Numeric,
-        ms_font,
-        rgba(p.fg, 255),
-        TextAlign::Right,
-        &ms_text,
-    );
-
-    // Caption under the frame time: jitter in the full panel, a plain label
-    // in the simple one (no value-based colouring either way).
-    let (sub_txt, sub_rgb) = match snap.jitter_ms {
-        Some(jit) if is_full => (draw_text!("±{jit:.1} ms jitter"), p.fg_muted),
-        _ => (draw_text!("FRAME TIME"), p.fg_subtle),
-    };
-    let sub_font = 9.5 * s;
-    let (sub_w, _) = Canvas::measure_text(FontStyle::Numeric, sub_font, &sub_txt);
-    canvas.draw_text(
-        right_x,
-        ms_y + ms_h + 1.5 * s,
-        FontStyle::Numeric,
-        sub_font,
-        rgba(sub_rgb, 235),
-        TextAlign::Right,
-        &sub_txt,
-    );
-    let right_block_left = right_x - ms_w.max(sub_w) - 10.0 * s;
-
-    // Left side: Big bold Hero FPS + "FPS" unit + optional FG output pill.
-    let fps_font = (if is_full { 30.0 } else { 28.0 }) * s;
-    // FPS is always drawn in the single metric blue, whatever its value.
-    let (fps_txt, fps_rgb) = match snap.fps.filter(|v| v.is_finite() && *v > 0.0) {
-        Some(fps) => (fmt_fps(fps), theme.metric),
-        None => (draw_text!("---"), p.fg_muted),
-    };
-    let (fw, fh) = Canvas::measure_text(FontStyle::Numeric, fps_font, &fps_txt);
-    let fps_x = card.x + pad_x;
-    let fps_y = top_cy - fh * 0.5;
-    canvas.draw_text(
-        fps_x,
-        fps_y,
-        FontStyle::Numeric,
-        fps_font,
-        rgba(fps_rgb, 255),
-        TextAlign::Left,
-        &fps_txt,
-    );
-
-    let unit_font = 10.5 * s;
-    let (uw, uh) = Canvas::measure_text(FontStyle::UiBold, unit_font, "FPS");
-    let unit_x = fps_x + fw + 5.0 * s;
-    let unit_y = fps_y + fh - uh - 6.0 * s;
-    canvas.draw_text(
-        unit_x,
-        unit_y,
-        FontStyle::UiBold,
-        unit_font,
-        rgba(p.fg_muted, 240),
-        TextAlign::Left,
-        "FPS",
-    );
-
-    // Optional Frame Gen presented FPS pill right beside Hero FPS.
-    if let Some(fg_fps) = snap.fg_shown_fps.filter(|v| v.is_finite() && *v > 0.0) {
-        let pill_x = unit_x + uw + 8.0 * s;
-        let avail = right_block_left - pill_x;
-        let fg_label = match snap.fg_multiplier {
-            Some(m) if is_full && m >= 1.2 => draw_text!("FG {m:.1}\u{00D7} · {fg_fps:.0}"),
-            _ => draw_text!("FG {fg_fps:.0}"),
-        };
-        let fg_font = 10.5 * s;
-        let (gtw, gth) = Canvas::measure_text(FontStyle::Numeric, fg_font, &fg_label);
-        let pill_w = gtw + 16.0 * s;
-        let pill_h = 20.0 * s;
-        if pill_w <= avail {
-            let pill = Rect::new(pill_x, top_cy - pill_h * 0.5, pill_w, pill_h);
-            canvas.fill_rounded_rect(
-                pill,
-                pill_h * 0.5,
-                rgba(theme.metric, if theme.is_light { 28 } else { 36 }),
-            );
-            canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.0, rgba(theme.metric, 120));
-            canvas.draw_text(
-                pill.x + pill.w * 0.5,
-                pill.center_y() - gth * 0.5,
-                FontStyle::Numeric,
-                fg_font,
-                rgba(if theme.is_light { p.fg } else { blend(p.fg, theme.metric, 0.30) }, 255),
-                TextAlign::Center,
-                &fg_label,
-            );
-        }
-    }
-
-    // Antialiased Frame-Time Graph well.
-    let plot = layout.plot_rect;
-    let plot_r = metrics::RADIUS_INNER * s;
-    canvas.fill_rounded_rect(plot, plot_r, theme.pill_rail_bg);
-
-    // Monochrome frame-time curve: steady frames in the metric blue, hitches
-    // simply brighten towards white (no red / orange coding).
     let (top_ms, median_ms) = graph_scale_and_median(&snap.frame_times_ms);
-    let guide = rgba(p.fg_subtle, if theme.is_light { 110 } else { 70 });
+    let guide = rgba(p.fg_subtle, if theme.is_light { 90 } else { 55 });
     let guides = [(16.667, guide), (33.333, guide)];
+    // Monochrome curve: steady frames in the metric blue, hitches brighten.
     let hitch = blend(theme.metric, p.fg, 0.55);
-    canvas.draw_frametime_graph(
-        plot,
-        plot_r,
+    c.draw_frametime_graph(
+        r,
+        2.0 * s,
         &snap.frame_times_ms,
         GRAPH_SLOTS,
         top_ms,
         median_ms,
         &guides,
-        (1.6 * s).max(1.2),
+        (1.4 * s).max(1.1),
         theme.metric,
         theme.metric,
         hitch,
         p.fg,
     );
-    canvas.stroke_rounded_rect(plot, plot_r, 1.0, theme.border_card);
+    c.fill_hline(r.x, r.bottom().round(), r.w, 1.0, theme.divider);
+    let lf = 8.5 * s;
+    let label = draw_text!("{top_ms:.0} ms");
+    c.draw_text(r.right(), r.y, FontStyle::Numeric, lf, rgba(p.fg_subtle, 200), TextAlign::Right, &label);
+}
 
-    // Subtle scale reference micro-labels with frosted dark backing so they
-    // remain crisp even when the live frame-time curve crosses the left edge.
-    let g_font = 8.0 * s;
-    let pill_bg = rgba(theme.palette.bg, if theme.is_light { 190 } else { 180 });
-    let draw_plot_tag = |canvas: &mut Canvas, tx: f32, ty: f32, txt: &str, rgb: [u8; 3], a: u8| {
-        let (tw, th) = Canvas::measure_text(FontStyle::Numeric, g_font, txt);
-        let pad_x = 3.0 * s;
-        let pad_y = 1.0 * s;
-        let tag_r = Rect::new(tx - pad_x, ty - pad_y, tw + 2.0 * pad_x, th + 2.0 * pad_y);
-        canvas.fill_rounded_rect(tag_r, 3.0 * s, pill_bg);
-        canvas.draw_text(tx, ty, FontStyle::Numeric, g_font, rgba(rgb, a), TextAlign::Left, txt);
-    };
+fn fps_of(ms: Option<f32>) -> DrawText {
+    valid(ms).map_or_else(|| draw_text!("--"), |ms| draw_text!("{:.0} fps", 1000.0 / ms))
+}
 
-    let top_lbl = draw_text!("{top_ms:.0}ms");
-    let (_, top_h) = Canvas::measure_text(FontStyle::Numeric, g_font, &top_lbl);
-    let top_tag_y = plot.y + 3.0 * s;
-    draw_plot_tag(canvas, plot.x + 6.0 * s, top_tag_y, &top_lbl, p.fg_subtle, 225);
-    let mut min_free_y = top_tag_y + top_h + 2.5 * s;
+fn paint_stat(c: &mut Canvas, x: f32, y: f32, s: f32, caption: &str, value: &str, theme: &GlassTheme, full: bool) {
+    let p = &theme.palette;
+    let cf = if full { 9.5 } else { 8.5 } * s;
+    let vf = if full { 13.5 } else { 12.0 } * s;
+    let (_, ch) = Canvas::measure_text(FontStyle::Ui, cf, caption);
+    c.draw_text(x, y, FontStyle::Ui, cf, rgba(p.fg_subtle, 235), TextAlign::Left, caption);
+    c.draw_text(x, y + ch + 2.0 * s, FontStyle::Numeric, vf, rgba(p.fg, 250), TextAlign::Left, value);
+}
 
-    if 33.333 < top_ms * 0.88 {
-        let frac = (33.333 / top_ms).clamp(0.0, 1.0);
-        let y33 = (plot.bottom() - 2.0) - frac * (plot.h - 5.0);
-        let (_, lh) = Canvas::measure_text(FontStyle::Numeric, g_font, "33.3");
-        let ty = y33 - lh - 2.0 * s;
-        if ty >= min_free_y {
-            draw_plot_tag(canvas, plot.x + 6.0 * s, ty, "33.3", p.fg_subtle, 215);
-            min_free_y = ty + lh + 2.0 * s;
+fn paint_lows(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let col = r.w / 3.0;
+    let longest = valid(snap.longest_ms).map_or_else(|| draw_text!("--"), |ms| draw_text!("{} ms", fmt_ms(ms)));
+    paint_stat(c, r.x, r.y, s, "1% low", &fps_of(snap.low_1pct_ms), theme, true);
+    paint_stat(c, r.x + col, r.y, s, "0.1% low", &fps_of(snap.low_01pct_ms), theme, true);
+    paint_stat(c, r.x + 2.0 * col, r.y, s, "Longest frame", &longest, theme, true);
+}
+
+fn paint_simple_trio(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let gpu = valid(snap.gpu_busy_pct).map_or_else(|| draw_text!("--"), |v| draw_text!("{v:.0}%"));
+    let vram = snap.vram.as_ref().map_or_else(
+        || draw_text!("--"),
+        |v| draw_text!("{:.1}/{:.1} GB", gb(v.used_bytes), gb(v.budget_bytes)),
+    );
+    let gpu_w = r.w * 0.24;
+    let vram_w = r.w * 0.44;
+    paint_stat(c, r.x, r.y, s, "GPU", &gpu, theme, false);
+    paint_stat(c, r.x + gpu_w, r.y, s, "VRAM", &vram, theme, false);
+    paint_stat(c, r.x + gpu_w + vram_w, r.y, s, "1% low", &fps_of(snap.low_1pct_ms), theme, false);
+}
+
+fn severity_rgb(sev: LimiterSeverity, theme: &GlassTheme) -> [u8; 3] {
+    let p = &theme.palette;
+    match sev {
+        LimiterSeverity::Neutral => p.fg_subtle,
+        LimiterSeverity::Ok => p.ok,
+        LimiterSeverity::Info => theme.metric,
+        LimiterSeverity::Warn => p.warn,
+        LimiterSeverity::Danger => p.danger,
+    }
+}
+
+fn tag_title(tag: &str) -> DrawText {
+    // "GPU BOUND" -> "GPU bound": keep acronyms, soften the shouting.
+    const KEEP: [&str; 9] = ["GPU", "CPU", "VRAM", "RAM", "FPS", "PSO", "LIVE", "FG", "RR"];
+    let mut out = DrawText::default();
+    for (i, word) in tag.split(' ').enumerate() {
+        use std::fmt::Write;
+        if i > 0 {
+            out.write_char(' ').unwrap();
+        }
+        if KEEP.contains(&word) {
+            out.write_str(word).unwrap();
+        } else if i == 0 {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.write_char(first).unwrap();
+                out.write_str(&chars.as_str().to_lowercase()).unwrap();
+            }
+        } else {
+            out.write_str(&word.to_lowercase()).unwrap();
         }
     }
-    if 16.667 < top_ms * 0.88 {
-        let frac = (16.667 / top_ms).clamp(0.0, 1.0);
-        let y16 = (plot.bottom() - 2.0) - frac * (plot.h - 5.0);
-        let (_, lh) = Canvas::measure_text(FontStyle::Numeric, g_font, "16.7");
-        let ty = y16 - lh - 2.0 * s;
-        if ty >= min_free_y && ty + lh < plot.bottom() - 2.0 * s {
-            draw_plot_tag(canvas, plot.x + 6.0 * s, ty, "16.7", p.fg_subtle, 215);
+    out
+}
+
+fn paint_limiter(c: &mut Canvas, r: Rect, s: f32, lim: &LimiterInfo, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let sev = severity_rgb(lim.severity, theme);
+    let radius = 8.0 * s;
+    c.fill_rounded_rect(r, radius, rgba(sev, if theme.is_light { 22 } else { 26 }));
+    c.stroke_rounded_rect(r, radius, 1.0, rgba(sev, if theme.is_light { 70 } else { 60 }));
+
+    let x = r.x + 11.0 * s;
+    let mut line = r.y + 13.0 * s;
+    c.fill_circle(x + 2.5 * s, line, 3.0 * s, rgba(sev, 255));
+    let tx = x + 12.0 * s;
+    let max_w = (r.right() - 10.0 * s - tx).max(8.0);
+    let title = tag_title(lim.tag);
+    let tf = 11.0 * s;
+    let (tw, _) = Canvas::measure_text(FontStyle::UiBold, tf, &title);
+    c.draw_text(tx, text_top(line, FontStyle::UiBold, tf, &title), FontStyle::UiBold, tf, rgba(p.fg, 255), TextAlign::Left, &title);
+    let head_rgb = rgba(blend(p.fg_muted, sev, 0.25), 245);
+    if limiter_headline_inline(lim, r.w / s) {
+        let hx = tx + tw + 8.0 * s;
+        let hf = 10.5 * s;
+        c.draw_text_ellipsis(hx, text_top(line, FontStyle::Ui, hf, &lim.headline), (r.right() - 10.0 * s - hx).max(8.0), FontStyle::Ui, hf, head_rgb, &lim.headline);
+    } else {
+        line += 15.0 * s;
+        let hf = 10.0 * s;
+        c.draw_text_ellipsis(tx, text_top(line, FontStyle::Ui, hf, &lim.headline), max_w, FontStyle::Ui, hf, head_rgb, &lim.headline);
+    }
+    for tip in tip_lines(lim) {
+        line += 15.0 * s;
+        let f = 10.0 * s;
+        c.draw_text_ellipsis(tx, text_top(line, FontStyle::Ui, f, tip), max_w, FontStyle::Ui, f, rgba(p.fg_muted, 235), tip);
+    }
+}
+
+fn paint_simple_alert(c: &mut Canvas, r: Rect, s: f32, lim: &LimiterInfo, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let sev = severity_rgb(lim.severity, theme);
+    c.fill_rounded_rect(r, 7.0 * s, rgba(sev, if theme.is_light { 22 } else { 28 }));
+    let cy = r.center_y();
+    c.fill_circle(r.x + 10.0 * s, cy, 2.8 * s, rgba(sev, 255));
+    let f = 10.0 * s;
+    let text = draw_text!("{} \u{00B7} {}", tag_title(lim.tag), lim.headline);
+    c.draw_text_ellipsis(
+        r.x + 19.0 * s,
+        text_top(cy, FontStyle::UiSemi, f, &text),
+        r.w - 27.0 * s,
+        FontStyle::UiSemi,
+        f,
+        rgba(p.fg, 250),
+        &text,
+    );
+}
+
+fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let pct = |v: Option<f32>| match v.filter(|v| v.is_finite()) {
+        Some(v) => (Some((v / 100.0).clamp(0.0, 1.0)), draw_text!("{v:.0}%")),
+        None => (None, draw_text!("--")),
+    };
+    let ram = match (snap.ram_used_gb, snap.ram_free_gb) {
+        (Some(used), free) if used.is_finite() && used > 0.0 => {
+            let frac = free.filter(|f| f.is_finite() && *f >= 0.0).map(|f| (used / (used + f)).clamp(0.0, 1.0));
+            (frac, draw_text!("{used:.1} GB"))
         }
+        _ => (None, draw_text!("--")),
+    };
+    let rows: [(&str, (Option<f32>, DrawText)); 4] = [
+        ("GPU", pct(snap.gpu_busy_pct)),
+        ("CPU", pct(snap.cpu_game_pct)),
+        ("Busiest thread", pct(snap.cpu_busiest_pct)),
+        ("RAM", ram),
+    ];
+    let row_h = 15.0 * s;
+    let step = 20.0 * s;
+    let label_w = 98.0 * s;
+    let value_w = 56.0 * s;
+    let lf = 10.5 * s;
+    let vf = 11.0 * s;
+    for (i, (label, (frac, value))) in rows.iter().enumerate() {
+        let cy = r.y + i as f32 * step + row_h * 0.5;
+        c.draw_text(r.x, text_top(cy, FontStyle::Ui, lf, label), FontStyle::Ui, lf, rgba(p.fg_muted, 235), TextAlign::Left, label);
+        let bar_h = (4.0 * s).max(3.0);
+        let bar = Rect::new(r.x + label_w, cy - bar_h * 0.5, r.w - label_w - value_w, bar_h);
+        c.draw_progress_bar(bar, frac.unwrap_or(0.0), theme.metric, theme.metric, theme.meter_track);
+        c.draw_text(r.right(), text_top(cy, FontStyle::Numeric, vf, value), FontStyle::Numeric, vf, rgba(p.fg, 250), TextAlign::Right, value);
+    }
+}
+
+/// One calm shade per VRAM pool (largest brightest), so the bar reads as a
+/// single quiet meter; untracked memory that grew too big turns amber.
+fn pool_shade(rank: usize, theme: &GlassTheme) -> [u8; 3] {
+    let base = if theme.is_light { theme.palette.accent } else { theme.metric };
+    let toward = if theme.is_light { [0xff, 0xff, 0xff] } else { theme.palette.bg };
+    blend(base, toward, (rank as f32 * 0.14).min(0.72))
+}
+
+fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let over = vram.budget_bytes > 0 && vram.used_bytes > vram.budget_bytes;
+    let cy = r.y + 7.5 * s;
+    let value = draw_text!("{:.1} of {:.1} GB", gb(vram.used_bytes), gb(vram.budget_bytes));
+    label_value(c, r.x, r.right(), cy, s, "VRAM", &value, p.fg_muted, if over { p.danger } else { p.fg });
+
+    // Legend colours by rank; anything the legend folds into "Other" uses its shade.
+    let elevated = vram.no_pool_elevated();
+    let shade_of = |entry: &VramPoolEntry, rank: usize| {
+        if entry.is_no_pool && elevated { p.warn } else { pool_shade(rank, theme) }
+    };
+    let other_rank = vram.pools.iter().position(|e| e.name == "Other").unwrap_or(vram.pools.len());
+    let segments: smallvec::SmallVec<[(f32, [u8; 3]); 32]> = vram
+        .bar_segments
+        .iter()
+        .map(|&(frac, color)| {
+            let shade = vram
+                .pools
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.color == color)
+                .map_or_else(|| pool_shade(other_rank, theme), |(i, e)| shade_of(e, i));
+            (frac, shade)
+        })
+        .collect();
+    let bar = Rect::new(r.x, r.y + 21.0 * s, r.w, (6.0 * s).max(4.0));
+    c.draw_segmented_bar(
+        bar,
+        &segments,
+        theme.meter_track,
+        [0, 0, 0, 0],
+        vram.target_mark_frac.map(|f| (f, rgba(p.fg, 170))),
+        vram.budget_mark_frac.map(|f| (f, rgba(p.danger, 235))),
+    );
+
+    let top = bar.bottom() + 9.0 * s;
+    let gap = 16.0 * s;
+    let col_w = (r.w - gap) * 0.5;
+    let f = 10.0 * s;
+    for (i, entry) in vram.pools.iter().take(8).enumerate() {
+        let row = i / 2;
+        let x = r.x + (i % 2) as f32 * (col_w + gap);
+        let cy = top + row as f32 * 15.0 * s + 7.0 * s;
+        let shade = shade_of(entry, i);
+        let sq = 6.0 * s;
+        c.fill_rounded_rect(Rect::new(x, cy - sq * 0.5, sq, sq), 1.5 * s, rgba(shade, 255));
+        let warn = entry.is_no_pool && elevated;
+        let name = if entry.is_no_pool { "Untracked" } else { entry.name };
+        let value = draw_text!("{:.1}", gb(entry.bytes));
+        c.draw_text(x + col_w, text_top(cy, FontStyle::Numeric, f, &value), FontStyle::Numeric, f, rgba(if warn { p.warn } else { p.fg }, 245), TextAlign::Right, &value);
+        c.draw_text(x + sq + 6.0 * s, text_top(cy, FontStyle::Ui, f, name), FontStyle::Ui, f, rgba(if warn { p.warn } else { p.fg_muted }, 235), TextAlign::Left, name);
+    }
+    if vram_has_shared(vram) {
+        let cy = top + vram_rows(vram) as f32 * 15.0 * s + 8.0 * s;
+        let value = draw_text!("{:.1} GB", gb(vram.shared_used_bytes));
+        label_value(c, r.x, r.right(), cy, s, "Spilled to system RAM", &value, p.fg_muted, p.warn);
+    }
+}
+
+fn paint_footer(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
+    let p = &theme.palette;
+    let cy = r.y + 7.5 * s;
+    let (value, rgb) = if snap.pipelines_making > 0 || snap.pipelines_queued > 0 {
+        (
+            draw_text!("{} making \u{00B7} {} queued", fmt_count(snap.pipelines_making), fmt_count(snap.pipelines_queued)),
+            p.warn,
+        )
+    } else {
+        (draw_text!("{} ready", fmt_count(snap.pipelines_total)), p.fg)
+    };
+    label_value(c, r.x, r.right(), cy, s, "Pipelines", &value, p.fg_muted, rgb);
+    if let Some(fw) = snap.framewarp.as_ref() {
+        let cy = cy + 20.0 * s;
+        let value = match fw.detail.as_ref() {
+            Some(d) => draw_text!("{} \u{00B7} {d}", fw.status_label),
+            None => draw_text!("{}", fw.status_label),
+        };
+        label_value(c, r.x, r.right(), cy, s, "Frame Warp", &value, p.fg_muted, if fw.ok { p.fg } else { p.warn });
     }
 }
 
@@ -1689,928 +1576,13 @@ fn graph_scale_and_median(samples: &[f32]) -> (f32, f32) {
     (top, median)
 }
 
-fn paint_low_tiles(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-    is_full: bool,
-) {
-    let s = layout.scale;
-    let p = &theme.palette;
-    let items: [(&str, Option<f32>, bool); 3] = [
-        ("1% LOW", snap.low_1pct_ms, false),
-        ("0.1% LOW", snap.low_01pct_ms, false),
-        ("MAX FRAME", snap.longest_ms, true),
-    ];
-
-    for (idx, (label, ms_opt, ms_primary)) in items.into_iter().enumerate() {
-        let rect = layout.low_tiles[idx];
-        let r = metrics::RADIUS_TILE * s;
-        if is_full {
-            canvas.fill_rounded_rect(rect, r, theme.pill_rail_bg);
-            canvas.stroke_rounded_rect(rect, r, 1.0, theme.border_card);
-        } else {
-            draw_bento_card(canvas, rect, r, theme);
-        }
-
-        let pad_x = 8.0 * s;
-        let eye_font = 8.0 * s;
-        let primary_font = 11.0 * s;
-        let sec_font = 9.0 * s;
-        canvas.draw_text(
-            rect.x + pad_x,
-            rect.y + 4.5 * s,
-            FontStyle::UiBold,
-            eye_font,
-            rgba(p.fg_subtle, 240),
-            TextAlign::Left,
-            label,
-        );
-
-        let (primary_txt, sec_txt, val_rgb) = match ms_opt.filter(|v| v.is_finite() && *v > 0.0) {
-            Some(ms) => {
-                let fps = 1000.0 / ms.max(0.001);
-                let rgb = p.fg;
-                if ms_primary {
-                    (draw_text!("{} ms", fmt_ms(ms)), draw_text!("{fps:.0} fps"), rgb)
-                } else {
-                    (draw_text!("{fps:.0} fps"), draw_text!("{} ms", fmt_ms(ms)), rgb)
-                }
-            }
-            None => (draw_text!("---"), DrawText::default(), p.fg_subtle),
-        };
-        let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, primary_font, &primary_txt);
-        let base_y = rect.bottom() - ph - 4.5 * s;
-        let avail_w = (rect.w - 2.0 * pad_x).max(10.0);
-        if !sec_txt.is_empty() {
-            let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, sec_font, &sec_txt);
-            if pw + sw + 5.0 * s <= avail_w {
-                canvas.draw_text(
-                    rect.x + pad_x,
-                    base_y,
-                    FontStyle::Numeric,
-                    primary_font,
-                    rgba(val_rgb, 255),
-                    TextAlign::Left,
-                    &primary_txt,
-                );
-                canvas.draw_text(
-                    rect.right() - pad_x,
-                    base_y + (ph - sh) * 0.5 + 0.5 * s,
-                    FontStyle::Numeric,
-                    sec_font,
-                    rgba(p.fg_muted, 230),
-                    TextAlign::Right,
-                    &sec_txt,
-                );
-            } else {
-                canvas.draw_text_ellipsis(
-                    rect.x + pad_x,
-                    base_y,
-                    avail_w,
-                    FontStyle::Numeric,
-                    primary_font,
-                    rgba(val_rgb, 255),
-                    &primary_txt,
-                );
-            }
-        } else {
-            canvas.draw_text_ellipsis(
-                rect.x + pad_x,
-                base_y,
-                avail_w,
-                FontStyle::Numeric,
-                primary_font,
-                rgba(val_rgb, 255),
-                &primary_txt,
-            );
-        }
-    }
-}
-
-/// The simple panel's essentials row: GPU load, VRAM use (both with a slim
-/// blue meter) and the 1% low.
-fn paint_simple_tiles(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-) {
-    let s = layout.scale;
-    let p = &theme.palette;
-    let r = metrics::RADIUS_TILE * s;
-    let pad_x = 9.0 * s;
-    let eye_font = 8.5 * s;
-    let val_font = 12.5 * s;
-    let sub_font = 9.5 * s;
-    let meter_h = (metrics::METER_H * s * 0.8).max(3.0);
-
-    let gpu = snap.gpu_busy_pct.filter(|v| v.is_finite());
-    let vram = snap.vram.as_ref();
-    let low = snap.low_1pct_ms.filter(|v| v.is_finite() && *v > 0.0);
-
-    let tiles: [(&str, DrawText, Option<DrawText>, Option<f32>); 3] = [
-        (
-            "GPU",
-            gpu.map_or_else(|| draw_text!("---"), |g| draw_text!("{g:.0}%")),
-            None,
-            Some(gpu.map_or(0.0, |g| (g / 100.0).clamp(0.0, 1.0))),
-        ),
-        (
-            "VRAM",
-            vram.map_or_else(
-                || draw_text!("---"),
-                |v| fmt_vram_usage(v.used_bytes, v.budget_bytes),
-            ),
-            None,
-            Some(vram.map_or(0.0, |v| {
-                if v.budget_bytes > 0 {
-                    (v.used_bytes as f64 / v.budget_bytes as f64).clamp(0.0, 1.0) as f32
-                } else {
-                    0.0
-                }
-            })),
-        ),
-        (
-            "1% LOW",
-            low.map_or_else(|| draw_text!("---"), |ms| draw_text!("{:.0} fps", 1000.0 / ms.max(0.001))),
-            low.map(|ms| draw_text!("{} ms", fmt_ms(ms))),
-            None,
-        ),
-    ];
-
-    for (idx, (label, value, sub, meter)) in tiles.into_iter().enumerate() {
-        let rect = layout.low_tiles[idx];
-        draw_bento_card(canvas, rect, r, theme);
-        let avail_w = (rect.w - 2.0 * pad_x).max(10.0);
-
-        canvas.draw_text(
-            rect.x + pad_x,
-            rect.y + 6.0 * s,
-            FontStyle::UiBold,
-            eye_font,
-            rgba(p.fg_subtle, 240),
-            TextAlign::Left,
-            label,
-        );
-
-        let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, val_font, &value);
-        let value_cy = rect.y + 23.5 * s;
-        let value_rgb = if &*value == "---" { p.fg_subtle } else { p.fg };
-        canvas.draw_text_ellipsis(
-            rect.x + pad_x,
-            value_cy - vh * 0.5,
-            avail_w,
-            FontStyle::Numeric,
-            val_font,
-            rgba(value_rgb, 255),
-            &value,
-        );
-
-        if let Some(sub) = sub {
-            let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &sub);
-            if vw + sw + 6.0 * s <= avail_w {
-                canvas.draw_text(
-                    rect.right() - pad_x,
-                    value_cy - sh * 0.5 + 0.5 * s,
-                    FontStyle::Numeric,
-                    sub_font,
-                    rgba(p.fg_muted, 230),
-                    TextAlign::Right,
-                    &sub,
-                );
-            }
-        }
-
-        if let Some(frac) = meter {
-            let meter_rect = Rect::new(
-                rect.x + pad_x,
-                rect.bottom() - 7.0 * s - meter_h,
-                avail_w,
-                meter_h,
-            );
-            draw_metric_meter(canvas, meter_rect, frac, theme);
-        }
-    }
-}
-
-/// The simple panel's alert line, shown only for a memory problem.
-fn paint_simple_footer(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-) {
-    let Some(lim) = snap.limiter.as_ref() else {
-        return;
-    };
-    let s = layout.scale;
-    let p = &theme.palette;
-    let foot = layout.simple_footer;
-    let r = metrics::RADIUS_TILE * s;
-    let rgb = severity_rgb(lim.severity, theme);
-
-    canvas.fill_rounded_rect(foot, r, rgba(rgb, if theme.is_light { 24 } else { 34 }));
-    canvas.stroke_rounded_rect(foot, r, 1.0, rgba(rgb, 140));
-
-    // Tag pill on the left, headline beside it.
-    let pill_font = 9.0 * s;
-    let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, pill_font, &lim.compact_pill);
-    let pill_h = 18.0 * s;
-    let pill = Rect::new(foot.x + 4.0 * s, foot.center_y() - pill_h * 0.5, pw + 16.0 * s, pill_h);
-    canvas.fill_rounded_rect(pill, pill_h * 0.5, rgba(rgb, if theme.is_light { 30 } else { 48 }));
-    canvas.fill_circle(pill.x + 7.0 * s, pill.center_y(), 2.2 * s, rgba(rgb, 255));
-    canvas.draw_text(
-        pill.x + 12.0 * s,
-        pill.center_y() - ph * 0.5,
-        FontStyle::Numeric,
-        pill_font,
-        rgba(if theme.is_light { p.fg } else { blend(p.fg, rgb, 0.25) }, 255),
-        TextAlign::Left,
-        &lim.compact_pill,
-    );
-
-    let text = lim.tip.as_deref().unwrap_or(lim.headline.as_str());
-    let font = 10.0 * s;
-    let (_, th) = Canvas::measure_text(FontStyle::Ui, font, text);
-    let left_x = pill.right() + 8.0 * s;
-    canvas.draw_text_ellipsis(
-        left_x,
-        foot.center_y() - th * 0.5,
-        (foot.right() - 8.0 * s - left_x).max(16.0),
-        FontStyle::Ui,
-        font,
-        rgba(p.fg, 240),
-        text,
-    );
-}
-
-fn severity_rgb(sev: LimiterSeverity, theme: &GlassTheme) -> [u8; 3] {
-    let p = &theme.palette;
-    match sev {
-        LimiterSeverity::Neutral => p.fg_muted,
-        LimiterSeverity::Ok => p.ok,
-        LimiterSeverity::Info => theme.accent_primary,
-        LimiterSeverity::Warn => p.warn,
-        LimiterSeverity::Danger => p.danger,
-    }
-}
-
-fn paint_limiter_banner(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-) {
-    let s = layout.scale;
-    let p = &theme.palette;
-    let card = layout.limiter_card;
-    let r = metrics::RADIUS_TILE * s;
-
-    let (tag, headline, tip, sev) = match &snap.limiter {
-        Some(l) => (
-            l.tag,
-            l.headline.as_str(),
-            l.tip.as_deref(),
-            l.severity,
-        ),
-        None => ("ADVISOR", "Measuring frame pacing...", None, LimiterSeverity::Neutral),
-    };
-    let rgb = severity_rgb(sev, theme);
-
-    canvas.fill_rounded_rect(
-        card,
-        r,
-        rgba(rgb, if theme.is_light { 22 } else { 28 }),
-    );
-    canvas.stroke_rounded_rect(card, r, 1.0, rgba(rgb, if theme.is_light { 120 } else { 108 }));
-
-    // Left vertical severity accent bar.
-    canvas.fill_rounded_rect(
-        Rect::new(card.x + 1.5 * s, card.y + 6.0 * s, 3.0 * s, card.h - 12.0 * s),
-        1.5 * s,
-        rgba(rgb, 245),
-    );
-
-    let row1_cy = if layout.limiter_two_line {
-        card.y + 13.5 * s
-    } else {
-        card.center_y()
-    };
-
-    // Severity tag chip.
-    let tag_font = 9.0 * s;
-    let (tw, th) = Canvas::measure_text(FontStyle::Numeric, tag_font, tag);
-    let badge_w = tw + 13.0 * s;
-    let badge_h = 17.5 * s;
-    let badge = Rect::new(card.x + 10.0 * s, row1_cy - badge_h * 0.5, badge_w, badge_h);
-    canvas.fill_rounded_rect(
-        badge,
-        badge_h * 0.5,
-        rgba(rgb, if theme.is_light { 34 } else { 52 }),
-    );
-    canvas.stroke_rounded_rect(badge, badge_h * 0.5, 1.0, rgba(rgb, 150));
-    canvas.draw_text(
-        badge.x + badge.w * 0.5,
-        badge.center_y() - th * 0.5,
-        FontStyle::Numeric,
-        tag_font,
-        rgba(if theme.is_light { p.fg } else { blend(p.fg, rgb, 0.25) }, 255),
-        TextAlign::Center,
-        tag,
-    );
-
-    // Headline text beside tag chip.
-    let head_font = 11.0 * s;
-    let (_, hh) = Canvas::measure_text(FontStyle::UiSemi, head_font, headline);
-    let head_x = badge.right() + 8.0 * s;
-    let right_limit = card.right() - 10.0 * s;
-
-    if layout.limiter_two_line {
-        canvas.draw_text_ellipsis(
-            head_x,
-            row1_cy - hh * 0.5,
-            (right_limit - head_x).max(20.0),
-            FontStyle::UiSemi,
-            head_font,
-            rgba(p.fg, 255),
-            headline,
-        );
-        if let Some(tip) = tip {
-            let tip_font = 10.0 * s;
-            let (_, tip_h) = Canvas::measure_text(FontStyle::Ui, tip_font, tip);
-            let row2_cy = card.bottom() - 10.5 * s;
-            canvas.draw_text_ellipsis(
-                card.x + 11.0 * s,
-                row2_cy - tip_h * 0.5,
-                (right_limit - (card.x + 11.0 * s)).max(20.0),
-                FontStyle::Ui,
-                tip_font,
-                rgba(p.fg_muted, 240),
-                tip,
-            );
-        }
-    } else if let Some(tip) = tip {
-        let tip_font = 10.0 * s;
-        let (tip_w, tip_h) = Canvas::measure_text(FontStyle::Ui, tip_font, tip);
-        let head_max = (right_limit - tip_w - 10.0 * s - head_x).max(40.0);
-        canvas.draw_text_ellipsis(
-            head_x,
-            row1_cy - hh * 0.5,
-            head_max,
-            FontStyle::UiSemi,
-            head_font,
-            rgba(p.fg, 255),
-            headline,
-        );
-        canvas.draw_text(
-            right_limit,
-            row1_cy - tip_h * 0.5,
-            FontStyle::Ui,
-            tip_font,
-            rgba(p.fg_muted, 235),
-            TextAlign::Right,
-            tip,
-        );
-    } else {
-        canvas.draw_text_ellipsis(
-            head_x,
-            row1_cy - hh * 0.5,
-            (right_limit - head_x).max(20.0),
-            FontStyle::UiSemi,
-            head_font,
-            rgba(p.fg, 255),
-            headline,
-        );
-    }
-}
-
-fn paint_hardware_grid(
-    canvas: &mut Canvas,
-    snap: &PerfSnapshot,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-) {
-    let s = layout.scale;
-    let p = &theme.palette;
-    let r = metrics::RADIUS_TILE * s;
-    let pad_x = 10.0 * s;
-    let eye_font = 9.0 * s;
-    let (_, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "GPU");
-
-    // ---- Tile 1: GPU ----
-    let gpu = layout.gpu_tile;
-    draw_bento_card(canvas, gpu, r, theme);
-    let gpu_top_cy = gpu.y + 13.5 * s;
-    canvas.draw_text(
-        gpu.x + pad_x,
-        gpu_top_cy - eh * 0.5,
-        FontStyle::UiBold,
-        eye_font,
-        rgba(p.fg_subtle, 245),
-        TextAlign::Left,
-        "GPU",
-    );
-    let (gpu_pct_txt, gpu_frac, gpu_rgb) = match snap.gpu_busy_pct.filter(|v| v.is_finite()) {
-        Some(pct) => (draw_text!("{pct:.0}%"), (pct / 100.0).clamp(0.0, 1.0), p.fg),
-        None => (draw_text!("---"), 0.0, p.fg_subtle),
-    };
-    let (_, gvh) = Canvas::measure_text(FontStyle::Numeric, 14.0 * s, &gpu_pct_txt);
-    canvas.draw_text(
-        gpu.right() - pad_x,
-        gpu_top_cy - gvh * 0.5,
-        FontStyle::Numeric,
-        14.0 * s,
-        rgba(gpu_rgb, 255),
-        TextAlign::Right,
-        &gpu_pct_txt,
-    );
-    draw_metric_meter(
-        canvas,
-        Rect::new(gpu.x + pad_x, gpu.y + 25.5 * s, gpu.w - 2.0 * pad_x, 4.5 * s),
-        gpu_frac,
-        theme,
-    );
-    let gpu_sub_left = if snap.gpu_clock_mhz.is_some() || snap.gpu_temp_c.is_some() {
-        let mut parts = DrawText::default();
-        if let Some(clk) = snap.gpu_clock_mhz {
-            parts.append_part(format_args!("{clk}MHz"));
-        }
-        if let Some(w) = snap.gpu_power_w {
-            parts.append_part(format_args!("{w}W"));
-        }
-        if let Some(t) = snap.gpu_temp_c {
-            parts.append_part(format_args!("{t}°C"));
-        }
-        parts
-    } else {
-        draw_text!("Bus Copy")
-    };
-    let bus_txt = snap
-        .gpu_copied_mb
-        .filter(|v| v.is_finite())
-        .map_or_else(|| draw_text!("---"), |mb| draw_text!("{mb:.0} MB/fr"));
-    let sub_font = 9.5 * s;
-    let (bw, bh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &bus_txt);
-    let (_, slh) = Canvas::measure_text(FontStyle::Ui, sub_font, &gpu_sub_left);
-    let gpu_sub_cy = gpu.bottom() - 12.0 * s;
-    canvas.draw_text_ellipsis(
-        gpu.x + pad_x,
-        gpu_sub_cy - slh * 0.5,
-        (gpu.w - 2.0 * pad_x - bw - 6.0 * s).max(20.0),
-        FontStyle::Ui,
-        sub_font,
-        rgba(p.fg_muted, 230),
-        &gpu_sub_left,
-    );
-    canvas.draw_text(
-        gpu.right() - pad_x,
-        gpu_sub_cy - bh * 0.5,
-        FontStyle::Numeric,
-        sub_font,
-        rgba(p.fg, 245),
-        TextAlign::Right,
-        &bus_txt,
-    );
-
-    // ---- Tile 2: CPU ----
-    let cpu = layout.cpu_tile;
-    draw_bento_card(canvas, cpu, r, theme);
-    let cpu_top_cy = cpu.y + 13.5 * s;
-    canvas.draw_text(
-        cpu.x + pad_x,
-        cpu_top_cy - eh * 0.5,
-        FontStyle::UiBold,
-        eye_font,
-        rgba(p.fg_subtle, 245),
-        TextAlign::Left,
-        "CPU",
-    );
-    let (cpu_top_txt, cpu_top_rgb) = match (
-        snap.cpu_game_pct.filter(|v| v.is_finite()),
-        snap.cpu_pc_pct.filter(|v| v.is_finite()),
-    ) {
-        (Some(own), Some(pc)) => {
-            let rgb = if pc >= 90.0 { p.warn } else { p.fg };
-            (draw_text!("{own:.0}% · PC {pc:.0}%"), rgb)
-        }
-        (Some(own), None) => (draw_text!("{own:.0}%"), p.fg),
-        _ => (draw_text!("---"), p.fg_subtle),
-    };
-    let (_, cvh) = Canvas::measure_text(FontStyle::Numeric, 11.5 * s, &cpu_top_txt);
-    canvas.draw_text(
-        cpu.right() - pad_x,
-        cpu_top_cy - cvh * 0.5,
-        FontStyle::Numeric,
-        11.5 * s,
-        rgba(cpu_top_rgb, 255),
-        TextAlign::Right,
-        &cpu_top_txt,
-    );
-    let (busiest_txt, busiest_frac, busiest_rgb) = match snap.cpu_busiest_pct.filter(|v| v.is_finite()) {
-        Some(b) => (
-            draw_text!("{b:.0}%"),
-            (b / 100.0).clamp(0.0, 1.0),
-            if b >= 90.0 { p.warn } else { p.fg },
-        ),
-        None => (draw_text!("---"), 0.0, p.fg_subtle),
-    };
-    draw_metric_meter(
-        canvas,
-        Rect::new(cpu.x + pad_x, cpu.y + 25.5 * s, cpu.w - 2.0 * pad_x, 4.5 * s),
-        busiest_frac,
-        theme,
-    );
-    let (_, cslh) = Canvas::measure_text(FontStyle::Ui, sub_font, "Busiest Thread");
-    let (_, bth) = Canvas::measure_text(FontStyle::Numeric, 10.5 * s, &busiest_txt);
-    let cpu_sub_cy = cpu.bottom() - 12.0 * s;
-    canvas.draw_text(
-        cpu.x + pad_x,
-        cpu_sub_cy - cslh * 0.5,
-        FontStyle::Ui,
-        sub_font,
-        rgba(p.fg_muted, 230),
-        TextAlign::Left,
-        "Busiest Thread",
-    );
-    canvas.draw_text(
-        cpu.right() - pad_x,
-        cpu_sub_cy - bth * 0.5,
-        FontStyle::Numeric,
-        10.5 * s,
-        rgba(busiest_rgb, 255),
-        TextAlign::Right,
-        &busiest_txt,
-    );
-
-    // ---- Tile 3: RAM ----
-    let ram = layout.ram_tile;
-    draw_bento_card(canvas, ram, r, theme);
-    let ram_top_cy = ram.y + 13.5 * s;
-    canvas.draw_text(
-        ram.x + pad_x,
-        ram_top_cy - eh * 0.5,
-        FontStyle::UiBold,
-        eye_font,
-        rgba(p.fg_subtle, 245),
-        TextAlign::Left,
-        "RAM",
-    );
-    let ram_used_txt = snap
-        .ram_used_gb
-        .filter(|v| v.is_finite())
-        .map_or_else(|| draw_text!("---"), |g| draw_text!("{g:.1} GB"));
-    let (_, rvh) = Canvas::measure_text(FontStyle::Numeric, 13.0 * s, &ram_used_txt);
-    canvas.draw_text(
-        ram.right() - pad_x,
-        ram_top_cy - rvh * 0.5,
-        FontStyle::Numeric,
-        13.0 * s,
-        rgba(p.fg, 255),
-        TextAlign::Right,
-        &ram_used_txt,
-    );
-    let (free_txt, free_rgb) = match snap.ram_free_gb.filter(|v| v.is_finite()) {
-        Some(f) => {
-            let rgb = if f < 2.0 {
-                p.danger
-            } else if f < 4.0 {
-                p.warn
-            } else {
-                p.fg_muted
-            };
-            (draw_text!("{f:.1} GB"), rgb)
-        }
-        None => (draw_text!("---"), p.fg_subtle),
-    };
-    let (_, rslh) = Canvas::measure_text(FontStyle::Ui, sub_font, "System Free");
-    let (_, rfh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &free_txt);
-    let ram_sub_cy = ram.bottom() - 12.0 * s;
-    canvas.draw_text(
-        ram.x + pad_x,
-        ram_sub_cy - rslh * 0.5,
-        FontStyle::Ui,
-        sub_font,
-        rgba(p.fg_muted, 230),
-        TextAlign::Left,
-        "System Free",
-    );
-    canvas.draw_text(
-        ram.right() - pad_x,
-        ram_sub_cy - rfh * 0.5,
-        FontStyle::Numeric,
-        sub_font,
-        rgba(free_rgb, 245),
-        TextAlign::Right,
-        &free_txt,
-    );
-
-    // ---- Tile 4: Pipelines ----
-    let pso = layout.pso_tile;
-    draw_bento_card(canvas, pso, r, theme);
-    let pso_top_cy = pso.y + 13.5 * s;
-    canvas.draw_text(
-        pso.x + pad_x,
-        pso_top_cy - eh * 0.5,
-        FontStyle::UiBold,
-        eye_font,
-        rgba(p.fg_subtle, 245),
-        TextAlign::Left,
-        "PIPELINES",
-    );
-    let pso_count = fmt_count(snap.pipelines_total);
-    let (_, pvh) = Canvas::measure_text(FontStyle::Numeric, 13.0 * s, &pso_count);
-    canvas.draw_text(
-        pso.right() - pad_x,
-        pso_top_cy - pvh * 0.5,
-        FontStyle::Numeric,
-        13.0 * s,
-        rgba(p.fg, 255),
-        TextAlign::Right,
-        &pso_count,
-    );
-    let compiling = snap.pipelines_making > 0 || snap.pipelines_queued > 0;
-    let (pso_dot, pso_status, pso_rgb) = if compiling {
-        (
-            p.warn,
-            draw_text!("{} making · {} queued", snap.pipelines_making, snap.pipelines_queued),
-            p.warn,
-        )
-    } else {
-        (p.ok, draw_text!("Ready · 0 queued"), p.fg_muted)
-    };
-    let pso_style = if compiling { FontStyle::Numeric } else { FontStyle::Ui };
-    let (_, psh) = Canvas::measure_text(pso_style, sub_font, &pso_status);
-    let pso_sub_cy = pso.bottom() - 12.0 * s;
-    canvas.fill_circle(
-        pso.x + pad_x + 3.0 * s,
-        pso_sub_cy,
-        2.5 * s,
-        rgba(pso_dot, 255),
-    );
-    canvas.draw_text_ellipsis(
-        pso.x + pad_x + 9.5 * s,
-        pso_sub_cy - psh * 0.5,
-        (pso.w - 2.0 * pad_x - 10.0 * s).max(20.0),
-        pso_style,
-        sub_font,
-        rgba(pso_rgb, 245),
-        &pso_status,
-    );
-}
-
-fn paint_vram_card(
-    canvas: &mut Canvas,
-    vram: &VramInfo,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-) {
-    let Some(card) = layout.vram_card else {
-        return;
-    };
-    let Some(bar) = layout.vram_bar else {
-        return;
-    };
-    let s = layout.scale;
-    let p = &theme.palette;
-    draw_bento_card(canvas, card, metrics::RADIUS_CARD * s, theme);
-
-    let pad_x = 11.0 * s;
-    let head_cy = card.y + 18.0 * s;
-
-    // Header left: "VRAM" + optional "Target X.X G" micro-pill on shared center line.
-    let eye_font = 9.5 * s;
-    let (ew, eh) = Canvas::measure_text(FontStyle::UiBold, eye_font, "VRAM");
-    canvas.draw_text(
-        card.x + pad_x,
-        head_cy - eh * 0.5,
-        FontStyle::UiBold,
-        eye_font,
-        rgba(p.fg_subtle, 245),
-        TextAlign::Left,
-        "VRAM",
-    );
-
-    if let Some(target) = vram.target_bytes
-        && target > 0
-    {
-        let t_txt = draw_text!("Target {:.1}G", gb(target));
-        let t_font = 9.0 * s;
-        let (tw, th) = Canvas::measure_text(FontStyle::Numeric, t_font, &t_txt);
-        let pill_w = tw + 11.0 * s;
-        let pill_h = 16.0 * s;
-        let pill = Rect::new(
-            card.x + pad_x + ew + 7.0 * s,
-            head_cy - pill_h * 0.5,
-            pill_w,
-            pill_h,
-        );
-        canvas.fill_rounded_rect(pill, pill_h * 0.5, theme.pill_rail_bg);
-        canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.0, theme.border_card);
-        canvas.draw_text(
-            pill.x + pill.w * 0.5,
-            pill.center_y() - th * 0.5,
-            FontStyle::Numeric,
-            t_font,
-            rgba(p.fg_muted, 240),
-            TextAlign::Center,
-            &t_txt,
-        );
-    }
-
-    // Header right: Used / Budget GB.
-    let vram_rgb = p.fg;
-    let usage_txt = fmt_vram_usage(vram.used_bytes, vram.budget_bytes);
-    let (_, uh) = Canvas::measure_text(FontStyle::Numeric, 12.5 * s, &usage_txt);
-    canvas.draw_text(
-        card.right() - pad_x,
-        head_cy - uh * 0.5,
-        FontStyle::Numeric,
-        12.5 * s,
-        rgba(vram_rgb, 255),
-        TextAlign::Right,
-        &usage_txt,
-    );
-
-    // Single-colour VRAM bar (total of the pool segments, in the metric blue)
-    // with neutral Target & DXGI Budget tick markers.
-    let used_frac: f32 = vram.bar_segments.iter().map(|&(f, _)| f.max(0.0)).sum();
-    let fill = [(used_frac.clamp(0.0, 1.0), theme.metric)];
-    let target_mark = vram.target_mark_frac.map(|f| (f, rgba(p.fg_muted, 220)));
-    let budget_mark = vram.budget_mark_frac.map(|f| (f, rgba(p.fg, 245)));
-    canvas.draw_segmented_bar(
-        bar,
-        &fill,
-        theme.meter_track,
-        theme.border_card,
-        target_mark,
-        budget_mark,
-    );
-
-    // 2-column compact pool legend grid (max 8 entries = 4 rows × 2 cols).
-    let col_gap = 14.0 * s;
-    let col_w = (card.w - 2.0 * pad_x - col_gap) * 0.5;
-    let row_h = 17.0 * s;
-    let name_font = 9.8 * s;
-    let val_font = 9.8 * s;
-    let elevated_np = vram.no_pool_elevated();
-
-    for (idx, entry) in vram.pools.iter().take(8).enumerate() {
-        let col = idx % 2;
-        let row = idx / 2;
-        let x0 = card.x + pad_x + col as f32 * (col_w + col_gap);
-        let y0 = layout.vram_grid_top + row as f32 * row_h;
-        let cy = y0 + row_h * 0.5;
-
-        let warn_np = entry.is_no_pool && elevated_np;
-        canvas.fill_circle(x0 + 3.2 * s, cy, 2.6 * s, rgba(theme.metric, 235));
-
-        let size_txt = fmt_size_bytes(entry.bytes);
-        let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, val_font, &size_txt);
-        canvas.draw_text(
-            x0 + col_w,
-            cy - sh * 0.5,
-            FontStyle::Numeric,
-            val_font,
-            rgba(p.fg, 250),
-            TextAlign::Right,
-            &size_txt,
-        );
-
-        let label = if warn_np { "NoPool !" } else { entry.name };
-        let label_rgb = if warn_np {
-            p.fg
-        } else if entry.is_no_pool {
-            p.fg_muted
-        } else {
-            p.text()
-        };
-        let (_, lh) = Canvas::measure_text(FontStyle::UiSemi, name_font, label);
-        let name_x = x0 + 9.5 * s;
-        let max_name_w = (col_w - 9.5 * s - sw - 6.0 * s).max(16.0);
-        canvas.draw_text_ellipsis(
-            name_x,
-            cy - lh * 0.5,
-            max_name_w,
-            if warn_np { FontStyle::UiBold } else { FontStyle::UiSemi },
-            name_font,
-            rgba(label_rgb, 245),
-            label,
-        );
-    }
-
-    // Optional Shared GPU Memory spillover line.
-    if let Some(sy) = layout.vram_shared_y {
-        let div_y = sy - 3.0 * s;
-        canvas.fill_hline(card.x + pad_x, div_y, card.w - 2.0 * pad_x, 1.0, theme.divider);
-        let shared_rgb = p.fg_muted;
-        let sh_font = 9.5 * s;
-        let sh_txt = fmt_vram_usage(vram.shared_used_bytes, vram.shared_budget_bytes);
-        let (_, slh) = Canvas::measure_text(FontStyle::UiSemi, sh_font, "Shared GPU Memory");
-        let (_, svh) = Canvas::measure_text(FontStyle::Numeric, sh_font, &sh_txt);
-        let sh_cy = div_y + (card.bottom() - div_y) * 0.5;
-        canvas.draw_text(
-            card.x + pad_x,
-            sh_cy - slh * 0.5,
-            FontStyle::UiSemi,
-            sh_font,
-            rgba(shared_rgb, 245),
-            TextAlign::Left,
-            "Shared GPU Memory",
-        );
-        canvas.draw_text(
-            card.right() - pad_x,
-            sh_cy - svh * 0.5,
-            FontStyle::Numeric,
-            sh_font,
-            rgba(p.fg, 255),
-            TextAlign::Right,
-            &sh_txt,
-        );
-    }
-}
-
-fn paint_framewarp_card(
-    canvas: &mut Canvas,
-    fw: &FrameWarpInfo,
-    layout: &HudLayout,
-    theme: &GlassTheme,
-) {
-    let Some(card) = layout.fw_card else {
-        return;
-    };
-    let s = layout.scale;
-    let p = &theme.palette;
-    draw_bento_card(canvas, card, metrics::RADIUS_TILE * s, theme);
-
-    let pad_x = 10.0 * s;
-    let dot_rgb = if fw.active {
-        p.ok
-    } else if fw.ok {
-        theme.accent_cool
-    } else {
-        p.warn
-    };
-    canvas.fill_circle(card.x + pad_x + 3.0 * s, card.center_y(), 2.6 * s, rgba(dot_rgb, 255));
-
-    let font = 9.5 * s;
-    let left_txt = draw_text!("FRAME WARP · {}", fw.status_label);
-    let (_, lh) = Canvas::measure_text(FontStyle::UiSemi, font, &left_txt);
-    let right_limit = if let Some(ref detail) = fw.detail {
-        let (dw, dh) = Canvas::measure_text(FontStyle::Numeric, font, detail);
-        canvas.draw_text(
-            card.right() - pad_x,
-            card.center_y() - dh * 0.5,
-            FontStyle::Numeric,
-            font,
-            rgba(p.fg, 245),
-            TextAlign::Right,
-            detail,
-        );
-        card.right() - pad_x - dw - 8.0 * s
-    } else {
-        card.right() - pad_x
-    };
-
-    let lx = card.x + pad_x + 9.5 * s;
-    canvas.draw_text_ellipsis(
-        lx,
-        card.center_y() - lh * 0.5,
-        (right_limit - lx).max(20.0),
-        FontStyle::UiSemi,
-        font,
-        rgba(if fw.active { p.fg } else { p.fg_muted }, 245),
-        &left_txt,
-    );
-}
-
-// ============================================================================
-// Formatting Helpers
-// ============================================================================
-
 fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
+#[cfg(test)]
 fn fmt_vram_usage(used: u64, budget: u64) -> DrawText {
     draw_text!("{:.1} / {:.1} GB", gb(used), gb(budget))
-}
-
-fn fmt_size_bytes(bytes: u64) -> DrawText {
-    if bytes >= (1 << 30) {
-        draw_text!("{:.1} GB", gb(bytes))
-    } else {
-        draw_text!("{} MB", bytes >> 20)
-    }
-}
-
-fn fmt_fps(fps: f32) -> DrawText {
-    if fps >= 99.95 {
-        draw_text!("{fps:.0}")
-    } else {
-        draw_text!("{fps:.1}")
-    }
 }
 
 fn fmt_ms(ms: f32) -> DrawText {
@@ -2708,7 +1680,8 @@ pub(crate) fn clear_pipeline_backdrop_cache() {
     *PIPELINE_BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Renders the Tequila Glassmorphism pipeline compilation progress card for `Place::Top`.
+/// Renders the minimal Tequila pipeline progress card for `Place::Top`:
+/// logo, title and percentage, one slim horizon-gradient bar, and the count.
 pub(crate) fn render_pipeline_progress_for_output(
     panel: &super::Panel,
     out_w: u32,
@@ -2719,8 +1692,9 @@ pub(crate) fn render_pipeline_progress_for_output(
 ) -> Option<(Canvas, u32)> {
     let prog = parse_pipeline_progress(panel)?;
     let has_pressure = prog.pressure.is_some();
-    const PIPE_W: f32 = 436.0;
-    let logical_h = if has_pressure { 98.0 } else { 74.0 };
+    const PIPE_W: f32 = 300.0;
+    // pad(11) + title(16) + gap(8) + bar(4) + gap(8) + count(13) [+ gap(5) + pressure(13)] + pad(11)
+    let logical_h = if has_pressure { 89.0 } else { 71.0 };
     let (scale, inset) = compute_scale(PIPE_W, logical_h, out_w, out_h, dpi, client_height, 100)?;
     let s = |v: f32| v * scale;
 
@@ -2734,11 +1708,15 @@ pub(crate) fn render_pipeline_progress_for_output(
     }
 
     let shell = Rect::new(pad, pad, sw, sh);
-    let shell_r = 14.0 * scale;
     let scale_bits = scale.to_bits();
     let theme_name = theme.palette.name;
+    let x = shell.x + s(14.0);
+    let w = shell.w - s(28.0);
+    let title_cy = shell.y + s(11.0 + 8.0);
+    let title = "Compiling shaders";
+    let title_font = s(11.5);
 
-    // 1. Reuse or paint the static glass shell + Horizon Beam + Chrome Tequila logo + badge.
+    // 1. Reuse or paint the static shell, logo and title.
     let mut canvas = {
         let guard = PIPELINE_BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         guard
@@ -2754,94 +1732,19 @@ pub(crate) fn render_pipeline_progress_for_output(
     }
     .unwrap_or_else(|| {
         let mut c = Canvas::new(canvas_w, canvas_h);
-        let p = &theme.palette;
-
-        c.drop_shadow_rounded_rect(
-            shell,
-            shell_r,
-            10.0 * scale,
-            3.0 * scale,
-            theme.shadow_rgb,
-            (theme.shadow_alpha * 0.85).min(0.65),
-        );
-        c.fill_rounded_rect_grad_v(shell, shell_r, theme.shell_top, theme.shell_bottom);
-        c.fill_radial_glow(
-            shell.x + 56.0 * scale,
-            shell.y + 20.0 * scale,
-            190.0 * scale,
-            95.0 * scale,
-            theme.glow_tl,
-            shell,
-            shell_r,
-        );
-        c.fill_radial_glow(
-            shell.right() - 56.0 * scale,
-            shell.y + 24.0 * scale,
-            180.0 * scale,
-            95.0 * scale,
-            theme.glow_tr,
-            shell,
-            shell_r,
-        );
-
-        // Signature Tequila Chrome-Pink-Cobalt-Amber Horizon Beam along top edge.
-        let beam_h = (2.4 * scale).max(2.0);
-        let beam_rect = Rect::new(shell.x + 12.0 * scale, shell.y, shell.w - 24.0 * scale, beam_h);
-        c.push_clip(beam_rect);
-        c.fill_rounded_rect_stops_h(beam_rect, beam_h * 0.5, &theme.horizon_stops);
-        c.pop_clip();
-
-        // Crisp outer specular glass rim.
-        c.stroke_glass_rect(
-            shell,
-            shell_r,
-            (1.1 * scale).max(1.0),
-            theme.border_outer,
-            theme.top_sheen,
-        );
-
-        // Compact Chrome Tequila script logo + PIPELINES pill.
-        let header_cy = shell.y + s(24.0);
-        let logo_h = s(20.0);
-        let logo_w = logo_h * (TEQUILA_LOGO_W as f32 / TEQUILA_LOGO_H as f32);
-        let logo_rect = Rect::new(shell.x + s(13.0), header_cy - logo_h * 0.5, logo_w, logo_h);
-        c.draw_premul_rgba_bilinear(
-            logo_rect,
-            TEQUILA_LOGO_W,
-            TEQUILA_LOGO_H,
-            tequila_logo_pixels(),
-        );
-
-        let tag_txt = "PIPELINES";
-        let tag_font = s(9.0);
-        let (ttw, tth) = Canvas::measure_text(FontStyle::Numeric, tag_font, tag_txt);
-        let tag_w = ttw + s(12.0);
-        let tag_h = s(16.0);
-        let tag_rect = Rect::new(logo_rect.right() + s(8.0), header_cy - tag_h * 0.5, tag_w, tag_h);
-        c.fill_rounded_rect(
-            tag_rect,
-            tag_h * 0.5,
-            rgba(theme.accent_primary, if theme.is_light { 24 } else { 42 }),
-        );
-        c.stroke_rounded_rect(
-            tag_rect,
-            tag_h * 0.5,
-            1.0,
-            rgba(theme.accent_primary, if theme.is_light { 120 } else { 132 }),
-        );
+        paint_shell(&mut c, shell, scale, theme);
+        let logo = draw_logo(&mut c, x - s(1.0), title_cy, s(15.0));
+        let tx = logo.right() + s(9.0);
+        c.fill_hline(tx - s(5.0), title_cy - s(5.0), 1.0, s(10.0), theme.divider);
         c.draw_text(
-            tag_rect.x + tag_rect.w * 0.5,
-            tag_rect.center_y() - tth * 0.5,
-            FontStyle::Numeric,
-            tag_font,
-            rgba(
-                if theme.is_light { p.fg } else { blend(p.fg, theme.accent_primary, 0.25) },
-                255,
-            ),
-            TextAlign::Center,
-            tag_txt,
+            tx,
+            text_top(title_cy, FontStyle::UiSemi, title_font, title),
+            FontStyle::UiSemi,
+            title_font,
+            rgba(theme.palette.fg, 250),
+            TextAlign::Left,
+            title,
         );
-
         *PIPELINE_BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(PipelineBackdropEntry {
             canvas_w,
             canvas_h,
@@ -2853,99 +1756,56 @@ pub(crate) fn render_pipeline_progress_for_output(
         c
     });
 
-    // 2. Dynamic header readout: tabular `made / total` + right-aligned percentage pill.
+    // 2. Percentage on the right of the title.
     let p = &theme.palette;
-    let header_cy = shell.y + s(24.0);
-    let pct = (prog.fraction * 100.0).round().clamp(0.0, 100.0) as u32;
-    let pct_txt = format!("{pct}%");
-    let pct_font = s(10.5);
-    let (ptw, pth) = Canvas::measure_text(FontStyle::Numeric, pct_font, &pct_txt);
-    let pct_w = ptw + s(14.0);
-    let pct_h = s(19.0);
-    let pct_rect = Rect::new(shell.right() - s(13.0) - pct_w, header_cy - pct_h * 0.5, pct_w, pct_h);
-    let pct_color = if has_pressure { p.warn } else { p.ok };
-    canvas.fill_rounded_rect(
-        pct_rect,
-        pct_h * 0.5,
-        rgba(pct_color, if theme.is_light { 28 } else { 42 }),
-    );
-    canvas.stroke_rounded_rect(
-        pct_rect,
-        pct_h * 0.5,
-        1.0,
-        rgba(pct_color, if theme.is_light { 130 } else { 145 }),
-    );
+    let pct = (prog.fraction * 100.0).floor().clamp(0.0, 100.0) as u32;
+    let pct_txt = draw_text!("{pct}%");
+    let pct_font = s(12.5);
     canvas.draw_text(
-        pct_rect.x + pct_rect.w * 0.5,
-        pct_rect.center_y() - pth * 0.5,
+        x + w,
+        text_top(title_cy, FontStyle::Numeric, pct_font, &pct_txt),
         FontStyle::Numeric,
         pct_font,
-        rgba(if theme.is_light { p.fg } else { blend(p.fg, pct_color, 0.35) }, 255),
-        TextAlign::Center,
+        rgba(p.fg, 255),
+        TextAlign::Right,
         &pct_txt,
     );
 
-    let count_txt = format!("{} / {}", fmt_count(prog.made), fmt_count(prog.total));
-    let count_font = s(11.5);
-    let (_, cth) = Canvas::measure_text(FontStyle::Numeric, count_font, &count_txt);
-    canvas.draw_text(
-        pct_rect.x - s(9.0),
-        header_cy - cth * 0.5,
-        FontStyle::Numeric,
-        count_font,
-        rgba(p.fg, 245),
-        TextAlign::Right,
-        &count_txt,
-    );
-
-    // 3. Sleek rounded Horizon-gradient progress bar.
-    let bar_x = shell.x + s(13.0);
-    let bar_w = shell.w - s(26.0);
-    let bar_y = shell.y + s(46.0);
-    let bar_h = s(10.0).max(5.0);
-    let bar_rect = Rect::new(bar_x, bar_y, bar_w, bar_h);
+    // 3. Slim bar: the Tequila horizon gradient over a quiet track.
+    let bar_h = s(4.0).max(3.0);
+    let bar = Rect::new(x, shell.y + s(11.0 + 16.0 + 8.0), w, bar_h);
     let bar_r = bar_h * 0.5;
-    canvas.fill_rounded_rect(
-        bar_rect,
-        bar_r,
-        rgba(if theme.is_light { p.border } else { p.bg }, if theme.is_light { 90 } else { 185 }),
-    );
-    canvas.stroke_rounded_rect(bar_rect, bar_r, 1.0, theme.border_outer);
-
-    let fill_w = (bar_w * prog.fraction).round();
-    if fill_w >= 2.0 {
-        let clip_rect = Rect::new(bar_x, bar_y, fill_w.min(bar_w), bar_h);
-        canvas.push_clip(clip_rect);
-        canvas.fill_rounded_rect_stops_h(bar_rect, bar_r, &theme.horizon_stops);
-        // Subtle specular sheen across the upper half of the filled bar.
-        let sheen = Rect::new(bar_x, bar_y, fill_w.min(bar_w), (bar_h * 0.45).max(1.0));
-        canvas.fill_rounded_rect(sheen, bar_r, rgba([255, 255, 255], 44));
+    canvas.fill_rounded_rect(bar, bar_r, theme.meter_track);
+    let fill_w = (w * prog.fraction).round();
+    if fill_w >= 1.0 {
+        canvas.push_clip(Rect::new(bar.x, bar.y - 1.0, fill_w.min(w), bar.h + 2.0));
+        canvas.fill_rounded_rect_stops_h(bar, bar_r, &theme.horizon_stops);
         canvas.pop_clip();
     }
 
-    // 4. Optional amber warning pill when memory pressure throttles compile workers.
+    // 4. Count, then the memory note when workers are throttled.
+    let count_cy = bar.bottom() + s(8.0 + 6.5);
+    let count_txt = draw_text!("{} of {} pipelines ready", fmt_count(prog.made), fmt_count(prog.total));
+    let cf = s(10.0);
+    canvas.draw_text(
+        x,
+        text_top(count_cy, FontStyle::Ui, cf, &count_txt),
+        FontStyle::Ui,
+        cf,
+        rgba(p.fg_muted, 240),
+        TextAlign::Left,
+        &count_txt,
+    );
     if let Some(ref msg) = prog.pressure {
-        let warn_rect = Rect::new(bar_x, bar_rect.bottom() + s(8.0), bar_w, s(22.0));
-        canvas.fill_rounded_rect(
-            warn_rect,
-            s(6.0),
-            rgba(p.warn, if theme.is_light { 26 } else { 36 }),
-        );
-        canvas.stroke_rounded_rect(
-            warn_rect,
-            s(6.0),
-            1.0,
-            rgba(p.warn, if theme.is_light { 120 } else { 130 }),
-        );
-        let wf = s(10.0);
-        let (_, wh) = Canvas::measure_text(FontStyle::UiSemi, wf, msg);
-        canvas.draw_text(
-            warn_rect.x + s(9.0),
-            warn_rect.center_y() - wh * 0.5,
-            FontStyle::UiSemi,
-            wf,
-            rgba(if theme.is_light { p.fg } else { blend(p.fg, p.warn, 0.35) }, 255),
-            TextAlign::Left,
+        let cy = count_cy + s(6.5 + 5.0 + 6.5);
+        canvas.fill_circle(x + s(2.5), cy, s(2.6), rgba(p.warn, 255));
+        canvas.draw_text_ellipsis(
+            x + s(10.0),
+            text_top(cy, FontStyle::Ui, cf, msg),
+            w - s(10.0),
+            FontStyle::Ui,
+            cf,
+            rgba(blend(p.fg, p.warn, 0.45), 250),
             msg,
         );
     }
@@ -2954,7 +1814,147 @@ pub(crate) fn render_pipeline_progress_for_output(
 }
 
 // ============================================================================
-// Unit Tests & Side-by-Side Visual Preview Generator
+// Advisor alert & limiter bar (Place::Alert) in the same minimal look
+// ============================================================================
+
+/// Turns an all-caps alert title into sentence case, keeping acronyms.
+fn sentence_case(title: &str) -> String {
+    const KEEP: [&str; 12] = ["VRAM", "GPU", "CPU", "RAM", "GB", "MB", "DLSS", "RR", "NR", "FG", "F10", "PSO"];
+    let mut out = String::with_capacity(title.len());
+    for (i, word) in title.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let shouty = bare.len() > 1 && bare.chars().all(|c| c.is_ascii_uppercase());
+        if !shouty || KEEP.contains(&bare) {
+            out.push_str(word);
+        } else if i == 0 {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.push(first);
+                out.push_str(&chars.as_str().to_ascii_lowercase());
+            }
+        } else {
+            out.push_str(&word.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+fn row_text(row: &super::Row) -> String {
+    let mut text = String::new();
+    for span in &row.spans {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(span.text.trim());
+    }
+    text
+}
+
+fn row_rgb(row: &super::Row) -> Option<[u8; 3]> {
+    row.spans.iter().find_map(|s| match s.tone {
+        super::Tone::Rgb(rgb) => Some(rgb),
+        _ => None,
+    })
+}
+
+/// Renders an advisor panel (a three-line alert or the one-line limiter bar)
+/// as a small Tequila card: a status dot, a short title and the fix.
+pub(crate) fn render_alert_for_output(
+    panel: &super::Panel,
+    out_w: u32,
+    out_h: u32,
+    dpi: u32,
+    client_height: u32,
+    theme: &GlassTheme,
+) -> Option<(Canvas, u32)> {
+    let p = &theme.palette;
+    let first = panel.rows.first()?;
+    let (title, detail, hint, accent) = if panel.rows.len() >= 2 {
+        // "WHAT (figures) - effect" / "Fix: ..." / "F11 to dismiss | ..."
+        let what = row_text(first);
+        let title = sentence_case(what.split(" - ").next().unwrap_or(&what).trim());
+        let fix = row_text(&panel.rows[1]);
+        let fix = fix.strip_prefix("Fix: ").or_else(|| fix.strip_prefix("Tip: ")).unwrap_or(&fix);
+        let fix = fix.replace(" -> ", " \u{203A} ");
+        let hint = panel
+            .rows
+            .get(2)
+            .map(row_text)
+            .and_then(|h| h.split('|').next().map(|h| h.trim().to_owned()))
+            .filter(|h| !h.is_empty());
+        (title, Some(fix), hint, row_rgb(first).unwrap_or(p.warn))
+    } else {
+        // "Limiter:" + summary.
+        let summary = first.spans.get(1).map_or_else(|| row_text(first), |s| s.text.trim().to_owned());
+        let accent = row_rgb(first).unwrap_or(theme.metric);
+        (summary.replace(" -> ", " \u{203A} "), None, None, accent)
+    };
+
+    let tf = 11.0;
+    let df = 10.0;
+    let hf = 9.0;
+    let (title_w, _) = Canvas::measure_text(FontStyle::UiSemi, tf, &title);
+    let detail_w = detail.as_deref().map_or(0.0, |d| Canvas::measure_text(FontStyle::Ui, df, d).0);
+    let hint_w = hint.as_deref().map_or(0.0, |h| Canvas::measure_text(FontStyle::Ui, hf, h).0 + 16.0);
+    let text_x = 14.0 + 12.0;
+    let logical_w = (text_x + title_w.max(detail_w) + hint_w + 14.0).clamp(160.0, 560.0).ceil();
+    let logical_h = if detail.is_some() { 46.0 } else { 28.0 };
+    let (scale, inset) = compute_scale(logical_w, logical_h, out_w, out_h, dpi, client_height, 100)?;
+    let s = |v: f32| v * scale;
+
+    let pad = (SHADOW_PAD * scale).round();
+    let shell = Rect::new(pad, pad, (logical_w * scale).round(), (logical_h * scale).round());
+    let canvas_w = ((shell.w + 2.0 * pad) as u32).min(out_w);
+    let canvas_h = ((shell.h + 2.0 * pad) as u32).min(out_h);
+    let mut c = Canvas::new(canvas_w, canvas_h);
+    paint_shell(&mut c, shell, scale, theme);
+
+    let x = shell.x + s(14.0);
+    let tx = shell.x + s(text_x);
+    let right = shell.right() - s(14.0);
+    let line1 = shell.y + if detail.is_some() { s(17.0) } else { shell.h * 0.5 };
+    c.fill_circle(x + s(3.0), line1, s(3.2), rgba(accent, 255));
+    let hint_room = if detail.is_none() { s(hint_w) } else { 0.0 };
+    c.draw_text_ellipsis(
+        tx,
+        text_top(line1, FontStyle::UiSemi, s(tf), &title),
+        right - tx - hint_room,
+        FontStyle::UiSemi,
+        s(tf),
+        rgba(p.fg, 255),
+        &title,
+    );
+    if let Some(detail) = detail.as_deref() {
+        let line2 = shell.y + s(32.0);
+        c.draw_text_ellipsis(
+            tx,
+            text_top(line2, FontStyle::Ui, s(df), detail),
+            right - tx - s(hint_w),
+            FontStyle::Ui,
+            s(df),
+            rgba(p.fg_muted, 240),
+            detail,
+        );
+        if let Some(hint) = hint.as_deref() {
+            c.draw_text(
+                right,
+                text_top(line2, FontStyle::Ui, s(hf), hint),
+                FontStyle::Ui,
+                s(hf),
+                rgba(p.fg_subtle, 220),
+                TextAlign::Right,
+                hint,
+            );
+        }
+    }
+    Some((c, inset))
+}
+
+// ============================================================================
+// Unit Tests & Visual Preview Generator
 // ============================================================================
 
 #[cfg(test)]
@@ -2986,6 +1986,18 @@ mod tests {
         let mut samples = [f32::NAN; GRAPH_SLOTS + 1];
         samples[..6].copy_from_slice(&[200.0, 49.0, 2.0, -1.0, 8.0, 5.0]);
         assert_eq!(graph_scale_and_median(&samples), (75.0, 8.0));
+    }
+
+    #[test]
+    fn alert_titles_drop_the_shouting_but_keep_acronyms() {
+        assert_eq!(sentence_case("VRAM NEARLY FULL (6.2 / 6.7 GB)"), "VRAM nearly full (6.2 / 6.7 GB)");
+        assert_eq!(
+            sentence_case("LOW VIRTUAL MEMORY (1.4 GB RAM + page file left)"),
+            "Low virtual memory (1.4 GB RAM + page file left)"
+        );
+        assert_eq!(sentence_case("GPU SHARED MEMORY NEARLY FULL"), "GPU shared memory nearly full");
+        assert_eq!(&*tag_title("GPU BOUND"), "GPU bound");
+        assert_eq!(&*tag_title("LOW MEMORY"), "Low memory");
     }
 
     fn synthetic_frametimes(n: usize) -> Vec<f32> {
@@ -3051,7 +2063,7 @@ mod tests {
             hdr_active: true,
             reflex_label: Some("Reflex".to_owned()),
             console_profile: "XSX",
-            build_version: "0.3.0",
+            build_version: "0.5.0",
             limiter: Some(LimiterInfo::from_diagnosis(&Diagnosis::GpuBound {
                 busy: 96.0,
                 fix: GpuFix::Resolution,
@@ -3106,38 +2118,20 @@ mod tests {
                         canvas.height,
                         layout.inset
                     );
-                    // Non-empty painted glass with transparent shadow corner.
+                    // Transparent shadow corner, translucent but readable glass.
                     assert_eq!(canvas.pixels[0][3], 0, "outer corner must stay transparent");
                     let mid = canvas.pixels[((canvas.height / 2) * canvas.width + canvas.width / 2) as usize];
-                    assert!(mid[3] > 170, "glass body must maintain rich readability");
-
-                    // Vertical non-overlap invariants.
-                    assert!(layout.header.bottom() < layout.hero_card.y);
-                    assert!(layout.plot_rect.bottom() <= layout.hero_card.bottom());
-                    for pair in layout.low_tiles.windows(2) {
-                        assert!(pair[0].right() <= pair[1].x);
+                    assert!(mid[3] > 140, "glass body must stay readable: {}", mid[3]);
+                    // Sections flow top to bottom inside the shell without overlap.
+                    for pair in layout.sections.windows(2) {
+                        assert!(pair[0].1.bottom() <= pair[1].1.y + 0.01, "{:?} overlaps {:?}", pair[0], pair[1]);
                     }
-                    if mode == HudMode::Simple {
-                        let (width, _) = Canvas::measure_text(
-                            FontStyle::Numeric,
-                            12.5 * layout.scale,
-                            "12.4 / 15.3 GB",
-                        );
-                        assert!(width <= layout.low_tiles[1].w - 18.0 * layout.scale);
-                        assert!(layout.hero_card.bottom() < layout.low_tiles[0].y);
-                        assert!(layout.low_tiles[0].bottom() < layout.simple_footer.y);
-                        assert!(layout.simple_footer.bottom() <= layout.shell.bottom());
-                    } else {
-                        assert!(layout.hero_card.bottom() < layout.limiter_card.y);
-                        assert!(layout.limiter_card.bottom() < layout.gpu_tile.y);
-                        assert!(layout.gpu_tile.right() < layout.cpu_tile.x);
-                        assert!(layout.gpu_tile.bottom() < layout.ram_tile.y);
-                        assert!(layout.ram_tile.right() < layout.pso_tile.x);
-                        let vram = layout.vram_card.expect("vram card present");
-                        assert!(layout.ram_tile.bottom() < vram.y);
-                        let fw = layout.fw_card.expect("framewarp card present");
-                        assert!(vram.bottom() < fw.y);
-                        assert!(fw.bottom() <= layout.shell.bottom());
+                    let last = layout.sections.last().unwrap().1;
+                    assert!(last.bottom() <= layout.shell.bottom() + 1.0, "{mode:?} content spills");
+                    assert!(layout.section(Section::Header).unwrap().y > layout.shell.y);
+                    if mode == HudMode::Full {
+                        assert!(layout.section(Section::Vram).is_some());
+                        assert!(layout.limiter_card.h > 0.0);
                     }
                 }
             }
@@ -3237,8 +2231,8 @@ mod tests {
         .unwrap();
         let simple_mb = (simple_4k.pixels.len() * 4) as f64 / (1024.0 * 1024.0);
         let full_mb = (full_4k.pixels.len() * 4) as f64 / (1024.0 * 1024.0);
-        assert!(simple_mb < 1.2, "Simple 4K buffer too large: {simple_mb:.2} MB");
-        assert!(full_mb < 3.0, "Full 4K buffer too large: {full_mb:.2} MB");
+        assert!(simple_mb < 0.8, "Simple 4K buffer too large: {simple_mb:.2} MB");
+        assert!(full_mb < 2.4, "Full 4K buffer too large: {full_mb:.2} MB");
     }
 
     #[test]
@@ -3251,10 +2245,8 @@ mod tests {
                     render_perf_hud_with_layout(&snap, w, h, dpi, h, 100, &theme).unwrap();
                 let corner_right = layout.inset + canvas.width;
                 let corner_bottom = layout.inset + canvas.height;
-                // F9 stays compact in the top-left corner (< 35% of screen width at 100% scale),
-                // leaving ample horizontal room beside it for Place::Alert banners.
                 assert!(
-                    corner_right < (w * 35) / 100,
+                    corner_right < (w * 30) / 100,
                     "{mode:?} {w}x{h}: corner_right={corner_right} too wide for alerts"
                 );
                 assert!(
@@ -3265,6 +2257,28 @@ mod tests {
         }
         // Closing F9 (`Size::Off`) leaves zero work on `perf::panel_open()`.
         assert_eq!(crate::overlay::perf::Size::of(0), crate::overlay::perf::Size::Off);
+    }
+
+    fn alert_panel_for(cause: crate::overlay::advisor::Cause) -> crate::overlay::Panel {
+        crate::overlay::advisor::alert_panel(cause)
+    }
+
+    #[test]
+    fn advisor_alert_card_is_small_and_fits() {
+        use crate::overlay::advisor::Cause;
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        let gib = 1u64 << 30;
+        for cause in [
+            Cause::Vram { usage: Some(Usage { used: 62 * gib / 10, budget: 67 * gib / 10 }), fix: VramFix::RayReconstruction },
+            Cause::LowCommit { left: 14 * gib / 10 },
+            Cause::Shaders { left: 42 },
+        ] {
+            let panel = alert_panel_for(cause);
+            for (w, h, dpi) in [(1280u32, 720u32, 96u32), (1920, 1080, 96), (3840, 2160, 144)] {
+                let (c, inset) = render_alert_for_output(&panel, w, h, dpi, h, &theme).unwrap();
+                assert!(c.width + inset <= w && c.height < h / 8, "{w}x{h}: {}x{}", c.width, c.height);
+            }
+        }
     }
 
     fn encode_png_rgb(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
@@ -3323,76 +2337,43 @@ mod tests {
     /// Generates a crisp side-by-side preview PNG (Simple Mode + Full Mode +
     /// VRAM-warning/compiling Full Mode over a Vice-City twilight scene) when
     /// `TEQUILA_F9_PREVIEW_OUT` is set.
-    #[test]
-    fn render_side_by_side_f9_preview_png_when_requested() {
-        let Some(out_path) = std::env::var_os("TEQUILA_F9_PREVIEW_OUT") else {
-            return;
-        };
-        let (w, h) = (1560u32, 780u32);
+
+    /// A busy sunset street, so the panels' translucency shows.
+    fn preview_scene(w: u32, h: u32) -> Canvas {
         let mut scene = Canvas::new(w, h);
-        // Moody Vice-City twilight backdrop so glass translucency & shadows pop.
-        scene.fill_rounded_rect_grad_v(
-            Rect::new(0.0, 0.0, w as f32, h as f32),
-            0.0,
-            [11, 18, 42, 255],
-            [26, 15, 46, 255],
-        );
         let full_rect = Rect::new(0.0, 0.0, w as f32, h as f32);
-        scene.fill_radial_glow(w as f32 * 0.18, h as f32 * 0.35, 520.0, 260.0, [255, 110, 176, 108], full_rect, 0.0);
-        scene.fill_radial_glow(w as f32 * 0.52, h as f32 * 0.72, 560.0, 260.0, [56, 132, 246, 86], full_rect, 0.0);
-        scene.fill_radial_glow(w as f32 * 0.84, h as f32 * 0.42, 500.0, 260.0, [255, 168, 76, 94], full_rect, 0.0);
-
-        // Subtle horizon skyline band along the lower third.
-        let horizon = 530.0f32;
-        scene.fill_rounded_rect_grad_v(
-            Rect::new(0.0, horizon, w as f32, h as f32 - horizon),
-            0.0,
-            [10, 17, 36, 255],
-            [5, 8, 18, 255],
-        );
-        for (bx, bh, bw) in [
-            (30.0, 130.0, 74.0),
-            (118.0, 195.0, 90.0),
-            (460.0, 160.0, 82.0),
-            (940.0, 175.0, 86.0),
-            (1320.0, 210.0, 96.0),
-            (1432.0, 150.0, 88.0),
-        ] {
-            scene.fill_rounded_rect(Rect::new(bx, horizon - bh, bw, bh), 2.0, [9, 15, 34, 235]);
-            scene.fill_hline(bx + 4.0, horizon - bh + 2.0, bw - 8.0, 2.0, [255, 116, 190, 130]);
+        scene.fill_rounded_rect_grad_v(full_rect, 0.0, [64, 92, 148, 255], [214, 132, 96, 255]);
+        scene.fill_radial_glow(w as f32 * 0.25, h as f32 * 0.55, 620.0, 260.0, [255, 150, 120, 150], full_rect, 0.0);
+        scene.fill_radial_glow(w as f32 * 0.75, h as f32 * 0.30, 520.0, 240.0, [120, 180, 255, 120], full_rect, 0.0);
+        let horizon = h as f32 * 0.68;
+        scene.fill_rounded_rect(Rect::new(0.0, horizon, w as f32, h as f32 - horizon), 0.0, [40, 38, 52, 255]);
+        let mut x = 0.0;
+        let mut i = 0u32;
+        while x < w as f32 {
+            let bw = 60.0 + ((i * 37) % 50) as f32;
+            let bh = 120.0 + ((i * 71) % 220) as f32;
+            let shade = 30 + ((i * 13) % 40) as u8;
+            scene.fill_rounded_rect(Rect::new(x, horizon - bh, bw - 6.0, bh), 2.0, [shade, shade, shade + 12, 255]);
+            for wy in 0..(bh as u32 / 18) {
+                for wx in 0..((bw as u32 - 14) / 12) {
+                    if (wx * 7 + wy * 3 + i) % 4 == 0 {
+                        scene.fill_rounded_rect(
+                            Rect::new(x + 5.0 + wx as f32 * 12.0, horizon - bh + 8.0 + wy as f32 * 18.0, 6.0, 9.0),
+                            1.0,
+                            [255, 214, 150, 200],
+                        );
+                    }
+                }
+            }
+            x += bw;
+            i += 1;
         }
+        scene.fill_rounded_rect(Rect::new(0.0, h as f32 - 60.0, w as f32, 60.0), 0.0, [235, 235, 240, 255]);
+        scene
+    }
 
-        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
-
-        // Column 1: Simple / Compact Mode (top) + Stress/Native 4K Simple Mode (below).
-        let simple_dlss = sample_snapshot(HudMode::Simple);
-        let (c_simple, _) =
-            render_perf_hud_with_layout(&simple_dlss, 1920, 1080, 96, 1080, 100, &theme).unwrap();
-
-        let mut simple_native = sample_snapshot(HudMode::Simple);
-        simple_native.fps = Some(46.2);
-        simple_native.frame_ms = Some(21.6);
-        simple_native.fg_shown_fps = None;
-        simple_native.fg_backend = None;
-        simple_native.fg_multiplier = None;
-        simple_native.render_size = Some((3840, 2160));
-        simple_native.output_size = Some((3840, 2160));
-        simple_native.upscaler = None;
-        simple_native.upscaler_preset = None;
-        simple_native.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::CpuBound {
-            busy: 74.0,
-            frame_generation: false,
-        }));
-        let (c_simple2, _) =
-            render_perf_hud_with_layout(&simple_native, 1920, 1080, 96, 1080, 100, &theme).unwrap();
-
-        // Column 2: Full Diagnostic Mode (healthy DLSS K + FG 2x + RT + RR + HDR10 + FW).
-        let full_healthy = sample_snapshot(HudMode::Full);
-        let (c_full, _) =
-            render_perf_hud_with_layout(&full_healthy, 1920, 1080, 96, 1080, 100, &theme).unwrap();
-
-        // Column 3: Full Diagnostic Mode under heavy VRAM + NoPool! + Shader Compile pressure.
-        let mut full_stress = sample_snapshot(HudMode::Full);
+    fn stress_snapshot() -> PerfSnapshot {
+        let mut s = sample_snapshot(HudMode::Full);
         let stress_times: Vec<f32> = (0..120)
             .map(|i| {
                 let base = 28.4 + ((i as f32 * 0.31).sin() * 2.4) + ((i as f32 * 0.77).cos() * 1.4);
@@ -3405,38 +2386,32 @@ mod tests {
                 }
             })
             .collect();
-        full_stress.fps = Some(34.8);
-        full_stress.frame_ms = Some(28.7);
-        full_stress.jitter_ms = compute_jitter_ms(&stress_times);
-        full_stress.frame_times_ms = stress_times;
-        full_stress.low_1pct_ms = Some(43.8);
-        full_stress.low_01pct_ms = Some(58.6);
-        full_stress.longest_ms = Some(68.4);
-        full_stress.fg_shown_fps = None;
-        full_stress.fg_backend = None;
-        full_stress.fg_multiplier = None;
-        full_stress.render_size = Some((3840, 2160));
-        full_stress.output_size = Some((3840, 2160));
-        full_stress.upscaler = Some("DLSS".to_owned());
-        full_stress.upscaler_preset = Some("M".to_owned());
-        full_stress.ray_reconstruction = false;
-        full_stress.neural_rendering = true;
-        full_stress.framewarp = None;
-        full_stress.cpu_game_pct = Some(48.0);
-        full_stress.cpu_pc_pct = Some(62.0);
-        full_stress.cpu_busiest_pct = Some(95.0);
-        full_stress.gpu_busy_pct = Some(99.0);
-        full_stress.gpu_copied_mb = Some(31.0);
-        full_stress.pipelines_making = 2;
-        full_stress.pipelines_queued = 14;
-        full_stress.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::VramFull {
-            usage: Some(Usage {
-                used: 16_700 << 20,
-                budget: 16_000 << 20,
-            }),
+        s.fps = Some(34.8);
+        s.frame_ms = Some(28.7);
+        s.jitter_ms = compute_jitter_ms(&stress_times);
+        s.frame_times_ms = stress_times;
+        s.low_1pct_ms = Some(43.8);
+        s.low_01pct_ms = Some(58.6);
+        s.longest_ms = Some(68.4);
+        s.fg_shown_fps = None;
+        s.fg_backend = None;
+        s.fg_multiplier = None;
+        s.render_size = Some((3840, 2160));
+        s.output_size = Some((3840, 2160));
+        s.upscaler_preset = Some("M".to_owned());
+        s.ray_reconstruction = false;
+        s.neural_rendering = true;
+        s.framewarp = None;
+        s.cpu_game_pct = Some(48.0);
+        s.cpu_busiest_pct = Some(95.0);
+        s.gpu_busy_pct = Some(99.0);
+        s.pipelines_making = 2;
+        s.pipelines_queued = 14;
+        s.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::VramFull {
+            usage: Some(Usage { used: 16_700 << 20, budget: 16_000 << 20 }),
             fix: VramFix::TextureDetail,
         }));
-        let stress_pools = vec![
+        let pools = vec![
             (Pool::Streamed, 5_100 << 20),
             (Pool::Textures, 2_800 << 20),
             (Pool::AliasPool, 1_750 << 20),
@@ -3444,30 +2419,91 @@ mod tests {
             (Pool::Copies, 980 << 20),
             (Pool::Geometry, 720 << 20),
         ];
-        let stress_named = 13_100 << 20;
-        full_stress.vram = Some(VramInfo::from_live(
+        s.vram = Some(VramInfo::from_live(
             16_700 << 20,
             Some(14_200 << 20),
             16_000 << 20,
             1_430 << 20,
             16_000 << 20,
-            stress_pools,
+            pools,
             300 << 20,
-            stress_named,
+            13_100 << 20,
         ));
-        let (c_stress, _) =
-            render_perf_hud_with_layout(&full_stress, 1920, 1080, 96, 1080, 100, &theme).unwrap();
+        s
+    }
 
-        // Column labels along the top.
-        let hdr_color = [215, 228, 250, 235];
-        scene.draw_text(52.0, 24.0, FontStyle::UiBold, 13.0, hdr_color, TextAlign::Left, "SIMPLE / COMPACT MODE (DLSS + NATIVE)");
-        scene.draw_text(520.0, 24.0, FontStyle::UiBold, 13.0, hdr_color, TextAlign::Left, "FULL DIAGNOSTIC MODE (4K DLSS K · FG 2x · FW)");
-        scene.draw_text(1030.0, 24.0, FontStyle::UiBold, 13.0, hdr_color, TextAlign::Left, "FULL MODE · VRAM / NOPOOL / PSO STRESS");
+    fn progress_panel(made: u64, total: u64, pressure: Option<&str>) -> crate::overlay::Panel {
+        use crate::overlay::{Band, Panel, Row, Span, Tone};
+        let filled = if total == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / total) as u16 };
+        let mut rows = vec![
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
+                    Span { column: 28, text: format!("{made} / {total}"), tone: Tone::Value },
+                ],
+            },
+            Row {
+                band: Band::Meter { parts: vec![(filled, [255, 116, 190])], mark: None, thick: 4 },
+                spans: Vec::new(),
+            },
+        ];
+        if let Some(msg) = pressure {
+            rows.push(Row { band: Band::Plain, spans: vec![Span { column: 0, text: msg.into(), tone: Tone::Value }] });
+        }
+        Panel { columns: 40, rows }
+    }
 
-        c_simple.composite_onto(&mut scene, 42, 54);
-        c_simple2.composite_onto(&mut scene, 42, 332);
-        c_full.composite_onto(&mut scene, 510, 54);
-        c_stress.composite_onto(&mut scene, 1020, 54);
+    #[test]
+    fn render_side_by_side_f9_preview_png_when_requested() {
+        let Some(out_path) = std::env::var_os("TEQUILA_F9_PREVIEW_OUT") else {
+            return;
+        };
+        let (w, h) = (1500u32, 860u32);
+        let mut scene = preview_scene(w, h);
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+
+        let simple = sample_snapshot(HudMode::Simple);
+        let (c_simple, _) = render_perf_hud_with_layout(&simple, 1920, 1080, 96, 1080, 100, &theme).unwrap();
+        let mut simple_mem = sample_snapshot(HudMode::Simple);
+        simple_mem.fg_shown_fps = None;
+        simple_mem.fg_multiplier = None;
+        simple_mem.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::LowMemory { left: 1 << 30, shared: false }));
+        let (c_simple2, _) = render_perf_hud_with_layout(&simple_mem, 1920, 1080, 96, 1080, 100, &theme).unwrap();
+        let (c_full, _) =
+            render_perf_hud_with_layout(&sample_snapshot(HudMode::Full), 1920, 1080, 96, 1080, 100, &theme).unwrap();
+        let (c_stress, _) = render_perf_hud_with_layout(&stress_snapshot(), 1920, 1080, 96, 1080, 100, &theme).unwrap();
+
+        let (c_pipe, _) =
+            render_pipeline_progress_for_output(&progress_panel(5_607, 18_204, None), 1920, 1080, 96, 1080, &theme)
+                .unwrap();
+        let (c_pipe2, _) = render_pipeline_progress_for_output(
+            &progress_panel(412, 1_890, Some("Low free RAM - up to 2 workers")),
+            1920,
+            1080,
+            96,
+            1080,
+            &theme,
+        )
+        .unwrap();
+        let gib = 1u64 << 30;
+        let vram_alert = crate::overlay::advisor::alert_panel(crate::overlay::advisor::Cause::Vram {
+            usage: Some(Usage { used: 62 * gib / 10, budget: 67 * gib / 10 }),
+            fix: VramFix::RayReconstruction,
+        });
+        let (c_alert, _) = render_alert_for_output(&vram_alert, 1920, 1080, 96, 1080, &theme).unwrap();
+        let mem_alert =
+            crate::overlay::advisor::alert_panel(crate::overlay::advisor::Cause::LowCommit { left: gib });
+        let (c_alert2, _) = render_alert_for_output(&mem_alert, 1920, 1080, 96, 1080, &theme).unwrap();
+
+        c_simple.composite_onto(&mut scene, 10, 10);
+        c_simple2.composite_onto(&mut scene, 10, 10 + c_simple.height as i32 + 10);
+        c_full.composite_onto(&mut scene, 300, 10);
+        c_stress.composite_onto(&mut scene, 640, 10);
+        c_pipe.composite_onto(&mut scene, 980, 10);
+        c_pipe2.composite_onto(&mut scene, 980, 10 + c_pipe.height as i32 + 4);
+        c_alert.composite_onto(&mut scene, 960, 260);
+        c_alert2.composite_onto(&mut scene, 960, 260 + c_alert.height as i32 + 4);
 
         let rgb = scene.composite_over_rgb([0, 0, 0]);
         let png = encode_png_rgb(w, h, &rgb);
@@ -3476,81 +2512,21 @@ mod tests {
             std::fs::create_dir_all(parent).expect("create preview dir");
         }
         std::fs::write(&path, png).expect("write preview PNG");
-        assert!(path.is_file());
     }
 
     #[test]
     fn pipeline_progress_card_renders_cleanly_with_and_without_pressure() {
-        use crate::overlay::{Band, Panel, Row, Span, Tone};
-
-        let make_panel = |made: u64, total: u64, pressure: Option<&str>| {
-            let filled = if total == 0 {
-                u16::MAX
-            } else {
-                (made * u64::from(u16::MAX) / total) as u16
-            };
-            let mut rows = vec![
-                Row {
-                    band: Band::Plain,
-                    spans: vec![
-                        Span { column: 0, text: "Compiling pipelines".into(), tone: Tone::Text },
-                        Span { column: 28, text: format!("{made} / {total}"), tone: Tone::Value },
-                    ],
-                },
-                Row {
-                    band: Band::Meter { parts: vec![(filled, [255, 116, 190])], mark: None, thick: 4 },
-                    spans: Vec::new(),
-                },
-            ];
-            if let Some(msg) = pressure {
-                rows.push(Row {
-                    band: Band::Plain,
-                    spans: vec![Span { column: 0, text: msg.into(), tone: Tone::Value }],
-                });
-            }
-            Panel { columns: 40, rows }
-        };
-
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
-        let plain = make_panel(1420, 1890, None);
+        let plain = progress_panel(1420, 1890, None);
         assert!(is_pipeline_progress_panel(&plain));
         let (c_plain, inset_plain) =
             render_pipeline_progress_for_output(&plain, 1920, 1080, 96, 1080, &theme).unwrap();
-        assert!(c_plain.width >= 400 && c_plain.height >= 70 && inset_plain > 0);
+        assert!(c_plain.width >= 280 && c_plain.height >= 60 && inset_plain > 0);
 
-        let pressured = make_panel(412, 1890, Some("Low available RAM - up to 2 workers"));
+        let pressured = progress_panel(412, 1890, Some("Low free RAM - up to 2 workers"));
         let (c_warn, _) =
             render_pipeline_progress_for_output(&pressured, 3840, 2160, 144, 2160, &theme).unwrap();
         assert!(c_warn.height > c_plain.height);
         clear_pipeline_backdrop_cache();
-
-        if let Ok(out_path) = std::env::var("TEQUILA_PIPELINE_PREVIEW_PNG") {
-            let (w, h) = (1020u32, 320u32);
-            let mut scene = Canvas::new(w, h);
-            scene.fill_rounded_rect_grad_v(
-                Rect::new(0.0, 0.0, w as f32, h as f32),
-                0.0,
-                [14, 22, 42, 255],
-                [8, 13, 26, 255],
-            );
-            let (c1, _) =
-                render_pipeline_progress_for_output(&plain, 1920, 1080, 96, 1080, &theme).unwrap();
-            let (c2, _) =
-                render_pipeline_progress_for_output(&pressured, 1920, 1080, 96, 1080, &theme).unwrap();
-            scene.draw_text(
-                36.0,
-                18.0,
-                FontStyle::UiBold,
-                13.0,
-                [215, 228, 250, 235],
-                TextAlign::Left,
-                "TEQUILA GLASSMORPHISM PIPELINE WARMING HUD (NORMAL + MEMORY PRESSURE)",
-            );
-            c1.composite_onto(&mut scene, 36, 50);
-            c2.composite_onto(&mut scene, 36, 168);
-            let rgb = scene.composite_over_rgb([0, 0, 0]);
-            let png = encode_png_rgb(w, h, &rgb);
-            std::fs::write(&out_path, png).expect("write pipeline preview PNG");
-        }
     }
 }

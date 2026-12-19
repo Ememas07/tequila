@@ -2932,8 +2932,8 @@ fn progress_panel(made: u64, of: u64, pressure: Option<Pressure>) -> crate::over
     };
     if let Some(Pressure { resource, slots }) = pressure {
         let resource = match resource {
-            super::MemoryLimit::Commit => "Windows commit",
-            super::MemoryLimit::Ram => "available RAM",
+            super::MemoryLimit::Commit => "virtual memory",
+            super::MemoryLimit::Ram => "free RAM",
         };
         let workers = if slots == 1 { "worker" } else { "workers" };
         panel.rows.push(Row {
@@ -6183,10 +6183,10 @@ mod tests {
         let p = Arc::new(Pending::new(Vec::new(), None));
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         for (commit, phys, message) in [
-            (1917, 6527, "Low Windows commit - up to 2 workers"),
-            (6527, 1917, "Low available RAM - up to 2 workers"),
-            (6527, 900, "Low available RAM - up to 1 worker"),
-            (6527, 2500, "Low available RAM - up to 2 workers"),
+            (1917, 6527, "Low virtual memory - up to 2 workers"),
+            (6527, 1917, "Low free RAM - up to 2 workers"),
+            (6527, 900, "Low free RAM - up to 1 worker"),
+            (6527, 2500, "Low free RAM - up to 2 workers"),
         ] {
             assert!(queue.pause_for_memory(2, || Some((commit << 20, phys << 20))));
             let panel = progress_panel(17, 42, queue.pressure(8));

@@ -1344,6 +1344,7 @@ mod copy {
         let use_tequila = place == Place::Middle && !legacy_menu_forced() && tequila_ui::is_settings_menu(&d.source);
         let use_tequila_top =
             place == Place::Top && !legacy_menu_forced() && tequila_perf::is_pipeline_progress_panel(&d.source);
+        let use_tequila_alert = place == Place::Alert && !legacy_menu_forced();
         if use_tequila {
             // Apply any finished off-present background repaint without blocking present.
             if let Some(ready) = PENDING_TEQUILA.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -1430,6 +1431,27 @@ mod copy {
                     };
                     prepare(host, &picture, output, texel, inset)?
                 });
+            } else if use_tequila_alert
+                && let Some(prep) = {
+                    let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, height));
+                    let theme = super::theme::glass_theme();
+                    tequila_perf::render_alert_for_output(&d.source, width, height, dpi, client_height, theme).and_then(
+                        |(canvas, inset)| {
+                            if blend::ready(host, output.format) {
+                                prepare_blended_rgba(host, canvas.width, canvas.height, &canvas.pixels, inset)
+                            } else {
+                                let picture = Picture {
+                                    width: canvas.width,
+                                    height: canvas.height,
+                                    pixels: canvas.composite_over_rgb(theme.palette.bg),
+                                };
+                                prepare(host, &picture, output, texel, inset)
+                            }
+                        },
+                    )
+                }
+            {
+                d.panel = Some(prep);
             } else {
                 let picture = raster(&d.source, look);
                 let inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
