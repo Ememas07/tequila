@@ -798,7 +798,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                                 : delta * ((last - jitter) * invTaps);
                             precise float index = 1.0f;
                             [loop]
-                            for (uint guard = 0; ; ++guard)
+                            while (true)
                             {
                                 precise float t = index * invSpan;
                                 precise float3 tapPos = mad(t, tapDelta, baseTap);
@@ -813,7 +813,8 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                                 sum = shadowMap.SampleCmpLevelZero(s7, uv, z) + sum;
                                 index = 1.0f + index;
                                 if (index >= span) break;
-                                if (guard == 4095u) return;
+                                // Exact integer steps from 1 through 4097 include 4096 interior taps.
+                                if (index == 4097.0f) return;
                             }
                         }
                         sum = shadowMap.SampleCmpLevelZero(s7, uv1, finalTap.p.z) + sum;
