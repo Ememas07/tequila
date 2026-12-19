@@ -70,13 +70,6 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread
     if (idx == 0u) g_count = 0u;
     GroupMemoryBarrierWithGroupSync();
-    // Each host wave's own dword of the meetings: its number in the order the waves take one.
-    uint first = 0u;
-    if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
-    wave_id = WaveReadLaneFirst(first);
-    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
-    meet_set = 0u;
-
     tables = ud[1].xyz;
     uint bBase = (tables.y >> 5u) << 2u;
     uint2 outputs = min(table_lists.Load2(bBase + (0x260u >> 3)), NULL_SLOT);
@@ -132,9 +125,19 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
         depth[p] = 0.0f;
     }
     bool wet = selected && !dry;
-    // Keep the single copy's meeting ahead of setup. If either wave
+    // Keep the single copy's meeting ahead of setup. If any wave
     // has a wet pixel, all 64 lanes must reach the later barriers.
-    if (!group_any(wet)) return;
+    // One atomic per wave counts all waves (low byte) and wet waves
+    // (high byte). At most 16 waves participate, so neither field carries.
+    uint vote = WaveActiveAnyTrue(wet) ? 0x101u : 1u;
+    uint first = 0u;
+    if (WaveIsFirstLane()) InterlockedAdd(g_count, vote, first);
+    wave_id = WaveReadLaneFirst(first) & 0xffu;
+    GroupMemoryBarrierWithGroupSync();
+    if (g_count < 0x100u) return;
+    // Keep later loop bounds dependent only on the hardware wave size.
+    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    meet_set = 0u;
 
     sB_c0 = depthSlots.x;
     sB_e0 = depthSlots.y;
