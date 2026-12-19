@@ -15,7 +15,10 @@ pub use title::{Page, SETTINGS};
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+// Start from SDR. Leave gamma and HDR calibration at the title's defaults.
 const PS5_PRO_PRESET: &[(&str, &str)] = &[
+    ("hdr", "off"),
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
     ("ray_reconstruction", "on"),
@@ -30,6 +33,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("rt_directional_shadows", "low"),
     ("rt_lod_light_shadows", "off"),
     ("rt_dynamic_shadows", "on"),
+    // Ultra GI produces white outdoor fog (see larp-hle's clamp_gi_ultra).
     ("global_illumination_quality", "high"),
     ("reflection_quality", "high"),
     ("mirror_quality", "high"),
@@ -38,7 +42,8 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("shadow_soft_shadows", "high"),
     ("directional_screen_space_shadow_quality", "0"),
     ("desired_fps", "60"),
-    ("graphics_quality_preset", "3"),
+    // Leave the aggregate graphics_quality_preset at the title default, as
+    // in PS5 Pro.ini. Select the individual quality levels explicitly.
     ("lighting_quality", "high"),
     ("particle_quality", "high"),
     ("subsurface_scatter_quality", "high"),
@@ -210,6 +215,27 @@ const VENDOR_INTEL: u32 = 0x8086;
 /// while keeping 8–10 GB cards protected from NGX RR weight + guide VRAM pressure).
 const RR_PRESET_MIN_VRAM_BYTES: u64 = 11 * 1024 * 1024 * 1024;
 
+// Match the host's DXGI order where available. Legacy enumeration is in
+// display order, so a laptop's display adapter can precede the discrete GPU.
+#[cfg(any(windows, test))]
+fn pick_gpu(
+    adapters: &[GpuPresetProfile],
+    high_performance_order: bool,
+) -> Option<GpuPresetProfile> {
+    if high_performance_order {
+        adapters
+            .iter()
+            .find(|gpu| gpu.vram_bytes > 0)
+            .or(adapters.first())
+            .copied()
+    } else {
+        adapters
+            .iter()
+            .min_by_key(|gpu| std::cmp::Reverse(gpu.vram_bytes))
+            .copied()
+    }
+}
+
 #[cfg(windows)]
 fn detect_gpu() -> Option<GpuPresetProfile> {
     use windows::{
@@ -224,31 +250,36 @@ fn detect_gpu() -> Option<GpuPresetProfile> {
     unsafe {
         let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
         let preferred = factory.cast::<IDXGIFactory6>().ok();
-        (0..)
-            .map_while(|index| {
-                preferred
-                    .as_ref()
-                    .map_or_else(
-                        || factory.EnumAdapters1(index),
-                        |f6| {
-                            f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                                index,
-                                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                            )
-                        },
-                    )
+        let enumerate = |preferred: Option<&IDXGIFactory6>| {
+            let adapters: Vec<_> = (0..)
+                .map_while(|index| {
+                    match preferred {
+                        Some(f6) => f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                            index,
+                            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                        ),
+                        None => factory.EnumAdapters1(index),
+                    }
                     .ok()
-            })
-            .filter_map(|adapter| adapter.GetDesc1().ok())
-            .filter(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-            .find(|desc| {
-                desc.DedicatedVideoMemory > 0
-                    || matches!(desc.VendorId, VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL)
-            })
-            .map(|desc| GpuPresetProfile {
-                vendor_id: desc.VendorId,
-                vram_bytes: desc.DedicatedVideoMemory as u64,
-            })
+                })
+                .filter_map(|adapter| adapter.GetDesc1().ok())
+                .filter(|desc| {
+                    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                        && (desc.VendorId, desc.DeviceId) != (0x1414, 0x8c)
+                        && (desc.DedicatedVideoMemory > 0
+                            || matches!(desc.VendorId, VENDOR_NVIDIA | VENDOR_AMD | VENDOR_INTEL))
+                })
+                .map(|desc| GpuPresetProfile {
+                    vendor_id: desc.VendorId,
+                    vram_bytes: desc.DedicatedVideoMemory as u64,
+                })
+                .collect();
+            pick_gpu(&adapters, preferred.is_some())
+        };
+        preferred
+            .as_ref()
+            .and_then(|f6| enumerate(Some(f6)))
+            .or_else(|| enumerate(None))
     }
 }
 
@@ -279,29 +310,28 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     if vram_bytes < HIGH_STREAMING_MIN_VRAM_BYTES {
         values.insert("texture_streaming_quality".into(), "medium".into());
     }
-    match gpu {
-        Some(GpuPresetProfile {
-            vendor_id: VENDOR_NVIDIA,
-            vram_bytes,
-        }) => {
+    match gpu.map(|g| g.vendor_id) {
+        Some(VENDOR_NVIDIA) => {
             if vram_bytes < RR_PRESET_MIN_VRAM_BYTES {
                 values.insert("ray_reconstruction".into(), "off".into());
             }
         }
-        Some(GpuPresetProfile {
-            vendor_id: VENDOR_INTEL,
-            ..
-        }) => {
-            values.insert("upscaler".into(), "xess".into());
-            values.insert("frame_generator".into(), "xess".into());
-            values.insert("ray_reconstruction".into(), "off".into());
-        }
-        Some(_) => {
-            values.insert("upscaler".into(), "fsr".into());
-            values.insert("frame_generator".into(), "fsr".into());
+        Some(vendor) => {
+            let backend = if vendor == VENDOR_INTEL {
+                "xess"
+            } else {
+                "fsr"
+            };
+            values.insert("upscaler".into(), backend.into());
+            values.insert("frame_generator".into(), backend.into());
+            values.insert("reflex".into(), "off".into());
             values.insert("ray_reconstruction".into(), "off".into());
         }
         None => {
+            // Auto tries available DLSS, then FSR. Forcing an unavailable
+            // backend would bypass that fallback on an unidentified GPU.
+            values.remove("upscaler");
+            values.remove("frame_generator");
             values.insert("ray_reconstruction".into(), "off".into());
         }
     }
@@ -310,6 +340,8 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
 
 fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
     let current = path(data_dir);
+    // A preset is a replacement. Merging could retain duplicate overrides,
+    // HDR calibration, or experimental effects from a different GPU.
     let after = rewrite("", &ps5_pro_values_for(gpu))?;
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
@@ -481,8 +513,13 @@ mod tests {
     #[test]
     fn ps5_pro_preset_matches_title_choices_and_round_trips() {
         let changes = ps5_pro_values();
-        assert_eq!(PS5_PRO_PRESET.len(), 59);
-        assert_eq!(changes.len(), 59);
+        assert_eq!(changes.len(), PS5_PRO_PRESET.len(), "duplicate preset key");
+        assert_eq!(changes["hdr"], "off");
+        assert_eq!(changes["global_illumination_quality"], "high");
+        assert_eq!(changes["timecycle_quality"], "medium");
+        assert_eq!(changes["volumetrics_quality"], "medium");
+        assert_eq!(changes["volumetrics_lighting_quality"], "medium");
+        assert!(!changes.contains_key("graphics_quality_preset"));
         assert_eq!(changes["draw_scale"], "100%");
         assert_eq!(changes["directional_screen_space_shadow_quality"], "0");
         assert_eq!(changes["local_shadow_quality"], "high");
@@ -500,6 +537,83 @@ mod tests {
             );
         }
         assert_eq!(parse(&rewrite("", &changes).unwrap()), changes);
+    }
+
+    #[test]
+    fn ps5_pro_uses_dxgi_preference_and_recovers_from_display_order() {
+        let integrated = GpuPresetProfile {
+            vendor_id: VENDOR_INTEL,
+            vram_bytes: 0,
+        };
+        let amd = GpuPresetProfile {
+            vendor_id: VENDOR_AMD,
+            vram_bytes: 8 << 30,
+        };
+        let nv = GpuPresetProfile {
+            vendor_id: VENDOR_NVIDIA,
+            vram_bytes: 16 << 30,
+        };
+        assert_eq!(pick_gpu(&[], false), None);
+        assert_eq!(pick_gpu(&[integrated], true), Some(integrated));
+        assert_eq!(pick_gpu(&[integrated, amd, nv], true), Some(amd));
+        assert_eq!(pick_gpu(&[integrated, amd, nv], false), Some(nv));
+    }
+
+    #[test]
+    fn ps5_pro_replaces_stale_display_settings_at_vram_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let stale = concat!(
+            "[picture]\nhdr = on\nhdr_brightness = 100\nhdr_paper_white = 500\n",
+            "hdr_peak_brightness = 4000\nhdr_black_level = 100\ngamma = 30\nexposure = 10\n",
+            "neural_rendering = on\nupscaler = dlss\nray_reconstruction = on\n",
+            "[untested]\nhdr = 1\nray_reconstruction = 1\ngraphics_quality_preset = 3\n",
+            "global_illumination_quality = ultra\nvolumetrics_raymarch_resolution_unclamped = on\n",
+        );
+        for (vendor_id, vram_bytes, backend, rr, streaming) in [
+            (VENDOR_NVIDIA, 0, "dlss", "off", "medium"),
+            (VENDOR_NVIDIA, 10 << 30, "dlss", "off", "medium"),
+            (VENDOR_NVIDIA, (11 << 30) - 1, "dlss", "off", "medium"),
+            (VENDOR_NVIDIA, 11 << 30, "dlss", "on", "medium"),
+            (VENDOR_NVIDIA, 12 << 30, "dlss", "on", "medium"),
+            (VENDOR_INTEL, (14 << 30) - 1, "xess", "off", "medium"),
+            (VENDOR_AMD, 14 << 30, "fsr", "off", "high"),
+            (0xffff, 16 << 30, "fsr", "off", "high"),
+        ] {
+            atomic_write(&path(dir), stale.as_bytes()).unwrap();
+            let gpu = Some(GpuPresetProfile {
+                vendor_id,
+                vram_bytes,
+            });
+            let values = apply_ps5_pro_preset_for(dir, gpu).unwrap();
+            assert_eq!(values, ps5_pro_values_for(gpu));
+            assert_eq!(values, load(dir).unwrap());
+            assert_eq!(values["hdr"], "off");
+            assert_eq!(values["upscaler"], backend);
+            assert_eq!(values["frame_generator"], backend);
+            assert_eq!(values["ray_reconstruction"], rr);
+            assert_eq!(values["texture_streaming_quality"], streaming);
+            assert_eq!(
+                values["reflex"],
+                if vendor_id == VENDOR_NVIDIA {
+                    "on"
+                } else {
+                    "off"
+                }
+            );
+            let text = read_optional(&path(dir)).unwrap();
+            assert_eq!(text.lines().filter_map(entry).count(), values.len());
+            for key in [
+                "hdr_",
+                "gamma",
+                "exposure",
+                "neural_rendering",
+                "graphics_quality_preset",
+            ] {
+                assert!(!text.contains(key), "{key}");
+            }
+            assert_eq!(fs::read(backup_path(dir)).unwrap(), stale.as_bytes());
+        }
     }
 
     #[test]
@@ -544,7 +658,10 @@ mod tests {
 
         // Unknown / undetected GPU never forces Ray Reconstruction on blindly
         let unknown = ps5_pro_values_for(None);
+        assert!(!unknown.contains_key("upscaler"));
+        assert!(!unknown.contains_key("frame_generator"));
         assert_eq!(unknown["ray_reconstruction"], "off");
+        assert_eq!(unknown["texture_streaming_quality"], "medium");
         assert_eq!(parse(&rewrite("", &unknown).unwrap()), unknown);
     }
 
@@ -575,15 +692,19 @@ mod tests {
             .unwrap()
             .split_once("\r\n\r\n[untested]\r\n")
             .unwrap();
-        for (section, pairs) in [
-            (picture, &PS5_PRO_PRESET[..10]),
-            (untested, &PS5_PRO_PRESET[10..]),
-        ] {
-            assert_eq!(section.lines().count(), pairs.len());
-            for &(key, value) in pairs {
-                let expected = format!("{key} = {value}");
-                assert!(section.lines().any(|line| line == expected), "{key}");
-            }
+        assert_eq!(
+            picture.lines().count() + untested.lines().count(),
+            PS5_PRO_PRESET.len()
+        );
+        for &(key, value) in PS5_PRO_PRESET {
+            let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
+            let section = if def.page == Page::Picture {
+                picture
+            } else {
+                untested
+            };
+            let expected = format!("{key} = {value}");
+            assert!(section.lines().any(|line| line == expected), "{key}");
         }
 
         assert_eq!(restore_settings_backup(dir).unwrap(), parse(original));

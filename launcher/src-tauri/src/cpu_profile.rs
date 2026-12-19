@@ -20,7 +20,9 @@ pub const PROFILES: &[Profile] = &[
     Profile { id: "safe", label: "Safe", workers: 5, async_compute: true },
 ];
 
-/// From this many threads a hybrid CPU gets [`PROFILES`]' `hybrid_large`.
+/// Auto selects `hybrid_large` (8 workers, async compute off) at 24 or more
+/// available logical threads on a detected hybrid CPU. Smaller hybrids,
+/// including 20-thread models, retain 5 workers with async compute on.
 pub const LARGE_HYBRID_THREADS: usize = 24;
 
 /// What Auto falls back to on a CPU that is neither hybrid nor X3D: the 0.4
@@ -96,15 +98,14 @@ pub fn auto_choice(cpu: &CpuInfo) -> AutoChoice {
             format!("Detected {name} ({threads} threads) with AMD 3D V-Cache."),
         );
     }
-    if cpu.hybrid == Some(true) && threads >= LARGE_HYBRID_THREADS {
-        return pick(
-            "hybrid_large",
-            format!("Detected {name} ({threads} threads) with performance and efficiency cores."),
-        );
-    }
     if cpu.hybrid == Some(true) {
+        let id = if threads >= LARGE_HYBRID_THREADS {
+            "hybrid_large"
+        } else {
+            "hybrid"
+        };
         return pick(
-            "hybrid",
+            id,
             format!("Detected {name} ({threads} threads) with performance and efficiency cores."),
         );
     }
@@ -279,8 +280,41 @@ mod tests {
     }
 
     #[test]
+    fn large_hybrid_requires_both_a_hybrid_layout_and_24_threads() {
+        let large = Values {
+            workers: 8,
+            async_compute: false,
+        };
+        assert_eq!(resolve("hybrid_large", &CpuInfo::default()), Some(large));
+        for threads in [20, 23, 24, 32] {
+            let info = cpu("Intel P+E", Some(true), threads);
+            let choice = auto_choice(&info);
+            if threads >= 24 {
+                assert_eq!(choice.profile, Some("hybrid_large"));
+                assert_eq!(choice.values, large);
+            } else {
+                assert_eq!(choice.profile, Some("hybrid"));
+                assert_eq!(
+                    choice.values,
+                    Values {
+                        workers: 5,
+                        async_compute: true
+                    }
+                );
+            }
+        }
+        for layout in [None, Some(false)] {
+            assert_eq!(auto_choice(&cpu("Other", layout, 32)).profile, None);
+        }
+        assert_eq!(
+            auto_choice(&cpu("AMD X3D", Some(true), 32)).profile,
+            Some("x3d")
+        );
+    }
+
+    #[test]
     fn known_ids() {
-        for id in ["auto", "x3d", "hybrid", "safe", "custom"] {
+        for id in ["auto", "x3d", "hybrid", "hybrid_large", "safe", "custom"] {
             assert!(is_known(id), "{id}");
         }
         assert!(!is_known("turbo"));
