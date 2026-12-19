@@ -56,6 +56,7 @@ use crate::object::This;
 mod bias_mask;
 // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
 mod mask_combine;
+mod sanitize;
 pub mod nr;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
@@ -1296,6 +1297,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     drop(ctx);
     // Fence-retired; the next combine remakes the ring.
     mask_combine::clear();
+    sanitize::clear();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -2169,6 +2171,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        // Tequila 0.4.3: DLSS reads clean copies of the colour and the motion
+        // vectors; a NaN/Inf texel there spreads through DLSS's history into
+        // the black squares seen below Native and in the sky.
+        let color = sanitize::record(list, state, color, sanitize::Kind::Color, render).unwrap_or(color);
+        let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+        let vectors = sanitize::record(list, state, vectors, sanitize::Kind::Vectors, vector_area).unwrap_or(vectors);
         let exposure = input(list, exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()

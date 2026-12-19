@@ -116,7 +116,7 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // after consuming an interrupted session. A second process cannot mistake
 // a live marker for a crash or disarm another process's marker.
 static RUN: OnceLock<Mutex<Run>> = OnceLock::new();
-static DIRECT_LEGACY: AtomicBool = AtomicBool::new(false);
+static DIRECT_LEGACY: AtomicBool = AtomicBool::new(true);
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
 struct Run {
@@ -211,8 +211,11 @@ impl Run {
     }
 }
 
+/// Tequila 0.4.3: openNR keeps running with DLSS FG and the MFG Unlocker by
+/// default (it worked on RTX 40 in testing); LARP_NR_DIRECT_LEGACY=0 restores
+/// the VODKA pause for cards where the combination misbehaves.
 fn direct_override(value: Option<&str>) -> bool {
-    value == Some("1")
+    value.map(str::trim) != Some("0")
 }
 
 fn guardrails() -> bool {
@@ -1810,11 +1813,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_exact_direct_override_is_accepted() {
-        assert!(direct_override(Some("1")));
-        for value in [None, Some(" 1 "), Some("true"), Some("on"), Some("0")] {
-            assert!(!direct_override(value));
+    fn direct_route_is_allowed_unless_turned_off() {
+        for value in [None, Some(""), Some("1"), Some("true"), Some("on")] {
+            assert!(direct_override(value));
         }
+        assert!(!direct_override(Some("0")));
+        assert!(!direct_override(Some(" 0 ")));
     }
 
     fn with_marker(test: impl FnOnce(PathBuf)) {

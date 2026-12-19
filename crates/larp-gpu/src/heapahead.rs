@@ -1,8 +1,9 @@
 //! Ahead-of-frame view-heap buffer refreshes, adapted from larp-more-better
-//! v0.6.3 (GPL-3.0-or-later). On by default since Wave 6 (`LARP_HEAP_AHEAD`
-//! unset, `1` or `on`): pre-records at Present on a dedicated worker; an RTX
+//! v0.6.3 (GPL-3.0-or-later). Off by default since Tequila 0.4.3 (it showed
+//! skinned characters in bind pose for a frame); `LARP_HEAP_AHEAD=1` / `on`
+//! pre-records at Present on a dedicated worker; an RTX
 //! 4080 drive measured 1% lows 28.0 -> 30.7 FPS and stutters 1.50% -> 0.89%.
-//! `0` / `off` turns it off; `order` records synchronously into a separate
+//! `0` / `off` or unset keeps it off; `order` records synchronously into a separate
 //! list.
 //!
 //! Each recording retains its exact pass across Present and list cuts.
@@ -38,17 +39,18 @@ enum Mode {
     Order,
 }
 
-/// The mode `LARP_HEAP_AHEAD`'s value asks for: [`Mode::Ahead`] when unset
-/// or empty (default on), [`Mode::Off`] for `0` / `off` / `false` / `no`,
+/// The mode `LARP_HEAP_AHEAD`'s value asks for: [`Mode::Off`] when unset
+/// or empty (default off since 0.4.3: one-frame-late title writes left
+/// skeletons in bind pose), [`Mode::Ahead`] for `1` / `on` / `true` / `yes`,
 /// [`Mode::Order`] for `order`.
 fn parse_mode(raw: Option<&str>) -> Mode {
     match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        None | Some("" | "1" | "on" | "true" | "yes") => Mode::Ahead,
-        Some("0" | "off" | "false" | "no") => Mode::Off,
+        Some("1" | "on" | "true" | "yes") => Mode::Ahead,
+        None | Some("" | "0" | "off" | "false" | "no") => Mode::Off,
         Some("order") => Mode::Order,
         Some(other) => {
-            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using the default (on)");
-            Mode::Ahead
+            tracing::warn!("heap ahead: unknown LARP_HEAP_AHEAD={other}; using the default (off)");
+            Mode::Off
         }
     }
 }
@@ -355,14 +357,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bare_exe_defaults_heap_ahead_to_on() {
-        assert_eq!(parse_mode(None), Mode::Ahead);
-        assert_eq!(parse_mode(Some("")), Mode::Ahead);
-        assert_eq!(parse_mode(Some("   ")), Mode::Ahead);
+    fn bare_exe_defaults_heap_ahead_to_off() {
+        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(Some("")), Mode::Off);
+        assert_eq!(parse_mode(Some("   ")), Mode::Off);
         assert_eq!(parse_mode(Some("1")), Mode::Ahead);
         assert_eq!(parse_mode(Some("on")), Mode::Ahead);
         assert_eq!(parse_mode(Some(" ON ")), Mode::Ahead);
-        assert_eq!(parse_mode(Some("bogus")), Mode::Ahead);
+        assert_eq!(parse_mode(Some("bogus")), Mode::Off);
     }
 
     #[test]
