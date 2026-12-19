@@ -354,7 +354,14 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals the elastic budget cannot absorb or below the card's
-/// [pressure floor](Figures::pressure_floor). Down one after a calm of
+/// [pressure floor](Figures::pressure_floor). Past the card's budget the
+/// raise is quicker ([`OVER_RAISE_FRAMES`], [`OVER_FIRST_LEVEL`]): between
+/// the target and the budget the card's floor is [`CARD_OVER_MOST`], whose
+/// nearest band is whole, so a view that brings far objects into the nearest
+/// band (photo mode closing its field of view) streams their finest levels:
+/// an 8 GB card went from 6.3 to 6.6 GB against a 6.4 GB budget while the
+/// climb from 2 to 4 took 16 frames. Under the budget nothing changes. Down
+/// one after a calm of
 /// [`LOWER_FRAMES`] frames without uncovered refusals above the card's
 /// floor; a pool at least nine tenths full needs a valid card sample at or
 /// under the target to recover (VODKA v0.8.0, GPL-3.0-or-later). The calm
@@ -392,6 +399,12 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
+/// Frames in a row past the card's budget per raise (Tequila v0.4.4 Wave C):
+/// two, so a single sample past it (a moving DXGI budget) raises nothing.
+const OVER_RAISE_FRAMES: u32 = 2;
+/// The least level a raise past the card's budget gives: the nearest band
+/// thinned by one, which stops it streaming finest levels into the overrun.
+const OVER_FIRST_LEVEL: u32 = CARD_OVER_MOST + 1;
 const LOWER_FRAMES: u32 = 150;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
@@ -412,15 +425,17 @@ impl Pressure {
         // Use the same floor for raising and recovery. A return to the
         // margin allows levels 4 and 3 to unwind while still holding 2.
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor.unwrap_or(0) };
+        // The card past its own budget (not the pool's refusals alone).
+        let over = s.card_floor == Some(MOST_PRESSURE);
         if self.level < floor {
             self.calm = 0;
             self.hot += 1;
-            if self.hot >= RAISE_FRAMES {
+            if self.hot >= if over { OVER_RAISE_FRAMES } else { RAISE_FRAMES } {
                 self.hot = 0;
                 if self.since_lower <= BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
                 }
-                self.level += 1;
+                self.level = if over { (self.level + 1).max(OVER_FIRST_LEVEL) } else { self.level + 1 };
                 return Some(self.level);
             }
             return None;
@@ -596,6 +611,20 @@ const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
 const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
 /// Consecutive looks past the system's budget before the guard acts.
 const SPILL_SUSTAINED_LOOKS: u32 = 12;
+/// Consecutive looks before the guard acts on a burst ([`spill_burst`]).
+const SPILL_BURST_LOOKS: u32 = 2;
+/// The least overrun that counts as a burst.
+const SPILL_BURST_LEAST: u64 = 96 << 20;
+
+/// Whether `used` is far enough past the system's budget `system` to act
+/// within [`SPILL_BURST_LOOKS`] instead of [`SPILL_SUSTAINED_LOOKS`]: a
+/// sixty-fourth of the budget, at least [`SPILL_BURST_LEAST`] (100 MB on an
+/// 8 GB card, whose photo mode went 200 MB past it in a few frames). A
+/// smaller overrun waits as before (Tequila v0.4.4 Wave C).
+const fn spill_burst(system: u64, used: u64) -> bool {
+    let least = if system / 64 > SPILL_BURST_LEAST { system / 64 } else { SPILL_BURST_LEAST };
+    used.saturating_sub(system) >= least
+}
 /// Looks between trims while the spill lasts.
 const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
 /// Empty small-buffer heaps the trim leaves (as the shadow sweep does).
@@ -643,7 +672,8 @@ impl WddmSpillGuard {
         }
         if figures.system > 0 && figures.used > figures.system {
             self.over_streak = self.over_streak.saturating_add(1);
-            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+            let burst = self.over_streak >= SPILL_BURST_LOOKS && spill_burst(figures.system, figures.used);
+            if burst || self.over_streak >= SPILL_SUSTAINED_LOOKS {
                 let warn = !self.warned;
                 self.warned = true;
                 let trim = self.cooldown == 0;
@@ -696,7 +726,11 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
 
 /// Gives back what the layer holds only as caches: empty small-buffer heaps
 /// past a couple, cold empty card heaps (the pressure sweep's, aimed by the
-/// recovery), idle read buffers and idle detile scratch arenas. Never the
+/// recovery), the copies' empty card heaps (`crate::ownedslab::sweep`, at
+/// once past the budget), host pipelines cold for minutes
+/// (`crate::pipeline::sweep_cold_now`, at most once a second and only while
+/// [`cold_pipelines_wanted`]), idle read buffers and idle detile scratch
+/// arenas. Never the
 /// title's memory (required or asked-for classes). The texheap's idle heaps
 /// are left to `crate::mips`' compaction, which [`SPILL_SPARES`] tightens:
 /// nothing here takes the `MIPS` lock, so the trim never waits on a frame's
@@ -704,6 +738,8 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
 fn trim_spill_caches() {
     crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
     crate::heaps::trim_idle_card_spare();
+    crate::ownedslab::sweep();
+    let _ = crate::pipeline::sweep_cold_now();
     crate::mips::trim_idle_read_pool();
     crate::detile_gpu::trim_idle();
     let _ = crate::rt::trim_spare_slabs();
@@ -2095,7 +2131,7 @@ mod tests {
         };
         for used in [card.target(), card.target() - 1] {
             let mut p = Pressure::default();
-            assert_eq!(run(&mut p, sample(card.budget + 1), RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+            assert_eq!(run(&mut p, sample(card.budget + 1), RAISE_FRAMES * MOST_PRESSURE), [3, 4]);
             assert!(run(&mut p, sample(card.target() + 1), 600).is_empty());
             for level in [3, 2, 1, 0] {
                 assert!(run(&mut p, sample(used), LOWER_FRAMES - 1).is_empty());
@@ -2153,8 +2189,9 @@ mod tests {
             let f = Figures { budget: budget << 20, system: 6629 << 20, used: used << 20 };
             let over = Sample { card_floor: Some(f.pressure_floor()), ..CALM };
             let mut p = Pressure::default();
-            for level in 1..=4 {
-                assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
+            // Past the budget: straight to 3, then 4, two frames each.
+            for level in [OVER_FIRST_LEVEL, MOST_PRESSURE] {
+                assert!(run(&mut p, over, OVER_RAISE_FRAMES - 1).is_empty());
                 assert_eq!(p.step(over), Some(level));
             }
             assert!(run(&mut p, over, 10_000).is_empty());
@@ -2170,15 +2207,15 @@ mod tests {
         assert_eq!(run(&mut p, OVER_TARGET, RAISE_FRAMES * 2), [1, 2]);
         let over = Sample { card_floor: Some(MOST_PRESSURE), ..CALM };
         for _ in 0..10 {
-            assert!(run(&mut p, over, RAISE_FRAMES - 1).is_empty());
+            assert!(run(&mut p, over, OVER_RAISE_FRAMES - 1).is_empty());
             assert_eq!(p.step(OVER_TARGET), None);
         }
-        assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, over, OVER_RAISE_FRAMES * 2), [3, 4]);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
         assert_eq!(p.step(over), None);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
         assert_eq!(p.step(OVER_TARGET), Some(3));
-        assert_eq!(run(&mut p, over, RAISE_FRAMES), [4]);
+        assert_eq!(run(&mut p, over, OVER_RAISE_FRAMES), [4]);
         assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES * 2 - 1).is_empty());
         assert_eq!(p.step(OVER_TARGET), Some(3));
     }
@@ -2200,5 +2237,90 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    /// Marc Mas' report (RTX 4060 8 GB, budget about 6.4 GB): closing photo
+    /// mode's field of view brought far objects into the nearest band, which
+    /// level 2 leaves whole, and the card went from 6.3 to 6.6 GB.
+    #[test]
+    fn a_photo_mode_burst_past_the_budget_thins_the_nearest_band_within_two_frames() {
+        let card = Figures { budget: 6554 << 20, system: 6554 << 20, used: 6400 << 20 };
+        let between = Sample { card_floor: Some(card.pressure_floor()), ..CALM };
+        assert_eq!(between.card_floor, Some(CARD_OVER_MOST));
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, between, RAISE_FRAMES * 2), [1, 2]);
+        assert_eq!(adaptive_drop(p.level, 3), 0, "level 2 keeps the nearest band whole");
+        let burst = Sample { card_floor: Some(Figures { used: 6600 << 20, ..card }.pressure_floor()), ..CALM };
+        assert_eq!(p.step(burst), None, "one sample past the budget raises nothing");
+        assert_eq!(p.step(burst), Some(OVER_FIRST_LEVEL));
+        assert_eq!(adaptive_drop(p.level, 3), 1, "the nearest band no longer streams its finest level");
+        assert_eq!(run(&mut p, burst, OVER_RAISE_FRAMES), [MOST_PRESSURE]);
+        // From a card with room the first raise is to 3 as well.
+        let mut q = Pressure::default();
+        assert_eq!(run(&mut q, burst, OVER_RAISE_FRAMES), [OVER_FIRST_LEVEL]);
+        // Back under the budget: down to the card's floor through the calm
+        // hysteresis, never below while past the target.
+        let levels = run(&mut p, between, LOWER_FRAMES * 8);
+        assert_eq!(levels, [3, 2]);
+        assert!(run(&mut p, between, 100_000).is_empty());
+    }
+
+    #[test]
+    fn under_the_budget_the_pressure_is_unchanged_and_never_bounces() {
+        let mut p = Pressure::default();
+        // Past the target but under the budget: the same 8-frame raise to 2.
+        for level in 1..=CARD_OVER_MOST {
+            assert!(run(&mut p, OVER_TARGET, RAISE_FRAMES - 1).is_empty());
+            assert_eq!(p.step(OVER_TARGET), Some(level));
+        }
+        assert!(run(&mut p, OVER_TARGET, 100_000).is_empty());
+        assert_eq!((p.level, p.bounces), (CARD_OVER_MOST, 0));
+        // Pool refusals with the card under its budget keep the 8-frame raise.
+        let refused = Sample { refused: 5, pool_milli: 1000, ..OVER_TARGET };
+        assert!(run(&mut p, refused, RAISE_FRAMES - 1).is_empty());
+        assert_eq!(p.step(refused), Some(3));
+        // Single samples past the budget between ones under it never raise.
+        let mut q = Pressure::default();
+        let over = Sample { card_floor: Some(MOST_PRESSURE), ..CALM };
+        for _ in 0..1_000 {
+            assert_eq!(q.step(over), None);
+            assert_eq!(q.step(CALM), None);
+        }
+        assert_eq!((q.level, q.bounces), (0, 0));
+    }
+
+    #[test]
+    fn the_spill_guard_trims_a_burst_past_the_budget_within_two_looks() {
+        let card = 8 * GIB;
+        let budget = 6554_u64 << 20;
+        let burst = Figures { budget, system: budget, used: 6800 << 20 };
+        assert!(spill_burst(budget, burst.used));
+        assert!(!spill_burst(budget, budget + (64 << 20)), "a small overrun is not a burst");
+        assert!(!spill_burst(16 * GIB, 16 * GIB + (200 << 20)), "a sixty-fourth of a large budget");
+        assert!(spill_burst(16 * GIB, 16 * GIB + (256 << 20)));
+        let mut g = WddmSpillGuard::new();
+        assert!(!g.observe(card, burst).trim, "one look is no burst");
+        let a = g.observe(card, burst);
+        assert!(a.trim && a.warn);
+        // The cooldown and the spares' rule are unchanged.
+        for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
+            assert!(!g.observe(card, burst).trim);
+        }
+        assert!(g.observe(card, burst).trim);
+        let mut g = WddmSpillGuard::new();
+        assert!(!g.observe(card, burst).spares() && !g.observe(card, burst).spares());
+    }
+
+    /// Tequila 0.4.3 invariant: alias pools are shared only under 10 GiB, on
+    /// every vendor.
+    #[test]
+    fn alias_pools_are_shared_only_under_ten_gib() {
+        assert_eq!(SHARE_UNDER, 10 << 30);
+        for budget in [EIGHT_GB_BUDGET, 9 * GIB, SHARE_UNDER - 1] {
+            assert!(share_by_budget(budget), "{budget}");
+        }
+        for budget in [SHARE_UNDER, 12 * GIB, 16 * GIB, 24 * GIB] {
+            assert!(!share_by_budget(budget), "{budget}");
+        }
     }
 }
