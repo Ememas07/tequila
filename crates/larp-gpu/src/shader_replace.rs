@@ -700,7 +700,7 @@ pub(crate) fn identity() -> [u8; 32] {
 
 impl Replacements {
     fn needs_sidecar(&self, key: ReplacementKey, guarded: bool) -> bool {
-        !self.skipped.contains(&key.0.0)
+        self.skipped.binary_search(&key.0.0).is_err()
             && key == SHADOW
             && guarded
             && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
@@ -871,7 +871,9 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
     read_with_skip(dir, bundled, Vec::new())
 }
 
-fn read_with_skip(dir: &Path, bundled: bool, skipped: Vec<u64>) -> Result<Replacements, String> {
+fn read_with_skip(dir: &Path, bundled: bool, mut skipped: Vec<u64>) -> Result<Replacements, String> {
+    skipped.sort_unstable();
+    skipped.dedup();
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -2040,11 +2042,75 @@ mod tests {
 
     #[test]
     fn wave32_list_matches_the_sources() {
+        use std::collections::HashSet;
+        fn has_wavesize32(
+            path: &std::path::Path,
+            dir: &std::path::Path,
+            seen: &mut HashSet<std::path::PathBuf>,
+        ) -> bool {
+            if !seen.insert(path.to_path_buf()) {
+                return false;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return false;
+            };
+            for line in text.lines() {
+                let code = line.split("//").next().unwrap_or_default();
+                if code.contains("[WaveSize(32)]") {
+                    return true;
+                }
+                let trimmed = code.trim();
+                if let Some(rest) = trimmed.strip_prefix("#include")
+                    && let Some(start) = rest.find('"')
+                    && let Some(end) = rest[start + 1..].find('"')
+                {
+                    let inc = &rest[start + 1..start + 1 + end];
+                    if has_wavesize32(&dir.join(inc), dir, seen) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        // Keep WAVE32_ONLY strictly sorted and duplicate-free.
+        for pair in super::WAVE32_ONLY.windows(2) {
+            assert!(pair[0] < pair[1], "WAVE32_ONLY not strictly sorted: {:016x} >= {:016x}", pair[0], pair[1]);
+        }
+
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let wave32_set: HashSet<u64> = super::WAVE32_ONLY.into_iter().collect();
+
+        // Forward: every hash in WAVE32_ONLY has a matching source with [WaveSize(32)].
         for hash in super::WAVE32_ONLY {
-            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            assert!(text.contains("[WaveSize(32)]"), "{} has no [WaveSize(32)]", path.display());
+            let mut matched = false;
+            for (stage, _) in super::STAGES {
+                let path = dir.join(format!("{hash:016x}.{stage}.hlsl"));
+                if path.is_file() {
+                    matched = true;
+                    let mut seen = HashSet::new();
+                    assert!(has_wavesize32(&path, &dir, &mut seen), "{} has no [WaveSize(32)]", path.display());
+                }
+            }
+            assert!(matched, "WAVE32_ONLY entry {hash:016x} has no source in {}", dir.display());
+        }
+
+        // Reverse: every non-retired .hlsl declaring [WaveSize(32)] (directly or via #include) is gated.
+        let entries = std::fs::read_dir(&dir).expect("read shaders/replace");
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if retired(name) {
+                continue;
+            }
+            let mut seen = HashSet::new();
+            if has_wavesize32(&path, &dir, &mut seen) {
+                let (hash, _, _) = key(name, ".hlsl").expect("valid replacement hlsl name");
+                assert!(wave32_set.contains(&hash.0), "{name} uses [WaveSize(32)] but is missing from WAVE32_ONLY");
+            }
         }
     }
 
@@ -2129,9 +2195,25 @@ mod tests {
         assert!(parse_skip_list(None).is_empty());
         assert!(parse_skip_list(Some(OsStr::new(" ,  , "))).is_empty());
         let parsed = parse_skip_list(Some(OsStr::new(
-            " 8bbcbda6008eaa37, 0x6318F669E4F17D65 , invalid, 8bbcbda6008eaa37, 1234, ",
+            " 8bbcbda6008eaa37, 0x6318F669E4F17D65 , 0X0000CAED66EEA3B1, 0x, invalid, 8bbcbda6008eaa37, 1234, ",
         )));
-        assert_eq!(parsed, vec![0x6318_f669_e4f1_7d65, 0x8bbc_bda6_008e_aa37]);
+        assert_eq!(parsed, vec![0x0000_caed_66ee_a3b1, 0x6318_f669_e4f1_7d65, 0x8bbc_bda6_008e_aa37]);
+
+        // read_with_skip normalizes an unsorted/duplicate skip list so binary_search stays valid.
+        let tmp = std::env::temp_dir().join(format!(
+            "larp-skip-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&tmp).unwrap();
+        let read_skipped = super::read_with_skip(
+            &tmp,
+            false,
+            vec![0x8bbc_bda6_008e_aa37, 0x0000_caed_66ee_a3b1, 0x8bbc_bda6_008e_aa37],
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&tmp).unwrap();
+        assert_eq!(read_skipped.skipped, vec![0x0000_caed_66ee_a3b1, 0x8bbc_bda6_008e_aa37]);
 
         let skipped_a = ReplacementHash(0x8bbc_bda6_008e_aa37);
         let skipped_b = ReplacementHash(0x6318_f669_e4f1_7d65);

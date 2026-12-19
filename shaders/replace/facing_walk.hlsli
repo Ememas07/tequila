@@ -34,7 +34,7 @@ struct FacingFast {
 // The walks' min: as the translation computes it (signed zeros kept as the console's v_min does).
 uint facing_min(uint f, float t) {
     uint o = f | asuint(t);
-    return asuint(((o & 0x7FFFFFFFu) == 0u) ? asfloat(o) : min(asfloat(f), t));
+    return ((o & 0x7FFFFFFFu) == 0u) ? o : asuint(min(asfloat(f), t));
 }
 
 // The end of the band where the walk's F depends on the order: the consumer's X when F0 is not
@@ -50,33 +50,46 @@ FacingFast facing_fast(RaytracingAccelerationStructure s, float3 o, float3 d, fl
     r.hit = false;
     r.t = tmax;
     r.front = f0;
+    if (!isfinite(tmax) || tmax <= 0.0f) {
+        r.exact = false;
+        return r;
+    }
     {
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
         RayDesc ray = { o, 0.0f, d, tmax };
         q.TraceRayInline(s, RAY_FLAG_NONE, 0xFFu, ray);
         q.Proceed();
+        [branch]
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-            if (q.CommittedTriangleFrontFace()) {
+            float t1 = q.CommittedRayT();
+            // Reject front-face hits (TRIANGLE_CULL_DISABLE) and non-normal/non-positive/non-finite
+            // or out-of-range t1 (catches -0.0, +0.0, subnormals, negative, NaN, Inf via one range test).
+            if (q.CommittedTriangleFrontFace() || (asuint(t1) - 0x00800000u) >= 0x7f000000u || t1 > tmax) {
                 r.exact = false;
                 return r;
             }
             r.hit = true;
-            r.t = q.CommittedRayT();
+            r.t = t1;
         }
     }
+    [branch]
     if (!keep_front || (!r.hit && !front_on_miss)) {
         return r;
     }
     // Up to the next float after B*: a front face at B* itself is found, and falls back (tie).
-    float t2max = r.hit ? max(asfloat(asuint(r.t) + 1u), band_end) : tmax;
+    // Sanitize band_end against NaN/negative and clamp to tmax so Q2 always gets finite 0 < t2max <= tmax.
+    float t2max = r.hit
+        ? min(max(asfloat(asuint(r.t) + 1u), (band_end > 0.0f) ? band_end : 0.0f), tmax)
+        : tmax;
     {
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
         RayDesc ray = { o, 0.0f, d, t2max };
         q.TraceRayInline(s, RAY_FLAG_NONE, 0xFFu, ray);
         q.Proceed();
+        [branch]
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             float t2 = q.CommittedRayT();
-            if (!q.CommittedTriangleFrontFace() || (r.hit && t2 >= r.t)) {
+            if (!q.CommittedTriangleFrontFace() || !isfinite(t2) || t2 < 0.0f || t2 > t2max || (r.hit && t2 >= r.t)) {
                 r.exact = false;
                 return r;
             }
