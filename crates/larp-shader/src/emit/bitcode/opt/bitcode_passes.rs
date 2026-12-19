@@ -26,6 +26,10 @@
 //!   operations and compares whose known-zero/known-one bits decide them, and
 //!   `UMin` clamps whose known-zero high bits prove them inactive, inside
 //!   [`Module::simplify_integer`] and [`Module::strip_redundant_u32_clamps`].
+//!   The lattice also follows arithmetic shifts, sign extension, the low bits
+//!   of products and of `IMad`/`UMad`, and `Ubfe` fields at a constant
+//!   offset, and decides signed compares whose operands' sign bits are known
+//!   (each rule exact, as LLVM's `computeKnownBits` has it).
 //!
 //! `LARP_BITCODE_PASSES` (default on; `0`, `off`, `false` or `no` turns all
 //! four off, the known-bits folds included). `LARP_W11C_DXIL_OPT` (default
@@ -1402,6 +1406,103 @@ impl KnownBits {
             one: 0,
         }
     }
+
+    /// How many low bits are known (zero or one), at most `bits`.
+    fn known_low(self, bits: u32) -> u32 {
+        (self.zero | self.one | !mask(bits)).trailing_ones().min(bits)
+    }
+
+    /// `x * y` modulo `2^bits`. The low `n` bits of a product are those of
+    /// the product of the operands' low `n` bits, so where both operands are
+    /// known that far the product is too; its trailing zeros are at least
+    /// both operands' together.
+    fn mul(x: Self, y: Self, bits: u32) -> Self {
+        let tz = (x.trailing_zeros(bits) + y.trailing_zeros(bits)).min(bits);
+        let n = x.known_low(bits).min(y.known_low(bits));
+        let low = x.one.wrapping_mul(y.one) & mask(n);
+        Self {
+            zero: mask(tz) | (!low & mask(n)),
+            one: low,
+        }
+    }
+
+    /// `x >> s` (arithmetic) of a `bits`-wide `x`, `s < bits`: the sign bit,
+    /// where known, fills the `s` high bits.
+    fn ashr(x: Self, s: u32, bits: u32) -> Self {
+        let (all, sign) = (mask(bits), 1u64 << (bits - 1));
+        let high = !(all >> s) & all;
+        let fill = |k: u64| if k & sign != 0 { high } else { 0 };
+        Self {
+            zero: ((x.zero & all) >> s) | fill(x.zero),
+            one: ((x.one & all) >> s) | fill(x.one),
+        }
+    }
+
+    /// `Ubfe(width, offset, x)` of a 32-bit `x` with both `width` (not 0) and
+    /// `offset` constant (each already `& 31`): bits `offset..` of `x`, as
+    /// many as `width` takes and `x` has (`width + offset >= 32` reads
+    /// `x >> offset`), the rest zero.
+    fn ubfe(x: Self, width: u32, offset: u32) -> Self {
+        let taken = mask(width.min(32 - offset));
+        Self {
+            zero: ((x.zero >> offset) & taken) | (!taken & mask(32)),
+            one: (x.one >> offset) & taken,
+        }
+    }
+
+    /// Whether integer compare `p` of `bits`-wide `a` (known bits `x`) and
+    /// `b` (known bits `y`) holds in every lane, fails in every lane, or
+    /// (`None`) the known bits cannot tell. Signed compares are decided where
+    /// both sign bits are known: opposite signs order by sign; within one
+    /// sign two's complement orders as the unsigned bit patterns do.
+    fn decide_cmp(p: u8, x: Self, y: Self, bits: u32) -> Option<bool> {
+        let all = mask(bits);
+        let (x_min, x_max, y_min, y_max) = (x.one & all, !x.zero & all, y.one & all, !y.zero & all);
+        let unsigned = |p: u8| match p {
+            pred::IULT if x_max < y_min => Some(true),
+            pred::IULT if x_min >= y_max => Some(false),
+            pred::IULE if x_max <= y_min => Some(true),
+            pred::IULE if x_min > y_max => Some(false),
+            pred::IUGT if x_min > y_max => Some(true),
+            pred::IUGT if x_max <= y_min => Some(false),
+            pred::IUGE if x_min >= y_max => Some(true),
+            pred::IUGE if x_max < y_min => Some(false),
+            _ => None,
+        };
+        match p {
+            pred::EQ | pred::NE => {
+                let differ = (x.zero & y.one) | (x.one & y.zero) != 0;
+                let both = x.value(all).zip(y.value(all));
+                let equal = if differ { Some(false) } else { both.map(|(u, v)| u == v) };
+                equal.map(|e| e == (p == pred::EQ))
+            }
+            pred::IULT | pred::IULE | pred::IUGT | pred::IUGE => unsigned(p),
+            pred::SLT | pred::SLE | pred::SGT | pred::SGE => {
+                let sign = 1u64 << (bits - 1);
+                let negative = |k: Self| match (k.one & sign != 0, k.zero & sign != 0) {
+                    (true, _) => Some(true),
+                    (_, true) => Some(false),
+                    _ => None,
+                };
+                let (nx, ny) = (negative(x)?, negative(y)?);
+                if nx != ny {
+                    // a < b exactly when a is the negative one
+                    let less = nx;
+                    return Some(match p {
+                        pred::SLT | pred::SLE => less,
+                        _ => !less,
+                    });
+                }
+                unsigned(match p {
+                    pred::SLT => pred::IULT,
+                    pred::SLE => pred::IULE,
+                    pred::SGT => pred::IUGT,
+                    _ => pred::IUGE,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Module {
@@ -1460,16 +1561,17 @@ impl Module {
                 }
                 None => KnownBits::UNKNOWN,
             },
+            &Op::Bin(Bin::AShr, a, s) => match shift(s) {
+                Some(s) => KnownBits::ashr(of(a), s as u32, bits),
+                None => KnownBits::UNKNOWN,
+            },
             &Op::Bin(Bin::Add, a, b) => KnownBits::add_carry(of(a), of(b), true, false, all),
             &Op::Bin(Bin::Sub, a, b) => {
                 let y = of(b);
                 let not_y = KnownBits { zero: y.one, one: y.zero };
                 KnownBits::add_carry(of(a), not_y, false, true, all)
             }
-            &Op::Bin(Bin::Mul, a, b) => {
-                let low = (of(a).trailing_zeros(bits) + of(b).trailing_zeros(bits)).min(bits);
-                KnownBits { zero: mask(low), one: 0 }
-            }
+            &Op::Bin(Bin::Mul, a, b) => KnownBits::mul(of(a), of(b), bits),
             &Op::Cast(Cast::ZExt, src) => match self.int_bits(self.type_of(src)) {
                 Some(sb) if sb < bits => {
                     let x = self.known_bits(src, sb, next);
@@ -1484,6 +1586,16 @@ impl Module {
                 Some(sb) if sb > bits && sb <= 32 => self.known_bits(src, sb, next),
                 _ => KnownBits::UNKNOWN,
             },
+            &Op::Cast(Cast::SExt, src) => match self.int_bits(self.type_of(src)) {
+                Some(sb) if sb > 1 && sb < bits => {
+                    // the source's sign bit, where known, fills the bits above it
+                    let x = self.known_bits(src, sb, next);
+                    let (sign, ext) = (1u64 << (sb - 1), !mask(sb) & all);
+                    let fill = |k: u64| if k & sign != 0 { ext } else { 0 };
+                    KnownBits { zero: x.zero | fill(x.zero), one: x.one | fill(x.one) }
+                }
+                _ => KnownBits::UNKNOWN,
+            },
             &Op::Select(_, t, f) => of(t).intersect(of(f)),
             Op::Phi(incoming) if !incoming.is_empty() && incoming.len() <= 4 => incoming
                 .iter()
@@ -1494,12 +1606,21 @@ impl Module {
                 let name = self.funcs[*f as usize].name.as_str();
                 let code = args.first().and_then(|&c| self.int_value(c));
                 match (name, code, args.as_slice()) {
-                    // Ubfe(width, offset, x) keeps `width` low bits.
-                    ("dx.op.tertiary.i32", Some(52), &[_, w, _, _]) => {
-                        match self.int_k(w).map(|(_, w)| w & 31) {
-                            Some(w) if w > 0 => KnownBits::high_zeros(32 - w as u32, 32),
+                    // Ubfe(width, offset, x) keeps `width` low bits: with the
+                    // offset constant too, those are bits of `x` it knows.
+                    ("dx.op.tertiary.i32", Some(52), &[_, w, o, x]) => {
+                        let field = |v: V| self.int_k(v).map(|(_, k)| (k & 31) as u32);
+                        match (field(w), field(o)) {
+                            (Some(w), Some(o)) if w > 0 => KnownBits::ubfe(of(x), w, o),
+                            (Some(w), None) if w > 0 => KnownBits::high_zeros(32 - w, 32),
                             _ => KnownBits::UNKNOWN,
                         }
+                    }
+                    // IMad / UMad(a, b, c): a * b + c modulo 2^32 (the same
+                    // low 32 bits signed or not).
+                    ("dx.op.tertiary.i32", Some(48 | 49), &[_, a, b, c]) => {
+                        let product = KnownBits::mul(of(a), of(b), 32);
+                        KnownBits::add_carry(product, of(c), true, false, all)
                     }
                     // UMin is at most either operand, UMax at most the larger.
                     ("dx.op.binary.i32", Some(40), &[_, a, b]) => {
@@ -1567,7 +1688,10 @@ impl Module {
         let Op::Bin(op, a, b) = self.insts[i as usize].op else {
             return None;
         };
-        if !matches!(op, Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::Add | Bin::Sub) {
+        if !matches!(
+            op,
+            Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr | Bin::Add | Bin::Sub | Bin::Mul
+        ) {
             return None;
         }
         let all = mask(bits);
@@ -1586,30 +1710,12 @@ impl Module {
         None
     }
 
-    /// An integer equality or unsigned compare that the known bits of its
-    /// operands decide.
+    /// An integer equality, unsigned or signed compare that the known bits
+    /// of its operands decide ([`KnownBits::decide_cmp`]).
     fn fold_known_bits_cmp(&mut self, p: u8, a: V, b: V) -> Option<V> {
         let bits = self.int_bits(self.type_of(a)).filter(|b| (2..=32).contains(b))?;
-        let all = mask(bits);
         let (x, y) = (self.known_bits(a, bits, KNOWN_DEPTH), self.known_bits(b, bits, KNOWN_DEPTH));
-        let differ = (x.zero & y.one) | (x.one & y.zero) != 0;
-        let both = x.value(all).zip(y.value(all));
-        let (x_min, x_max, y_min, y_max) = (x.one, !x.zero & all, y.one, !y.zero & all);
-        let holds = match p {
-            pred::EQ | pred::NE => {
-                let equal = if differ { Some(false) } else { both.map(|(u, v)| u == v) };
-                equal.map(|e| e == (p == pred::EQ))
-            }
-            pred::IULT if x_max < y_min => Some(true),
-            pred::IULT if x_min >= y_max => Some(false),
-            pred::IULE if x_max <= y_min => Some(true),
-            pred::IULE if x_min > y_max => Some(false),
-            pred::IUGT if x_min > y_max => Some(true),
-            pred::IUGT if x_max <= y_min => Some(false),
-            pred::IUGE if x_min >= y_max => Some(true),
-            pred::IUGE if x_max < y_min => Some(false),
-            _ => None,
-        }?;
+        let holds = KnownBits::decide_cmp(p, x, y, bits)?;
         Some(self.bool(holds))
     }
 }
@@ -2133,5 +2239,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every partially known value of `bits` bits (each bit zero, one or
+    /// unknown).
+    fn partial(bits: u32) -> Vec<KnownBits> {
+        (0..3u32.pow(bits))
+            .map(|n| {
+                let (mut zero, mut one) = (0, 0);
+                for bit in 0..bits {
+                    match n / 3u32.pow(bit) % 3 {
+                        1 => zero |= 1 << bit,
+                        2 => one |= 1 << bit,
+                        _ => {}
+                    }
+                }
+                KnownBits { zero, one }
+            })
+            .collect()
+    }
+
+    fn fits(k: KnownBits, v: u64) -> bool {
+        v & k.zero == 0 && v & k.one == k.one
+    }
+
+    /// Products, arithmetic shifts and every integer compare of concrete
+    /// 4-bit values fit (or agree with) what the known bits of partially
+    /// known operands say, and the rules know more than the old ones did.
+    #[test]
+    fn known_bits_of_products_shifts_and_signed_compares_are_sound() {
+        const BITS: u32 = 4;
+        let all = mask(BITS);
+        let signed = |u: u64| if u >> (BITS - 1) & 1 != 0 { u as i64 - 16 } else { u as i64 };
+        let preds = [
+            pred::EQ,
+            pred::NE,
+            pred::IUGT,
+            pred::IUGE,
+            pred::IULT,
+            pred::IULE,
+            pred::SGT,
+            pred::SGE,
+            pred::SLT,
+            pred::SLE,
+        ];
+        let holds = |p: u8, u: u64, v: u64| match p {
+            pred::EQ => u == v,
+            pred::NE => u != v,
+            pred::IUGT => u > v,
+            pred::IUGE => u >= v,
+            pred::IULT => u < v,
+            pred::IULE => u <= v,
+            pred::SGT => signed(u) > signed(v),
+            pred::SGE => signed(u) >= signed(v),
+            pred::SLT => signed(u) < signed(v),
+            _ => signed(u) <= signed(v),
+        };
+        let values = partial(BITS);
+        let (mut decided_signed, mut low_product) = (0, 0);
+        for &x in &values {
+            for s in 0..BITS {
+                let shifted = KnownBits::ashr(x, s, BITS);
+                assert_eq!(shifted.zero & shifted.one, 0);
+                for u in (0..16).filter(|&u| fits(x, u)) {
+                    assert!(fits(shifted, (signed(u) >> s) as u64 & all), "{x:?} >> {s}");
+                }
+            }
+            for &y in &values {
+                let product = KnownBits::mul(x, y, BITS);
+                assert_eq!(product.zero & product.one, 0);
+                let old = (x.trailing_zeros(BITS) + y.trailing_zeros(BITS)).min(BITS);
+                assert_eq!(product.zero & mask(old), mask(old));
+                low_product += usize::from(product.one != 0 || product.zero != mask(old));
+                let decided = preds.map(|p| KnownBits::decide_cmp(p, x, y, BITS));
+                decided_signed += decided[6..].iter().filter(|d| d.is_some()).count();
+                for u in (0..16).filter(|&u| fits(x, u)) {
+                    for v in (0..16).filter(|&v| fits(y, v)) {
+                        assert!(fits(product, (u * v) & all), "{x:?} * {y:?}");
+                        for (&p, d) in preds.iter().zip(decided) {
+                            if let Some(d) = d {
+                                assert_eq!(d, holds(p, u, v), "{p} {x:?} {y:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(decided_signed > 0 && low_product > 0);
+    }
+
+    /// `Ubfe` fields at a constant offset carry the bits of their source
+    /// (`width + offset` past 32 reads `x >> offset`), and a signed compare
+    /// of a field against a negative constant folds; `IMad` of even values
+    /// stays even.
+    #[test]
+    fn known_bits_follow_fields_mads_and_signs() {
+        let _on = on();
+        for (w, o) in [(4u32, 8u32), (8, 28), (31, 1), (1, 31), (16, 16)] {
+            let x = KnownBits { zero: 0x5555_5555, one: 0xAAAA_AAAA };
+            let f = KnownBits::ubfe(x, w, o);
+            let k = (0xAAAA_AAAAu64 >> o) & mask(w.min(32 - o));
+            assert_eq!(f, KnownBits::constant(k, mask(32)), "ubfe({w}, {o})");
+        }
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let ptr = s.m.global("offset", i32t, 3);
+        let x = s.m.load(b, ptr);
+        let (width, offset) = (s.m.i32(4), s.m.i32(8));
+        let bit = s.m.i32(0x100);
+        let set = s.m.bin(b, Bin::Or, x, bit);
+        // bit 8 of `set` is one: its field at offset 8 is odd
+        let field = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[width, offset, set]);
+        let one = s.m.i32(1);
+        let odd = s.m.bin(b, Bin::And, field, one);
+        let minus = s.m.i32(-1i32 as u32);
+        let sgt = s.m.cmp(b, pred::SGT, field, minus);
+        let two = s.m.i32(2);
+        let even = s.m.bin(b, Bin::Shl, x, two);
+        let mad = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 48, &[even, x, even]);
+        let low = s.m.bin(b, Bin::And, mad, one);
+        for v in [odd, low] {
+            s.m.store(b, ptr, v);
+        }
+        s.m.terminate(b, Term::Ret);
+        let (yes, kone, kzero) = (s.m.bool(true), s.m.k(i32t, 32, 1), s.m.k(i32t, 32, 0));
+        with_w11c(false, || {
+            for v in [odd, sgt, low] {
+                assert_eq!(s.m.simplify_integer(inst(v), &mut false), None);
+            }
+        });
+        with_w11c(true, || {
+            for (v, expected) in [(odd, kone), (sgt, yes), (low, kzero)] {
+                assert_eq!(s.m.simplify_integer(inst(v), &mut false), Some(expected));
+            }
+        });
+        assert_eq!(s.m.verify(), Ok(()));
     }
 }
