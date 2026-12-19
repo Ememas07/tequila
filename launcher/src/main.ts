@@ -2776,7 +2776,7 @@ function renderConsole(): string {
           <button type="button" class="btn sm" id="copy-logs-btn" data-action="copy-logs">${icons.copy}<span>Copy</span></button>
           <button type="button" class="btn sm" data-action="clear-logs">Clear</button>
           <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>Open Logs Folder</span></button>
-          <button type="button" class="btn sm" data-action="support-bundle" title="Anonymized report (versions, hardware, settings, LARP_* values, last 300 log lines) to paste when asking for help">${icons.copy}<span>Copy Support Bundle</span><span class="exp-badge">Experimental</span></button>
+          <button type="button" class="btn sm" data-action="support-bundle" title="Anonymized report to paste when asking for help: versions, hardware, settings, LARP_* values, and the last game session (key lines, every warning and error with its count, last 300 log lines)">${icons.copy}<span>Copy Support Bundle</span><span class="exp-badge">Experimental</span></button>
         </div>
       </div>
       <div class="console-surface">

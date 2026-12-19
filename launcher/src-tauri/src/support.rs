@@ -1,6 +1,7 @@
 //! Support bundle: one anonymized text report a tester can paste when asking
 //! for help (version, hardware, launcher settings, `LARP_*` values and the end
-//! of the session log). The user folder and name become `<USER>`, other
+//! last game session: its key lines, each warning and error once with a count,
+//! and the end of the log without the periodic counters). The user folder and name become `<USER>`, other
 //! personal paths are cut down to their file name, and anything that looks
 //! like a token, webhook or password is replaced by `<REDACTED>`.
 
@@ -11,6 +12,34 @@ use anyhow::{Context, Result};
 use crate::{config::Config, hardware::Hardware};
 
 pub const LOG_TAIL_LINES: usize = 300;
+/// How much of the end of `launcher.log` is read (it holds many sessions).
+const LOG_READ_BYTES: usize = 24 << 20;
+/// A line whose shape repeats this often in the session is a periodic counter:
+/// it is left out of the tail (its count is in the summary).
+const PERIODIC: usize = 10;
+/// The most distinct warnings and errors listed.
+const MOST_WARNINGS: usize = 80;
+/// The most key lines (settings changes and the like) listed.
+const MOST_KEY_LINES: usize = 120;
+/// Lines longer than this are cut in the summary.
+const LINE_CUT: usize = 400;
+const SESSION_START: &str = "[launcher] Play \u{2022} ";
+const KEY_MARKERS: &[&str] = &[
+    "[launcher] ",
+    "tequila build version",
+    "options set:",
+    "host device: selected hardware adapter",
+    "settings       menu:",
+    "thread policy:",
+    "HDR mode:",
+    "DLSS: NGX core",
+    "frame generation by",
+    "neural rendering:",
+    "panicked",
+    "crash",
+    "device removed",
+    "exit code",
+];
 const REDACTED: &str = "<REDACTED>";
 const SECRET_WORDS: &[&str] = &[
     "token", "secret", "password", "passwd", "pwd", "webhook", "apikey", "api_key", "auth",
@@ -215,12 +244,144 @@ pub fn tail(text: &str, count: usize) -> &str {
     text
 }
 
-fn read_tail(path: &Path, count: usize) -> Option<String> {
+fn read_end(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     // Only the end matters; logs can grow large over many sessions.
-    let start = bytes.len().saturating_sub(count * 400);
+    let start = bytes.len().saturating_sub(LOG_READ_BYTES);
     let text = String::from_utf8_lossy(&bytes[start..]);
-    Some(tail(&text, count).trim_end().to_owned())
+    // Start on a whole line.
+    let text = match (start > 0, text.find('\n')) {
+        (true, Some(at)) => &text[at + 1..],
+        _ => &text[..],
+    };
+    Some(text.to_owned())
+}
+
+/// The last game session in `log`: from its last `Play` line, or all of it.
+pub fn last_session(log: &str) -> &str {
+    match log.rfind(SESSION_START) {
+        Some(at) => &log[log[..at].rfind('\n').map_or(0, |n| n + 1)..],
+        None => log,
+    }
+}
+
+/// A line without its stream and time prefix (`[stderr] 2026-...Z  `).
+fn body(line: &str) -> &str {
+    let rest = line.strip_prefix("[stderr] ").or_else(|| line.strip_prefix("[stdout] ")).unwrap_or(line);
+    match rest.split_once(' ') {
+        Some((stamp, after)) if stamp.len() >= 20 && stamp.ends_with('Z') && stamp.as_bytes()[0].is_ascii_digit() => {
+            after.trim_start()
+        }
+        _ => rest,
+    }
+}
+
+/// The shape of a line: its body with every run of digits as `#`.
+fn shape(line: &str) -> String {
+    let mut out = String::with_capacity(120);
+    let mut digits = false;
+    for c in body(line).chars().take(160) {
+        if c.is_ascii_digit() {
+            if !digits {
+                out.push('#');
+            }
+            digits = true;
+        } else {
+            out.push(c);
+            digits = false;
+        }
+    }
+    out
+}
+
+fn level(line: &str) -> Option<&'static str> {
+    let b = body(line);
+    if b.starts_with("ERROR ") {
+        Some("ERROR")
+    } else if b.starts_with("WARN ") {
+        Some("WARN")
+    } else {
+        None
+    }
+}
+
+fn cut(line: &str) -> String {
+    if line.chars().count() <= LINE_CUT {
+        return line.to_owned();
+    }
+    let mut out: String = line.chars().take(LINE_CUT).collect();
+    out.push_str(" [...]");
+    out
+}
+
+/// What the bundle tells of the last session.
+pub struct LogDigest {
+    pub key_lines: Vec<String>,
+    /// Each distinct warning or error: its count and its first line.
+    pub warnings: Vec<(usize, String)>,
+    pub warning_kinds: usize,
+    pub lines: usize,
+    pub periodic_left_out: usize,
+    pub tail: String,
+}
+
+pub fn digest(log: &str, tail_lines: usize) -> LogDigest {
+    use std::collections::HashMap;
+    let session = last_session(log);
+    let lines: Vec<&str> = session.lines().collect();
+    let mut shapes: HashMap<String, usize> = HashMap::new();
+    for line in &lines {
+        *shapes.entry(shape(line)).or_default() += 1;
+    }
+    let mut key_lines = Vec::new();
+    let mut seen_key: HashMap<String, ()> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut first: HashMap<String, (usize, String)> = HashMap::new();
+    for line in &lines {
+        let lower = line.to_ascii_lowercase();
+        let key = KEY_MARKERS.iter().any(|m| lower.contains(&m.to_ascii_lowercase()));
+        if let Some(level) = level(line) {
+            let k = shape(line);
+            match first.get_mut(&k) {
+                Some(entry) => entry.0 += 1,
+                None => {
+                    let _ = level;
+                    first.insert(k.clone(), (1, cut(line)));
+                    order.push(k);
+                }
+            }
+        } else if key && key_lines.len() < MOST_KEY_LINES && seen_key.insert(shape(line), ()).is_none()
+            || key && line.contains("settings       menu:") && key_lines.len() < MOST_KEY_LINES
+        {
+            key_lines.push(cut(line));
+        }
+    }
+    // Errors first, then the most frequent warnings, each in first-seen order within its count.
+    let warning_kinds = order.len();
+    let mut warnings: Vec<(usize, String)> = order.iter().map(|k| first[k].clone()).collect();
+    warnings.sort_by_key(|(count, line)| (level(line) != Some("ERROR"), std::cmp::Reverse(*count)));
+    warnings.truncate(MOST_WARNINGS);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut periodic_left_out = 0;
+    for line in lines.iter().rev() {
+        if kept.len() == tail_lines {
+            break;
+        }
+        if level(line).is_none() && shapes.get(&shape(line)).is_some_and(|n| *n >= PERIODIC) {
+            periodic_left_out += 1;
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.reverse();
+    LogDigest {
+        key_lines,
+        warnings,
+        warning_kinds,
+        lines: lines.len(),
+        periodic_left_out,
+        tail: kept.iter().map(|l| cut(l)).collect::<Vec<_>>().join("\n"),
+    }
 }
 
 fn gib(bytes: u64) -> String {
@@ -236,7 +397,7 @@ pub struct Inputs<'a> {
     pub last_launch_env: &'a [(String, String)],
     pub inherited_env: &'a [(String, String)],
     pub log_name: &'a str,
-    pub log_tail: Option<String>,
+    pub log: Option<LogDigest>,
 }
 
 pub fn build(inputs: &Inputs, anonymizer: &Anonymizer) -> String {
@@ -310,16 +471,38 @@ pub fn build(inputs: &Inputs, anonymizer: &Anonymizer) -> String {
     let _ = writeln!(s, "== LARP_* inherited from the environment ==");
     write_env(&mut s, inputs.inherited_env, "None.");
 
-    let _ = writeln!(
-        s,
-        "== {} (last {LOG_TAIL_LINES} lines) ==",
-        inputs.log_name
-    );
-    match &inputs.log_tail {
-        Some(text) if !text.is_empty() => {
-            let _ = writeln!(s, "{text}");
+    match &inputs.log {
+        Some(log) if log.lines > 0 => {
+            let _ = writeln!(
+                s,
+                "== {}: last game session ({} lines) ==",
+                inputs.log_name, log.lines
+            );
+            for line in &log.key_lines {
+                let _ = writeln!(s, "{line}");
+            }
+            let _ = writeln!(s);
+            let _ = writeln!(
+                s,
+                "== Warnings and errors of the session ({} kinds, each once with its count) ==",
+                log.warning_kinds
+            );
+            if log.warnings.is_empty() {
+                let _ = writeln!(s, "None.");
+            }
+            for (count, line) in &log.warnings {
+                let _ = writeln!(s, "{count:>6}x {line}");
+            }
+            let _ = writeln!(s);
+            let _ = writeln!(
+                s,
+                "== {} (last {LOG_TAIL_LINES} lines; {} periodic counter lines left out) ==",
+                inputs.log_name, log.periodic_left_out
+            );
+            let _ = writeln!(s, "{}", log.tail);
         }
         _ => {
+            let _ = writeln!(s, "== {} ==", inputs.log_name);
             let _ = writeln!(s, "No session log found.");
         }
     }
@@ -390,7 +573,7 @@ pub fn collect(
         last_launch_env,
         inherited_env: &inherited,
         log_name: "launcher.log",
-        log_tail: read_tail(&logs.join("launcher.log"), LOG_TAIL_LINES),
+        log: read_end(&logs.join("launcher.log")).map(|log| digest(&log, LOG_TAIL_LINES)),
     };
     let anonymizer = Anonymizer::from_env();
     let text = build(&inputs, &anonymizer);
@@ -466,6 +649,58 @@ mod tests {
         assert_eq!(tail("a\nb\nc\nd\n", 2), "c\nd\n");
         assert_eq!(tail("a\nb", 5), "a\nb");
         assert_eq!(tail("a\nb\nc", 1), "c");
+    }
+
+    #[test]
+    fn the_digest_covers_the_last_session_only() {
+        let mut log = String::from("[launcher] Play \u{2022} D:\\old\\tequila.exe\n[stderr] 2026-12-18T10:00:00.000000Z  WARN a: old warning\n");
+        log.push_str("[launcher] Play \u{2022} D:\\new\\tequila.exe\n");
+        log.push_str("[stderr] 2026-12-19T01:28:44.550079Z  INFO tequila: tequila build version=\"0.4.3\"\n");
+        for i in 0..30 {
+            log.push_str(&format!("[stderr] 2026-12-19T01:30:{:02}.000000Z  INFO larp_gpu::t4: P78 counters n={i}\n", i % 60));
+        }
+        for i in 0..5 {
+            log.push_str(&format!("[stderr] 2026-12-19T01:31:0{i}.000000Z  WARN larp_gpu::host: hitch: dt_ms={}.2\n", 60 + i));
+        }
+        log.push_str("[stderr] 2026-12-19T01:32:00.000000Z ERROR larp_gpu::streamline: missing tag\n");
+        log.push_str("[stdout] settings       menu: neural_rendering off -> on, at once\n");
+        log.push_str("[launcher] Play finished\n");
+        let d = digest(&log, 300);
+        assert!(!d.warnings.iter().any(|(_, l)| l.contains("old warning")));
+        assert_eq!(d.warnings[0].0, 1);
+        assert!(d.warnings[0].1.contains("missing tag"));
+        assert_eq!(d.warnings[1].0, 5);
+        assert!(d.key_lines.iter().any(|l| l.contains("build version")));
+        assert!(d.key_lines.iter().any(|l| l.contains("neural_rendering off -> on")));
+        assert!(d.key_lines.iter().any(|l| l.contains("Play finished")));
+        assert_eq!(d.periodic_left_out, 30);
+        assert!(!d.tail.contains("P78"));
+        assert!(d.tail.contains("hitch"));
+    }
+
+    /// `TEQUILA_BUNDLE_SAMPLE=<launcher.log> cargo test -- --ignored print_a_real_digest --nocapture`
+    #[test]
+    #[ignore = "reads a real launcher.log named by TEQUILA_BUNDLE_SAMPLE"]
+    fn print_a_real_digest() {
+        let path = std::env::var("TEQUILA_BUNDLE_SAMPLE").expect("TEQUILA_BUNDLE_SAMPLE");
+        let log = read_end(Path::new(&path)).expect("log");
+        let d = digest(&log, LOG_TAIL_LINES);
+        println!("lines={} kinds={} key={} periodic_out={}", d.lines, d.warning_kinds, d.key_lines.len(), d.periodic_left_out);
+        for l in &d.key_lines {
+            println!("K {l}");
+        }
+        for (n, l) in &d.warnings {
+            println!("W {n:>6}x {}", l.chars().take(160).collect::<String>());
+        }
+        println!("TAIL {} bytes", d.tail.len());
+    }
+
+    #[test]
+    fn shapes_ignore_numbers_and_the_time() {
+        assert_eq!(
+            shape("[stderr] 2026-12-19T01:31:01.000000Z  WARN larp_gpu::host: hitch: dt_ms=61.2"),
+            shape("[stderr] 2026-12-19T01:39:55.123456Z  WARN larp_gpu::host: hitch: dt_ms=79.8")
+        );
     }
 
     #[test]

@@ -296,6 +296,20 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                if let Some(dir) = beside.as_deref()
+                    && follow_matching_engine(
+                        &mut config.paths,
+                        dir,
+                        env!("TEQUILA_BUILD_ID"),
+                        crate::updater::installed_build_id,
+                    )
+                {
+                    eprintln!(
+                        "launcher: the saved tequila.exe is from another release; using the one beside this launcher ({})",
+                        config.paths.larp_exe.display()
+                    );
+                    dirty = true;
+                }
                 let clamped = match config.launch.subrender_workers {
                     0 => 0,
                     n => n.clamp(5, 8),
@@ -568,6 +582,31 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     false
 }
 
+/// A release extracted into a new folder and started from its own launcher
+/// kept running the engine of the old folder, whose path was saved. When the
+/// `tequila.exe` beside this launcher is from this launcher's release and the
+/// saved one is not, the saved path moves to it. An engine of the same
+/// release elsewhere, or one beside that is from another release, is kept.
+pub fn follow_matching_engine(
+    paths: &mut Paths,
+    beside: &Path,
+    own_id: &str,
+    read_id: impl Fn(&Path) -> Option<String>,
+) -> bool {
+    let candidate = beside.join("tequila.exe");
+    if !candidate.is_file() || paths.larp_exe == candidate {
+        return false;
+    }
+    if read_id(&candidate).as_deref() != Some(own_id) {
+        return false;
+    }
+    if paths.larp_exe.is_file() && read_id(&paths.larp_exe).as_deref() == Some(own_id) {
+        return false;
+    }
+    paths.larp_exe = candidate;
+    true
+}
+
 /// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
 /// subrender workers by default, indistinguishable from a choice; with async
 /// compute requested, 1 render + 8x2 contexts exceed the title's 12 and its
@@ -764,6 +803,34 @@ mod tests {
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.launch.rt, "hardware");
+    }
+
+    #[test]
+    fn follows_the_engine_of_this_launchers_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old");
+        let new_dir = tmp.path().join("new");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        let old = old_dir.join("tequila.exe");
+        let new = new_dir.join("tequila.exe");
+        fs::write(&old, b"old").unwrap();
+        fs::write(&new, b"new").unwrap();
+        let ids = |p: &Path| Some(if p.starts_with(&new_dir) { "NEW".to_owned() } else { "OLD".to_owned() });
+        let mut paths = Paths { larp_exe: old.clone(), ..Paths::default() };
+        assert!(follow_matching_engine(&mut paths, &new_dir, "NEW", ids));
+        assert_eq!(paths.larp_exe, new);
+        // Already on it: nothing to do.
+        assert!(!follow_matching_engine(&mut paths, &new_dir, "NEW", ids));
+        // The engine beside is from another release than the launcher: keep the saved one.
+        let mut paths = Paths { larp_exe: old.clone(), ..Paths::default() };
+        assert!(!follow_matching_engine(&mut paths, &new_dir, "OTHER", ids));
+        assert_eq!(paths.larp_exe, old);
+        // The saved engine already matches this launcher: keep it.
+        let same = |_: &Path| Some("NEW".to_owned());
+        let mut paths = Paths { larp_exe: old.clone(), ..Paths::default() };
+        assert!(!follow_matching_engine(&mut paths, &new_dir, "NEW", same));
+        assert_eq!(paths.larp_exe, old);
     }
 
     #[test]
