@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Title memory by address, for translated shaders that read and write
 //! through raw 40-bit addresses (`larp_shader::emit::SLOT_MEMORY`: the
 //! title's programs that walk the console's ray-tracing structures, the
@@ -157,6 +158,27 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
+/// # Safety
+/// `directory` must be mapped writable for `entries.len()` dwords.
+unsafe fn publish_pages(directory: *mut u32, entries: &[u32], pages: &[u32]) {
+    if pages.is_empty() {
+        return;
+    }
+    for &page in pages {
+        let at = page as usize * 2 + 1;
+        let offset = entries[at];
+        // SAFETY: the mirror bounds the mapping.
+        unsafe { directory.add(at).write_volatile(offset) };
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    for &page in pages {
+        let at = page as usize * 2;
+        let number = entries[at];
+        // SAFETY: the mirror bounds the mapping.
+        unsafe { directory.add(at).write_volatile(number) };
+    }
+}
+
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
@@ -295,11 +317,13 @@ impl Memory {
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     if self.entry(at / PAGE).0 == 0 {
-                        self.fill(at / PAGE, n as u32 + 1, (at - first) as u32);
+                        self.note(at / PAGE, n as u32 + 1, (at - first) as u32);
                         pages.push((at / PAGE) as u32);
                     }
                     at += PAGE;
                 }
+                // Publish every offset before any copy number, with one fence per batch.
+                self.publish(&pages);
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -330,21 +354,25 @@ impl Memory {
         (self.entries[at], self.entries[at + 1])
     }
 
-    /// Fills directory entry `page`: the offset first, then the number, so
-    /// that a shader that sees the number sees the offset too (the fence
-    /// keeps the order for a directory in the card's memory, whose mapping
-    /// combines writes).
+    /// Publish one page added to an already numbered copy.
     fn fill(&mut self, page: u64, n: u32, offset: u32) {
+        self.note(page, n, offset);
+        self.publish(&[page as u32]);
+    }
+
+    /// Notes directory entry `page` on the CPU only; [`Memory::publish`]
+    /// writes it to the directory.
+    fn note(&mut self, page: u64, n: u32, offset: u32) {
         let at = page as usize * 2;
         self.entries[at + 1] = offset;
         self.entries[at] = n;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.add(1).write_volatile(offset);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.write_volatile(n);
-        }
+    }
+
+    /// The directory can be write-combined. Shaders that see a nonzero
+    /// number must also see the corresponding offset.
+    fn publish(&mut self, pages: &[u32]) {
+        // SAFETY: the directory maps exactly as many dwords as the CPU mirror.
+        unsafe { publish_pages(self.directory.1, &self.entries, pages) };
     }
 
     /// Empties directory entry `page`: the number first, so that a shader
@@ -698,4 +726,24 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directory_publish_only_updates_the_noted_pages() {
+        let entries = [1, 0, 2, 0, 1, 2 << 16, 1, 3 << 16, 0, 0];
+        let mut directory = [0, 0, 9, 123, 0, 0, 0, 0, 0, 0];
+        // SAFETY: this writable array is the size of the mirror.
+        unsafe {
+            publish_pages(directory.as_mut_ptr(), &entries, &[]);
+            assert_eq!(directory, [0, 0, 9, 123, 0, 0, 0, 0, 0, 0]);
+            publish_pages(directory.as_mut_ptr(), &entries, &[0, 2, 3]);
+            assert_eq!(directory, [1, 0, 9, 123, 1, 2 << 16, 1, 3 << 16, 0, 0]);
+            publish_pages(directory.as_mut_ptr(), &entries, &[1]);
+            assert_eq!(directory, entries);
+        }
+    }
 }
