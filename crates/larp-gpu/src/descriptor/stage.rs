@@ -297,7 +297,7 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
-    resource: Option<ID3D12Resource>,
+    resource: Option<super::host::KeptResource>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -315,7 +315,7 @@ impl Drop for Staged {
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire(resource);
+            resource.retire();
         }
     }
 }
@@ -504,7 +504,7 @@ unsafe impl Sync for FrameSet {}
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
-    resources: Vec<ID3D12Resource>,
+    resources: Vec<super::host::KeptResource>,
     /// `resources` by pointer once there are more than [`HELD_LOOK`]
     /// ([`hold_once`]).
     held: RawSet,
@@ -578,8 +578,7 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
-        use windows::core::Interface;
+    fn add(&self, heap: &Heap, framed: Framed, resource: Option<super::host::KeptResource>) -> (Arc<Framed>, u32) {
         let slot = framed.slot;
         let range = framed.range;
         // Before it is among the set's views: a change that does not find
@@ -605,7 +604,7 @@ impl FrameSet {
         inner.slots.push(slot);
         if let Some(resource) = resource {
             let SetInner { resources, held, .. } = &mut *inner;
-            hold_once(resources, held, resource, |r| r.as_raw() as usize);
+            hold_once(resources, held, resource, super::host::KeptResource::key);
         }
         inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
@@ -719,7 +718,7 @@ impl Drop for Ended {
         drop(framed);
         // A running submission may still read them.
         for resource in resources {
-            crate::host::retire(resource);
+            resource.retire();
         }
     }
 }
@@ -823,12 +822,11 @@ impl Drop for Live {
     }
 }
 
-/// Changes of the host copies buffer views find by address, and of the
-/// placed textures there ([`placed_texture_changed`]): a count, and the
+/// Changes of the host copies buffer views find by address: a count, and the
 /// last [`LOG`] of them as (count after it, start, end).
 static SEQ: AtomicU64 = AtomicU64::new(0);
 /// Changes of the host copies buffer views find by address alone
-/// ([`changed`], not [`placed_texture_changed`]): what `crate::shadow`'s
+/// ([`changed`]): what `crate::shadow`'s
 /// `find` answers can change only with these ([`buffer_seq`]). On a line
 /// of its own, off the one every vertex, index and root buffer lookup
 /// reads ([`SEQ`]'s neighbours stay hot with texture traffic).
@@ -866,6 +864,25 @@ pub(crate) fn note_published() {
 
 fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
+}
+
+/// The same for placed textures' first levels shown
+/// ([`placed_mip_changed`]): a stripe by address, so such a change moves no
+/// [`SEQ`] (every draw's buffer memo and every range check) and only a
+/// making of a view at a colliding address is retried. Adapted from
+/// larp-more-better v0.7.0, GPL-3.0-or-later.
+static PLACED_MIP_VERSIONS: [AtomicU64; 1 << 12] = [const { AtomicU64::new(0) }; 1 << 12];
+
+fn placed_mip_version(address: u64) -> &'static AtomicU64 {
+    let mut h = KeyHasher::default();
+    h.write_u64(address);
+    &PLACED_MIP_VERSIONS[(h.finish() >> 40) as usize % PLACED_MIP_VERSIONS.len()]
+}
+
+/// The version a making of a view whose range starts at `start` stamps:
+/// a mip handle's, else a placed address's stripe.
+fn making_version(start: u64) -> &'static AtomicU64 {
+    if crate::mips::is_handle(start) { mip_version(start) } else { placed_mip_version(start) }
 }
 
 /// After a registry transaction, once per distinct changed handle. Publish
@@ -930,54 +947,30 @@ pub(crate) fn changed(start: u64, end: u64) {
     invalidate(start, end, true);
 }
 
-/// What `crate::resource`'s `object_at` (or the texture registry) says for
-/// `address` may be another answer from now on: the staged views of a
-/// placed texture there answer no more and are made again at their next
-/// use. Not a change of any buffer's host copy, so [`buffer_seq`] stays
-/// (larp-more-better v0.6.1, GPL-3.0-or-later, B7); the shared history and
-/// every range check still see it ([`seq`], [`changes_in`]).
-pub(crate) fn placed_texture_changed(address: u64) {
-    invalidate(address, address.saturating_add(1), false);
-}
-
 /// The first level a placed texture at `address` is shown from changed
 /// (`crate::texevents`' filled levels): its staged views answer no more
-/// ([`placed_texture_changed`]) and the views of [`PLACED_TABLE`] that
-/// begin there end ([`left`]), so no draw goes on picking a staged SRV of
-/// the old first level. Ported from larp-more-better v0.6.1
-/// (GPL-3.0-or-later), A1.
+/// ([`meet_ranged`]) and the views of [`PLACED_TABLE`] that begin there end
+/// ([`left`]), so no draw goes on picking a staged SRV of the old first
+/// level. Targeted: the address's [`placed_mip_version`] stripe moves (a
+/// making there that began before is retried, [`met_while_made`]), never
+/// [`SEQ`], [`BUFFER_SEQ`] or the change history, so a streaming burst no
+/// longer drops every draw's memo (the ADS mip-invalidation hitches).
+/// Ported from larp-more-better v0.6.1 (A1) and v0.7.0, GPL-3.0-or-later.
 #[inline(never)]
 pub(crate) fn placed_mip_changed(address: u64) {
-    placed_texture_changed(address);
-    left(address, address.saturating_add(1));
+    let end = address.saturating_add(1);
+    placed_mip_version(address).fetch_add(1, SeqCst);
+    count(N::MipChanges);
+    meet_ranged(address, end);
+    left(address, end);
+    moved_now();
 }
 
-/// [`changed`] (`buffer`: a buffer view's host copy may be another) or
-/// [`placed_texture_changed`].
-fn invalidate(start: u64, end: u64, buffer: bool) {
-    if end <= start {
-        return;
-    }
-    if crate::descriptor::v2_fast::env_enabled() {
-        if buffer {
-            BUFFER_RING.push(start, end);
-        }
-        ALL_RING.push_with_seq(start, end, &SEQ, buffer.then_some(&BUFFER_SEQ));
-    } else {
-        let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-        // Publish the buffer change first: a bind that reads the new SEQ
-        // must never keep a buffer answer from before this change.
-        if buffer {
-            BUFFER_SEQ.fetch_add(1, SeqCst);
-        }
-        // Under the lock: the log's counts are in order. (After the change
-        // itself: a making that began after this count saw the change.)
-        let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
-    }
+/// The staged views whose range meets `[start, end)` answer no more: kept
+/// views' entries, placed textures' and mip handles' entries, and the views
+/// kept by address. Called after the change is counted: a making that does
+/// not find it here sees it by its stamps.
+fn meet_ranged(start: u64, end: u64) {
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
@@ -1008,6 +1001,34 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+}
+
+/// [`changed`] (`buffer`: a buffer view's host copy may be another).
+fn invalidate(start: u64, end: u64, buffer: bool) {
+    if end <= start {
+        return;
+    }
+    if crate::descriptor::v2_fast::env_enabled() {
+        if buffer {
+            BUFFER_RING.push(start, end);
+        }
+        ALL_RING.push_with_seq(start, end, &SEQ, buffer.then_some(&BUFFER_SEQ));
+    } else {
+        let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        // Publish the buffer change first: a bind that reads the new SEQ
+        // must never keep a buffer answer from before this change.
+        if buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
+        // Under the lock: the log's counts are in order. (After the change
+        // itself: a making that began after this count saw the change.)
+        let seq = SEQ.fetch_add(1, SeqCst) + 1;
+        if log.len() == LOG {
+            log.pop_front();
+        }
+        log.push_back((seq, start, end));
+    }
+    meet_ranged(start, end);
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
     // (Read after the count: a view made there meanwhile sees the change
@@ -1075,7 +1096,7 @@ pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
 
-/// The count of changes told ([`changed`], [`placed_texture_changed`]): an
+/// The count of changes told ([`changed`]): an
 /// answer of `crate::shadow`'s `find` taken while it was this count is what
 /// `find` gives while it still is.
 #[inline]
@@ -1164,12 +1185,26 @@ fn long_history_bounds_single_view_checks_without_missing_overlaps() {
 pub(crate) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u64(u64::from(b));
+
+    // Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
+    // Hash descriptor byte slices a word at a time. Include their length
+    // and delimit the tail so trailing zeroes remain significant.
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        self.write_u64((bytes.len() as u64).wrapping_add(1));
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.write_u64(u64::from_le_bytes(*chunk));
+            bytes = rest;
+        }
+        if !bytes.is_empty() {
+            let mut tail = [0; 8];
+            tail[..bytes.len()].copy_from_slice(bytes);
+            tail[bytes.len()] = 1;
+            self.write_u64(u64::from_le_bytes(tail));
         }
     }
     fn write_u64(&mut self, x: u64) {
@@ -1184,6 +1219,25 @@ impl Hasher for KeyHasher {
     }
     fn write_u8(&mut self, x: u8) {
         self.write_u64(u64::from(x));
+    }
+}
+
+#[test]
+fn chunked_hash_includes_length_full_words_and_tail() {
+    let hash = |bytes: &[u8]| {
+        let mut h = KeyHasher::default();
+        h.write(bytes);
+        h.finish()
+    };
+    let mut hashes = std::collections::HashSet::new();
+    for len in 0..=33 {
+        let mut bytes = [0; 33];
+        assert!(hashes.insert(hash(&bytes[..len])));
+        for i in 0..len {
+            bytes[i] = 1;
+            assert!(hashes.insert(hash(&bytes[..len])));
+            bytes[i] = 0;
+        }
     }
 }
 
@@ -2368,14 +2422,18 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
 /// Checked under the relevant range index lock, before publishing a key.
 /// Preserve the ordinary change check as well for every kind of view.
 fn met_while_made(range: (u64, u64), stamp: u64, mip_stamp: u64) -> bool {
-    (crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp)
-        || (SEQ.load(SeqCst) != stamp && met_since(stamp, range))
+    mip_moved(range, mip_stamp) || (SEQ.load(SeqCst) != stamp && met_since(stamp, range))
+}
+
+/// Whether the mip handle or placed address `range` starts at changed
+/// since `mip_stamp` ([`making_version`]).
+fn mip_moved(range: (u64, u64), mip_stamp: u64) -> bool {
+    making_version(range.0).load(SeqCst) != mip_stamp
 }
 
 fn met_while_making(kept: &Kept, range: (u64, u64), mip_stamp: u64) -> bool {
     if let Some(stamp) = kept.buffer_stamp {
-        (crate::mips::is_handle(range.0) && mip_version(range.0).load(SeqCst) != mip_stamp)
-            || buffer_met_since(stamp, range)
+        mip_moved(range, mip_stamp) || buffer_met_since(stamp, range)
     } else {
         met_while_made(range, kept.stamp, mip_stamp)
     }
@@ -2422,10 +2480,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
     let range = range(&view);
-    let mip_stamp = match range {
-        Some((handle, _)) if crate::mips::is_handle(handle) => mip_version(handle).load(SeqCst),
-        _ => 0,
-    };
+    let mip_stamp = range.map_or(0, |(start, _)| making_version(start).load(SeqCst));
     let placed = matches!(view, View::Placed(..));
     let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     let buffer_stamp = (buffer && super::v2_fast::env_enabled()).then(|| BUFFER_RING.seq());
@@ -2480,7 +2535,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
-    let shows = resource.as_ref().map(windows::core::Interface::as_raw);
+    let shows = resource.as_ref().map(|r| windows::core::Interface::as_raw(&**r));
     let texture = if buffer || null { None } else { super::host::texture_use(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
@@ -3609,7 +3664,7 @@ mod w5a_tests {
         let addr = 0xFA00_0000_0000_0100_u64;
         let (seq_before, buffer_before) = counts();
         for _ in 0..10 {
-            placed_texture_changed(addr);
+            invalidate(addr, addr + 1, false);
         }
         let (seq_after, buffer_after) = counts();
         // Others' buffer changes move both counts alike; others' texture
@@ -3632,7 +3687,7 @@ mod w5a_tests {
         }
         let range = (0xCAFE_1234_8000_0100, 0xCAFE_1234_8000_0120);
         let stamp = BUFFER_RING.seq();
-        placed_texture_changed(range.0);
+        invalidate(range.0, range.0 + 1, false);
         assert!(!buffer_met_since(stamp, range));
         changed(range.0 + 1, range.1);
         assert!(buffer_met_since(stamp, range));
@@ -3651,21 +3706,32 @@ mod w5a_tests {
         assert!(buffer_seq() <= seq());
     }
 
-    /// A1 (larp-more-better v0.6.1): a change of a placed texture's first
-    /// level shown ends the entries named for views there (as `left`) and
-    /// is told as a change (staged views met answer no more).
+    /// A1 (larp-more-better v0.6.1/v0.7.0): a change of a placed
+    /// texture's first level shown ends the entries named for views there
+    /// (as `left`) and moves the address's making stripe, so a making that
+    /// began before it is retried; the shared history is not touched.
     #[test]
-    fn placed_mip_changed_ends_named_entries_and_tells_the_change() {
+    fn placed_mip_changed_ends_named_entries_and_moves_its_stripe() {
         let addr = 0xFA00_0000_0001_0000_u64;
         let key = 0x5A5A_0000_0000_0001_u64;
         let Some((i, generation)) = named(key, addr) else { return };
-        let (seq_before, _) = counts();
+        let stripe = placed_mip_version(addr).load(SeqCst);
+        let moved_before = moved();
         placed_mip_changed(addr);
         let entry = PLACED_TABLE.made(i).unwrap();
         assert_ne!(entry.generation.load(Acquire), generation);
         assert!(NAMED.lock().unwrap().as_ref().unwrap().by_record.get(&key).is_none());
-        assert!(counts().0 > seq_before);
-        assert!(met_since(seq_before, (addr, addr + 1)));
+        assert!(moved() > moved_before);
+        assert_ne!(placed_mip_version(addr).load(SeqCst), stripe);
+        // A making at an ordinary (non-handle) address that began before
+        // the change is retried; one that began after is not.
+        let at = 0x0000_0123_4560_0000_u64;
+        assert!(!crate::mips::is_handle(at));
+        let making = making_version(at).load(SeqCst);
+        placed_mip_changed(at);
+        let stamp = SEQ.load(SeqCst);
+        assert!(met_while_made((at, at + 1), stamp, making));
+        assert!(!met_while_made((at, at + 1), stamp, making_version(at).load(SeqCst)));
     }
 }
 
@@ -4160,7 +4226,7 @@ mod tests {
                 LAST_NULL_UAV.take(),
                 Some((at, D3D12_UAV_DIMENSION_TEXTURE2D))
             );
-            Arc::get_mut(&mut kept).unwrap().staged.resource = Some(resource);
+            Arc::get_mut(&mut kept).unwrap().staged.resource = Some(resource.into());
             write_shift(Some(shifts), index, 12);
 
             let mut live = Live::default();

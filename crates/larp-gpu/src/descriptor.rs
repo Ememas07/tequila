@@ -1127,7 +1127,10 @@ fn shape_number(shape: Shape) -> Option<u32> {
 fn shape_lookup(shape: &Shape) -> ShapeFound {
     let h = shape_hash(shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
-    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
+    // `LARP_PLACED_WORDS_FAST` (default on; larp-more-better v0.7.0's name
+    // for this per-thread path): off, every placed view's record looks its
+    // shape up in the global index.
+    let known = crate::perf_flags::placed_words_fast().then(|| SHAPE_NUMBERS.with_borrow_mut(|kept| {
         let ways = kept.get_mut(set)?;
         if let Some(c) = &ways[0] && c.hash == h && c.shape == *shape {
             return Some(c.number);
@@ -1138,7 +1141,7 @@ fn shape_lookup(shape: &Shape) -> ShapeFound {
             return Some(number);
         }
         None
-    });
+    })).flatten();
     if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
         SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2275,11 +2278,31 @@ pub(crate) fn record_words(handle: u64) -> [u64; 4] {
 
 /// Snapshot live view slots in entry order. The caller verifies the masked
 /// indices against the heap extent before batching (as for `record_words`).
-#[inline]
+/// (The draw path reads into uninitialized slots: [`read_records_table_batch_uninit`].)
+#[cfg(test)]
 pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: u32, out: &mut [[u64; 4]]) {
+    table_batch(table, entries, index_mask, out, std::convert::identity);
+}
+
+/// Same contract as [`read_records_table_batch`], writing straight into
+/// uninitialized slots (a caller's `spare_capacity_mut`) so it zero-fills
+/// none first. Every output is initialized on return, missing slots and
+/// striped retries included. Adapted from VODKA v0.8.0, GPL-3.0-or-later.
+#[inline]
+pub(crate) fn read_records_table_batch_uninit(
+    table: u64,
+    entries: &[u32],
+    index_mask: u32,
+    out: &mut [std::mem::MaybeUninit<[u64; 4]>],
+) {
+    table_batch(table, entries, index_mask, out, std::mem::MaybeUninit::new);
+}
+
+#[inline]
+fn table_batch<O>(table: u64, entries: &[u32], index_mask: u32, out: &mut [O], pack: impl Fn([u64; 4]) -> O) {
     assert_eq!(entries.len(), out.len());
     if table == 0 {
-        out.fill([0; 4]);
+        out.fill_with(|| pack([0; 4]));
         return;
     }
     read_records_batch(
@@ -2287,6 +2310,7 @@ pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: 
         out,
         |&entry| table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0),
         read_words::<8>,
+        pack,
     );
 }
 
@@ -2295,18 +2319,29 @@ pub(crate) fn read_records_table_batch(table: u64, entries: &[u32], index_mask: 
 #[inline]
 pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
     assert_eq!(handles.len(), out.len());
-    read_records_batch(handles, out, |&handle| handle, read_words::<8>);
+    read_records_batch(handles, out, |&handle| handle, read_words::<8>, std::convert::identity);
+}
+
+/// Same contract as [`read_records_handles`], writing straight into
+/// uninitialized slots (see [`read_records_table_batch_uninit`]).
+#[inline]
+pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [std::mem::MaybeUninit<[u64; 4]>]) {
+    assert_eq!(handles.len(), out.len());
+    read_records_batch(handles, out, |&handle| handle, read_words::<8>, std::mem::MaybeUninit::new);
 }
 
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
+/// Every output is written: a slot with no record or met by a writer in the
+/// first pass is written in the second.
 #[inline]
-fn read_records_batch<T>(
+fn read_records_batch<T, O>(
     entries: &[T],
-    out: &mut [[u64; 4]],
+    out: &mut [O],
     handle_of: impl Fn(&T) -> u64,
     mut read: impl FnMut(u64) -> [u32; 8],
+    pack: impl Fn([u64; 4]) -> O,
 ) {
     use std::sync::atomic::Ordering;
     const CHUNK: usize = 32;
@@ -2321,10 +2356,10 @@ fn read_records_batch<T>(
         }
         for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
             if handle == 0 || handle > u64::MAX - 31 {
-                *words = [0; 4];
+                *words = pack([0; 4]);
             } else if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
-                *words = unsafe { std::mem::transmute(read(handle)) };
+                *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read(handle)) });
             }
         }
         // Pair with writing()'s release fence before validating every counter.
@@ -2336,7 +2371,7 @@ fn read_records_batch<T>(
             {
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
-                *words = unsafe { std::mem::transmute(read_striped(handle, || read(handle))) };
+                *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read_striped(handle, || read(handle))) });
             }
         }
     }
@@ -3100,7 +3135,7 @@ mod placed_view_tests {
                     }
                     slots[i][j].load(Relaxed)
                 })
-            });
+            }, std::convert::identity);
             assert!(reads >= 2);
             assert_eq!(out[43], [0x0000_0001_0000_0001; 4]);
         });
@@ -3117,13 +3152,40 @@ mod placed_view_tests {
                 read_records_batch(&entries, &mut out, handle, |h| {
                     let slot = &slots[((h - table) / 32) as usize];
                     std::array::from_fn(|j| slot[j].load(Relaxed))
-                });
+                }, std::convert::identity);
                 for words in &out {
                     let value = words[0] as u32;
                     assert_eq!(*words, [u64::from(value) * 0x1_0000_0001; 4]);
                 }
             }
         });
+    }
+
+    #[test]
+    fn uninit_batch_reads_initialize_every_slot_like_the_zeroed_ones() {
+        use std::mem::MaybeUninit;
+        let records: Vec<[u32; 8]> = (0..70u32).map(|i| [VIEW_TAG, i, 1, i, i, i, i, i]).collect();
+        let table = records.as_ptr() as u64;
+        let entries: Vec<u32> = (0..70).rev().collect();
+        let mut want = vec![[0; 4]; entries.len()];
+        read_records_table_batch(table, &entries, u32::MAX, &mut want);
+        let mut got: Vec<[u64; 4]> = Vec::with_capacity(entries.len());
+        read_records_table_batch_uninit(table, &entries, u32::MAX, &mut got.spare_capacity_mut()[..entries.len()]);
+        // SAFETY: the batch read wrote every slot.
+        unsafe { got.set_len(entries.len()) };
+        assert_eq!(got, want);
+        let handles = [0, table + 32 * 5, u64::MAX];
+        let mut out = [MaybeUninit::uninit(); 3];
+        read_records_handles_uninit(&handles, &mut out);
+        // SAFETY: as above.
+        let out = out.map(|w| unsafe { w.assume_init() });
+        assert_eq!(out[0], [0; 4]);
+        assert_eq!(out[2], [0; 4]);
+        assert_eq!(out[1], want[64]);
+        let mut none = [MaybeUninit::uninit(); 2];
+        read_records_table_batch_uninit(0, &[1, 2], u32::MAX, &mut none);
+        // SAFETY: as above.
+        assert_eq!(none.map(|w| unsafe { w.assume_init() }), [[0; 4]; 2]);
     }
 
     #[test]

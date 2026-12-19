@@ -1,4 +1,4 @@
-// Adapted from larp-more-better v0.6.3 (GPL-3.0-or-later).
+// Adapted from larp-more-better v0.6.3 and VODKA v0.8.0 (GPL-3.0-or-later).
 //! Sub-allocator for small CPU-visible VRAM (`GPU_UPLOAD`) buffers.
 //!
 //! D3D12 committed buffers are rounded up to 64 KiB by the runtime. In dense
@@ -25,10 +25,20 @@
 //!   zero-initialized buffer invariant holds identically.
 //! - Completely empty `4 MiB` slabs (`live == 0 && retiring == 0`) are dropped
 //!   immediately outside the pool lock, returning VRAM to WDDM.
+//! - A slice is leased by handles ([`DirectLease`]): the copy's own, and one
+//!   per host descriptor that views it ([`pin_view`], VODKA v0.8.0). The
+//!   slice retires only when the last handle goes, so a descriptor slot the
+//!   title has not rewritten never reads a slice handed to another buffer.
+//!   Every handle is paired with a COM reference to the slab its owner holds
+//!   longer than the handle; a slab whose references exceed its pool's and
+//!   its handles' has an unpinned viewer, and its retirements wait.
+//! - Each slice reserves [`crate::descriptor::host::VIEW_SLACK`] bytes past
+//!   the payload (VODKA v0.8.0 #5522), so a typed view's tail stays inside
+//!   its own slice and is never clamped short.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -42,10 +52,14 @@ const SLAB_SIZE: u64 = 4 << 20;
 /// Largest usable extent inside a slab that is an exact multiple of [`ALIGN`].
 const USABLE: u64 = (SLAB_SIZE / ALIGN) * ALIGN;
 
-/// Largest title buffer eligible for sub-allocation (`48 KiB = 32 * 1536`).
+/// Largest slice, typed view slack included (`48 KiB = 32 * 1536`).
 /// Larger buffers already achieve >= 75% efficiency in their own 64 KiB committed
 /// allocation and would fragment `4 MiB` slabs.
 pub(crate) const MAX_SLICE: u64 = 48 << 10;
+
+/// Largest title buffer eligible for sub-allocation: the typed view tail
+/// (VODKA v0.8.0 #5522) must stay inside the slice, even at the cap.
+const MAX_PAYLOAD: u64 = MAX_SLICE - crate::descriptor::host::VIEW_SLACK;
 
 // memory.rs builds page-wide views with resource and copy bases both at zero.
 const _: () = assert!(MAX_SLICE < crate::pager::PAGE as u64);
@@ -108,6 +122,22 @@ struct Slab {
     data: *mut u8,
     gpu: u64,
     ranges: SlabRanges,
+    /// Live slices by offset: their length and their lease, for
+    /// [`pin_view`]. An entry leaves when its lease retires.
+    leases: BTreeMap<u64, (u64, Weak<LeaseCore>)>,
+    /// Live [`DirectLease`] handles of this slab's slices. Each one's owner
+    /// holds a COM reference to `buffer` for longer than the handle.
+    handles: Arc<AtomicU32>,
+}
+
+impl Slab {
+    /// Whether a COM reference to `buffer` is held by something that leases
+    /// no slice: a view of the slab without a pin. Every reference beyond
+    /// the pool's is paired with a handle taken after it and let go before
+    /// it, so the count of handles never exceeds those references.
+    fn unpinned_viewers(&self) -> bool {
+        crate::host::references(&self.buffer) != 1 + self.handles.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Default)]
@@ -197,12 +227,11 @@ impl SlabPool {
                 continue;
             }
             let empty = if let Some(slab) = self.slabs.get_mut(&item.slab_id) {
-                // This branch's descriptor slots retain a COM reference, not a slice
-                // lease. The pool and each live Shadow own one reference each.
-                // Both Shadow and DirectAlloc retire before dropping their resource,
-                // so this baseline never includes an already released reference.
-                // External views can keep an old slice addressable past its fence.
-                if crate::host::references(&slab.buffer) != 1 + slab.ranges.live {
+                // Host descriptors pin the slice they view (`pin_view`), so a
+                // live view keeps its own slice and no other. A COM reference
+                // without a handle (a view made with no pin) may still
+                // address this retired slice: wait for it to go.
+                if slab.unpinned_viewers() {
                     item.retired_at = crate::host::started().saturating_add(1);
                     self.retired.push_back(item);
                     continue;
@@ -249,23 +278,24 @@ fn pool_for(kind: PoolKind) -> &'static Mutex<SlabPool> {
     }
 }
 
-/// Owned lease for a slice inside a `DirectSlab`. When dropped, retires the
-/// slice behind the latest started submission so no in-flight GPU work can
-/// alias the memory before reuse.
-pub(crate) struct DirectLease {
+/// A slice inside a `DirectSlab`, shared by every [`DirectLease`] handle of
+/// it. When the last handle goes, retires the slice behind the next
+/// submission so no in-flight GPU work can alias the memory before reuse.
+struct LeaseCore {
     kind: PoolKind,
     slab_id: u64,
-    pub(crate) offset: u64,
-    pub(crate) alloc_len: u64,
+    offset: u64,
+    alloc_len: u64,
 }
 
-impl DirectLease {
+impl LeaseCore {
     fn retire(&self, retired_at: u64) {
         STATS[2].fetch_sub(1, Ordering::Relaxed);
         STATS[3].fetch_sub(self.alloc_len, Ordering::Relaxed);
         let mut pool = pool_for(self.kind).lock().unwrap_or_else(|e| e.into_inner());
         let slab = pool.slabs.get_mut(&self.slab_id).expect("live direct slab");
         slab.ranges.retire();
+        slab.leases.remove(&self.offset);
         pool.retired.push_back(Retired {
             slab_id: self.slab_id,
             offset: self.offset,
@@ -275,7 +305,7 @@ impl DirectLease {
     }
 }
 
-impl Drop for DirectLease {
+impl Drop for LeaseCore {
     fn drop(&mut self) {
         // Always retire behind the NEXT submission (`started() + 1`): a lease
         // dropped while a command list is still being recorded (before
@@ -286,9 +316,79 @@ impl Drop for DirectLease {
     }
 }
 
+/// A handle on a slice inside a `DirectSlab`: the copy's own, or a host
+/// descriptor's ([`pin_view`]). The slice retires when its last handle goes.
+/// Its owner holds a COM reference to the slab for longer than the handle
+/// (taken before it, let go after it: [`Slab::unpinned_viewers`]).
+/// Adapted from VODKA v0.8.0 (`Arc<DirectLease>` view pinning),
+/// GPL-3.0-or-later.
+pub(crate) struct DirectLease {
+    pub(crate) offset: u64,
+    pub(crate) alloc_len: u64,
+    core: Arc<LeaseCore>,
+    handles: Arc<AtomicU32>,
+}
+
+impl DirectLease {
+    fn of(core: Arc<LeaseCore>, handles: Arc<AtomicU32>) -> Self {
+        handles.fetch_add(1, Ordering::AcqRel);
+        Self { offset: core.offset, alloc_len: core.alloc_len, core, handles }
+    }
+
+    /// Another handle on the same slice. The caller must already hold its
+    /// own COM reference to the slab and keep it past this handle.
+    pub(crate) fn pin(&self) -> Self {
+        Self::of(self.core.clone(), self.handles.clone())
+    }
+
+    /// The slice this leases, as one word: the same for every handle of
+    /// it, and no other live slice's (or object's) while a handle lives.
+    pub(crate) fn key(&self) -> usize {
+        Arc::as_ptr(&self.core) as usize
+    }
+}
+
+impl Drop for DirectLease {
+    fn drop(&mut self) {
+        // Count the handle out before the core: its retirement (the last
+        // handle's) runs as `core` drops, after this.
+        self.handles.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A new handle on the live slice of slab `resource` that byte `offset`
+/// lies in, for a host descriptor about to view it; `None` if `resource` is
+/// no direct slab or no live slice holds `offset` (the view is then guarded
+/// only by [`Slab::unpinned_viewers`]). The caller must already hold its own
+/// COM reference to `resource` and keep it past the handle.
+pub(crate) fn pin_view(resource: &ID3D12Resource, offset: u64) -> Option<DirectLease> {
+    if STATS[0].load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    // SAFETY: a live resource; its description is immutable.
+    if unsafe { resource.GetDesc() }.Width != SLAB_SIZE {
+        return None;
+    }
+    use windows::core::Interface;
+    let raw = resource.as_raw();
+    for kind in [PoolKind::Uploaded, PoolKind::Taken] {
+        let pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slab) = pool.slabs.values().find(|slab| slab.buffer.as_raw() == raw) else { continue };
+        let (&at, (len, lease)) = slab.leases.range(..=offset).next_back()?;
+        if offset >= at + len {
+            return None;
+        }
+        // A core whose last handle is going cannot be upgraded: its slice
+        // retires and the unpinned view waits on the reference count.
+        let core = lease.upgrade()?;
+        return Some(DirectLease::of(core, slab.handles.clone()));
+    }
+    None
+}
+
 /// Result of a successful sub-allocation from [`alloc`].
 pub(crate) struct DirectAlloc {
-    // Drop before the resource. See SlabPool::drain_retired.
+    // Drop before the resource. See Slab::unpinned_viewers.
     pub(crate) lease: DirectLease,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) gpu: u64,
@@ -299,19 +399,20 @@ fn enabled() -> bool {
     *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_DIRECT_SLAB"))
 }
 
-/// Rounded slice length for a title buffer of `len` bytes, or `None` if it
-/// exceeds [`MAX_SLICE`] and should use a standalone buffer.
+/// Rounded slice length for a title buffer of `len` bytes, typed view slack
+/// ([`crate::descriptor::host::VIEW_SLACK`]) included, or `None` if it
+/// exceeds [`MAX_PAYLOAD`] and should use a standalone buffer.
 #[inline]
-pub(crate) fn slice_len(len: u64) -> Option<u64> {
-    if len > MAX_SLICE {
+fn slice_len(len: u64) -> Option<u64> {
+    if len > MAX_PAYLOAD {
         return None;
     }
-    Some(len.max(1).next_multiple_of(ALIGN))
+    Some((len + crate::descriptor::host::VIEW_SLACK).next_multiple_of(ALIGN))
 }
 
 /// Sub-allocates a zero-initialized CPU-visible VRAM slice for a small title
-/// buffer (`len <= MAX_SLICE`). Returns `None` if `len > MAX_SLICE` or if the
-/// host does not expose CPU-visible VRAM (`GPU_UPLOAD`).
+/// buffer (`len <= MAX_PAYLOAD`). Returns `None` if the padded size exceeds
+/// the cap or if the host does not expose CPU-visible VRAM (`GPU_UPLOAD`).
 pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAlloc> {
     let alloc_len = eligible_slice(len, readback)?;
     if !enabled() || !crate::cardmem::share_pool() {
@@ -352,25 +453,36 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
             // SAFETY: a live buffer.
             let base_gpu = unsafe { buf.GetGPUVirtualAddress() };
             let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
-            let slab_id = pool.next_id;
-            pool.next_id += 1;
-            let ret_buf = buf.clone();
-            pool.slabs.insert(
-                slab_id,
-                Slab {
-                    buffer: buf,
-                    data,
-                    gpu: base_gpu,
-                    ranges: SlabRanges {
-                        bump: alloc_len,
-                        live: 1,
-                        ..SlabRanges::default()
+            // Another recording thread may have made a slab while the device
+            // call ran. Pack into it and let ours go after unlocking rather
+            // than pin 4 MiB with a single live slice (VODKA v0.8.0).
+            if let Some(hit) = pool.try_take(alloc_len) {
+                drop(pool);
+                drop(buf);
+                hit
+            } else {
+                let slab_id = pool.next_id;
+                pool.next_id += 1;
+                let ret_buf = buf.clone();
+                pool.slabs.insert(
+                    slab_id,
+                    Slab {
+                        buffer: buf,
+                        data,
+                        gpu: base_gpu,
+                        ranges: SlabRanges {
+                            bump: alloc_len,
+                            live: 1,
+                            ..SlabRanges::default()
+                        },
+                        leases: BTreeMap::new(),
+                        handles: Arc::default(),
                     },
-                },
-            );
-            STATS[0].fetch_add(1, Ordering::Relaxed);
-            STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
-            (slab_id, 0, ret_buf, data, base_gpu, false)
+                );
+                STATS[0].fetch_add(1, Ordering::Relaxed);
+                STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
+                (slab_id, 0, ret_buf, data, base_gpu, false)
+            }
         }
     };
 
@@ -388,17 +500,16 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     STATS[2].fetch_add(1, Ordering::Relaxed);
     STATS[3].fetch_add(alloc_len, Ordering::Relaxed);
 
-    Some(DirectAlloc {
-        buffer,
-        gpu,
-
-        lease: DirectLease {
-            kind,
-            slab_id,
-            offset,
-            alloc_len,
-        },
-    })
+    // The slice's first handle, taken after `buffer`'s reference (see
+    // Slab::unpinned_viewers), and published for `pin_view`.
+    let core = Arc::new(LeaseCore { kind, slab_id, offset, alloc_len });
+    let lease = {
+        let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+        let slab = pool.slabs.get_mut(&slab_id).expect("live direct slab");
+        slab.leases.insert(offset, (alloc_len, Arc::downgrade(&core)));
+        DirectLease::of(core, slab.handles.clone())
+    };
+    Some(DirectAlloc { lease, buffer, gpu })
 }
 
 /// SAFETY: the caller owns `len` writable bytes at `data`, with no pending GPU access.
@@ -440,13 +551,30 @@ mod tests {
     }
 
     #[test]
-    fn slice_len_rounds_up_and_rejects_oversized_buffers() {
-        assert_eq!(slice_len(0), Some(ALIGN));
-        assert_eq!(slice_len(1), Some(ALIGN));
-        assert_eq!(slice_len(ALIGN), Some(ALIGN));
-        assert_eq!(slice_len(ALIGN + 1), Some(2 * ALIGN));
-        assert_eq!(slice_len(MAX_SLICE), Some(MAX_SLICE));
-        assert_eq!(slice_len(MAX_SLICE + 1), None);
+    fn slice_len_reserves_view_slack_and_rejects_oversized_buffers() {
+        let slack = crate::descriptor::host::VIEW_SLACK;
+        for len in 0..=MAX_PAYLOAD {
+            let width = slice_len(len).unwrap();
+            assert_eq!(width % ALIGN, 0);
+            assert!(width <= MAX_SLICE);
+            assert!((slack..slack + ALIGN).contains(&(width - len)));
+        }
+        assert_eq!(slice_len(MAX_PAYLOAD), Some(MAX_SLICE));
+        assert_eq!(slice_len(MAX_PAYLOAD + 1), None);
+        assert_eq!(slice_len(u64::MAX), None);
+    }
+
+    #[test]
+    fn packing_stops_before_the_unaligned_tail() {
+        let mut ranges = SlabRanges::default();
+        for at in (0..USABLE).step_by(ALIGN as usize) {
+            assert_eq!(ranges.take(ALIGN), Some((at, false)));
+        }
+        assert_eq!(ranges.take(ALIGN), None);
+        assert_eq!(ranges.bump, USABLE);
+        ranges.retire();
+        assert!(!ranges.reclaim(ALIGN, ALIGN));
+        assert_eq!(ranges.take(ALIGN), Some((ALIGN, true)));
     }
 
     #[test]
@@ -477,9 +605,9 @@ mod tests {
     }
     #[test]
     fn readback_and_large_copies_do_not_take_a_slice() {
-        assert_eq!(eligible_slice(MAX_SLICE, false), Some(MAX_SLICE));
-        assert_eq!(eligible_slice(MAX_SLICE, true), None);
-        assert_eq!(eligible_slice(MAX_SLICE + 1, false), None);
+        assert_eq!(eligible_slice(MAX_PAYLOAD, false), Some(MAX_SLICE));
+        assert_eq!(eligible_slice(MAX_PAYLOAD, true), None);
+        assert_eq!(eligible_slice(MAX_PAYLOAD + 1, false), None);
     }
 
     #[test]
@@ -562,7 +690,8 @@ mod tests {
         let mut properties = D3D12_HEAP_PROPERTIES::default();
         unsafe { first.buffer.GetHeapProperties(Some(&mut properties), None) }.expect("slab heap type");
         assert_eq!(properties.Type, D3D12_HEAP_TYPE_GPU_UPLOAD);
-        assert_eq!(first.lease.offset, anchor.lease.offset + ALIGN);
+        let stride = anchor.lease.alloc_len;
+        assert_eq!(first.lease.offset, anchor.lease.offset + stride);
         assert_eq!(
             first.gpu - unsafe { first.buffer.GetGPUVirtualAddress() },
             first.lease.offset
@@ -579,19 +708,30 @@ mod tests {
         }
         gpu_reads_pattern(host, &first, 0xAF);
         let first_at = first.lease.offset;
-        let held_view = first.buffer.clone();
+        // A pinned view (a host descriptor's) keeps its own slice live.
+        let pinned_view = first.buffer.clone();
+        let pin = pin_view(&pinned_view, first_at + 1).expect("the view pins its slice");
+        assert_eq!(pin.key(), first.lease.key());
+        assert!(pin_view(&pinned_view, USABLE).is_none());
         drop(first);
         finish_submission(host);
-        let other = alloc(PoolKind::Taken, ALIGN, false).expect("slice while first is still held by a view");
-        assert_eq!(other.lease.offset, first_at + ALIGN);
+        let other = alloc(PoolKind::Taken, ALIGN, false).expect("slice while first is pinned by a view");
+        assert_eq!(other.lease.offset, first_at + stride);
+        drop(pin);
+        drop(pinned_view);
+        // An unpinned view (a bare reference) holds every retirement back.
+        let held_view = other.buffer.clone();
+        finish_submission(host);
+        let held = alloc(PoolKind::Taken, ALIGN, false).expect("slice while a view is unpinned");
+        assert_eq!(held.lease.offset, first_at + 2 * stride);
         drop(held_view);
         let before_fence = alloc(PoolKind::Taken, ALIGN, false).expect("slice before fence");
-        assert_eq!(before_fence.lease.offset, first_at + 2 * ALIGN);
+        assert_eq!(before_fence.lease.offset, first_at + 3 * stride);
         finish_submission(host);
         let reused = alloc(PoolKind::Taken, ALIGN, false).expect("reused slice");
         assert_eq!(reused.lease.offset, first_at);
         gpu_reads_pattern(host, &reused, 0);
-        drop((anchor, other, before_fence, reused));
+        drop((anchor, other, held, before_fence, reused));
         finish_submission(host);
         reclaim();
         assert_eq!(stats(), [0; 4], "the empty slab is released");
