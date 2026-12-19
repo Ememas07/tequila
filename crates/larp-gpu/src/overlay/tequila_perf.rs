@@ -879,9 +879,11 @@ impl HudLayout {
             let tiles_y = hero_card.bottom() + gap;
             let tiles_h = s(42.0);
             let tile_w = (inner_w - 2.0 * gap) / 3.0;
+            // Give the two decimal VRAM figures room by narrowing the GPU percentage tile.
+            let gpu_w = tile_w - s(24.0);
             let low_tiles = [
-                Rect::new(inner_x, tiles_y, tile_w, tiles_h),
-                Rect::new(inner_x + tile_w + gap, tiles_y, tile_w, tiles_h),
+                Rect::new(inner_x, tiles_y, gpu_w, tiles_h),
+                Rect::new(inner_x + gpu_w + gap, tiles_y, 2.0 * tile_w - gpu_w, tiles_h),
                 Rect::new(inner_x + 2.0 * (tile_w + gap), tiles_y, tile_w, tiles_h),
             ];
             // Collapsed (zero height) unless a memory problem must be shown.
@@ -1761,7 +1763,7 @@ fn paint_simple_tiles(
             "VRAM",
             vram.map_or_else(
                 || "---".to_owned(),
-                |v| format!("{:.1} / {:.0} GB", gb(v.used_bytes), gb(v.budget_bytes)),
+                |v| fmt_vram_usage(v.used_bytes, v.budget_bytes),
             ),
             None,
             Some(vram.map_or(0.0, |v| {
@@ -2360,10 +2362,8 @@ fn paint_vram_card(
     }
 
     // Header right: Used / Budget GB.
-    let used_gb = gb(vram.used_bytes);
-    let budget_gb = gb(vram.budget_bytes);
     let vram_rgb = p.fg;
-    let usage_txt = format!("{used_gb:.1} / {budget_gb:.1} GB");
+    let usage_txt = fmt_vram_usage(vram.used_bytes, vram.budget_bytes);
     let (_, uh) = Canvas::measure_text(FontStyle::Numeric, 12.5 * s, &usage_txt);
     canvas.draw_text(
         card.right() - pad_x,
@@ -2448,11 +2448,7 @@ fn paint_vram_card(
         canvas.fill_hline(card.x + pad_x, div_y, card.w - 2.0 * pad_x, 1.0, theme.divider);
         let shared_rgb = p.fg_muted;
         let sh_font = 9.5 * s;
-        let sh_txt = format!(
-            "{:.1} / {:.1} GB",
-            gb(vram.shared_used_bytes),
-            gb(vram.shared_budget_bytes)
-        );
+        let sh_txt = fmt_vram_usage(vram.shared_used_bytes, vram.shared_budget_bytes);
         let (_, slh) = Canvas::measure_text(FontStyle::UiSemi, sh_font, "Shared GPU Memory");
         let (_, svh) = Canvas::measure_text(FontStyle::Numeric, sh_font, &sh_txt);
         let sh_cy = div_y + (card.bottom() - div_y) * 0.5;
@@ -2537,6 +2533,10 @@ fn paint_framewarp_card(
 
 fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
+}
+
+fn fmt_vram_usage(used: u64, budget: u64) -> String {
+    format!("{:.1} / {:.1} GB", gb(used), gb(budget))
 }
 
 fn fmt_size_bytes(bytes: u64) -> String {
@@ -2904,6 +2904,14 @@ mod tests {
     use crate::overlay::advisor::{GpuFix, Usage, VramFix};
     use crate::overlay::theme::OverlayPalette;
 
+    #[test]
+    fn vram_usage_keeps_one_decimal_for_used_and_budget() {
+        let tenths = |n: u64| (n << 30) / 10;
+        assert_eq!(fmt_vram_usage(tenths(61), tenths(64)), "6.1 / 6.4 GB");
+        assert_eq!(fmt_vram_usage(tenths(62), tenths(66)), "6.2 / 6.6 GB");
+        assert_eq!(fmt_vram_usage(tenths(124), tenths(153)), "12.4 / 15.3 GB");
+    }
+
     fn synthetic_frametimes(n: usize) -> Vec<f32> {
         (0..n)
             .map(|i| {
@@ -3034,6 +3042,12 @@ mod tests {
                         assert!(pair[0].right() <= pair[1].x);
                     }
                     if mode == HudMode::Simple {
+                        let (width, _) = Canvas::measure_text(
+                            FontStyle::Numeric,
+                            12.5 * layout.scale,
+                            "12.4 / 15.3 GB",
+                        );
+                        assert!(width <= layout.low_tiles[1].w - 18.0 * layout.scale);
                         assert!(layout.hero_card.bottom() < layout.low_tiles[0].y);
                         assert!(layout.low_tiles[0].bottom() < layout.simple_footer.y);
                         assert!(layout.simple_footer.bottom() <= layout.shell.bottom());

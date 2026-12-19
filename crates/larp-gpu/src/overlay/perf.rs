@@ -779,9 +779,14 @@ mod sampler {
         let used = gb(used);
         let usage = match target.map(gb) {
             Some(target) => {
-                // Keep both figures within four columns, even on cards over 99 GB.
-                let precision = usize::from(used.max(target) < 99.95);
-                format!("used {used:.precision$}  target {target:.precision$} GB")
+                let figure = |gb: f64| {
+                    if gb < 100.0 { format!("{gb:.1}") } else { format!("{gb:.0}") }
+                };
+                let used = figure(used);
+                let target = figure(target);
+                // A value just below 100 GB can round to five characters ("100.0").
+                let label = if used.len() + target.len() > 8 { "tgt" } else { "target" };
+                format!("used {used}  {label} {target} GB")
             }
             None => format!("used {used:.1} GB"),
         };
@@ -1442,6 +1447,9 @@ mod sampler {
 
         #[test]
         fn vram_rows_distinguish_target_from_dxgi_budget() {
+            let rows = vram_rows(104 << 30, Some(195 << 29), 199 << 29);
+            assert_eq!(rows[0], line("VRAM", "used 104  target 97.5 GB", Tone::Fixed));
+            assert_eq!(rows[1], line("DXGI budget", "99.5 GB", Tone::Value));
             let rows = vram_rows(10 << 30, Some(8 << 30), 9 << 30);
             assert_eq!(rows[0], line("VRAM", "used 10.0  target 8.0 GB", Tone::Fixed));
             assert_eq!(rows[1], line("DXGI budget", "9.0 GB", Tone::Value));
@@ -1453,6 +1461,10 @@ mod sampler {
 
         #[test]
         fn vram_rows_fit_columns() {
+            let near_100 = (100 << 30) - 1;
+            let rows = vram_rows(near_100, Some(near_100), near_100);
+            assert_eq!(rows[0].spans[1].text, "used 100.0  tgt 100.0 GB");
+            assert!(rows[0].spans[1].column > 4);
             for capacity in [96u64, 128, 192] {
                 for row in vram_rows(capacity << 30, Some((capacity - 6) << 30), (capacity - 1) << 30) {
                     let value = &row.spans[1];
