@@ -120,10 +120,11 @@ uint3 triangle_indices(uint w0, uint tri)
     // offsets), per group a base, and 16-bit indices.
     ByteAddressBuffer b = srv_nu(s);
     View sv = view_of(s);
-    uint e = b.Load(at(sv, (((b.Load(at(sv, 0u)) << 4u) & 0x1ffff0u) | 12u) + (tri << 2u)));
     uint2 h0 = b.Load2(at(sv, 0u));
+    uint records = ((h0.x << 4u) & 0x1ffff0u) | 12u;
+    uint e = b.Load(at(sv, records + (tri << 2u)));
     uint2 h1 = b.Load2(at(sv, ((e >> 17u) & 0x7ff0u) + 12u));
-    uint base = (((h0.x << 4u) & 0x1ffff0u) | 12u) + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
+    uint base = records + (h0.y << 2u) + ((((h1.x << 2u) & 0x10000u) | (h1.y & 0xffffu)) << 1u);
     uint3 off = base + uint3((e << 1u) & 0xfeu, (e >> 6u) & 0xfeu, (e >> 13u) & 0xfeu);
     uint3 idx;
     [unroll] for (uint k = 0u; k < 3u; k++) {
@@ -203,17 +204,24 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     bool has_obj = (vis.y & 0xffffu) != 0u;
     if (vis.y == 0u || !has_obj) return false;
 
-    // 0x110-0x1b8.
+    // 0x110-0x1b8. Instance, object and key are 16-bit. Even the largest
+    // record offset plus a 0..12 byte view shift is below MAX_BYTE.
     uint obj = (vis.y & 0xffffu) - 1u;
-    uint key = srv(g.instances.slot).Load(at(g.instances, (vis.y >> 16u) * 48u + 32u)) & 0xffffu;
-    uint fields = uav(g.objects.slot).Load(at(g.objects, obj * 12u + 8u));
-    uint view = srv(g.key_views.slot).Load(at(g.key_views, key * 8u));
+    uint key = srv(g.instances.slot).Load(g.instances.shift + (vis.y >> 16u) * 48u + 32u) & 0xffffu;
+    uint objectAddr = g.objects.shift + obj * 12u;
+    uint fields = uav(g.objects.slot).Load(objectAddr + 8u);
+    uint view = srv(g.key_views.slot).Load(g.key_views.shift + key * 8u);
     uint mask_set = (fields & g.c1.x) >> (firstbitlow(g.c1.x) & 31u);
     if (!(key != 0u && view != 0xffffffffu && mask_set < 64u)) return false;
 
+    // An empty mask cannot hit. Skip both geometry buffers and all vertex decoding.
+    uint vr = view * 1472u;
+    ByteAddressBuffer views = srv(g.views.slot);
+    uint4 mask = views.Load4(at(g.views, vr + (mask_set << 4u) + 448u));
+    if (!any(mask)) return false;
+
     // 0x1bc-0x238.
-    uint w0 = uav(g.objects.slot).Load(at(g.objects, obj * 12u));
-    uint w1 = uav(g.objects.slot).Load(at(g.objects, obj * 12u + 4u));
+    uint2 descriptors = uav(g.objects.slot).Load2(objectAddr);
     const float k24 = asfloat(0x33800001u);
     float bz = float(vis.z & 0xffffffu);
     float bw = float(vis.w & 0xffffffu);
@@ -222,13 +230,14 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     float b2 = saturate(mul_legacy(-bz, k24) + 1.0f) - b1;      // v3: v_mad_legacy_f32 clamp, then v_sub
     uint decal_part = (fields & g.c1.y) >> (firstbitlow(g.c1.y) & 31u);
 
-    uint3 idx = triangle_indices(w0, vis.x & 0x7ffffu);
+    uint3 idx = triangle_indices(descriptors.x, vis.x & 0x7ffffu);
 
     Vertices v;
-    v.view = view_of(heap_slot(w1 << 5u));
+    v.view = view_of(heap_slot(descriptors.y << 5u));
     ByteAddressBuffer vb = srv_nu(v.view.slot);
-    v.pos_word = vb.Load(at(v.view, 0u));
-    v.nrm_word = vb.Load(at(v.view, 8u));
+    uint3 layout = vb.Load3(at(v.view, 0u));
+    v.pos_word = layout.x;
+    v.nrm_word = layout.z;
     v.qbase = 0.0f; v.qorder = 0u; v.qscale = 0.0f;
     if ((v.pos_word & 31u) == 2u) {
         uint4 q = vb.Load4(at(v.view, 96u));
@@ -238,18 +247,16 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
 
     // 0x13ec-0x1490: position and normal at the pixel.
     float3 p0 = vertex_position(v, idx.x), p1 = vertex_position(v, idx.y), p2 = vertex_position(v, idx.z);
-    float3 n0 = vertex_normal(v, idx.x), n1 = vertex_normal(v, idx.y), n2 = vertex_normal(v, idx.z);
     float3 pos, nrm;
-    [unroll] for (uint c = 0u; c < 3u; c++) {
+    [unroll] for (uint c = 0u; c < 3u; c++)
         pos[c] = mad(p2[c], b2, mad(p1[c], b1, mul_legacy(p0[c], b0)));
-        nrm[c] = mad(n2[c], b2, mad(n1[c], b1, mul_legacy(n0[c], b0)));
-    }
+
+    float3 n0 = vertex_normal(v, idx.x), n1 = vertex_normal(v, idx.y), n2 = vertex_normal(v, idx.z);
+    [unroll] for (uint j = 0u; j < 3u; j++)
+        nrm[j] = mad(n2[j], b2, mad(n1[j], b1, mul_legacy(n0[j], b0)));
 
     // 0x13ec-0x14cc: the view's record: the decal mask chosen by mask_set (448), the origin (128) and
     // extent (144) of the boxes' packed positions, the first decal of the mask (160).
-    uint vr = view * 1472u;
-    ByteAddressBuffer views = srv(g.views.slot);
-    uint4 mask = views.Load4(at(g.views, vr + (mask_set << 4u) + 448u));
     float3 origin = asfloat(views.Load3(at(g.views, vr + 128u)));
     float3 extent = asfloat(views.Load3(at(g.views, vr + 144u)));
     uint first_decal = views.Load(at(g.views, vr + 160u));
@@ -266,7 +273,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
         uint bits = word == 3u ? mask.w : word == 2u ? mask.z : word == 1u ? mask.y : mask.x; // 0x164c-0x1674
         [loop] while (bits != 0u) {
             uint bit = firstbitlow(bits);
-            bits ^= 1u << bit;
+            bits &= bits - 1u;
             uint r = (bit + first_decal + (word << 5u)) * 420u;
             int bx = int(asfloat(decals.Load(at(g.decals, r))));
             uint half_word = decals.Load(at(g.decals, r + part));

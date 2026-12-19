@@ -327,13 +327,10 @@ static uint sB_260;
 // Consecutive 32-byte table entries occupy adjacent dwords in the list.
 // Only resolve the blocks needed for path selection and dry stores here.
 // The group vote must include dry waves before skipping the march.
-void entry_views()
+uint4 entry_views()
 {
     uint4 bSlots280 = table_lists.Load4(table_b() + (0x280u >> 3u));
-    cB_280 = cbv(bSlots280.x);
-    cB_2a0 = cbv(bSlots280.y);
     cB_2c0 = cbv(bSlots280.z);
-    cB_2e0 = cbv(bSlots280.w);
     uint4 bSlotsE0 = table_lists.Load4(table_b() + (0xe0u >> 3u));
     sB_e0 = min(bSlotsE0.x, NULL_SLOT);
     sB_100 = min(bSlotsE0.y, NULL_SLOT);
@@ -345,6 +342,7 @@ void entry_views()
     uint2 bSlots240 = table_lists.Load2(table_b() + (0x240u >> 3u));
     sB_240 = min(bSlots240.x, NULL_SLOT);
     sB_260 = min(bSlots240.y, NULL_SLOT);
+    return bSlots280;
 }
 
 void march_views()
@@ -352,7 +350,9 @@ void march_views()
     uint2 aSlots0 = table_lists.Load2(table_a());
     rA_0 = raw(aSlots0.x);
     rA_20 = raw(aSlots0.y);
-    rA_80 = raw(table_lists.Load(table_a() + (0x80u >> 3u)));
+    uint3 a80Slots = table_lists.Load3(table_a() + (0x80u >> 3u));
+    rA_80 = raw(a80Slots.x);
+    sA_c0 = min(a80Slots.z, NULL_SLOT);
     rA_120 = raw(table_lists.Load(table_a() + (0x120u >> 3u)));
     rA_180 = raw(table_lists.Load(table_a() + (0x180u >> 3u)));
     uint4 aSlots1e0 = table_lists.Load4(table_a() + (0x1e0u >> 3u));
@@ -371,14 +371,14 @@ void march_views()
     cA_9a0 = cbv(aSlots980.y);
     cA_9c0 = cbv(aSlots980.z);
     cA_9e0 = cbv(aSlots980.w);
-    sA_c0 = min(table_lists.Load(table_a() + (0xc0u >> 3u)), NULL_SLOT);
     uint2 aSlots2c0 = table_lists.Load2(table_a() + (0x2c0u >> 3u));
     sA_2c0 = min(aSlots2c0.x, NULL_SLOT);
     sA_2e0 = min(aSlots2c0.y, NULL_SLOT);
     sA_3e0 = min(table_lists.Load(table_a() + (0x3e0u >> 3u)), NULL_SLOT);
     sA_440 = min(table_lists.Load(table_a() + (0x440u >> 3u)), NULL_SLOT);
-    sA_4a0 = min(table_lists.Load(table_a() + (0x4a0u >> 3u)), NULL_SLOT);
-    sA_4e0 = min(table_lists.Load(table_a() + (0x4e0u >> 3u)), NULL_SLOT);
+    uint3 a4a0Slots = table_lists.Load3(table_a() + (0x4a0u >> 3u));
+    sA_4a0 = min(a4a0Slots.x, NULL_SLOT);
+    sA_4e0 = min(a4a0Slots.z, NULL_SLOT);
     sA_5a0 = min(table_lists.Load(table_a() + (0x5a0u >> 3u)), NULL_SLOT);
     uint2 aSlots660 = table_lists.Load2(table_a() + (0x660u >> 3u));
     sA_660 = min(aSlots660.x, NULL_SLOT);
@@ -1022,8 +1022,9 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float4 g160, float4 g100, fl
         P float dx_ = 0.0f - dir.x;
         P float dy_ = 0.0f - dir.y;
         P float dz_ = 0.0f - dir.z;
-        if (cbv_u(b2e0, 0xa8u) != 0u) {                           // 0x1584
-            float sac = cbv_f(b2e0, 0xacu);                       // s25
+        float2 modeScale = cbv_row(b2e0, 0xa0u).zw;
+        if (asuint(modeScale.x) != 0u) {                           // 0x1584
+            float sac = modeScale.y;                       // s25
             uint iy = (uint(int(lmul(b48, k.v))) << 7u) & 0x3f80u;            // 0x159c-0x15b8
             uint ix = uint(int(lmul(b44, k.u))) & 0x7fu;
             uint iz = (raw_u(a1e0, 0x5f0u) << 14u) & 0xc000u;     // 0x15c4-0x15d4
@@ -2678,9 +2679,10 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint first = 0u;
     if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
     wave_id = WaveReadLaneFirst(first);
-    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    // DX wave widths are powers of two. Count the wave containing lane 63 too.
+    wave_n = 1u + (63u >> firstbithigh(WaveGetLaneCount()));
     meet_set = 0u;
-    entry_views();
+    uint4 frameSlots = entry_views();
 
     // 0x0-0x1b0: the pixel, its depths, and which copy takes it.
     Cbv b2c0 = cB_2c0;
@@ -2711,6 +2713,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     }
     uint copies = group_or(WaveActiveBitOr(path));
     if (copies == 0u) return;
+    cB_280 = cbv(frameSlots.x);
+    cB_2a0 = cbv(frameSlots.y);
+    cB_2e0 = cbv(frameSlots.w);
     march_views();
     K = setup(lx, ly, gid, uv, g160, g100, m14);
     // Keep the original order and run one shared march body for both copies.
