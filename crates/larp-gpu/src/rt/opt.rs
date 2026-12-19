@@ -16,9 +16,9 @@
 //! - `LARP_OPT_RT_SAID_LOCAL`: per-thread cache ahead of `walks_bound` / `walks_unbuilt`
 //!   so repeated binds skip the shared log lock.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::optimization as enabled;
 
@@ -75,48 +75,10 @@ fn switches() -> &'static Switches {
     })
 }
 
-// Use Tequila's complete u32 shape key (including procedural AABBs).
-// Preserve concurrent hits under the shared lock. Only the CLOCK hand
-// under the exclusive lock clears reference bits or evicts an entry.
+/// `LARP_OPT_RT_PREBUILD_MEMO` (default on): `super::prebuild` keeps the
+/// driver's prebuild sizes by input shape.
 pub(super) fn memo() -> bool {
     switches().memo
-}
-
-pub(super) const PREBUILD_KEPT_MOST: usize = 1 << 17;
-
-#[derive(Default)]
-pub(super) struct PrebuildKept {
-    sizes: HashMap<Arc<[u32]>, ([u64; 3], AtomicBool)>,
-    order: VecDeque<Arc<[u32]>>,
-}
-
-impl PrebuildKept {
-    pub(super) fn get(&self, key: &[u32]) -> Option<[u64; 3]> {
-        let (value, used) = self.sizes.get(key)?;
-        used.store(true, Ordering::Relaxed);
-        Some(*value)
-    }
-
-    pub(super) fn insert(&mut self, key: &[u32], sizes: [u64; 3]) {
-        self.put(key, sizes, PREBUILD_KEPT_MOST);
-    }
-
-    fn put(&mut self, key: &[u32], sizes: [u64; 3], cap: usize) {
-        if self.sizes.contains_key(key) {
-            return;
-        }
-        while self.order.len() >= cap {
-            let oldest = self.order.pop_front().unwrap();
-            if self.sizes[&oldest].1.swap(false, Ordering::Relaxed) {
-                self.order.push_back(oldest);
-            } else {
-                self.sizes.remove(&oldest);
-            }
-        }
-        let key = Arc::<[u32]>::from(key);
-        self.order.push_back(key.clone());
-        self.sizes.insert(key, (sizes, AtomicBool::new(false)));
-    }
 }
 
 // Reuse only a published, exact-size title allocation. Pending writers,
@@ -280,56 +242,11 @@ mod tests {
     }
 
     #[test]
-    fn clock_retains_recent_shapes_and_bounds_misses() {
-        let mut cache = PrebuildKept::default();
-        for i in 1..=3 {
-            cache.put(&[i], [i as u64; 3], 3);
-        }
-        assert_eq!(cache.get(&[1]), Some([1; 3]));
-        cache.put(&[4], [4; 3], 3);
-        assert!(cache.get(&[2]).is_none());
-        assert_eq!(cache.get(&[1]), Some([1; 3]));
-        assert_eq!(cache.order.len(), 3);
-    }
-
-    #[test]
     fn repeated_and_interleaved_slabs_are_retained_once() {
         let mut buffers = LiveBuffers::default();
         assert_eq!(
             [1, 1, 2, 1, 3].map(|p| buffers.first(p)),
             [true, false, true, false, true]
         );
-    }
-
-    #[test]
-    fn prebuild_cache_hits_under_concurrent_read_locks() {
-        let cache = std::sync::RwLock::new(PrebuildKept::default());
-        cache.write().unwrap().insert(&[7, 8], [1, 2, 3]);
-        // Two readers at once: a hit never waits for another hit.
-        let a = cache.read().unwrap();
-        let b = cache
-            .try_read()
-            .expect("a second reader while the first holds its lock");
-        assert_eq!(a.get(&[7, 8]), Some([1, 2, 3]));
-        assert_eq!(b.get(&[7, 8]), Some([1, 2, 3]));
-        assert!(cache.try_write().is_err());
-        drop((a, b));
-        cache.write().unwrap().insert(&[9], [4, 5, 6]);
-        assert_eq!(cache.read().unwrap().sizes.len(), 2);
-    }
-
-    #[test]
-    fn prebuild_cache_deduplicates_concurrent_misses_and_evicts_one_answer() {
-        let mut cache = PrebuildKept::default();
-        let cap = PREBUILD_KEPT_MOST as u32;
-        for n in 0..=cap {
-            cache.insert(&[n], [n as u64, 2, 3]);
-            cache.insert(&[n], [n as u64, 2, 3]);
-        }
-        assert_eq!(cache.order.len(), cap as usize);
-        assert_eq!(cache.sizes.len(), cap as usize);
-        assert!(!cache.sizes.contains_key(&[0][..]));
-        assert_eq!(cache.sizes[&[1][..]].0, [1, 2, 3]);
-        assert_eq!(cache.sizes[&[cap][..]].0, [cap as u64, 2, 3]);
     }
 }
