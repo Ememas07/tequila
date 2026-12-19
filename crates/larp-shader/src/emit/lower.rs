@@ -1850,12 +1850,15 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// Dwords in one multi-pair bank, including all console waves (also used by Gather).
     exchange_bank_stride: Option<u32>,
+    /// Only two allocated banks permit removing trailing barriers.
+    ping_pong_exchange: bool,
     exchange_bank_pairs: u8,
     exchange_bank_adds: HashSet<u32>,
     exchange_trailing_syncs: HashSet<u32>,
     exchange_sites: Vec<super::bitcode::ExchangeSite>,
-    /// With ping-pong banks (`exchange_bank_stride`): exchanges are gathered
+    /// With multi-pair banks: exchanges are gathered
     /// (`LARP_EXCHANGE_GATHER`, [`exchanges`]), and the one being gathered.
     xgather: bool,
     xs: exchanges::Gather,
@@ -4942,6 +4945,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_bank_stride: Option<u32> = None;
         let mut exchange_bank_pairs: u8 = 1;
+        let mut ping_pong_exchange = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -5141,8 +5145,22 @@ impl<'a> Lower<'a> {
                                         exchange_bank_stride = Some(4 * n_waves);
                                         exchange_bank_pairs = 2;
                                     } else {
-                                        s.lds_dwords += 2 * n_waves;
+                                        // One bank: keep the meeting after every group of loads.
+                                        // Leave explicit batches and the five ray-tile sorts unchanged.
+                                        if !want_pp && group > 32 && !LOCAL_WAVES.get()
+                                            && !super::by_hash::current_lowering().batch
+                                            && !FAST_SCAN_BARRIER_HASHES[..5].contains(&super::by_hash::current_hash())
+                                        {
+                                            exchange_bank_pairs = [4u8, 2].into_iter().find(|&pairs| {
+                                                u32::from(pairs) <= gather_pairs
+                                                    && s.lds_dwords + extra + 2 * u32::from(pairs) * n_waves <= 8000
+                                            }).unwrap_or(1);
+                                        }
+                                        let stride = 2 * u32::from(exchange_bank_pairs) * n_waves;
+                                        exchange_bank_stride = (exchange_bank_pairs > 1).then_some(stride);
+                                        s.lds_dwords += stride;
                                     }
+                                    ping_pong_exchange = want_pp && exchange_bank_stride.is_some();
                                 }
                                 let explicit_batch = super::by_hash::current_lowering().batch;
                                 let auto_batch = !explicit_batch
@@ -5474,13 +5492,12 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             exchange_bank_stride,
+            ping_pong_exchange,
             exchange_bank_pairs,
             exchange_bank_adds: HashSet::new(),
             exchange_trailing_syncs: HashSet::new(),
             exchange_sites: Vec::new(),
-            xgather: exchanges::gather_on()
-                && exchange_bank_stride.is_some()
-                && exchange_bank_pairs >= 2,
+            xgather: exchanges::gather_on() && exchange_bank_pairs >= 2,
             xs: exchanges::Gather::new(u32::from(exchange_bank_pairs)),
             halves,
             wave_base: None,
@@ -6406,7 +6423,7 @@ impl<'a> Lower<'a> {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
         let mesh_shape = self.mesh_shape_now();
-        if let Some(stride) = self.exchange_bank_stride {
+        if self.ping_pong_exchange && let Some(stride) = self.exchange_bank_stride {
             #[cfg(test)]
             let adds = self.exchange_bank_adds.len() as u32;
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
@@ -8660,7 +8677,7 @@ impl<'a> Lower<'a> {
             self.flush();
         }
         let pair = self.exchange_pair(slot);
-        if self.exchange_bank_stride.is_some() {
+        if self.ping_pong_exchange {
             let zero = self.s.m.i32(0);
             let base = self.s.m.bin(at, Bin::Add, pair, zero);
             if let V::Inst(id) = base {
@@ -8706,7 +8723,7 @@ impl<'a> Lower<'a> {
         let p_other = self.s.m.element(at, lds, other_idx);
         let other = self.s.m.load(at, p_other);
         let trailing = self.group_sync(at);
-        if self.exchange_bank_stride.is_some()
+        if self.ping_pong_exchange
             && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
         {
             self.exchange_trailing_syncs.insert(trail_id);
@@ -8764,7 +8781,7 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them (removed when ping-ponged)
         let trailing = self.group_sync(at);
-        if self.exchange_bank_stride.is_some()
+        if self.ping_pong_exchange
             && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
         {
             self.exchange_trailing_syncs.insert(trail_id);
@@ -8827,7 +8844,9 @@ impl<'a> Lower<'a> {
         let lo1 = self.s.m.load(at, p2);
         let hi1 = self.s.m.load(at, p3);
         let trailing = self.group_sync(at);
-        if let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing) {
+        if self.ping_pong_exchange
+            && let (V::Inst(bank_add), V::Inst(raw_id), V::Inst(trail_id)) = (pair, raw_sync, trailing)
+        {
             self.exchange_trailing_syncs.insert(trail_id);
             self.exchange_sites.push(super::bitcode::ExchangeSite {
                 block: at,
@@ -8843,8 +8862,7 @@ impl<'a> Lower<'a> {
     }
 
     /// The first exchange dword of this thread's console wave (made in the entry
-    /// block): a group of several console waves has 2 dwords (or 4 per bank when
-    /// ping-pong is active) for each.
+    /// block). Each wave owns a disjoint run of pairs in each allocated bank.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -16407,7 +16425,7 @@ impl<'a> Lower<'a> {
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
                     let trailing = self.group_sync(c2);
-                    if self.exchange_bank_stride.is_some()
+                    if self.ping_pong_exchange
                         && let V::Inst(id) = trailing
                     {
                         self.exchange_trailing_syncs.insert(id);
@@ -22995,6 +23013,34 @@ mod wave5_tests {
             Validator::load(Some(&path)).unwrap().validate(&mut dxil).unwrap();
         }
         dxil
+    }
+
+    #[test]
+    fn single_bank_gathers_first_reads_and_keeps_both_barriers() {
+        let mut native = image_program(&[
+            0xd765_0005, 0x0001_00c1, // mbcnt_lo
+            0xd766_0005, 0x0002_0ac1, // mbcnt_hi
+            vop1(2, 12, v(5)),
+            vop1(2, 13, v(0)),
+            vop1(1, 0, 12),
+            vop2(0x25, 0, 0, 13),
+        ]);
+        native.wave64 = true;
+        native.io = StageIo::Cs(crate::native::ComputeIo { rsrc2: 7 << 1, threads: [128, 1, 1] });
+        let host = TEST_HOST_WAVE32.replace(Some(true));
+        let pp = TEST_PING_PONG.replace(Some(false));
+        let gather = exchanges::TEST_GATHER.replace(Some(true));
+        checked(&native);
+        let stats = exchanges::stats();
+        exchanges::TEST_GATHER.set(gather);
+        TEST_PING_PONG.set(pp);
+        TEST_HOST_WAVE32.set(host);
+        assert_eq!(stats.deferred_firsts, 2, "{stats:?}");
+        assert_eq!(stats.flushes, 1, "{stats:?}");
+        assert_eq!(stats.dropped, 0);
+        // One wave_base initialization, one store-to-load meeting, one after both reads.
+        assert_eq!(stats.own_meetings, 1);
+        assert_eq!(stats.barriers, 3, "{stats:?}");
     }
 
     /// `ds_write_b32 addr, data` and `ds_read_b32 vdst, addr` (GFX10 DS encodings).
