@@ -228,6 +228,12 @@
     // bounded by its code, whatever the data: four rounds (s8 from 0 at 0x194, `s_cmp_gt_i32
     // s8, 3` at 0x4c8). The program's only end is at 0x960, after the last exchange.
     (0x2cc4_c197_ee29_e291, Rule::ConsoleBranches),
+    // CS_Tiling_Generate_Alpha, CS_Tiling_Generate_Water and CS_VolumePortalTiling_Generate:
+    // sibling 64-lane tile generators sharing CS_Tiling_Generate_Opaque's wave-wide LDS /
+    // append control flow. Adapted from NEAT v0.2.0 (0a8b11c), GPL-3.0-or-later.
+    (0xa14c_1da4_be7b_9837, Rule::ConsoleBranches),
+    (0x5e7c_d6d3_557a_6c35, Rule::ConsoleBranches),
+    (0xac11_be2c_8599_804e, Rule::ConsoleBranches),
     // TV_Tiled_LocalLights (8 x 8 x 1: one console wave, one 8 x 8-pixel tile). Wave-wide
     // values: the tile's sums over all 64 lanes (0x580-0x700 and 0x4c80-0x4d14: DPP rows of
     // `v_add_f32`, `v_permlanex16_b32`, `v_readlane_b32` of lanes 32 and 0). The skip at
@@ -290,8 +296,18 @@
     // the tile's ray-count allocations (DPP and `v_permlanex16` sums, `v_readlane` 32/0, a
     // first-lane `buffer_atomic_add`), which need all 64 lanes, so no part of them belongs in
     // `LOCAL_WAVE_BODY`.
-    (0x7168_dd78_1ca7_efb9, Rule::WaveWide),
-    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide),
+    (0x7168_dd78_1ca7_efb9, Rule::WaveWide), // CS_RayPrePass_Opaque_SSR
+    (0xd2b1_69b8_2f67_ec5b, Rule::WaveWide), // CS_RayPrePass_Alpha
+    // The other four CS_RayPrePass_* variants (Opaque, Alpha_SSR, Water, Water_SSR: car paint,
+    // storefront glass, water) share the same post-loop 8 x 8 Wave64 bitmask reduction (DPP +
+    // `v_permlanex16_b32` + `v_readlane_b32` x2 + `s_ff1_i32_b64`) and the same 3 LDS ops;
+    // stripped on 32-lane hosts their masks came out in the same stair-step squares (e.g.
+    // storefront glass at reflection_quality=medium with Alpha_SSR). Adapted from NEAT v0.2.0
+    // (clemthohere/NEAT-Xbox-compatibility-layer, 039aec7), GPL-3.0-or-later.
+    (0xfd83_93c7_f4e0_e3da, Rule::WaveWide), // CS_RayPrePass_Opaque
+    (0xedb8_e662_37fc_38e6, Rule::WaveWide), // CS_RayPrePass_Alpha_SSR
+    (0x0494_59e0_c78e_0d50, Rule::WaveWide), // CS_RayPrePass_Water
+    (0x1127_6d0c_8bbe_180a, Rule::WaveWide), // CS_RayPrePass_Water_SSR
     // larp-more-better (GPL-3.0-or-later), #67 and #88. Preserve whole-wave
     // allocation, visibility and rank calculations on 32-lane hosts.
     (0x0c02_8454_b585_43f0, Rule::LanePairs),

@@ -3,7 +3,7 @@
 //! which adds zero to ordinary samplers at native resolution and sharpens
 //! textures the upscalers would otherwise leave at the render size's mips.
 //! `off` (or any value that is not a mode or a number): the title's own
-//! bias, the descriptor untouched.
+//! bias. The independent anisotropy setting still applies.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -154,19 +154,30 @@ enum Verdict {
     Point,
 }
 
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (#4160).
+// D3D12 selects comparison sampling through Filter. A plain filter may carry
+// an unused ComparisonFunc, including ALWAYS from CreateSamplerX.
+fn keep_reason(desc: &D3D12_SAMPLER_DESC) -> Option<Verdict> {
+    let filter = desc.Filter.0;
+    match (filter >> 7) & 3 {
+        1 => Some(Verdict::Comparison),
+        2 | 3 => Some(Verdict::Reduction),
+        _ if desc.MinLOD >= desc.MaxLOD => Some(Verdict::FlatLod),
+        _ if filter & 0x40 == 0 && filter & 0x14 == 0 => Some(Verdict::Point),
+        _ => None,
+    }
+}
+
+/// Use the same filter classification for initial writes and live scale changes.
+pub(crate) fn trackable(desc: &D3D12_SAMPLER_DESC) -> bool {
+    desc.MinLOD < desc.MaxLOD && keep_reason(desc).is_none()
+}
+
 /// `desc` with `offset` added to its bias, or as it was when it is one of the
 /// kinds kept.
 fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
-    let filter = desc.Filter.0;
-    let reduction = (filter >> 7) & 3;
-    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
-        Verdict::Comparison
-    } else if reduction != 0 {
-        Verdict::Reduction
-    } else if desc.MinLOD >= desc.MaxLOD {
-        Verdict::FlatLod
-    } else if filter & 0x40 == 0 && filter & 0x14 == 0 {
-        Verdict::Point
+    let verdict = if let Some(reason) = keep_reason(&desc) {
+        reason
     } else if offset == 0.0 {
         Verdict::Same
     } else {
@@ -375,16 +386,23 @@ mod tests {
             let delta = sampler_offset(mode, ratio, original.MipLODBias, second);
             apply(original, delta).0.MipLODBias
         };
+        let nvidia = std::env::var("LARP_TEXTURE_BIAS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("nvidia"));
         for mode in [Mode::Stable, Mode::Auto, Mode::AutoSoft] {
-            assert!((at(mode, Some(1.0), -1.0) - (-0.17)).abs() < 1e-5);
-            assert!((at(mode, Some(2.0 / 3.0), -1.585) - (-0.755)).abs() < 1e-5);
-            assert_eq!(at(mode, Some(0.5), -2.0), -0.75);
-            assert_eq!(at(mode, Some(1.0 / 3.0), -2.0), -0.50);
-            assert_eq!(at(mode, Some(0.5), -2.0), -0.75);
-            assert_eq!(at(mode, Some(0.5), -0.5), 0.25);
+            for (scale, second, standard, guide) in [
+                (1.0, -1.0, -0.17, 0.25),
+                (2.0 / 3.0, -1.585, -0.755, -1.285),
+                (0.5, -2.0, -0.75, -1.70),
+                (1.0 / 3.0, -2.0, -0.50, -2.2849624),
+                (0.5, -2.0, -0.75, -1.70),
+                (0.5, -0.5, 0.25, -0.20),
+            ] {
+                let expected = if nvidia { guide } else { standard };
+                assert!((at(mode, Some(scale), second) - expected).abs() < 1e-5);
+            }
         }
         assert_eq!(at(Mode::Off, Some(0.5), -2.0), 0.25);
-        assert_eq!(at(Mode::Offset(0.5), Some(0.5), -2.0), -0.25);
+        let expected = if nvidia { -1.20 } else { -0.25 };
+        assert!((at(Mode::Offset(0.5), Some(0.5), -2.0) - expected).abs() < 1e-5);
         assert_eq!(at(Mode::Stable, None, 0.5), 0.75);
         assert_eq!(at(Mode::Stable, None, 0.0), 0.25);
     }
@@ -407,6 +425,50 @@ mod tests {
         // A bias already at the end the offset pushes towards stays.
         let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
         assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
+    }
+
+    #[test]
+    fn normal_filters_ignore_unused_comparison_functions() {
+        // CreateSamplerX maps ALWAYS to an ordinary filter. CreateSampler
+        // can also carry an unused comparison function on a plain filter.
+        for (min, mag) in [(1, 1), (3, 3)] {
+            let plain = desc(|w| (w[1], w[2], w[16]) = (mag, min, 8));
+            assert_eq!(plain.ComparisonFunc, D3D12_COMPARISON_FUNC_ALWAYS);
+            for func in 1..=8 {
+                let mut input = plain;
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                for bias in [-0.5, 0.5] {
+                    let (out, verdict) = apply(input, bias);
+                    assert!(trackable(&input));
+                    assert_eq!(verdict, Verdict::Changed);
+                    assert_eq!(
+                        out,
+                        D3D12_SAMPLER_DESC {
+                            MipLODBias: bias,
+                            ..input
+                        }
+                    );
+                }
+                assert_eq!(apply(input, 0.0).0, input);
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_and_reduction_filters_always_keep_their_bias() {
+        for mode in 0..=2 {
+            let mut input = desc(|w| (w[5], w[11], w[16]) = (mode, 0.25f32.to_bits(), 4));
+            let expected = if mode == 0 {
+                Verdict::Comparison
+            } else {
+                Verdict::Reduction
+            };
+            for func in 1..=8 {
+                input.ComparisonFunc = D3D12_COMPARISON_FUNC(func);
+                assert!(!trackable(&input));
+                assert_eq!(apply(input, -1.0), (input, expected));
+            }
+        }
     }
 
     #[test]
@@ -555,6 +617,7 @@ mod tests {
         words[6..9].fill(1);
         words[10] = 12.0f32.to_bits();
         words[12] = (-2.0f32).to_bits();
+        words[16] = 8; // ordinary filter with unused ALWAYS
         set_scale(Some(0.5));
         live.write(at, Some(&words), || {
             // SAFETY: the test owns this sampler slot.

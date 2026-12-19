@@ -4,17 +4,21 @@
 //! translation.)
 //! Secondary bias, live sampler updates and anisotropy adapted from
 //! larp-more-better v0.6.3 (GPL-3.0-or-later).
+//! Existing anisotropic filters default to 16x. Set `LARP_ANISO_16=0` to keep the title's limit.
+//! `LARP_TEXTURE_BIAS=nvidia` opts negative secondary biases into the DLSS guide curve.
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 
 fn parse_aniso16(value: Option<&str>) -> bool {
-    value.is_some_and(|v| {
-        ["1", "on", "true", "yes"]
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !["0", "off", "false", "no"]
             .iter()
-            .any(|on| v.trim().eq_ignore_ascii_case(on))
-    })
+            .any(|off| v.eq_ignore_ascii_case(off)),
+    }
 }
 
 pub(crate) fn aniso16_enabled() -> bool {
@@ -59,9 +63,53 @@ fn auto_offset_for_scale(scale: f32, second: f32) -> f32 {
     ((offset * 100.0).round() / 100.0).max(QUALITY_OFFSET)
 }
 
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
+fn parse_nvidia_curve(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("nvidia"))
+}
+
+fn nvidia_curve() -> bool {
+    static NVIDIA: OnceLock<bool> = OnceLock::new();
+    *NVIDIA.get_or_init(|| {
+        let on = parse_nvidia_curve(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref());
+        if on {
+            tracing::info!("samplers: NVIDIA DLSS mip bias curve active (LARP_TEXTURE_BIAS=nvidia)");
+        }
+        on
+    })
+}
+
+/// Match the DLSS guide with a 0.05 margin, easing to zero at DLAA.
+/// Subtract the bias already encoded by the title, including its -2 limit.
+fn nvidia_offset_for_scale(scale: f32, second: f32) -> f32 {
+    const DLAA: f32 = 0.99;
+    const FULL_BIAS: f32 = 0.85;
+    let scale = if scale.is_finite() && scale > 0.2 {
+        scale
+    } else {
+        2.0f32.powf((second.clamp(-2.0, 0.0) + 1.0).min(0.0))
+    };
+    if scale >= DLAA {
+        return 1.0;
+    }
+    let log = scale.log2();
+    let ramp = ((DLAA - scale) / (DLAA - FULL_BIAS)).clamp(0.0, 1.0);
+    let target = log - ramp * 0.95;
+    (target - (log - 1.0).clamp(-2.0, 0.0)).clamp(-1.0, 1.0)
+}
+
+fn marked_bias(second: f32, scale: f32, nvidia: bool) -> f32 {
+    let offset = if nvidia {
+        nvidia_offset_for_scale(scale, second)
+    } else {
+        auto_offset_for_scale(scale, second)
+    };
+    (second + offset).clamp(-3.0, 0.0)
+}
+
 pub(crate) fn softened(second: f32, ratio: Option<f32>) -> f32 {
     if second < 0.0 {
-        (second + auto_offset_for_scale(ratio.unwrap_or_default(), second)).min(0.0)
+        marked_bias(second, ratio.unwrap_or_default(), nvidia_curve())
     } else {
         second
     }
@@ -77,24 +125,13 @@ enum Tracked {
     Native(D3D12_SAMPLER_DESC),
 }
 
-/// Whether `desc` is a mip-filtered linear/anisotropic sampler whose
-/// `MipLODBias` can change with upscaler render scale under `crate::mip_bias`.
-fn trackable_desc(desc: &D3D12_SAMPLER_DESC) -> bool {
-    let filter = desc.Filter.0;
-    let reduction = (filter >> 7) & 3;
-    reduction == 0
-        && desc.ComparisonFunc == D3D12_COMPARISON_FUNC_NEVER
-        && desc.MinLOD < desc.MaxLOD
-        && (filter & 0x40 != 0 || filter & 0x14 != 0)
-}
-
 /// Keep the original descriptors, never a previously adjusted descriptor.
 #[derive(Default)]
 struct Marked(HashMap<usize, Tracked>);
 
 impl Marked {
     fn written(&mut self, at: usize, words: Option<&[u32; 27]>) {
-        if let Some(words) = words.filter(|w| trackable_desc(&console(w))) {
+        if let Some(words) = words.filter(|w| crate::mip_bias::trackable(&console(w))) {
             self.0.insert(at, Tracked::Console(*words));
         } else {
             self.0.remove(&at);
@@ -102,7 +139,7 @@ impl Marked {
     }
 
     fn written_native(&mut self, at: usize, raw: Option<&D3D12_SAMPLER_DESC>) {
-        if let Some(raw) = raw.filter(|d| trackable_desc(d)) {
+        if let Some(raw) = raw.filter(|d| crate::mip_bias::trackable(d)) {
             self.0.insert(at, Tracked::Native(*raw));
         } else {
             self.0.remove(&at);
@@ -397,12 +434,45 @@ mod tests {
             assert_eq!(auto_offset_for_scale(scale, -2.0), expected);
         }
         for scale in [1.0f32, 0.77, 0.7, 2.0 / 3.0] {
-            let on_screen = softened(scale.log2() - 1.0, Some(scale)) - scale.log2();
+            let on_screen = marked_bias(scale.log2() - 1.0, scale, false) - scale.log2();
             assert!((on_screen + 0.42).abs() < 0.001);
         }
-        assert_eq!(softened(-0.25, Some(0.5)), 0.0);
-        assert_eq!(softened(-2.0, None), -1.0);
+        assert_eq!(marked_bias(-0.25, 0.5, false), 0.0);
+        assert_eq!(marked_bias(-2.0, 0.0, false), -1.0);
         assert_eq!(softened(0.5, Some(0.5)), 0.5);
+    }
+
+    #[test]
+    fn nvidia_bias_is_opt_in_and_tracks_the_guide_below_the_console_limit() {
+        for value in [None, Some(""), Some("auto"), Some("0.5"), Some("nv")] {
+            assert!(!parse_nvidia_curve(value));
+        }
+        for value in ["nvidia", " NVIDIA ", "Nvidia\r\n"] {
+            assert!(parse_nvidia_curve(Some(value)));
+        }
+        for (scale, guide) in [(0.5f32, -1.95), (0.58, -1.736), (2.0 / 3.0, -1.535), (1.0 / 3.0, -2.535)] {
+            let second = (scale.log2() - 1.0).max(-2.0);
+            let bias = marked_bias(second, scale, true);
+            assert!((bias - guide).abs() < 0.002, "scale={scale} bias={bias}");
+        }
+        for scale in [1.0, 1.5, 0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(marked_bias(-1.0, scale, true), 0.0);
+        }
+        assert_eq!(marked_bias(-2.0, 0.0, true), marked_bias(-2.0, 0.5, true));
+        assert_eq!(marked_bias(-2.0, 0.21, true), -3.0);
+        assert_eq!(marked_bias(-0.25, 0.99, true), 0.0);
+        let ramp = marked_bias(0.92f32.log2() - 1.0, 0.92, true);
+        assert!((ramp - (0.92f32.log2() - 0.475)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn configured_texture_bias_only_changes_marked_samplers() {
+        let asked = parse_nvidia_curve(std::env::var("LARP_TEXTURE_BIAS").ok().as_deref());
+        let expected = if asked { -1.95 } else { -1.0 };
+        assert!((softened(-2.0, Some(0.5)) - expected).abs() < 1e-5);
+        for second in [0.0f32, -0.0, 0.5] {
+            assert_eq!(softened(second, Some(0.5)).to_bits(), second.to_bits());
+        }
     }
 
     #[test]
@@ -428,6 +498,7 @@ mod tests {
         assert_eq!(marked.0[&80], Tracked::Console(w));
         // Ordinary Mode::Stable console samplers (secondary == 0.0, own >= 0.0) stay tracked!
         w[12] = 0.0f32.to_bits();
+        w[16] = 8; // ALWAYS is unused on this ordinary filter.
         marked.written(80, Some(&w));
         assert_eq!(marked.0[&80], Tracked::Console(w));
         // Point or flat-LOD console samplers are not tracked and clear prior marks.
@@ -439,7 +510,7 @@ mod tests {
         let native_linear = D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER_ANISOTROPIC,
             MaxAnisotropy: 8,
-            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_LESS, // unused on an ordinary native filter
             MinLOD: 0.0,
             MaxLOD: f32::MAX,
             ..Default::default()
@@ -458,12 +529,12 @@ mod tests {
     }
 
     #[test]
-    fn aniso16_is_explicit_and_only_promotes_anisotropic_filters() {
-        for raw in [None, Some("0"), Some("off"), Some(""), Some("invalid")] {
-            assert!(!parse_aniso16(raw));
+    fn aniso16_defaults_on_and_only_promotes_anisotropic_filters() {
+        for raw in [None, Some(""), Some("1"), Some(" ON "), Some("true"), Some("Yes")] {
+            assert!(parse_aniso16(raw));
         }
-        for raw in ["1", " ON ", "true", "Yes"] {
-            assert!(parse_aniso16(Some(raw)));
+        for raw in ["0", " OFF ", "false", "no"] {
+            assert!(!parse_aniso16(Some(raw)));
         }
         for (filter, expected) in [
             (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 4),
