@@ -96,7 +96,7 @@ fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
 
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
-    if fast {
+    if fast || a == b {
         return product;
     }
     let zero = m.f32(0);
@@ -1710,12 +1710,20 @@ struct Lower<'a> {
     color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// Static immediate sampler handles emitted once in the entry block by table index.
+    sampler_handles: HashMap<u32, V>,
+    /// Uniform constant-index heap handles emitted once in the entry block.
+    entry_handles: HashMap<(V, bool, (u32, u32)), V>,
+    /// Per-block deduplication cache for heap handles across all descriptor sources.
+    block_handles: HashMap<(usize, V, bool, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
     /// View shifts read from the host's table by heap slot
-    /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
-    shifts: HashMap<(usize, Site, u8), V>,
+    /// ([`super::shader::SLOT_SHIFTS`]), by block, descriptor load, and `allow_in_heap`.
+    shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
+    /// Deduplicated `listed_shift_bounded` results by `(block, index, all_tabled, allow_in_heap)`.
+    listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -2448,16 +2456,20 @@ fn lds_scan_enabled() -> bool {
 /// The programs whose [`scan_blocks`] wave reductions take the host's wave operation behind
 /// a group barrier of their block (`LARP_F1_FAST_SCAN`, [`Lower::scan_meets`]) instead of
 /// going through LDS: the two ray-tile radix sorts (CS_SortRayTiles,
-/// `by_hash::SORT_RAY_TILES`) and their three siblings that scan after a lane loop. Every
-/// other program translates exactly as before. The black/grey squares under native DLSS and
-/// around the sun and horizon. Adapted from larp-more-better v0.7.0 (862f596),
-/// GPL-3.0-or-later.
-pub(super) const FAST_SCAN_BARRIER_HASHES: [u64; 5] = [
+/// `by_hash::SORT_RAY_TILES`), their three siblings that scan after a lane loop (the
+/// black/grey squares under native DLSS and around the sun and horizon, adapted from
+/// larp-more-better v0.7.0 `862f596`, GPL-3.0-or-later), and `CS_DepthProcessingHBO` /
+/// `CS_DepthProcessing` (`0x2f03_a2df_1050_3cef`, `0x6298_cb5b_feb3_8e94`), whose only loop
+/// before the reductions is bounded and reconverges before full-EXEC reductions. Every other
+/// program translates exactly as before.
+pub(super) const FAST_SCAN_BARRIER_HASHES: [u64; 7] = [
     0xa1bf_269d_5b19_f025,
     0xb131_7a69_b110_72be,
     0x1f1f_bd86_759b_3da2,
     0x0f93_82de_7390_1605,
     0x926c_46ba_b3b8_6bd6,
+    0x2f03_a2df_1050_3cef,
+    0x6298_cb5b_feb3_8e94,
 ];
 
 /// Whether the program of hash `h` takes its [`scan_blocks`] wave reductions behind a group
@@ -5398,8 +5410,12 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            sampler_handles: HashMap::new(),
+            entry_handles: HashMap::new(),
+            block_handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            listed_shifts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -8352,7 +8368,7 @@ impl<'a> Lower<'a> {
 
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
         let c = self.cur;
-        if self.same_fsrc(inst, 0, 1) {
+        if self.same_fsrc(inst, 0, 1) || a == b {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         if self.sound_muls {
@@ -8373,8 +8389,22 @@ impl<'a> Lower<'a> {
         // `finite == 0.0` can collide with a non-finite partner (`0 * Inf`).
         if fast_mul && !self.has_class_check && (a_non_fin != b_non_fin) {
             let finite_op = if !a_non_fin { a } else { b };
+            if self.s.m.float_k(finite_op).is_some_and(|k| k == 0.0) {
+                return self.s.m.f32(0);
+            }
             let product = self.s.m.bin(c, Bin::Mul, a, b);
-            if self.s.m.float_k(finite_op).is_some_and(|k| k.is_finite() && k != 0.0) {
+            if self.s.m.float_k(finite_op).is_some_and(|k| k.is_finite() && k != 0.0)
+                || self
+                    .s
+                    .m
+                    .min_positive_bound(finite_op, 4)
+                    .is_some_and(|lo| lo >= f32::MIN_POSITIVE)
+                || self
+                    .s
+                    .m
+                    .float_bounds(finite_op, 4)
+                    .is_some_and(|(lo, hi)| lo >= f32::MIN_POSITIVE || hi <= -f32::MIN_POSITIVE)
+            {
                 return product;
             }
             let zero = self.s.m.f32(0);
@@ -10237,6 +10267,35 @@ impl<'a> Lower<'a> {
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
+    /// `FIXED_LDS_STORES` (adapted from larp-more-better v0.7.0, GPL-3.0-or-later): a checked
+    /// LDS write (`title`) whose address is one constant wherever its `guard` holds
+    /// ([`super::bitcode::Module::fixed_when`]) needs no per-dword bounds clamp: its dwords are
+    /// known, those past the title's are dropped (as the console's range check drops them).
+    fn stores_at_a_fixed_place(
+        &self,
+        guard: Option<V>,
+        title: Option<u32>,
+        address: V,
+        stores: &[(u32, V)],
+    ) -> Option<Vec<(u32, V)>> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let (guard, title) = (guard?, title?);
+        if !*ON.get_or_init(|| {
+            super::wave4_switch_or(
+                std::env::var("LARP_FIXED_LDS_STORES").ok().as_deref(),
+                true,
+            )
+        }) {
+            return None;
+        }
+        let base = self.s.m.fixed_when(guard, address)?;
+        let places = stores
+            .iter()
+            .map(|&(off, x)| Some((base.checked_add(off)? / 4, x)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(places.into_iter().filter(|&(index, _)| index < title).collect())
+    }
+
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
             dst,
@@ -10577,6 +10636,19 @@ impl<'a> Lower<'a> {
                 for (k, x) in vals.into_iter().enumerate() {
                     stores.push((off + 4 * k as u32, x));
                 }
+            }
+            if let Some(fixed) = self.stores_at_a_fixed_place(guard, title, a, &stores) {
+                if fixed.is_empty() {
+                    return Ok(());
+                }
+                let at = self.begin_guarded(guard);
+                for (index, x) in fixed {
+                    let (index, lds) = (self.s.m.i32(index), self.s.lds());
+                    let p = self.s.m.element(self.cur, lds, index);
+                    self.s.m.store(self.cur, p, x);
+                }
+                self.end_guarded(at, &[]);
+                return Ok(());
             }
             if title.is_some() {
                 // each dword on its own: an element may run past the title's dwords
@@ -11696,7 +11768,7 @@ impl<'a> Lower<'a> {
         &mut self,
         h: V,
         addr: V,
-        shift: Option<V>,
+        shift: Option<(V, u32)>,
         count: u32,
         promoted_const: bool,
     ) -> Vec<V> {
@@ -11722,10 +11794,22 @@ impl<'a> Lower<'a> {
                 1
             };
             let a = match shift {
+                Some((_, 0)) => chunk_addr,
                 // Promoted constant-offset SRVs guarantee `chunk_addr <= 65536` and `shift <= 12`,
-                // so `chunk_addr + shift` cannot overflow and needs no saturating clamp.
-                Some(shift) if promoted_const => self.s.m.bin(b, Bin::Add, chunk_addr, shift),
-                Some(shift) => self.shifted(chunk_addr, shift),
+                // and any statically bounded shift with `chunk_addr <= u32::MAX - max_shift` cannot
+                // wrap 2^32, so plain addition needs no saturating `UMax` clamp.
+                Some((shift, _)) if promoted_const => self.s.m.bin(b, Bin::Add, chunk_addr, shift),
+                Some((shift, max_shift))
+                    if max_shift <= 12
+                        && self
+                            .s
+                            .m
+                            .int_k(chunk_addr)
+                            .is_some_and(|(_, k)| (k as u32) <= u32::MAX - max_shift) =>
+                {
+                    self.s.m.bin(b, Bin::Add, chunk_addr, shift)
+                }
+                Some((shift, _)) => self.shifted(chunk_addr, shift),
                 None => chunk_addr,
             };
             let mask = self.s.m.i8(((1u32 << n) - 1) as u8);
@@ -11905,8 +11989,8 @@ impl<'a> Lower<'a> {
             let (is_buffer, cbv) = heap_load_kind(&mut self.s, self.cur, stride, host_is_amd());
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
-            // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            // The bytes the host's raw view begins early by (`view_shift_bounded`).
+            let shift = self.view_shift_bounded(src, true)?;
             let raw: Vec<(V, V)> = self
                 .raw_buffer_load_dwords(h, addr, shift, count, false)
                 .into_iter()
@@ -11946,8 +12030,8 @@ impl<'a> Lower<'a> {
                 self.note_slot(src);
             }
             let h = self.handle(site, src, false, (11, 0))?;
-            // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            // The bytes the host's raw view begins early by (`view_shift_bounded`).
+            let shift = self.view_shift_bounded(src, true)?;
             let promoted_const = self.promoted_srv_reg(src).is_some() && matches!(addr, V::Const(_));
             for (k, x) in self
                 .raw_buffer_load_dwords(h, addr, shift, count, promoted_const)
@@ -12300,7 +12384,8 @@ impl<'a> Lower<'a> {
                 // Not the bytes the host's raw view begins early by
                 // (`view_shift`; a null view counts none).
                 if props.0 & 0xFF == 11
-                    && let Some(shift) = self.view_shift(&src)?
+                    && let Some((shift, max_shift)) = self.view_shift_bounded(&src, !uav)?
+                    && max_shift != 0
                 {
                     let i32t = self.s.t.i32;
                     let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
@@ -12715,6 +12800,34 @@ impl<'a> Lower<'a> {
         self.handle(site, src, false, props)
     }
 
+    /// Deduplicated heap handle creation: constant uniform handles are emitted once in the
+    /// entry block (matching `root_*_handle` and `table_*_handle`); dynamic or non-uniform
+    /// handles are deduplicated within the current basic block across all descriptor sources.
+    fn cached_heap_handle(
+        &mut self,
+        index: V,
+        sampler: bool,
+        per_lane: bool,
+        props: (u32, u32),
+    ) -> V {
+        if !per_lane && matches!(index, V::Const(_)) {
+            let key = (index, sampler, props);
+            if let Some(&h) = self.entry_handles.get(&key) {
+                return h;
+            }
+            let h = self.s.heap_handle(self.s.entry, index, sampler, false, props);
+            self.entry_handles.insert(key, h);
+            return h;
+        }
+        let key = (self.cur, index, sampler, per_lane, props);
+        if let Some(&h) = self.block_handles.get(&key) {
+            return h;
+        }
+        let h = self.s.heap_handle(self.cur, index, sampler, per_lane, props);
+        self.block_handles.insert(key, h);
+        h
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -12779,9 +12892,7 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let h = self.cached_heap_handle(index, sampler, per_lane, props);
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -12811,7 +12922,13 @@ impl<'a> Lower<'a> {
                         n
                     }
                 };
-                Ok(self.s.sampler_handle(self.cur, n as u32))
+                let n = n as u32;
+                if let Some(&h) = self.sampler_handles.get(&n) {
+                    return Ok(h);
+                }
+                let h = self.s.sampler_handle(self.s.entry, n);
+                self.sampler_handles.insert(n, h);
+                Ok(h)
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {
@@ -12855,7 +12972,7 @@ impl<'a> Lower<'a> {
                 };
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
+                Ok(self.cached_heap_handle(phi, sampler, per_lane, props))
             }
             Source::Select { scc, args } => {
                 let Some(per_lane) = self.split_join(src) else {
@@ -12863,7 +12980,7 @@ impl<'a> Lower<'a> {
                 };
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
+                Ok(self.cached_heap_handle(index, sampler, per_lane, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -12871,7 +12988,7 @@ impl<'a> Lower<'a> {
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
+                Ok(self.cached_heap_handle(index, sampler, true, props))
             }
         }
     }
@@ -13004,6 +13121,9 @@ impl<'a> Lower<'a> {
         if props != (11, 0) {
             self.note_slot(src);
             if self.packed_shifts && self.through_tables(src, false) {
+                if let Some((_, k)) = self.s.m.int_k(index) {
+                    return self.s.m.i32((k as u32) & super::shader::TABLE_SLOT_MASK);
+                }
                 let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
                 return self.s.m.bin(self.cur, Bin::And, index, mask);
             }
@@ -13077,6 +13197,22 @@ impl<'a> Lower<'a> {
     /// byte at which they begin in the heap view (the low 28 bits, in units
     /// of 16 bytes), which means nothing otherwise.
     fn in_heap(&mut self, entry: V) -> (V, V, V) {
+        if let Some((_, k)) = self.s.m.int_k(entry) {
+            let w = k as u32;
+            let in_heap = w & super::shader::BYTES_IN_HEAP != 0;
+            let slot = if in_heap {
+                super::shader::heap_view_slot()
+            } else if self.packed_shifts {
+                w & super::shader::TABLE_SLOT_MASK
+            } else {
+                w
+            };
+            return (
+                self.s.m.bool(in_heap),
+                self.s.m.i32(slot),
+                self.s.m.i32(w.wrapping_shl(4)),
+            );
+        }
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let in_heap = self.s.m.cmp(c, pred::SLT, entry, zero);
@@ -13178,7 +13314,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
-        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        let h = self.cached_heap_handle(slot, false, per_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
@@ -14721,6 +14857,18 @@ impl<'a> Lower<'a> {
     /// for root views (their bias is [`Self::root_bias`]) and constant
     /// descriptors.
     fn view_shift(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        Ok(self.view_shift_bounded(src, true)?.map(|(v, _)| v))
+    }
+
+    /// [`Self::view_shift`] paired with a statically proven upper bound on the byte shift.
+    /// Pass `allow_in_heap = true` for raw SRVs (`props == (11, 0)`) and `false` for raw UAVs
+    /// (`props == (11 | 0x1000, 0)`), whose entries are recorded in `slot_views` and never carry
+    /// `BYTES_IN_HEAP` (so packed table shifts decode directly as `<= 12`).
+    fn view_shift_bounded(
+        &mut self,
+        src: &Source,
+        allow_in_heap: bool,
+    ) -> Result<Option<(V, u32)>, Why> {
         let promoted_shift_idx = if let Some(t_reg) = self.promoted_srv_reg(src) {
             Some(u32::from(t_reg - super::shader::PROMOTED_SRV_BASE))
         } else if let Some((t_reg, 11, 0)) = self.promoted_table_srv_info(src) {
@@ -14753,17 +14901,17 @@ impl<'a> Lower<'a> {
                 let r = self.s.m.bin(c, Bin::LShr, packed, s);
                 self.s.m.bin(c, Bin::And, r, m12)
             };
-            return Ok(Some(shift));
+            return Ok(Some((shift, 12)));
         }
         let index = match src {
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
             Source::Loaded { load, first } => {
-                let key = (self.cur, *load, *first);
+                let key = (self.cur, *load, *first, allow_in_heap);
                 if let Some(&v) = self.shifts.get(&key) {
                     return Ok(Some(v));
                 }
                 let index = self.heap_index(*load, *first, false)?;
-                let v = self.listed_shift(src, index);
+                let v = self.listed_shift_bounded(src, index, allow_in_heap);
                 self.shifts.insert(key, v);
                 return Ok(Some(v));
             }
@@ -14773,35 +14921,87 @@ impl<'a> Lower<'a> {
                 self.lane_heap_index(src, false)?
             }
         };
-        Ok(Some(self.listed_shift(src, index)))
+        Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// [`Self::view_shift`] of `index`, the word of `src`: of a view read
-    /// through a table's list, the offset of its bytes in the heap view
-    /// where the word names them there ([`Self::in_heap`]), as the raw
-    /// handle of [`Self::listed`] is then the heap view's.
-    fn listed_shift(&mut self, src: &Source, index: V) -> V {
+    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: avoids `in_heap` branches for
+    /// raw UAVs (`allow_in_heap == false`), folds constant table indices directly, deduplicates
+    /// per block, and masks `BYTES_IN_HEAP` words to slot 0 before `shift_at` in mixed tables to
+    /// prevent cold tail misses in `t253`.
+    fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
-            return self.shift_at(index);
+            return (self.shift_at(index), 12);
+        }
+        let all_tabled = self.through_tables(src, true);
+        let key = (self.cur, index, all_tabled, allow_in_heap);
+        if let Some(&v) = self.listed_shifts.get(&key) {
+            return v;
         }
         let c = self.cur;
-        let (in_heap, _, offset) = self.in_heap(index);
-        if self.packed_shifts && self.through_tables(src, true) {
-            // Non-heap table words pack `(shift >> 2)` in bits 28..29 (`shift` in {0, 4, 8, 12}).
-            let s26 = self.s.m.i32(super::shader::SHIFT_PACK_SHIFT - 2);
-            let m12 = self.s.m.i32(12);
-            let shifted = self.s.m.bin(c, Bin::LShr, index, s26);
-            let packed = self.s.m.bin(c, Bin::And, shifted, m12);
-            return self.s.m.select(c, in_heap, offset, packed);
-        }
-        let clean = if self.packed_shifts {
-            let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
-            self.s.m.bin(c, Bin::And, index, mask)
+        let reach_u = super::shader::CONSTANTS_REACH as u32;
+        let pack_shift = super::shader::SHIFT_PACK_SHIFT - 2;
+        let res = if self.packed_shifts && all_tabled {
+            if let Some((_, k)) = self.s.m.int_k(index) {
+                let w = k as u32;
+                if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
+                    let off = w.wrapping_shl(4).min(reach_u);
+                    (self.s.m.i32(off), off)
+                } else {
+                    let s = (w >> pack_shift) & 12;
+                    (self.s.m.i32(s), s)
+                }
+            } else {
+                let s_pack = self.s.m.i32(pack_shift);
+                let m12 = self.s.m.i32(12);
+                let shifted = self.s.m.bin(c, Bin::LShr, index, s_pack);
+                let packed = self.s.m.bin(c, Bin::And, shifted, m12);
+                if !allow_in_heap {
+                    (packed, 12)
+                } else {
+                    let (in_heap, _, offset) = self.in_heap(index);
+                    (self.s.m.select(c, in_heap, offset, packed), reach_u)
+                }
+            }
+        } else if let Some((_, k)) = self.s.m.int_k(index) {
+            let w = k as u32;
+            if allow_in_heap && w & super::shader::BYTES_IN_HEAP != 0 {
+                let off = w.wrapping_shl(4).min(reach_u);
+                (self.s.m.i32(off), off)
+            } else {
+                let clean = if self.packed_shifts {
+                    self.s.m.i32(w & super::shader::TABLE_SLOT_MASK)
+                } else {
+                    index
+                };
+                (self.shift_at(clean), 12)
+            }
+        } else if !allow_in_heap {
+            let clean = if self.packed_shifts {
+                let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+                self.s.m.bin(c, Bin::And, index, mask)
+            } else {
+                index
+            };
+            (self.shift_at(clean), 12)
         } else {
-            index
+            let clean = if self.packed_shifts {
+                let mask = self.s.m.i32(super::shader::TABLE_SLOT_MASK);
+                self.s.m.bin(c, Bin::And, index, mask)
+            } else {
+                index
+            };
+            let zero = self.s.m.i32(0);
+            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+            // Bit 31 (`BYTES_IN_HEAP`) is not a real view slot; pass slot 0 to `shift_at`
+            // so `t253` never misses L1$ at `SLOT_STRIDES_COUNT - 1`.
+            let shift_idx = self.s.m.select(c, in_heap, zero, clean);
+            let shift = self.shift_at(shift_idx);
+            let four = self.s.m.i32(4);
+            let offset = self.s.m.bin(c, Bin::Shl, index, four);
+            (self.s.m.select(c, in_heap, offset, shift), reach_u)
         };
-        let shift = self.shift_at(clean);
-        self.s.m.select(c, in_heap, offset, shift)
+        self.listed_shifts.insert(key, res);
+        res
     }
 
     /// The dword of the host's table of view shifts at heap slot `index`
@@ -14992,6 +15192,22 @@ impl<'a> Lower<'a> {
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
         let k_val = (*offset as u32).wrapping_add(4 * u32::from(first));
+        let soffset_val = if matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            None
+        } else {
+            Some(self.operand(li, soffset)?)
+        };
+        if let Some((_, ak)) = self.s.m.int_k(addr) {
+            let sk = match soffset_val {
+                None => Some(0u32),
+                Some(so) => self.s.m.int_k(so).map(|(_, sk)| sk as u32),
+            };
+            if let Some(sk) = sk {
+                let folded = (ak as u32).wrapping_add(k_val).wrapping_add(sk);
+                let folded = self.s.m.i32(folded);
+                return Ok(self.heap_slot(root, folded, sampler));
+            }
+        }
         // For static view-table lookups (`RootType::Table`, non-sampler) at a
         // 32-byte-aligned constant offset, `((addr + k) >> 5) << 2` equals
         // `((addr >> 5) << 2) + (k >> 3)` (the host sets table bases to
@@ -15002,7 +15218,7 @@ impl<'a> Lower<'a> {
         if root == RootType::Table
             && !sampler
             && a.dynamic.is_none()
-            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && soffset_val.is_none()
             && k_val & 31 == 0
             && k_val < 0x1000_0000
         {
@@ -15018,10 +15234,11 @@ impl<'a> Lower<'a> {
             };
             return Ok(self.host_table_dword(super::shader::SLOT_TABLES, byte));
         }
-        let k = self.s.m.i32(k_val);
-        addr = self.s.m.bin(c, Bin::Add, addr, k);
-        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-            let so = self.operand(li, soffset)?;
+        if k_val != 0 {
+            let k = self.s.m.i32(k_val);
+            addr = self.s.m.bin(c, Bin::Add, addr, k);
+        }
+        if let Some(so) = soffset_val {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         Ok(self.heap_slot(root, addr, sampler))
@@ -15036,25 +15253,37 @@ impl<'a> Lower<'a> {
     /// ([`super::shader::view_title_limit`], a null slot).
     fn heap_slot(&mut self, root: RootType, addr: V, sampler: bool) -> V {
         let c = self.cur;
-        let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        let shift_bits = if sampler { 4 } else { 5 };
+        let index = if let Some((_, a)) = self.s.m.int_k(addr) {
+            self.s.m.i32((a as u32) >> shift_bits)
+        } else {
+            let shift = self.s.m.i32(shift_bits);
+            self.s.m.bin(c, Bin::LShr, addr, shift)
+        };
         if sampler {
             return index;
         }
         let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
-                let two = self.s.m.i32(2);
-                let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                let byte = if let Some((_, idx)) = self.s.m.int_k(index) {
+                    self.s.m.i32((idx as u32) << 2)
+                } else {
+                    let two = self.s.m.i32(2);
+                    self.s.m.bin(c, Bin::Shl, index, two)
+                };
                 self.host_table_dword(super::shader::SLOT_TABLES, byte)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
-                limit => {
-                    // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                    let end = self.s.m.i32(limit);
-                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
-                }
+                limit => match self.s.m.int_k(index) {
+                    Some((_, idx)) => self.s.m.i32((idx as u32).min(limit)),
+                    None => {
+                        // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
+                        let end = self.s.m.i32(limit);
+                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
+                    }
+                },
             },
             _ => index,
         }
@@ -19294,9 +19523,17 @@ impl<'a> Lower<'a> {
         let raw_handle = raw_buffer_handle(typed, *format);
         if raw_handle
             && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
+            && let Some((shift, max_shift)) = self.view_shift_bounded(src, !uav)?
         {
-            off = if self.promoted_srv_reg(src).is_some() && matches!(off, V::Const(_)) {
+            off = if max_shift == 0 {
+                off
+            } else if max_shift <= 12
+                && self
+                    .s
+                    .m
+                    .int_k(off)
+                    .is_some_and(|(_, k)| (k as u32) <= u32::MAX - max_shift)
+            {
                 self.s.m.bin(c, Bin::Add, off, shift)
             } else {
                 self.shifted(off, shift)
@@ -22594,12 +22831,16 @@ mod finite_math_tests {
         assert!(!Lower::ping_pong_exchange_enabled());
     }
 
-    /// `LARP_F1_FAST_SCAN` reaches the five ray-tile sort programs alone, and its off-switch
-    /// puts them back on the LDS scan.
+    /// `LARP_F1_FAST_SCAN` reaches the five ray-tile sort programs and the two bounded
+    /// depth-processing programs (`CS_DepthProcessingHBO` / `CS_DepthProcessing`) alone,
+    /// and its off-switch puts them back on the LDS scan.
     #[test]
     fn fast_scan_barrier_is_scoped_to_its_five_programs() {
         use crate::emit::by_hash::SORT_RAY_TILES;
         for h in SORT_RAY_TILES {
+            assert!(FAST_SCAN_BARRIER_HASHES.contains(&h), "{h:016x}");
+        }
+        for h in [0x2f03_a2df_1050_3cef, 0x6298_cb5b_feb3_8e94] {
             assert!(FAST_SCAN_BARRIER_HASHES.contains(&h), "{h:016x}");
         }
         for h in FAST_SCAN_BARRIER_HASHES {
@@ -22839,5 +23080,351 @@ mod wave5_tests {
         assert_eq!(promo_cap_for(3, Some(8)), 3);
         assert_eq!(promo_cap_for(8, Some(0)), 0);
         assert_eq!(promo_cap_for(0, Some(2)), 0);
+    }
+}
+
+#[cfg(test)]
+mod lower_opt_tests {
+    use super::int_image_load_tests::{dxil_records, image_program};
+    use super::*;
+    use crate::emit::shader::{BYTES_IN_HEAP, SHIFT_PACK_SHIFT};
+    use crate::native::RootType;
+    use crate::resource::{Address, Source};
+    use crate::{io, ir};
+
+    fn with_test_lower(mut native: NativeProgram, f: impl FnOnce(Lower<'_>)) {
+        if native.code.is_empty() {
+            native.code.extend_from_slice(&0xBF81_0000u32.to_le_bytes());
+        }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        };
+        let shared = Shared::of(&parts);
+        let bad = HashMap::new();
+        let (ask, together, wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let lower = Lower::new(&parts, &shared, &bad, &ask, &together, &wavewise);
+        f(lower);
+    }
+
+    fn root_param(slot: u8, root: RootType) -> crate::RootParam {
+        crate::RootParam {
+            slot,
+            user_data: slot,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            root,
+        }
+    }
+
+    fn dxil_call_counts(dxil: &[u8]) -> std::collections::BTreeMap<String, usize> {
+        let mut vst = std::collections::BTreeMap::<u64, String>::new();
+        let mut void_ty = u64::MAX;
+        let mut ty_c = 0u64;
+        let mut fn_ret = std::collections::BTreeMap::<u64, u64>::new();
+        let mut f_void = std::collections::BTreeMap::<u64, bool>::new();
+        let mut vid = 0u64;
+        dxil_records(dxil, |blk, code, ops| match (blk, code) {
+            (17, 2) => {
+                void_ty = ty_c;
+                ty_c += 1;
+            }
+            (17, 1) | (17, 19) => {}
+            (17, 21) if ops.len() >= 2 => {
+                fn_ret.insert(ty_c, ops[1]);
+                ty_c += 1;
+            }
+            (17, _) => ty_c += 1,
+            (8, 7) => vid += 1,
+            (8, 8) => {
+                if let Some(&r) = fn_ret.get(&ops[0]) {
+                    f_void.insert(vid, r == void_ty);
+                }
+                vid += 1;
+            }
+            (14, 1) => {
+                vst.insert(ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect());
+            }
+            (11, 2 | 3 | 4 | 6 | 7 | 8) => vid += 1,
+            _ => {}
+        });
+        let mut cur = vid;
+        let mut counts = std::collections::BTreeMap::new();
+        dxil_records(dxil, |blk, code, ops| {
+            if blk != 12 || code == 1 || matches!(code, 10 | 11) {
+                return;
+            }
+            if code == 34 {
+                let fid = cur.wrapping_sub(ops[3]);
+                if let Some(name) = vst.get(&fid) {
+                    *counts.entry(name.clone()).or_default() += 1;
+                }
+                if !f_void.get(&fid).copied().unwrap_or(false) {
+                    cur += 1;
+                }
+            } else if code != 44 {
+                cur += 1;
+            }
+        });
+        counts
+    }
+
+    fn count_ll_rec(dxil: &[u8], rec_code: u64) -> usize {
+        let mut n = 0;
+        dxil_records(dxil, |blk, code, _| {
+            if blk == 12 && code == rec_code {
+                n += 1;
+            }
+        });
+        n
+    }
+
+    #[test]
+    fn legacy_product_and_mul_simplify_same_ssa_and_ftz_nonzero_finite() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let f32t = m.float();
+        let ptr = m.global("x", f32t, 3);
+        let dyn_x = m.load(b, ptr);
+        let before = m.inst_count();
+        let _sq = legacy_product(&mut m, b, dyn_x, dyn_x, false);
+        assert_eq!(m.inst_count() - before, 1, "x * x emits a single fmul even in guarded mode");
+
+        let native = image_program(&[0xBF81_0000]);
+        with_test_lower(native, |mut l| {
+            let c = l.cur;
+            let f32t = l.s.t.f32;
+            let ptr = l.s.m.global("in", f32t, 3);
+            let x = l.s.m.load(c, ptr);
+            let y = l.s.m.load(c, ptr);
+            let one = l.s.m.f32(1.0f32.to_bits());
+            let inf_cand = l.s.m.bin(c, Bin::SDiv, one, y);
+            let inst = &l.x.p.blocks[0].insts[0];
+
+            // Same SSA value from distinct operands -> single fmul.
+            let n0 = l.s.m.inst_count();
+            let _ = l.legacy_mul(inst, inf_cand, inf_cand);
+            assert_eq!(l.s.m.inst_count() - n0, 1);
+
+            // Finite constant 0.0 -> constant +0.0 (no fmul/fcmp/select).
+            let zero = l.s.m.f32(0);
+            let n0 = l.s.m.inst_count();
+            assert_eq!(l.legacy_mul(inst, zero, inf_cand), zero);
+            assert_eq!(l.s.m.inst_count() - n0, 0);
+
+            // `max(x, 1e-4)` has min_positive_bound >= MIN_POSITIVE and is finite -> single fmul.
+            let eps = l.s.m.f32(1e-4f32.to_bits());
+            let pos = l.binary(35, x, eps);
+            let n0 = l.s.m.inst_count();
+            let _ = l.legacy_mul(inst, pos, inf_cand);
+            assert_eq!(l.s.m.inst_count() - n0, 1);
+
+            // Subnormal `max(x, 1e-45)` can compare equal to 0.0 under FTZ -> must stay guarded.
+            let sub = l.s.m.f32(1);
+            let maybe_ftz = l.binary(35, x, sub);
+            let n0 = l.s.m.inst_count();
+            let _ = l.legacy_mul(inst, maybe_ftz, inf_cand);
+            assert_eq!(l.s.m.inst_count() - n0, 3, "subnormal bound keeps fcmp + select");
+
+            // `saturate(x) + 1.0` has float_bounds [1.0, 2.0] -> single fmul.
+            let sat = l.unary(7, x);
+            let ge1 = l.s.m.bin(c, Bin::Add, sat, one);
+            let n0 = l.s.m.inst_count();
+            let _ = l.legacy_mul(inst, ge1, inf_cand);
+            assert_eq!(l.s.m.inst_count() - n0, 1);
+        });
+    }
+
+    #[test]
+    fn static_sampler_and_heap_handles_dedup_and_fold_constants() {
+        let mut native = image_program(&[0xBF81_0000]);
+        native.layout.push(root_param(0, RootType::Table));
+        with_test_lower(native, |mut l| {
+            let b1 = l.s.m.new_block();
+            let b2 = l.s.m.new_block();
+            let sampler_src = Source::Constant(vec![1, 2, 3, 4]);
+            l.cur = b1;
+            let h1 = l.handle((0, 0), &sampler_src, true, (14, 0)).unwrap();
+            l.cur = b2;
+            let h2 = l.handle((0, 0), &sampler_src, true, (14, 0)).unwrap();
+            assert_eq!(h1, h2);
+
+            // Constant uniform heap handles emit once in the entry block across distinct blocks.
+            let c75 = l.s.m.i32(75);
+            l.cur = b1;
+            let ch1 = l.cached_heap_handle(c75, false, false, (2, 0x409));
+            l.cur = b2;
+            let ch2 = l.cached_heap_handle(c75, false, false, (2, 0x409));
+            assert_eq!(ch1, ch2);
+
+            // Dynamic handles deduplicate within the same block.
+            let ptr = l.s.m.global("idx", l.s.t.i32, 3);
+            let dyn_i = l.s.m.load(b1, ptr);
+            l.cur = b1;
+            let dh1 = l.cached_heap_handle(dyn_i, false, false, (2, 0x409));
+            let dh2 = l.cached_heap_handle(dyn_i, false, false, (2, 0x409));
+            assert_eq!(dh1, dh2);
+
+            // Constant `heap_slot` and `in_heap` fold directly without emitting instructions.
+            let n0 = l.s.m.inst_count();
+            let off75 = l.s.m.i32(75 * 32);
+            let folded_slot = l.heap_slot(RootType::ResourceHeap, off75, false);
+            assert_eq!(l.s.m.int_k(folded_slot), Some((32, 75)));
+            l.packed_shifts = true;
+            let tagged = l.s.m.i32(BYTES_IN_HEAP | 12);
+            let (in_h, slot, off) = l.in_heap(tagged);
+            assert_eq!(l.s.m.int_k(in_h), Some((1, 1)));
+            assert_eq!(l.s.m.int_k(slot), Some((32, u64::from(super::super::shader::heap_view_slot()))));
+            assert_eq!(l.s.m.int_k(off), Some((32, 12u64 << 4)));
+            let packed = l.s.m.i32((3u32 << SHIFT_PACK_SHIFT) | 9);
+            let (in_h2, slot2, _) = l.in_heap(packed);
+            assert_eq!(l.s.m.int_k(in_h2), Some((1, 0)));
+            assert_eq!(l.s.m.int_k(slot2), Some((32, 9)));
+            assert_eq!(l.s.m.inst_count(), n0);
+
+            // Keep both handles live across a valid CFG and verify final emitted DXIL counts.
+            let f32t = l.s.t.f32;
+            let z = l.s.m.i32(0);
+            let zf = l.s.m.f32(0);
+            let r1 = l.s.op(b1, "sampleLevel.f32", Attr::ReadOnly, l.s.t.res_ret, 62, &[dh1, h1, zf, zf, zf, zf, z, z, zf]);
+            let r2 = l.s.op(b2, "sampleLevel.f32", Attr::ReadOnly, l.s.t.res_ret, 62, &[ch2, h2, zf, zf, zf, zf, z, z, zf]);
+            let e1 = l.s.m.extract(b1, r1, 0);
+            let e2 = l.s.m.extract(b2, r2, 0);
+            let out_p = l.s.m.global("out", f32t, 3);
+            l.s.m.store(b1, out_p, e1);
+            l.s.m.store(b2, out_p, e2);
+            let flag = l.s.m.load(l.s.entry, ptr);
+            let one = l.s.m.i32(1);
+            let cond = l.s.m.cmp(l.s.entry, pred::NE, flag, one);
+            l.s.m.terminate(l.s.entry, Term::CondBr(cond, b1, b2));
+            l.s.m.terminate(b1, Term::Ret);
+            l.s.m.terminate(b2, Term::Ret);
+            l.s.threads = Some([1, 1, 1]);
+            let dxil = l.s.finish();
+            let calls = dxil_call_counts(&dxil);
+            assert_eq!(calls.get("dx.op.createHandleFromBinding").copied(), Some(1));
+            assert_eq!(calls.get("dx.op.createHandleFromHeap").copied(), Some(2));
+            assert_eq!(calls.get("dx.op.annotateHandle").copied(), Some(3));
+        });
+    }
+
+    #[test]
+    fn listed_shift_bounded_handles_uavs_constants_and_mixed_tables() {
+        let mut native = image_program(&[0xBF81_0000]);
+        native.layout.clear();
+        native.layout.push(root_param(0, RootType::Table));
+        native.layout.push(root_param(1, RootType::ResourceHeap));
+        with_test_lower(native, |mut l| {
+            l.packed_shifts = true;
+            l.scalar.insert((0, 0), Address { param: 0, offset: 0, dynamic: None });
+            l.scalar.insert((0, 1), Address { param: 1, offset: 0, dynamic: None });
+            let table_src = Source::Loaded { load: (0, 0), first: 0 };
+            let mixed_src = Source::Select {
+                scc: crate::ir::Value(0),
+                args: vec![
+                    Source::Loaded { load: (0, 0), first: 0 },
+                    Source::Loaded { load: (0, 1), first: 0 },
+                ],
+            };
+
+            // Constant table word: packed shift and BYTES_IN_HEAP fold with zero emitted ops.
+            let n0 = l.s.m.inst_count();
+            let packed_k = l.s.m.i32((2u32 << SHIFT_PACK_SHIFT) | 7);
+            let (sv, bound) = l.listed_shift_bounded(&table_src, packed_k, true);
+            assert_eq!(l.s.m.int_k(sv), Some((32, 8)));
+            assert_eq!(bound, 8);
+            let heap_k = l.s.m.i32(BYTES_IN_HEAP | 10);
+            let (hv, hbound) = l.listed_shift_bounded(&table_src, heap_k, true);
+            assert_eq!(l.s.m.int_k(hv), Some((32, 160)));
+            assert_eq!(hbound, 160);
+            let (uv, ubound) = l.listed_shift_bounded(&table_src, heap_k, false);
+            assert_eq!(l.s.m.int_k(uv), Some((32, (BYTES_IN_HEAP >> (SHIFT_PACK_SHIFT - 2)) as u64 & 12)));
+            assert_eq!(ubound, 0);
+            assert_eq!(l.s.m.inst_count(), n0);
+
+            // Dynamic raw UAV on all-table source emits only `lshr` + `and` (no cmp/select).
+            let ptr = l.s.m.global("w", l.s.t.i32, 3);
+            let dyn_w = l.s.m.load(l.cur, ptr);
+            let n0 = l.s.m.inst_count();
+            let (v_uav_tab, dbound) = l.listed_shift_bounded(&table_src, dyn_w, false);
+            assert_eq!(dbound, 12);
+            assert_eq!(l.s.m.inst_count() - n0, 2);
+
+            // Dynamic mixed Table + ResourceHeap raw UAV skips `in_heap` cmp/select.
+            let (v_uav_mix, mubound) = l.listed_shift_bounded(&mixed_src, dyn_w, false);
+            assert_eq!(mubound, 12);
+
+            // Verify via emitted DXIL that the UAV paths emit zero compares and zero selects.
+            let out = l.s.m.global("out", l.s.t.i32, 3);
+            l.s.m.store(l.cur, out, v_uav_tab);
+            l.s.m.store(l.cur, out, v_uav_mix);
+            l.s.m.terminate(l.cur, Term::Ret);
+            l.s.threads = Some([1, 1, 1]);
+            let dxil_uav = l.s.finish();
+            assert_eq!(count_ll_rec(&dxil_uav, 28), 0, "UAV shifts emit no icmp");
+            assert_eq!(count_ll_rec(&dxil_uav, 29), 0, "UAV shifts emit no select");
+        });
+
+        // Dynamic mixed Table + ResourceHeap raw SRV keeps `in_heap` select masking to slot 0.
+        let mut native = image_program(&[0xBF81_0000]);
+        native.layout.clear();
+        native.layout.push(root_param(0, RootType::Table));
+        native.layout.push(root_param(1, RootType::ResourceHeap));
+        with_test_lower(native, |mut l| {
+            l.packed_shifts = true;
+            l.scalar.insert((0, 0), Address { param: 0, offset: 0, dynamic: None });
+            l.scalar.insert((0, 1), Address { param: 1, offset: 0, dynamic: None });
+            let mixed_src = Source::Select {
+                scc: crate::ir::Value(0),
+                args: vec![
+                    Source::Loaded { load: (0, 0), first: 0 },
+                    Source::Loaded { load: (0, 1), first: 0 },
+                ],
+            };
+            let ptr = l.s.m.global("w", l.s.t.i32, 3);
+            let dyn_w = l.s.m.load(l.cur, ptr);
+            let (v_srv_mix, msbound) = l.listed_shift_bounded(&mixed_src, dyn_w, true);
+            assert_eq!(msbound, super::super::shader::CONSTANTS_REACH as u32);
+            let out = l.s.m.global("out", l.s.t.i32, 3);
+            l.s.m.store(l.cur, out, v_srv_mix);
+            l.s.m.terminate(l.cur, Term::Ret);
+            l.s.threads = Some([1, 1, 1]);
+            let pre_srv = l.s.m.write();
+            assert_eq!(count_ll_rec(&pre_srv, 28), 1, "mixed SRV shift emits in_heap icmp");
+            assert_eq!(count_ll_rec(&pre_srv, 29), 2, "mixed SRV shift selects slot 0 and offset");
+            let dxil_srv = l.s.finish();
+            assert!(count_ll_rec(&dxil_srv, 28) >= 1, "mixed SRV shift keeps in_heap icmp after opt");
+        });
+    }
+
+    #[test]
+    fn stores_at_a_fixed_place_drops_oob_and_skips_clamp() {
+        let native = image_program(&[0xBF81_0000]);
+        with_test_lower(native, |mut l| {
+            let c = l.cur;
+            let ptr = l.s.m.global("g", l.s.t.i32, 3);
+            let x = l.s.m.load(c, ptr);
+            let y = l.s.m.load(c, ptr);
+            let k16 = l.s.m.i32(16);
+            let guard = l.s.m.cmp(c, pred::EQ, x, k16);
+            let addr = l.s.m.select(c, guard, k16, y);
+            let fixed = l.stores_at_a_fixed_place(Some(guard), Some(5), addr, &[(0, x), (8, y)]);
+            assert_eq!(fixed, Some(vec![(4, x)]), "dword 4 kept, dword 6 (>= 5) dropped");
+            assert_eq!(l.stores_at_a_fixed_place(Some(guard), Some(5), y, &[(0, x)]), None);
+            assert_eq!(l.stores_at_a_fixed_place(None, Some(5), addr, &[(0, x)]), None);
+            assert_eq!(l.stores_at_a_fixed_place(Some(guard), None, addr, &[(0, x)]), None);
+        });
     }
 }
