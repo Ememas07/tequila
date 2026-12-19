@@ -26,7 +26,9 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATES, ID3D12CommandQueue, ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, IDXGIFactory2, IDXGISwapChain3, IDXGISwapChain4,
+};
 use windows::core::{GUID, Interface};
 
 type Handle = *mut c_void;
@@ -223,7 +225,7 @@ pub(crate) fn on() -> bool {
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
-/// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
+/// presenting thread holds it through XeLL's wait ([`begin`]), and other threads ask this each frame.
 pub fn presents() -> bool {
     startup() == Startup::Active
 }
@@ -568,9 +570,20 @@ struct Running {
     supported: u32,
     /// Presents in a row that showed one picture while generation was on ([`next_shown`]).
     singles: u32,
-    /// The frame id last given to `xellSleep`.
-    slept: Option<u32>,
+    /// The frame id last begun: given to `xellSleep`, then marked `XELL_SIMULATION_START` ([`begin`]).
+    begun: Option<u32>,
+    /// The title's frame time, told to Intel's swap chain with each frame ([`FrameConstants::frame_render_time`]).
+    frame_time: crate::pacing::FrameTime,
     meter: Meter,
+}
+
+impl Running {
+    fn new(fg: Handle, xell: Handle, flags: u32, interpolated: u32, supported: u32) -> Running {
+        Running {
+            fg, xell, id: 0, flags, enabled: false, tagged: false, interpolated, supported, singles: 0, begun: None,
+            frame_time: crate::pacing::FrameTime::default(), meter: Meter::new(),
+        }
+    }
 }
 
 /// What a log line every 5 s says of the presents through Intel's swap chain: the times between them, the pictures
@@ -754,7 +767,11 @@ fn build(
         return Err("null XeLL handle".into());
     }
     let latency = Owned(xell, api.xell_destroy);
-    // SAFETY: XeLL owns a live context. Bit zero enables latency reduction.
+    // `xell_sleep_params_t` (xell.h, SDK 3.0): `minimumIntervalUs`, then the bits (bit zero `bLowLatencyMode`).
+    // No minimum interval: XeLL's own frame limiter would be a second clock against the title's ([`crate::frame`]
+    // paces the base frame, the one owner), and Intel's guide says it does nothing in tearing mode, the layer's
+    // default (`Present(0, DXGI_PRESENT_ALLOW_TEARING)`) and the one Intel's sample presents with.
+    // SAFETY: XeLL owns a live context.
     checked("XeLL sleep mode", unsafe {
         (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 })
     })?;
@@ -782,6 +799,13 @@ fn build(
         ui_mode: UI_MODE_BACKBUFFER_HUDLESS,
     };
     let mut chain = null_mut();
+    // The host's description as it is, `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` included where the system allows tearing:
+    // the host presents through the proxy with `DXGI_PRESENT_ALLOW_TEARING` (V-Sync off) and resizes with the same
+    // flags, and either is refused by a swap chain made without the flag. Intel's swap chain takes V-Sync on and off,
+    // fixed and variable refresh; with V-Sync off, the real and generated frames go to the screen as they are paced
+    // (a variable-refresh screen within its range shows no tear), which on NVIDIA and AMD is a background thread of
+    // Intel's that checks its pacing against the frame time it is told ([`tag`]). `LARP_VSYNC=1` presents at sync
+    // interval 1, the one XeLL takes with V-Sync.
     // SAFETY: live handles; the description, factory and queue outlive the call.
     unsafe {
         if let Err(why) = checked("logging", (api.set_logging)(fg, LOG_WARNING, log, null_mut())) {
@@ -810,15 +834,14 @@ fn build(
         asked = asked(),
         most,
         multiplier = interpolated.saturating_add(1),
+        tearing = desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0,
+        buffers = desc.BufferCount,
         "XeSS frame generation: its swap chain presents"
     );
     if asked() > most {
         tracing::warn!(asked = asked(), most, "XeSS frame generation: Intel offers at most {most}x on this card (3x and 4x need Intel Arc)");
     }
-    let running = Running {
-        fg: generation.transfer(), xell: latency.transfer(), id: 0, flags, enabled: false,
-        tagged: false, interpolated, supported, singles: 0, slept: None, meter: Meter::new(),
-    };
+    let running = Running::new(generation.transfer(), latency.transfer(), flags, interpolated, supported);
     Ok((swap_chain, running, most))
 }
 
@@ -852,13 +875,9 @@ pub(crate) fn tag(
     let r = running.as_mut()?;
     let api = api()?;
     let id = r.id;
-    sleep(api, r);
-    // SAFETY: a live XeLL context; markers of the frame's id.
-    unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
-        }
-    }
+    submitting(api, r);
+    // Every frame, whether it generates or not, so the time stays the title's rate across pauses.
+    let frame_ms = r.frame_time.tick(std::time::Instant::now());
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
@@ -902,7 +921,10 @@ pub(crate) fn tag(
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        // "Frame time (inverse of the current frame rate) in milliseconds, 0 if not available" (Intel's guide): off
+        // Intel cards its swap chain checks its pacing of the real and generated frames against it. Smoothed, so a
+        // single streaming hitch does not jolt the frames generated after it.
+        frame_render_time: frame_ms,
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
@@ -963,13 +985,16 @@ fn retarget(api: &Api, r: &mut Running, want: u32) {
     }
 }
 
-fn claim_sleep(slept: &mut Option<u32>, id: u32) -> bool {
-    slept.replace(id) != Some(id)
+fn claim_begin(begun: &mut Option<u32>, id: u32) -> bool {
+    begun.replace(id) != Some(id)
 }
 
-/// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction is on.
-fn sleep(api: &Api, r: &mut Running) {
-    if claim_sleep(&mut r.slept, r.id) {
+/// The frame of `r.id` begins, once per id: XeLL's wait (the first XeLL call with a new id while latency reduction
+/// is on), then `XELL_SIMULATION_START`, the first marker of a frame. Normally right after the present before it
+/// ([`after_present`]), so XeLL sees the frame's whole time on the CPU, from its start to its present; the first
+/// frame begins at its tagging ([`submitting`]).
+fn begin(api: &Api, r: &mut Running) {
+    if claim_begin(&mut r.begun, r.id) {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
         let code = unsafe { (api.xell_sleep)(r.xell, r.id) };
@@ -979,7 +1004,49 @@ fn sleep(api: &Api, r: &mut Running) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
+        // SAFETY: as above; the wait for this id has returned.
+        unsafe { (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_START) };
     }
+}
+
+/// The frame's work is done on the CPU and its copy into the back buffer is being recorded ([`tag`]): the
+/// simulation ends and the submission starts.
+fn submitting(api: &Api, r: &mut Running) {
+    begin(api, r);
+    // SAFETY: a live XeLL context; markers of the frame's id.
+    unsafe {
+        (api.xell_marker)(r.xell, r.id, XELL_SIMULATION_END);
+        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_START);
+    }
+}
+
+/// Right before the present: the submission ends, the swap chain is told the frame's id, the present starts.
+fn presenting(api: &Api, r: &Running) {
+    // SAFETY: live contexts.
+    unsafe {
+        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
+        (api.set_present_id)(r.fg, r.id);
+        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
+    }
+}
+
+/// Right after the present: it ends, what it showed is read, and the next frame begins ([`begin`]).
+fn presented(api: &Api, r: &mut Running) -> PresentStatus {
+    let mut status = PresentStatus::default();
+    // SAFETY: live contexts and room for the answer.
+    let code = unsafe {
+        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
+        (api.last_status)(r.fg, &mut status)
+    };
+    if !succeeded(code) {
+        // Nothing known of this present: counted as one picture.
+        status = PresentStatus { frames_presented: 1, ..PresentStatus::default() };
+    }
+    r.id = r.id.wrapping_add(1);
+    r.meter.presented(status.frames_presented);
+    // The next frame starts here on the presenting thread.
+    begin(api, r);
+    status
 }
 
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
@@ -1020,33 +1087,15 @@ pub(crate) fn before_present() {
     // Not running: nothing to load (the loader's "not loaded" line is for a run that asked).
     let Some(r) = running.as_ref() else { return };
     let Some(api) = api() else { return };
-    // SAFETY: live contexts.
-    unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_RENDERSUBMIT_END);
-        (api.set_present_id)(r.fg, r.id);
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_START);
-    }
+    presenting(api, r);
 }
 
-/// Right after the present call: what the present showed.
+/// Right after the present call: what the present showed; the next frame begins.
 pub(crate) fn after_present() {
     let mut running = held();
     let Some(r) = running.as_mut() else { return };
     let Some(api) = api() else { return };
-    let mut status = PresentStatus::default();
-    // SAFETY: live contexts and room for the answer.
-    let code = unsafe {
-        (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status)
-    };
-    if !succeeded(code) {
-        // Nothing known of this present: counted as one picture.
-        status = PresentStatus { frames_presented: 1, ..PresentStatus::default() };
-    }
-    r.id = r.id.wrapping_add(1);
-    r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
-    sleep(api, r);
+    let status = presented(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         // Said for the first few: generation is enabled again at the next tagged frame, so a lasting failure would
         // otherwise say it every other frame.
@@ -1078,11 +1127,113 @@ mod tests {
             assert_eq!(phase(false, state as u8), Startup::Disabled);
             assert_eq!(phase(true, state as u8), state);
         }
-        let mut slept = None;
+        let mut begun = None;
         for id in [0, 1, u32::MAX, 0] {
-            assert!(claim_sleep(&mut slept, id));
-            assert!(!claim_sleep(&mut slept, id));
+            assert!(claim_begin(&mut begun, id));
+            assert!(!claim_begin(&mut begun, id));
         }
+    }
+
+    /// What Intel's libraries were asked, in order (on this thread).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Call {
+        Sleep(u32),
+        Marker(u32, u32),
+        PresentId(u32),
+        Status,
+    }
+
+    thread_local! {
+        static CALLS: std::cell::RefCell<Vec<Call>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn calls() -> Vec<Call> {
+        CALLS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+
+    fn call(c: Call) -> i32 {
+        CALLS.with(|calls| calls.borrow_mut().push(c));
+        SUCCESS
+    }
+
+    /// Intel's libraries as far as the frame's markers go: every call recorded or answered with success.
+    fn recording_api() -> Api {
+        unsafe extern "C" fn one(_: Handle) -> i32 { SUCCESS }
+        unsafe extern "C" fn create(_: *mut c_void, _: *mut Handle) -> i32 { SUCCESS }
+        unsafe extern "C" fn logging(_: Handle, _: u32, _: LogFn, _: *mut c_void) -> i32 { SUCCESS }
+        unsafe extern "C" fn two(_: Handle, _: Handle) -> i32 { SUCCESS }
+        unsafe extern "C" fn init(_: Handle, _: HWND, _: *const DXGI_SWAP_CHAIN_DESC1, _: *const c_void, _: *mut c_void, _: *mut c_void, _: *const InitParams) -> i32 { SUCCESS }
+        unsafe extern "C" fn chain(_: Handle, _: *const GUID, _: *mut *mut c_void) -> i32 { SUCCESS }
+        unsafe extern "C" fn properties(_: Handle, _: *mut Properties) -> i32 { SUCCESS }
+        unsafe extern "C" fn count(_: Handle, _: u32) -> i32 { SUCCESS }
+        unsafe extern "C" fn resource(_: Handle, _: *mut c_void, _: u32, _: *const ResourceData) -> i32 { SUCCESS }
+        unsafe extern "C" fn constants(_: Handle, _: u32, _: *const FrameConstants) -> i32 { SUCCESS }
+        unsafe extern "C" fn present_id(_: Handle, id: u32) -> i32 { call(Call::PresentId(id)) }
+        unsafe extern "C" fn status(_: Handle, out: *mut PresentStatus) -> i32 {
+            // SAFETY: the caller's room for the answer.
+            unsafe { *out = PresentStatus { frames_presented: 2, frame_gen_result: SUCCESS, is_frame_gen_enabled: 1 } };
+            call(Call::Status)
+        }
+        unsafe extern "C" fn mode(_: Handle, _: *const SleepParams) -> i32 { SUCCESS }
+        unsafe extern "C" fn sleep(_: Handle, id: u32) -> i32 { call(Call::Sleep(id)) }
+        unsafe extern "C" fn marker(_: Handle, id: u32, kind: u32) -> i32 { call(Call::Marker(id, kind)) }
+        Api {
+            destroy: one, xell_destroy: one, create, set_logging: logging, set_latency: two, init_from_desc: init,
+            swap_chain_ptr: chain, properties, set_interpolated: count, set_enabled: count, tag_resource: resource,
+            tag_constants: constants, set_present_id: present_id, last_status: status, xell_create: create,
+            xell_sleep_mode: mode, xell_sleep: sleep, xell_marker: marker,
+        }
+    }
+
+    #[test]
+    fn xell_markers_bracket_the_whole_frame_from_its_start_to_its_present() {
+        use Call::{Marker, PresentId, Sleep, Status};
+        let api = recording_api();
+        let mut r = Running::new(null_mut(), null_mut(), INIT_INVERTED_DEPTH, 1, 1);
+        calls();
+        // The first frame begins at its tagging: XeLL's wait, then SIMULATION_START, before its other markers.
+        submitting(&api, &mut r);
+        assert_eq!(calls(), [
+            Sleep(0), Marker(0, XELL_SIMULATION_START), Marker(0, XELL_SIMULATION_END), Marker(0, XELL_RENDERSUBMIT_START),
+        ]);
+        presenting(&api, &r);
+        assert_eq!(calls(), [Marker(0, XELL_RENDERSUBMIT_END), PresentId(0), Marker(0, XELL_PRESENT_START)]);
+        // After the present the next frame begins at once, its simulation timed from here (not from its tagging).
+        assert_eq!(presented(&api, &mut r).frames_presented, 2);
+        assert_eq!(calls(), [Marker(0, XELL_PRESENT_END), Status, Sleep(1), Marker(1, XELL_SIMULATION_START)]);
+        // Its tagging neither waits nor starts it again.
+        submitting(&api, &mut r);
+        assert_eq!(calls(), [Marker(1, XELL_SIMULATION_END), Marker(1, XELL_RENDERSUBMIT_START)]);
+        presenting(&api, &r);
+        presented(&api, &mut r);
+        assert_eq!(calls()[5..], [Sleep(2), Marker(2, XELL_SIMULATION_START)]);
+        submitting(&api, &mut r);
+        presenting(&api, &r);
+        presented(&api, &mut r);
+        calls();
+
+        // Over many frames, each id sees its wait first, then all six markers once and in order, and the swap
+        // chain is given the same id before its present.
+        for _ in 0..5 {
+            submitting(&api, &mut r);
+            presenting(&api, &r);
+            presented(&api, &mut r);
+        }
+        let all = calls();
+        for id in 4..8 {
+            let of: Vec<Call> = all
+                .iter()
+                .copied()
+                .filter(|c| matches!(c, Sleep(i) | Marker(i, _) | PresentId(i) if *i == id))
+                .collect();
+            let mut expected = vec![Sleep(id)];
+            expected.extend((XELL_SIMULATION_START..=XELL_PRESENT_START).map(|m| Marker(id, m)));
+            expected.insert(5, PresentId(id));
+            expected.push(Marker(id, XELL_PRESENT_END));
+            assert_eq!(of, expected, "frame {id}");
+        }
+        // Frame 8 has begun (waited, simulation started) and nothing more.
+        assert_eq!(all[all.len() - 2..], [Sleep(8), Marker(8, XELL_SIMULATION_START)]);
     }
 
     #[test]
