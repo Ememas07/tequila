@@ -1836,7 +1836,15 @@ pub(super) fn fast_stripe_index(handle: u64) -> usize {
 /// The stripe of the record at `handle`: by its 32-byte slot.
 #[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    if v2_fast::env_enabled() {
+    stripe_in(v2_fast::env_enabled(), handle)
+}
+
+/// [`stripe`] with the stripe set (`LARP_V2_DESC_FAST`) already read: a
+/// batch of record reads ([`read_records_batch`]) reads it once, not once
+/// per record.
+#[inline(always)]
+fn stripe_in(fast: bool, handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+    if fast {
         return &FAST_STRIPE[fast_stripe_index(handle)].0;
     }
     let slot = (handle >> 5) as usize;
@@ -2347,11 +2355,12 @@ fn read_records_batch<T, O>(
     const CHUNK: usize = 32;
     debug_assert_eq!(entries.len(), out.len());
     let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    let fast = v2_fast::env_enabled();
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
         for (slot, entry) in batch.iter_mut().zip(entries) {
             let handle = handle_of(entry);
-            let counter = stripe(handle);
+            let counter = stripe_in(fast, handle);
             *slot = (handle, counter, counter.load(Ordering::Acquire));
         }
         for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {

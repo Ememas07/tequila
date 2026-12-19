@@ -1732,7 +1732,7 @@ impl TableSnapshot {
         single_read: bool,
         mut handle: impl FnMut(u32) -> u64,
     ) {
-        use crate::descriptor::{read_records_handles, read_records_handles_uninit, read_records_table_batch_uninit};
+        use crate::descriptor::{read_records_handles_uninit, read_records_table_batch_uninit};
         use crate::tablefill::INDEX;
         self.single = None;
         self.handles.clear();
@@ -1816,13 +1816,23 @@ impl TableSnapshot {
                 return;
             }
             self.entries.resize(built.entries.len(), [0; 4]);
-            self.sparse.resize(self.handles.len(), [0; 4]);
-            read_records_handles(&self.handles, &mut self.sparse);
+            self.read_sparse();
             for (&i, &record) in self.indices.iter().zip(&self.sparse) {
                 self.entries[i] = record;
             }
         }
         self.capture_halves(halves, handle);
+    }
+
+    /// The records at `handles` into `sparse`, in their order. Every record
+    /// is written by the batch read: no zero-fill first.
+    fn read_sparse(&mut self) {
+        let n = self.handles.len();
+        self.sparse.clear();
+        self.sparse.reserve(n);
+        crate::descriptor::read_records_handles_uninit(&self.handles, &mut self.sparse.spare_capacity_mut()[..n]);
+        // SAFETY: the batch read initialized all `n` records.
+        unsafe { self.sparse.set_len(n) };
     }
 
     fn capture_halves(&mut self, halves: &[u32], mut handle: impl FnMut(u32) -> u64) {
@@ -12012,8 +12022,7 @@ impl State {
                 snapshot.single = None;
                 snapshot.handles.clear();
                 snapshot.handles.extend(viewed.iter().map(|&(k, ..)| table_handle(table, in_heap, k)));
-                snapshot.sparse.resize(viewed.len(), [0; 4]);
-                crate::descriptor::read_records_handles(&snapshot.handles, &mut snapshot.sparse);
+                snapshot.read_sparse();
                 snapshot.entries.resize(built.entries.len(), [0; 4]);
                 for (&(_, _, i), &record) in viewed.iter().zip(&snapshot.sparse) {
                     snapshot.entries[i] = record;
