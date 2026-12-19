@@ -752,6 +752,37 @@ fn trim_spill_with(trim: fn()) -> SpillTrim {
     }
 }
 
+/// Time between two steps of the spilled-VRAM recovery ([`reclaim_tick`]).
+const RECLAIM_EVERY: Duration = Duration::from_secs(1);
+/// When [`reclaim_tick`] last stepped it.
+static RECLAIM_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// About once a second (from [`pressure_tick`]): steps the spilled-VRAM
+/// recovery (`crate::residency::reclaim_spilled`, `LARP_RESIDENCY_RECLAIM`,
+/// default on). Once `pc_shared_mb` stays above its calm baseline while the
+/// card has its headroom back, it re-asserts the residency priority of the
+/// registered card heaps (the alias pool's, `crate::poolheap`), so WDDM
+/// brings them back to the card ahead of others instead of the shared
+/// memory ratcheting up for the session. No idle fence is given: the host's
+/// queues are sent to from several threads (some sends ungated), so
+/// nothing here proves every submission touching a registered heap has
+/// finished, and `Evict` stays off.
+fn reclaim_tick() {
+    if !crate::residency::reclaim_on() {
+        return;
+    }
+    {
+        let mut at = RECLAIM_AT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if at.is_some_and(|t| t.elapsed() < RECLAIM_EVERY) {
+            return;
+        }
+        *at = Some(Instant::now());
+    }
+    let Some(host) = crate::host::host() else { return };
+    let Some(groups) = host.video_memory_groups() else { return };
+    crate::residency::reclaim_spilled(&host.device, groups, None);
+}
+
 /// The target the elastic pool budget steps against (`crate::pager`
 /// `elastic_tick`): the card's, or the recovery floor while recovering, so
 /// the pool's budget shrinks back to its use instead of holding what the
@@ -838,6 +869,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     // budget already aims the pool lower.
     let recovering = step_recovery(recovery, card);
     check_wddm_spill_guard(card);
+    reclaim_tick();
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
@@ -933,6 +965,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let no_pool = f.used.saturating_sub(named);
     let rt = crate::rt::memory();
     let (slab_live, slab_kept) = crate::ownedslab::stats();
+    // `[cycles, objects, bytes, fallbacks, failures]` of the spilled-VRAM
+    // recovery ([`reclaim_tick`]).
+    let reclaim = crate::residency::reclaim_counts();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
@@ -967,6 +1002,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         spill_recovering = recovering(),
         spill_recoveries = RECOVERIES.load(Relaxed),
         spill_trims = SPILL_TRIMS.load(Relaxed),
+        spill_reclaims = reclaim[0],
+        spill_reclaimed_mb = mb(reclaim[2]),
         pc_shared_mb = mb(SHARED_USED.load(Relaxed)),
         no_pool_mb = mb(no_pool),
         // The copies' card heaps (`crate::ownedslab`): copies alive in them
@@ -994,9 +1031,20 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
+    if no_pool >= NO_POOL_HINT {
+        // What owns `NoPool!`, for support logs: the tagged kinds
+        // (`crate::hostmem` `tag_nopool`), the live pipelines and what no
+        // tag names.
+        let hint = crate::hostmem::nopool_hint_now(f.used, f.system);
+        tracing::info!(no_pool_mb = mb(no_pool), "card memory: in no pool{}", hint.format_summary());
+        // Coordinator (after merging b-o1): call `crate::pipeline::sweep_cold_now()` here when `cold_pipelines_wanted_for` holds.
+    }
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
 }
+
+/// What no pool names past which [`summary`] says what owns it.
+const NO_POOL_HINT: u64 = 512 << 20;
 
 /// The streaming pressure's level now, for the menu and the panel.
 /// (LarpCity PR #5691.)
@@ -1585,6 +1633,17 @@ mod tests {
         let mut roomy = FirstLoad::NEW;
         roomy.step(0, Figures { budget: 16 * GIB, system: 16 * GIB, used: 15 * GIB }, None);
         assert!(roomy.done);
+    }
+
+    #[test]
+    fn eight_to_twelve_gb_cards_keep_the_first_load_headroom() {
+        let w = FirstLoad::NEW;
+        for budget in [7064 << 20, 8 * GIB, SHARE_UNDER, 12 * GIB, 15 * GIB] {
+            assert_eq!(w.headroom(budget, None), FIRST_LOAD_HEADROOM, "budget {}", budget >> 20);
+        }
+        for budget in [0, FIRST_LOAD_UNDER, 24 * GIB] {
+            assert_eq!(w.headroom(budget, None), 0, "budget {}", budget >> 20);
+        }
     }
 
     #[test]

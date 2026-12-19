@@ -4323,10 +4323,17 @@ fn plane_pass() -> Option<&'static PlanePass> {
                     NodeMask: 0,
                 })
                 .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(kind);
+            // A shader-visible heap: card memory in no pool.
+            crate::hostmem::tag_nopool(
+                &views,
+                crate::hostmem::NoPoolKind::DescriptorHeaps,
+                u64::from(PLANE_VIEWS) * u64::from(step),
+            );
             Some(PlanePass {
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
                 gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
+                step,
                 views,
                 next: AtomicU32::new(0),
                 made: Mutex::default(),
@@ -14639,6 +14646,18 @@ impl Host {
             }
         }
         stages.clock_to(Stage::Preludes);
+        // `LARP_COPYBACK_INLINE`: maintenance of later runs that sent no
+        // list goes at the tail of the list kept open for the copies back,
+        // as a title tail takes it (`can_append_prelude`), instead of in a
+        // trailing list of its own that would keep the copies back out of
+        // the kept list (`crate::copyback::absorbs_trailing`). One list and
+        // one gap between lists fewer at the submission's end.
+        if let Some((kept, at)) = inline_tail
+            && crate::copyback::absorbs_trailing(title_tail.is_some(), !prelude.is_empty(), at, lists.len())
+        {
+            self.flush_prelude(queue, this_submission, &mut prelude, Some(kept), &mut lists);
+            crate::copyback::absorbed();
+        }
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
             // This maintenance follows the last fence mark. Copy-backs and
             // compares can use its open recording in the same fence group.
@@ -15554,6 +15573,12 @@ impl HostList {
                             &mut heap,
                         )
                         .ok()?;
+                    // One 8-byte stamp a query, in no pool.
+                    crate::hostmem::tag_nopool(
+                        heap.as_ref()?,
+                        crate::hostmem::NoPoolKind::QueryHeaps,
+                        u64::from(STAMPS) * 8,
+                    );
                     device
                         .CreateCommittedResource(
                             &readback,
@@ -19984,6 +20009,7 @@ impl Host {
                         post_refit(HWND(shown as *mut std::ffi::c_void));
                     }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    self.tag_back_buffers(&p.swap_chain);
                     tracing::info!(
                         width,
                         height,
@@ -20289,6 +20315,7 @@ impl Host {
                     .cast::<IDXGISwapChain3>()?
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            self.tag_back_buffers(&swap_chain);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -20814,6 +20841,22 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Counts the swap chain's back buffers in the account's no-pool
+    /// attribution (`crate::hostmem::NoPoolKind::SwapChain`) until the swap
+    /// chain lets them go (made again at `ResizeBuffers`, or released): what
+    /// the card memory summary names in `NoPool!`. No buffer is kept.
+    fn tag_back_buffers(&self, swap_chain: &IDXGISwapChain3) {
+        for index in 0..buffers() {
+            // SAFETY: plain queries of a live swap chain and our device.
+            let Ok(back) = (unsafe { swap_chain.GetBuffer::<ID3D12Resource>(index) }) else {
+                return;
+            };
+            // SAFETY: as above.
+            let bytes = unsafe { self.device.GetResourceAllocationInfo(0, &[back.GetDesc()]).SizeInBytes };
+            crate::hostmem::tag_nopool(&back, crate::hostmem::NoPoolKind::SwapChain, bytes);
+        }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
