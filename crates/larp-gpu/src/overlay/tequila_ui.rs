@@ -18,6 +18,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
+use super::tequila_perf::draw_text;
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
 use super::theme::{GlassTheme, blend, glass_theme, metrics, rgba};
 use super::{Band, Panel, Place, Row, Span, Tone};
@@ -259,15 +260,14 @@ impl MenuModel {
         }
 
         // Locate rule indices separating header, rows, inspector, and footer hints.
-        let rules: Vec<usize> = panel
+        let mut rules = panel
             .rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| (r.band == Band::Rule).then_some(i))
-            .collect();
-        let r0 = *rules.first()?;
-        let r1 = *rules.get(1)?;
-        let r2 = rules.get(2).copied().unwrap_or(panel.rows.len());
+            .filter_map(|(i, r)| (r.band == Band::Rule).then_some(i));
+        let r0 = rules.next()?;
+        let r1 = rules.next()?;
+        let r2 = rules.next().unwrap_or(panel.rows.len());
 
         // Header rows between title and first rule: Limiter + page subtitle/counter.
         let mut limiter_text = "measuring...".to_owned();
@@ -320,7 +320,7 @@ impl MenuModel {
                     let (when_text, when_tone) = row
                         .spans
                         .get(3)
-                        .map_or(("now".to_owned(), Tone::Now), |s| {
+                        .map_or_else(|| ("now".to_owned(), Tone::Now), |s| {
                             (s.text.trim().to_owned(), s.tone)
                         });
                     if selected {
@@ -593,10 +593,10 @@ pub(crate) struct MenuLayout {
     pub(crate) right_status: Rect,
     pub(crate) footer: Rect,
     pub(crate) tab_rail: Rect,
-    pub(crate) tab_rects: Vec<Rect>,
-    pub(crate) row_rects: Vec<Rect>,
-    pub(crate) toggle_rects: Vec<Option<Rect>>,
-    pub(crate) sliders: Vec<SliderHitBox>,
+    pub(crate) tab_rects: smallvec::SmallVec<[Rect; 16]>,
+    pub(crate) row_rects: smallvec::SmallVec<[Rect; 16]>,
+    pub(crate) toggle_rects: smallvec::SmallVec<[Option<Rect>; 16]>,
+    pub(crate) sliders: smallvec::SmallVec<[SliderHitBox; 16]>,
 }
 
 impl MenuLayout {
@@ -673,7 +673,7 @@ impl MenuLayout {
         let tab_gap = s(4.0);
         let rail_pad = s(4.0);
         let tab_h = s(32.0);
-        let tab_widths: Vec<f32> = model
+        let tab_widths: smallvec::SmallVec<[f32; 16]> = model
             .tabs
             .iter()
             .map(|name| {
@@ -692,7 +692,7 @@ impl MenuLayout {
         let rail_x = ideal_rail_x.clamp(brand_clear, (right_clear - rail_w).max(brand_clear));
         let rail_y = header.center_y() - rail_h * 0.5 + s(1.0);
         let tab_rail = Rect::new(rail_x, rail_y, rail_w, rail_h);
-        let mut tab_rects = Vec::with_capacity(model.tabs.len());
+        let mut tab_rects = smallvec::SmallVec::new();
         let mut tx = rail_x + rail_pad;
         for w in tab_widths {
             tab_rects.push(Rect::new(tx, rail_y + rail_pad, w, tab_h));
@@ -708,9 +708,9 @@ impl MenuLayout {
         let row_x = left_card.x + s(10.0);
         let row_w = left_card.w - s(27.0);
 
-        let mut row_rects = Vec::with_capacity(model.rows.len());
-        let mut toggle_rects = Vec::with_capacity(model.rows.len());
-        let mut sliders = Vec::new();
+        let mut row_rects = smallvec::SmallVec::new();
+        let mut toggle_rects = smallvec::SmallVec::new();
+        let mut sliders = smallvec::SmallVec::new();
 
         for (i, row) in model.rows.iter().take(VISIBLE_ROWS).enumerate() {
             let ry = rows_top + i as f32 * slot_h + (slot_h - row_h) * 0.5;
@@ -1041,27 +1041,67 @@ pub(crate) fn render_menu(
     theme: &GlassTheme,
 ) -> Option<(Canvas, MenuLayout)> {
     let layout = MenuLayout::compute(model, out_w, out_h)?;
-    let mut canvas = backdrop_canvas(&layout, theme);
+    Some((paint_menu(model, &layout, theme), layout))
+}
+
+// Repeated telemetry refreshes can reuse the parsed panel and its hit boxes.
+// Panel equality includes every span, tone and band (including restart notices).
+struct LiveMenu {
+    source: Panel,
+    size: (u32, u32),
+    model: MenuModel,
+    layout: MenuLayout,
+}
+
+fn render_live_menu(
+    panel: &Panel,
+    w: u32,
+    h: u32,
+    theme: &GlassTheme,
+    telemetry: TelemetrySnapshot,
+) -> Option<(Canvas, MenuLayout)> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<LiveMenu>> = const { std::cell::RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|slot| {
+        if let Some(last) = slot.as_mut().filter(|last| last.source == *panel) {
+            if last.size != (w, h) {
+                last.layout = MenuLayout::compute(&last.model, w, h)?;
+                last.size = (w, h);
+            }
+            last.model.telemetry = telemetry;
+        } else {
+            let model = MenuModel::from_panel(panel, telemetry)?;
+            let layout = MenuLayout::compute(&model, w, h)?;
+            *slot = Some(LiveMenu { source: panel.clone(), size: (w, h), model, layout });
+        }
+        let last = slot.as_ref()?;
+        Some((paint_menu(&last.model, &last.layout, theme), last.layout.clone()))
+    })
+}
+
+fn paint_menu(model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) -> Canvas {
+    let mut canvas = backdrop_canvas(layout, theme);
     let p = &theme.palette;
 
     // 4. Header content: Brand emblem + wordmark, centered glass pill tabs, live FPS pill.
-    paint_header(&mut canvas, model, &layout, theme);
+    paint_header(&mut canvas, model, layout, theme);
 
     // 5. Compact Live Telemetry Ribbon.
-    paint_telemetry_ribbon(&mut canvas, model, &layout, theme);
+    paint_telemetry_ribbon(&mut canvas, model, layout, theme);
 
     // 6. Left Bento Card: Settings Rows.
-    paint_settings_card(&mut canvas, model, &layout, theme);
+    paint_settings_card(&mut canvas, model, layout, theme);
 
     // 7. Right Bento Column: Selected Inspector + Performance Advisor + Engine/Status.
-    paint_inspector_card(&mut canvas, model, &layout, theme);
-    paint_advisor_card(&mut canvas, model, &layout, theme);
-    paint_status_card(&mut canvas, model, &layout, theme);
+    paint_inspector_card(&mut canvas, model, layout, theme);
+    paint_advisor_card(&mut canvas, model, layout, theme);
+    paint_status_card(&mut canvas, model, layout, theme);
 
     // 8. Bottom Control Hints Bar.
-    paint_footer(&mut canvas, model, &layout, theme, p.name);
+    paint_footer(&mut canvas, model, layout, theme, p.name);
 
-    Some((canvas, layout))
+    canvas
 }
 
 fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, theme: &GlassTheme) {
@@ -1175,8 +1215,8 @@ fn paint_header(canvas: &mut Canvas, model: &MenuModel, layout: &MenuLayout, the
     // FPS is always drawn in the single metric blue, whatever its value.
     let dot_color = theme.metric;
     let (primary_txt, secondary_txt, primary_rgb) = match (model.telemetry.fps, model.telemetry.frame_ms) {
-        (Some(fps), Some(ms)) => (format!("{fps:.1} FPS"), format!("{ms:.1} ms"), theme.metric),
-        _ => ("LIVE".to_owned(), "F10 MENU".to_owned(), p.fg),
+        (Some(fps), Some(ms)) => (draw_text!("{fps:.1} FPS"), draw_text!("{ms:.1} ms"), theme.metric),
+        _ => (draw_text!("LIVE"), draw_text!("F10 MENU"), p.fg),
     };
     let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, hero_font, &primary_txt);
     let (sw, sh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &secondary_txt);
@@ -1241,7 +1281,7 @@ fn paint_telemetry_ribbon(
     // 1. VRAM Pill with inline progress bar.
     if let (Some(used), Some(budget)) = (model.telemetry.vram_used_gb, model.telemetry.vram_budget_gb) {
         let ratio = if budget > 0.0 { (used / budget).clamp(0.0, 1.0) } else { 0.0 };
-        let val_txt = format!("{used:.1} / {budget:.1} GB");
+        let val_txt = draw_text!("{used:.1} / {budget:.1} GB");
         let (lw, lh) = Canvas::measure_text(FontStyle::UiSemi, font_lbl, "VRAM");
         let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, font_val, &val_txt);
         let bar_w = 56.0 * s;
@@ -1333,7 +1373,7 @@ fn paint_telemetry_ribbon(
 
     // Right-aligned GPU Busy chip (if room remains cleanly).
     if let Some(busy) = model.telemetry.gpu_busy {
-        let txt = format!("GPU {busy:.0}%");
+        let txt = draw_text!("GPU {busy:.0}%");
         let dot = theme.metric;
         let (tw, _) = Canvas::measure_text(FontStyle::Numeric, 12.0 * s, &txt);
         let chip_w = tw + 34.0 * s;
@@ -1430,7 +1470,7 @@ fn paint_settings_card(
     );
 
     // Item counter pill on right of card header.
-    let count_txt = format!("{} / {}", model.cursor_one_based, model.total_items.max(1));
+    let count_txt = draw_text!("{} / {}", model.cursor_one_based, model.total_items.max(1));
     let (cw, ch) = Canvas::measure_text(FontStyle::Numeric, 11.5 * s, &count_txt);
     let count_pill_w = cw + 18.0 * s;
     let count_pill_h = 22.0 * s;
@@ -1910,21 +1950,21 @@ fn paint_inspector_card(
     y += th + 10.0 * s;
 
     // Current Value + Timing Pills
-    let val_str = match &sel.control {
+    let val_str: &str = match &sel.control {
         RowControl::Toggle { on, is_default } => {
             if *is_default {
-                if *on { "Default (ON)".to_owned() } else { "Default (OFF)".to_owned() }
+                if *on { "Default (ON)" } else { "Default (OFF)" }
             } else if *on {
-                "Enabled".to_owned()
+                "Enabled"
             } else {
-                "Disabled".to_owned()
+                "Disabled"
             }
         }
         RowControl::Choice { value }
         | RowControl::SegmentedEdit { value }
-        | RowControl::EnvLocked { value } => value.clone(),
-        RowControl::Slider { value_text, .. } => value_text.clone(),
-        RowControl::RebindListening { prompt } => prompt.clone(),
+        | RowControl::EnvLocked { value } => value,
+        RowControl::Slider { value_text, .. } => value_text,
+        RowControl::RebindListening { prompt } => prompt,
     };
     let pill_h = 24.0 * s;
     let w1 = draw_status_chip(
@@ -1934,7 +1974,7 @@ fn paint_inspector_card(
         pill_h,
         s,
         theme.accent_primary,
-        &val_str,
+        val_str,
         theme,
         true,
     );
@@ -2103,7 +2143,7 @@ fn paint_advisor_card(
     if let Some(busy) = model.telemetry.gpu_busy {
         let bar_y = card.bottom() - 18.0 * s;
         if bar_y > y + 2.0 * s {
-            let pct = format!("{busy:.0}%");
+            let pct = draw_text!("{busy:.0}%");
             let (_, lh) = Canvas::measure_text(FontStyle::UiBold, 9.5 * s, "GPU UTILIZATION");
             let (_, ph) = Canvas::measure_text(FontStyle::Numeric, 11.0 * s, &pct);
             canvas.draw_text(
@@ -2297,7 +2337,7 @@ fn paint_footer(
     let cap_h = 22.0 * s;
 
     // Right-aligned Tequila version & theme tag.
-    let sig = format!("TEQUILA v{} · {theme_name}", env!("CARGO_PKG_VERSION"));
+    let sig = draw_text!("TEQUILA v{} · {theme_name}", env!("CARGO_PKG_VERSION"));
     let (sig_w, sig_h) = Canvas::measure_text(FontStyle::Numeric, 11.0 * s, &sig);
     let sig_x = foot.right() - 22.0 * s;
     canvas.draw_text(
@@ -2614,10 +2654,8 @@ pub(crate) fn paint_settings_panel_premul(
         let (canvas, layout) = achievement_canvas(panel, out_w, out_h, true)?;
         return Some((canvas.width, canvas.height, canvas.pixels, layout));
     }
-    let telemetry = TelemetrySnapshot::capture_live();
-    let model = MenuModel::from_panel(panel, telemetry)?;
     let theme = glass_theme();
-    let (canvas, layout) = render_menu(&model, out_w, out_h, theme)?;
+    let (canvas, layout) = render_live_menu(panel, out_w, out_h, theme, TelemetrySnapshot::capture_live())?;
     Some((canvas.width, canvas.height, canvas.pixels, layout))
 }
 
@@ -2630,10 +2668,8 @@ pub(crate) fn paint_settings_panel(
     out_w: u32,
     out_h: u32,
 ) -> Option<(u32, u32, Vec<[u8; 4]>, Vec<[u8; 3]>, MenuLayout)> {
-    let telemetry = TelemetrySnapshot::capture_live();
-    let model = MenuModel::from_panel(panel, telemetry)?;
     let theme = glass_theme();
-    let (canvas, layout) = render_menu(&model, out_w, out_h, theme)?;
+    let (canvas, layout) = render_live_menu(panel, out_w, out_h, theme, TelemetrySnapshot::capture_live())?;
     let rgba = canvas.to_straight_rgba();
     let rgb = canvas.composite_over_rgb(theme.palette.bg);
     Some((canvas.width, canvas.height, rgba, rgb, layout))
@@ -2650,10 +2686,8 @@ pub(crate) fn paint_settings_panel_solid(
         let rgb = canvas.composite_over_rgb(glass_theme().palette.bg);
         return Some((canvas.width, canvas.height, rgb, layout));
     }
-    let telemetry = TelemetrySnapshot::capture_live();
-    let model = MenuModel::from_panel(panel, telemetry)?;
     let theme = glass_theme();
-    let (canvas, layout) = render_menu(&model, out_w, out_h, theme)?;
+    let (canvas, layout) = render_live_menu(panel, out_w, out_h, theme, TelemetrySnapshot::capture_live())?;
     let rgb = canvas.composite_over_rgb(theme.palette.bg);
     Some((canvas.width, canvas.height, rgb, layout))
 }
@@ -3585,6 +3619,25 @@ mod tests {
         assert_eq!(fg_badge(None, 0, "DLSS"), None);
         // In a test run XeSS never presents: its pill is none.
         assert_eq!(crate::xefg::badge(), None);
+    }
+
+    #[test]
+    fn live_menu_tracks_telemetry_resize_and_restart_changes() {
+        let mut panel = sample_panel_picture_page();
+        let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
+        let check = |panel: &Panel, w, h, telemetry: TelemetrySnapshot| {
+            let model = MenuModel::from_panel(panel, telemetry.clone()).unwrap();
+            let (expected, _) = render_menu(&model, w, h, &theme).unwrap();
+            let (actual, layout) = render_live_menu(panel, w, h, &theme, telemetry).unwrap();
+            assert!(actual.pixels == expected.pixels);
+            assert!(!layout.row_rects.spilled());
+        };
+        check(&panel, 1280, 720, TelemetrySnapshot::default());
+        check(&panel, 1280, 720, sample_telemetry());
+        check(&panel, 1600, 900, sample_telemetry());
+        let rule = panel.rows.iter().rposition(|r| r.band == Band::Rule).unwrap();
+        panel.rows[rule - 1].spans[0].text = "Restart required: XeSS FG 2x".into();
+        check(&panel, 1600, 900, sample_telemetry());
     }
 
     #[test]

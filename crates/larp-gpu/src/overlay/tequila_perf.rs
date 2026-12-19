@@ -137,7 +137,7 @@ impl LimiterInfo {
 /// One pool item inside the VRAM breakdown card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VramPoolEntry {
-    pub(crate) name: String,
+    pub(crate) name: &'static str,
     pub(crate) bytes: u64,
     pub(crate) color: [u8; 3],
     pub(crate) is_no_pool: bool,
@@ -152,8 +152,8 @@ pub(crate) struct VramInfo {
     pub(crate) shared_used_bytes: u64,
     pub(crate) shared_budget_bytes: u64,
     pub(crate) no_pool_bytes: u64,
-    pub(crate) pools: Vec<VramPoolEntry>,
-    pub(crate) bar_segments: Vec<(f32, [u8; 3])>,
+    pub(crate) pools: smallvec::SmallVec<[VramPoolEntry; 8]>,
+    pub(crate) bar_segments: smallvec::SmallVec<[(f32, [u8; 3]); 32]>,
     pub(crate) budget_mark_frac: Option<f32>,
     pub(crate) target_mark_frac: Option<f32>,
 }
@@ -180,19 +180,19 @@ impl VramInfo {
         let free_color = [0x47, 0x62, 0x94];
         let other_color = [0x7e, 0x93, 0xb8];
 
-        let mut raw_parts: Vec<(String, u64, [u8; 3], bool)> = pool_bytes
+        let mut raw_parts: smallvec::SmallVec<[(&'static str, u64, [u8; 3], bool); 32]> = pool_bytes
             .into_iter()
             .filter(|&(_, b)| b > 0)
-            .map(|(p, b)| (pool_short_name(p).to_owned(), b, pool_color(p), false))
+            .map(|(p, b)| (pool_short_name(p), b, pool_color(p), false))
             .collect();
 
         if heaps_free_bytes > 0 {
-            raw_parts.push(("Heap Free".to_owned(), heaps_free_bytes, free_color, false));
+            raw_parts.push(("Heap Free", heaps_free_bytes, free_color, false));
         }
         raw_parts.sort_by_key(|p| std::cmp::Reverse(p.1));
 
         let scale = budget_bytes.max(used_bytes).max(named_total_bytes).max(1) as f64;
-        let mut bar_segments: Vec<(f32, [u8; 3])> = raw_parts
+        let mut bar_segments: smallvec::SmallVec<[(f32, [u8; 3]); 32]> = raw_parts
             .iter()
             .map(|(_, b, c, _)| ((*b as f64 / scale) as f32, *c))
             .collect();
@@ -202,13 +202,13 @@ impl VramInfo {
                 .iter()
                 .position(|p| p.1 < no_pool_bytes)
                 .unwrap_or(raw_parts.len());
-            raw_parts.insert(at, ("NoPool".to_owned(), no_pool_bytes, no_pool_color, true));
+            raw_parts.insert(at, ("NoPool", no_pool_bytes, no_pool_color, true));
         }
 
         // Keep significant pools (>= 64 MiB), always retain elevated NoPool, and
         // cap displayed legend cells to 8 (4 rows × 2 cols) by rolling tail into "Other".
         const MIN_ROW_BYTES: u64 = 64 << 20;
-        let mut kept: Vec<VramPoolEntry> = Vec::with_capacity(8);
+        let mut kept: smallvec::SmallVec<[VramPoolEntry; 8]> = smallvec::SmallVec::new();
         let mut other_bytes = 0u64;
         for (name, bytes, color, is_no_pool) in raw_parts {
             if bytes >= MIN_ROW_BYTES || (is_no_pool && no_pool_elevated) {
@@ -224,7 +224,7 @@ impl VramInfo {
         }
         if kept.len() > 8 || (kept.len() == 8 && other_bytes > 0) {
             // Preserve NoPool if elevated when trimming tail beyond 7 entries.
-            let mut trimmed = Vec::with_capacity(8);
+            let mut trimmed = smallvec::SmallVec::<[VramPoolEntry; 8]>::new();
             let mut overflow = other_bytes;
             let elevated_np_idx = kept
                 .iter()
@@ -246,7 +246,7 @@ impl VramInfo {
         }
         if other_bytes > 0 {
             kept.push(VramPoolEntry {
-                name: "Other".to_owned(),
+                name: "Other",
                 bytes: other_bytes,
                 color: other_color,
                 is_no_pool: false,
@@ -333,7 +333,7 @@ pub(crate) fn pool_color(pool: Pool) -> [u8; 3] {
 pub(crate) struct FrameWarpInfo {
     pub(crate) active: bool,
     pub(crate) ok: bool,
-    pub(crate) status_label: String,
+    pub(crate) status_label: &'static str,
     pub(crate) detail: Option<String>,
 }
 
@@ -343,7 +343,7 @@ impl FrameWarpInfo {
             WarpState::Active => Self {
                 active: true,
                 ok: true,
-                status_label: "Reflex 2".to_owned(),
+                status_label: "Reflex 2",
                 detail: Some(format!(
                     "Age {:.1}ms · {:.2}ms · {:.1}°",
                     fw.age_ms,
@@ -354,49 +354,49 @@ impl FrameWarpInfo {
             WarpState::Ready => Self {
                 active: false,
                 ok: true,
-                status_label: "Reflex 2 Ready".to_owned(),
+                status_label: "Reflex 2 Ready",
                 detail: None,
             },
             WarpState::CalibratingMouse => Self {
                 active: false,
                 ok: false,
-                status_label: "Calibrating mouse".to_owned(),
+                status_label: "Calibrating mouse",
                 detail: None,
             },
             WarpState::BlockedByFg if !fw.with_fg => Self {
                 active: false,
                 ok: false,
-                status_label: "Off with FG".to_owned(),
+                status_label: "Off with FG",
                 detail: None,
             },
             WarpState::BlockedByFg => Self {
                 active: false,
                 ok: false,
-                status_label: "FG unsupported".to_owned(),
+                status_label: "FG unsupported",
                 detail: None,
             },
             WarpState::MissingDll => Self {
                 active: false,
                 ok: false,
-                status_label: "No latewarp DLL".to_owned(),
+                status_label: "No latewarp DLL",
                 detail: None,
             },
             WarpState::NgxFailed => Self {
                 active: false,
                 ok: false,
-                status_label: "NGX failed".to_owned(),
+                status_label: "NGX failed",
                 detail: None,
             },
             WarpState::FieldRefused => Self {
                 active: false,
                 ok: false,
-                status_label: "Field refused".to_owned(),
+                status_label: "Field refused",
                 detail: None,
             },
             WarpState::Stretched => Self {
                 active: false,
                 ok: false,
-                status_label: "Off (stretched)".to_owned(),
+                status_label: "Off (stretched)",
                 detail: None,
             },
         }
@@ -524,9 +524,57 @@ pub(crate) fn compute_jitter_ms(times: &[f32]) -> Option<f32> {
 // Responsive Layout & Scaling
 // ============================================================================
 
+// Keep common draw labels inline. Long driver and preset names can spill without truncation.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DrawText(smallvec::SmallVec<[u8; 64]>);
+
+impl std::fmt::Write for DrawText {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for DrawText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("DrawText only accepts UTF-8")
+    }
+}
+
+impl std::fmt::Display for DrawText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl DrawText {
+    pub(super) fn formatted(args: std::fmt::Arguments<'_>) -> Self {
+        let mut text = Self::default();
+        std::fmt::write(&mut text, args).unwrap();
+        text
+    }
+
+    fn append_part(&mut self, part: std::fmt::Arguments<'_>) {
+        use std::fmt::Write;
+        if !self.is_empty() {
+            self.write_str(" · ").unwrap();
+        }
+        self.write_fmt(part).unwrap();
+    }
+}
+
+macro_rules! draw_text {
+    ($($arg:tt)*) => {
+        super::tequila_perf::DrawText::formatted(format_args!($($arg)*))
+    };
+}
+pub(super) use draw_text;
+
 #[derive(Debug, Clone)]
 struct ChipSpec {
-    label: String,
+    label: DrawText,
     dot_rgb: [u8; 3],
     tinted: bool,
     width: f32,
@@ -542,7 +590,7 @@ pub(crate) struct HudLayout {
     pub(crate) shell: Rect,
     pub(crate) header: Rect,
     // Simple & Full shared sections
-    chip_rows: Vec<Vec<(Rect, ChipSpec)>>,
+    chip_rows: smallvec::SmallVec<[PositionedRow; 2]>,
     pub(crate) hero_card: Rect,
     pub(crate) plot_rect: Rect,
     pub(crate) low_tiles: [Rect; 3],
@@ -616,21 +664,24 @@ pub(crate) fn compute_scale(
     Some((scale, inset))
 }
 
-fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
+type PositionedRow = smallvec::SmallVec<[(Rect, ChipSpec, f32); 8]>;
+type ChipRow = smallvec::SmallVec<[ChipSpec; 8]>;
+
+fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> ChipRow {
     let p = &theme.palette;
-    let mut chips = Vec::with_capacity(8);
+    let mut chips = ChipRow::new();
 
     // 1. Resolution stamp (exact render -> output for bug clips).
     let res_text = match (snap.render_size, snap.output_size) {
         (Some((rw, rh)), Some((ow, oh))) if rw > 0 && rh > 0 && ow > 0 && oh > 0 => {
             if rw == ow && rh == oh {
-                format!("{ow}\u{00D7}{oh} Native")
+                draw_text!("{ow}\u{00D7}{oh} Native")
             } else {
-                format!("{rw}\u{00D7}{rh} \u{2192} {ow}\u{00D7}{oh}")
+                draw_text!("{rw}\u{00D7}{rh} \u{2192} {ow}\u{00D7}{oh}")
             }
         }
-        (_, Some((ow, oh))) if ow > 0 && oh > 0 => format!("{ow}\u{00D7}{oh}"),
-        _ => String::new(),
+        (_, Some((ow, oh))) if ow > 0 && oh > 0 => draw_text!("{ow}\u{00D7}{oh}"),
+        _ => DrawText::default(),
     };
     if !res_text.is_empty() {
         chips.push(ChipSpec {
@@ -646,8 +697,8 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
         && !up.is_empty()
     {
         let label = match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => format!("{up} {pr}"),
-            _ => up.clone(),
+            Some(pr) if !pr.is_empty() => draw_text!("{up} {pr}"),
+            _ => draw_text!("{up}"),
         };
         chips.push(ChipSpec {
             label,
@@ -660,7 +711,7 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
     // 3. Active rendering / latency feature pills.
     if snap.rt_active {
         chips.push(ChipSpec {
-            label: "RT".to_owned(),
+            label: draw_text!("RT"),
             dot_rgb: p.danger,
             tinted: true,
             width: 0.0,
@@ -668,7 +719,7 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
     }
     if snap.ray_reconstruction {
         chips.push(ChipSpec {
-            label: "RR".to_owned(),
+            label: draw_text!("RR"),
             dot_rgb: p.ok,
             tinted: true,
             width: 0.0,
@@ -676,7 +727,7 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
     }
     if snap.neural_rendering {
         chips.push(ChipSpec {
-            label: "NR".to_owned(),
+            label: draw_text!("NR"),
             dot_rgb: [0xc0, 0x84, 0xfc],
             tinted: true,
             width: 0.0,
@@ -686,8 +737,8 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
         && mult >= 1.2
     {
         let fg_lbl = match &snap.fg_backend {
-            Some(b) if !b.is_empty() => format!("{b} FG {mult:.0}\u{00D7}"),
-            _ => format!("FG {mult:.0}\u{00D7}"),
+            Some(b) if !b.is_empty() => draw_text!("{b} FG {mult:.0}\u{00D7}"),
+            _ => draw_text!("FG {mult:.0}\u{00D7}"),
         };
         chips.push(ChipSpec {
             label: fg_lbl,
@@ -698,7 +749,7 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
     }
     if snap.hdr_active {
         chips.push(ChipSpec {
-            label: "HDR10".to_owned(),
+            label: draw_text!("HDR10"),
             dot_rgb: theme.accent_warm,
             tinted: true,
             width: 0.0,
@@ -708,7 +759,7 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
         && !rx.is_empty()
     {
         chips.push(ChipSpec {
-            label: rx.clone(),
+            label: draw_text!("{rx}"),
             dot_rgb: theme.accent_cool,
             tinted: false,
             width: 0.0,
@@ -716,7 +767,7 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
     }
     if let Some(ref fw) = snap.framewarp {
         chips.push(ChipSpec {
-            label: if fw.active { "FW ON".to_owned() } else { "FW".to_owned() },
+            label: if fw.active { draw_text!("FW ON") } else { draw_text!("FW") },
             dot_rgb: if fw.ok { p.ok } else { p.warn },
             tinted: fw.active,
             width: 0.0,
@@ -727,16 +778,16 @@ fn build_full_chips(snap: &PerfSnapshot, theme: &GlassTheme) -> Vec<ChipSpec> {
 }
 
 /// Packs chips into 1–2 tidy rows inside `max_w` (at logical scale `1.0`).
-fn pack_chip_rows(mut chips: Vec<ChipSpec>, max_w: f32, font_px: f32, gap: f32) -> Vec<Vec<ChipSpec>> {
+fn pack_chip_rows(mut chips: ChipRow, max_w: f32, font_px: f32, gap: f32) -> smallvec::SmallVec<[ChipRow; 2]> {
     if chips.is_empty() {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
     for c in &mut chips {
         let (tw, _) = Canvas::measure_text(FontStyle::Numeric, font_px, &c.label);
         // left pad 7 + dot 4.5 + gap 5 + text + right pad 8
         c.width = (tw + 24.5).min(max_w);
     }
-    let mut rows: Vec<Vec<ChipSpec>> = vec![Vec::new()];
+    let mut rows: smallvec::SmallVec<[ChipRow; 2]> = smallvec::smallvec![ChipRow::new()];
     let mut row_w = 0.0f32;
     for c in chips {
         let need = if rows.last().unwrap().is_empty() {
@@ -749,7 +800,7 @@ fn pack_chip_rows(mut chips: Vec<ChipSpec>, max_w: f32, font_px: f32, gap: f32) 
             rows.last_mut().unwrap().push(c);
         } else if rows.len() < 2 {
             row_w = c.width;
-            rows.push(vec![c]);
+            rows.push(smallvec::smallvec![c]);
         } else {
             // Stay cleanly capped at 2 rows to keep HUD height compact.
             break;
@@ -838,7 +889,7 @@ impl HudLayout {
         let logical_chips = if snap.mode == HudMode::Full {
             pack_chip_rows(build_full_chips(snap, theme), inner_logical_w, 10.0, 5.0)
         } else {
-            Vec::new()
+            smallvec::SmallVec::new()
         };
         let limiter_two_line = snap.mode == HudMode::Full
             && limiter_needs_two_lines(snap.limiter.as_ref(), inner_logical_w);
@@ -898,7 +949,7 @@ impl HudLayout {
                 canvas_h,
                 shell,
                 header,
-                chip_rows: Vec::new(),
+                chip_rows: smallvec::SmallVec::new(),
                 hero_card,
                 plot_rect,
                 low_tiles,
@@ -921,21 +972,21 @@ impl HudLayout {
         let header = Rect::new(shell.x, shell.y, shell.w, s(36.0));
         let mut y = header.bottom();
 
-        let mut chip_rows = Vec::with_capacity(logical_chips.len());
+        let mut chip_rows = smallvec::SmallVec::new();
         if !logical_chips.is_empty() {
             y += s(7.0);
             let chip_h = s(20.0);
             let chip_gap = s(5.0);
             for row in logical_chips {
                 let mut cx = inner_x;
-                let mut positioned = Vec::with_capacity(row.len());
+                let mut positioned = PositionedRow::new();
                 for mut spec in row {
                     // Re-measure at exact pixel scale so text never clips.
-                    let (tw, _) = Canvas::measure_text(FontStyle::Numeric, s(10.0), &spec.label);
+                    let (tw, th) = Canvas::measure_text(FontStyle::Numeric, s(10.0), &spec.label);
                     let w = (tw + s(24.0)).min((inner_x + inner_w - cx).max(s(24.0)));
                     spec.width = w;
                     let r = Rect::new(cx, y, w, chip_h);
-                    positioned.push((r, spec));
+                    positioned.push((r, spec, th));
                     cx += w + chip_gap;
                 }
                 chip_rows.push(positioned);
@@ -1313,7 +1364,7 @@ fn paint_header_right(
     let stamp = if layout.mode == HudMode::Simple {
         build_compact_config_stamp(snap)
     } else {
-        format!("v{} · {}", snap.build_version, snap.console_profile)
+        draw_text!("v{} · {}", snap.build_version, snap.console_profile)
     };
     let font = (if layout.mode == HudMode::Simple { 10.0 } else { 10.0 }) * s;
     let (tw, th) = Canvas::measure_text(FontStyle::Numeric, font, &stamp);
@@ -1340,39 +1391,39 @@ fn paint_header_right(
     }
 }
 
-fn build_compact_config_stamp(snap: &PerfSnapshot) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(4);
+fn build_compact_config_stamp(snap: &PerfSnapshot) -> DrawText {
+    let mut parts = DrawText::default();
     if let Some((ow, oh)) = snap.output_size
         && ow > 0
         && oh > 0
     {
         match snap.render_size {
             Some((rw, rh)) if rw > 0 && rh > 0 && (rw != ow || rh != oh) => {
-                parts.push(format!("{} \u{2192} {}", short_res(rw, rh), short_res(ow, oh)));
+                parts.append_part(format_args!("{} \u{2192} {}", short_res(rw, rh), short_res(ow, oh)));
             }
-            _ => parts.push(format!("{} Native", short_res(ow, oh))),
+            _ => parts.append_part(format_args!("{} Native", short_res(ow, oh))),
         }
     }
     if let Some(ref up) = snap.upscaler
         && !up.is_empty()
     {
         match &snap.upscaler_preset {
-            Some(pr) if !pr.is_empty() => parts.push(format!("{up} {pr}")),
-            _ => parts.push(up.clone()),
+            Some(pr) if !pr.is_empty() => parts.append_part(format_args!("{up} {pr}")),
+            _ => parts.append_part(format_args!("{up}")),
         }
     }
     if snap.rt_active {
-        parts.push("RT".to_owned());
+        parts.append_part(format_args!("RT"));
     }
     if let Some(mult) = snap.fg_multiplier
         && mult >= 1.2
     {
-        parts.push(format!("FG {mult:.0}\u{00D7}"));
+        parts.append_part(format_args!("FG {mult:.0}\u{00D7}"));
     }
     if parts.is_empty() {
-        format!("v{} · {}", snap.build_version, snap.console_profile)
+        draw_text!("v{} · {}", snap.build_version, snap.console_profile)
     } else {
-        parts.join(" · ")
+        parts
     }
 }
 
@@ -1380,7 +1431,7 @@ fn paint_config_chips(canvas: &mut Canvas, layout: &HudLayout, theme: &GlassThem
     let s = layout.scale;
     let font = 10.0 * s;
     for row in &layout.chip_rows {
-        for (rect, spec) in row {
+        for (rect, spec, th) in row {
             let r = rect.h * 0.5;
             let fill = if spec.tinted {
                 rgba(spec.dot_rgb, if theme.is_light { 26 } else { 38 })
@@ -1401,7 +1452,6 @@ fn paint_config_chips(canvas: &mut Canvas, layout: &HudLayout, theme: &GlassThem
             } else {
                 theme.palette.fg
             };
-            let (_, th) = Canvas::measure_text(FontStyle::Numeric, font, &spec.label);
             let max_w = (rect.w - 19.0 * s).max(8.0);
             canvas.draw_text_ellipsis(
                 dot_x + 6.5 * s,
@@ -1437,7 +1487,7 @@ fn paint_hero_card(
     let ms_text = snap
         .frame_ms
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map_or_else(|| "--.- ms".to_owned(), |ms| format!("{} ms", fmt_ms(ms)));
+        .map_or_else(|| draw_text!("--.- ms"), |ms| draw_text!("{} ms", fmt_ms(ms)));
     let ms_font = 15.0 * s;
     let (ms_w, ms_h) = Canvas::measure_text(FontStyle::Numeric, ms_font, &ms_text);
     let ms_y = card.y + 9.0 * s;
@@ -1454,8 +1504,8 @@ fn paint_hero_card(
     // Caption under the frame time: jitter in the full panel, a plain label
     // in the simple one (no value-based colouring either way).
     let (sub_txt, sub_rgb) = match snap.jitter_ms {
-        Some(jit) if is_full => (format!("±{jit:.1} ms jitter"), p.fg_muted),
-        _ => ("FRAME TIME".to_owned(), p.fg_subtle),
+        Some(jit) if is_full => (draw_text!("±{jit:.1} ms jitter"), p.fg_muted),
+        _ => (draw_text!("FRAME TIME"), p.fg_subtle),
     };
     let sub_font = 9.5 * s;
     let (sub_w, _) = Canvas::measure_text(FontStyle::Numeric, sub_font, &sub_txt);
@@ -1475,7 +1525,7 @@ fn paint_hero_card(
     // FPS is always drawn in the single metric blue, whatever its value.
     let (fps_txt, fps_rgb) = match snap.fps.filter(|v| v.is_finite() && *v > 0.0) {
         Some(fps) => (fmt_fps(fps), theme.metric),
-        None => ("---".to_owned(), p.fg_muted),
+        None => (draw_text!("---"), p.fg_muted),
     };
     let (fw, fh) = Canvas::measure_text(FontStyle::Numeric, fps_font, &fps_txt);
     let fps_x = card.x + pad_x;
@@ -1509,8 +1559,8 @@ fn paint_hero_card(
         let pill_x = unit_x + uw + 8.0 * s;
         let avail = right_block_left - pill_x;
         let fg_label = match snap.fg_multiplier {
-            Some(m) if is_full && m >= 1.2 => format!("FG {m:.1}\u{00D7} · {fg_fps:.0}"),
-            _ => format!("FG {fg_fps:.0}"),
+            Some(m) if is_full && m >= 1.2 => draw_text!("FG {m:.1}\u{00D7} · {fg_fps:.0}"),
+            _ => draw_text!("FG {fg_fps:.0}"),
         };
         let fg_font = 10.5 * s;
         let (gtw, gth) = Canvas::measure_text(FontStyle::Numeric, fg_font, &fg_label);
@@ -1576,7 +1626,7 @@ fn paint_hero_card(
         canvas.draw_text(tx, ty, FontStyle::Numeric, g_font, rgba(rgb, a), TextAlign::Left, txt);
     };
 
-    let top_lbl = format!("{top_ms:.0}ms");
+    let top_lbl = draw_text!("{top_ms:.0}ms");
     let (_, top_h) = Canvas::measure_text(FontStyle::Numeric, g_font, &top_lbl);
     let top_tag_y = plot.y + 3.0 * s;
     draw_plot_tag(canvas, plot.x + 6.0 * s, top_tag_y, &top_lbl, p.fg_subtle, 225);
@@ -1609,13 +1659,21 @@ fn graph_scale_and_median(samples: &[f32]) -> (f32, f32) {
     }
     let take = samples.len().min(GRAPH_SLOTS);
     let slice = &samples[samples.len() - take..];
-    let mut sorted: Vec<f32> = slice.iter().copied().filter(|v| v.is_finite() && *v >= 0.0).collect();
+    let mut storage = [0.0; GRAPH_SLOTS];
+    let mut len = 0;
+    let mut peak = 0.0_f32;
+    for &v in slice {
+        if v.is_finite() && v >= 0.0 {
+            storage[len] = v;
+            len += 1;
+            peak = peak.max(v);
+        }
+    }
+    let sorted = &mut storage[..len];
     if sorted.is_empty() {
         return (33.333, 16.667);
     }
-    sorted.sort_by(f32::total_cmp);
-    let median = sorted[sorted.len() / 2];
-    let peak = *sorted.last().unwrap_or(&33.333);
+    let median = *sorted.select_nth_unstable_by(len / 2, f32::total_cmp).1;
     // Keep chart vertical scale steady in crisp human milestones (33 / 50 / 75 / 100 / ceil).
     let top = if peak <= 32.0 {
         33.333
@@ -1675,12 +1733,12 @@ fn paint_low_tiles(
                 let fps = 1000.0 / ms.max(0.001);
                 let rgb = p.fg;
                 if ms_primary {
-                    (format!("{} ms", fmt_ms(ms)), format!("{fps:.0} fps"), rgb)
+                    (draw_text!("{} ms", fmt_ms(ms)), draw_text!("{fps:.0} fps"), rgb)
                 } else {
-                    (format!("{fps:.0} fps"), format!("{} ms", fmt_ms(ms)), rgb)
+                    (draw_text!("{fps:.0} fps"), draw_text!("{} ms", fmt_ms(ms)), rgb)
                 }
             }
-            None => ("---".to_owned(), String::new(), p.fg_subtle),
+            None => (draw_text!("---"), DrawText::default(), p.fg_subtle),
         };
         let (pw, ph) = Canvas::measure_text(FontStyle::Numeric, primary_font, &primary_txt);
         let base_y = rect.bottom() - ph - 4.5 * s;
@@ -1752,17 +1810,17 @@ fn paint_simple_tiles(
     let vram = snap.vram.as_ref();
     let low = snap.low_1pct_ms.filter(|v| v.is_finite() && *v > 0.0);
 
-    let tiles: [(&str, String, Option<String>, Option<f32>); 3] = [
+    let tiles: [(&str, DrawText, Option<DrawText>, Option<f32>); 3] = [
         (
             "GPU",
-            gpu.map_or_else(|| "---".to_owned(), |g| format!("{g:.0}%")),
+            gpu.map_or_else(|| draw_text!("---"), |g| draw_text!("{g:.0}%")),
             None,
             Some(gpu.map_or(0.0, |g| (g / 100.0).clamp(0.0, 1.0))),
         ),
         (
             "VRAM",
             vram.map_or_else(
-                || "---".to_owned(),
+                || draw_text!("---"),
                 |v| fmt_vram_usage(v.used_bytes, v.budget_bytes),
             ),
             None,
@@ -1776,8 +1834,8 @@ fn paint_simple_tiles(
         ),
         (
             "1% LOW",
-            low.map_or_else(|| "---".to_owned(), |ms| format!("{:.0} fps", 1000.0 / ms.max(0.001))),
-            low.map(|ms| format!("{} ms", fmt_ms(ms))),
+            low.map_or_else(|| draw_text!("---"), |ms| draw_text!("{:.0} fps", 1000.0 / ms.max(0.001))),
+            low.map(|ms| draw_text!("{} ms", fmt_ms(ms))),
             None,
         ),
     ];
@@ -1799,7 +1857,7 @@ fn paint_simple_tiles(
 
         let (vw, vh) = Canvas::measure_text(FontStyle::Numeric, val_font, &value);
         let value_cy = rect.y + 23.5 * s;
-        let value_rgb = if value == "---" { p.fg_subtle } else { p.fg };
+        let value_rgb = if &*value == "---" { p.fg_subtle } else { p.fg };
         canvas.draw_text_ellipsis(
             rect.x + pad_x,
             value_cy - vh * 0.5,
@@ -2055,8 +2113,8 @@ fn paint_hardware_grid(
         "GPU",
     );
     let (gpu_pct_txt, gpu_frac, gpu_rgb) = match snap.gpu_busy_pct.filter(|v| v.is_finite()) {
-        Some(pct) => (format!("{pct:.0}%"), (pct / 100.0).clamp(0.0, 1.0), p.fg),
-        None => ("---".to_owned(), 0.0, p.fg_subtle),
+        Some(pct) => (draw_text!("{pct:.0}%"), (pct / 100.0).clamp(0.0, 1.0), p.fg),
+        None => (draw_text!("---"), 0.0, p.fg_subtle),
     };
     let (_, gvh) = Canvas::measure_text(FontStyle::Numeric, 14.0 * s, &gpu_pct_txt);
     canvas.draw_text(
@@ -2075,24 +2133,24 @@ fn paint_hardware_grid(
         theme,
     );
     let gpu_sub_left = if snap.gpu_clock_mhz.is_some() || snap.gpu_temp_c.is_some() {
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = DrawText::default();
         if let Some(clk) = snap.gpu_clock_mhz {
-            parts.push(format!("{clk}MHz"));
+            parts.append_part(format_args!("{clk}MHz"));
         }
         if let Some(w) = snap.gpu_power_w {
-            parts.push(format!("{w}W"));
+            parts.append_part(format_args!("{w}W"));
         }
         if let Some(t) = snap.gpu_temp_c {
-            parts.push(format!("{t}°C"));
+            parts.append_part(format_args!("{t}°C"));
         }
-        parts.join(" · ")
+        parts
     } else {
-        "Bus Copy".to_owned()
+        draw_text!("Bus Copy")
     };
     let bus_txt = snap
         .gpu_copied_mb
         .filter(|v| v.is_finite())
-        .map_or_else(|| "---".to_owned(), |mb| format!("{mb:.0} MB/fr"));
+        .map_or_else(|| draw_text!("---"), |mb| draw_text!("{mb:.0} MB/fr"));
     let sub_font = 9.5 * s;
     let (bw, bh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &bus_txt);
     let (_, slh) = Canvas::measure_text(FontStyle::Ui, sub_font, &gpu_sub_left);
@@ -2135,10 +2193,10 @@ fn paint_hardware_grid(
     ) {
         (Some(own), Some(pc)) => {
             let rgb = if pc >= 90.0 { p.warn } else { p.fg };
-            (format!("{own:.0}% · PC {pc:.0}%"), rgb)
+            (draw_text!("{own:.0}% · PC {pc:.0}%"), rgb)
         }
-        (Some(own), None) => (format!("{own:.0}%"), p.fg),
-        _ => ("---".to_owned(), p.fg_subtle),
+        (Some(own), None) => (draw_text!("{own:.0}%"), p.fg),
+        _ => (draw_text!("---"), p.fg_subtle),
     };
     let (_, cvh) = Canvas::measure_text(FontStyle::Numeric, 11.5 * s, &cpu_top_txt);
     canvas.draw_text(
@@ -2152,11 +2210,11 @@ fn paint_hardware_grid(
     );
     let (busiest_txt, busiest_frac, busiest_rgb) = match snap.cpu_busiest_pct.filter(|v| v.is_finite()) {
         Some(b) => (
-            format!("{b:.0}%"),
+            draw_text!("{b:.0}%"),
             (b / 100.0).clamp(0.0, 1.0),
             if b >= 90.0 { p.warn } else { p.fg },
         ),
-        None => ("---".to_owned(), 0.0, p.fg_subtle),
+        None => (draw_text!("---"), 0.0, p.fg_subtle),
     };
     draw_metric_meter(
         canvas,
@@ -2202,7 +2260,7 @@ fn paint_hardware_grid(
     let ram_used_txt = snap
         .ram_used_gb
         .filter(|v| v.is_finite())
-        .map_or_else(|| "---".to_owned(), |g| format!("{g:.1} GB"));
+        .map_or_else(|| draw_text!("---"), |g| draw_text!("{g:.1} GB"));
     let (_, rvh) = Canvas::measure_text(FontStyle::Numeric, 13.0 * s, &ram_used_txt);
     canvas.draw_text(
         ram.right() - pad_x,
@@ -2222,9 +2280,9 @@ fn paint_hardware_grid(
             } else {
                 p.fg_muted
             };
-            (format!("{f:.1} GB"), rgb)
+            (draw_text!("{f:.1} GB"), rgb)
         }
-        None => ("---".to_owned(), p.fg_subtle),
+        None => (draw_text!("---"), p.fg_subtle),
     };
     let (_, rslh) = Canvas::measure_text(FontStyle::Ui, sub_font, "System Free");
     let (_, rfh) = Canvas::measure_text(FontStyle::Numeric, sub_font, &free_txt);
@@ -2276,11 +2334,11 @@ fn paint_hardware_grid(
     let (pso_dot, pso_status, pso_rgb) = if compiling {
         (
             p.warn,
-            format!("{} making · {} queued", snap.pipelines_making, snap.pipelines_queued),
+            draw_text!("{} making · {} queued", snap.pipelines_making, snap.pipelines_queued),
             p.warn,
         )
     } else {
-        (p.ok, "Ready · 0 queued".to_owned(), p.fg_muted)
+        (p.ok, draw_text!("Ready · 0 queued"), p.fg_muted)
     };
     let pso_style = if compiling { FontStyle::Numeric } else { FontStyle::Ui };
     let (_, psh) = Canvas::measure_text(pso_style, sub_font, &pso_status);
@@ -2337,7 +2395,7 @@ fn paint_vram_card(
     if let Some(target) = vram.target_bytes
         && target > 0
     {
-        let t_txt = format!("Target {:.1}G", gb(target));
+        let t_txt = draw_text!("Target {:.1}G", gb(target));
         let t_font = 9.0 * s;
         let (tw, th) = Canvas::measure_text(FontStyle::Numeric, t_font, &t_txt);
         let pill_w = tw + 11.0 * s;
@@ -2420,7 +2478,7 @@ fn paint_vram_card(
             &size_txt,
         );
 
-        let label = if warn_np { "NoPool !" } else { entry.name.as_str() };
+        let label = if warn_np { "NoPool !" } else { entry.name };
         let label_rgb = if warn_np {
             p.fg
         } else if entry.is_no_pool {
@@ -2497,7 +2555,7 @@ fn paint_framewarp_card(
     canvas.fill_circle(card.x + pad_x + 3.0 * s, card.center_y(), 2.6 * s, rgba(dot_rgb, 255));
 
     let font = 9.5 * s;
-    let left_txt = format!("FRAME WARP · {}", fw.status_label);
+    let left_txt = draw_text!("FRAME WARP · {}", fw.status_label);
     let (_, lh) = Canvas::measure_text(FontStyle::UiSemi, font, &left_txt);
     let right_limit = if let Some(ref detail) = fw.detail {
         let (dw, dh) = Canvas::measure_text(FontStyle::Numeric, font, detail);
@@ -2535,55 +2593,56 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-fn fmt_vram_usage(used: u64, budget: u64) -> String {
-    format!("{:.1} / {:.1} GB", gb(used), gb(budget))
+fn fmt_vram_usage(used: u64, budget: u64) -> DrawText {
+    draw_text!("{:.1} / {:.1} GB", gb(used), gb(budget))
 }
 
-fn fmt_size_bytes(bytes: u64) -> String {
+fn fmt_size_bytes(bytes: u64) -> DrawText {
     if bytes >= (1 << 30) {
-        format!("{:.1} GB", gb(bytes))
+        draw_text!("{:.1} GB", gb(bytes))
     } else {
-        format!("{} MB", bytes >> 20)
+        draw_text!("{} MB", bytes >> 20)
     }
 }
 
-fn fmt_fps(fps: f32) -> String {
+fn fmt_fps(fps: f32) -> DrawText {
     if fps >= 99.95 {
-        format!("{fps:.0}")
+        draw_text!("{fps:.0}")
     } else {
-        format!("{fps:.1}")
+        draw_text!("{fps:.1}")
     }
 }
 
-fn fmt_ms(ms: f32) -> String {
+fn fmt_ms(ms: f32) -> DrawText {
     if ms < 99.95 {
-        format!("{ms:.1}")
+        draw_text!("{ms:.1}")
     } else {
-        format!("{ms:.0}")
+        draw_text!("{ms:.0}")
     }
 }
 
-fn short_res(w: u32, h: u32) -> String {
+fn short_res(w: u32, h: u32) -> DrawText {
     match (w, h) {
-        (3840, 2160) => "4K".to_owned(),
-        (2560, 1440) => "1440p".to_owned(),
-        (3440, 1440) => "3440\u{00D7}1440".to_owned(),
-        (1920, 1080) => "1080p".to_owned(),
-        (1280, 720) => "720p".to_owned(),
-        _ => format!("{w}\u{00D7}{h}"),
+        (3840, 2160) => draw_text!("4K"),
+        (2560, 1440) => draw_text!("1440p"),
+        (3440, 1440) => draw_text!("3440\u{00D7}1440"),
+        (1920, 1080) => draw_text!("1080p"),
+        (1280, 720) => draw_text!("720p"),
+        _ => draw_text!("{w}\u{00D7}{h}"),
     }
 }
 
-fn fmt_count(n: u64) -> String {
-    let raw = n.to_string();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
-    for (i, ch) in raw.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            out.push(',');
+fn fmt_count(n: u64) -> DrawText {
+    use std::fmt::Write;
+    let raw = draw_text!("{n}");
+    let mut out = DrawText::default();
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && (raw.len() - i) % 3 == 0 {
+            out.write_char(',').unwrap();
         }
-        out.push(ch);
+        out.write_char(ch).unwrap();
     }
-    out.chars().rev().collect()
+    out
 }
 
 // ============================================================================
@@ -2907,9 +2966,26 @@ mod tests {
     #[test]
     fn vram_usage_keeps_one_decimal_for_used_and_budget() {
         let tenths = |n: u64| (n << 30) / 10;
-        assert_eq!(fmt_vram_usage(tenths(61), tenths(64)), "6.1 / 6.4 GB");
-        assert_eq!(fmt_vram_usage(tenths(62), tenths(66)), "6.2 / 6.6 GB");
-        assert_eq!(fmt_vram_usage(tenths(124), tenths(153)), "12.4 / 15.3 GB");
+        assert_eq!(&*fmt_vram_usage(tenths(61), tenths(64)), "6.1 / 6.4 GB");
+        assert_eq!(&*fmt_vram_usage(tenths(62), tenths(66)), "6.2 / 6.6 GB");
+        assert_eq!(&*fmt_vram_usage(tenths(124), tenths(153)), "12.4 / 15.3 GB");
+    }
+
+    #[test]
+    fn inline_draw_labels_preserve_separators_and_long_utf8() {
+        let mut label = fmt_count(u64::MAX);
+        assert_eq!(&*label, "18,446,744,073,709,551,615");
+        assert!(!label.0.spilled());
+        let long = "\u{2192}".repeat(32);
+        label.append_part(format_args!("{long}"));
+        assert_eq!(&*label, format!("18,446,744,073,709,551,615 \u{b7} {long}"));
+    }
+
+    #[test]
+    fn graph_uses_recent_valid_samples_and_upper_median() {
+        let mut samples = [f32::NAN; GRAPH_SLOTS + 1];
+        samples[..6].copy_from_slice(&[200.0, 49.0, 2.0, -1.0, 8.0, 5.0]);
+        assert_eq!(graph_scale_and_median(&samples), (75.0, 8.0));
     }
 
     fn synthetic_frametimes(n: usize) -> Vec<f32> {
