@@ -214,6 +214,34 @@ pub(crate) fn store_provenance() -> bool {
     opt_in(&CHOICE, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
 }
 
+/// The in-list depth-twin ledger (`crate::barriers` `TwinLedger`,
+/// `LARP_TWIN_LEDGER`): a copy of a depth texture into its twin, as the
+/// title takes it back into UNORDERED_ACCESS, is left out where the same
+/// list copied the pair and since took the texture only through layouts
+/// nothing writes it in. Unset, it follows [`store_provenance`] (default
+/// OFF), as it always did; `1` turns the ledger alone on (without the
+/// dispatch store provenance LMB found flickering), `0` turns it off even
+/// with `LARP_STORE_PROVENANCE=1`. For a Wave D A/B of the twin copies.
+#[inline]
+pub(crate) fn twin_ledger() -> bool {
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    let choice = *CHOICE.get_or_init(|| {
+        let choice = explicit(std::env::var("LARP_TWIN_LEDGER").ok().as_deref());
+        tracing::info!(
+            ?choice,
+            "perf: in-list depth-twin ledger (LARP_TWIN_LEDGER, default follows LARP_STORE_PROVENANCE, off)"
+        );
+        choice
+    });
+    twin_ledger_on(choice, store_provenance())
+}
+
+/// [`twin_ledger`]'s policy: the user's choice, else store provenance's.
+#[inline]
+fn twin_ledger_on(choice: Explicit, provenance: bool) -> bool {
+    resolve(choice, provenance)
+}
+
 /// Wave 4: narrowed Enhanced Barriers sync/access scopes (default OFF, `1` enables, [`opt_in`]).
 #[allow(dead_code)]
 #[inline]
@@ -507,8 +535,24 @@ pub(crate) fn placed_words_fast() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Explicit, explicit, flag_on, parallel_blas_on, resolve};
+    use super::{Explicit, explicit, flag_on, parallel_blas_on, resolve, twin_ledger_on};
     use std::ffi::OsStr;
+
+    #[test]
+    fn twin_ledger_follows_store_provenance_unless_told() {
+        // Unset (or any other word): store provenance's choice, off by default.
+        for unset in [None, Some(""), Some("auto")] {
+            assert!(!twin_ledger_on(explicit(unset), false), "{unset:?}");
+            assert!(twin_ledger_on(explicit(unset), true), "{unset:?}");
+        }
+        // `1` turns the ledger alone on; `0` turns it off even with provenance.
+        for on in ["1", "on", "true", "yes"] {
+            assert!(twin_ledger_on(explicit(Some(on)), false), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!twin_ledger_on(explicit(Some(off)), true), "{off:?}");
+        }
+    }
 
     #[test]
     fn wave4_opt_in_flags_default_off_and_only_explicit_on_enables() {

@@ -908,7 +908,7 @@ pub(crate) struct Read {
     twin_steps: Vec<TwinStep>,
     /// For each of `twins`: its copy into the twin is left out, the list's
     /// twin ledger proving the twin already holds what it would copy
-    /// ([`TwinLedger::step`], `LARP_STORE_PROVENANCE`).
+    /// ([`TwinLedger::step`], `LARP_TWIN_LEDGER`).
     twin_skip: Vec<bool>,
     /// The host textures of the call's entries that drop their contents
     /// ([`Texture::discards_contents`]), each once: whose depth/twin sync
@@ -2233,6 +2233,19 @@ fn globals_subsumed(pending: &[Global], incoming: &[Global]) -> bool {
         })
 }
 
+/// Whether leaving out global barrier `g` of a call behind pending texture
+/// barrier `t` (recorded behind the pending globals that cover `g`,
+/// [`globals_subsumed`]) would lose an ordering: `t`'s SyncAfter may reach
+/// `g`'s SyncBefore ([`sync_may_chain`]), so the title's `g` chained the
+/// work `t` waits for (a render target's writes, say) to `g`'s SyncAfter
+/// scope, and `t`'s own SyncAfter does not already hold that scope. The
+/// covering pending globals stand ahead of `t` and chain nothing of it.
+/// Where `t`'s SyncAfter covers `g`'s, the work behind `g` waits for `t`
+/// itself; what it may access of `t`'s texture is what `t`'s layout holds.
+fn transition_chains_global(t: &Texture, g: &Global) -> bool {
+    sync_may_chain(t.sync[1], g.sync[0]) && !sync_covers(t.sync[1], g.sync[1])
+}
+
 /// A legacy `ResourceBarrier` UAV barrier with no resource as the global
 /// barrier the enhanced barriers specification equates it with: every
 /// stage's unordered-access writes before, every stage's unordered access
@@ -2704,6 +2717,9 @@ impl Batch {
                 && !self.textures.is_empty()
                 && !globals.is_empty()
                 && globals_subsumed(&self.globals, globals)
+                && !self.textures[self.prefix.min(self.textures.len())..]
+                    .iter()
+                    .any(|t| globals.iter().any(|g| transition_chains_global(t, g)))
                 && !ordering_boundary(&[], textures)
                 && !textures.iter().any(|b| {
                     self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
@@ -2885,13 +2901,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         let discard_scope = twin_discard_scope(read.discarded.len(), versioned, read.discarded_pooled);
         invalidate_discarded_twins(list, &read.discarded, discard_scope);
-        // `LARP_STORE_PROVENANCE`: the copies into twins that would copy
-        // what the twins already hold are left out (the list's twin
-        // ledger, [`TwinLedger`]); decided before any copy of the call.
+        // `LARP_TWIN_LEDGER`: the copies into twins that would copy what
+        // the twins already hold are left out (the list's twin ledger,
+        // [`TwinLedger`]); decided before any copy of the call. A call's
+        // discards end the ledger's proofs as they end the host's, whether
+        // or not it names a twin: an alias-pooled texture discarded may
+        // share a depth texture's memory ([`twin_discard_scope`]).
         read.twin_skip.clear();
         read.twin_skip.resize(read.twins.len(), false);
-        if !read.twin_steps.is_empty() && crate::perf_flags::store_provenance() {
-            with_ledger(list, |l| l.twins.step(&read.twin_steps, &mut read.twin_skip));
+        if (!read.twin_steps.is_empty() || discard_scope != TwinDiscard::Untouched)
+            && crate::perf_flags::twin_ledger()
+        {
+            with_ledger(list, |l| {
+                l.twins.discards(&read.discarded, discard_scope);
+                l.twins.step(&read.twin_steps, &mut read.twin_skip);
+            });
         }
         // `LARP_TWIN_COALESCE`: the call joins the list's pending barriers
         // as a call without twins does ([`twin_call_queues`]).
@@ -3185,6 +3209,23 @@ impl TwinLedger {
         self.clean.retain(|&(d, _)| d != depth);
     }
 
+    /// A title call's discards of host textures `discarded`, `scope` as
+    /// [`twin_discard_scope`] gives it: as the host's own proofs end
+    /// ([`invalidate_discarded_twins`]), every range proved ends where a
+    /// discarded texture may share memory with a depth texture, else the
+    /// discarded textures' own.
+    fn discards(&mut self, discarded: &[usize], scope: TwinDiscard) {
+        match scope {
+            TwinDiscard::Untouched => {}
+            TwinDiscard::Named => {
+                for &raw in discarded {
+                    self.forget(raw);
+                }
+            }
+            TwinDiscard::Every => self.clean.clear(),
+        }
+    }
+
     fn synced(&mut self, depth: usize, sub: [u32; 6]) {
         if self.covers(depth, sub) {
             return;
@@ -3261,7 +3302,7 @@ fn twin_copy_left_out() {
     if crate::resource::TWIN_COPIES_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
         tracing::info!(
             "depth twins: copies into a twin left out where the list proved the depth texture unchanged since it \
-             last copied the pair (LARP_STORE_PROVENANCE)"
+             last copied the pair (LARP_TWIN_LEDGER)"
         );
     }
 }
@@ -3315,11 +3356,14 @@ fn same_texture_barrier(a: &Texture, b: &Texture) -> bool {
 
 /// Whether `textures[at]` changes no layout and repeats an earlier barrier
 /// of the call exactly, with no barrier between them changing the layout of
-/// its texture: one `Barrier` call applies both at one point.
+/// its texture: one `Barrier` call applies both at one point. Never an
+/// ordering boundary ([`Texture::ordering_boundary`]): each half of a split
+/// barrier pairs with one other half, so a repeated begin left out would
+/// leave a later end without its begin.
 fn repeats_earlier(textures: &[Texture], at: usize) -> bool {
     let t = &textures[at];
     t.layout[0] == t.layout[1]
-        && t.flags == 0
+        && !t.ordering_boundary()
         && textures[..at].iter().any(|e| same_texture_barrier(e, t))
         && textures[..at].iter().filter(|e| e.resource == t.resource).all(|e| e.layout == t.layout && e.flags == 0)
 }
@@ -3911,7 +3955,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  since the start: {} read-to-read barriers left out (LARP_DEEP_BARRIERS), {} repeated texture barriers \
              collapsed (LARP_COPY_BATCH_BARRIERS), {} repeating a pending batch left out \
-             (LARP_COALESCE_REPEAT_BARRIERS), {} copies into depth twins left out (LARP_STORE_PROVENANCE)",
+             (LARP_COALESCE_REPEAT_BARRIERS), {} copies into depth twins left out (LARP_TWIN_LEDGER)",
             ever(&super::IDENTITY_READS_ELIDED),
             ever(&super::REPEATS_COLLAPSED),
             ever(&super::REPEATS_JOINED),
@@ -4950,6 +4994,60 @@ mod tests {
     }
 
     #[test]
+    fn list_start_dedup_never_drops_a_global_that_chains_a_pending_transition() {
+        // Pending: a wide global, then a render target taken to be read by
+        // pixel shaders. The title's next call waits on pixel shading for
+        // compute: it chains the target's writes to compute through the
+        // transition. The pending global stands ahead of the transition and
+        // chains nothing of it, so the call is kept apart.
+        let wide = global(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE);
+        let target = Texture {
+            sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
+            access: [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE],
+            ..whole(0x1000, [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE])
+        };
+        let chain = Global { sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE; 2] };
+        assert!(globals_subsumed(&[wide], &[chain]), "covered: only the chain keeps it");
+        assert!(transition_chains_global(&target, &chain));
+        let mut pending = Batch::new(&[wide], &[target]);
+        assert!(!pending.try_merge_with(&[chain], &[], true));
+        assert_eq!((pending.globals.len(), pending.textures.len()), (1, 1), "a failed merge leaves the batch intact");
+        // The same global where the transition's own SyncAfter already
+        // holds compute: the work behind waits for the transition itself.
+        let held = Texture { sync: [SYNC_RENDER_TARGET, SYNC_ALL_SHADING], ..target };
+        assert!(!transition_chains_global(&held, &chain));
+        assert!(Batch::new(&[wide], &[held]).try_merge_with(&[chain], &[], true));
+        // A transition whose SyncAfter cannot reach the global's SyncBefore.
+        let copied = Texture { sync: [SYNC_RENDER_TARGET, SYNC_COPY], ..target };
+        assert!(!transition_chains_global(&copied, &chain));
+        assert!(Batch::new(&[wide], &[copied]).try_merge_with(&[chain], &[], true));
+        // Transitions ahead of the pending globals (T,G) are chained by
+        // those globals themselves: the covered call joins.
+        let mut prefixed = Batch::new(&[], &[target]);
+        prefixed.globals = vec![wide];
+        prefixed.prefix = 1;
+        assert!(prefixed.try_merge_with(&[chain], &[], true));
+        assert_eq!(prefixed.globals, [wide]);
+    }
+
+    #[test]
+    fn list_start_dedup_keeps_a_twin_call_apart_from_a_global_chained_behind_it() {
+        // A queued twin call (the depth texture into the twin's layout,
+        // compute after) then a title wait from compute to pixel shading:
+        // the wait chains the twin entry's work to the pixel shaders.
+        let (shaders, depth) = twin_in_call(0x5000);
+        let wide = global(SYNC_ALL_SHADING, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE);
+        let mut pending = Batch::default();
+        assert!(pending.try_merge_with(&[wide], &[], true));
+        assert!(pending.try_merge_with(&[shaders], &[depth], true));
+        let to_pixels = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        assert!(!pending.try_merge_with(&[to_pixels], &[], true));
+        // A compute-to-compute wait is held by the entry's own SyncAfter.
+        let in_compute = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        assert!(pending.try_merge_with(&[in_compute], &[], true));
+    }
+
+    #[test]
     fn list_start_dedup_subsumption_matches_the_spec_coverage_rules() {
         let uav = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
         // ALL_SHADING supersedes compute shading; COMMON access covers a specific one.
@@ -5909,6 +6007,105 @@ mod wave4_tests {
         one(&mut ledger, UAV, SRV);
         call(&mut ledger, &[(DEPTH, SRV, DSR, MIP1, 0, false)]);
         assert_eq!(one(&mut ledger, DSR, UAV), [false]);
+    }
+
+    #[test]
+    fn discards_end_the_ledgers_proofs_as_they_end_the_hosts() {
+        let proved = || {
+            let mut ledger = TwinLedger::default();
+            call(&mut ledger, &[(DEPTH, UAV, SRV, WHOLE, 0, true), (OTHER, UAV, SRV, WHOLE, 0, true)]);
+            assert!(ledger.covers(DEPTH, WHOLE) && ledger.covers(OTHER, WHOLE));
+            ledger
+        };
+        // A call discarding nothing keeps every proof.
+        let mut ledger = proved();
+        ledger.discards(&[], twin_discard_scope(0, true, false));
+        assert!(ledger.covers(DEPTH, WHOLE) && ledger.covers(OTHER, WHOLE));
+        // A texture of memory of its own: only its own proof ends (here an
+        // unrelated texture: none).
+        let mut ledger = proved();
+        ledger.discards(&[0x9000], twin_discard_scope(1, true, false));
+        assert!(ledger.covers(DEPTH, WHOLE) && ledger.covers(OTHER, WHOLE));
+        ledger.discards(&[DEPTH], twin_discard_scope(1, true, false));
+        assert!(!ledger.covers(DEPTH, WHOLE) && ledger.covers(OTHER, WHOLE));
+        // An alias-pooled texture of another call (no twin named), or no
+        // per-pair proofs: it may share a depth texture's memory, so every
+        // proof ends and the next copy into each twin runs.
+        for (versioned, pooled) in [(true, true), (false, false)] {
+            let mut ledger = proved();
+            ledger.discards(&[0x9000], twin_discard_scope(1, versioned, pooled));
+            assert!(ledger.clean.is_empty(), "versioned {versioned} pooled {pooled}");
+            assert_eq!(
+                call(&mut ledger, &[(DEPTH, SRV, UAV, WHOLE, 0, true), (OTHER, SRV, UAV, WHOLE, 0, true)]),
+                [false, false]
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_depth_twin_round_trips_skip_only_behind_read_only_layouts() {
+        // The pattern the zone counts: a depth texture into UAV and back to
+        // be read, several times in one list. Each round trip after the
+        // first copy out skips its copy in while the texture was only read
+        // between; a depth write in between brings the copy back.
+        let mut ledger = TwinLedger::default();
+        assert_eq!(one(&mut ledger, DSW, UAV), [false]);
+        let mut skipped = 0;
+        for _ in 0..4 {
+            assert_eq!(one(&mut ledger, UAV, SRV), [false], "the copy out is never left out");
+            assert!(one(&mut ledger, SRV, DSR).is_empty());
+            let skip = one(&mut ledger, DSR, UAV);
+            skipped += usize::from(skip == [true]);
+        }
+        assert_eq!(skipped, 4);
+        assert_eq!(one(&mut ledger, UAV, SRV), [false]);
+        assert!(one(&mut ledger, SRV, DSW).is_empty());
+        assert_eq!(one(&mut ledger, DSW, UAV), [false]);
+    }
+
+    #[test]
+    fn collapse_never_drops_a_repeated_split_half() {
+        let begin = texture([SYNC_PIXEL_SHADING, SYNC_SPLIT], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2], 0);
+        assert!(begin.ordering_boundary());
+        assert!(!repeats_earlier(&[begin, begin], 1));
+        let end = texture([SYNC_SPLIT, SYNC_PIXEL_SHADING], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ; 2], 0);
+        assert!(!repeats_earlier(&[end, end], 1));
+        // NO_ACCESS repeats are boundaries too.
+        let none = texture([SYNC_PIXEL_SHADING; 2], [ACCESS_NO_ACCESS; 2], [LAYOUT_GENERIC_READ; 2], 0);
+        assert!(!repeats_earlier(&[none, none], 1));
+        let (mut g, mut t) = (vec![], vec![begin, begin, end, end]);
+        assert_eq!(refine_call(&mut g, &mut t, true, true), [0, 0]);
+        assert_eq!(t.len(), 4, "every split half stays, deep or collapsed");
+        // An ordinary exact repeat still collapses.
+        let read = texture([SYNC_PIXEL_SHADING; 2], [ACCESS_SHADER_RESOURCE; 2], [LAYOUT_GENERIC_READ, SRV], 0);
+        let stay = texture([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS; 2], [UAV; 2], 0);
+        assert!(!repeats_earlier(&[read, read], 1), "a layout change is no repeat");
+        assert!(repeats_earlier(&[stay, stay], 1));
+    }
+
+    #[test]
+    fn deep_barriers_never_leave_out_a_depth_twin_entry() {
+        // Every entry that copies between a depth texture and its twin
+        // changes the host layout or names any access on the twin's side
+        // (COMMON): deep and collapse leave it in place.
+        for (from, to) in [(SRV, UAV), (DSR, UAV), (UAV, SRV), (UAV, DSR), (LAYOUT_COMMON, UAV), (UAV, LAYOUT_COMMON)] {
+            assert!(twin_barrier_actions(from, to, 0).1.is_some(), "{from} -> {to}");
+            let [before, after] = [from, to].map(|layout| {
+                side(layout, if unordered_layout(layout) { ACCESS_UNORDERED_ACCESS } else { ACCESS_SHADER_RESOURCE }, SYNC_COMPUTE_SHADING, true)
+            });
+            let entry = Texture {
+                sync: [before.2, after.2],
+                access: [before.1, after.1],
+                layout: [before.0, after.0],
+                resource: 0x40 as *mut _,
+                sub: WHOLE,
+                flags: 0,
+            };
+            assert!(!texture_orders_nothing(&entry), "{from} -> {to}");
+            let (mut g, mut t) = (vec![], vec![entry, entry]);
+            refine_call(&mut g, &mut t, true, false);
+            assert_eq!(t.len(), 2);
+        }
     }
 
     #[test]
