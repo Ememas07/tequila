@@ -4,6 +4,9 @@
 //! `LARP_SHADER_REPLACE=0` (or `off`) turns every replacement off ([`open`]
 //! then reads no folder) unless a folder of that name exists.
 //!
+//! `LARP_SHADER_REPLACE_SKIP=<hex>,<hex>,...` skips individual replacement
+//! shader hashes at runtime (leaving their translation in place).
+//!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
@@ -96,10 +99,11 @@ impl Binding {
 
     /// The low seven bits of a sidecar shape use DXIL ResourceKind values.
     /// PSV0 does not encode the unsigned-view flag. Older records without a
-    /// dimension can only establish the raw/typed distinction.
+    /// dimension can only establish the raw/typed distinction: a raw SRV (PSV
+    /// type 4) or raw UAV (7, `RWByteAddressBuffer`) is shape 11 and only it.
     fn matches_shape(&self, shape: u8) -> bool {
         let dimension = shape & 0x7f;
-        (self.kind == 4) == (dimension == 11)
+        matches!(self.kind, 4 | 7) == (dimension == 11)
             && self.resource_kind.is_none_or(|k| k == u32::from(dimension))
     }
 }
@@ -185,9 +189,15 @@ macro_rules! promotion_contract {
 }
 
 const PROMOTIONS: &[(&str, [&str; 4])] = &[
+    promotion_contract!("117143a278e9a631.compute"),
     promotion_contract!("2dc364df5d3278b8.compute"),
     promotion_contract!("34fb51b8a0312e82.compute"),
+    promotion_contract!("488b12f581b37bfc.compute"),
+    promotion_contract!("731a39171b568298.compute"),
+    promotion_contract!("8cb27ccf2d50c606.compute"),
+    promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("be6ce5d849d51127.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
 
@@ -215,10 +225,13 @@ struct File {
     tsrvs: Vec<(u8, u8, u32, u8)>,
     /// Optional `shift <dword>` declared by `.tsrvs` when `.srvs` is absent.
     tsrv_shift_dword: Option<u32>,
-    /// 1-DWORD descriptor-table texture UAVs declared by
+    /// 1-DWORD descriptor-table texture, typed-buffer and raw-buffer UAVs declared by
     /// `<hash>.<stage>.tuavs`: `(u_reg, table_slot, entry, encoded_shape)` in
     /// `PROMOTED_TABLE_SRV_SPACE` (`HostShader::promoted_table_uavs`).
     tuavs: Vec<(u8, u8, u32, u8)>,
+    /// Optional `shift <dword>` declared by `.tuavs` (for its raw UAVs) when neither `.srvs`
+    /// nor `.tsrvs` declares one.
+    tuav_shift_dword: Option<u32>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
 }
@@ -249,10 +262,11 @@ impl File {
                         self.tsrvs.iter().any(|&(t, _, _, shape)| t == r && b.matches_shape(shape))
                     })
                 }
-                (PROMOTED_TABLE_SRV_SPACE, 6) => !covered(b.lower, b.upper, |r| {
+                // Typed (6) and raw (7) table UAVs.
+                (PROMOTED_TABLE_SRV_SPACE, 6 | 7) => !covered(b.lower, b.upper, |r| {
                     self.tuavs.iter().any(|&(u, _, _, shape)| u == r && b.matches_shape(shape))
                 }),
-                (PROMOTED_TABLE_SRV_SPACE, 5 | 7..=9) => true,
+                (PROMOTED_TABLE_SRV_SPACE, 5 | 8 | 9) => true,
                 _ => false,
             }
         })
@@ -267,6 +281,29 @@ impl File {
             && root != table
         {
             return Err(format!(".srvs and .tsrvs disagree on shift dword ({root} vs {table})"));
+        }
+        if let (Some(other), Some(uavs)) = (self.srv_shift_dword.or(self.tsrv_shift_dword), self.tuav_shift_dword)
+            && other != uavs
+        {
+            return Err(format!(".srvs/.tsrvs and .tuavs disagree on shift dword ({other} vs {uavs})"));
+        }
+        // A raw table UAV's bias is field `15 - base - u_reg` of the same dword
+        // (`HostShader::raw_uav_shift_base`, as `pipeline::host` and `draw` bind it), below
+        // every raw table SRV's field `15 - t_reg`.
+        let base = self.raw_uav_shift_base();
+        for &(u, _, _, shape) in &self.tuavs {
+            if shape & 0x7f != 11 {
+                continue;
+            }
+            if self.shift_dword().is_none() {
+                return Err("raw table UAV without a shift dword".to_owned());
+            }
+            let Some(field) = 15u8.checked_sub(base).and_then(|f| f.checked_sub(u)) else {
+                return Err(format!("raw u{u} space2 has no shift field (u_reg + {base} raw table SRV fields > 15)"));
+            };
+            if self.srvs.iter().any(|s| s.0.checked_sub(PROMOTED_SRV_BASE) == Some(field)) {
+                return Err(format!("t{} space1 and raw u{u} space2 use the same shift bits", PROMOTED_SRV_BASE + field));
+            }
         }
         for &(t, _, _, shape) in &self.tsrvs {
             if shape != 11 {
@@ -283,6 +320,23 @@ impl File {
         Ok(())
     }
 
+    /// The user-data dword of the raw views' biases (`USER_PROMOTED_SRV_SHIFTS`), from
+    /// whichever sidecar declares it.
+    fn shift_dword(&self) -> Option<u32> {
+        self.srv_shift_dword.or(self.tsrv_shift_dword).or(self.tuav_shift_dword)
+    }
+
+    /// The raw table SRV fields ahead of the raw table UAVs' (`HostShader::raw_uav_shift_base`):
+    /// one past the highest raw table SRV register, 0 without one. A raw UAV `u<n>`'s bias is
+    /// field `15 - base - n`.
+    fn raw_uav_shift_base(&self) -> u8 {
+        self.tsrvs.iter().filter(|t| t.3 == 11).map(|t| t.0 + 1).max().unwrap_or(0)
+    }
+
+    fn has_raw_tuavs(&self) -> bool {
+        self.tuavs.iter().any(|u| u.3 & 0x7f == 11)
+    }
+
     fn validate_contract(&self) -> Result<(), String> {
         let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
@@ -290,8 +344,10 @@ impl File {
         };
         let (shift, roots) = srvs_of(srvs)?;
         let (table_shift, tables) = tsrvs_of(tsrvs)?;
+        let (uav_shift, uavs) = tuavs_of(tuavs)?;
         if self.cbvs != cbvs_of(cbvs)? || self.srvs != roots || self.srv_shift_dword != Some(shift)
-            || self.tsrvs != tables || self.tsrv_shift_dword != table_shift || self.tuavs != tuavs_of(tuavs)?
+            || self.tsrvs != tables || self.tsrv_shift_dword != table_shift
+            || self.tuavs != uavs || self.tuav_shift_dword != uav_shift
         {
             return Err("promotion declarations differ from the bundled shader".to_owned());
         }
@@ -319,7 +375,7 @@ impl File {
         if self.cbvs.iter().any(|b| !bound(ROOT_CBV_SPACE, 2, b.0))
             || self.srvs.iter().any(|t| !bound(ROOT_CBV_SPACE, 4, t.0))
             || self.tsrvs.iter().any(|t| !bound(PROMOTED_TABLE_SRV_SPACE, if t.3 == 11 { 4 } else { 3 }, t.0))
-            || self.tuavs.iter().any(|u| !bound(PROMOTED_TABLE_SRV_SPACE, 6, u.0))
+            || self.tuavs.iter().any(|u| !bound(PROMOTED_TABLE_SRV_SPACE, if u.3 & 0x7f == 11 { 7 } else { 6 }, u.0))
         {
             return Err("binding sidecar declares a register absent from the DXIL".to_owned());
         }
@@ -364,16 +420,92 @@ const WAVE7_NVIDIA: u64 = 0x5772_4872_8544_d74b;
 // These replacements declare `[WaveSize(32)]`. A host whose largest wave is
 // narrower (some Intel Arc drivers report 8-16) cannot create the pipeline, so
 // these programs keep their translation there. RDNA (32-64) and NVIDIA (32) pass.
-const WAVE32_ONLY: [u64; 9] = [
+const WAVE32_ONLY: [u64; 85] = [
+    0x002e_93a6_cc2a_a355,
+    0x0273_7aba_304c_298a,
+    0x07c9_3bfb_77fe_cebb,
+    0x0873_f80d_d84a_3c5c,
+    0x08e5_0a38_1bf0_a55d,
     0x0908_c3a8_5098_c08c,
+    0x0e64_f14f_ae06_0d04,
+    0x0f93_82de_7390_1605,
+    0x0fa0_a1fc_b90a_8d21,
+    0x1171_43a2_78e9_a631,
+    0x11bb_ed94_ee7a_3243,
+    0x1250_dc06_56b3_c091,
+    0x1782_9ac7_1aab_4e8d,
+    0x2219_25bf_9ed4_e06e,
+    0x22f3_f0f7_4693_bff9,
+    0x2561_af95_77c4_7289,
     0x2dc3_64df_5d32_78b8,
+    0x306e_8053_bb5c_7b83,
+    0x32ed_072b_9f84_5048,
     0x34fb_51b8_a031_2e82,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x381e_f164_94cc_782d,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x41d9_4341_5588_0e8a,
+    0x43ce_3255_529b_200a,
+    0x47c4_6db3_87f3_0d7e,
+    0x488b_12f5_81b3_7bfc,
+    0x4e81_6e1e_f600_ddcf,
+    0x51ad_a146_938b_49a2,
+    0x534b_3645_dd34_4ab2,
+    0x559d_9f01_84e1_5fe3,
     0x5772_4872_8544_d74b,
+    0x5f13_c955_0dc4_ab39,
+    0x645f_9200_02a6_a43f,
+    0x693d_1d78_7d4a_22eb,
+    0x6d7f_e774_5ab9_c6d8,
+    0x731a_3917_1b56_8298,
     0x776d_835d_a5ff_a646,
+    0x7ec1_22fc_9eed_f367,
+    0x8137_8347_8ebb_80e6,
+    0x8816_46f6_29ed_5b13,
+    0x8cb2_7ccf_2d50_c606,
+    0x8e5d_070d_8d47_93ea,
+    0x922e_1d0e_e1e1_9a85,
     0x940c_2635_dc13_12f4,
+    0x96cc_b14e_f981_fd85,
+    0x9701_445d_b7a7_e2f9,
+    0x9ac4_b1d1_24bf_5473,
+    0x9ad3_5778_22ed_8af2,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa25e_d0e3_d4d5_21ba,
+    0xa41f_0b55_3a07_e79d,
+    0xa74a_0746_279f_960d,
+    0xa96b_b7e1_9625_fc8d,
+    0xaeb9_3e08_8825_0bd3,
+    0xafee_a48b_bb99_13ad,
+    0xb0f7_1128_0e29_8008,
+    0xb1e1_f8b5_8b12_a8bb,
+    0xb1eb_5db3_61c1_0621,
+    0xb58e_b3ca_6ee4_6427,
+    0xb8f3_f797_9d6b_bc50,
+    0xbe1e_7049_f0bd_75d0,
+    0xbe59_cd59_3738_e557,
+    0xbe6c_e5d8_49d5_1127,
+    0xc078_2359_1d4c_66c0,
+    0xc2d3_fdef_fa83_9418,
+    0xc446_97c4_f620_d86e,
+    0xca91_c139_2fd0_98a4,
+    0xcaf9_6a32_2914_5fa6,
+    0xd50c_03da_6d93_5d87,
+    0xd5f6_125b_5272_3fc9,
+    0xdbdb_f362_9872_7135,
     0xdf11_dcd0_12cd_7382,
+    0xe8c9_6235_8d86_2e3f,
+    0xe9c3_9e7e_fe3c_508d,
     0xeae3_498e_6553_afa8,
     0xf0c9_1b4d_2578_f5bf,
+    0xf22a_76fc_b967_ee59,
+    0xf607_780a_a8e5_02d0,
+    0xf656_e96a_62bb_116b,
+    0xf76a_be01_1ea6_78b3,
+    0xfb51_5ca9_5d69_4c18,
+    0xffd9_788b_a9fe_c033,
 ];
 
 /// Whether the host can run replacement `hash`: [`WAVE7_NVIDIA`] needs NVIDIA,
@@ -407,6 +539,36 @@ fn kill_switch(value: Option<&std::ffi::OsStr>, is_dir: impl FnOnce(&Path) -> bo
     let Some(value) = value else { return false };
     let off = value == "0" || value.to_str().is_some_and(|v| v.eq_ignore_ascii_case("off"));
     off && !is_dir(Path::new(value))
+}
+
+/// Parses `LARP_SHADER_REPLACE_SKIP=<comma-separated 16-hex-digit hashes>`.
+/// Accepts upper/lowercase hex and an optional `0x` prefix; trims whitespace;
+/// ignores empty items; warns on malformed items without dropping valid ones.
+fn parse_skip_list(value: Option<&std::ffi::OsStr>) -> Vec<u64> {
+    let Some(raw) = value else { return Vec::new() };
+    let Some(text) = raw.to_str() else {
+        tracing::warn!("LARP_SHADER_REPLACE_SKIP is not valid UTF-8; ignoring");
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hex = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token)
+            .to_ascii_lowercase();
+        match ReplacementHash::parse(&hex) {
+            Some(hash) => out.push(hash.0),
+            None => tracing::warn!(entry = token, "LARP_SHADER_REPLACE_SKIP: ignoring invalid 16-hex-digit hash"),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
@@ -450,6 +612,8 @@ struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    // Sorted unique hashes disabled via `LARP_SHADER_REPLACE_SKIP`.
+    skipped: Vec<u64>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -497,10 +661,15 @@ pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
         if kill_switch(std::env::var_os("LARP_SHADER_REPLACE").as_deref(), Path::is_dir) {
             tracing::info!("LARP_SHADER_REPLACE=0: shader replacements are off, every program uses its translation");
-            return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new() });
+            return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() });
+        }
+        let skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped.iter().map(|h| format!("{h:016x}")).collect();
+            tracing::info!(count = names.len(), hashes = %names.join(","), "LARP_SHADER_REPLACE_SKIP: skipping replacement shaders");
         }
         let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
+        read_with_skip(&dir, bundled_dir(&dir), skipped)
     }).as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
@@ -531,12 +700,18 @@ pub(crate) fn identity() -> [u8; 32] {
 
 impl Replacements {
     fn needs_sidecar(&self, key: ReplacementKey, guarded: bool) -> bool {
-        key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
+        !self.skipped.contains(&key.0.0)
+            && key == SHADOW
+            && guarded
+            && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
     }
 
     /// All lookups (including untranslated programs) and the warm manifest
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
+        if self.skipped.binary_search(&key.0.0).is_ok() {
+            return None;
+        }
         let base = self.files.get(&key)?;
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
@@ -635,6 +810,11 @@ impl Replacements {
                 hash.update(&[u_reg, slot, shape]);
                 hash.update(&entry.to_le_bytes());
             }
+            // Only where declared, so every file without one keeps its identity.
+            if let Some(dword) = file.tuav_shift_dword {
+                hash.update(b"tuav shift");
+                hash.update(&dword.to_le_bytes());
+            }
             match &file.interface {
                 Some(iface) => {
                     hash.update(&[1]);
@@ -686,7 +866,12 @@ fn retired(name: &str) -> bool {
     RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
 }
 
+#[cfg(test)]
 fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
+    read_with_skip(dir, bundled, Vec::new())
+}
+
+fn read_with_skip(dir: &Path, bundled: bool, skipped: Vec<u64>) -> Result<Replacements, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
     let entries = std::fs::read_dir(dir)
@@ -850,8 +1035,10 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
                     Err("table UAVs are for compute and pixel programs".to_owned())
                 };
                 match read {
-                    Ok(tuavs) => {
-                        files.get_mut(&key).expect("checked above").tuavs = tuavs;
+                    Ok((shift_dword, tuavs)) => {
+                        let f = files.get_mut(&key).expect("checked above");
+                        f.tuav_shift_dword = shift_dword;
+                        f.tuavs = tuavs;
                         Ok(())
                     }
                     Err(why) => {
@@ -906,7 +1093,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), skipped })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1143,21 +1330,35 @@ fn tsrvs_of(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String>
 
 const MOST_TABLE_UAVS: usize = 16;
 
-/// 1-DWORD descriptor-table texture UAVs a `.tuavs` sidecar declares (`space2`).
-fn read_tuavs(path: &Path) -> Result<Vec<(u8, u8, u32, u8)>, String> {
+/// 1-DWORD descriptor-table texture, typed-buffer and raw-buffer UAVs a `.tuavs`
+/// sidecar declares (`space2`), and its optional `shift <dword>`.
+fn read_tuavs(path: &Path) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
     tuavs_of(&text)
 }
 
-fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
+fn tuavs_of(text: &str) -> Result<(Option<u32>, Vec<(u8, u8, u32, u8)>), String> {
+    let mut shift_dword: Option<u32> = None;
     let mut out: Vec<(u8, u8, u32, u8)> = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
         if line.is_empty() {
             continue;
         }
-        let bad = |what: &str| format!("line {}: {what} (expected `<u_reg> <table_slot> <entry> <shape>`)", n + 1);
+        let bad = |what: &str| {
+            format!("line {}: {what} (expected `shift <dword>` or `<u_reg> <table_slot> <entry> <shape>`)", n + 1)
+        };
         let parts: Vec<&str> = line.split_whitespace().collect();
+        if let ["shift", dw] = parts.as_slice() {
+            let dw: u32 = dw.parse().map_err(|_| bad("shift dword not a decimal number"))?;
+            if dw >= 32 {
+                return Err(bad("shift dword out of range (< 32)"));
+            }
+            if shift_dword.replace(dw).is_some() {
+                return Err(bad("shift dword declared twice"));
+            }
+            continue;
+        }
         let &[u_s, slot_s, entry_s, shape_s] = parts.as_slice() else {
             return Err(bad("expected four tokens"));
         };
@@ -1165,6 +1366,10 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
         let slot: u8 = slot_s.parse().map_err(|_| bad("root parameter slot out of range"))?;
         let entry: u32 = entry_s.parse().map_err(|_| bad("entry index out of range"))?;
         let shape: u8 = match shape_s {
+            "raw" => 11,
+            "rawu" => 11 | 0x80,
+            "buf" => 10,
+            "bufu" => 10 | 0x80,
             "tex1d" => 1,
             "tex1du" => 1 | 0x80,
             "tex2d" => 2,
@@ -1176,6 +1381,9 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
             "tex2darrayu" => 7 | 0x80,
             _ => return Err(bad("unknown UAV shape")),
         };
+        if shape & 0x7f == 11 && u_reg >= 16 {
+            return Err(bad("raw table UAV u_reg must be < 16"));
+        }
         if out.iter().any(|&(r, _, _, _)| r == u_reg) {
             return Err(bad(&format!("table UAV u{u_reg} space2 declared twice")));
         }
@@ -1187,7 +1395,7 @@ fn tuavs_of(text: &str) -> Result<Vec<(u8, u8, u32, u8)>, String> {
     if out.len() > MOST_TABLE_UAVS {
         return Err(format!("it declares {} table UAVs, more than {MOST_TABLE_UAVS}", out.len()));
     }
-    Ok(out)
+    Ok((shift_dword, out))
 }
 
 /// What an `.interface` file declares ([`Interface`]).
@@ -1285,6 +1493,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrvs: Vec::new(),
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
+        tuav_shift_dword: None,
         interface: None,
     };
     Ok(((hash, stage), file))
@@ -1350,7 +1559,8 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
         }
         // A typed UAV: a promoted table UAV (`.tuavs`), at its register.
         6 => table(&host.promoted_table_uavs),
-        7 => root(&host.root_uavs),
+        // A raw UAV: a root UAV (`u<slot> space1`) or a raw promoted table UAV.
+        7 => root(&host.root_uavs) || table(&host.promoted_table_uavs),
         1 => b.space == SAMPLER_SPACE && (register as usize) < host.static_samplers.len(),
         _ => false,
     }
@@ -1525,9 +1735,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         with.promoted_cbvs.push((b_reg, table_slot, entry));
     }
-    let needs_raw_shift = !file.srvs.is_empty() || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11);
+    let needs_raw_shift =
+        !file.srvs.is_empty() || file.tsrvs.iter().any(|&(_, _, _, sh)| sh == 11) || file.has_raw_tuavs();
+    if file.has_raw_tuavs() {
+        with.user_data.retain(|u| u.root != RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS));
+        with.raw_uav_shift_base = file.raw_uav_shift_base();
+    }
     if needs_raw_shift {
-        let Some(shift_dw) = file.srv_shift_dword.or(file.tsrv_shift_dword) else {
+        let Some(shift_dw) = file.shift_dword() else {
             REFUSED.fetch_add(1, Relaxed);
             return None;
         };
@@ -1538,7 +1753,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
                 stage,
                 file = %file.path.display(),
                 shift_dw,
-                "shader replacement refused: .srvs/.tsrvs shift dword {shift_dw} collides with existing user_data; the translation is used"
+                "shader replacement refused: .srvs/.tsrvs/.tuavs shift dword {shift_dw} collides with existing user_data; the translation is used"
             );
             return None;
         }
@@ -1856,13 +2071,14 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
+            tuav_shift_dword: None,
         };
         let other = 0x1111_2222_3333_4444;
         let mut files = std::collections::HashMap::new();
         for hash in WAVE32_ONLY.into_iter().chain([other]) {
             files.insert((ReplacementHash(hash), "compute"), file());
         }
-        let folder = Replacements { files, shadow_od: OnceLock::new() };
+        let folder = Replacements { files, shadow_od: OnceLock::new(), skipped: Vec::new() };
         let seen = |hash| folder.active((ReplacementHash(hash), "compute"), false).is_some();
 
         let _restore = Restore(TEST_HOST.replace(Some((true, 32))));
@@ -1895,9 +2111,96 @@ mod tests {
 
     #[test]
     fn empty_replacements_have_the_identity_rt_opt_reads_as_off() {
-        let folder = Replacements { files: std::collections::HashMap::new(), shadow_od: OnceLock::new() };
+        let folder = Replacements { files: std::collections::HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() };
         assert_eq!(folder.identity(false), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
         assert_eq!(folder.identity(true), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
+    }
+
+    #[test]
+    fn skip_list_parses_and_skips_individual_hashes() {
+        use super::{TEST_HOST, WAVE32_ONLY, parse_skip_list};
+        use std::ffi::OsStr;
+        struct Restore(Option<(bool, u32)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_HOST.set(self.0);
+            }
+        }
+        assert!(parse_skip_list(None).is_empty());
+        assert!(parse_skip_list(Some(OsStr::new(" ,  , "))).is_empty());
+        let parsed = parse_skip_list(Some(OsStr::new(
+            " 8bbcbda6008eaa37, 0x6318F669E4F17D65 , invalid, 8bbcbda6008eaa37, 1234, ",
+        )));
+        assert_eq!(parsed, vec![0x6318_f669_e4f1_7d65, 0x8bbc_bda6_008e_aa37]);
+
+        let skipped_a = ReplacementHash(0x8bbc_bda6_008e_aa37);
+        let skipped_b = ReplacementHash(0x6318_f669_e4f1_7d65);
+        let kept = ReplacementHash(WAVE32_ONLY[0]);
+        let files = [
+            ((skipped_a, "compute"), test_file(1)),
+            ((skipped_b, "pixel"), test_file(2)),
+            ((kept, "compute"), test_file(3)),
+            (SHADOW, test_file(4)),
+        ]
+        .into();
+        let _restore = Restore(TEST_HOST.replace(Some((true, 32))));
+        let without_skip = Replacements {
+            files: [
+                ((skipped_a, "compute"), test_file(1)),
+                ((skipped_b, "pixel"), test_file(2)),
+                ((kept, "compute"), test_file(3)),
+                (SHADOW, test_file(4)),
+            ]
+            .into(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+        };
+        let mut skipped = vec![skipped_a.0, skipped_b.0, SHADOW.0.0];
+        skipped.sort_unstable();
+        let with_skip = Replacements { files, shadow_od: OnceLock::new(), skipped };
+        assert!(with_skip.active((skipped_a, "compute"), false).is_none());
+        assert!(with_skip.active((skipped_b, "pixel"), false).is_none());
+        assert!(with_skip.active(SHADOW, true).is_none());
+        assert!(!with_skip.needs_sidecar(SHADOW, true));
+        assert!(with_skip.active((kept, "compute"), false).is_some());
+        assert_ne!(with_skip.identity(false), without_skip.identity(false));
+        let only_kept = Replacements {
+            files: [((kept, "compute"), test_file(3))].into(),
+            shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
+        };
+        assert_eq!(with_skip.identity(false), only_kept.identity(false));
+        assert_eq!(with_skip.identity(true), only_kept.identity(true));
+    }
+
+    #[test]
+    fn host_allows_across_amd_intel_and_nvidia() {
+        use super::{WAVE32_ONLY, WAVE7_NVIDIA, host_allows};
+        let w8_12 = [
+            0x1171_43a2_78e9_a631,
+            0x11bb_ed94_ee7a_3243,
+            0x488b_12f5_81b3_7bfc,
+            0x731a_3917_1b56_8298,
+            0x8cb2_7ccf_2d50_c606,
+            0x922e_1d0e_e1e1_9a85,
+            0xbe6c_e5d8_49d5_1127,
+        ];
+        for hash in w8_12 {
+            assert!(WAVE32_ONLY.contains(&hash), "{hash:016x} missing from WAVE32_ONLY");
+            // NVIDIA Wave32
+            assert!(host_allows(hash, true, 32), "{hash:016x} on NVIDIA");
+            // AMD RDNA Wave32/64
+            assert!(host_allows(hash, false, 64), "{hash:016x} on AMD RDNA");
+            // Intel Arc reporting narrow waves (< 32)
+            assert!(!host_allows(hash, false, 16), "{hash:016x} on Intel Arc 16");
+            assert!(!host_allows(hash, false, 8), "{hash:016x} on Intel Arc 8");
+            assert!(!host_allows(hash, false, 0), "{hash:016x} on unknown host");
+        }
+        // Wave 7 stays NVIDIA-only even on RDNA Wave64.
+        assert!(host_allows(WAVE7_NVIDIA, true, 32));
+        assert!(!host_allows(WAVE7_NVIDIA, false, 64));
+        assert!(!host_allows(WAVE7_NVIDIA, false, 32));
+        assert!(!host_allows(WAVE7_NVIDIA, false, 16));
     }
 
     #[test]
@@ -2046,6 +2349,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
+            tuav_shift_dword: None,
             interface: None,
         }
     }
@@ -2111,7 +2415,8 @@ mod tests {
             file.srv_shift_dword = Some(shift);
             file.srvs = roots;
             (file.tsrv_shift_dword, file.tsrvs) = super::tsrvs_of(tsrvs).unwrap();
-            file.tuavs = super::tuavs_of(tuavs).unwrap();
+            file.tuav_shift_dword = None;
+            (file.tuav_shift_dword, file.tuavs) = super::tuavs_of(tuavs).unwrap();
             assert!(file.validate_contract().is_ok());
             file.tsrvs[0].2 += 1;
             assert!(file.validate_contract().is_err());
@@ -2145,6 +2450,7 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            skipped: Vec::new(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2212,15 +2518,32 @@ mod tests {
 
     #[test]
     fn a_tuavs_sidecar_declares_table_uavs() {
-        let text = "# outputs\n0 1 16 tex2d\n1 1 17 tex2du # packed\n\n2 0 3 tex3d\n3 1 20 tex2darray\n";
-        assert_eq!(super::tuavs_of(text), Ok(vec![(0, 1, 16, 2), (1, 1, 17, 0x82), (2, 0, 3, 4), (3, 1, 20, 7)]));
+        let text = "# outputs\nshift 7\n0 1 16 tex2d\n1 1 17 tex2du # packed\n\n2 0 3 tex3d\n3 1 20 tex2darray\n4 0 5 buf\n5 0 6 bufu\n6 0 7 raw\n7 0 8 rawu\n";
+        assert_eq!(
+            super::tuavs_of(text),
+            Ok((
+                Some(7),
+                vec![
+                    (0, 1, 16, 2),
+                    (1, 1, 17, 0x82),
+                    (2, 0, 3, 4),
+                    (3, 1, 20, 7),
+                    (4, 0, 5, 10),
+                    (5, 0, 6, 0x8a),
+                    (6, 0, 7, 11),
+                    (7, 0, 8, 0x8b),
+                ]
+            ))
+        );
         for bad in [
             "",
             "# nothing\n",
             "0 1 16",
-            "0 1 16 raw",
             "0 1 16 texcube",
-            "0 1 16 buf",
+            "16 1 16 raw",
+            "16 1 16 rawu",
+            "shift 32\n0 1 16 raw",
+            "shift 7\nshift 8\n0 1 16 raw",
             "256 1 16 tex2d",
             "0 1 16 tex2d\n0 1 17 tex2d",
             "u0 1 16 tex2d",
@@ -2228,7 +2551,7 @@ mod tests {
             assert!(super::tuavs_of(bad).is_err(), "{bad:?}");
         }
         let lines = |n: u32| (0..n).map(|k| format!("{k} 1 {k} tex2d\n")).collect::<String>();
-        assert_eq!(super::tuavs_of(&lines(16)).map(|v| v.len()), Ok(16));
+        assert_eq!(super::tuavs_of(&lines(16)).map(|(_, v)| v.len()), Ok(16));
         assert!(super::tuavs_of(&lines(17)).is_err());
     }
 
@@ -2292,6 +2615,7 @@ mod tests {
             tsrvs: Vec::new(),
             tsrv_shift_dword: None,
             tuavs,
+            tuav_shift_dword: None,
         };
         let mut promoted_file = make_file("2dc364df5d3278b8.compute.dxil", vec![(128, 0, 0)], Vec::new());
         let plain_file = make_file("1111222233334444.compute.dxil", Vec::new(), Vec::new());
@@ -2308,6 +2632,7 @@ mod tests {
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
+            skipped: Vec::new(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.
@@ -2321,18 +2646,33 @@ mod tests {
             larp_shader::emit::promote_bindings_enabled()
         );
 
-        // Validate all 16 sidecar files for the 4 promoted replacements in `shaders/replace/`.
+        // Validate all sidecar files for the 10 full-promoted replacements in `shaders/replace/`.
         let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        for hash in ["2dc364df5d3278b8", "34fb51b8a0312e82", "940c2635dc1312f4", "f0c91b4d2578f5bf"] {
+        for hash in [
+            "117143a278e9a631",
+            "2dc364df5d3278b8",
+            "34fb51b8a0312e82",
+            "488b12f581b37bfc",
+            "731a39171b568298",
+            "8cb27ccf2d50c606",
+            "922e1d0ee1e19a85",
+            "940c2635dc1312f4",
+            "be6ce5d849d51127",
+            "f0c91b4d2578f5bf",
+        ] {
             let cbvs = super::read_cbvs(&replace_dir.join(format!("{hash}.compute.cbvs")))
                 .unwrap_or_else(|e| panic!("{hash}.cbvs: {e}"));
             let (_, srvs) = super::read_srvs(&replace_dir.join(format!("{hash}.compute.srvs")))
                 .unwrap_or_else(|e| panic!("{hash}.srvs: {e}"));
             let (_, tsrvs) = super::read_tsrvs(&replace_dir.join(format!("{hash}.compute.tsrvs")))
                 .unwrap_or_else(|e| panic!("{hash}.tsrvs: {e}"));
-            let tuavs = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
+            let (_, tuavs) = super::read_tuavs(&replace_dir.join(format!("{hash}.compute.tuavs")))
                 .unwrap_or_else(|e| panic!("{hash}.tuavs: {e}"));
             assert!(!cbvs.is_empty() && !srvs.is_empty() && !tsrvs.is_empty() && !tuavs.is_empty());
         }
+        // Also validate 11bbed94ee7a3243 (.cbvs + .tsrvs only).
+        let cbvs = super::read_cbvs(&replace_dir.join("11bbed94ee7a3243.compute.cbvs")).unwrap();
+        let (_, tsrvs) = super::read_tsrvs(&replace_dir.join("11bbed94ee7a3243.compute.tsrvs")).unwrap();
+        assert!(!cbvs.is_empty() && !tsrvs.is_empty());
     }
 }
