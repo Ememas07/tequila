@@ -479,10 +479,14 @@ const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[
 fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
     use super::OptProfile;
     match hash {
-        // Tiled lighting: 5017/151 -> 5009/149 and 4308/149 -> 4301/147.
+        // Tiled lighting: 5017/151 -> 5009/149 (loop 2401 -> 2400) and 4308/149 -> 4301/147 (loop 2410 -> 2409).
         0x1cd9_bc63_4417_a981 | 0x48e7_4d16_cbfa_45e3 => Some((
             OptProfile::BalancedSinkRemat,
-            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
         )),
         // 9808/157 -> 9499/153, loop reads 209 -> 192.
         0x3989_71d1_222d_8f95 => Some((
@@ -515,7 +519,10 @@ fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
             },
         )),
         // Profile-only measured pairs (empty vector prevents lower-priority fallback conflict).
-        0x1442_4944_0a4b_420e => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
+        0x1442_4944_0a4b_420e => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )), // 1746/70 -> 1746/69, same reads (59).
         0xea86_89d4_263d_085e => Some((OptProfile::BalancedSinkRemat, ShaderTuneVec::EMPTY)),
         // Compute: 2480/134 -> 2476/128, reads 68 -> 62.
         0x8cb2_7ccf_2d50_c606 => Some((
@@ -551,6 +558,35 @@ fn measured_pair(hash: u64) -> Option<(super::OptProfile, ShaderTuneVec)> {
         0xcb6a_dcc6_da26_13ff => Some((OptProfile::RematOnly, ShaderTuneVec::EMPTY)),
         // Compute: remove an add inside the loop. 3547/226 -> 3546/226.
         0x9598_8cc1_e16f_1d89 => Some((OptProfile::Standard, ShaderTuneVec::EMPTY)),
+        // DepthProcessingHBO / DepthProcessing: avoid severe sink_lca live-range blowup.
+        // Under LDS_SCAN=1: 2f03 2127/295 -> 2051/182 (loop 211/82 -> 178/75, reads 37 -> 30);
+        // 6298 1847/222 -> 1676/158 (with SUN_TILE_PACK; loop 209 -> 177, reads 31 -> 23).
+        // Under LDS_SCAN=0: 2f03 1424/84 -> 1422/73 (loop 209/84 -> 181/73); 6298 1049/62 -> 1049/61 (PP=1: 1058/62 -> 1057/61).
+        0x2f03_a2df_1050_3cef | 0x6298_cb5b_feb3_8e94 => Some((
+            OptProfile::RematOnly,
+            ShaderTuneVec { sink_lca: Some(SinkLcaMode::Off), ..ShaderTuneVec::EMPTY },
+        )),
+        // Compute (vs PROFILES AggressiveRemat): 2072/69 -> 2011/67, loop 1281 -> 1141, reads 94 -> 87, loop reads 75 -> 61.
+        0x6bb4_93a3_9685_ddcc => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::Full), ..ShaderTuneVec::EMPTY },
+        )),
+        // Pixel: 7442/151 -> 7400/149, loop 226 -> 224, same reads (378, loop 15).
+        0x02ff_1207_8399_abd9 => Some((
+            OptProfile::BalancedRemat,
+            ShaderTuneVec {
+                licm_mode: Some(LicmMode::PureOnly),
+                d2_deschoist: Some(D2DeschoistMode::Full),
+                ..ShaderTuneVec::EMPTY
+            },
+        )),
+        // Pixel (no loops): 1842/73 -> 1830/66, same reads (100).
+        0x3ec6_2eca_bb36_f1d2 => Some((
+            OptProfile::BalancedSinkRemat,
+            ShaderTuneVec { d2_deschoist: Some(D2DeschoistMode::HandlesOnly), ..ShaderTuneVec::EMPTY },
+        )),
+        // CS_AlphTransmissionPrefilterMip (no loops): 1020/40 -> 1019/39, same reads (15) & barriers (12).
+        0x2da4_beb3_8650_9b77 => Some((OptProfile::Balanced, ShaderTuneVec::EMPTY)),
         _ => None,
     }
 }
@@ -1152,6 +1188,30 @@ mod tests {
         assert_eq!(measured_default(sample), None);
         assert_eq!(opt_profile_of(sample), super::super::OptProfile::Auto);
         assert_eq!(tune_for(sample), None);
+        // Verify newly added / updated measured pairs follow the exact same host & native-f16 gate.
+        for h in [
+            0x2f03_a2df_1050_3cef,
+            0x6298_cb5b_feb3_8e94,
+            0x6bb4_93a3_9685_ddcc,
+            0x02ff_1207_8399_abd9,
+            0x3ec6_2eca_bb36_f1d2,
+            0x2da4_beb3_8650_9b77,
+            0x1cd9_bc63_4417_a981,
+            0x48e7_4d16_cbfa_45e3,
+            0x1442_4944_0a4b_420e,
+        ] {
+            TEST_TUNED_HOST.set(Some(true));
+            crate::emit::set_host_native_16bit(false);
+            assert_eq!(measured_default(h), None, "{h:016x}");
+            crate::emit::set_host_native_16bit(true);
+            let (p, tv) = measured_pair(h).unwrap();
+            assert_eq!(opt_profile_of(h), p, "{h:016x}");
+            assert_eq!(tune_for(h), Some(tv), "{h:016x}");
+            TEST_TUNED_HOST.set(Some(false));
+            assert_eq!(measured_default(h), None, "{h:016x}");
+            assert_eq!(opt_profile_of(h), super::super::OptProfile::Auto, "{h:016x}");
+            assert_eq!(tune_for(h), None, "{h:016x}");
+        }
     }
 
     #[test]
