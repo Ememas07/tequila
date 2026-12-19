@@ -118,9 +118,9 @@ static const float K_LUM_B  = asfloat(0x3d93a92au); // 0.0721
 void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     const uint sh = ud[1].z;
-    const uint lane = (WaveReadLaneFirst(gi) & ~31u) + WaveGetLaneIndex();
+    const uint lane = (WaveReadLaneFirst(gi) & 32u) | WaveGetLaneIndex();
     const uint x = (gid.x << 3) + (lane & 7u);
-    const uint y = (gid.y << 3) + ((lane >> 3) & 7u);
+    const uint y = (gid.y << 3) + (lane >> 3);
     const uint bit = 1u << (y & 15u);
     const uint b128 = (sh & 3u) << 2;
     const uint b131 = (sh >> 4) & 12u;
