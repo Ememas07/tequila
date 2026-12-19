@@ -2242,17 +2242,192 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
+    fail_runs(what, &[])
+}
+
+/// [`fail`] for a removal at a submission of `runs`: on a removed device,
+/// device-removed data (DRED) is collected once for the whole process
+/// ([`DredGate`]), naming `runs` (empty when no submission is pinned:
+/// relay fence, frame generation and NR failures go through [`fail`]).
+fn fail_runs(what: std::fmt::Arguments, runs: &[&HostList]) -> ! {
+    let text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            // Preserve the original HRESULT even on a localized driver or
-            // when the process exits with a different wrapper status.
-            text.push_str(&format!("; device removed: {e}; dxgi_removal_reason={:#010x}", e.code().0 as u32));
-            log_removal_context();
+            static DRED: DredGate = DredGate::new();
+            return DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
+                let mut text = text;
+                text.push_str(&data);
+                text.push_str(&last_notes(runs));
+                // Preserve the original HRESULT even on a localized driver or
+                // when the process exits with a different wrapper status.
+                text.push_str(&format!("; device removed: {e}; dxgi_removal_reason={:#010x}", e.code().0 as u32));
+                log_removal_context();
+                report_failure(Some(host), text, true)
+            });
         }
+    }
+    let mut text = text;
+    text.push_str(&last_notes(runs));
+    report_failure(host(), text, false)
+}
+
+/// One process-wide host, so one DRED walk: the first failing thread
+/// collects it and keeps ownership through the crash report, which ends the
+/// process without returning; others wait a bounded time (a failing thread
+/// may hold a lock the driver's query needs) rather than query the driver
+/// again or exit before the report is out. Unwinding releases them.
+/// Adapted from VODKA v0.8.0 #3716, GPL-3.0-or-later.
+struct DredGate {
+    owner: AtomicU32,
+    finished: AtomicBool,
+}
+
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self { owner: AtomicU32::new(0), finished: AtomicBool::new(false) }
+    }
+
+    fn report<T>(
+        &self,
+        timeout: std::time::Duration,
+        collect: impl FnOnce() -> String,
+        finish: impl FnOnce(String) -> T,
+    ) -> T {
+        let thread = thread_id();
+        // Claimed with one atomic operation: no lock on the failure path.
+        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
+            struct Writer<'a>(&'a AtomicBool);
+            impl Drop for Writer<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _writer = Writer(&self.finished);
+            let data = collect();
+            // Published before other diagnostics or a driver dump wait.
+            tracing::error!("device removal: DRED{data}");
+            return finish(data);
+        };
+        let start = std::time::Instant::now();
+        while !self.finished.load(Ordering::Acquire) {
+            if owner == thread {
+                return finish("; DRED already in progress on this thread".into());
+            }
+            if start.elapsed() >= timeout {
+                return finish("; timed out waiting for DRED on another thread".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        finish("; another thread handled DRED".into())
+    }
+}
+
+#[cfg(test)]
+mod dred_gate_tests {
+    use super::{DRED_WAIT, DredGate};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn dred_is_collected_once_for_winner_and_loser() {
+        let gate = DredGate::new();
+        let winner = gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| data);
+        assert_eq!(winner, "; breadcrumbs");
+        let loser = std::thread::scope(|scope| {
+            scope.spawn(|| gate.report(DRED_WAIT, || panic!("collected twice"), |note| note)).join().unwrap()
+        });
+        assert!(loser.contains("another thread"));
+    }
+
+    #[test]
+    fn dred_loser_waits_through_crash_log_write() {
+        let gate = DredGate::new();
+        let written = AtomicBool::new(false);
+        let (started, entering) = mpsc::sync_channel(0);
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(DRED_WAIT, || "; breadcrumbs".into(), |data| {
+                assert_eq!(data, "; breadcrumbs");
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    gate.report(DRED_WAIT, || panic!("collected twice"), |note| {
+                        exit.send((written.load(Ordering::Relaxed), note)).unwrap();
+                    });
+                });
+                entering.recv().unwrap();
+                // The DRED walk is over, but the crash report is still writing.
+                assert_eq!(exiting.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
+                written.store(true, Ordering::Relaxed);
+            });
+            let (logged, note) = exiting.recv_timeout(DRED_WAIT).unwrap();
+            assert!(logged);
+            assert!(note.contains("another thread"));
+        });
+    }
+
+    #[test]
+    fn dred_loser_can_exit_while_the_driver_is_stalled() {
+        let gate = DredGate::new();
+        let (exit, exiting) = mpsc::channel();
+        std::thread::scope(|scope| {
+            gate.report(
+                DRED_WAIT,
+                || {
+                    scope.spawn(|| {
+                        let timeout = Duration::from_millis(50);
+                        let start = Instant::now();
+                        gate.report(timeout, || panic!("collected twice"), |note| {
+                            assert!(start.elapsed() >= timeout);
+                            exit.send(note).unwrap();
+                        });
+                    });
+                    // A driver call waiting on a lock the loser holds.
+                    assert!(exiting.recv_timeout(Duration::from_secs(2)).unwrap().contains("timed out"));
+                    "; breadcrumbs".into()
+                },
+                |_| {},
+            );
+        });
+    }
+
+    #[test]
+    fn dred_recursive_report_never_waits_on_itself() {
+        let gate = DredGate::new();
+        gate.report(
+            DRED_WAIT,
+            || {
+                let start = Instant::now();
+                let note = gate.report(DRED_WAIT, || panic!("collected twice"), |note| note);
+                assert!(note.contains("this thread"));
+                assert!(start.elapsed() < DRED_WAIT);
+                "; breadcrumbs".into()
+            },
+            |_| {},
+        );
+    }
+
+    #[test]
+    fn dred_unwind_releases_other_reporters() {
+        let gate = DredGate::new();
+        let result = std::panic::catch_unwind(|| {
+            gate.report(DRED_WAIT, String::new, |_| panic!("crash report failed"));
+        });
+        assert!(result.is_err());
+        std::thread::scope(|scope| {
+            let note = scope.spawn(|| gate.report(Duration::ZERO, || panic!("collected twice"), |note| note));
+            assert!(note.join().unwrap().contains("another thread"));
+        });
+    }
+}
+
+/// The end of a failure report: the debug layer's first error, the
+/// driver's and vkd3d-proton's fault dumps given time, then the report.
+fn report_failure(host: Option<&Host>, mut text: String, removed: bool) -> ! {
+    if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -2900,6 +3075,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // always reports AMD and is not the host's adapter.
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_amd(amd);
+        // TODO(post-merge): larp_shader::emit::set_host_wine(on_wine());
         larp_shader::emit::set_host_rdna2(rdna2);
         let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
         if amd {
@@ -3531,13 +3707,16 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Native command lists close on the title's recording worker by default;
+/// `LARP_DEFER_CLOSE=1` opts back into parking a bounded set for the
+/// submitter to close. Adapted from VODKA v0.8.0 #3579, GPL-3.0-or-later.
 fn defer_close() -> bool {
     static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| {
-        !std::env::var("LARP_DEFER_CLOSE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
-    })
+    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
+}
+
+fn defer_close_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
 // A parked list stays appendable until the submitter has recorded its last
@@ -3573,6 +3752,20 @@ mod closing {
     }
 
     impl<T> State<T> {
+        /// Preparation may itself record commands, so whether to park is
+        /// decided only after the recording is flushed. Submission only
+        /// finishes parked work. Adapted from VODKA v0.8.0 #3579,
+        /// GPL-3.0-or-later.
+        pub(super) fn recorded(prepare: impl FnOnce(), park: impl FnOnce() -> bool, close: impl FnOnce()) -> Self {
+            prepare();
+            if park() {
+                Self::Parked
+            } else {
+                close();
+                Self::Closed
+            }
+        }
+
         /// Completes a parked or closing list once: `parked` closes it here,
         /// `join` waits for the worker's close; then `retired` accounts for
         /// it. The caller holds the list's state lock across all of it.
@@ -4454,7 +4647,7 @@ fn record_twin_copy(
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
     // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    if colour && twin.has_plane() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -13062,13 +13255,14 @@ impl Host {
                     // first unfinished flight names it, [`wait_card`].)
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
+                    fail_runs(
+                        format_args!(
+                            "host GPU device removed after {} submissions sent ahead of {} lists",
+                            flights.len(),
+                            runs.len()
+                        ),
+                        &runs,
+                    );
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -14954,12 +15148,7 @@ impl Host {
                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
+            fail_runs(format_args!("host GPU device removed after a submission of {} lists", runs.len()), runs);
         }
         stages.clock_to(Stage::After);
         submitting(3, runs.len());
@@ -15428,24 +15617,25 @@ impl HostList {
         self.close_native();
     }
 
-    /// Finish the title's recording work on its worker. Keep a bounded
-    /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command unless `LARP_DEFER_CLOSE=0`
-    /// forces eager worker close.
+    /// Finish the title's recording work on its worker, closing the native
+    /// list there by default. `LARP_DEFER_CLOSE=1` keeps a bounded number
+    /// open for maintenance the submitter appends after the title's final
+    /// command. Adapted from VODKA v0.8.0 #3579, GPL-3.0-or-later.
     pub(crate) fn close_title(&self) {
-        self.prepare_close();
+        let state = closing::State::recorded(|| self.prepare_close(), || self.try_park(), || self.close_native());
+        *self.close_state() = state;
+    }
+
+    /// Whether this list may stay natively open for the submitter
+    /// (`LARP_DEFER_CLOSE=1`), counted against [`MOST_PENDING_CLOSES`].
+    fn try_park(&self) -> bool {
         let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
-        if can_park
+        can_park
             && PENDING_CLOSES
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
                 .is_ok()
-        {
-            *self.close_state() = closing::State::Parked;
-        } else {
-            self.close_native();
-        }
     }
 
     fn close_state(&self) -> std::sync::MutexGuard<'_, closing::State> {
@@ -15558,10 +15748,29 @@ impl HostList {
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
     pub(crate) fn reset(&self) {
+        self.reset_for_recording(false);
+    }
+
+    /// [`HostList::reset`], skipping the close join and the clear for a
+    /// `spare` list: valid only straight from the idle pool (its release
+    /// joined the close and cleared the recording) or a fresh closed
+    /// construction, whose `dirty` bits are all clear. A closed list
+    /// without an allocator alone is not enough: repeats can be marked.
+    /// Adapted from VODKA v0.8.0 #4111, GPL-3.0-or-later.
+    // TODO(post-merge): list.rs reset should pass `spare` (its host list was
+    // just taken from `spare_list`) as `host.reset_for_recording(spare)`.
+    pub(crate) fn reset_for_recording(&self, spare: bool) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if spare {
+            debug_assert!(self.released());
+            debug_assert_eq!(self.repeat.load(Ordering::Relaxed), 0);
+            debug_assert_eq!(self.dirty.load(Ordering::Relaxed), 0);
+            self._alive.used();
+        } else {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -15737,7 +15946,9 @@ impl HostList {
     ) {
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
         if !pending.try_merge(globals, textures) {
-            pending.record(&self.list7);
+            if pending.prepare_flush() {
+                pending.record(&self.list7);
+            }
             pending.clear();
             let _ = pending.try_merge(globals, textures);
         }
@@ -15762,7 +15973,11 @@ impl HostList {
         // As on a merge conflict, record synchronously while this list
         // owns the batch. Keep both Vec allocations for its next barrier.
         let mut pending = self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner());
-        pending.record(&self.list7);
+        // Covered globals dropped before the one `Barrier` call
+        // (`Batch::prepare_flush`, larp-more-better v0.7.0, GPL-3.0-or-later).
+        if pending.prepare_flush() {
+            pending.record(&self.list7);
+        }
         pending.clear();
     }
 
@@ -16191,7 +16406,7 @@ impl HostList {
             }
             let Some(range) = plane_range(sub, depth.shape()) else { return false };
             if range[4] + range[5] == 1 {
-                if colour || twin.plane.is_none() { return false; }
+                if colour || twin.plane_if_made().is_none() { return false; }
                 self.note_twin_write(depth.texture.as_raw() as usize);
                 self.holds_twin(twin);
                 self.mark_dirty(DIRTY_NAMED);
@@ -16213,7 +16428,7 @@ impl HostList {
                 && *TRIM.get_or_init(|| opt_flag("LARP_TWIN_STRIPS"));
             let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             if tracker.covers(next) {
-                if twin.plane.is_some() {
+                if twin.has_plane() {
                     TWIN_OPT_PROVED[1].fetch_add(1, Ordering::Relaxed);
                 }
                 return false;
@@ -16247,14 +16462,14 @@ impl HostList {
         self.own_use_carried(&twin.colour, UNORDERED_ACCESS, batch, carry);
         // Stencil alone cannot prove a pair with a separate depth plane,
         // except behind the copy into the twins (`LARP_TWIN_SKIP_CLEAN`).
-        if copied && twin_proves_after_copy(twin.plane.is_some(), colour, twin_skip_clean())
+        if copied && twin_proves_after_copy(twin.has_plane(), colour, twin_skip_clean())
             && let Some(entry) = known
         {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
             let mut tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
             tracker.record(entry);
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
-            if twin.plane.is_some() {
+            if twin.has_plane() {
                 TWIN_SKIP_CLEAN_PROVED.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -16360,7 +16575,7 @@ impl HostList {
         // pass gives the depth texture anything.
         let (run_colour, run_plane) =
             twin_out_targets(crate::perf_flags::twin_asked_gate(), twin_asked(twin));
-        let run_plane = run_plane && twin.plane.is_some();
+        let run_plane = run_plane && twin.plane_if_made().is_some();
         if !run_colour && !run_plane {
             TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -16381,7 +16596,7 @@ impl HostList {
         if !run_plane {
             return false;
         }
-        let Some(plane) = &twin.plane else { return false };
+        let Some(plane) = twin.plane_if_made() else { return false };
         let Some(range) = plane_range(sub, depth.shape()) else { return false };
         if range[4] != 0 { return false; }
         if self.compute {
@@ -18432,9 +18647,20 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+static WINE: OnceLock<bool> = OnceLock::new();
+
+/// Device selection probes Wine before publishing the device; recording
+/// paths read that same platform fact without starting a probe (`None`
+/// before it). Adapted from VODKA v0.8.0 #2424, GPL-3.0-or-later.
+// TODO(post-merge): read by the view-age and RTAS copy barrier policies
+// (`vendor.rs`) once texevents.rs / rt.rs call them.
+#[allow(dead_code)]
+pub(crate) fn cached_wine() -> Option<bool> {
+    WINE.get().copied()
+}
+
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
-    static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         // SAFETY: plain lookups in ntdll, always loaded.
@@ -20136,25 +20362,102 @@ impl Host {
 
 /// A visible top-level window of this process: the one the title made, if
 /// it made one.
+///
+/// Native mods run in this process too and may make their own top-level
+/// windows (a trainer's 1x1 menu or ESP overlay, #3989). The title's windows
+/// carry the property the HLE `CreateWindowEx` hook leaves on them
+/// (`larp.wndproc`), so those win; a window without it is only taken if it
+/// is plausibly a game window (not a tool window, not tiny), and only while
+/// the title has made no window at all: if its window exists but is not
+/// shown yet, a large mod window must not win the race, so the layer makes
+/// its own window instead, as it does without mods. Adapted from VODKA
+/// v0.8.0 #3996, GPL-3.0-or-later.
 fn title_window() -> Option<HWND> {
+    #[derive(Default)]
+    struct Found {
+        title: Option<HWND>,
+        other: Option<HWND>,
+        title_hidden: bool,
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId()
-                && IsWindowVisible(hwnd).as_bool()
-            {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+            if process != windows::Win32::System::Threading::GetCurrentProcessId() {
+                return true.into();
+            }
+            let found = &mut *(found.0 as *mut Found);
+            let hooked = !GetPropW(hwnd, w!("larp.wndproc")).0.is_null();
+            if !IsWindowVisible(hwnd).as_bool() {
+                found.title_hidden |= hooked;
+                return true.into();
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let mut client = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client);
+            match window_candidate(
+                hooked,
+                ex_style,
+                client.right - client.left,
+                client.bottom - client.top,
+            ) {
+                WindowCandidate::Title => {
+                    found.title = Some(hwnd);
+                    return false.into();
+                }
+                WindowCandidate::Other if found.other.is_none() => found.other = Some(hwnd),
+                _ => {}
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let chosen = pick_window(found.title, found.other, found.title_hidden);
+    if found.title.is_none() && found.other.is_some() {
+        if chosen.is_some() {
+            tracing::info!("swap chain: the title made no window yet; using another window of this process");
+        } else {
+            tracing::info!("swap chain: the title's window is not shown yet; not using another window of this process");
+        }
+    }
+    chosen
+}
+
+/// The title's shown window, else another plausible window of this process,
+/// but only while the title has no window at all (`title_hidden`: it has one
+/// that is not shown yet).
+fn pick_window<T>(title: Option<T>, other: Option<T>, title_hidden: bool) -> Option<T> {
+    title.or(if title_hidden { None } else { other })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WindowCandidate {
+    /// Made by the title (hooked by the HLE `CreateWindowEx`).
+    Title,
+    /// Not the title's, but could be a game window.
+    Other,
+    /// A tool or overlay window (a mod's), never presented to.
+    No,
+}
+
+/// The smallest client area a window not made by the title must have to be
+/// presented to.
+const MIN_FOREIGN_WINDOW: (i32, i32) = (320, 200);
+
+fn window_candidate(hooked: bool, ex_style: u32, width: i32, height: i32) -> WindowCandidate {
+    if hooked {
+        WindowCandidate::Title
+    } else if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+        || width < MIN_FOREIGN_WINDOW.0
+        || height < MIN_FOREIGN_WINDOW.1
+    {
+        WindowCandidate::No
+    } else {
+        WindowCandidate::Other
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -20198,6 +20501,44 @@ fn finish_window_loss<T>(
 #[cfg(test)]
 mod window_close_tests {
     use super::*;
+
+    #[test]
+    fn a_mod_window_is_never_presented_to() {
+        // #3989: a trainer's hidden 1x1 menu and 64x64 ESP windows.
+        assert_eq!(window_candidate(false, 0, 1, 1), WindowCandidate::No);
+        assert_eq!(window_candidate(false, 0, 64, 64), WindowCandidate::No);
+        assert_eq!(window_candidate(false, WS_EX_TOOLWINDOW.0, 2560, 1440), WindowCandidate::No);
+        assert_eq!(
+            window_candidate(false, WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0, 2560, 1440),
+            WindowCandidate::No
+        );
+        assert_eq!(window_candidate(false, 0, 2458, 1353), WindowCandidate::Other);
+    }
+
+    #[test]
+    fn a_mod_window_never_beats_a_title_window_not_shown_yet() {
+        // #3996: the title's window exists but is not visible yet when the
+        // swap chain is made; a large mod window must not win.
+        assert_eq!(pick_window(None, Some(2), true), None);
+        assert_eq!(pick_window(None, Some(2), false), Some(2));
+        assert_eq!(pick_window(Some(1), Some(2), true), Some(1));
+        assert_eq!(pick_window::<u8>(None, None, false), None);
+    }
+
+    #[test]
+    fn the_titles_window_wins_whatever_its_shape() {
+        assert_eq!(window_candidate(true, 0, 2458, 1353), WindowCandidate::Title);
+        assert_eq!(window_candidate(true, WS_EX_TOOLWINDOW.0, 1, 1), WindowCandidate::Title);
+    }
+
+    #[test]
+    fn native_lists_close_on_the_worker_unless_deferral_is_asked() {
+        assert!(!defer_close_requested(None));
+        assert!(!defer_close_requested(Some("0")));
+        assert!(!defer_close_requested(Some("")));
+        assert!(defer_close_requested(Some("1")));
+        assert!(defer_close_requested(Some(" On ")));
+    }
 
     #[test]
     fn only_the_presentation_window_ends_the_run() {
@@ -21909,13 +22250,16 @@ impl TwinSync {
             twin.colour.texture.as_raw() as usize,
             sub,
             depth.shape(),
-            twin.plane.is_some() && !twin_opt(),
+            twin.has_plane() && !twin_opt(),
         )?;
-        if let Some(plane) = &twin.plane {
+        if twin.has_plane() {
             if sub != crate::barriers::WHOLE {
                 return None;
             }
-            entry.plane = plane.texture.as_raw() as usize;
+            // A depth plane twin not made yet ([`crate::resource::Twin::plane_or_make`])
+            // still keeps the proof apart from a pair without a plane; once
+            // made, the proofs before it no longer match.
+            entry.plane = twin.plane_if_made().map_or(usize::MAX, |plane| plane.texture.as_raw() as usize);
         }
         Some(entry)
     }
@@ -22179,7 +22523,7 @@ pub(crate) fn note_twin_asked(texture: usize) {
 fn twin_asked(twin: &crate::resource::Twin) -> (bool, bool) {
     (
         TWINS_ASKED.contains(twin.colour.texture.as_raw() as usize),
-        twin.plane.as_ref().is_some_and(|p| TWINS_ASKED.contains(p.texture.as_raw() as usize)),
+        twin.plane_if_made().is_some_and(|p| TWINS_ASKED.contains(p.texture.as_raw() as usize)),
     )
 }
 

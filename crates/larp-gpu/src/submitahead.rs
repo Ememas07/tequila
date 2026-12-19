@@ -119,6 +119,36 @@ pub(crate) fn on() -> bool {
     })
 }
 
+/// `LARP_SUBMIT_AHEAD_WAIT`'s value: whether submissions whose lists' calls
+/// are written down (`crate::list::thin_on`) wait for their translation on
+/// `larp-submit-ahead` rather than on the title's thread. The title's thread
+/// by default (latency as in 0.4.3); `worker` opts in, to A/B smoothness
+/// against latency. Adapted from tequila-smooth Wave 12D, after NEAT v0.2.0
+/// 50a7f84, GPL-3.0-or-later.
+fn wait_here(asked: Option<&str>) -> bool {
+    asked.is_some_and(|v| v.trim().eq_ignore_ascii_case("worker"))
+}
+
+/// Whether written-down submissions wait for their translation on
+/// `larp-submit-ahead` ([`wait_here`]). Read once, only while submit ahead
+/// is on.
+// TODO(post-merge): queue.rs ExecuteCommandLists routes written submissions
+// through a `Work::Written` push when this is true (needs list::ThinClosed and
+// queue::run_written); register LARP_SUBMIT_AHEAD_WAIT in manifest RUNTIME_ONLY.
+#[allow(dead_code)]
+pub(crate) fn waits_for_translation() -> bool {
+    static HERE: OnceLock<bool> = OnceLock::new();
+    *HERE.get_or_init(|| {
+        let here = on() && wait_here(std::env::var("LARP_SUBMIT_AHEAD_WAIT").ok().as_deref());
+        tracing::info!(
+            here,
+            "submit ahead: deferred lists' translation waited for on {} (LARP_SUBMIT_AHEAD_WAIT=title|worker)",
+            if here { "larp-submit-ahead" } else { "the title's thread" }
+        );
+        here
+    })
+}
+
 /// The submit worker's own switches, on by default
 /// (`LARP_SUBMIT_AHEAD_SEND_AS_PREPARED`, `LARP_SUBMIT_AHEAD_UNTHROTTLE`).
 fn enabled(name: &str) -> bool {
@@ -616,6 +646,18 @@ mod tests {
         }
         for v in ["0", "off", "false", "no", " Off "] {
             assert!(!default_on(Some(v)), "{v:?}: off");
+        }
+    }
+
+    /// `LARP_SUBMIT_AHEAD_WAIT` keeps the title's thread unless `worker`.
+    #[test]
+    fn translation_wait_stays_on_the_title_thread_unless_worker() {
+        assert!(!super::wait_here(None), "unset: title");
+        for v in ["", "title", "TITLE", " Title ", "1", "0", "here", "workers"] {
+            assert!(!super::wait_here(Some(v)), "{v:?}: title");
+        }
+        for v in ["worker", "WORKER", " Worker "] {
+            assert!(super::wait_here(Some(v)), "{v:?}: worker");
         }
     }
 

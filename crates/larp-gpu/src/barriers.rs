@@ -259,7 +259,10 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        // Queue-specific unordered access (20: direct, 26: compute) is the
+        // twin's as much as the generic layout. Adapted from tequila-smooth
+        // Wave 12E, after NEAT v0.2.0 0b50429, GPL-3.0-or-later.
+        LAYOUT_UNORDERED_ACCESS | 20 | 26 if depth_unordered => {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -1072,23 +1075,67 @@ fn pure_twin_wait(r: &TextureRecord) -> bool {
 /// Pure decision helper for a depth-twin texture barrier: returns
 /// `(emit_global, twin_copy)` where `twin_copy` is `Some(true)` for `twin_in`
 /// (`depth -> twin`), `Some(false)` for `twin_out` (`twin -> depth`), or `None`.
+///
+/// The queue-specific unordered access layouts (20: direct, 26: compute)
+/// count as `LAYOUT_UNORDERED_ACCESS`: entering one copies the depth into
+/// its twin, leaving one copies the twin back. Adapted from tequila-smooth
+/// Wave 12E, after NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer
+/// 0b50429), GPL-3.0-or-later.
 fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
+    let is_uav = unordered_layout;
     let emit_global = layout_touches_twin(from) || layout_touches_twin(to);
     let discarded = (flags & BARRIER_FLAG_DISCARD) != 0;
-    let copy = if to == LAYOUT_UNORDERED_ACCESS
-        && !discarded
-        && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-    {
+    let copy = if is_uav(to) && !discarded && !is_uav(from) && from != LAYOUT_UNDEFINED {
         Some(true)
-    } else if from == LAYOUT_UNORDERED_ACCESS
-        && !discarded
-        && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED)
-    {
+    } else if is_uav(from) && !discarded && !is_uav(to) && to != LAYOUT_UNDEFINED {
         Some(false)
     } else {
         None
     };
     (emit_global, copy)
+}
+
+/// Whether `layout` is an unordered access layout: the generic one or a
+/// queue's own (20: direct, 26: compute).
+pub(crate) fn unordered_layout(layout: u32) -> bool {
+    matches!(layout, LAYOUT_UNORDERED_ACCESS | 20 | 26)
+}
+
+/// Drops every global another covers ([`global_subsumes`]), in place:
+/// split halves and `NO_ACCESS` entries never cover anything. Adapted from
+/// larp-more-better v0.7.0 (`subsume_globals`) via tequila-smooth Wave 13F,
+/// GPL-3.0-or-later.
+fn subsume_globals(globals: &mut Vec<Global>) {
+    if globals.len() <= 1 {
+        return;
+    }
+    let mut out = 0;
+    for read in 0..globals.len() {
+        let g = globals[read];
+        if globals[..out].iter().any(|&prev| global_subsumes(prev, g)) {
+            continue;
+        }
+        let mut write = 0;
+        for at in 0..out {
+            let prev = globals[at];
+            if !global_subsumes(g, prev) {
+                globals[write] = prev;
+                write += 1;
+            }
+        }
+        globals[write] = g;
+        out = write + 1;
+    }
+    globals.truncate(out);
+}
+
+fn global_subsumes(a: Global, b: Global) -> bool {
+    !has_split(a)
+        && !a.access.contains(&ACCESS_NO_ACCESS)
+        && sync_covers(a.sync[0], b.sync[0])
+        && sync_covers(a.sync[1], b.sync[1])
+        && access_covers(a.access[0], b.access[0])
+        && access_covers(a.access[1], b.access[1])
 }
 
 /// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
@@ -1330,6 +1377,17 @@ impl Read {
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
+            // A lazy depth plane twin is made before shaders can write it:
+            // here, where the title takes the depth texture into unordered
+            // access, ahead of the copy into the twins, a scoped wait's
+            // snapshot and every dispatch behind (whenever its views are
+            // mirrored). Adapted from VODKA v0.8.0, GPL-3.0-or-later.
+            // TODO(post-merge): also require
+            // `crate::descriptor::host::has_registered_depth_plane_uav(r.resource)`
+            // (o5) so stencil-only unordered access makes no depth plane twin.
+            if unordered_layout(to) && twin.has_plane() && twin.plane_if_made().is_none() {
+                let _ = twin.plane_or_make();
+            }
             if emit_global && scoped_twins() && pure_twin_wait(r) {
                 self.twin_waits.push(twin.clone());
             } else if emit_global {
@@ -2598,6 +2656,20 @@ impl Batch {
         self.textures.is_empty() && self.globals == [FULL]
     }
 
+    /// Before recording: drops globals another global of the batch covers
+    /// on both sync and both access slots ([`subsume_globals`]; one
+    /// `Barrier` group, so order within it never mattered) and says whether
+    /// anything is left to record. The texture order and the T,G prefix
+    /// stay as merged. Adapted from larp-more-better v0.7.0
+    /// (`PendingBarriers::prepare_flush`) via tequila-smooth Wave 13F,
+    /// GPL-3.0-or-later.
+    pub(crate) fn prepare_flush(&mut self) -> bool {
+        if self.globals.len() > 1 && barrier_merge_enabled() {
+            subsume_globals(&mut self.globals);
+        }
+        !self.is_empty()
+    }
+
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList7) {
         if !self.is_empty() {
             record_ordered(&self.globals, &self.textures, self.prefix, |groups| {
@@ -2710,7 +2782,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             let depth = &read.copies[*at];
-            let exit = (!list.compute && twin.plane.is_some() && *sub == WHOLE && twin_fast())
+            let exit = (!list.compute && twin.plane_if_made().is_some() && *sub == WHOLE && twin_fast())
                 .then(|| plane_pass_exit_entry(&read.textures, depth.texture.as_raw()))
                 .flatten();
             if list.twin_out(depth, twin, *sub, exit.is_some())
@@ -2727,7 +2799,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.holds_twin(twin);
             }
             crate::host::order_scoped_uavs(&list.list, read.twin_waits.iter().flat_map(|twin| {
-                std::iter::once(&twin.colour.texture).chain(twin.plane.iter().map(|plane| &plane.texture))
+                std::iter::once(&twin.colour.texture).chain(twin.plane_if_made().map(|plane| &plane.texture))
             }));
         }
         // `LARP_DEEP_BARRIERS` / `LARP_COPY_BATCH_BARRIERS`: entries that
@@ -4416,9 +4488,56 @@ mod tests {
         );
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, 0), (true, None));
 
-        // UAV -> UAV keeps global barrier without redundant copy; queue-specific UAV emits global.
+        // UAV -> UAV keeps global barrier without redundant copy; queue-specific
+        // UAV layouts (20 = direct, 26 = compute) mirror generic UNORDERED_ACCESS.
         assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
-        assert_eq!(twin_barrier_actions(20, LAYOUT_SHADER_RESOURCE, 0), (true, None));
+        for uav in [20, 26] {
+            assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, uav, 0), (true, Some(true)));
+            assert_eq!(twin_barrier_actions(LAYOUT_DEPTH_STENCIL_WRITE, uav, BARRIER_FLAG_DISCARD), (true, None));
+            assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, uav, 0), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_SHADER_RESOURCE, 0), (true, Some(false)));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_DEPTH_STENCIL_WRITE, 0), (true, Some(false)));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_SHADER_RESOURCE, BARRIER_FLAG_DISCARD), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_UNDEFINED, 0), (true, None));
+            assert_eq!(twin_barrier_actions(uav, LAYOUT_UNORDERED_ACCESS, 0), (true, None));
+            assert_eq!(twin_barrier_actions(LAYOUT_UNORDERED_ACCESS, uav, 0), (true, None));
+        }
+        assert_eq!(twin_barrier_actions(20, 26, 0), (true, None));
+    }
+
+    #[test]
+    fn queue_specific_unordered_access_on_a_depth_texture_is_its_twins() {
+        for uav in [20, 26] {
+            assert_eq!(made_in(uav, true), made_in(LAYOUT_UNORDERED_ACCESS, true));
+            assert_eq!(side(uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true).0, LAYOUT_COMMON);
+            assert_eq!(side(uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, false).0, uav);
+        }
+    }
+
+    #[test]
+    fn prepare_flush_subsumes_covered_globals_and_keeps_textures() {
+        let narrow = Global {
+            sync: [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE],
+        };
+        let draw = Global { sync: [SYNC_DRAW, SYNC_DRAW], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
+        let split = Global {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        };
+        let mut globals = vec![narrow, split, draw, narrow];
+        subsume_globals(&mut globals);
+        assert_eq!(globals, vec![split, draw]);
+
+        let mut batch = Batch::default();
+        assert!(!batch.prepare_flush());
+        batch.globals = vec![narrow, draw];
+        batch.textures = vec![whole(0x4000, [LAYOUT_UNORDERED_ACCESS, LAYOUT_RENDER_TARGET])];
+        assert!(batch.prepare_flush());
+        assert_eq!(batch.textures.len(), 1);
+        if barrier_merge_enabled() {
+            assert_eq!(batch.globals, vec![draw]);
+        }
     }
 
     #[test]
