@@ -189,34 +189,19 @@ float3 eval_probe_sh(uint shBase, int probeIdx, SHBasis b)
     uint4 u0 = shBuf.Load4(raw_off(shBase, elemOff));
 
     float3 acc = float3(f16tof32(u0.x), f16tof32(u0.x >> 16u), f16tof32(u0.y)) * b.b0;
-    // Finish red and green through b2 before opening the next four words.
+    uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
     acc.x = mad(f16tof32(u0.y >> 16u), b.b1, acc.x);
     acc.y = mad(f16tof32(u0.w >> 16u), b.b1, acc.y);
-    acc.x = mad(f16tof32(u0.z), b.b2, acc.x);
-    acc.y = mad(f16tof32(u0.z >> 16u), b.b2, acc.y);
-    uint4 u1 = shBuf.Load4(raw_off(shBase, elemOff + 16u));
     acc.z = mad(f16tof32(u1.y >> 16u), b.b1, acc.z);
-    acc.z = mad(f16tof32(u0.w), b.b2, acc.z);
-    acc.x = mad(f16tof32(u1.x), b.b3, acc.x);
-    acc.y = mad(f16tof32(u1.x >> 16u), b.b3, acc.y);
-    acc.z = mad(f16tof32(u1.y), b.b3, acc.z);
-    acc.x = mad(f16tof32(u1.z), b.b4, acc.x);
-    acc.y = mad(f16tof32(u1.z >> 16u), b.b4, acc.y);
-    acc.z = mad(f16tof32(u1.w), b.b4, acc.z);
+    acc = mad(float3(f16tof32(u0.z),        f16tof32(u0.z >> 16u), f16tof32(u0.w)),        b.b2, acc);
+    acc = mad(float3(f16tof32(u1.x),        f16tof32(u1.x >> 16u), f16tof32(u1.y)),        b.b3, acc);
+    acc = mad(float3(f16tof32(u1.z),        f16tof32(u1.z >> 16u), f16tof32(u1.w)),        b.b4, acc);
     uint4 u2 = shBuf.Load4(raw_off(shBase, elemOff + 32u));
-    acc.x = mad(f16tof32(u2.x), b.b5, acc.x);
-    acc.y = mad(f16tof32(u2.x >> 16u), b.b5, acc.y);
-    acc.z = mad(f16tof32(u2.y), b.b5, acc.z);
-    acc.x = mad(f16tof32(u2.z), b.b6, acc.x);
-    acc.y = mad(f16tof32(u2.z >> 16u), b.b6, acc.y);
-    acc.z = mad(f16tof32(u2.w), b.b6, acc.z);
-    acc.x = mad(f16tof32(u1.w >> 16u), b.b7, acc.x);
-    acc.y = mad(f16tof32(u2.y >> 16u), b.b7, acc.y);
-    acc.z = mad(f16tof32(u2.w >> 16u), b.b7, acc.z);
+    acc = mad(float3(f16tof32(u2.x),        f16tof32(u2.x >> 16u), f16tof32(u2.y)),        b.b5, acc);
+    acc = mad(float3(f16tof32(u2.z),        f16tof32(u2.z >> 16u), f16tof32(u2.w)),        b.b6, acc);
+    acc = mad(float3(f16tof32(u1.w >> 16u), f16tof32(u2.y >> 16u), f16tof32(u2.w >> 16u)), b.b7, acc);
     uint2 u3 = shBuf.Load2(raw_off(shBase, elemOff + 48u));
-    acc.x = mad(f16tof32(u3.x), b.b8, acc.x);
-    acc.y = mad(f16tof32(u3.x >> 16u), b.b8, acc.y);
-    acc.z = mad(f16tof32(u3.y), b.b8, acc.z);
+    acc = mad(float3(f16tof32(u3.x),        f16tof32(u3.x >> 16u), f16tof32(u3.y)),        b.b8, acc);
     return max(0.0f, acc);
 }
 
@@ -432,9 +417,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             mad(cam.cam68.z + cam.cam68.z, (float)jitPix.x + 0.5f, -1.0f),
             mad(-(cam.cam68.w + cam.cam68.w), (float)jitPix.y + 0.5f, 1.0f));
         float3 jitRay   = reconstruct_ray(jitNdc, cam.cam8.zw, cam.cam24, cam.cam40);
-        float  jitDepth = useAltDepth
-            ? abs(altDepthTex.Load(int3(jitPix, 0)).x)
-            : depthTex.Load(int3(jitPix, 0)).x;
+        float jitDepth;
+        [branch]
+        if (useAltDepth)
+            jitDepth = abs(altDepthTex.Load(int3(jitPix, 0)).x);
+        else
+            jitDepth = depthTex.Load(int3(jitPix, 0)).x;
         float  jitZ     = cam.cam8.x / ((cam.cam8.y + 1.0f) - jitDepth);
         float3 jitPos   = jitRay * jitZ;
 
@@ -447,14 +435,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         const float2 gridSizeF  = float2((float)gridW, (float)gridH);
         const float  invSafeZ   = 1.0f / max(9.99999975e-06f, linearZ);
 
-        // [31:29] pass, [28:16] material, [15:4] layer cap minus one.
-        // Leave the byte bias in bits 3:2 for the innermost load.
-        uint state = (transBits << 16u) | ((uint)(min(maxLayers, 4096) - 1) << 4u) | probeBase;
+        // Keep the uniform byte bias out of the per-lane loop state.
+        // [27:15] material, [14:3] layer cap minus one, [2:0] pass.
+        uint state = (transBits << 15u) | ((uint)(min(maxLayers, 4096) - 1) << 3u);
 
         [loop]
-        for (;; state += 1u << 29u)
+        for (;; ++state)
         {
-            uint pass = state >> 29u;
+            uint pass = state & 7u;
             if (pass >= 4u && (risWeightSum != 0.0f || pass == 6u))
             {
                 break;
@@ -479,9 +467,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             uint probeIdx = bounded.y * asuint(maxGridX) + (bounded.y + bounded.x);
             // Count additional layers. Clearing the counter consumes the record stop bit.
             [loop]
-            for (uint remaining = (state >> 4u) & 4095u; ; --remaining, probeIdx += gridStride)
+            for (uint remaining = (state >> 3u) & 4095u; ; --remaining, probeIdx += gridStride)
             {
-                uint3 pRaw = probeBuf.Load3(raw_off(state & 12u, probeIdx * 12u));
+                uint3 pRaw = probeBuf.Load3(raw_off(probeBase, probeIdx * 12u));
                 float pZ = asfloat(pRaw.y);
                 if (pZ < 0.0f)
                 {
@@ -545,7 +533,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 }
             }
         }
-        transBits = (state >> 16u) & 8191u;
+        transBits = state >> 15u;
     }
 
     const bool noProbeFound  = (risWeightSum == 0.0f);
@@ -557,11 +545,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const bool isFoliage = (transBits & 16u) != 0u;
 
     // 6. 5-tap bent-normal cross filter and cone-clamped L2 SH basis.
-    float3 bnR = mad(bentNormTex.Load(int3(pixX + 1u, pixY,      0)).xyz, 2.0f, -1.0f);
-    float3 bnL = mad(bentNormTex.Load(int3(pixX - 1u, pixY,      0)).xyz, 2.0f, -1.0f);
-    float3 bnD = mad(bentNormTex.Load(int3(pixX,      pixY + 1u, 0)).xyz, 2.0f, -1.0f);
-    float3 bnU = mad(bentNormTex.Load(int3(pixX,      pixY - 1u, 0)).xyz, 2.0f, -1.0f);
-    float3 bnC = mad(bentNormTex.Load(int3(pixX,      pixY,      0)).xyz, 2.0f, -1.0f);
+    float3 bnR = mad(bentNormTex.Load(int3(pix, 0), int2( 1,  0)).xyz, 2.0f, -1.0f);
+    float3 bnL = mad(bentNormTex.Load(int3(pix, 0), int2(-1,  0)).xyz, 2.0f, -1.0f);
+    float3 bnD = mad(bentNormTex.Load(int3(pix, 0), int2( 0,  1)).xyz, 2.0f, -1.0f);
+    float3 bnU = mad(bentNormTex.Load(int3(pix, 0), int2( 0, -1)).xyz, 2.0f, -1.0f);
+    float3 bnC = mad(bentNormTex.Load(int3(pix, 0)).xyz, 2.0f, -1.0f);
 
     float wR = select(dot(bnR, N) > 0.0f, 0.800000012f, 0.0f);
     float wL = select(dot(bnL, N) > 0.0f, 0.800000012f, 0.0f);
@@ -574,10 +562,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 bentVec = safe_normalize(bnAvg, 0.0f) * bnLenAvg;
     float  bentLen = length(bentVec);
 
-    // Read the viewport again after the grid walk. Its height feeds AO
-    // and the same row rebuilds the ray after SH.
     const uint viewBias = ud[1].w;
-    const float4 tailViewport = asfloat(camBuf.Load4(srv_bias(0u, viewBias) + 68u));
     float3 shDir   = N;
     float  aoFinal = bentLen;
     float  coneCos = -1.0f;
@@ -585,7 +570,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         float2 cbMain224 = asfloat(cbMain_d[14].xy);
         float camScale = asfloat(cbCam_d[5].y); // +80 .y
-        float distT    = saturate(0.0500000007f * camScale * tailViewport.y * invLinearZ);
+        float distT    = saturate(0.0500000007f * camScale * cam68.y * invLinearZ);
         float pExp     = lerp(cbMain224.x, isFoliage ? cbMain224.y : asfloat(cbMain_d[31].w), distT);
         aoFinal        = pow01(bentLen, pExp);
 
@@ -750,8 +735,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // A 16-bit tile origin plus at most 15 fits exactly even doubled. Form
     // (2*p)*0.5 + 0.5 before multiplying by the viewport reciprocal, so the
     // pixel center is exact and the scale multiply retains its original order.
-    const uint tailCamBias = srv_bias(0u, viewBias);
-    const CamBasis tail = load_cam(tailCamBias, tailViewport);
+    const CamBasis tail = load_cam(camBias, cam68);
     float2 tailUV = saturate(mad(float2(pix * 2u), 0.5f, 0.5f) * asfloat(cbMain_d[1].zw));
     uint2 tailPix = uint2(tail.cam68.xy * tailUV);
     float2 tailNdc = float2(
