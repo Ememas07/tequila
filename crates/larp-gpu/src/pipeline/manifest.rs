@@ -522,9 +522,29 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VRS_ALLOW",
     "LARP_TREE_TESSELLATION_ALLOW",
     "LARP_VOLUMETRICS_UNCLAMPED_ALLOW",
+    // Wave A H5: opt-in CPU-side title, loader and tupdate patches. None of
+    // them changes a pipeline description (`LARP_SHADER_REPLACE_SKIP` does,
+    // through `shader_replace::identity`, and stays out of this list).
+    "LARP_RECOMP",
+    "LARP_TLS_ELIDE",
+    "LARP_TLS_KEEP_INDEX",
+    "LARP_TLS_LEGACY_47118ED",
+    "LARP_PSO_CACHE",
+    "LARP_PSO_CACHE_VERIFY",
+    "LARP_CAS_TO_LOCK_ADD",
+    "LARP_RAGE_REFCOUNT_PATCH",
+    "LARP_RT_COLLECTOR_PREFETCH",
+    "LARP_FAST_SCAN_4D9D9F0",
+    "LARP_FAST_SCAN_4DA9EC0",
+    "LARP_DIV4_PATCH",
+    "LARP_FAST_TANF",
+    "LARP_ANIM_LPT_PRIO",
+    "LARP_STREAM_BIT_TEST_OR",
+    "LARP_RECORD_POOL",
 ];
 /// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
+/// (`LARP_RECOMP_*`: the per-subsystem `larp-recomp` overrides of `LARP_RECOMP`.)
+const RUNTIME_ONLY_PREFIXES: [&str; 4] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP", "LARP_RECOMP_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1333,6 +1353,12 @@ mod tests {
             "LARP_FRAME_CATCH_UP", "LARP_GEOMETRY_CHUNK_MB", "LARP_MODS_DISABLE_JOB_HOOKS",
             "LARP_PATCH_INSERTQ", "LARP_TEXTURE_BIAS", "LARP_ANISO_16",
             "LARP_HDR_BRIGHTNESS", "LARP_MODS_KEEP_JOB_HOOKS", "LARP_HELD_RUN_MERGE",
+            "LARP_RECOMP", "LARP_RECOMP_TABLES", "LARP_RECOMP_TUPDATE_OPT", "LARP_RECOMP_LOOKUP",
+            "LARP_TLS_ELIDE", "LARP_TLS_KEEP_INDEX", "LARP_TLS_LEGACY_47118ED",
+            "LARP_PSO_CACHE", "LARP_PSO_CACHE_VERIFY", "LARP_CAS_TO_LOCK_ADD", "LARP_RAGE_REFCOUNT_PATCH",
+            "LARP_RT_COLLECTOR_PREFETCH", "LARP_FAST_SCAN_4D9D9F0", "LARP_FAST_SCAN_4DA9EC0",
+            "LARP_DIV4_PATCH", "LARP_FAST_TANF", "LARP_ANIM_LPT_PRIO", "LARP_STREAM_BIT_TEST_OR",
+            "LARP_RECORD_POOL",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
@@ -1349,6 +1375,7 @@ mod tests {
             "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
             "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
+            "LARP_SHADER_REPLACE_SKIP",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
@@ -1388,6 +1415,8 @@ mod tests {
             "LARP_FRAME_CATCH_UP", "LARP_GEOMETRY_CHUNK_MB", "LARP_MODS_DISABLE_JOB_HOOKS",
             "LARP_PATCH_INSERTQ", "LARP_CORES", "LARP_TEXTURE_BIAS", "LARP_ANISO_16",
             "LARP_HDR_BRIGHTNESS", "LARP_MODS_KEEP_JOB_HOOKS", "LARP_HELD_RUN_MERGE",
+            "LARP_RECOMP", "LARP_TLS_ELIDE", "LARP_TLS_KEEP_INDEX", "LARP_TLS_LEGACY_47118ED",
+            "LARP_PSO_CACHE", "LARP_RECORD_POOL", "LARP_STREAM_BIT_TEST_OR",
         ] {
             assert!(RUNTIME_ONLY.contains(&knob), "{knob} must be runtime-only");
         }
