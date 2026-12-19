@@ -2720,8 +2720,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     K = setup(lx, ly, gid, uv, g160, g100, m14);
     // Keep the original order and run one shared march body for both copies.
     [loop] while (copies != 0u) {
-        uint copy = copies & (0u - copies);
+        // Only mask 3 needs a second pass, always for copy 2.
+        uint copy = copies == 3u ? 1u : copies;
         run_copy(path == copy, lx, ly);
-        copies &= copies - 1u;
+        copies = copies == 3u ? 2u : 0u;
     }
 }

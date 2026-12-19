@@ -127,8 +127,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 
     // Visit occupied copies in order, with all 64 lanes at every barrier.
     [loop] while (copies != 0u) {
-        uint copy = copies & (0u - copies);
+        // Only mask 3 needs a second pass, always for copy 2.
+        uint copy = copies == 3u ? 1u : copies;
         run_copy(own == copy, lx, ly);
-        copies &= copies - 1u;
+        copies = copies == 3u ? 2u : 0u;
     }
 }

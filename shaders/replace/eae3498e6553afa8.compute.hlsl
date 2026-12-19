@@ -138,10 +138,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
         if ((val & 1u) != 0u)
         {
-            const uint flag8 = (flags >> 8u) & 1u;
+            const uint flag8 = (flags >> 4u) & 16u;
             const bool b10   = ((val >> 10u) & 1u) != 0u;
             const bool b11   = ((val >> 11u) & 1u) != 0u;
-            const bool condX = (((val & 16u) | flag8) != 0u) && ((val & 512u) == 0u);
+            const bool condX = ((val | flag8) & 528u) == 16u;
 
             // Select one-hot bins directly, then shift into the upper bank.
             const uint bit1Clear = b10 ? 64u : (condX ? 8u : 2u);

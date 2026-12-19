@@ -60,17 +60,17 @@ static const uint NULL_SLOT = 999999u;        // the heap's null slot
 static const uint TITLE_SLOTS_END = 606782u;  // the null slot that ends the title's slots
 static const uint HEAP_VIEW_SLOT = 606783u;   // the raw view of the title's graphics heap
 static const uint MAX_BYTE = 2147483584u;     // the translation's bound on a raw byte offset
-static const uint MAX_ELEMENT = 134217727u;   // the translation's bound on a typed element index
 
 // The view slot of the descriptor at byte `b` of a table (`table` its user-data dword).
-uint table_entry(uint table, uint b) { return table_lists.Load(min(((table + b) >> 5u) << 2u, MAX_BYTE)); }
+uint table_entry(uint table, uint b) { return table_lists.Load(((table + b) >> 5u) << 2u); }
 uint table_slot(uint table, uint b) { return min(table_entry(table, b), NULL_SLOT); }
 // The view slot of the descriptor the console loads from the resource heap at byte `b` (s[6:7] + b).
-uint heap_slot(uint b) { return min(min(b >> 5u, TITLE_SLOTS_END), NULL_SLOT); }
+uint heap_slot(uint b) { return min(b >> 5u, TITLE_SLOTS_END); }
 
 // A view's slot and its shift, read once per view (not once per access, nor per pass of the decal loop).
+// All callers use table_slot or heap_slot, both below the shift limit of 2097151.
 struct View { uint slot; uint shift; };
-View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(min(slot, 2097151u) * 4u); return v; }
+View view_of(uint slot) { View v; v.slot = slot; v.shift = view_shifts.Load(slot * 4u); return v; }
 uint shifted(View v, uint off) { uint b = off + v.shift; return b < v.shift ? off : b; }
 uint at(View v, uint off) { return min(shifted(v, off), MAX_BYTE); }
 
@@ -113,8 +113,8 @@ uint3 triangle_indices(uint w0, uint tri)
         // 0x250-0x320: a typed index buffer, three entries a triangle.
         Buffer<float4> ib = typed_nu(s);
         uint i = 3u * tri; // v_mul_u32_u24; tri < 2^19
-        return uint3(asuint(ib.Load(min(i, MAX_ELEMENT)).x), asuint(ib.Load(min(i + 1u, MAX_ELEMENT)).x),
-                     asuint(ib.Load(min(i + 2u, MAX_ELEMENT)).x));
+        return uint3(asuint(ib.Load(i).x), asuint(ib.Load(i + 1u).x),
+                     asuint(ib.Load(i + 2u).x));
     }
     // 0x328-0x600: a packed buffer: a header, a dword per triangle (its group and three 7-bit
     // offsets), per group a base, and 16-bit indices.
@@ -202,7 +202,7 @@ bool pixel_hit(Bindings g, uint px, uint py, uint tile_texture)
     // (low 16), z and w two barycentrics (24 bits each).
     uint4 vis = asuint(tex(tile_texture).Load(int3(px, py, 0)));
     bool has_obj = (vis.y & 0xffffu) != 0u;
-    if (vis.y == 0u || !has_obj) return false;
+    if (!has_obj) return false;
 
     // 0x110-0x1b8. Instance, object and key are 16-bit. Even the largest
     // record offset plus a 0..12 byte view shift is below MAX_BYTE.
