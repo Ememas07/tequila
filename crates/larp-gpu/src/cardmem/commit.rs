@@ -137,6 +137,8 @@ pub(crate) fn retry_once_with<T, E>(
         return Err(err);
     }
     COMMIT_REFUSED.fetch_add(1, Ordering::Relaxed);
+    // The background trimmer looks at fresh figures at once.
+    super::trim::wake();
     if !enabled || GIVING.with(Cell::get) {
         return Err(err);
     }
