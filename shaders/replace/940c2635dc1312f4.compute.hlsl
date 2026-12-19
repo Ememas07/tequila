@@ -907,12 +907,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float mip1    = mip0 + 1.0f;
             float mipFrac = frac(mipF);
 
+            // Clamped coordinates are in [0.5, 7.5]. Moving the exact power-of-two
+            // scale to the reciprocal preserves the product at both mip levels.
             float res0 = (float)(8u >> (uint)mip0);
-            float2 uv0 = mad(8.0f * clamp(octUV * res0, 0.5f, res0 - 0.5f), 1.0f / res0, tileXY) * invAtlasSize;
+            float2 uv0 = mad(clamp(octUV * res0, 0.5f, res0 - 0.5f), 8.0f / res0, tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
             float res1 = res0 * 0.5f;
-            float2 uv1 = mad(8.0f * clamp(octUV * res1, 0.5f, res1 - 0.5f), 1.0f / res1, tileXY) * invAtlasSize;
+            float2 uv1 = mad(clamp(octUV * res1, 0.5f, res1 - 0.5f), 8.0f / res1, tileXY) * invAtlasSize;
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
