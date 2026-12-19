@@ -1,7 +1,7 @@
 // df11dcd012cd7382, CS_TAA2_Resolve. One 8x8 tile per two Wave32s.
 // Keep the 3x3 reductions in console order (x outer, y inner), but store
-// rows across lanes. Stream depth and colour separately and defer the
-// lightness reads until both wave votes pass. Only the halo needs a barrier.
+// rows across lanes. Publish both flicker votes alongside the halo so
+// the two Wave32s need only one group barrier.
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 cbuffer Resolve : register(b128, space1) { float4 params[12]; };
@@ -57,6 +57,9 @@ static float4 blendParams;
 static float4 filterParams;
 static float4 outputSize;
 static float4 motionParams;
+static float4 cameraOffset;
+static float4 toneParams;
+static float4 maskParams;
 static uint biases;
 
 uint srv_bias(uint i)
@@ -157,27 +160,41 @@ float chroma_g(float3 c)
     return mad(-0.25f, c.b, mad(c.g, 0.5f, -0.25f * c.r));
 }
 
-void preload(uint tid, int2 origin, float gain, float tone, bool useLight)
+float preload(uint tid, uint2 lane, int2 origin, float gain, float tone, bool useLight)
 {
-    // Exactly one iteration for threads 36..63, two for 0..35. The
-    // console's clear at LDS byte 2400 has no reader and is omitted.
+    // Load each lane's centre first so its depth is available for the
+    // group vote before the halo barrier. Only threads 0..35 loop back.
+    float centre = 0;
+    uint2 xy = lane + 1;
+    bool halo = false;
     [loop]
-    for (uint i = tid; i < 100; i += 64)
+    do
     {
-        int3 p = int3(origin - 1 + int2(i % 10, i / 10), 0);
+        int3 p = int3(origin - 1 + int2(xy), 0);
+        uint slot = xy.x + 10 * xy.y;
+        float depth = depthTex.Load(p).x;
         precise float4 c = max(0.0f, gain * colourTex.Load(p));
         float y = mad(0.25f, c.b + c.r, 0.5f * c.g);
         float3 yc = float3(y, 0.5f * (c.r - c.b), chroma_g(c.rgb));
-        tileDepth[i] = depthTex.Load(p).x;
+        tileDepth[slot] = depth;
         float3 mapped = scale_colour(yc, 1.0f / mad(y, tone, 1.0f));
-        tileY[i] = mapped.x;
-        tileCo[i] = mapped.y;
-        tileCg[i] = mapped.z;
-        tileAlpha[i] = c.a;
+        tileY[slot] = mapped.x;
+        tileCo[slot] = mapped.y;
+        tileCg[slot] = mapped.z;
+        tileAlpha[slot] = c.a;
         [branch]
         if (useLight)
-            tileLight[i] = compute_lch_luma(c.rgb, tone);
-    }
+            tileLight[slot] = compute_lch_luma(c.rgb, tone);
+
+        if (halo) break;
+        centre = depth;
+        halo = true;
+        // Threads 0..15 cover the top and bottom. The next 20 cover
+        // both side columns including the corners.
+        xy = select(tid < 16, uint2(lane.x + 1, lane.y * 9),
+                    uint2((tid & 1) * 9, (tid - 16) >> 1));
+    } while (tid < 36);
+    return centre;
 }
 
 uint neighbour(uint i)
@@ -185,13 +202,13 @@ uint neighbour(uint i)
     return i / 3 + (i % 3) * 10;
 }
 
-int2 dilate(uint start, int2 src, out float best, out float centre)
+int2 dilate(uint start, int2 src, out float best)
 {
     // Strict greater keeps the first sample on ties. If no depth beats
     // -FLT_MAX the console leaves both motion coordinates at zero.
     best = -LIMIT;
-    uint winner = 9;
-    centre = 0;
+    // Two bits per axis, with column 3 reserved for no winner.
+    uint winner = 12;
     [loop]
     for (uint x = 0; x < 3; ++x)
     {
@@ -199,14 +216,13 @@ int2 dilate(uint start, int2 src, out float best, out float centre)
         for (uint y = 0; y < 3; ++y)
         {
             float d = tileDepth[start + x + 10 * y];
-            if (y == 1) centre = select(x == 1, d, centre);
-            winner = select(d > best, 3 * x + y, winner);
+            winner = select(d > best, 4 * x + y, winner);
             best = max(d, best);
         }
     }
-    int2 p = src + int2(winner / 3, winner % 3) - 1;
+    int2 p = src + int2(winner >> 2, winner & 3) - 1;
     int2 end = int2(sourceSize.xy - 1.0f);
-    return select(winner == 9, int2(0, 0), clamp(p, min(0, end), max(0, end)));
+    return select(winner == 12, int2(0, 0), clamp(p, min(0, end), max(0, end)));
 }
 
 float2 motion(int2 p)
@@ -307,7 +323,7 @@ float reprojection(float2 pixel, float2 uv, float2 prev, float depth,
     float3 ray = mad(float3(a.z, b.y, c.x), ndc.x,
                      mad(float3(a.w, b.z, c.y), ndc.y, float3(b.x, b.w, c.z)));
     float2 old = project(ray * linearDepth, 26);
-    float2 here = project(mad(ray, linearDepth, params[3].xyz), 22);
+    float2 here = project(mad(ray, linearDepth, cameraOffset.xyz), 22);
     delta = sourceSize.xy * mad(float2(-0.5f, 0.5f), here, mad(outputSize.zw, pixel, -0.5f));
     return velocity(sourceSize.xy * (prev - mad(old, float2(0.5f, -0.5f), 0.5f)));
 }
@@ -319,13 +335,13 @@ float clip_width(float2 uv, int2 src, float3 reactive, float speed, float reproj
     float divisor = (flags & 23u) == 16u ? 0.1f : 5.0f;
     float amount = max(saturate(reproj * (1.0f / divisor)), saturate(0.05f * velocity(delta)));
     bool active = reactive.z > 0.0f;
-    float start = active ? 1.0f : ((asuint(params[5].w) & 4u) ? 2.5f : 2.0f);
+    float start = select(active, 1.0f, (asuint(maskParams.w) & 4u) ? 2.5f : 2.0f);
     float width = mad(amount, (active ? 0.5f : 1.0f) - start, start);
 
     float4 g = edgeTex.GatherRed(s0, uv);
     edge = saturate(10.0f * max(max(max(g.x, g.y), g.z), g.w));
     width = mad(edge, 0.5f - width, width);
-    width = mad(min(params[11].x, width) - width, reactive.y, width);
+    width = mad(min(toneParams.x, width) - width, reactive.y, width);
     width = mad(0.25f - width, saturate(magnitude(delta) * float(active)), width);
     float fade = saturate(mad(asfloat(0xbd888889u), linearDepth, 1.0f));
     precise float result = mad(saturate(0.01f * speed) * (0.25f - width), fade, width);
@@ -359,25 +375,26 @@ float flicker_edge(uint start, bool active, out float edge)
         float r = legacy(abs(samples[k] - samples[4]), inv);
         mask |= select(r > 0.75f, 0u, 1u << k);
     }
-    edge = float(!active && mask != 16 && (mask & 54) != 54 && (mask & 27) != 27 &&
-                 (mask & 216) != 216 && (mask & 432) != 432 && (mask & 495) != 495);
+    // In the 3x3 bit grid only bits 0, 1, 3 and 4 can start a 2x2
+    // square. A full ring also fills every square since bit 4 is set.
+    uint pairs = mask & (mask >> 1);
+    uint squares = pairs & (pairs >> 3) & 0x1bu;
+    edge = float(!active && mask != 16 && squares == 0);
     float mean = NINTH * sum;
     precise float sigma = sqrt(abs(mad(NINTH, square, -(mean * mean))));
-    return saturate(saturate(3.0f * sigma) * edge);
+    return saturate(3.0f * sigma) * edge;
 }
 
-float2 flicker(uint start, float2 centreUV, float centreDepth, float centreSpeed,
-               float3 reactive, float edge, float confidence, float alpha)
+float3 flicker_samples(uint start, float2 centreUV, float centreDepth, float centreSpeed,
+                       float3 reactive, float edge)
 {
     float previous = flickerHistory.SampleLevel(s0, centreUV, 0).x;
     float pattern;
     float current = flicker_edge(start, reactive.z > 0.0f, pattern);
-    float acc = mad(clamp(confidence, 0.0f, 0.95f), previous - current, current);
-    bool movingSky = centreDepth == 0.0f && any(abs(params[3]) > 0.0f);
+    bool movingSky = (centreDepth == 0.0f) & any(abs(cameraOffset) > 0.0f);
     float reject = max(max(centreSpeed, float(movingSky)), float(reactive.x > 0.0f));
     reject = max(max(max(0.1f * pattern, saturate(10.0f * reactive.y)), float(edge > 0.0f)), reject);
-    precise float next = (1.0f - reject) * (asfloat(0x3eaaaaabu) + alpha);
-    return float2(saturate(next) * acc, next);
+    return float3(previous, current, 1.0f - reject);
 }
 
 float history_confidence(float4 h, float tone, float toneSample, float3 filtered,
@@ -399,7 +416,7 @@ float3 blend_history(float3 yc, float inv, float3 mean, float3 sigma, float3 fil
                      float2 prev, float depth, float speed, float reproj, float width,
                      float conf, float flickerValue)
 {
-    if (all(prev >= 0.0f) && all(prev <= 1.0f))
+    if (all(prev >= 0.0f) & all(prev <= 1.0f))
     {
         float3 extent = mad(blendParams.z * sigma, width, 1.0e-8f);
         float3 delta = mad(yc, inv, -mean);
@@ -427,9 +444,11 @@ float3 blend_history(float3 yc, float inv, float3 mean, float3 sigma, float3 fil
 
 float4 unpack_mask(uint bits, uint format)
 {
+    // Both masked ranges are nonnegative and the maximum products
+    // (15 and 255 times their respective reciprocals) round to 1.0f.
     if (asint(format) < 0)
-        return saturate(float4((bits.xxxx >> uint4(0, 4, 8, 12)) & 15u) * asfloat(0x3d888889u));
-    return saturate(float(bits & 255u) * asfloat(0x3b808081u)).xxxx;
+        return float4((bits.xxxx >> uint4(0, 4, 8, 12)) & 15u) * asfloat(0x3d888889u);
+    return (float(bits & 255u) * asfloat(0x3b808081u)).xxxx;
 }
 
 float4 filter_mask(Texture2D<float4> tex, float2 uv, float4 value, float factor)
@@ -460,24 +479,19 @@ float pack_rgb9e5(float3 rgb)
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 {
-    // Reconstruct the console lane before the wave-wide flicker tests.
+    // The console wave covers both Wave32s in this tile.
     uint index = (WaveReadLaneFirst(tid) & 32u) | WaveGetLaneIndex();
+    uint wave = index >> 5;
     uint2 lane = uint2(index & 7, index >> 3);
     int2 origin = int2(group.xy << 3);
     int2 pixel = origin + int2(lane);
     motionParams = params[10];
+    toneParams = params[11];
     biases = ud[1].z;
     bool useLight = asuint(motionParams.y) != 0;
     float toneSample = toneTex.Load(int3(0, 0, 0)).x;
-    float tone = mad(params[11].y, toneSample, params[11].z);
+    float tone = mad(toneParams.y, toneSample, toneParams.z);
     float2 gains = asfloat(exposure.Load2(srv_bias(0)));
-    preload(index, origin, gains.x, tone, useLight);
-    GroupMemoryBarrierWithGroupSync();
-
-    uint start = lane.x + lane.y * 10;
-    filterParams = params[6];
-    float3 mean, sigma;
-    float4 filtered = neighbourhood(start, mean, sigma);
 
     outputSize = params[2];
     sourceSize = params[0];
@@ -485,11 +499,23 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     precise float2 uv = outputSize.zw * pos;
     precise float2 coord = sourceSize.xy * uv;
     int2 src = int2(floor(coord));
-    float best, centre;
-    int2 dilated = dilate(start, src, best, centre);
-    float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
-    float2 nearMotion = motion(dilated);
     float2 centreMotion = motion(src);
+    float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
+    float centre = preload(index, lane, origin, gains.x, tone, useLight);
+    float centreSpeed = saturate(velocity(centreMotion));
+
+    // Slow and non-sky can come from different lanes or different waves.
+    // Each wave keeps its own vote and reads only its peer's after sync.
+    uint vote = (WaveActiveAnyTrue(!(centreSpeed >= 1.0f)) ? 1u : 0u)
+              | (WaveActiveAnyTrue(centre != 0.0f) ? 2u : 0u);
+    if (WaveIsFirstLane()) waveVotes[wave] = vote;
+    GroupMemoryBarrierWithGroupSync();
+    uint votes = vote | waveVotes[wave ^ 1u];
+
+    uint start = lane.x + lane.y * 10;
+    float best;
+    int2 dilated = dilate(start, src, best);
+    float2 nearMotion = motion(dilated);
     bool useCentre = magnitude(sourceSize.zw * nearMotion) > abs(motionParams.x) || reactive.z > 0.0f;
     float2 mv = useCentre ? centreMotion : nearMotion;
     float depth = useCentre ? centre : best;
@@ -498,36 +524,39 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float trust = confidenceTex.SampleLevel(s0, chosen, 0).x;
     float speed = velocity(mv);
 
+    cameraOffset = params[3];
     float linearDepth, edge;
     float2 delta;
     float reproj = reprojection(pos, uv, prev, depth, linearDepth, delta);
+    maskParams = params[5];
     float width = clip_width(uv, int2(coord), reactive, speed, reproj, delta, linearDepth, edge);
 
-    float4 h = history(prev);
-    float centreSpeed = saturate(velocity(centreMotion));
+    bool useFlicker = useLight && votes == 3u;
+    // Finish the lightness reads before building the colour moments.
+    // Keep only previous, current and the retention factor until blending.
+    float3 samples = 0;
+    [branch]
+    if (useFlicker)
+    {
+        float2 centreUV = mad(sourceSize.zw, centreMotion, uv);
+        samples = flicker_samples(start, centreUV, centre, centreSpeed, reactive, edge);
+    }
 
-    // Both votes cover the console wave, which is the whole 64-lane group. The slow and
-    // non-sky lanes can differ. Host waves are 32 lanes, so each half votes into its own
-    // word and the group ORs the two: both halves then take the same flicker branch, and
-    // neither half's history flickers against the other (as group_any in
-    // water_transmission.hlsli does for its waves).
-    uint vote = (WaveActiveAnyTrue(!(centreSpeed >= 1.0f)) ? 1u : 0u)
-              | (WaveActiveAnyTrue(centre != 0.0f) ? 2u : 0u);
-    if (WaveIsFirstLane()) waveVotes[index >> 5] = vote;
-    GroupMemoryBarrierWithGroupSync();
-    uint votes = waveVotes[0] | waveVotes[1];
-    bool slow = (votes & 1u) != 0u;
-    bool nonSky = (votes & 2u) != 0u;
+    filterParams = params[6];
+    float3 mean, sigma;
+    float4 filtered = neighbourhood(start, mean, sigma);
+
+    float4 h = history(prev);
     blendParams = params[9];
     float3 historyYC;
     float inv;
     float conf = history_confidence(h, tone, toneSample, filtered.xyz, reactive, trust, historyYC, inv);
     float2 flick = 0;
-    [branch]
-    if (useLight && slow && nonSky)
+    if (useFlicker)
     {
-        float2 centreUV = mad(sourceSize.zw, centreMotion, uv);
-        flick = flicker(start, centreUV, centre, centreSpeed, reactive, edge, conf, h.a);
+        float acc = mad(clamp(conf, 0.0f, 0.95f), samples.x - samples.y, samples.y);
+        precise float next = samples.z * (asfloat(0x3eaaaaabu) + h.a);
+        flick = float2(saturate(next) * acc, next);
     }
     precise float3 yc = blend_history(historyYC, inv, mean, sigma, filtered.xyz, prev,
                                       depth, speed, reproj, width, conf, flick.x);
@@ -541,12 +570,14 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     {
         uint flags = maskFlags.Load(int3(int2(coord), 0)).y;
         int3 p = int3(int2(sourceSize.xy * ((flags & 128u) ? uv : prev)), 0);
-        mask4 = unpack_mask(packedMask4.Load(p).x, asuint(params[4].w));
-        float4 aux = unpack_mask(packedMask2.Load(p).x, asuint(params[5].x));
+        uint bits4 = packedMask4.Load(p).x;
+        uint bits2 = packedMask2.Load(p).x;
+        mask4 = unpack_mask(bits4, asuint(params[4].w));
+        float4 aux = unpack_mask(bits2, asuint(maskParams.x));
         if (asuint(filterParams.x) == 0)
         {
-            mask4 = filter_mask(currentMask4, uv, mask4, params[5].y);
-            aux = filter_mask(currentMask2, uv, aux, params[5].z);
+            mask4 = filter_mask(currentMask4, uv, mask4, maskParams.y);
+            aux = filter_mask(currentMask2, uv, aux, maskParams.z);
         }
         mask2 = aux.xy;
     }
