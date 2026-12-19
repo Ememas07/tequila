@@ -231,7 +231,10 @@ fn mfg_menu_marked_seen(text: &str) -> Option<String> {
 fn overlay_theme_env(theme: &config::Theme) -> String {
     let mut parts = Vec::with_capacity(16 + theme.colors.len());
     if theme.preset == "sunset" {
-        parts.push("ember".to_owned());
+        // Name the preset itself: the overlay only paints its Sunset/Vice
+        // surfaces when the palette is SUNSET. The explicit colours below keep
+        // runtimes that predate the preset on the same palette.
+        parts.push("sunset".to_owned());
         for (key, value) in [
             ("bg", "#07142b"),
             ("bg-elevated", "#0b1d3d"),
@@ -1165,6 +1168,13 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sunset_theme_reaches_the_overlay_as_the_sunset_preset() {
+        let env = overlay_theme_env(&config::Theme::default());
+        assert!(env.starts_with("sunset;"), "{env}");
+        assert!(env.contains("bg=#07142b") && env.contains("accent=#ff74be"), "{env}");
+    }
 
     #[test]
     fn removal_reasons_survive_wrapper_exits_and_stale_crash_text() {

@@ -1946,6 +1946,18 @@ mod theme_tests {
     }
 
     #[test]
+    fn launcher_sunset_string_selects_the_vice_glass() {
+        // Exactly what the launcher sets in LARP_OVERLAY_THEME for its default theme.
+        let spec = "sunset;bg=#07142b;bg-elevated=#0b1d3d;surface=#112954;surface-hover=#17376e;\
+                    border=#1e3e78;border-strong=#3968b8;fg=#f3f7ff;fg-muted=#a9c2e8;fg-subtle=#6d8cc0;\
+                    accent=#ff74be;accent-fg=#07142b;ok=#5eead4;warn=#fbbf24;danger=#fb7185";
+        let palette = OverlayPalette::parse(spec);
+        assert!(palette.is_sunset());
+        let glass = theme::GlassTheme::from_palette(palette);
+        assert!(glass.shell_vice.is_some() && glass.graph_stops.is_some());
+    }
+
+    #[test]
     fn overlay_palette_parses_presets_and_token_overrides() {
         assert_eq!(OverlayPalette::parse("ember"), OverlayPalette::EMBER);
         assert_eq!(OverlayPalette::parse("paper"), OverlayPalette::PAPER);
