@@ -1848,3 +1848,27 @@ select:disabled {
   font-size: 0.86em;
   letter-spacing: 0.06em;
 }
+
+/* The wide display face needs room: header titles wrap instead of running
+   under the status pill and buttons beside them. */
+.runtimes-summary {
+  flex: 1 0 auto;
+}
+
+.runtimes-summary-top {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.readiness-pill {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.runtimes-summary-top .card-title,
+.runtime-title,
+.section-title,
+.page-title {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
