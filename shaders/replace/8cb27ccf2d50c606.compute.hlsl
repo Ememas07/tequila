@@ -200,6 +200,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float W = float(dims.x);
     float H = float(dims.y);
     float invCut = 1.0f / (1.0f - cut);
+    float fade = isinf(invCut) ? asfloat(asuint(invCut) & 0x7fffffffu) : invCut;
     float dirX = mad(fy, dz, mad(rdy, bxy, t292));
     float dirY = mad(fx, dz, mad(rdy, t188, t296));
     float dirZ = mad(fz, dz, mad(fx, rdy, t283));
@@ -314,7 +315,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float gx = lm2(hx2, hr);
                     float gy = lm2(hy2, hr);
                     float gz = lm2(hz2, hr);
-                    float fade = isinf(invCut) ? asfloat(asuint(invCut) & 0x7fffffffu) : invCut;
                     float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
                     float vis = saturate(lm2(fade, cosg - cut));
                     float w718 = vis == 0.0f ? 0.0f : t502 * vis;
@@ -330,7 +330,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 }
             }
             cell += more ? 0u : 1u;
-            if (cell == 4u)
+            if (cell == 4u || count <= 0)
                 break;
             k = more ? k + 1u : 0u;
         }
@@ -413,6 +413,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float B = oB, G = oG, R = oR, R2 = oR * oR, B2 = oB * oB, G2 = oG * oG;
     float Bw = lm2(oB, oW);
     float Gw = lm2(oG, oW), Rw = lm2(oR, oW), Wsum = oW;
+    // The second walk treats negative counts as unsigned list lengths.
     {
         int xo = -r, yo = -r;
         uint k = 0u;
@@ -540,7 +541,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             }
             bool more = live && (yo | xo) == 0 && !ownLast && k + 1u < listLimit;
             cells -= more ? 0u : 1u;
-            if (cells == 0u)
+            if (cells == 0u || count == 0)
                 break;
             bool nextColumn = !more && yo == r;
             xo += nextColumn ? 1 : 0;
@@ -558,36 +559,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float g1620 = posW ? nGw : Gw;
     float g1925 = posW ? nBw : Bw;
 
-    // 3x3 neighbourhood in column order. Skip the summary at (0,0) as in the translation.
-    float n1776 = A1;
-    float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
     uint mode = P[2].x;
     bool pack = P[2].w != 0u;
-    // Only the temporal clamp and lane 0's summary consume neighbourhood statistics.
-    if ((mode != 0u && pos394) || gi == 0u)
-    {
-        [loop]
-        for (uint tap = 0u; tap < 9u; tap++)
-        {
-            uint qx = (gi & 7u) + tap / 3u - 1u;
-            uint qy = (gi >> 3u) + tap % 3u - 1u;
-            if (qx < 8u && qy < 8u && (qx | qy) != 0u)
-            {
-                float3 c = nbr[qy * 8u + qx];
-                n1776 = 1.0f + n1776;
-                float pR = lm2(expo.x, c.x);
-                float pG = lm2(expo.x, c.y);
-                float pB = lm2(expo.x, c.z);
-                nB = mad(expo.x, c.z, nB);
-                nG = mad(expo.x, c.y, nG);
-                nR = mad(expo.x, c.x, nR);
-                nG2 = mad(pG, pG, nG2);
-                nB2 = mad(pB, pB, nB2);
-                nR2 = mad(pR, pR, nR2);
-            }
-        }
-    }
-
     float t1940 = 0.0f;
     int t1936 = 1;
     bool clamped = false;
@@ -601,6 +574,30 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         t1940 = min(asfloat(P[3].z), 1.0f - 1.0f / float(t1936));
         if (pos394)
         {
+            // 3x3 neighbourhood in column order. Skip the summary at (0,0) as in the translation.
+            float n1776 = A1;
+            float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
+            [loop]
+            for (uint tap = 0u; tap < 9u; tap++)
+            {
+                // Packed two-bit coordinates in the original column order.
+                uint qx = tx + ((0x2a540u >> (2u * tap)) & 3u) - 1u;
+                uint qy = ty + ((0x24924u >> (2u * tap)) & 3u) - 1u;
+                if (qx < 8u && qy < 8u && (qx | qy) != 0u)
+                {
+                    float3 c = nbr[qy * 8u + qx];
+                    n1776 = 1.0f + n1776;
+                    float pR = lm2(expo.x, c.x);
+                    float pG = lm2(expo.x, c.y);
+                    float pB = lm2(expo.x, c.z);
+                    nB = mad(expo.x, c.z, nB);
+                    nG = mad(expo.x, c.y, nG);
+                    nR = mad(expo.x, c.x, nR);
+                    nG2 = mad(pG, pG, nG2);
+                    nB2 = mad(pB, pB, nB2);
+                    nR2 = mad(pR, pR, nR2);
+                }
+            }
             float ic = 1.0f / n1776;
             float mG = lm2(nG, ic);
             float mG2 = lm2(nG2, ic);
@@ -716,7 +713,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         float vA6 = lm2(A6, invA0);
         float vA5 = lm2(A5, invA0);
         float iw = 1.0f / mad(tl, lum, 1.0f);
-        float ic = 1.0f / n1776;
+        // Lane zero has exactly three taps besides the excluded origin.
+        // A1 counts at most 4096 list entries plus 24 neighbours and the seed.
+        float ic = 1.0f / (A1 + 3.0f);
         float mA4 = lm2(A4, ic);
         float mA3 = lm2(A3, ic);
         float mA2 = lm2(A2, ic);

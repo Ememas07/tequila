@@ -23,7 +23,7 @@
 //   - s_bcnt1 of a compare (the contact-shadow march vote, and in the alpha program the "fully lit" vote)
 //   - the DPP/permlane min/max over the wave (pixel B's depth-ratio test), as ordered-key LDS atomics
 // The readfirstlanes of wave-uniform values are plain copies; the elected-lane tile reads are done by every
-// lane (same address); the tile mark (bit 14 of the tile word) is an InterlockedOr by each flagged lane, the
+// lane (same address); the tile mark (bit 14 of the tile word) is one InterlockedOr per flagged host wave for a common tile, the
 // same final word as the console's first-lane read-modify-write.
 //
 // Interface (the translation's promotions as sidecars, 64 DWORDs): b0 space0 user data (12 dwords:
@@ -116,6 +116,8 @@ static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_INDEX = 134217727u;
 
 // v_mul_legacy_f32: 0 times anything is +0.
+// For march masks, select between lmul(1, weight) and +0 so repeated
+// taps can share the normalized weight, including its signed-zero check.
 float lmul(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
 float fmax_(float a, float b) { return max(a, b); }
 float fmin_(float a, float b) { return min(a, b); }
@@ -275,8 +277,8 @@ Blockers search_blockers(float2 center, float receiver, float slope, float2 axis
 }
 
 // Console-wave exchanges: [site][console wave].
-groupshared uint xs_first[32][2];   // lowest active console lane at a readfirstlane
-groupshared uint xs_any[32][2];     // some active console lane has the mask bit
+groupshared uint xs_first[4][2];   // lowest active console lane at a readfirstlane
+groupshared uint xs_any[17][2];     // some active console lane has the mask bit
 groupshared uint xs_min[2], xs_max[2];  // the wave-wide minimum / maximum (ordered keys)
 groupshared uint xs_val[2][128];    // values offered at a readfirstlane (double-buffered by site)
 
@@ -284,20 +286,29 @@ groupshared uint xs_val[2][128];    // values offered at a readfirstlane (double
 uint fkey(float f) { uint u = asuint(f); return (u >> 31u) != 0u ? ~u : (u | 0x80000000u); }
 float funkey(uint k) { return asfloat((k >> 31u) != 0u ? (k & 0x7fffffffu) : ~k); }
 
+// Within the lowest represented console wave only its minimum lane can win.
+// Retain every candidate from the other half if the host mixes console waves.
+bool firstCandidate(uint gi)
+{
+    uint lowest = WaveActiveMin(gi);
+    return gi == lowest || (gi >> 6u) != (lowest >> 6u);
+}
+
 [numthreads(8, 16, 1)]
 [WaveSize(32)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
     uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u, v4 = 0u, v5 = 0u, v6 = 0u, v7 = 0u, v8 = 0u, v9 = 0u, v10 = 0u, v11 = 0u, v12 = 0u, v13 = 0u, v14 = 0u, v15 = 0u, v16 = 0u, v17 = 0u, v18 = 0u, v19 = 0u, v20 = 0u, v21 = 0u, v22 = 0u, v23 = 0u, v24 = 0u, v25 = 0u, v26 = 0u, v27 = 0u, v28 = 0u, v29 = 0u, v30 = 0u, v31 = 0u, v32 = 0u, v33 = 0u, v34 = 0u, v35 = 0u, v36 = 0u, v37 = 0u, v38 = 0u, v39 = 0u, v40 = 0u, v41 = 0u, v42 = 0u, v43 = 0u, v44 = 0u, v45 = 0u, v46 = 0u, v47 = 0u, v48 = 0u, v49 = 0u, v50 = 0u, v51 = 0u, v52 = 0u, v53 = 0u, v54 = 0u, v55 = 0u, v56 = 0u, v57 = 0u, v58 = 0u, v59 = 0u, v60 = 0u, v61 = 0u, v62 = 0u, v63 = 0u, v64 = 0u, v65 = 0u, v66 = 0u, v67 = 0u, v68 = 0u, v69 = 0u, v70 = 0u, v71 = 0u, v72 = 0u, v73 = 0u, v74 = 0u, v75 = 0u, v76 = 0u, v77 = 0u, v82 = 0u, v85 = 0u, v96 = 0u, v97 = 0u, v98 = 0u, v99 = 0u;
     uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u, s4 = 0u, s5 = 0u, s6 = 0u, s7 = 0u, s8 = 0u, s9 = 0u, s10 = 0u, s11 = 0u, s12 = 0u, s13 = 0u, s14 = 0u, s15 = 0u, s16 = 0u, s17 = 0u, s18 = 0u, s19 = 0u, s20 = 0u, s21 = 0u, s22 = 0u, s23 = 0u, s24 = 0u, s25 = 0u, s26 = 0u, s27 = 0u, s28 = 0u, s29 = 0u, s30 = 0u, s31 = 0u, s32 = 0u, s33 = 0u, s34 = 0u, s35 = 0u, s36 = 0u, s37 = 0u, s38 = 0u, s39 = 0u, s40 = 0u, s41 = 0u, s42 = 0u, s43 = 0u, s44 = 0u, s45 = 0u, s46 = 0u, s47 = 0u, s48 = 0u, s49 = 0u, s50 = 0u, s51 = 0u, s52 = 0u, s53 = 0u, s54 = 0u, s55 = 0u, s56 = 0u, s57 = 0u, s58 = 0u, s59 = 0u, s60 = 0u, s61 = 0u, s62 = 0u, s63 = 0u, s64 = 0u, s65 = 0u, s66 = 0u, s67 = 0u, s68 = 0u, s69 = 0u, s70 = 0u, s71 = 0u, s72 = 0u, s73 = 0u, s74 = 0u, s75 = 0u, s76 = 0u, s77 = 0u, s78 = 0u, s79 = 0u, s80 = 0u, s81 = 0u, s82 = 0u, s83 = 0u, s84 = 0u, s85 = 0u, s86 = 0u, s87 = 0u, s88 = 0u, s89 = 0u, s90 = 0u, s91 = 0u, s92 = 0u, s93 = 0u, s94 = 0u, s95 = 0u, s96 = 0u, s97 = 0u, s98 = 0u, s99 = 0u, s100 = 0u, s101 = 0u, s102 = 0u, s103 = 0u, s104 = 0u, s105 = 0u;
-    bool exec = false, k0 = false, k10 = false, k12 = false, k14 = false, k16 = false, k18 = false, k2 = false, k20 = false, k22 = false, k24 = false, k26 = false, k28 = false, k30 = false, k32 = false, k34 = false, k36 = false, k38 = false, k40 = false, k42 = false, k44 = false, k46 = false, k48 = false, k50 = false, k52 = false, k54 = false, k56 = false, k58 = false, k6 = false, k60 = false, k62 = false, k64 = false, k66 = false, k68 = false, k70 = false, k72 = false, k78 = false, k8 = false, k84 = false, q1 = false, q10 = false, q100 = false, q101 = false, q102 = false, q103 = false, q104 = false, q105 = false, q106 = false, q107 = false, q109 = false, q11 = false, q110 = false, q111 = false, q112 = false, q114 = false, q115 = false, q117 = false, q118 = false, q119 = false, q12 = false, q120 = false, q121 = false, q122 = false, q123 = false, q124 = false, q125 = false, q126 = false, q127 = false, q128 = false, q129 = false, q13 = false, q130 = false, q131 = false, q132 = false, q133 = false, q134 = false, q135 = false, q136 = false, q137 = false, q138 = false, q139 = false, q14 = false, q140 = false, q141 = false, q143 = false, q144 = false, q145 = false, q146 = false, q147 = false, q148 = false, q149 = false, q15 = false, q150 = false, q151 = false, q152 = false, q153 = false, q154 = false, q155 = false, q156 = false, q157 = false, q158 = false, q159 = false, q16 = false, q160 = false, q161 = false, q162 = false, q163 = false, q164 = false, q165 = false, q166 = false, q168 = false, q17 = false, q170 = false, q171 = false, q172 = false, q173 = false, q174 = false, q175 = false, q176 = false, q178 = false, q179 = false, q18 = false, q180 = false, q181 = false, q184 = false, q185 = false, q186 = false, q187 = false, q188 = false, q189 = false, q19 = false, q190 = false, q191 = false, q192 = false, q193 = false, q194 = false, q195 = false, q196 = false, q197 = false, q198 = false, q199 = false, q20 = false, q200 = false, q201 = false, q202 = false, q203 = false, q204 = false, q205 = false, q206 = false, q207 = false, q208 = false, q209 = false, q21 = false, q210 = false, q211 = false, q213 = false, q214 = false, q215 = false, q216 = false, q218 = false, q219 = false, q22 = false, q221 = false, q222 = false, q223 = false, q224 = false, q225 = false, q226 = false, q227 = false, q228 = false, q229 = false, q23 = false, q230 = false, q231 = false, q232 = false, q233 = false, q234 = false, q235 = false, q236 = false, q237 = false, q238 = false, q239 = false, q24 = false, q240 = false, q241 = false, q242 = false, q243 = false, q244 = false, q245 = false, q247 = false, q248 = false, q249 = false, q25 = false, q250 = false, q251 = false, q252 = false, q253 = false, q254 = false, q255 = false, q256 = false, q257 = false, q258 = false, q259 = false, q26 = false, q260 = false, q261 = false, q262 = false, q263 = false, q264 = false, q265 = false, q266 = false, q267 = false, q268 = false, q269 = false, q27 = false, q271 = false, q272 = false, q273 = false, q274 = false, q275 = false, q276 = false, q277 = false, q278 = false, q279 = false, q28 = false, q280 = false, q281 = false, q282 = false, q283 = false, q284 = false, q285 = false, q286 = false, q287 = false, q288 = false, q289 = false, q29 = false, q290 = false, q291 = false, q292 = false, q293 = false, q294 = false, q295 = false, q296 = false, q297 = false, q298 = false, q299 = false, q30 = false, q300 = false, q301 = false, q302 = false, q304 = false, q305 = false, q306 = false, q307 = false, q308 = false, q309 = false, q31 = false, q310 = false, q311 = false, q312 = false, q313 = false, q314 = false, q315 = false, q316 = false, q317 = false, q318 = false, q319 = false, q32 = false, q320 = false, q321 = false, q322 = false, q323 = false, q324 = false, q325 = false, q326 = false, q327 = false, q328 = false, q329 = false, q331 = false, q333 = false, q335 = false, q336 = false, q337 = false, q338 = false, q339 = false, q340 = false, q341 = false, q343 = false, q344 = false, q345 = false, q346 = false, q349 = false, q35 = false, q350 = false, q351 = false, q352 = false, q353 = false, q354 = false, q355 = false, q356 = false, q357 = false, q358 = false, q359 = false, q36 = false, q360 = false, q361 = false, q362 = false, q363 = false, q364 = false, q365 = false, q366 = false, q367 = false, q368 = false, q369 = false, q37 = false, q370 = false, q371 = false, q372 = false, q373 = false, q374 = false, q375 = false, q377 = false, q378 = false, q379 = false, q38 = false, q380 = false, q382 = false, q383 = false, q385 = false, q386 = false, q387 = false, q388 = false, q389 = false, q39 = false, q390 = false, q391 = false, q392 = false, q393 = false, q394 = false, q395 = false, q396 = false, q397 = false, q398 = false, q399 = false, q40 = false, q400 = false, q401 = false, q402 = false, q403 = false, q404 = false, q405 = false, q406 = false, q407 = false, q408 = false, q409 = false, q41 = false, q411 = false, q412 = false, q413 = false, q414 = false, q415 = false, q416 = false, q417 = false, q418 = false, q419 = false, q42 = false, q420 = false, q421 = false, q422 = false, q423 = false, q424 = false, q425 = false, q426 = false, q427 = false, q428 = false, q429 = false, q43 = false, q430 = false, q431 = false, q432 = false, q433 = false, q434 = false, q435 = false, q436 = false, q437 = false, q438 = false, q44 = false, q440 = false, q442 = false, q443 = false, q444 = false, q445 = false, q446 = false, q447 = false, q448 = false, q45 = false, q450 = false, q451 = false, q452 = false, q453 = false, q456 = false, q457 = false, q458 = false, q459 = false, q46 = false, q460 = false, q461 = false, q462 = false, q463 = false, q464 = false, q465 = false, q466 = false, q467 = false, q468 = false, q469 = false, q47 = false, q470 = false, q471 = false, q472 = false, q473 = false, q474 = false, q475 = false, q476 = false, q477 = false, q478 = false, q479 = false, q48 = false, q480 = false, q481 = false, q482 = false, q484 = false, q485 = false, q486 = false, q487 = false, q489 = false, q49 = false, q490 = false, q492 = false, q493 = false, q494 = false, q495 = false, q496 = false, q497 = false, q498 = false, q499 = false, q5 = false, q50 = false, q500 = false, q501 = false, q502 = false, q503 = false, q504 = false, q505 = false, q506 = false, q507 = false, q508 = false, q509 = false, q51 = false, q510 = false, q511 = false, q512 = false, q513 = false, q514 = false, q515 = false, q516 = false, q518 = false, q519 = false, q52 = false, q520 = false, q521 = false, q522 = false, q523 = false, q524 = false, q525 = false, q526 = false, q527 = false, q528 = false, q529 = false, q53 = false, q530 = false, q531 = false, q532 = false, q533 = false, q534 = false, q535 = false, q536 = false, q537 = false, q538 = false, q539 = false, q54 = false, q540 = false, q541 = false, q542 = false, q543 = false, q544 = false, q545 = false, q546 = false, q55 = false, q56 = false, q57 = false, q58 = false, q59 = false, q60 = false, q62 = false, q64 = false, q66 = false, q67 = false, q68 = false, q69 = false, q7 = false, q70 = false, q71 = false, q72 = false, q74 = false, q75 = false, q76 = false, q77 = false, q8 = false, q80 = false, q81 = false, q82 = false, q83 = false, q84 = false, q85 = false, q86 = false, q87 = false, q88 = false, q89 = false, q9 = false, q90 = false, q91 = false, q92 = false, q93 = false, q94 = false, q95 = false, q96 = false, q97 = false, q98 = false, q99 = false, scc = false, u_k18 = false, u_k28 = false, u_k32 = false, u_k40 = false, u_k42 = false, u_k52 = false, u_k56 = false, u_k58 = false, u_k64 = false, u_k66 = false, u_k68 = false, u_k70 = false, u_k72 = false, u_k78 = false, u_k8 = false, u_k84 = false, vcc = false;
-    uint hidx_048e4 = 0u, hidx_049a4 = 0u, hidx_04ab0 = 0u, hidx_04bc0 = 0u, hidx_04cd0 = 0u, hidx_04dfc = 0u, hidx_04f1c = 0u, hidx_0503c = 0u, hidx_0515c = 0u, hidx_0527c = 0u, hidx_0539c = 0u, hidx_054bc = 0u, hidx_05660 = 0u, hidx_05758 = 0u, hidx_05854 = 0u, hidx_059b8 = 0u, hidx_05ac4 = 0u, hidx_05be4 = 0u, hidx_05d04 = 0u, hidx_096a4 = 0u, hidx_09764 = 0u, hidx_09870 = 0u, hidx_09980 = 0u, hidx_09a90 = 0u, hidx_09bbc = 0u, hidx_09cdc = 0u, hidx_09dfc = 0u, hidx_09f1c = 0u, hidx_0a03c = 0u, hidx_0a15c = 0u, hidx_0a27c = 0u, hidx_0a420 = 0u, hidx_0a518 = 0u, hidx_0a614 = 0u, hidx_0a778 = 0u, hidx_0a884 = 0u, hidx_0a9a4 = 0u, hidx_0aac4 = 0u, hidx_0eb58 = 0u, hidx_0ec18 = 0u, hidx_0ed24 = 0u, hidx_0ee34 = 0u, hidx_0ef44 = 0u, hidx_0f070 = 0u, hidx_0f190 = 0u, hidx_0f2b0 = 0u, hidx_0f3d0 = 0u, hidx_0f4f0 = 0u, hidx_0f610 = 0u, hidx_0f730 = 0u, hidx_0f8cc = 0u, hidx_0f9c4 = 0u, hidx_0fac0 = 0u, hidx_0fc1c = 0u, hidx_0fd04 = 0u, hidx_0fe0c = 0u, hidx_0ff14 = 0u, hidx_1001c = 0u, hidx_10124 = 0u, hidx_1022c = 0u, hidx_10334 = 0u, hidx_132a0 = 0u, q108 = 0u, q113 = 0u, q116 = 0u, q142 = 0u, q167 = 0u, q169 = 0u, q177 = 0u, q182 = 0u, q183 = 0u, q2 = 0u, q212 = 0u, q217 = 0u, q220 = 0u, q246 = 0u, q270 = 0u, q3 = 0u, q303 = 0u, q33 = 0u, q330 = 0u, q332 = 0u, q334 = 0u, q34 = 0u, q342 = 0u, q347 = 0u, q348 = 0u, q376 = 0u, q381 = 0u, q384 = 0u, q4 = 0u, q410 = 0u, q439 = 0u, q441 = 0u, q449 = 0u, q454 = 0u, q455 = 0u, q483 = 0u, q488 = 0u, q491 = 0u, q517 = 0u, q547 = 0u, q6 = 0u, q61 = 0u, q63 = 0u, q65 = 0u, q73 = 0u, q78 = 0u, q79 = 0u;
+    bool exec = false, k0 = false, k10 = false, k12 = false, k14 = false, k16 = false, k18 = false, k2 = false, k20 = false, k22 = false, k24 = false, k26 = false, k28 = false, k30 = false, k32 = false, k34 = false, k36 = false, k38 = false, k40 = false, k42 = false, k44 = false, k46 = false, k48 = false, k50 = false, k52 = false, k54 = false, k56 = false, k58 = false, k6 = false, k60 = false, k62 = false, k64 = false, k66 = false, k68 = false, k70 = false, k72 = false, k78 = false, k8 = false, k84 = false, q1 = false, q10 = false, q100 = false, q101 = false, q102 = false, q103 = false, q104 = false, q105 = false, q106 = false, q107 = false, q109 = false, q11 = false, q110 = false, q111 = false, q112 = false, q114 = false, q115 = false, q117 = false, q118 = false, q119 = false, q12 = false, q120 = false, q121 = false, q122 = false, q123 = false, q124 = false, q125 = false, q126 = false, q127 = false, q128 = false, q129 = false, q13 = false, q130 = false, q131 = false, q132 = false, q133 = false, q134 = false, q135 = false, q136 = false, q137 = false, q138 = false, q139 = false, q14 = false, q140 = false, q141 = false, q143 = false, q144 = false, q145 = false, q146 = false, q147 = false, q148 = false, q149 = false, q15 = false, q150 = false, q151 = false, q152 = false, q153 = false, q154 = false, q155 = false, q156 = false, q157 = false, q158 = false, q159 = false, q16 = false, q160 = false, q161 = false, q162 = false, q163 = false, q164 = false, q165 = false, q166 = false, q168 = false, q17 = false, q170 = false, q171 = false, q172 = false, q173 = false, q174 = false, q175 = false, q176 = false, q178 = false, q179 = false, q18 = false, q180 = false, q181 = false, q184 = false, q185 = false, q186 = false, q187 = false, q188 = false, q189 = false, q19 = false, q190 = false, q191 = false, q192 = false, q193 = false, q194 = false, q195 = false, q196 = false, q197 = false, q198 = false, q199 = false, q20 = false, q200 = false, q201 = false, q202 = false, q203 = false, q204 = false, q205 = false, q206 = false, q207 = false, q208 = false, q209 = false, q21 = false, q210 = false, q211 = false, q213 = false, q214 = false, q215 = false, q216 = false, q218 = false, q219 = false, q22 = false, q221 = false, q222 = false, q223 = false, q224 = false, q225 = false, q226 = false, q227 = false, q228 = false, q229 = false, q23 = false, q230 = false, q231 = false, q232 = false, q233 = false, q234 = false, q235 = false, q236 = false, q237 = false, q238 = false, q239 = false, q24 = false, q240 = false, q241 = false, q242 = false, q243 = false, q244 = false, q245 = false, q247 = false, q248 = false, q249 = false, q25 = false, q250 = false, q251 = false, q252 = false, q253 = false, q254 = false, q255 = false, q256 = false, q257 = false, q258 = false, q259 = false, q26 = false, q260 = false, q261 = false, q262 = false, q263 = false, q264 = false, q265 = false, q266 = false, q267 = false, q268 = false, q269 = false, q27 = false, q271 = false, q272 = false, q273 = false, q274 = false, q275 = false, q276 = false, q277 = false, q278 = false, q279 = false, q28 = false, q280 = false, q281 = false, q282 = false, q283 = false, q284 = false, q285 = false, q286 = false, q287 = false, q288 = false, q289 = false, q29 = false, q290 = false, q291 = false, q292 = false, q293 = false, q294 = false, q295 = false, q296 = false, q297 = false, q298 = false, q299 = false, q30 = false, q300 = false, q301 = false, q302 = false, q304 = false, q305 = false, q306 = false, q307 = false, q308 = false, q309 = false, q31 = false, q310 = false, q311 = false, q312 = false, q313 = false, q314 = false, q315 = false, q316 = false, q317 = false, q318 = false, q319 = false, q32 = false, q320 = false, q321 = false, q322 = false, q323 = false, q324 = false, q325 = false, q326 = false, q327 = false, q328 = false, q329 = false, q331 = false, q333 = false, q335 = false, q336 = false, q337 = false, q338 = false, q339 = false, q340 = false, q341 = false, q343 = false, q344 = false, q345 = false, q346 = false, q349 = false, q35 = false, q350 = false, q351 = false, q352 = false, q353 = false, q354 = false, q355 = false, q356 = false, q357 = false, q358 = false, q359 = false, q36 = false, q360 = false, q361 = false, q362 = false, q363 = false, q364 = false, q365 = false, q366 = false, q367 = false, q368 = false, q369 = false, q37 = false, q370 = false, q371 = false, q372 = false, q373 = false, q374 = false, q375 = false, q377 = false, q378 = false, q379 = false, q38 = false, q380 = false, q382 = false, q383 = false, q385 = false, q386 = false, q387 = false, q388 = false, q389 = false, q39 = false, q390 = false, q391 = false, q392 = false, q393 = false, q394 = false, q395 = false, q396 = false, q397 = false, q398 = false, q399 = false, q40 = false, q400 = false, q401 = false, q402 = false, q403 = false, q404 = false, q405 = false, q406 = false, q407 = false, q408 = false, q409 = false, q41 = false, q411 = false, q412 = false, q413 = false, q414 = false, q415 = false, q416 = false, q417 = false, q418 = false, q419 = false, q42 = false, q420 = false, q421 = false, q422 = false, q423 = false, q424 = false, q425 = false, q426 = false, q427 = false, q428 = false, q429 = false, q43 = false, q430 = false, q431 = false, q432 = false, q433 = false, q434 = false, q435 = false, q436 = false, q437 = false, q438 = false, q44 = false, q440 = false, q442 = false, q443 = false, q444 = false, q445 = false, q446 = false, q447 = false, q448 = false, q45 = false, q450 = false, q451 = false, q452 = false, q453 = false, q456 = false, q457 = false, q458 = false, q459 = false, q46 = false, q460 = false, q461 = false, q462 = false, q463 = false, q464 = false, q465 = false, q466 = false, q467 = false, q468 = false, q469 = false, q47 = false, q470 = false, q471 = false, q472 = false, q473 = false, q474 = false, q475 = false, q476 = false, q477 = false, q478 = false, q479 = false, q48 = false, q480 = false, q481 = false, q482 = false, q484 = false, q485 = false, q486 = false, q487 = false, q489 = false, q49 = false, q490 = false, q492 = false, q493 = false, q494 = false, q495 = false, q496 = false, q497 = false, q498 = false, q499 = false, q5 = false, q50 = false, q500 = false, q501 = false, q502 = false, q503 = false, q504 = false, q505 = false, q506 = false, q507 = false, q508 = false, q509 = false, q51 = false, q510 = false, q511 = false, q512 = false, q513 = false, q514 = false, q515 = false, q516 = false, q518 = false, q519 = false, q52 = false, q520 = false, q521 = false, q522 = false, q523 = false, q524 = false, q525 = false, q526 = false, q527 = false, q528 = false, q529 = false, q53 = false, q530 = false, q531 = false, q532 = false, q533 = false, q534 = false, q535 = false, q536 = false, q537 = false, q538 = false, q539 = false, q54 = false, q540 = false, q541 = false, q542 = false, q543 = false, q544 = false, q55 = false, q56 = false, q57 = false, q58 = false, q59 = false, q60 = false, q62 = false, q64 = false, q66 = false, q67 = false, q68 = false, q69 = false, q7 = false, q70 = false, q71 = false, q72 = false, q74 = false, q75 = false, q76 = false, q77 = false, q8 = false, q80 = false, q81 = false, q82 = false, q83 = false, q84 = false, q85 = false, q86 = false, q87 = false, q88 = false, q89 = false, q9 = false, q90 = false, q91 = false, q92 = false, q93 = false, q94 = false, q95 = false, q96 = false, q97 = false, q98 = false, q99 = false, scc = false, u_k18 = false, u_k28 = false, u_k32 = false, u_k40 = false, u_k42 = false, u_k52 = false, u_k56 = false, u_k58 = false, u_k64 = false, u_k66 = false, u_k68 = false, u_k70 = false, u_k72 = false, u_k78 = false, u_k8 = false, u_k84 = false, vcc = false;
+    uint hidx_048e4 = 0u, hidx_049a4 = 0u, hidx_04ab0 = 0u, hidx_04bc0 = 0u, hidx_04cd0 = 0u, hidx_04dfc = 0u, hidx_04f1c = 0u, hidx_0503c = 0u, hidx_0515c = 0u, hidx_0527c = 0u, hidx_0539c = 0u, hidx_054bc = 0u, hidx_05660 = 0u, hidx_05758 = 0u, hidx_05854 = 0u, hidx_059b8 = 0u, hidx_05ac4 = 0u, hidx_05be4 = 0u, hidx_05d04 = 0u, hidx_096a4 = 0u, hidx_09764 = 0u, hidx_09870 = 0u, hidx_09980 = 0u, hidx_09a90 = 0u, hidx_09bbc = 0u, hidx_09cdc = 0u, hidx_09dfc = 0u, hidx_09f1c = 0u, hidx_0a03c = 0u, hidx_0a15c = 0u, hidx_0a27c = 0u, hidx_0a420 = 0u, hidx_0a518 = 0u, hidx_0a614 = 0u, hidx_0a778 = 0u, hidx_0a884 = 0u, hidx_0a9a4 = 0u, hidx_0aac4 = 0u, hidx_0eb58 = 0u, hidx_0ec18 = 0u, hidx_0ed24 = 0u, hidx_0ee34 = 0u, hidx_0ef44 = 0u, hidx_0f070 = 0u, hidx_0f190 = 0u, hidx_0f2b0 = 0u, hidx_0f3d0 = 0u, hidx_0f4f0 = 0u, hidx_0f610 = 0u, hidx_0f730 = 0u, hidx_0f8cc = 0u, hidx_0f9c4 = 0u, hidx_0fac0 = 0u, hidx_0fc1c = 0u, hidx_0fd04 = 0u, hidx_0fe0c = 0u, hidx_0ff14 = 0u, hidx_1001c = 0u, hidx_10124 = 0u, hidx_1022c = 0u, hidx_10334 = 0u, hidx_132a0 = 0u, q108 = 0u, q113 = 0u, q116 = 0u, q142 = 0u, q167 = 0u, q169 = 0u, q177 = 0u, q182 = 0u, q183 = 0u, q2 = 0u, q212 = 0u, q217 = 0u, q220 = 0u, q246 = 0u, q270 = 0u, q3 = 0u, q303 = 0u, q33 = 0u, q330 = 0u, q332 = 0u, q334 = 0u, q34 = 0u, q342 = 0u, q347 = 0u, q348 = 0u, q376 = 0u, q381 = 0u, q384 = 0u, q4 = 0u, q410 = 0u, q439 = 0u, q441 = 0u, q449 = 0u, q454 = 0u, q455 = 0u, q483 = 0u, q488 = 0u, q491 = 0u, q517 = 0u, q6 = 0u, q61 = 0u, q63 = 0u, q65 = 0u, q73 = 0u, q78 = 0u, q79 = 0u;
     float4 r4 = 0.0f; uint4 r4u = 0u;
     const uint lane = gi & 63u, cw = gi >> 6u;
     exec = true;
     v0 = gtid.x; v1 = gtid.y;
     s7 = gid.x + ud[1].w;
-    if (gi < 64u) { xs_first[gi >> 1u][gi & 1u] = 64u; xs_any[gi >> 1u][gi & 1u] = 0u; }
+    if (gi < 8u) xs_first[gi >> 1u][gi & 1u] = 64u;
+    if (gi < 34u) xs_any[gi >> 1u][gi & 1u] = 0u;
     if (gi < 2u) { xs_min[gi] = 0xff800000u; xs_max[gi] = 0x007fffffu; }
     GroupMemoryBarrierWithGroupSync();
     uint4 rootWords;
@@ -3462,7 +3473,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 03620 v_readfirstlane_b32 s12, v50  [xfirst] (exchange 1)
-                    if (exec) InterlockedMin(xs_first[1][cw], lane);
+                    if (exec) {
+                        if (firstCandidate(gi)) InterlockedMin(xs_first[0][cw], lane);
+                    }
                     xs_val[1 & 1][gi] = v50;
                 }
             }
@@ -3473,7 +3486,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         if (q60) {
             if (q62) {
                 if (q70) {
-                    s12 = xs_val[1 & 1][cw * 64u + min(xs_first[1][cw], 63u)];
+                    s12 = xs_val[1 & 1][cw * 64u + min(xs_first[0][cw], 63u)];
                     if (exec) {
                         v51 = v50;   // 03624
                     }
@@ -8291,7 +8304,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                 }
                 // 083e0 v_readfirstlane_b32 s12, v50  [xfirst] (exchange 5)
-                if (exec) InterlockedMin(xs_first[5][cw], lane);
+                if (exec) {
+                    if (firstCandidate(gi)) InterlockedMin(xs_first[1][cw], lane);
+                }
                 xs_val[5 & 1][gi] = v50;
             }
         }
@@ -8300,7 +8315,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     if (q59) {
         if (q166) {
             if (q174) {
-                s12 = xs_val[5 & 1][cw * 64u + min(xs_first[5][cw], 63u)];
+                s12 = xs_val[5 & 1][cw * 64u + min(xs_first[1][cw], 63u)];
                 if (exec) {
                     v51 = v50;   // 083e4
                 }
@@ -14338,7 +14353,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             exec = k36;
                         }
                         // 0d8c8 v_readfirstlane_b32 s12, v49  [xfirst] (exchange 10)
-                        if (exec) InterlockedMin(xs_first[10][cw], lane);
+                        if (exec) {
+                            if (firstCandidate(gi)) InterlockedMin(xs_first[2][cw], lane);
+                        }
                         xs_val[10 & 1][gi] = v49;
                     }
                 }
@@ -14351,7 +14368,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             if (q329) {
                 if (q331) {
                     if (q339) {
-                        s12 = xs_val[10 & 1][cw * 64u + min(xs_first[10][cw], 63u)];
+                        s12 = xs_val[10 & 1][cw * 64u + min(xs_first[2][cw], 63u)];
                         if (exec) {
                             v47 = v49;   // 0d8cc
                         }
@@ -15968,8 +15985,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0efd0 v_cndmask_b32 v37, 0, 1.0, s[8:9]
-                                    v37 = k8 ? 0x3f800000u : 0u;
-                                    v37 = asuint(lmul(asfloat(v37), asfloat(v24)));   // 0efd8
+                                    v37 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0efd8
                                     // 0efdc v_cndmask_b32 v23, v37, v15, s[2:3]
                                     v23 = k2 ? v15 : v37;
                                 }
@@ -16060,8 +16076,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0f0ec v_cndmask_b32 v28, 0, 1.0, s[8:9]
-                                    v28 = k8 ? 0x3f800000u : 0u;
-                                    v37 = asuint(lmul(asfloat(v28), asfloat(v24)));   // 0f0f4
+                                    v37 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f0f4
                                     v28 = asuint(lmul(asfloat(v29), asfloat(v35)));   // 0f0f8
                                     // 0f0fc v_cndmask_b32 v35, v37, v15, s[2:3]
                                     v35 = k2 ? v15 : v37;
@@ -16153,8 +16168,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0f208 v_cndmask_b32 v36, 0, 1.0, s[8:9]
-                                    v36 = k8 ? 0x3f800000u : 0u;
-                                    v26 = asuint(lmul(asfloat(v36), asfloat(v24)));   // 0f210
+                                    v26 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f210
                                     v36 = asuint(mad(asfloat(v23), asfloat(v32), asfloat(v34)));   // 0f214
                                     // 0f21c v_cndmask_b32 v26, v26, v15, s[2:3]
                                     v26 = k2 ? v15 : v26;
@@ -16244,8 +16258,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0f328 v_cndmask_b32 v36, 0, 1.0, s[8:9]
-                                    v36 = k8 ? 0x3f800000u : 0u;
-                                    v37 = asuint(lmul(asfloat(v36), asfloat(v24)));   // 0f330
+                                    v37 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f330
                                     v36 = (0x7fffffffu & v27);   // 0f334
                                     // 0f33c v_cndmask_b32 v27, v37, v15, s[2:3]
                                     v27 = k2 ? v15 : v37;
@@ -16338,8 +16351,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0f450 v_cndmask_b32 v37, 0, 1.0, s[8:9]
-                                    v37 = k8 ? 0x3f800000u : 0u;
-                                    v37 = asuint(lmul(asfloat(v37), asfloat(v24)));   // 0f458
+                                    v37 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f458
                                     // 0f45c v_cndmask_b32 v29, v37, v15, s[2:3]
                                     v29 = k2 ? v15 : v37;
                                 }
@@ -16430,8 +16442,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0f56c v_cndmask_b32 v31, 0, 1.0, s[8:9]
-                                    v31 = k8 ? 0x3f800000u : 0u;
-                                    v38 = asuint(lmul(asfloat(v31), asfloat(v24)));   // 0f574
+                                    v38 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f574
                                     v31 = asuint(lmul(asfloat(v25), asfloat(v36)));   // 0f578
                                     // 0f57c v_cndmask_b32 v25, v38, v15, s[2:3]
                                     v25 = k2 ? v15 : v38;
@@ -16523,8 +16534,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 k8 = (k0 || k2);
                                 if (exec) {
                                     // 0f688 v_cndmask_b32 v37, 0, 1.0, s[8:9]
-                                    v37 = k8 ? 0x3f800000u : 0u;
-                                    v33 = asuint(lmul(asfloat(v37), asfloat(v24)));   // 0f690
+                                    v33 = k8 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f690
                                     v37 = asuint(mad(asfloat(v28), asfloat(v32), asfloat(v30)));   // 0f694
                                     // 0f69c v_cndmask_b32 v33, v33, v15, s[2:3]
                                     v33 = k2 ? v15 : v33;
@@ -16609,7 +16619,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 if (exec) {
                                     // 0f790 v_cndmask_b32 v25, 0, 1.0, s[0:1]
                                     v25 = k0 ? 0x3f800000u : 0u;
-                                    v27 = asuint(lmul(asfloat(v25), asfloat(v24)));   // 0f798
+                                    v27 = k0 ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0f798
                                     v24 = asuint(lmul(asfloat(v31), asfloat(v34)));   // 0f79c
                                     v25 = asuint((asfloat(v28) + asfloat(v30)));   // 0f7a0
                                     // 0f7a4 v_cndmask_b32 v15, v27, v15, s[2:3]
@@ -17012,8 +17022,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v26));   // 0fc64
                                     if (exec) {
                                         v30 = (0x7fffffffu & v26);   // 0fc68
-                                        v25 = vcc ? 0x3f800000u : 0u;   // 0fc70
-                                        v37 = asuint(lmul(asfloat(v25), asfloat(v24)));   // 0fc78
+                                        v37 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0fc78
                                         v25 = asuint((asfloat(v17) * asfloat(v31)));   // 0fc7c
                                         v26 = vcc ? v15 : v37;   // 0fc80
                                     }
@@ -17094,8 +17103,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v33));   // 0fd68
                                     if (exec) {
                                         v36 = (0x7fffffffu & v33);   // 0fd6c
-                                        v34 = vcc ? 0x3f800000u : 0u;   // 0fd74
-                                        v35 = asuint(lmul(asfloat(v34), asfloat(v24)));   // 0fd7c
+                                        v35 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0fd7c
                                         v34 = asuint(mad(asfloat(v29), asfloat(v32), asfloat(v28)));   // 0fd80
                                         v35 = vcc ? v15 : v35;   // 0fd88
                                     }
@@ -17174,8 +17182,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     }
                                     vcc = exec && (asfloat(0u) > asfloat(v34));   // 0fe78
                                     if (exec) {
-                                        v35 = vcc ? 0x3f800000u : 0u;   // 0fe7c
-                                        v37 = asuint(lmul(asfloat(v35), asfloat(v24)));   // 0fe84
+                                        v37 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0fe84
                                         v35 = (0x7fffffffu & v34);   // 0fe88
                                         v34 = vcc ? v15 : v37;   // 0fe90
                                     }
@@ -17254,8 +17261,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v34));   // 0ff78
                                     if (exec) {
                                         v36 = (0x7fffffffu & v34);   // 0ff7c
-                                        v35 = vcc ? 0x3f800000u : 0u;   // 0ff84
-                                        v37 = asuint(lmul(asfloat(v35), asfloat(v24)));   // 0ff8c
+                                        v37 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 0ff8c
                                         v35 = asuint(mad(asfloat(v29), asfloat(v32), asfloat(v28)));   // 0ff90
                                         v34 = vcc ? v15 : v37;   // 0ff98
                                     }
@@ -17334,8 +17340,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v35));   // 10080
                                     if (exec) {
                                         v36 = (0x7fffffffu & v35);   // 10084
-                                        v34 = vcc ? 0x3f800000u : 0u;   // 1008c
-                                        v37 = asuint(lmul(asfloat(v34), asfloat(v24)));   // 10094
+                                        v37 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 10094
                                         v34 = asuint(mad(asfloat(v29), asfloat(v32), asfloat(v28)));   // 10098
                                         v35 = vcc ? v15 : v37;   // 100a0
                                     }
@@ -17415,8 +17420,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v34));   // 10190
                                     if (exec) {
                                         v36 = (0x7fffffffu & v34);   // 10194
-                                        v35 = vcc ? 0x3f800000u : 0u;   // 1019c
-                                        v35 = asuint(lmul(asfloat(v35), asfloat(v24)));   // 101a4
+                                        v35 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 101a4
                                         v35 = vcc ? v15 : v35;   // 101a8
                                     }
                                     exec = exec && (0xffffffffu == v21);   // 101ac
@@ -17492,8 +17496,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v35));   // 10288
                                     if (exec) {
                                         v36 = (0x7fffffffu & v35);   // 1028c
-                                        v26 = vcc ? 0x3f800000u : 0u;   // 10294
-                                        v37 = asuint(lmul(asfloat(v26), asfloat(v24)));   // 1029c
+                                        v37 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 1029c
                                         v26 = asuint(lmul(asfloat(v34), asfloat(v23)));   // 102a0
                                         v23 = asuint((asfloat(v17) * asfloat(v25)));   // 102a4
                                         v25 = asuint(mad(asfloat(v29), asfloat(v32), asfloat(v28)));   // 102a8
@@ -17571,7 +17574,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     vcc = exec && (asfloat(0u) > asfloat(v27));   // 1038c
                                     if (exec) {
                                         v30 = vcc ? 0x3f800000u : 0u;   // 10390
-                                        v29 = asuint(lmul(asfloat(v30), asfloat(v24)));   // 10398
+                                        v29 = vcc ? asuint(lmul(1.0f, asfloat(v24))) : 0u;   // 10398
                                         v24 = asuint(lmul(asfloat(v34), asfloat(v26)));   // 1039c
                                         v26 = (0x7fffffffu & v27);   // 103a0
                                         v15 = vcc ? v15 : v29;   // 103a8
@@ -19306,7 +19309,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         exec = k36;
                     }
                     // 12030 v_readfirstlane_b32 s12, v48  [xfirst] (exchange 14)
-                    if (exec) InterlockedMin(xs_first[14][cw], lane);
+                    if (exec) {
+                        if (firstCandidate(gi)) InterlockedMin(xs_first[3][cw], lane);
+                    }
                     xs_val[14 & 1][gi] = v48;
                 }
             }
@@ -19317,7 +19322,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         if (q328) {
             if (q438) {
                 if (q446) {
-                    s12 = xs_val[14 & 1][cw * 64u + min(xs_first[14][cw], 63u)];
+                    s12 = xs_val[14 & 1][cw * 64u + min(xs_first[3][cw], 63u)];
                     if (exec) {
                         v46 = v48;   // 12034
                     }
@@ -20914,8 +20919,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k8 = (k0 || k2);
                             if (exec) {
                                 // 136f0 v_cndmask_b32 v27, 0, 1.0, s[8:9]
-                                v27 = k8 ? 0x3f800000u : 0u;
-                                v27 = asuint(lmul(asfloat(v27), asfloat(v21)));   // 136f8
+                                v27 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 136f8
                                 // 136fc v_cndmask_b32 v27, v27, v14, s[2:3]
                                 v27 = k2 ? v14 : v27;
                             }
@@ -21003,8 +21007,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k8 = (k0 || k2);
                             if (exec) {
                                 // 13804 v_cndmask_b32 v32, 0, 1.0, s[8:9]
-                                v32 = k8 ? 0x3f800000u : 0u;
-                                v32 = asuint(lmul(asfloat(v32), asfloat(v21)));   // 1380c
+                                v32 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 1380c
                                 // 13810 v_cndmask_b32 v32, v32, v14, s[2:3]
                                 v32 = k2 ? v14 : v32;
                             }
@@ -21089,8 +21092,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k8 = (k0 || k2);
                             if (exec) {
                                 // 13910 v_cndmask_b32 v32, 0, 1.0, s[8:9]
-                                v32 = k8 ? 0x3f800000u : 0u;
-                                v34 = asuint(lmul(asfloat(v32), asfloat(v21)));   // 13918
+                                v34 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 13918
                                 v32 = asuint(mad(asfloat(v24), asfloat(v6), asfloat(v23)));   // 1391c
                                 // 13924 v_cndmask_b32 v31, v34, v14, s[2:3]
                                 v31 = k2 ? v14 : v34;
@@ -21176,8 +21178,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k8 = (k0 || k2);
                             if (exec) {
                                 // 13a24 v_cndmask_b32 v32, 0, 1.0, s[8:9]
-                                v32 = k8 ? 0x3f800000u : 0u;
-                                v34 = asuint(lmul(asfloat(v32), asfloat(v21)));   // 13a2c
+                                v34 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 13a2c
                                 v32 = (0x7fffffffu & v31);   // 13a30
                                 // 13a38 v_cndmask_b32 v31, v34, v14, s[2:3]
                                 v31 = k2 ? v14 : v34;
@@ -21263,8 +21264,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k8 = (k0 || k2);
                             if (exec) {
                                 // 13b38 v_cndmask_b32 v31, 0, 1.0, s[8:9]
-                                v31 = k8 ? 0x3f800000u : 0u;
-                                v34 = asuint(lmul(asfloat(v31), asfloat(v21)));   // 13b40
+                                v34 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 13b40
                                 v31 = asuint(mad(asfloat(v24), asfloat(v6), asfloat(v23)));   // 13b44
                                 // 13b4c v_cndmask_b32 v30, v34, v14, s[2:3]
                                 v30 = k2 ? v14 : v34;
@@ -21356,7 +21356,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             if (exec) {
                                 // 13c54 v_cndmask_b32 v34, 0, 1.0, s[8:9]
                                 v34 = k8 ? 0x3f800000u : 0u;
-                                v23 = asuint(lmul(asfloat(v34), asfloat(v21)));   // 13c5c
+                                v23 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 13c5c
                                 // 13c60 v_cndmask_b32 v23, v23, v14, s[2:3]
                                 v23 = k2 ? v14 : v23;
                             }
@@ -21439,8 +21439,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k8 = (k0 || k2);
                             if (exec) {
                                 // 13d58 v_cndmask_b32 v27, 0, 1.0, s[8:9]
-                                v27 = k8 ? 0x3f800000u : 0u;
-                                v31 = asuint(lmul(asfloat(v27), asfloat(v21)));   // 13d60
+                                v31 = k8 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 13d60
                                 v27 = asuint(lmul(asfloat(v4), asfloat(v33)));   // 13d64
                                 v4 = asuint(lmul(asfloat(v32), asfloat(v15)));   // 13d68
                                 v32 = (0x7fffffffu & v34);   // 13d6c
@@ -21527,7 +21526,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             if (exec) {
                                 // 13e64 v_cndmask_b32 v24, 0, 1.0, s[0:1]
                                 v24 = k0 ? 0x3f800000u : 0u;
-                                v21 = asuint(lmul(asfloat(v24), asfloat(v21)));   // 13e6c
+                                v21 = k0 ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 13e6c
                                 // 13e70 v_cndmask_b32 v14, v21, v14, s[2:3]
                                 v14 = k2 ? v14 : v21;
                             }
@@ -21920,8 +21919,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 vcc = exec && (asfloat(0u) > asfloat(v25));   // 14300
                                 if (exec) {
                                     v28 = (0x7fffffffu & v25);   // 14304
-                                    v23 = vcc ? 0x3f800000u : 0u;   // 1430c
-                                    v34 = asuint(lmul(asfloat(v23), asfloat(v21)));   // 14314
+                                    v34 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 14314
                                     v23 = asuint((asfloat(v15) * asfloat(v29)));   // 14318
                                     v25 = vcc ? v14 : v34;   // 1431c
                                 }
@@ -22001,8 +21999,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 vcc = exec && (asfloat(0u) > asfloat(v30));   // 14400
                                 if (exec) {
                                     v33 = (0x7fffffffu & v30);   // 14404
-                                    v31 = vcc ? 0x3f800000u : 0u;   // 1440c
-                                    v31 = asuint(lmul(asfloat(v31), asfloat(v21)));   // 14414
+                                    v31 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 14414
                                     v30 = vcc ? v14 : v31;   // 14418
                                 }
                                 exec = exec && (0xffffffffu == v19);   // 1441c
@@ -22079,8 +22076,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 vcc = exec && (asfloat(0u) > asfloat(v30));   // 144fc
                                 if (exec) {
                                     v33 = (0x7fffffffu & v30);   // 14500
-                                    v32 = vcc ? 0x3f800000u : 0u;   // 14508
-                                    v32 = asuint(lmul(asfloat(v32), asfloat(v21)));   // 14510
+                                    v32 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 14510
                                     v32 = vcc ? v14 : v32;   // 14514
                                 }
                                 exec = exec && (0xffffffffu == v19);   // 14518
@@ -22154,8 +22150,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 vcc = exec && (asfloat(0u) > asfloat(v32));   // 145f0
                                 if (exec) {
                                     v33 = (0x7fffffffu & v32);   // 145f4
-                                    v31 = vcc ? 0x3f800000u : 0u;   // 145fc
-                                    v34 = asuint(lmul(asfloat(v31), asfloat(v21)));   // 14604
+                                    v34 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 14604
                                     v31 = asuint(mad(asfloat(v27), asfloat(v6), asfloat(v26)));   // 14608
                                     v32 = vcc ? v14 : v34;   // 14610
                                 }
@@ -22232,8 +22227,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 }
                                 vcc = exec && (asfloat(0u) > asfloat(v31));   // 146f4
                                 if (exec) {
-                                    v32 = vcc ? 0x3f800000u : 0u;   // 146f8
-                                    v34 = asuint(lmul(asfloat(v32), asfloat(v21)));   // 14700
+                                    v34 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 14700
                                     v32 = (0x7fffffffu & v31);   // 14704
                                     v31 = vcc ? v14 : v34;   // 1470c
                                 }
@@ -22308,8 +22302,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 vcc = exec && (asfloat(0u) > asfloat(v31));   // 147e8
                                 if (exec) {
                                     v33 = (0x7fffffffu & v31);   // 147ec
-                                    v32 = vcc ? 0x3f800000u : 0u;   // 147f4
-                                    v34 = asuint(lmul(asfloat(v32), asfloat(v21)));   // 147fc
+                                    v34 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 147fc
                                     v32 = asuint(mad(asfloat(v27), asfloat(v6), asfloat(v26)));   // 14800
                                     v30 = vcc ? v14 : v34;   // 14808
                                 }
@@ -22385,8 +22378,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 vcc = exec && (asfloat(0u) > asfloat(v33));   // 148e4
                                 if (exec) {
                                     v33 = (0x7fffffffu & v33);   // 148e8
-                                    v24 = vcc ? 0x3f800000u : 0u;   // 148f0
-                                    v34 = asuint(lmul(asfloat(v24), asfloat(v21)));   // 148f8
+                                    v34 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 148f8
                                     v24 = asuint(lmul(asfloat(v31), asfloat(v4)));   // 148fc
                                     v4 = asuint((asfloat(v15) * asfloat(v23)));   // 14900
                                     v23 = vcc ? v14 : v34;   // 14904
@@ -22462,8 +22454,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 }
                                 vcc = exec && (asfloat(0u) > asfloat(v25));   // 149d4
                                 if (exec) {
-                                    v28 = vcc ? 0x3f800000u : 0u;   // 149d8
-                                    v27 = asuint(lmul(asfloat(v28), asfloat(v21)));   // 149e0
+                                    v27 = vcc ? asuint(lmul(1.0f, asfloat(v21))) : 0u;   // 149e0
                                     v21 = asuint(lmul(asfloat(v31), asfloat(v24)));   // 149e4
                                     v24 = (0x7fffffffu & v25);   // 149e8
                                     v6 = vcc ? v14 : v27;   // 149f0
@@ -22561,70 +22552,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         // 14b08 image_store v[8:11], [v1,v0], s[16:23] dmask:0xf dim:SQ_RSRC_IMG_2D unorm
         u1[uint2(v1, v0)] = float4(asfloat(v8), asfloat(v9), asfloat(v10), asfloat(v11));
     }
-    q545 = scc;   // 14b14
-    if (q545) {
-        if (exec) {
-            // 14b18 v_mbcnt_lo_u32_b32 v1, -1, 0  [lane_lo]
-            v1 = min(lane, 32u);
+    // 14b14..14bc0: marking bit 14 is idempotent. Elect among flagged
+    // lanes before loading dimensions. Keep all writers for mixed tiles.
+    if (scc) {
+        uint2 tileXY = uint2(s86, s87) >> 4u;
+        bool commonTile = WaveActiveAllEqual(tileXY.x | (tileXY.y << 8u));
+        if (WaveIsFirstLane() || !commonTile) {
+            uint2 extent = uint2(asfloat(rs129.Load2(68u + (ud[2].x & 12u))));
+            uint2 tiles = (extent + 15u) >> 4u;
+            uint index = tileXY.y * tiles.x + tileXY.x + 2u * (tiles.x * tiles.y);
+            InterlockedOr(u0[min(index, MAX_INDEX)], 0x4000u);
         }
-        // 14b20 s_ff1_i32_b64 s0, exec  [const]
-        s0 = 0x00000000u;
-        // 14b24 s_mov_b64 s[24:25], exec
-        k24 = exec;
-        if (exec) {
-            // 14b28 v_mbcnt_hi_u32_b32 v1, -1, v1  [lane_hi]
-            v1 = v1 + (lane > 32u ? lane - 32u : 0u);
-        }
-        // 14b34 s_cbranch_execz label_14BC8 (region)
-        q546 = exec;
-        if (q546) {
-            s27 = (s87 >> (4u & 31u));   // 14b48
-            scc = s27 != 0u;
-            s26 = (s86 >> (4u & 31u));   // 14b4c
-            scc = s26 != 0u;
-            // 14b54 s_buffer_load_dwordx2 s[4:5], s[4:7], 0x000044
-            q547 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-            rootWords.xy = rs129.Load2(q547);
-            s4 = rootWords.x; s5 = rootWords.y;
-            if (exec) {
-                v1 = ((uint)asfloat(s4));   // 14b60
-                v4 = ((uint)asfloat(s5));   // 14b64
-            }
-            // 14b6c v_readfirstlane_b32 s4, v1  [uniform]
-            s4 = v1;
-            // 14b70 v_readfirstlane_b32 s5, v4  [uniform]
-            s5 = v4;
-            s4 = (s4 + 15u);   // 14b74
-            s5 = (s5 + 15u);   // 14b78
-            s4 = (s4 >> (4u & 31u));   // 14b7c
-            scc = s4 != 0u;
-            s6 = (s5 >> (4u & 31u));   // 14b80
-            scc = s6 != 0u;
-            s5 = (s4 * s27);   // 14b84
-            s6 = (s6 * s4);   // 14b88
-            s4 = (s5 + s26);   // 14b8c
-            s5 = (s6 << (1u & 31u));   // 14b90
-            scc = s5 != 0u;
-            s4 = (s4 + s5);   // 14b94
-            if (exec) {
-                v1 = s4;   // 14b98
-                // 14b9c buffer_load_format_x v4, v1, s[0:3], 0 idxen
-                v4 = u0[min(v1, MAX_INDEX)];
-            }
-            // 14ba8 v_readfirstlane_b32 s4, v4  [uniform]
-            s4 = v4;
-            s4 = s4 | (1u << (14u & 31u));   // 14bac
-            if (exec) {
-                v4 = s4;   // 14bb0
-                v5 = s4;   // 14bb4
-                v6 = s4;   // 14bb8
-                v7 = s4;   // 14bbc
-            }
-            // 14bc0 buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 idxen  [xmark]
-            if (exec) InterlockedOr(u0[min(v1, MAX_INDEX)], 0x4000u);
-        }
-        // 14bc8 s_mov_b64 exec, s[24:25]
-        exec = k24;
     }
     if (exec) {
         v4 = asuint(sqrt(asfloat(v22)));   // 14bcc
