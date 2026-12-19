@@ -696,7 +696,14 @@ static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The kept textures' cap at the store's last look (`LARP_MIP_TRACE`).
 static KEPT_LIMIT: AtomicU64 = AtomicU64::new(0);
 
-fn sync_kept_bytes(m: &Mips) {
+fn sync_kept_bytes(m: &mut Mips) {
+    // Reuse, compaction and pressure can all drain the cache. A refill,
+    // even within the same frame, must start with a fresh budget sample.
+    if m.store.limit != 0 && m.store.kept.is_empty() {
+        m.store.looked = None;
+        m.store.limit = 0;
+        KEPT_LIMIT.store(0, Relaxed);
+    }
     KEPT_BYTES.store(m.store.kept_bytes, Relaxed);
 }
 
@@ -6306,6 +6313,15 @@ mod kept_limit_tests {
         for (since, name) in &store.kept {
             assert_eq!(store.by_name[name].since, *since);
         }
+    }
+
+    #[test]
+    fn empty_cache_invalidates_the_previous_scene_budget() {
+        let mut m = kept_mips(0);
+        m.store.looked = Some(crate::frame::current());
+        m.store.limit = 256 << 20;
+        super::sync_kept_bytes(&mut m);
+        assert_eq!((m.store.looked, m.store.limit), (None, 0));
     }
 
     #[test]
