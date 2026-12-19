@@ -189,7 +189,6 @@ float4 main(PSInput inp) : SV_Target0
     float3 color = (gradY * sceneRGB) * gradX;
 
     // Vignette falloff (row 0x260) and optional blur/bloom pre-blend (row 0x50).
-    const float2 r050 = CB2(80);
     const float4 r260 = CB4(608);
     float vigWeight = 0.0f;
     [branch]
@@ -214,6 +213,7 @@ float4 main(PSInput inp) : SV_Target0
         vigWeight = r260.w * falloff;
     }
 
+    const float2 r050 = CB2(80);
     [branch]
     if (asuint(r050.x) != 0u)
     {
@@ -232,7 +232,6 @@ float4 main(PSInput inp) : SV_Target0
     const float luma = mad(0.07209999859333038330078125f, color.b,
                            mad(0.2125000059604644775390625f, color.r,
                                0.7153999805450439453125f * color.g));
-    const float lumaTerm = 0.039999999105930328369140625f * rcp(0.039999999105930328369140625f + luma);
 
     // Apply vignette color tint.
     [branch]
@@ -357,7 +356,6 @@ float4 main(PSInput inp) : SV_Target0
 
             float4 toneFirst  = asfloat(toneBuf.Load4(16u + toneShift));
             float4 toneSecond = asfloat(toneBuf.Load4(32u + toneShift));
-            float2 toneTail   = asfloat(toneBuf.Load2(48u + toneShift));
 
             float w1 = saturate(((linDepth < toneFirst.z)
                                  ? saturate((linDepth - toneFirst.x) * toneFirst.y)
@@ -367,16 +365,17 @@ float4 main(PSInput inp) : SV_Target0
 
             Texture2D<float4> maskTex = ResourceDescriptorHeap[view_slot(tabB, 1120u)];
             float3 maskRGB = maskTex.Sample(s1, uv).rgb;
+            float maskLuma = mad(0.072200000286102294921875f, maskRGB.b,
+                                 mad(0.2125999927520751953125f, maskRGB.r,
+                                     0.715200006961822509765625f * maskRGB.g));
             Texture3D<float4> lut3d3 = ResourceDescriptorHeap[view_slot(tabB, 192u)];
             float3 lut3 = lut3d3.SampleLevel(s1, mad(0.96969699859619140625f, color, 0.01515151560306549072265625f), 0.0f).rgb;
 
+            float2 toneTail   = asfloat(toneBuf.Load2(48u + toneShift));
             float w2 = saturate(((linDepth < toneSecond.w)
                                  ? saturate((linDepth - toneSecond.y) * toneSecond.z)
                                  : saturate(mad(-toneTail.x, linDepth - toneSecond.w, 1.0f)))
                                 + toneTail.y);
-            float maskLuma = mad(0.072200000286102294921875f, maskRGB.b,
-                                 mad(0.2125999927520751953125f, maskRGB.r,
-                                     0.715200006961822509765625f * maskRGB.g));
             color = mad((lut3 - color) * w2, maskLuma, color);
         }
 
@@ -520,6 +519,7 @@ float4 main(PSInput inp) : SV_Target0
     }
 
     // Scotopic / low-light desaturation tint (rows 0x450, 0x460).
+    const float lumaTerm = 0.039999999105930328369140625f * rcp(0.039999999105930328369140625f + luma);
     const float2 r460 = CB2(1120);
     const float scotW = saturate(mad(lumaTerm, r460.x, r460.y));
     [branch]

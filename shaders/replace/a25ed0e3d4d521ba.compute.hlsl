@@ -81,8 +81,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // 2. Load Z halo faces (first 32 threads cover Z- and Z+ 4x4 faces).
     if (gtid.z < 2u)
     {
-        int3 zFace = int3(local.xy, local.z * 5 - 1);
-        g_tile[tile_index(zFace)] = srcTex[baseCoord + zFace].x;
+        // Planes 0 and 1 reach faces -1 and 4 relative to the same center.
+        int dz = local.z == 0 ? -1 : 3;
+        g_tile[centerIdx + dz * strideZ] = srcTex[p + int3(0, 0, dz)].x;
     }
 
     // 3. Load X and Y halo faces (all 64 threads cover the 4x4x4 = 64 face cells).

@@ -83,7 +83,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
         out0 = max(l0, l1);
     }
 
-    float out1 = (cA.z > 0.0f) ? lutTex.SampleLevel(s1, float2(cA.z, h), 0.0f).z : 0.0f;
+    // Empty center texels need no Z lookup, even when blur is enabled.
+    float out1 = 0.0f;
+    [branch]
+    if (cA.z > 0.0f)
+        out1 = lutTex.SampleLevel(s1, float2(cA.z, h), 0.0f).z;
 
     // Per-channel optional 5-tap diagonal box blur.
     // If the two map A radii match, their four sample coordinates are
@@ -135,21 +139,22 @@ void main(uint3 dtid : SV_DispatchThreadID)
         out1 *= 0.2f;
     }
 
-    // Keep each height-specific center with its blur. Only the upper
-    // half needs the second map descriptor.
+    // Only one height channel can contribute. Start its radius load
+    // before the center LUT lookup, keeping map B exclusive to the upper half.
+    const bool lower = h < 0.5f;
+    float radius = asfloat(cb.Load(cbBase + (lower ? 3236u : 3348u)));
     float out2 = 0.0f;
     float out3 = 0.0f;
-    if (h < 0.5f)
+    if (lower)
     {
         if (cA.w > 0.0f)
         {
             out2 = lutTex.SampleLevel(s1, float2(cA.w, h), 0.0f).w;
         }
-        float r2 = asfloat(cb.Load(cbBase + 3236u));
         [branch]
-        if (r2 > 0.0f)
+        if (radius > 0.0f)
         {
-            float2 stepUV = invDim.xy * r2;
+            float2 stepUV = invDim.xy * radius;
             [unroll]
             for (int i = 0; i < 4; ++i)
             {
@@ -170,11 +175,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
             out3 = lutTex.SampleLevel(s1, float2(cB, h), 0.0f).w;
         }
-        float r3 = asfloat(cb.Load(cbBase + 3348u));
         [branch]
-        if (r3 > 0.0f)
+        if (radius > 0.0f)
         {
-            float2 stepUV = invDim.xy * r3;
+            float2 stepUV = invDim.xy * radius;
             [unroll]
             for (int i = 0; i < 4; ++i)
             {
