@@ -2477,7 +2477,7 @@ fn elastic_floor(base: u64, pressure_base: u64, card: u64, target: u64) -> u64 {
 /// `calm` frames without any, and the card's use against its target, of it
 /// `room` free in the texture heaps for the pool's next textures.
 /// If growth cannot use that room, being over target takes precedence
-/// over continued refusals.
+/// over continued refusals (VODKA v0.8.1 `7132b81`, #3521, GPL-3.0-or-later).
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -4407,6 +4407,26 @@ mod tests {
         for off in ["0", "off", " OFF ", "false", "no"] {
             assert!(!parse_refusal_park(Some(off)), "{off:?} opts out");
         }
+    }
+
+    #[test]
+    fn sustained_refusals_reset_on_free_or_success_and_stay_local_to_the_kind() {
+        reset_refusal_spin();
+        let kind = RefusalKind::CpuSlots(2);
+        for epoch in [4, 5] {
+            for expected in 1..=REFUSAL_YIELD_THRESHOLD {
+                assert_eq!(note_refusal(kind, epoch), expected);
+            }
+            assert_eq!(note_refusal(RefusalKind::Budget, epoch), 1);
+            assert_eq!(
+                refusal_backoff_with(note_refusal(kind, epoch), true),
+                RefusalBackoff::Sleep(Duration::from_millis(1))
+            );
+        }
+        reset_refusal_spin();
+        assert_eq!(note_refusal(kind, 5), 1);
+        assert_eq!(note_refusal(RefusalKind::Budget, 5), 1);
+        reset_refusal_spin();
     }
 
     #[test]
