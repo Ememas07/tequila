@@ -92,13 +92,12 @@ precise float codeOffset(uint word)
 // in row six. Keep the maximum in channel order for NaNs and signed zero.
 precise float layerDensity(float4 weights, float altitude, float3 a, float3 b, bool lightRay, float4 curve)
 {
-    precise float curveSpan = curve.w - curve.z;
     precise float density = 0.0f;
     [loop]
     for (uint row = 186u; row < 214u; row += 7u)
     {
         precise float w = weights.x;
-        weights = weights.yzwx;
+        weights = float4(weights.yzw, 0.0f);
         if (!(w > 0.0f)) continue;
         precise float4 n0 = medium[row + 3];
         precise float4 n1 = medium[row + 4];
@@ -126,7 +125,10 @@ precise float layerDensity(float4 weights, float altitude, float3 a, float3 b, b
         else
             delta = w - value;
         precise float blend = saturate(mad(abs(delta), curve.y, curve.x));
-        density = max(density, mad(curveSpan, blend, curve.z) * value);
+        density = max(density, mad(curve.w, blend, curve.z) * value);
+        // Both callers saturate the running maximum. Further layers
+        // cannot lower it, even when a later candidate is NaN.
+        if (density >= 1.0f) break;
     }
     return density;
 }
@@ -404,6 +406,8 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     int nextSlice = 0;
     if (writeSlices)
         nextSlice = sliceIndex(0.0f, invSliceRange, sliceScale, v288);
+    // The height threshold and the two resolve scales are adjacent.
+    precise float3 sceneHeightScale = sceneData.Load<float3>(1756u + sceneBias);
     if (((cutoff < 1.0f) & (rayStart <= rayEnd)))
     {
         // March setup. State carried across steps is local to each pixel.
@@ -421,10 +425,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
         precise float v480 = v478.y;
         precise float v481 = v478.z;
         precise float v482 = v478.w;
-        precise float4 v483 = medium[153u];
-        precise float v484 = v483.x;
-        precise float v485 = v483.y;
-        precise float v486 = v483.z;
         precise float4 v487 = medium[160u];
         precise float v488 = v487.x;
         precise float v490 = v487.z;
@@ -495,7 +495,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
         precise float invStepRange = 1.0f / v460;
         // Hoist the scalar view data. Load the two wide lighting vectors
         // at their uses to keep seven components out of the nested loops.
-        precise float v1288 = sceneData.Load<float>(1756u + sceneBias);
         precise float2 v2482 = skyData.Load<float2>(1024u + skyBias);
         uint lightBias = (biasBits >> 4u) & 12u;
         precise float v2543 = lightData.Load<float>(240u + lightBias);
@@ -503,10 +502,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
         precise float v3347 = sceneData.Load<float>(1224u + sceneBias);
         precise float invSkyLayers = 1.0f / float(v2579);
         precise float invHeight = 1.0f / medium[138u].z;
-        precise float4 v1417 = medium[31u];
-        // Only the optional modulation path needs the six table words.
-        // Carry their base so those six values need no loop registers.
-        uint v1483 = asuint(v1417.z) * 3u;
+        precise float invFalloff = 1.0f / (1.00000001e-7f + medium[167u].w);
 
         uint marchStep = 0u;
         precise float scatterR = 0.0f;
@@ -553,7 +549,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             precise float height = saturate((((v671 - v301) - v292) * v294));
             precise float v852 = sqrt(mad(v1638, v1638, mad(v1636, v1636, v1637 * v1637)));
             precise float layerScale = medium[63u].x;
+            // Compute the span once for both marches, outside the light loop.
             precise float4 curve = medium[149u];
+            curve.w -= curve.z;
             precise float4 v902 = medium[123u];
             precise float4 v906 = medium[124u];
             bool inLayer = (v493 > height) & (0.0f < height);
@@ -775,14 +773,14 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                     precise float3 startPos = shadowSpace(origin + mad(rayDistance, direction, base));
                     precise float3 endPos = shadowSpace(origin + mad(stepLength + rayDistance, direction, base));
                     precise float3 delta = endPos - startPos;
-                    precise float last = (-1.0f + jitter) + taps;
                     precise float3 firstTap = mad(jitter * invTaps, delta, startPos);
-                    precise float3 lastTap = mad(last * invTaps, delta, startPos);
                     Projection first = projectShadow(firstTap, limit, checkDepth, firstCascade);
                     if (validShadow(first))
                     {
                         haveShadow = true;
                         precise float3 tint = shadowTint(centerUV, center.p.z);
+                        precise float last = (-1.0f + jitter) + taps;
+                        precise float3 lastTap = mad(last * invTaps, delta, startPos);
                         Projection finalTap = projectShadow(lastTap, limit, checkDepth, firstCascade);
                         precise float2 uv0 = atlasUV(first);
                         precise float2 uv1 = atlasUV(finalTap);
@@ -862,13 +860,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 v705 = v665;
                 v706 = v664;
             }
-            precise float v709 = sqrt((v411 * clippedDistance));
-            precise float4 v714 = t20.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
-            precise float4 v718 = t12.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
             precise float v722 = mad(v477, v704, (mad(v475, v705, (v476 * v706))));
-            precise float4 v723 = t18.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
-            precise float4 v727 = t22.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
-            precise float4 v731 = t19.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
             precise float v735 = -0.0f - v722;
             precise float v736 = mad(v735, v476, v706);
             precise float v737 = mad(v735, v475, v705);
@@ -890,9 +882,15 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             precise float4 v800 = medium[72u];
             precise float v806 = mad((v748.y - v749), (saturate(mad(v671, v750.y, v750.z))), v749);
             precise float v807 = (0.0000999999975f * (mad((v744.y + -1.0f), saturate(v780), 1.0f))) * v806;
+            precise float v709 = sqrt((v411 * clippedDistance));
+            precise float4 v714 = t20.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
+            precise float4 v718 = t12.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
+            precise float4 v731 = t19.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
             // Consume all three samples here. Only their weighted RGB
             // contributes to the later integration.
             precise float3 volumeRGB = (v796.xyz * mad(mad(v718.xyz, v616, v714.xyz * v559), v758, v731.xyz)) * v807;
+            precise float4 v723 = t18.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
+            precise float4 v727 = t22.SampleLevel(s1, float3(uvX, uvY, v709), 0.0f);
             precise float v808 = v807 * v723.x;
             precise float v809 = v807 * v723.y;
             precise float v810 = v807 * v723.z;
@@ -969,7 +967,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             precise float v1411;
             precise float v1412;
             precise float v1413;
-            if (v1288 > sampleZ)
+            if (sceneHeightScale.x > sampleZ)
             {
                 precise float4 v1295 = medium[164u];
                 precise float v1300 = v902.w * (saturate(mad(clippedDistance, v1295.x, v1295.y)));
@@ -997,7 +995,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 precise float4 v1349 = t8.SampleLevel(s5, float2((mad(v1328.x, (v1323 + sampleX), v1331.x)), v1345), 0.0f);
                 precise float v1351 = v1349.y;
                 precise float v1356 = v1349.x - v1327;
-                precise float v1360 = (v1356 == 0.0f) ? 0.0f : (v1356 * (1.0f / (1.00000001e-7f + medium[167u].w)));
+                precise float v1360 = (v1356 == 0.0f) ? 0.0f : (v1356 * invFalloff);
                 precise float v1364 = (sampleZ < (v1351 - medium[179u].x)) ? 0.0f : 1.0f;
                 precise float v1366 = saturate(v1360) * v1349.z;
                 // A hit exits immediately, so the previous step cannot have hit.
@@ -1078,6 +1076,8 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             precise float v1452 = v1423 ? v1451 : v1413;
             precise float v1455 = (v1411 == 0.0f) ? 0.0f : (v1424 * v1411);
             precise float v1456 = v1423 ? v1455 : v1411;
+            // Keep the modulation row local and form its table base only on demand.
+            precise float4 v1417 = medium[31u];
             precise float v1460 = saturate((mad(v1417.x, rayDistance, v1417.y)));
             precise float v1630;
             precise float v1631;
@@ -1092,6 +1092,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 precise float4 v1479 = medium[30u];
                 precise float v1480 = v1479.z;
                 precise float v1482 = v1480 * sampleX;
+                uint v1483 = asuint(v1417.z) * 3u;
                 precise float v1484 = v1480 * sampleY;
                 precise float v1486 = v1479.w * sampleZ;
                 precise float v1493 = v1420.x * v1436;
@@ -1190,14 +1191,14 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             precise float v2541 = mad((v2489 * (0.886227548f * (v2499.y - v2505))), v2530, (v2489 * (0.886227548f * v2505)));
             precise float v2544 = v2543;
             precise float v2546 = mad((v2489 * (0.886227548f * (v2499.x - v2504))), v2530, (v2489 * (0.886227548f * v2504)));
-            precise float v2549 = v2541 * v1432;
             precise float v2551 = mad((v2489 * (0.886227548f * (v2499.z - v2506))), v2530, (v2489 * (0.886227548f * v2506)));
-            precise float v2552 = v2546 * v1432;
-            precise float v2557 = v2551 * v1432;
             precise float v2563 = mad(v491, (filtered.z - v1715), v1715);
             precise float v2564 = mad(v491, (filtered.y - v1715), v1715);
             precise float v2566 = mad(v491, (filtered.x - v1715), v1715);
             precise float v2571 = (v2483 == 0.0f) ? 0.0f : (v2483 * (log2(mad(v2482.y, sampleDistance, 1.0f))));
+            precise float v2549 = v2541 * v1432;
+            precise float v2552 = v2546 * v1432;
+            precise float v2557 = v2551 * v1432;
             precise float v2612;
             precise float v2613;
             precise float v2614;
@@ -1221,6 +1222,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 v2613 = v2557;
                 v2614 = v2552;
             }
+            precise float v2681 = sqrt((mad(v2557, v2557, (mad(v2552, v2552, (v2549 * v2549))))));
             precise float v2615 = v796.w;
             precise float v2619 = medium[161u].z * v1405;
             precise float v2620 = v2619 * v2614;
@@ -1242,7 +1244,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 v2679 = 0.0f;
                 v2680 = 0.0f;
             }
-            precise float v2681 = sqrt((mad(v2557, v2557, (mad(v2552, v2552, (v2549 * v2549))))));
             bool v2683 = 0.0f < v1456;
             precise float v2685 = saturate((1.25f * height));
             precise float v2690 = v2683 ? (mad((v619 * v1456), v2685, v2680)) : v2680;
@@ -1431,8 +1432,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 nextSlice = sliceIndex(nextDistance, invSliceRange, sliceScale, v288);
                 if (firstSlice < nextSlice)
                 {
-                    uint sliceGuard = 0u;
                     uint sliceZ = asuint(firstSlice);
+                    // Unsigned addition wraps with the cursor. Test completion
+                    // first so exactly 4096 writes still succeed.
+                    uint sliceStop = sliceZ + 4096u;
                     [loop]
                     while (true)
                     {
@@ -1443,9 +1446,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                         {
                             break;
                         }
-                        uint v3623 = sliceGuard + 1u;
-                        if (v3623 >= 4096u) return;
-                        sliceGuard = v3623;
+                        if (v3620 == sliceStop) return;
                         sliceZ = v3620;
                     }
                 }
@@ -1503,8 +1504,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 precise float v3570 = -0.0f - medium[157u].x;
                 precise float v3571 = mad((-1.0f + (exp2((asfloat(v3513.w) * (medium[156u].z * (float(asint(v3554)))))))), v3570, nextDistance);
                 precise float v3575 = saturate((mad((-0.0f - (saturate((1.0f - v3547)))), v3489, v3541.x)));
-                precise float v3577 = mad((v486 + -1.0f), v3575, 1.0f);
-                precise float v3582 = v3577 * (mad(v3567, (mad((mad(v3489, (v485 + -1.0f), 1.0f)), v484, -0.100000001f)), 0.100000001f));
+                precise float3 stepParams = medium[153u].xyz;
+                precise float v3577 = mad((stepParams.z + -1.0f), v3575, 1.0f);
+                precise float v3582 = v3577 * (mad(v3567, (mad((mad(v3489, (stepParams.y + -1.0f), 1.0f)), stepParams.x, -0.100000001f)), 0.100000001f));
                 precise float v3583 = (mad(0.100000001f, (1.0f - (max(max(nextTransR, nextTransG), nextTransB))), 1.0f)) * (v3556.x - max(0.0f, v3571));
                 distanceState = max(0.0f, v3547 - v3575);
                 v3587 = min(v3582, v3583);
@@ -1569,8 +1571,8 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     if (writeSlices & (nextSlice < 68))
     {
         int endSlice = sliceIndex(rayEnd, invSliceRange, sliceScale, v288);
-        uint tailGuard = 0u;
         uint tailZ = asuint(nextSlice);
+        uint tailStop = tailZ + 4096u;
         [loop]
         while (true)
         {
@@ -1582,9 +1584,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
             {
                 break;
             }
-            uint v3712 = tailGuard + 1u;
-            if (v3712 >= 4096u) return;
-            tailGuard = v3712;
+            if (v3709 == tailStop) return;
             tailZ = v3709;
         }
     }
@@ -1623,7 +1623,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     if ((v3725 < v3672) & hitMedium)
     {
         precise float2 v3762 = sceneData.Load<float2>(1772u + sceneBias);
-        precise float2 v3766 = sceneData.Load<float2>(1760u + sceneBias);
+        precise float2 v3766 = sceneHeightScale.yz;
         precise float v3770 = mad(v3766.y, mad(v3672, v152, v455), v3762.y);
         precise float4 v3773 = t24.SampleLevel(s0, float2((mad(v3766.x, mad(v3672, v151, v454), v3762.x)), v3770), 0.0f);
         precise float4 v3777 = v3869;
