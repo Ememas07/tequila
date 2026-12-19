@@ -505,6 +505,62 @@ fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
 #[used]
 static BUILD_ID: &str = concat!("TEQUILA-BUILD-ID:", env!("TEQUILA_BUILD_ID"), ";");
 
+// Adapted from VODKA v0.8.1 (da4549a), GPL-3.0-or-later.
+fn portable_directory(dir: &Path) -> bool {
+    // Native Windows file lookup accepts mixed-case marker names.
+    ["tequila-portable.txt", "vodka-portable.txt", "launcher-config.json"]
+        .iter()
+        .any(|name| dir.join(name).is_file())
+}
+
+#[test]
+fn portable_markers_and_existing_config_each_enable_portable_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in ["tequila-portable.txt", "vodka-portable.txt", "launcher-config.json"] {
+        let path = dir.join(name);
+        fs::write(&path, b"").unwrap();
+        assert!(portable_directory(dir), "{name}");
+        fs::remove_file(path).unwrap();
+        assert!(!portable_directory(dir));
+    }
+}
+
+#[test]
+fn portable_mode_requires_a_marker_file_or_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(!portable_directory(tmp.path()));
+    fs::create_dir(tmp.path().join("tequila-portable.txt")).unwrap();
+    fs::write(tmp.path().join("launcher-config.json.bak"), b"").unwrap();
+    assert!(!portable_directory(tmp.path()));
+}
+
+#[cfg(windows)]
+#[test]
+fn portable_marker_accepts_mixed_case_on_windows() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("Tequila-Portable.TXT"), b"").unwrap();
+    assert!(portable_directory(tmp.path()));
+}
+
+#[test]
+fn portable_defaults_use_the_launcher_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("vodka-portable.txt"), b"").unwrap();
+    let base = Some(dir).filter(|dir| portable_directory(dir)).unwrap();
+    let paths = Config::initial(base).paths;
+    let overridden = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
+    // Like VODKA #709, explicit overrides and packaged game data take precedence.
+    let packaged = paths.game_dir.join("data");
+    if !overridden("LARP_DATA_DIR") && !(packaged.is_absolute() && packaged.is_dir()) {
+        assert_eq!(paths.data_dir, dir.join("data"));
+    }
+    if !overridden("LARP_CACHE_DIR") {
+        assert_eq!(paths.cache_dir, dir.join("cache"));
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     platform::dll_search::restrict();
@@ -518,10 +574,7 @@ fn main() {
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
-                .filter(|dir| {
-                    dir.join("launcher-config.json").is_file()
-                        || dir.join("tequila-portable.txt").is_file()
-                });
+                .filter(|dir| portable_directory(dir));
             let base = if let Some(dir) = portable {
                 dir
             } else if user_data.is_dir() {
