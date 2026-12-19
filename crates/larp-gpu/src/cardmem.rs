@@ -906,6 +906,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     let recovering = step_recovery(recovery, card);
     check_wddm_spill_guard(card);
     reclaim_tick();
+    rollback_tick(card);
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
@@ -1004,6 +1005,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // `[cycles, objects, bytes, fallbacks, failures]` of the spilled-VRAM
     // recovery ([`reclaim_tick`]).
     let reclaim = crate::residency::reclaim_counts();
+    // The idle heap rollback ([`idle_rollback`]): begun, heap bytes given back.
+    let [rollbacks, rolled_back] = rollback_counts();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
@@ -1040,6 +1043,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         spill_trims = SPILL_TRIMS.load(Relaxed),
         spill_reclaims = reclaim[0],
         spill_reclaimed_mb = mb(reclaim[2]),
+        idle_rollback = idle_rollback(),
+        idle_rollbacks = rollbacks,
+        idle_rolled_back_mb = mb(rolled_back),
         pc_shared_mb = mb(SHARED_USED.load(Relaxed)),
         no_pool_mb = mb(no_pool),
         // The copies' card heaps (`crate::ownedslab`): copies alive in them
@@ -1391,8 +1397,168 @@ pub(crate) fn small_card_headroom() -> bool {
 /// copy placement cap, or sooner if the card is within 256 MiB of its target.
 /// A copy can still spill earlier because [`may_place`] also counts the
 /// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
+///
+/// While an idle rollback runs ([`idle_rollback`]) a card over
+/// [`SHARE_UNDER`] checks at any use: the stranded space has stayed past its
+/// floor for seconds, and the calm compaction slices drain it. A tight card
+/// keeps its threshold (its GPU detile arenas go by it); it already checks
+/// from 72% of its budget, where the rollback lowers the slack it waits for
+/// (`crate::texheap::compaction_wanted`).
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    compaction_threshold_for(f, upscaler_on())
+    rollback_threshold(f, idle_rollback()).unwrap_or_else(|| compaction_threshold_for(f, upscaler_on()))
+}
+
+/// [`compaction_threshold`] while an idle rollback runs (`rolling`): none
+/// on a card over [`SHARE_UNDER`], the usual one on a tight card.
+fn rollback_threshold(f: Figures, rolling: bool) -> Option<u64> {
+    (rolling && f.budget >= SHARE_UNDER).then_some(0)
+}
+
+// ---------------------------------------------------------------------------
+// Idle heap rollback (Tequila v0.4.4 Wave D).
+//
+// The streamed textures' heaps (`crate::texheap`) go back only when empty,
+// and the compaction that empties them (`crate::mips` `compact`) checks only
+// near the placement cap. Under that, the space a scene leaves behind stays
+// held: daytime textures' heaps at dusk, once night's streetlamp shadows and
+// emissives have streamed in, or a heavy scene's after Photo Mode, an
+// elevator or a scene change ("FreeH" 867 MB in a steady run on a 16 GB
+// card). When the stranded space stays past a floor by the card's size for
+// [`ROLLBACK_IDLE_MS`], the compaction's calm slices (at most 8 MiB and 12
+// textures a look, never a new heap) move the textures of the sparsest heaps
+// into fuller ones; each emptied heap goes back after the fence of the last
+// list that names its textures. Paced: at most [`ROLLBACK_BLOCKS_PER_SECOND`]
+// blocks a second; a heap made meanwhile (the title wants the room) or
+// [`ROLLBACK_FUTILE_MS`] without one given back rests it for
+// [`ROLLBACK_REST_MS`]. The floor stays as a warm reserve, at least three
+// blocks: the allocator's own empty spare per pool among them.
+
+/// How long the stranded space stays past its floor before a rollback.
+const ROLLBACK_IDLE_MS: u64 = 8_000;
+/// The most heap bytes, in blocks, a rollback gives back each second.
+const ROLLBACK_BLOCKS_PER_SECOND: u64 = 2;
+/// A rollback that gave nothing back for this long rests.
+const ROLLBACK_FUTILE_MS: u64 = 5_000;
+/// How long a rollback rests after a heap was made or after a futile run.
+const ROLLBACK_REST_MS: u64 = 15_000;
+
+/// The stranded space a card keeps as its warm reserve: 128 MiB under
+/// [`SHARE_UNDER`] (8 to 10 GB cards), 320 MiB through 16 GiB, 384 MiB on
+/// larger ones, and never under three of the allocator's blocks.
+fn rollback_floor(budget: u64, block: u64) -> u64 {
+    let floor = if budget < SHARE_UNDER {
+        128 << 20
+    } else if budget <= 16 << 30 {
+        320 << 20
+    } else {
+        384 << 20
+    };
+    floor.max(block.saturating_mul(3))
+}
+
+/// The rollback's state, stepped once a frame ([`pressure_tick`]).
+#[derive(Debug, Default)]
+struct Rollback {
+    /// Since when the stranded space has stayed at or past the floor.
+    above_since: Option<u64>,
+    /// The second being paced: its start and the heaps' bytes then.
+    second: Option<(u64, u64)>,
+    /// The heaps' bytes at the last step of a rollback, and when the last
+    /// heap went back (or the rollback began).
+    last_heaps: u64,
+    progress_at: u64,
+    /// No rollback before this.
+    rest_until: u64,
+    /// Rollbacks begun and heap bytes given back in them, for the summary.
+    starts: u64,
+    released: u64,
+}
+
+impl Rollback {
+    const NEW: Self =
+        Rollback { above_since: None, second: None, last_heaps: 0, progress_at: 0, rest_until: 0, starts: 0, released: 0 };
+
+    fn end(&mut self) {
+        self.above_since = None;
+        self.second = None;
+    }
+
+    fn rest(&mut self, now: u64) {
+        self.end();
+        self.rest_until = now.saturating_add(ROLLBACK_REST_MS);
+    }
+
+    /// Whether the compaction may give heaps back now, for the texture heaps'
+    /// bytes `heaps`, `taken` of them, a card of `budget` and the allocator's
+    /// `block`.
+    fn step(&mut self, now: u64, budget: u64, heaps: u64, taken: u64, block: u64) -> bool {
+        if self.second.is_some() {
+            if heaps > self.last_heaps {
+                // A heap was made: the title wants the room. Never trade one
+                // heap made for one given back.
+                self.rest(now);
+                return false;
+            }
+            if heaps < self.last_heaps {
+                self.released += self.last_heaps - heaps;
+                self.progress_at = now;
+            }
+            self.last_heaps = heaps;
+        }
+        if budget == 0 || block == 0 || now < self.rest_until || heaps.saturating_sub(taken) < rollback_floor(budget, block) {
+            self.end();
+            return false;
+        }
+        let since = *self.above_since.get_or_insert(now);
+        if now.saturating_sub(since) < ROLLBACK_IDLE_MS {
+            return false;
+        }
+        let Some((start, at_start)) = self.second else {
+            self.starts += 1;
+            self.second = Some((now, heaps));
+            self.last_heaps = heaps;
+            self.progress_at = now;
+            return true;
+        };
+        if now.saturating_sub(self.progress_at) >= ROLLBACK_FUTILE_MS {
+            self.rest(now);
+            return false;
+        }
+        let (start, at_start) = if now.saturating_sub(start) >= 1_000 { (now, heaps) } else { (start, at_start) };
+        self.second = Some((start, at_start));
+        at_start.saturating_sub(heaps) < block.saturating_mul(ROLLBACK_BLOCKS_PER_SECOND)
+    }
+}
+
+static ROLLBACK: Mutex<Rollback> = Mutex::new(Rollback::NEW);
+/// [`Rollback::step`]'s answer, read without a lock by the compaction.
+static ROLLING_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether an idle rollback runs now (module section above): the texture
+/// heaps' compaction then works under the placement cap.
+pub(crate) fn idle_rollback() -> bool {
+    ROLLING_BACK.load(Relaxed)
+}
+
+fn rollback_tick(card: Option<Figures>) {
+    let Ok(mut r) = ROLLBACK.try_lock() else { return };
+    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
+    let budget = pressure_figures(card).map_or(0, |f| f.budget);
+    let on = r.step(crate::host::now_ms(), budget, heaps, taken, crate::texheap::block());
+    if on != ROLLING_BACK.swap(on, Relaxed) {
+        tracing::debug!(
+            on,
+            stranded_mb = heaps.saturating_sub(taken) >> 20,
+            released_mb = r.released >> 20,
+            "card memory: idle texture heap rollback"
+        );
+    }
+}
+
+/// Rollbacks begun and the heap bytes they gave back, for the summary.
+fn rollback_counts() -> [u64; 2] {
+    let r = ROLLBACK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    [r.starts, r.released]
 }
 
 pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
@@ -2309,6 +2475,125 @@ mod tests {
         assert!(g.observe(card, burst).trim);
         let mut g = WddmSpillGuard::new();
         assert!(!g.observe(card, burst).spares() && !g.observe(card, burst).spares());
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// Steps `r` every 100 ms from `from` through `to` with fixed heaps.
+    fn hold(r: &mut Rollback, from: u64, to: u64, budget: u64, heaps: u64, taken: u64, block: u64) -> bool {
+        let mut on = false;
+        for now in (from..=to).step_by(100) {
+            on = r.step(now, budget, heaps, taken, block);
+        }
+        on
+    }
+
+    #[test]
+    fn rollback_floors_follow_the_card_and_keep_three_blocks() {
+        assert_eq!(rollback_floor(EIGHT_GB_BUDGET, 32 * MIB), 128 * MIB);
+        assert_eq!(rollback_floor(SHARE_UNDER - 1, 32 * MIB), 128 * MIB);
+        assert_eq!(rollback_floor(SHARE_UNDER, 32 * MIB), 320 * MIB);
+        assert_eq!(rollback_floor(15 * GIB, 64 * MIB), 320 * MIB);
+        assert_eq!(rollback_floor(16 * GIB, 128 * MIB), 384 * MIB);
+        assert_eq!(rollback_floor(22 * GIB, 128 * MIB), 384 * MIB);
+        assert_eq!(rollback_floor(EIGHT_GB_BUDGET, 64 * MIB), 192 * MIB);
+    }
+
+    /// Dusk on a 16 GB card: night's lamps stream in, daytime textures leave
+    /// 640 MiB stranded. Nothing moves until it has stayed for the idle time;
+    /// the heaps go back at most two blocks a second; the rollback ends at
+    /// its floor, which stays as the warm reserve.
+    #[test]
+    fn a_night_burst_rolls_back_paced_to_the_warm_reserve() {
+        let (budget, block) = (15 * GIB, 64 * MIB);
+        let taken = 5 * GIB;
+        let mut heaps = taken + 640 * MIB;
+        let mut r = Rollback::default();
+        assert!(!hold(&mut r, 0, ROLLBACK_IDLE_MS - 100, budget, heaps, taken, block));
+        assert!(r.step(ROLLBACK_IDLE_MS, budget, heaps, taken, block));
+        assert_eq!(r.starts, 1);
+        // Two blocks within one second pause it until the next.
+        let mut now = ROLLBACK_IDLE_MS + 100;
+        heaps -= block;
+        assert!(r.step(now, budget, heaps, taken, block));
+        now += 100;
+        heaps -= block;
+        assert!(!r.step(now, budget, heaps, taken, block), "two blocks in a second are the most");
+        assert!(!r.step(now + 500, budget, heaps, taken, block));
+        now = ROLLBACK_IDLE_MS + 1_000;
+        assert!(r.step(now, budget, heaps, taken, block), "a new second goes on");
+        // Down to the floor: ended, the reserve kept, the bytes counted.
+        heaps -= 4 * block;
+        assert!(heaps - taken < rollback_floor(budget, block));
+        assert!(!r.step(now + 100, budget, heaps, taken, block));
+        assert_eq!(r.released, 6 * block);
+        assert!(r.above_since.is_none() && r.second.is_none());
+        // Back to steady: the reserve stays, however long.
+        assert!(!hold(&mut r, now + 200, now + 60_000, budget, heaps, taken, block));
+        assert_eq!(r.starts, 1);
+    }
+
+    /// The stranded space must stay past the floor for the whole idle time: a
+    /// dip under it starts the wait again.
+    #[test]
+    fn a_rollback_waits_for_the_stranded_space_to_settle() {
+        let (budget, block, taken) = (12 * GIB, 64 * MIB, 4 * GIB);
+        let high = taken + GIB;
+        let mut r = Rollback::default();
+        assert!(!hold(&mut r, 0, 7_000, budget, high, taken, block));
+        assert!(!r.step(7_100, budget, taken + 100 * MIB, taken, block));
+        assert!(!hold(&mut r, 7_200, 7_200 + ROLLBACK_IDLE_MS - 100, budget, high, taken, block));
+        assert!(r.step(7_200 + ROLLBACK_IDLE_MS, budget, high, taken, block));
+    }
+
+    /// A heap made while a rollback runs (the title wants the room again) or
+    /// a run that gives nothing back rests it: no thrash.
+    #[test]
+    fn growth_or_futility_rests_the_rollback() {
+        let (budget, block, taken) = (16 * GIB, 64 * MIB, 6 * GIB);
+        let heaps = taken + GIB;
+        let mut r = Rollback::default();
+        assert!(hold(&mut r, 0, ROLLBACK_IDLE_MS, budget, heaps, taken, block));
+        let now = ROLLBACK_IDLE_MS + 100;
+        assert!(!r.step(now, budget, heaps + block, taken, block));
+        assert_eq!(r.rest_until, now + ROLLBACK_REST_MS);
+        assert!(!hold(&mut r, now, now + ROLLBACK_REST_MS - 100, budget, heaps, taken, block));
+        let back = now + ROLLBACK_REST_MS;
+        assert!(!hold(&mut r, back, back + ROLLBACK_IDLE_MS - 100, budget, heaps, taken, block));
+        let start = back + ROLLBACK_IDLE_MS;
+        assert!(r.step(start, budget, heaps, taken, block));
+        assert_eq!(r.starts, 2);
+        // Nothing given back for the futile time: rests.
+        assert!(hold(&mut r, start + 100, start + ROLLBACK_FUTILE_MS - 100, budget, heaps, taken, block));
+        assert!(!r.step(start + ROLLBACK_FUTILE_MS, budget, heaps, taken, block));
+        assert_eq!(r.rest_until, start + ROLLBACK_FUTILE_MS + ROLLBACK_REST_MS);
+    }
+
+    #[test]
+    fn no_rollback_without_a_budget_or_an_allocator() {
+        let mut r = Rollback::default();
+        assert!(!hold(&mut r, 0, 30_000, 0, 8 * GIB, GIB, 64 * MIB));
+        assert!(!hold(&mut r, 0, 30_000, 16 * GIB, 8 * GIB, GIB, 0));
+        assert_eq!(r.starts, 0);
+    }
+
+    /// A rollback opens the compaction's check under the placement cap only
+    /// on cards at or over [`SHARE_UNDER`] (10 GiB, every vendor): a tight
+    /// card keeps its threshold, which its GPU detile arenas go by.
+    #[test]
+    fn a_rollback_lowers_the_compaction_check_only_from_ten_gib() {
+        assert_eq!(SHARE_UNDER, 10 << 30);
+        for budget in [EIGHT_GB_BUDGET, 9 * GIB, SHARE_UNDER - 1] {
+            let f = Figures { budget, system: budget, used: budget / 2 };
+            assert_eq!(rollback_threshold(f, true), None);
+            assert!(share_by_budget(budget) && rollback_floor(budget, 32 * MIB) == 128 * MIB);
+        }
+        for budget in [SHARE_UNDER, 12 * GIB, 16 * GIB, 24 * GIB] {
+            let f = Figures { budget, system: budget, used: budget / 2 };
+            assert_eq!(rollback_threshold(f, true), Some(0));
+            assert_eq!(rollback_threshold(f, false), None);
+            assert!(!share_by_budget(budget));
+        }
     }
 
     /// Tequila 0.4.3 invariant: alias pools are shared only under 10 GiB, on
