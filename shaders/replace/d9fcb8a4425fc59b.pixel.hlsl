@@ -36,7 +36,7 @@
 //   chooses between the dithered (lod <= 0) and the cutoff alpha test. Both tests are evaluated
 //   (the cutoff dword is a uniform root-view load) and the query runs only in waves where a live
 //   lane's two tests disagree; elsewhere either answer is the same. Opaque ground (alpha >= 0.5,
-//   cutoff <= alpha) never queries. It also runs after the second kill, not before it.
+//   cutoff <= alpha) never queries. It also runs after the combined kill, not before it.
 //
 // Audit of 02ff12078399abd9 (PS_TexturedDeferred, paired with mesh 56a84ca73fca9a9c, assigned
 // with this one): 31,296-byte console program, 5,565 RDNA instructions, 95 texture samples,
@@ -171,7 +171,7 @@ PSOutput main(PSInput i)
     precise float pvx = is_zero_bits(i.prev.x) ? 0.0f : i.prev.x * rw;
     precise float pvy = is_zero_bits(i.prev.y) ? 0.0f : i.prev.y * rw;
 
-    // Dithered fade (interleaved gradient noise) and the first kill: alpha from the flat
+    // Dithered fade (interleaved gradient noise) and the first test: alpha from the flat
     // attribute's high half, squared.
     const uint frame = frame_buf.Load(1520u + sh128);
     const float fseed = (float)((frame + 9u) & 63u);
@@ -185,8 +185,19 @@ PSOutput main(PSInput i)
     // order, and every NaN pattern compares above a fraction's.
     const bool kill0 = (asuint(ign) & 0x7fffffffu) > asuint(a0 * a0);
 
+    // Neither fade needs neighbour data. Test their intersection once before texture ID reads.
+    // Distance fade (uniform branch).
+    float fade = 1.0f;
     [branch]
-    if (!quad_any_live(!kill0))
+    if (mat_cb[12].z != 0u)
+    {
+        const float2 fd = asfloat(frame_buf.Load2(1512u + sh128));
+        fade = saturate(fd.y * (i.pos.w - fd.x));
+    }
+    const bool live1 = !or(ign > fade, kill0);
+
+    [branch]
+    if (!quad_any_live(live1))
     {
         discard;
         return o;
@@ -220,33 +231,16 @@ PSOutput main(PSInput i)
     SamplerState samp_alb = SamplerDescriptorHeap[82];
     SamplerState samp_mat = SamplerDescriptorHeap[67];
 
-    // Distance fade (uniform branch) and the second kill.
-    float fade = 1.0f;
-    [branch]
-    if (mat_cb[12].z != 0u)
-    {
-        const float2 fd = asfloat(frame_buf.Load2(1512u + sh128));
-        fade = saturate(fd.y * (i.pos.w - fd.x));
-    }
-    const bool live1 = !or(ign > min(1.0f, fade), kill0);
-
-    [branch]
-    if (!quad_any_live(live1))
-    {
-        discard;
-        return o;
-    }
-
-    const bool front = i.front != 0u;
+    const uint face_sign = i.front != 0u ? 0u : SIGN;
     const float blend_ovr = asfloat(flag_buf.Load(24u + sh130));
-    const float sx = asfloat(front ? asuint(i.tan_u.x) : (asuint(i.tan_u.x) ^ SIGN));
-    const float sy = asfloat(front ? asuint(i.tan_u.y) : (asuint(i.tan_u.y) ^ SIGN));
-    const float sz = asfloat(front ? asuint(i.tan_u.z) : (asuint(i.tan_u.z) ^ SIGN));
+    const float sx = asfloat(asuint(i.tan_u.x) ^ face_sign);
+    const float sy = asfloat(asuint(i.tan_u.y) ^ face_sign);
+    const float sz = asfloat(asuint(i.tan_u.z) ^ face_sign);
 
     // Tangent-space normal map (BC5-style xy, z = fast sqrt bit trick of the console code).
     const float2 nm = tex_nrm.Sample(samp_mat, i.uv).xy;
     // Tangent frame: bitangent = sign * cross(tan_v, tan_u), scaled by the normal strength. Made after
-    // the second kill and the normal map's sample is issued, so its six values are not live across
+    // the combined kill and the normal map's sample is issued, so its six values are not live across
     // the kill or the sample's wait (the attributes are read where they are used).
     const float cz = mad(i.tan_u.y, i.tan_v.x, -(i.tan_u.x * i.tan_v.y));
     const float cx = mad(i.tan_u.z, i.tan_v.y, -(i.tan_u.y * i.tan_v.z));
@@ -274,7 +268,6 @@ PSOutput main(PSInput i)
 
     const uint flags = flag_buf.Load(sh130);
     const bool tint_tex = (flags & 1u) == 1u;
-    const uint tint_src = tint_tex ? asuint(spec.z) : 0x3efcfcfdu;
 
     const float3 vofs = asfloat(view_cb[12].xyz);
     const float vz = vofs.z + i.view.z;
@@ -291,7 +284,6 @@ PSOutput main(PSInput i)
     const uint tint_on = mat_cb[11].w;
     const float rough_base = saturate(i.tan_v.w + spec.y);
     const float fr = rsqrt(max(mad(fnz, fnz, mad(fnx, fnx, fny * fny)), FLT_MIN_N));
-    const uint tint_amt = (!tint_tex) ? tint_on : ((tint_on != 0u) ? tint_src : tint_on);
     const float Nx = fnx * fr;
     const float Ny = fny * fr;
     const float Nz = fnz * fr;
@@ -313,17 +305,18 @@ PSOutput main(PSInput i)
     const float tint_lo_r = f16tof32(i.pk.x);
     const float tint_lo_g = f16tof32(i.pk.x >> 16u);
     const float tint_lo_b = f16tof32(i.pk.y);
-    const float ta = asfloat(tint_amt);
     float3 col;
     [branch]
     if (or(tint_on == 0u, !tint_tex))
     {
+        const float ta = asfloat(tint_on);
         col.x = mad(ta, tint_lo_r - 1.0f, 1.0f) * alb.x;
         col.y = mad(ta, tint_lo_g - 1.0f, 1.0f) * alb.y;
         col.z = mad(ta, tint_lo_b - 1.0f, 1.0f) * alb.z;
     }
     else
     {
+        const float ta = spec.z;
         const float luma = mad(asfloat(0x3d93a92au), alb.z,
             mad(asfloat(0x3e59999au), alb.x, asfloat(0x3f372474u) * alb.y));
         const float k = saturate((16.0f * asfloat(tint_on)) * luma);
