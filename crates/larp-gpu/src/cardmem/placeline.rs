@@ -67,6 +67,48 @@ impl Mark {
 
 static SPILLS: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// No promotion before this frame: set [`HOLD_OFF_FRAMES`] past each frame
+/// whose card sample says copies would be demoted again ([`hold_off`]).
+static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Frames promotion waits after the card was last over its budget, or over
+/// its target two frames in a row.
+const HOLD_OFF_FRAMES: u64 = 600;
+/// Consecutive calm frames (no streaming pressure, room for copies, past
+/// the hold-off) before promotion resumes.
+const CALM_FRAMES: u64 = 60;
+
+/// Holds promotion off for [`HOLD_OFF_FRAMES`] after `frame`, so copies
+/// moved to the PC's memory under pressure are not promoted back and
+/// demoted again in turn (VODKA v0.8.0 `note_demotion`, GPL-3.0-or-later).
+pub(super) fn hold_off(frame: u64) {
+    COOLDOWN_UNTIL.fetch_max(frame.saturating_add(HOLD_OFF_FRAMES), Relaxed);
+}
+
+/// The calm streak promotion waits for (VODKA v0.8.0 `cardmem/placeline.rs`,
+/// GPL-3.0-or-later): the room once [`CALM_FRAMES`] consecutive frames had
+/// no streaming pressure and room for copies, past the hold-off; none before.
+#[derive(Default)]
+struct Calm {
+    last: u64,
+    streak: u64,
+}
+
+impl Calm {
+    fn room(&mut self, frame: u64, until: u64, pressure: u32, room: u64) -> u64 {
+        if frame < until || pressure != 0 || room == 0 {
+            self.streak = 0;
+        } else if self.last != frame {
+            self.streak = if self.last.checked_add(1) == Some(frame) && self.last >= until {
+                self.streak.saturating_add(1)
+            } else {
+                1
+            };
+        }
+        self.last = frame;
+        if self.streak >= CALM_FRAMES { room } else { 0 }
+    }
+}
+
 /// Called after a shadow is stored, with neither shadow table locked.
 pub(crate) fn note(copy: &Arc<Shadow>) {
     // A recording thread may already have bound the copy after the table
@@ -86,6 +128,14 @@ pub(crate) fn mover() {
     if LAST.swap(frame, Relaxed) == frame {
         return;
     }
+
+    // Sample even without candidates, once per frame. Still prune expired
+    // spills during pressure and the hold-off so their weak references drain.
+    static CALM: Mutex<Calm> = Mutex::new(Calm { last: 0, streak: 0 });
+    let until = COOLDOWN_UNTIL.load(Relaxed);
+    let available = if frame < until { 0 } else { super::placement_room() };
+    let headroom =
+        CALM.lock().unwrap_or_else(|e| e.into_inner()).room(frame, until, super::pressure_level(), available);
 
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
@@ -107,7 +157,6 @@ pub(crate) fn mover() {
         return;
     }
 
-    let headroom = super::placement_room();
     let mut room = headroom.min(PER_FRAME);
     let mut moved = 0;
     for copy in candidates {
@@ -382,5 +431,31 @@ mod tests {
         mark.asked(Who::Index);
         assert!(!mark.recent(frame));
         assert!(!mark.eligible());
+    }
+
+    #[test]
+    fn promotion_requires_cooldown_then_consecutive_calm_frames() {
+        let mut calm = Calm::default();
+        for frame in 1..60 {
+            assert_eq!(calm.room(frame, 0, 0, 50), 0);
+            assert_eq!(calm.room(frame, 0, 0, 50), 0);
+        }
+        assert_eq!(calm.room(60, 0, 0, 50), 50);
+        for frame in 61..661 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        for frame in 661..720 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        assert_eq!(calm.room(720, 661, 0, 50), 50);
+        assert_eq!(calm.room(721, 661, 1, 50), 0);
+        assert_eq!(calm.room(722, 661, 0, 50), 0);
+        assert_eq!(calm.room(723, 661, 0, 0), 0);
+        assert_eq!(calm.streak, 0);
+        for frame in 724..783 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        assert_eq!(calm.room(784, 661, 0, 50), 0);
+        assert_eq!(calm.streak, 1);
     }
 }
