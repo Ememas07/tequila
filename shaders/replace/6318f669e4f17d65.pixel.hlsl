@@ -209,7 +209,10 @@ float local_exposure(float3 tc, float lum)
     float z = mad(logLum, zScale, mad(-zScale, limits.x, 0.015625f));
     float2 grid = localGrid.Sample(s1, float3(tc.xy, z)).xy;
     float avg = localAverage.Sample(s1, tc.xy).x;
-    bool bad_grid = ((asuint(grid.y) & 0x7fffffffu) > 0x7f800000u) || (grid.y < 0.001f);
+    // Positive floats sort as uint. Subtraction wraps values below the floor
+    // out of [0.001, +Inf], also rejecting both signs of NaN and all negatives.
+    const uint floorBits = asuint(0.001f);
+    bool bad_grid = asuint(grid.y) - floorBits > 0x7f800000u - floorBits;
     float local = bad_grid ? avg : guarded_mul(grid.x, rcp(grid.y));
     float ev = log2(max(1.0e-6f, tc.z));
     float total = ev + logLum;
