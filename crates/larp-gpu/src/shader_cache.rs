@@ -176,7 +176,8 @@ pub fn stats() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`translation_key`]), of this file (the entries' encoding), of
+/// program's key takes its own, [`translation_key`]), of this file (the entries' encoding),
+/// each without its test modules ([`without_test_modules`]), of
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
@@ -305,6 +306,53 @@ fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
     Some((open + 1..bytes.len()).find(|&i| closes(i)).map_or(bytes.len(), |i| i + 1 + hashes))
 }
 
+/// `source` without its `#[cfg(test)]` modules, which only test builds
+/// compile and so never change a translation: editing a test keeps every
+/// translation on disk instead of translating all programs again. A module
+/// is left out only in its rustfmt form: `#[cfg(test)]` alone on a line
+/// starting in column 0, `mod name {` (optionally `pub ...`) on the next one,
+/// and the first later line starting in column 0 being exactly `}`. Anything
+/// else (a nested module, another attribute, a column-0 line other than the
+/// closing brace) is kept and hashed, which can only cost a translation.
+fn without_test_modules(source: &str) -> String {
+    let lines: Vec<&str> = source.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(source.len());
+    let mut at = 0;
+    while at < lines.len() {
+        match test_module_end(&lines, at) {
+            Some(end) => at = end + 1,
+            None => {
+                out.push_str(lines[at]);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The line of the closing brace of the `#[cfg(test)]` module at `lines[at]`.
+fn test_module_end(lines: &[&str], at: usize) -> Option<usize> {
+    if lines[at].trim_end() != "#[cfg(test)]" {
+        return None;
+    }
+    let head = lines.get(at + 1)?.trim_end().strip_suffix(" {")?;
+    let head = match head.strip_prefix("pub") {
+        Some(rest) if rest.starts_with('(') => rest.split_once(") ")?.1,
+        Some(rest) => rest.strip_prefix(' ')?,
+        None => head,
+    };
+    let name = head.strip_prefix("mod ")?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let (end, line) = lines
+        .iter()
+        .enumerate()
+        .skip(at + 2)
+        .find(|(_, l)| l.starts_with(|c: char| !c.is_whitespace()))?;
+    (line.trim_end() == "}").then_some(end)
+}
+
 // Shared by the translation cache and the warm pipeline manifest.
 // Include the *effective* kill policy, which varies by Radeon generation
 // even when the environment is identical (vodka-rdna 48f5910).
@@ -339,7 +387,7 @@ fn build() -> &'static [u8; 32] {
         }
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash_source_normalized(&mut hash, source);
+            hash_source_normalized(&mut hash, &without_test_modules(source));
         }
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
@@ -1344,12 +1392,62 @@ mod tests {
             assert!(decode(&key, &bytes[..end]).is_none(), "length {end}");
         }
         bytes.truncate(bytes.len() - blake3::OUT_LEN);
-        bytes[..4].copy_from_slice(b"VSH1");
-        assert!(decode(&key, &bytes).is_none());
-        // Even a matching digest cannot make an unsupported format valid.
-        let digest = entry_digest(&key, &bytes);
-        bytes.extend_from_slice(digest.as_bytes());
-        assert!(decode(&key, &bytes).is_none());
+        // Entries of older formats (VSH4 of v0.4.2 and before, VSH1) are
+        // misses, translated again and replaced; they never fail a lookup.
+        for legacy in [b"VSH1", b"VSH4"] {
+            let mut bytes = bytes.clone();
+            bytes[..4].copy_from_slice(legacy);
+            assert!(decode(&key, &bytes).is_none());
+            // Even a matching digest cannot make an unsupported format valid.
+            let digest = entry_digest(&key, &bytes);
+            bytes.extend_from_slice(digest.as_bytes());
+            assert!(decode(&key, &bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn test_modules_never_change_the_translator_stamp() {
+        let stamp = |s: &str| normalized(&without_test_modules(s));
+        let code = "fn a() -> u32 {\n    1\n}\n";
+        let with = |body: &str| format!("{code}\n#[cfg(test)]\nmod tests {{\n    {body}\n}}\nfn b() {{}}\n");
+        let bare = format!("{code}\nfn b() {{}}\n");
+        assert_eq!(stamp(&with("fn t() {}")), stamp(&with("fn u() { assert!(true) }")));
+        assert_eq!(without_test_modules(&with("fn t() {}")), bare);
+        // Checked-out sources may end their lines with CR LF.
+        let crlf = with("fn t() {}").replace('\n', "\r\n");
+        assert_eq!(without_test_modules(&crlf), bare.replace('\n', "\r\n"));
+        // Visibility and other names are the same module.
+        assert_eq!(without_test_modules("#[cfg(test)]\npub(super) mod testkit {\n    fn k() {}\n}\n"), "");
+        // Code after the module is still hashed.
+        assert_ne!(stamp(&with("fn t() {}")), stamp(&with("fn t() {}").replace("fn b", "fn c")));
+        // Anything but the rustfmt form is kept whole: a column-0 line that
+        // is not the closing brace (a line of a multi-line string too), a
+        // closing brace with more on its line, another attribute, a module in
+        // another file, a nested module, another item, an unclosed module.
+        for kept in [
+            "#[cfg(test)]\nmod tests {\nfn t() {}\n}\n",
+            "#[cfg(test)]\nmod tests {\n    fn t() {}\n} // end\n",
+            "#[cfg(test)]\n#[allow(unused)]\nmod tests {\n    fn t() {}\n}\n",
+            "#[cfg(test)]\nmod tests;\n",
+            "mod a {\n    #[cfg(test)]\n    mod tests {\n    }\n}\n",
+            "#[cfg(test)]\nfn helper() {\n}\n",
+            "#[cfg(test)]\nmod tests {\n    fn t() {}\n",
+        ] {
+            assert_eq!(without_test_modules(kept), kept);
+        }
+        // This file's own tests are left out, its entry encoding is not.
+        let own = without_test_modules(include_str!("shader_cache.rs"));
+        assert!(!own.contains("fn test_modules_never_change_the_translator_stamp"));
+        assert!(own.contains("const MAGIC: &[u8; 4] = b\"VSH5\";"));
+        assert!(own.contains("fn decode(key: &CacheKey"));
+        // Every translator source keeps its code: only `#[cfg(test)]` text goes.
+        for source in larp_shader::sources() {
+            let kept = without_test_modules(source);
+            assert!(kept.len() <= source.len());
+            for line in source.lines().filter(|l| l.starts_with("pub fn ")) {
+                assert!(kept.contains(line), "{line}");
+            }
+        }
     }
 
     #[test]
