@@ -183,8 +183,9 @@
 //! with its resource's physical chunk, read into the arena before the place,
 //! so the handle is handed out with them ([`hand_out_loaded`]): they are
 //! detiled from a snapshot on a worker or inline on the placing thread,
-//! the upload queued with the handle's exchange, and the handle
-//! is complete at once and never changes its level set (the mip handles'
+//! the upload queued with the handle's exchange. A view or object of an
+//! unlanded texture asks the next drain to help the worker before taking
+//! uploads. The handle never changes its level set (the mip handles'
 //! calls refuse it, counted). Its views are the handle's as for the other
 //! kinds. Its texture rests in the shader-read and copy-source states
 //! (`crate::texevents::Hosted::for_loaded`): a view and a copy out of it
@@ -370,8 +371,8 @@ struct Change {
     /// allocation can retain one outstanding unit until publication.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// Completed title levels per slice, including any widened recovery read.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -1221,7 +1222,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::default(),
         name,
         found,
         found_hashes,
@@ -1312,6 +1313,12 @@ fn free(m: &mut Mips, handle: u64) {
             q.loaded.remove(i);
         }
     }
+    if let Some(landing) = slot.record.as_ref().and_then(|r| r.loaded.as_ref()?.landing.as_ref()) {
+        // A queued job no longer needs its snapshot. A worker already
+        // detiling will fail the identity check at publication.
+        drop(landing.claim());
+        landing.finish();
+    }
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -1336,8 +1343,10 @@ fn level_delta(r: &Record, first: u32) -> (u32, u32) {
     (first, before.max(first))
 }
 
-// A failed growth leaves target ahead of the actual source for retained
-// copies. Only a complete, unshifted 2D read can supply extra levels here.
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// A failed growth can leave the shown texture coarser than the target.
+// A partial first upload can lack pieces even at the expected base.
+// Only a complete, unshifted 2D read can supply extra levels here.
 // A queued predecessor can still fail while we detile. Keep the normal
 // delta until every replacement piece is accounted for at publication.
 fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
@@ -1345,7 +1354,8 @@ fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -
     if offset == 0 && len as u64 >= layout.size && r.range.kind == Kind::InPlace
         && !r.range.shifted && !c.found && c.new.0 < c.new.1 && c.new.1 < layout.desc.mips
         && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
-        && (r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
             || r.changes.front().is_some_and(|front| front.id != c.id))
     {
         return (c.first, layout.desc.mips);
@@ -1353,11 +1363,55 @@ fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -
     c.new
 }
 
+// Layouts have at most 16 mip levels. Keep a mask of completed title
+// levels per slice, with up to four slices inline. A volume uses slice 0.
+#[derive(Default)]
+struct PieceMasks {
+    by_slice: smallvec::SmallVec<[u16; 4]>,
+}
+
+impl PieceMasks {
+    fn insert(&mut self, (level, slice): (u32, u32)) {
+        let Some(bit) = 1u16.checked_shl(level) else { return };
+        let slice = slice as usize;
+        if slice >= self.by_slice.len() {
+            self.by_slice.resize(slice + 1, 0);
+        }
+        self.by_slice[slice] |= bit;
+    }
+}
+
+impl Extend<(u32, u32)> for PieceMasks {
+    fn extend<T: IntoIterator<Item = (u32, u32)>>(&mut self, pieces: T) {
+        for piece in pieces {
+            self.insert(piece);
+        }
+    }
+}
+
+// The title can request a range extending past the layout. In particular,
+// an exclusive end of 16 must include the top bit without wrapping to 0.
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &PieceMasks, levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done.by_slice
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
+}
+
 fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
-    c.done.extend(pieces);
-    if new.1 > c.new.1 && (new.0..new.1).all(|level| {
-        (0..slices).all(|slice| c.done.contains(&(level, slice)))
-    }) {
+    // Only a slice belonging to this layout can grow the masks or
+    // satisfy the requested-level test at publication.
+    c.done.extend(pieces.into_iter().filter(|&(_, slice)| slice < slices));
+    if new.1 > c.new.1 && missing_in_range(&c.done, new, slices) == 0 {
         c.new = new;
     }
 }
@@ -1588,6 +1642,9 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
                         r.key
                     )
                 });
+            }
+            if slot != 0 && let Some(loading) = &r.loaded {
+                loading.needed(handle);
             }
             // Levels below those shown that a change still on its way
             // brings: the title swapped them in before their reads landed.
@@ -2482,6 +2539,45 @@ fn relocated(
     r
 }
 
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+// A CPU reader needs tight element rows (block rows for BC). Detile once
+// into cached memory, then stream the same rows to the upload footprint.
+// The existing CPU image represents one plane only. Leave volumes and
+// incompatible footprints to the regular detile path.
+fn cpu_mip0(
+    layout: &larp_formats::texture::Layout,
+    tiled: &[u8],
+    part: &crate::texture::Part,
+    row_bytes: u64,
+    upload: &mut [std::mem::MaybeUninit<u8>],
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let f = part.footprint.Footprint;
+    let pitch = f.RowPitch as usize;
+    let row = m.width as usize * layout.desc.element_bytes as usize;
+    if part.mip != 0 || layout.desc.dimension == larp_formats::texture::Dimension::Tex3d
+        || layout.desc.samples != 1 || f.Depth != 1 || part.rows != m.height
+        || row_bytes != row as u64 || pitch < row
+    {
+        return None;
+    }
+    // GetCopyableFootprints need not include padding after the last row.
+    let rows = m.height as usize;
+    let span = rows.checked_sub(1)?.checked_mul(pitch)?.checked_add(row)?;
+    let dst = upload.get_mut(..span)?;
+    let len = row.checked_mul(rows)?;
+    let mut image = vec![0; len];
+    layout.detile(tiled, 0, part.slice, &mut image, row, len).ok()?;
+    if pitch == row {
+        dst.write_copy_of_slice(&image);
+    } else {
+        for (out, src) in dst.chunks_mut(pitch).zip(image.chunks_exact(row)) {
+            out[..row].write_copy_of_slice(src);
+        }
+    }
+    Some(image)
+}
+
 /// Detiles the levels of `new` whose bytes lie whole in a buffer holding the
 /// range's image from `offset` (`bytes`) into upload memory, as uploads into
 /// `hosted`, of `shape`. A buffer that holds the whole image is detiled by
@@ -2653,11 +2749,24 @@ fn detile(
         };
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
+        let mut cpu_image = None;
+        let mut detile_parts = Vec::with_capacity(these.len());
+        for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
+            let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
+            if cpu && level == 0 && shift == 0 {
+                // SAFETY: the allocation above reserves n bytes at this
+                // part's offset. No other part overlaps this footprint.
+                let upload = unsafe {
+                    std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize).cast(), n as usize)
+                };
+                cpu_image = cpu_mip0(r, bytes, &part, row_bytes, upload);
+                if cpu_image.is_some() {
+                    continue;
+                }
+            }
+            detile_parts.push(part);
+        }
+        if !detile_parts.is_empty() && !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
@@ -2676,8 +2785,10 @@ fn detile(
             f.Offset += at;
             copies.push((sub, f));
         }
-        // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
+        // Publish only after all the other levels in this slice succeeded.
+        if let Some(image) = cpu_image {
+            d.cpu.push((slice, image));
+        } else if cpu && these.iter().any(|p| p.0 == 0) {
             let m = &layout.mips[0];
             let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
             let mut image = vec![0u8; row_bytes * m.height as usize];
@@ -2806,7 +2917,8 @@ fn advance_until(
                 && shown.is_none_or(|base| base > c.new.1);
             // A widened recovery read can supply extra retained pieces
             // while failing to detile any of the requested new levels.
-            let no_new = !drop_only && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
+            let requested = level_mask(c.new);
+            let no_new = !drop_only && !c.done.by_slice.iter().any(|bits| bits & requested != 0);
             if gap || (drop_only && shown == Some(c.first)) || no_new {
                 r.changes.pop_front();
                 continue;
@@ -2839,14 +2951,11 @@ fn advance_until(
     None
 }
 
-fn missing_pieces(shape: &Shape, new: (u32, u32), done: &BTreeSet<(u32, u32)>) -> usize {
+fn missing_pieces(shape: &Shape, new: (u32, u32), done: &PieceMasks) -> usize {
     let layout = shape.layout();
     let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if volume { 1 } else { layout.slices };
-    (new.0..new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !done.contains(p))
-        .count()
+    missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
 }
 
 fn retained_levels(first: u32, end: u32, new: (u32, u32)) -> std::iter::Peekable<impl Iterator<Item = u32>> {
@@ -3574,6 +3683,9 @@ pub(crate) fn submission() {
     maintenance::submit(crate::frame::current());
     SUBMITTING.set(false);
     trace::tick();
+    // Before take() acquires OPS. Detiling or waiting with OPS held
+    // would block the very publication this submission needs.
+    NEEDED.land_needed();
 }
 
 // Even if the placement worker cannot start, its preventive scan must
@@ -3950,20 +4062,53 @@ impl<T, U> Readback<T, U> {
 }
 
 impl Loading {
+    // Track unlanded views at the handle, where both view writers and
+    // resource objects already have the live record under the MIPS lock.
+    fn needed(&self, handle: u64) {
+        if let Some(landing) = &self.landing {
+            add(UNLANDED_VIEWS, 1);
+            NEEDED.request(handle, landing);
+        }
+    }
+
     fn invalidate_rows(&mut self) {
         self.row_prefix = None;
         self.row_epoch = self.row_epoch.wrapping_add(1);
     }
 }
 
-/// Completion of a queued detile. Readers wait without the handles' lock.
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
+/// The worker and first-use drain share a single claim on this snapshot.
+/// The handle's landing is also its identity across generation wraparound.
 #[derive(Default)]
 struct Landing {
+    job: Mutex<Option<LoadedDetile>>,
+    needed: AtomicBool,
     done: Mutex<bool>,
     woke: Condvar,
 }
 
 impl Landing {
+    fn claim(&self) -> Option<LoadedDetile> {
+        self.job.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn run(&self, handle: u64) {
+        if let Some(job) = self.claim() {
+            run_loaded_detile(handle, self, job);
+        }
+    }
+
+    fn wait_timeout(&self, timeout: std::time::Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if *done || timeout.is_zero() {
+            return *done;
+        }
+        let (done, _) = self.woke.wait_timeout_while(done, timeout, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+
     fn finish(&self) {
         *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
         self.woke.notify_all();
@@ -3972,6 +4117,53 @@ impl Landing {
     fn wait(&self) {
         let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
         drop(self.woke.wait_while(done, |done| !*done).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+struct Needed {
+    jobs: Mutex<Vec<(u64, Arc<Landing>)>>,
+    any: AtomicBool,
+}
+
+static NEEDED: Needed = Needed::new();
+const LAND_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+impl Needed {
+    const fn new() -> Self {
+        Self { jobs: Mutex::new(Vec::new()), any: AtomicBool::new(false) }
+    }
+
+    fn request(&self, handle: u64, landing: &Arc<Landing>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if !landing.needed.swap(true, Relaxed) {
+            jobs.push((handle, landing.clone()));
+            self.any.store(true, Release);
+        }
+    }
+
+    fn land_needed(&self) {
+        if !self.any.load(Acquire) {
+            return;
+        }
+        let deadline = std::time::Instant::now() + LAND_WAIT;
+        let jobs = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            // A new view during this drain can request the next one too.
+            for (_, landing) in jobs.iter() {
+                landing.needed.store(false, Relaxed);
+            }
+            self.any.store(false, Release);
+            std::mem::take(&mut *jobs)
+        };
+        for (handle, landing) in jobs {
+            // One shared deadline for worker waits. Unclaimed snapshots
+            // stay on the worker queue once this drain runs out of time.
+            if std::time::Instant::now() < deadline && let Some(job) = landing.claim() {
+                run_loaded_detile(handle, &landing, job);
+            } else if !landing.wait_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                add(LAND_TIMEOUTS, 1);
+            }
+        }
     }
 }
 
@@ -4060,12 +4252,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         let loading = record.loaded.as_mut().expect("new loaded record");
         record.shown = Some((0, shape.clone(), hosted.clone()));
         if let Some(snapshot) = Snapshot::reserve(bytes) {
-            let landing = Arc::new(Landing::default());
+            let detile = LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot };
+            let landing = Arc::new(Landing { job: Mutex::new(Some(detile)), ..Landing::default() });
             loading.landing = Some(landing.clone());
-            job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
+            job = Some(landing);
         } else {
             add(FALLBACK, 1);
             (upload, loading.readback) = loaded_detile(texture, shape, hosted, bytes);
+            if upload.is_none() {
+                record.shown = None;
+            }
         }
     } else {
         premise(PLACE, || {
@@ -4083,12 +4279,12 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         {
             if job.is_some() {
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted);
-            } else {
+            } else if let Some(upload) = upload {
                 // The entry and the inline detile's ops publish together.
                 OPS.publish(|queued| {
                     queued.loaded_show(handle, &hosted);
                     crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                    queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]), false);
+                    queued.extend([upload, Op::Shows { handle, hosted }], false);
                 });
             }
         }
@@ -4100,7 +4296,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 Ok(()) => add(DEFERRED, 1),
                 Err(job) => {
                     add(FALLBACK, 1);
-                    run_loaded_detile(handle, job);
+                    job.run(handle);
                 }
             }
         }
@@ -4153,15 +4349,14 @@ struct LoadedDetile {
     shape: Arc<Shape>,
     hosted: Arc<Hosted>,
     snapshot: Snapshot,
-    landing: Arc<Landing>,
 }
 
-fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+fn send_loaded_detile(handle: u64, job: Arc<Landing>) -> Result<(), Arc<Landing>> {
     // Bound small jobs as well as snapshot bytes (STAGED). A full queue
-    // returns the original snapshot and Landing for immediate inline work.
-    static WORKERS: OnceLock<Option<Workers<(u64, LoadedDetile)>>> = OnceLock::new();
+    // returns the same claim for immediate inline work.
+    static WORKERS: OnceLock<Option<Workers<(u64, Arc<Landing>)>>> = OnceLock::new();
     let workers = WORKERS.get_or_init(|| {
-        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job)| run_loaded_detile(handle, job))
+        Workers::start("larp-detile", EARLY_MOST as usize, |(handle, job): (u64, Arc<Landing>)| job.run(handle))
     });
     match workers {
         Some(workers) => workers.queue.try_push((handle, job)).map_err(|(_, (_, job))| job),
@@ -4169,34 +4364,52 @@ fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile
     }
 }
 
-fn run_loaded_detile(handle: u64, job: LoadedDetile) {
+// Wake blocked readers even if publication unwinds during panic recovery.
+struct FinishLoaded<'a>(&'a Landing);
+
+impl Drop for FinishLoaded<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn run_loaded_detile(handle: u64, landing: &Landing, job: LoadedDetile) {
+    let _finish = FinishLoaded(landing);
     let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if with_mips_read(|m| m.is_some_and(|m| record_ref(m, handle).is_ok())) {
             let (upload, readback) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
-            publish_loaded_detile(handle, &job, upload, readback);
+            publish_loaded_detile(handle, landing, &job.hosted, upload, readback);
         }
     }));
     if finished.is_err() {
         tracing::warn!(handle, "mips: loaded texture detiling panicked");
-        publish_loaded_detile(handle, &job, None, Readback::Unavailable);
+        publish_loaded_detile(handle, landing, &job.hosted, None, Readback::Unavailable);
     }
-    job.landing.finish();
 }
 
-fn publish_loaded_detile(handle: u64, job: &LoadedDetile, upload: Option<Op>, readback: Readback<Hosted, Unsent>) {
+fn publish_loaded_detile(
+    handle: u64, landing: &Landing, hosted: &Arc<Hosted>, upload: Option<Op>, readback: Readback<Hosted, Unsent>,
+) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)
             && let Some(loading) = r.loaded.as_mut()
             // Only the job that owns this landing may publish, even if a
             // released handle's generation has wrapped while it was queued.
-            && loading.landing.as_ref().is_some_and(|landing| Arc::ptr_eq(landing, &job.landing))
+            && loading.landing.as_deref().is_some_and(|current| std::ptr::eq(current, landing))
         {
             loading.readback = readback;
             loading.landing = None;
-            OPS.publish(|queued| {
-                queued.loaded_show(handle, &job.hosted);
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted: job.hosted.clone() }]), false);
-            });
+            if let Some(upload) = upload {
+                OPS.publish(|queued| {
+                    queued.loaded_show(handle, hosted);
+                    queued.extend([upload, Op::Shows { handle, hosted: hosted.clone() }], false);
+                });
+            } else {
+                // No copy will initialize the heap. Future objects and
+                // registry lookups must not expose its previous contents.
+                r.shown = None;
+                crate::texevents::handle_released(handle);
+            }
         }
     });
 }
@@ -4345,6 +4558,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     && let Some(l) = r.loaded.as_mut()
                 {
                     l.invalidate_rows();
+                    l.needed(handle);
                 }
             });
             add(OBJECTS_MADE, 1);
@@ -4999,7 +5213,9 @@ const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
 const PACED_OPS: usize = 55;
 const PACED_BYTES: usize = 56;
-const COUNTS: usize = 57;
+const UNLANDED_VIEWS: usize = 57;
+const LAND_TIMEOUTS: usize = 58;
+const COUNTS: usize = 59;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -5063,7 +5279,7 @@ pub(crate) fn line(frames: f64) {
             }
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
+                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} unlanded views, {:.2} worker timeouts; {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],
                 c[UNNAMED],
@@ -5071,6 +5287,8 @@ pub(crate) fn line(frames: f64) {
                 c[DEFERRED],
                 c[FALLBACK],
                 c[LANDING_US] / 1e3,
+                c[UNLANDED_VIEWS],
+                c[LAND_TIMEOUTS],
                 STAGED.load(Relaxed) as f64 / 1e6,
                 c[OBJECTS_MADE],
                 c[IMAGES_UPLOAD],
@@ -5477,14 +5695,327 @@ mod pace_tests {
     }
 }
 
+// Keep the existing set-based fixtures exercising the same masks as the
+// runtime. Only the read and volume fixtures spell out the old constructor.
 #[cfg(test)]
-mod allocation_tests;
+impl PieceMasks {
+    fn new() -> Self { Self::default() }
+    fn clear(&mut self) { self.by_slice.clear(); }
+    fn is_empty(&self) -> bool { self.by_slice.is_empty() }
+}
 
 #[cfg(test)]
-mod read_tests;
+impl FromIterator<(u32, u32)> for PieceMasks {
+    fn from_iter<T: IntoIterator<Item = (u32, u32)>>(pieces: T) -> Self {
+        let mut done = Self::default();
+        done.extend(pieces);
+        done
+    }
+}
 
 #[cfg(test)]
-mod volume_tests;
+mod allocation_tests {
+    include!("mips/allocation_tests.rs");
+
+    // Hold the worker's reference until the test lets it run. Without a
+    // device an empty snapshot takes the normal no-upload path.
+    fn pending_loaded(fill: Option<u8>) -> (u64, Arc<Landing>, Arc<Hosted>) {
+        let mut r = texture_2d();
+        let shape = crate::texevents::handle_shape(&r.key, 0).unwrap();
+        let (hosted, snapshot) = match fill {
+            Some(byte) => (
+                Hosted::for_loaded(&shape).unwrap(),
+                Snapshot::reserve(&vec![byte; shape.layout().size as usize]).unwrap(),
+            ),
+            None => (Hosted::for_compaction_test(0), Snapshot(Vec::new())),
+        };
+        r.shown = Some((0, shape.clone(), hosted.clone()));
+        let job = LoadedDetile { texture: 0, shape, hosted: hosted.clone(), snapshot };
+        let landing = Arc::new(Landing { job: Mutex::new(Some(job)), ..Landing::default() });
+        r.loaded = Some(Box::new(Loading {
+            field: true, told: true, objects: 0, row_prefix: None, row_epoch: 0,
+            readback: Readback::Unavailable, landing: Some(landing.clone()),
+        }));
+        let handle = with_mips(|m| insert(m, r));
+        (handle, landing, hosted)
+    }
+
+    #[test]
+    #[ignore = "run alone on a D3D12 hardware adapter with no concurrent mip operations"]
+    fn hardware_first_use_lands_once_before_the_gpu_reads_the_texture() {
+        let host = crate::host::host().expect("D3D12 adapter");
+        let (handle, landing, hosted) = pending_loaded(Some(0x67));
+        let key = texture_2d().key;
+        assert!(matches!(object_asked(handle, &key, 0), AtHandle::Loaded(..)));
+        object_gone(handle);
+        assert!(landing.needed.load(Relaxed));
+        let list = host.new_list().unwrap();
+        list.note_gpu_work();
+        list.close();
+        host.execute(&[&list]);
+        assert!(landing.wait_timeout(std::time::Duration::ZERO));
+        assert!(hosted.ready());
+        // A worker still holding the queued reference cannot upload twice.
+        landing.run(handle);
+        assert!(take().is_empty());
+        for level in 0..7 {
+            let image = read_level(handle, level, true).unwrap();
+            assert!(!image.bytes.is_empty());
+            assert!(image.bytes.iter().all(|&b| b == 0x67), "level {level}");
+        }
+        field_names(handle, false);
+    }
+
+    #[test]
+    fn drain_claims_a_needed_snapshot_once_and_does_not_show_a_failed_upload() {
+        let needed = Needed::new();
+        let (handle, landing, hosted) = pending_loaded(None);
+        needed.land_needed();
+        assert!(landing.job.lock().unwrap().is_some());
+        // Even a late completion naming the same handle cannot clear this job.
+        publish_loaded_detile(handle, &Landing::default(), &hosted, None, Readback::Unavailable);
+        with_mips(|m| assert!(record(m, handle).unwrap().shown.is_some()));
+        for _ in 0..3 {
+            needed.request(handle, &landing);
+        }
+        assert_eq!(needed.jobs.lock().unwrap().len(), 1);
+        needed.land_needed();
+        assert!(landing.wait_timeout(std::time::Duration::ZERO));
+        assert!(landing.claim().is_none());
+        landing.run(handle);
+        with_mips(|m| {
+            let r = record(m, handle).unwrap();
+            assert!(r.shown.is_none() && r.loaded.as_ref().unwrap().landing.is_none());
+        });
+        assert!(!hosted.ready());
+        field_names(handle, false);
+    }
+
+    #[test]
+    fn claimed_work_shares_one_deadline_and_leaves_later_jobs_for_workers() {
+        let needed = Needed::new();
+        let (first, worker, _) = pending_loaded(None);
+        let (second, queued, _) = pending_loaded(None);
+        let claimed = worker.claim().unwrap();
+        needed.request(first, &worker);
+        needed.request(second, &queued);
+        needed.land_needed();
+        assert!(!worker.wait_timeout(std::time::Duration::ZERO));
+        assert!(queued.job.lock().unwrap().is_some());
+        // New views can ask again after a timed-out drain.
+        needed.request(second, &queued);
+        assert_eq!(needed.jobs.lock().unwrap().len(), 1);
+        run_loaded_detile(first, &worker, claimed);
+        queued.run(second);
+        needed.land_needed();
+        for (handle, landing) in [(first, worker), (second, queued)] {
+            assert!(landing.wait_timeout(std::time::Duration::ZERO));
+            field_names(handle, false);
+        }
+    }
+
+    #[test]
+    fn release_cancels_queued_detiles_and_wakes_waiters_even_after_claim() {
+        for claim in [false, true] {
+            let (handle, landing, hosted) = pending_loaded(None);
+            let job = claim.then(|| landing.claim().unwrap());
+            field_names(handle, false);
+            assert!(landing.wait_timeout(std::time::Duration::ZERO));
+            assert!(landing.claim().is_none());
+            if let Some(job) = job {
+                run_loaded_detile(handle, &landing, job);
+            }
+            assert!(!is_loaded(handle) && !hosted.ready());
+        }
+    }
+
+    #[test]
+    fn full_read_repairs_an_incomplete_initial_texture_at_the_expected_base() {
+        for mut r in [texture_2d(), texture_array()] {
+            let mut store = Store::default();
+            let levels = levels_of(&r);
+            fresh(&mut r, (BASE.first, levels));
+            // The first publication can lack a mip or a whole array slice.
+            if r.changes[0].shape.as_ref().unwrap().layout().slices == 1 {
+                r.changes[0].done.by_slice[0] &= !(1 << 5);
+            }
+            advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, _| {});
+            assert_eq!(r.shown.as_ref().unwrap().0, BASE.first);
+            assert!(!r.shown_whole && store.by_name.is_empty());
+
+            let delta = level_delta(&r, 1);
+            assert_eq!(delta, (1, BASE.first));
+            let recovery = fresh(&mut r, delta);
+            let shape = r.changes[0].shape.clone().unwrap();
+            let bytes = shape.layout().size as usize;
+            assert_eq!(read_levels(&r, &r.changes[0], &shape, 0, bytes - 1), delta);
+            let new = read_levels(&r, &r.changes[0], &shape, 0, bytes);
+            assert_eq!(new, (1, levels));
+            let slices = shape.layout().slices;
+            let mut pieces: Vec<_> = (new.0..new.1)
+                .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                .collect();
+            let c = &mut r.changes[0];
+            c.done.clear();
+            // A full-size read alone is insufficient. While the last piece is
+            // missing, retained levels must still come from the old texture.
+            let last = pieces.pop().unwrap();
+            record_pieces(c, new, slices, pieces);
+            assert_eq!(c.new, delta);
+            assert_eq!(missing_pieces(&shape, new, &c.done), 1);
+            record_pieces(c, new, slices, vec![last]);
+            assert_eq!(c.new, new);
+            advance_with(&mut store, HANDLE, &mut r, |_, _, _, _, _, ops| {
+                assert!(ops.is_empty());
+            });
+            assert!(r.shown_whole && Arc::ptr_eq(&r.shown.as_ref().unwrap().2, &recovery));
+            assert_eq!(store.by_name.len(), 1);
+        }
+    }
+
+    #[test]
+    fn completion_masks_count_each_requested_piece_once() {
+        let mut done = PieceMasks::new();
+        let mut reference = BTreeSet::new();
+        // Cross the inline limit with a gap, then fill holes out of order.
+        for batch in [
+            &[(15, 3), (15, 3), (0, 0), (1, 2)][..],
+            &[(0, 5), (15, 5), (1, 5), (7, 0)],
+            &[(0, 4), (15, 1), (15, 2), (15, 0), (15, 4)],
+        ] {
+            done.extend(batch.iter().copied());
+            reference.extend(batch.iter().copied());
+            for slices in [1, 4, 5, 6, 7] {
+                for levels in [(0, 16), (15, 16), (1, 7), (0, 1), (7, 7), (16, 20), (5, 3)] {
+                    let missing = (levels.0..levels.1)
+                        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                        .filter(|piece| !reference.contains(piece))
+                        .count();
+                    assert_eq!(missing_in_range(&done, levels, slices), missing);
+                }
+            }
+        }
+        assert_eq!(missing_in_range(&done, (15, 16), 6), 0);
+        assert_eq!(level_mask((15, u32::MAX)), 1 << 15);
+        assert_eq!(level_mask((16, u32::MAX)), 0);
+    }
+
+    #[test]
+    fn recovery_waits_for_every_slice_even_beyond_64() {
+        let mut r = texture_array();
+        const SLICES: u32 = 2048;
+        r.key[7] = (7 << 16) | SLICES;
+        fresh(&mut r, (0, 1));
+        let c = &mut r.changes[0];
+        c.done.clear();
+        let new = (0, 2);
+        record_pieces(c, new, SLICES, vec![(0, u32::MAX), (16, 0), (u32::MAX, 0)]);
+        assert!(c.done.is_empty());
+        let pieces = (0..SLICES).rev().flat_map(|s| [(0, s), (1, s), (0, s)]);
+        record_pieces(c, new, SLICES, pieces.filter(|&p| p != (1, 64)).collect());
+        assert_eq!(c.done.by_slice.len(), SLICES as usize);
+        assert_eq!(c.new, (0, 1));
+        assert_eq!(missing_pieces(c.shape.as_ref().unwrap(), new, &c.done), 1);
+        record_pieces(c, new, SLICES, vec![(1, 64)]);
+        assert_eq!(c.new, new);
+        assert_eq!(missing_pieces(c.shape.as_ref().unwrap(), new, &c.done), 0);
+        assert_eq!(missing_in_range(&c.done, (0, u32::MAX), SLICES), (u32::MAX as usize - 2) * SLICES as usize);
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::PieceMasks as BTreeSet;
+    include!("mips/read_tests.rs");
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::PieceMasks as BTreeSet;
+    include!("mips/volume_tests.rs");
+}
+
+#[cfg(test)]
+mod cpu_mip_tests {
+    use super::*;
+    use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use std::mem::MaybeUninit;
+
+    fn layout(block: u32, element_bytes: u32, dimension: Dimension) -> Layout {
+        Layout::new(&Desc {
+            dimension,
+            width: 67,
+            height: 19,
+            depth: 3,
+            mips: 2,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        })
+        .unwrap()
+    }
+
+    fn part(slice: u32, rows: u32, pitch: u32) -> crate::texture::Part {
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        footprint.Footprint.RowPitch = pitch;
+        footprint.Footprint.Depth = 1;
+        crate::texture::Part { mip: 0, slice, footprint, rows }
+    }
+
+    #[test]
+    fn tight_and_padded_uploads_match_array_and_relocated_block_rows() {
+        for (block, element_bytes) in [(1, 4), (4, 8), (4, 16)] {
+            let layout = layout(block, element_bytes, Dimension::Tex2d);
+            let m = layout.mips[0];
+            let row = (m.width * element_bytes) as usize;
+            let len = row * m.height as usize;
+            let image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut tiled = vec![0; layout.size as usize];
+            layout.tile(&mut tiled, 0, 2, &image, row, len).unwrap();
+            let (start, end) = place(&layout, 0, 2);
+            let moved = relocated(&layout, 2, start, end - start, &[(0, 2)], 0);
+            let bytes = &tiled[start as usize..end as usize];
+            for (r, src, slice) in [(&layout, tiled.as_slice(), 2), (&moved, bytes, 0)] {
+                for pitch in [row, row.next_multiple_of(256)] {
+                    let span = pitch * (m.height as usize - 1) + row;
+                    let mut upload = vec![MaybeUninit::new(0xcd); span + 1];
+                    let p = part(slice, m.height, pitch as u32);
+                    let cpu = cpu_mip0(r, src, &p, row as u64, &mut upload[..span]).unwrap();
+                    assert_eq!(cpu, image);
+                    for (i, byte) in upload.into_iter().enumerate() {
+                        let expected = if i < span && i % pitch < row {
+                            image[i / pitch * row + i % pitch]
+                        } else {
+                            0xcd
+                        };
+                        // SAFETY: every byte started initialized, including padding.
+                        assert_eq!(unsafe { byte.assume_init() }, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_or_incomplete_mip_zero_leaves_upload_for_fallback() {
+        let r = layout(1, 4, Dimension::Tex2d);
+        let volume = layout(1, 4, Dimension::Tex3d);
+        let tiled = vec![0; r.size.max(volume.size) as usize];
+        let mut upload = vec![MaybeUninit::new(0xcd); 512 * 19];
+        let mut p = part(0, 19, 512);
+        assert!(cpu_mip0(&r, &[], &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 267, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload[..512 * 18 + 267]).is_none());
+        assert!(cpu_mip0(&volume, &tiled, &p, 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &part(0, 19, 267), 268, &mut upload).is_none());
+        assert!(cpu_mip0(&r, &tiled, &part(0, 18, 512), 268, &mut upload).is_none());
+        p.footprint.Footprint.Depth = 2;
+        assert!(cpu_mip0(&r, &tiled, &p, 268, &mut upload).is_none());
+        // SAFETY: the entire upload was initialized above.
+        assert!(upload.iter().all(|b| unsafe { b.assume_init() } == 0xcd));
+    }
+}
 
 #[cfg(test)]
 mod row_tests {
