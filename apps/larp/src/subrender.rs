@@ -230,7 +230,17 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const Atomi
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK[(entry >> 6) & (SHARDS - 1)].get(entry) {
+    // A positive TLS hit names permanent cells, even after record reuse.
+    // On a miss another recorder may have made them: still check the
+    // shared shard, without allocating a record or caching a negative.
+    let cached = TRACK_CACHE.with(|cache| {
+        let set = &cache[cache_slot((entry >> 4) as u64, TRACK_CACHE_SETS)];
+        set.iter().find_map(|slot| {
+            let (key, cells) = slot.get();
+            if key == entry { cells } else { None }
+        })
+    });
+    if let Some(cells) = cached.or_else(|| TRACK[(entry >> 6) & (SHARDS - 1)].get(entry)) {
         for cell in cells {
             cell.store(0, Ordering::Relaxed);
         }
@@ -294,7 +304,10 @@ mod tests {
         for (n, cell) in cells.into_iter().enumerate() {
             assert_eq!(cell.load(Ordering::Relaxed), 0);
             assert_eq!(std::ptr::from_ref(cell), track_cell(entry, BUILT + n / 2, n % 2));
+            cell.store(23, Ordering::Relaxed);
         }
+        track_made(entry, 0);
+        assert!(cells.iter().all(|cell| cell.load(Ordering::Relaxed) == 0));
     }
 
     #[test]
@@ -1606,9 +1619,68 @@ mod tests {
         let (worker, rx) = waiter(epoch, ThreeWaySync::None, soon);
         rx.recv_timeout(late).unwrap();
         worker.join().unwrap();
-        assert!(PART_A1_PENDING.load(Ordering::Acquire));
+        assert_eq!(LIGHT_MARKERS.load(Ordering::Acquire) & PART_A1_DONE, 0);
         reset(false);
-        assert!(!PART_A1_PENDING.load(Ordering::Acquire));
+        assert_ne!(LIGHT_MARKERS.load(Ordering::Acquire) & PART_A1_DONE, 0);
+    }
+
+    #[test]
+    fn lighting_releases_only_consumers_whose_complete_mask_is_ready() {
+        let _guard = LIGHT_TEST.lock().unwrap();
+        let epoch = light_sync_reset(true);
+        TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+        let c = PART_A1_DONE | part_c_markers(ThreeWaySync::Past47);
+        LIGHT_SYNC.lock().unwrap().waiting = [PAST_46, c];
+        light_signal_past_46();
+        assert_eq!(LIGHT_SYNC.lock().unwrap().waiting, [0, c]);
+        light_signal_past_47();
+        assert_eq!(LIGHT_SYNC.lock().unwrap().waiting, [0, c]);
+        light_signal_part_a1_done();
+        assert_eq!(LIGHT_SYNC.lock().unwrap().waiting, [0, 0]);
+        // An early return supplies the skipped markers, but an old producer
+        // cannot satisfy a new epoch's registration.
+        let next = light_sync_reset(false);
+        LIGHT_SYNC.lock().unwrap().waiting = [PAST_46, c];
+        light_signal_part_a_done();
+        assert_eq!(LIGHT_SYNC.lock().unwrap().waiting, [PAST_46, c]);
+        TLS_LIGHT_EPOCH.with(|cell| cell.set(next));
+        light_signal_part_a_done();
+        assert_eq!(LIGHT_SYNC.lock().unwrap().waiting, [0, 0]);
+    }
+
+    #[test]
+    fn lighting_b_and_c_park_independently_until_their_markers() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let _guard = LIGHT_TEST.lock().unwrap();
+        let epoch = light_sync_reset(true);
+        TLS_LIGHT_EPOCH.with(|cell| cell.set(epoch));
+        let (tx, rx) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let spawn = |role, need| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                TLS_LIGHT_EPOCH.with(|cell| cell.set(epoch));
+                light_wait(role, need, Some(timeout));
+                tx.send(role).unwrap();
+            })
+        };
+        let c_need = PART_A1_DONE | part_c_markers(ThreeWaySync::Past46);
+        let b = spawn(WAITER_B, PAST_46);
+        let c = spawn(WAITER_C, c_need);
+        let start = Instant::now();
+        while LIGHT_SYNC.lock().unwrap().waiting != [PAST_46, c_need] {
+            assert!(start.elapsed() < timeout);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        light_signal_past_46();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), WAITER_B);
+        assert_eq!(LIGHT_SYNC.lock().unwrap().waiting, [0, c_need]);
+        light_signal_part_a1_done();
+        assert_eq!(rx.recv_timeout(timeout).unwrap(), WAITER_C);
+        b.join().unwrap();
+        c.join().unwrap();
     }
 
     #[test]
@@ -2750,7 +2822,11 @@ const LPT_EMA_CLAMP_US: u32 = 50_000;
 static LPT_EMA_US: [AtomicU32; 512] = [const { AtomicU32::new(0) }; 512];
 
 static LPT_WAVE_POPS: AtomicU32 = AtomicU32::new(0);
-static ACTIVE_DYN_HOISTED: AtomicU32 = AtomicU32::new(0);
+// Completions update these outside queue_mutex. Keep those writes off the
+// queue owner's pop/segment cache lines and off each other's line.
+#[repr(align(64))]
+struct CacheLine<T>(T);
+static ACTIVE_DYN_HOISTED: CacheLine<AtomicU32> = CacheLine(AtomicU32::new(0));
 static DYN_HOIST_COUNT: AtomicU64 = AtomicU64::new(0);
 static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
 
@@ -2759,7 +2835,7 @@ static WAVE_WORKERS: AtomicU32 = AtomicU32::new(8);
 static WAVE_FIFO_RESERVE: AtomicU32 = AtomicU32::new(FIFO_RESERVE_DEFAULT);
 static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
 static CREDIT_HOOKS_READY: AtomicBool = AtomicBool::new(false);
-static WEIGHT_REVISION: AtomicU64 = AtomicU64::new(0);
+static WEIGHT_REVISION: CacheLine<AtomicU64> = CacheLine(AtomicU64::new(0));
 static SEGMENT_BOUND: AtomicU64 = AtomicU64::new(0);
 const EMA_WRITE_DONE: u64 = 1 << 16;
 
@@ -2829,9 +2905,14 @@ impl LightingOrder {
     /// condition) no longer needs it, and once neither does this is `None`,
     /// so the remaining phases of the frame take the O(1) fast pop again.
     fn current(split_3way: bool, split_4way: bool) -> Option<Self> {
+        if !split_3way && !split_4way {
+            return None;
+        }
         let sync = lighting_3way_sync();
+        let ready = LIGHT_MARKERS.load(Ordering::Acquire);
+        let c = part_c_markers(sync);
         Self::new(split_3way, split_4way, LIGHT_SRC_PHASE.load(Ordering::Acquire), a2_first_enabled(), sync)?
-            .pending(PAST_46_FAST.load(Ordering::Acquire), part_c_released_fast(sync))
+            .pending(ready & PAST_46 != 0, ready & c == c)
     }
 
     /// Drops the constraints whose consumer can no longer block: `b_released`
@@ -2980,7 +3061,8 @@ fn initial_hoist_limit(mode: LptMode, cap_hoist: usize, room: usize) -> usize {
 
 fn grant_initial_credits(active: &AtomicU32, initial: &AtomicU32, hoisted: u32, credit_tracking: bool) {
     if credit_tracking && hoisted > 0 {
-        initial.fetch_add(hoisted, Ordering::Relaxed);
+        // Only the queue owner changes the initial count, under queue_mutex.
+        initial.store(initial.load(Ordering::Relaxed) + hoisted, Ordering::Relaxed);
         active.fetch_add(hoisted, Ordering::AcqRel);
     }
 }
@@ -3131,36 +3213,28 @@ fn lpt_ema_update(slot: usize, dt_us: u32) {
     }
     let bump = fast_pop_enabled() && weight_shift_matters(old, next);
     if bump {
-        WEIGHT_REVISION.fetch_add(1, Ordering::AcqRel);
+        WEIGHT_REVISION.0.fetch_add(1, Ordering::AcqRel);
     }
     cell.store(next, Ordering::Relaxed);
     if bump {
-        WEIGHT_REVISION.fetch_add(EMA_WRITE_DONE - 1, Ordering::Release);
+        WEIGHT_REVISION.0.fetch_add(EMA_WRITE_DONE - 1, Ordering::Release);
     }
 }
 
 #[inline]
-fn lpt_ema_slot(phase: usize, base: usize, fn_ptr: usize, pid: u32) -> usize {
-    if phase == PART_A2_PHASE.addr() {
-        EMA_LIGHT_A2
-    } else if phase == PART_B_PHASE.addr() {
-        EMA_LIGHT_B
-    } else if phase == PART_C_PHASE.addr() {
-        EMA_LIGHT_C
-    } else if phase == P11_B_PHASE.addr() {
-        EMA_P11_B
-    } else if is_split_source(&LIGHT_SRC_PHASE, phase) {
-        EMA_LIGHT_A
-    } else if is_split_source(&P11_SRC_PHASE, phase) {
-        EMA_P11_A
-    } else {
-        let fn_rva = fn_ptr.wrapping_sub(base);
-        if lpt_dynamic_pop_enabled() {
+fn lpt_ema_slot(kind: PhaseSeedKind, fn_rva: usize, pid: u32) -> usize {
+    match kind {
+        PhaseSeedKind::LightA => EMA_LIGHT_A,
+        PhaseSeedKind::LightA2 => EMA_LIGHT_A2,
+        PhaseSeedKind::LightB => EMA_LIGHT_B,
+        PhaseSeedKind::LightC => EMA_LIGHT_C,
+        PhaseSeedKind::P11A => EMA_P11_A,
+        PhaseSeedKind::P11B => EMA_P11_B,
+        PhaseSeedKind::Normal if lpt_dynamic_pop_enabled() => {
             let h = ((pid as usize).wrapping_mul(0x9E37_79B9) ^ (fn_rva >> 4).wrapping_mul(0x85EB_CA6B)) >> 4;
             h % 499
-        } else {
-            (pid as usize) & 0x7F
         }
+        PhaseSeedKind::Normal => (pid as usize) & 0x7F,
     }
 }
 
@@ -3260,10 +3334,13 @@ fn phase_seed_kind(phase: usize) -> PhaseSeedKind {
 
 #[inline]
 fn lpt_flush_pending_wakes() {
-    let n = LPT_PENDING_LEN.swap(0, Ordering::AcqRel);
+    // Render is the sole producer and consumer. Only the published prefix
+    // is live, and each slot is overwritten before the next publication.
+    let n = LPT_PENDING_LEN.load(Ordering::Acquire);
     if n == 0 {
         return;
     }
+    LPT_PENDING_LEN.store(0, Ordering::Relaxed);
     let base = LPT_BASE.load(Ordering::Acquire);
     if base == 0 {
         return;
@@ -3273,7 +3350,7 @@ fn lpt_flush_pending_wakes() {
     unsafe {
         let set_event: extern "system" fn(usize) -> usize = std::mem::transmute(base + 0x5930);
         for slot in &LPT_PENDING_EVENTS[..n.min(16)] {
-            let ev = slot.swap(0, Ordering::Relaxed);
+            let ev = slot.load(Ordering::Relaxed);
             if ev != 0 {
                 set_event(ev);
             }
@@ -3326,7 +3403,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
     let reserve = fifo_reserve(workers, LIGHT_IN_FLIGHT.load(Ordering::Acquire) != 0, fifo_reserve_legacy());
     let (room, carried) = begin_wave_credits(
-        &ACTIVE_DYN_HOISTED,
+        &ACTIVE_DYN_HOISTED.0,
         &INITIAL_HOISTS,
         &WAVE_WORKERS,
         &WAVE_FIFO_RESERVE,
@@ -3397,14 +3474,14 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                 if phase == P11_B_PHASE.addr() && !P11_READY_FAST.load(Ordering::Acquire) {
                                     0
                                 } else {
+                                    let fn_rva = fn_ptr.wrapping_sub(base);
+                                    let kind = phase_seed_kind(phase);
                                     let ema = if use_ema {
-                                        let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
+                                        let slot = lpt_ema_slot(kind, fn_rva, pid);
                                         LPT_EMA_US[slot].load(Ordering::Relaxed)
                                     } else {
                                         0
                                     };
-                                    let fn_rva = fn_ptr.wrapping_sub(base);
-                                    let kind = phase_seed_kind(phase);
                                     if a1_first && kind == PhaseSeedKind::LightA {
                                         a1 = Some(ptr);
                                     }
@@ -3455,10 +3532,12 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 if let Some(task) = a1 {
                     order_lighting_first(&mut out[..count], task);
                 }
-                grant_initial_credits(&ACTIVE_DYN_HOISTED, &INITIAL_HOISTS, initial as u32, credit_tracking);
+                grant_initial_credits(&ACTIVE_DYN_HOISTED.0, &INITIAL_HOISTS, initial as u32, credit_tracking);
 
                 for j in 0..count {
-                    ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                    if out[j] != tasks[j].0 {
+                        ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                    }
                 }
             }
         }
@@ -3547,16 +3626,18 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
         }
         let fn_ptr = ((phase + 0x08) as *const usize).read();
         let pid = ((phase + 0x1C) as *const u32).read();
-        let ema = if use_ema {
-            let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
-            LPT_EMA_US[slot].load(Ordering::Relaxed)
-        } else {
-            0
-        };
         let fn_rva = fn_ptr.wrapping_sub(base);
+        let kind = phase_seed_kind(phase);
+        if use_ema {
+            let slot = lpt_ema_slot(kind, fn_rva, pid);
+            let ema = LPT_EMA_US[slot].load(Ordering::Relaxed);
+            if ema != 0 {
+                return (ready, hoistable, ema);
+            }
+        }
         let w = lpt_resolve_weight(
-            ema,
-            phase_seed_kind(phase),
+            0,
+            kind,
             SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
             P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
@@ -3606,7 +3687,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             INITIAL_HOISTS.load(Ordering::Relaxed),
             WAVE_WORKERS.load(Ordering::Relaxed),
             WAVE_FIFO_RESERVE.load(Ordering::Relaxed),
-            ACTIVE_DYN_HOISTED.load(Ordering::Acquire),
+            ACTIVE_DYN_HOISTED.0.load(Ordering::Acquire),
             count,
         ) {
             PopCredit::InheritInitial => {
@@ -3621,7 +3702,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
-        let revision = WEIGHT_REVISION.load(Ordering::Acquire);
+        let revision = WEIGHT_REVISION.0.load(Ordering::Acquire);
         // The head runs next either way: its real readiness decides whether
         // it is skipped, not whether it could itself have been hoisted.
         let (head_ready, _, head_w) = lpt_eval_phase(head_phase, base, use_ema, fast, allow_dep);
@@ -3637,7 +3718,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             && order.is_none()
             && let Some(bound) = segment_prefix_bound(SEGMENT_BOUND.load(Ordering::Relaxed), stamp, slot0)
             && (bound < DYN_HEAVY_US || bound <= head_w)
-            && revision == WEIGHT_REVISION.load(Ordering::Acquire)
+            && revision == WEIGHT_REVISION.0.load(Ordering::Acquire)
         {
             return res;
         }
@@ -3669,7 +3750,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             }
         }
         if stable_bound
-            && revision == WEIGHT_REVISION.load(Ordering::Acquire)
+            && revision == WEIGHT_REVISION.0.load(Ordering::Acquire)
             && let Ok(bound) = u16::try_from(bound)
         {
             // A later pop must still be inside the same scanned segment.
@@ -3692,7 +3773,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
                 ring.add(dst).write(ring.add(src).read());
             }
             ring.add(slot0).write(best_ptr);
-            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+            ACTIVE_DYN_HOISTED.0.fetch_add(1, Ordering::AcqRel);
             TLS_DYN_HOISTED.with(|c| c.set(true));
             if !head_ready {
                 DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
@@ -3930,7 +4011,9 @@ fn is_split_source(src: &AtomicUsize, phase: usize) -> bool {
 /// most once per injection, never for another instance of the same function.
 #[inline]
 fn take_split_source(src: &AtomicUsize, phase: usize) -> bool {
-    phase != 0 && src.compare_exchange(phase, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    // Ordinary tasks miss both sources. Avoid two locked cmpxchgs on
+    // shared source addresses on every such task across all recorders.
+    is_split_source(src, phase) && src.compare_exchange(phase, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
 }
 
 /// Logs (rate-limited) a frame that stayed unsplit because the previous
@@ -3960,16 +4043,25 @@ static P11_PROF_FRAMES: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_A_US: AtomicU64 = AtomicU64::new(0);
 static P11_PROF_B_US: AtomicU64 = AtomicU64::new(0);
 static SPLIT_EPOCH: AtomicU64 = AtomicU64::new(0);
-static PAST_46_FAST: AtomicBool = AtomicBool::new(true);
-static PAST_47_FAST: AtomicBool = AtomicBool::new(true);
-static PART_A_DONE_FAST: AtomicBool = AtomicBool::new(true);
-static PART_B_DONE_FAST: AtomicBool = AtomicBool::new(true);
+// All marker writes and waiter registration share one mutex. The acquire
+// snapshot lets the scheduler and already-released consumers skip the lock.
+const PAST_46: u8 = 1;
+const PAST_47: u8 = 2;
+const PART_A_DONE: u8 = 4;
+const PART_B_DONE: u8 = 8;
 // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (PR #245).
-// Written under LIGHT_SYNC. A1 never publishes A2's marker or completion.
-static PART_A1_PENDING: AtomicBool = AtomicBool::new(false);
-// (epoch, past_46, past_47, part_a_done, part_b_done)
-type LightSync = (u64, bool, bool, bool, bool);
-static LIGHT_SYNC: (Mutex<LightSync>, Condvar) = (Mutex::new((0, true, true, true, true)), Condvar::new());
+// A1 never publishes A2's marker or completion.
+const PART_A1_DONE: u8 = 16;
+static LIGHT_MARKERS: AtomicU8 = AtomicU8::new(u8::MAX);
+const WAITER_B: usize = 0;
+const WAITER_C: usize = 1;
+struct LightSync {
+    epoch: u64,
+    // One worker per role. A zero mask means it has no outstanding wait.
+    waiting: [u8; 2],
+}
+static LIGHT_SYNC: Mutex<LightSync> = Mutex::new(LightSync { epoch: 0, waiting: [0; 2] });
+static LIGHT_WAKE: [Condvar; 2] = [const { Condvar::new() }; 2];
 
 static ORIG_FREE_PHASE: AtomicUsize = AtomicUsize::new(0);
 static TITLE_TLS_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -4044,158 +4136,121 @@ unsafe fn read_tls_base() -> usize {
 }
 
 fn light_sync_reset(wait_for_a1: bool) -> u64 {
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.0 = g.0.wrapping_add(1);
-    g.1 = false;
-    g.2 = false;
-    g.3 = false;
-    g.4 = false;
-    let epoch = g.0;
-    SPLIT_EPOCH.store(epoch, Ordering::Release);
-    PAST_46_FAST.store(false, Ordering::Release);
-    PAST_47_FAST.store(false, Ordering::Release);
-    PART_A_DONE_FAST.store(false, Ordering::Release);
-    PART_B_DONE_FAST.store(false, Ordering::Release);
-    PART_A1_PENDING.store(wait_for_a1, Ordering::Release);
-    // A waiter of an older epoch (none once the set has drained) must see it.
-    LIGHT_SYNC.1.notify_all();
-    epoch
+    let mut g = LIGHT_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    g.epoch = g.epoch.wrapping_add(1);
+    LIGHT_MARKERS.store(if wait_for_a1 { 0 } else { PART_A1_DONE }, Ordering::Release);
+    SPLIT_EPOCH.store(g.epoch, Ordering::Release);
+    // Normally drained. Release stale waiters even when a new epoch
+    // requires the same markers, without disturbing the new registration.
+    for (need, wake) in g.waiting.iter_mut().zip(&LIGHT_WAKE) {
+        if *need != 0 {
+            *need = 0;
+            wake.notify_all();
+        }
+    }
+    g.epoch
+}
+
+fn light_signal(markers: u8) {
+    // Task exit repeats the last marker as a fallback for early returns.
+    if LIGHT_MARKERS.load(Ordering::Acquire) & markers == markers {
+        return;
+    }
+    let mut g = LIGHT_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    if g.epoch != TLS_LIGHT_EPOCH.with(Cell::get) {
+        return;
+    }
+    let ready = LIGHT_MARKERS.load(Ordering::Relaxed) | markers;
+    LIGHT_MARKERS.store(ready, Ordering::Release);
+    for (need, wake) in g.waiting.iter_mut().zip(&LIGHT_WAKE) {
+        if *need != 0 && ready & *need == *need {
+            *need = 0;
+            wake.notify_one();
+        }
+    }
 }
 
 fn light_signal_part_a1_done() {
-    if !PART_A1_PENDING.load(Ordering::Acquire) {
-        return;
-    }
-    let g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    if g.0 == TLS_LIGHT_EPOCH.with(Cell::get) {
-        PART_A1_PENDING.store(false, Ordering::Release);
-        LIGHT_SYNC.1.notify_all();
-    }
+    light_signal(PART_A1_DONE);
 }
 
 fn light_signal_past_46() {
-    if PAST_46_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    LIGHT_SYNC.1.notify_all();
+    light_signal(PAST_46);
 }
 
 fn light_signal_past_47() {
-    PAST_46_FAST.store(true, Ordering::Release);
-    if PAST_47_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    LIGHT_SYNC.1.notify_all();
+    light_signal(PAST_46 | PAST_47);
 }
 
 fn light_signal_part_a_done() {
-    PAST_46_FAST.store(true, Ordering::Release);
-    PAST_47_FAST.store(true, Ordering::Release);
-    if PART_A_DONE_FAST.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.1 = true;
-    g.2 = true;
-    g.3 = true;
-    LIGHT_SYNC.1.notify_all();
+    light_signal(PAST_46 | PAST_47 | PART_A_DONE);
 }
 
 fn light_signal_part_b_done() {
-    if PART_B_DONE_FAST.swap(true, Ordering::AcqRel) {
+    light_signal(PART_B_DONE);
+}
+
+fn part_c_markers(mode: ThreeWaySync) -> u8 {
+    match mode {
+        ThreeWaySync::None => 0,
+        ThreeWaySync::Past46 => PAST_46,
+        ThreeWaySync::Past47 => PAST_47,
+        ThreeWaySync::Full => PART_A_DONE | PART_B_DONE,
+    }
+}
+
+fn light_wait(role: usize, need: u8, timeout: Option<std::time::Duration>) {
+    if LIGHT_MARKERS.load(Ordering::Acquire) & need == need {
         return;
     }
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    g.4 = true;
-    LIGHT_SYNC.1.notify_all();
+    let start = light_prof_now_us();
+    let epoch = TLS_LIGHT_EPOCH.with(Cell::get);
+    let mut g = LIGHT_SYNC.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = |g: &mut LightSync| g.epoch == epoch && (LIGHT_MARKERS.load(Ordering::Relaxed) & need) != need;
+    let mut timed_out = false;
+    if waiting(&mut g) {
+        g.waiting[role] = need;
+        let wake = &LIGHT_WAKE[role];
+        if let Some(timeout) = timeout {
+            // A single deadline covers spurious wakes and every producer.
+            (g, _) = wake.wait_timeout_while(g, timeout, waiting).unwrap_or_else(|e| e.into_inner());
+        } else {
+            g = wake.wait_while(g, waiting).unwrap_or_else(|e| e.into_inner());
+        }
+        if waiting(&mut g) {
+            g.waiting[role] = 0;
+            timed_out = true;
+        }
+    }
+    drop(g);
+    if timed_out {
+        tracing::warn!(epoch, need, "lighting split: timed out waiting for Part C's producers");
+    }
+    let elapsed = light_prof_now_us().saturating_sub(start);
+    let (blocked, total) = if role == WAITER_B {
+        (&TLS_B_BLOCKED_US, &LIGHT_PROF_B_WAIT_US)
+    } else {
+        (&TLS_C_BLOCKED_US, &LIGHT_PROF_C_WAIT_US)
+    };
+    blocked.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
+    if lighting_prof_enabled() {
+        total.fetch_add(elapsed, Ordering::Relaxed);
+    }
 }
 
 fn light_wait_past_46() {
-    if PAST_46_FAST.load(Ordering::Acquire) {
-        return;
-    }
-    let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-    let prof = lighting_prof_enabled();
-    let start = light_prof_now_us();
-    let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-    while g.0 == my_epoch && !g.1 {
-        g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(g);
-    let elapsed = light_prof_now_us().saturating_sub(start);
-    TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-    if prof {
-        LIGHT_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
-    }
-}
-
-/// Whether Part C's wait under `mode` is already released (lock-free flags).
-fn part_c_released_fast(mode: ThreeWaySync) -> bool {
-    match mode {
-        ThreeWaySync::None => true,
-        ThreeWaySync::Past46 => PAST_46_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Past47 => PAST_47_FAST.load(Ordering::Acquire),
-        ThreeWaySync::Full => PART_A_DONE_FAST.load(Ordering::Acquire) && PART_B_DONE_FAST.load(Ordering::Acquire),
-    }
+    light_wait(WAITER_B, PAST_46, None);
 }
 
 fn light_wait_part_c(mode: ThreeWaySync, timeout: Option<std::time::Duration>) {
     // Even sync=none only opts out of the A2/B markers. A1 owns the
     // shadow mask and has its own opt-out, sampled at split injection.
-    if PART_A1_PENDING.load(Ordering::Acquire) || !part_c_released_fast(mode) {
-        let start = light_prof_now_us();
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        let waiting = |g: &mut LightSync| {
-            let markers_ready = match mode {
-                ThreeWaySync::None => true,
-                ThreeWaySync::Past46 => g.1,
-                ThreeWaySync::Past47 => g.2,
-                ThreeWaySync::Full => g.3 && g.4,
-            };
-            g.0 == my_epoch && (!markers_ready || PART_A1_PENDING.load(Ordering::Acquire))
-        };
-        if let Some(timeout) = timeout {
-            // One four-way deadline across spurious wakes and all markers,
-            // even if teardown abandons a producer before its task can return.
-            let (g, result) = LIGHT_SYNC.1.wait_timeout_while(g, timeout, waiting).unwrap_or_else(|e| e.into_inner());
-            drop(g);
-            if result.timed_out() {
-                tracing::warn!(epoch = my_epoch, ?mode, "lighting split: timed out waiting for Part C's producers");
-            }
-        } else {
-            drop(LIGHT_SYNC.1.wait_while(g, waiting).unwrap_or_else(|e| e.into_inner()));
-        }
-        let elapsed = light_prof_now_us().saturating_sub(start);
-        TLS_C_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if lighting_prof_enabled() {
-            LIGHT_PROF_C_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
-        }
-    }
+    light_wait(WAITER_C, PART_A1_DONE | part_c_markers(mode), timeout);
 }
 
 fn light_wait_at_4e(role: u8) {
-    if role != 2 {
-        return;
-    }
-    if !PART_A_DONE_FAST.load(Ordering::Acquire) {
-        let start = light_prof_now_us();
-        let my_epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-        let mut g = LIGHT_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
-        while g.0 == my_epoch && !g.3 {
-            g = LIGHT_SYNC.1.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(g);
-        let elapsed = light_prof_now_us().saturating_sub(start);
-        TLS_B_BLOCKED_US.with(|wait| wait.set(wait.get().saturating_add(elapsed)));
-        if lighting_prof_enabled() {
-            LIGHT_PROF_B_WAIT_US.fetch_add(elapsed, Ordering::Relaxed);
-        }
+    if role == 2 {
+        light_wait(WAITER_B, PART_A_DONE, None);
     }
 }
 
@@ -4395,12 +4450,14 @@ fn p11_sync_reset(already_ready: bool) {
 }
 
 fn p11_signal_ready() {
-    if P11_READY_FAST.swap(true, Ordering::AcqRel) {
+    if P11_READY_FAST.load(Ordering::Acquire) {
         return;
     }
     let mut g = P11_SYNC.0.lock().unwrap_or_else(|e| e.into_inner());
     g.1 = true;
-    P11_SYNC.1.notify_all();
+    P11_READY_FAST.store(true, Ordering::Release);
+    // Only the injected Part B can wait for this epoch.
+    P11_SYNC.1.notify_one();
 }
 
 fn p11_wait_ready() {
@@ -5470,12 +5527,20 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             if phase != 0 {
                 let fn_ptr = ((phase + 0x08) as *const usize).read();
                 let pid = ((phase + 0x1C) as *const u32).read();
-                kind = classify_exec_phase(phase, fn_ptr.wrapping_sub(base), pid);
-                ema_slot = Some(match (kind.light, kind.p11) {
-                    (1, _) => EMA_LIGHT_A,
-                    (_, 1) => EMA_P11_A,
-                    _ => lpt_ema_slot(phase, base, fn_ptr, pid),
-                });
+                let fn_rva = fn_ptr.wrapping_sub(base);
+                kind = classify_exec_phase(phase, fn_rva, pid);
+                if matches!(lpt_mode(), LptMode::Dynamic | LptMode::All) {
+                    let seed = match (kind.light, kind.p11) {
+                        (1, _) => PhaseSeedKind::LightA,
+                        (2, _) => PhaseSeedKind::LightB,
+                        (3, _) => PhaseSeedKind::LightC,
+                        (5, _) => PhaseSeedKind::LightA2,
+                        (_, 1) => PhaseSeedKind::P11A,
+                        (_, 2) => PhaseSeedKind::P11B,
+                        _ => PhaseSeedKind::Normal,
+                    };
+                    ema_slot = Some(lpt_ema_slot(seed, fn_rva, pid));
+                }
             }
         }
     }
@@ -5521,8 +5586,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
         TLS_P11_ROLE.with(|c| c.set(p11_role));
     }
 
-    let track_ema = ema_slot.is_some() && matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
-    let t0 = if track_ema || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
+    let t0 = if ema_slot.is_some() || ((is_lighting || p11_kind != 0) && lighting_prof_enabled()) {
         light_prof_now_us()
     } else {
         0
@@ -5539,9 +5603,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let res = exec(task, gctx, async_ctx);
 
     let dt = if t0 != 0 { light_prof_now_us().saturating_sub(t0) } else { 0 };
-    if track_ema
-        && let Some(slot) = ema_slot
-    {
+    if let Some(slot) = ema_slot {
         // Exclude condvar sync wait from LPT's work-duration EMA; otherwise a
         // waiting Part B or Part C looks heavier than Part A2 and gets hoisted
         // ahead of its producer in a self-reinforcing convoy.
@@ -5595,9 +5657,6 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
             }
         }
     } else if p11_kind != 0 {
-        if p11_kind == 1 {
-            p11_signal_ready();
-        }
         TLS_P11_ROLE.with(|c| c.set(0));
         if p11_part != 0 {
             release_split_part(&P11_IN_FLIGHT, p11_part);
@@ -5618,7 +5677,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     }
     restore_current_thread_priority(prev_prio);
     if TLS_DYN_HOISTED.with(|c| c.replace(false)) {
-        release_credit(&ACTIVE_DYN_HOISTED);
+        release_credit(&ACTIVE_DYN_HOISTED.0);
     }
     res
 }
