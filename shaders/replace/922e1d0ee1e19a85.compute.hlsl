@@ -33,7 +33,7 @@
 // t252 and the view heap instead (README "A constant view of a table"), which brings 69 DWORDs to 64.
 // The shadow maps picked by index stay ResourceDescriptorHeap[min(index, TITLE_LIMIT)] as in the translation.
 //
-// DXIL (dxc -O3, Windows SDK 10.0.26100; translation = NVIDIA wave-32 host, this tree's translator):
+// Original lift DXIL (dxc -O3, Windows SDK 10.0.26100; translation = NVIDIA wave-32 host, this tree's translator):
 //   host threads / group      64 (LanePairs) -> 128 (one console lane each)
 //   instructions              45559 -> 26968
 //   selects                   10012 -> 1989
@@ -48,7 +48,7 @@
 //   peak live SSA               245 -> 136
 //   container                385316 -> 222924 bytes
 //
-// Verification (offline; the game was not run):
+// Original lift verification (offline; the game was not run):
 //   - A wave64 SIMT interpreter of the console program (real EXEC/VCC masks, DPP, readlane) as oracle;
 //     the translation DXIL and this program (built -Gis, strict IEEE) in a DXIL interpreter on the same
 //     mocked resources (textures with zeros, ones, negatives, large values; fully lit tiles; tile words;
@@ -158,13 +158,120 @@ uint table1_word(uint entry) { return t_tables.Load(((ud[1].y + entry * 32u) >> 
 uint table1_slot(uint entry) { return min(table1_word(entry), NULL_SLOT); }
 // A constant view of table 1 read as raw bytes: with the top bit set, in the heap view at byte
 // e << 4; else at byte 0 of the raw view at slot e (shaders/replace/README.md).
-uint heap_cbv(uint entry, uint off)
+uint constant_slot(uint e)
 {
-    uint e = table1_word(entry);
-    bool placed = (e >> 31u) != 0u;
-    uint slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
-    uint b = placed ? min((e << 4u) + off, MAX_BYTE) : off;
-    return heap_raw(slot).Load(b & ~3u);
+    return min((e >> 31u) ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+}
+
+uint heap_cbv(uint e, uint off)
+{
+    uint b = (e >> 31u) ? min((e << 4u) + off, MAX_BYTE) : off;
+    return heap_raw(constant_slot(e)).Load(b & ~3u);
+}
+
+// These constant runs stay within a single 16-byte row. Both the placed
+// base and MAX_BYTE are row-aligned, so wrapping and clamping happen to
+// the whole run together. At the clamp every scalar read used the same word.
+void heap_row(uint e, uint off, out uint x, out uint y, out uint z, out uint w)
+{
+    uint base = (e >> 31u) ? (e << 4u) : 0u;
+    uint b = min(base + off, MAX_BYTE);
+    uint4 row = heap_raw(constant_slot(e)).Load4(b);
+    if (b == MAX_BYTE) row = row.xxxx;
+    x = row.x; y = row.y; z = row.z; w = row.w;
+}
+
+void heap_pair(uint e, uint off, out uint x, out uint y)
+{
+    uint base = (e >> 31u) ? (e << 4u) : 0u;
+    uint b = min(base + off, MAX_BYTE);
+    uint2 pair = heap_raw(constant_slot(e)).Load2(b);
+    x = pair.x; y = (b == MAX_BYTE) ? pair.x : pair.y;
+}
+
+// Opaque and alpha blocker searches use identical coordinates and receiver
+// depths. Consume both maps per tap so neither twelve UV pairs nor the two
+// sets of twelve depths need to stay live together. Keep each sum in its
+// original tap order, including the alpha path's legacy first multiply.
+struct Blockers
+{
+    float2 weight;
+    float2 weightedDepth;
+    bool4 opaque0, opaque1, opaque2;
+    bool4 alpha0;
+    bool2 alpha1;
+};
+
+bool2 blocker_tap(float2 center, float receiver, float slope, float2 delta,
+                  uint radiusBits, uint weightBits, bool first, inout float2 weight, inout float2 weightedDepth)
+{
+    float radius = asfloat(radiusBits);
+    float2 uv = mad(radius, delta, center);
+    float2 depth = float2(t5.SampleLevel(smp2, uv, 0.0f).x, t6.SampleLevel(smp2, uv, 0.0f).x);
+    bool2 hit = mad(radius, -slope, receiver) > depth;
+    float2 w = select(hit, asfloat(weightBits).xx, float2(0.0f, 0.0f));
+    weight.x += w.x;
+    weight.y = first ? w.y : weight.y + w.y;
+    weightedDepth.x = mad(depth.x, w.x, weightedDepth.x);
+    weightedDepth.y = first ? lmul(w.y, depth.y) : mad(w.y, depth.y, weightedDepth.y);
+    return hit;
+}
+
+Blockers search_blockers(float2 center, float receiver, float slope, float2 axis, float2 crossAxis)
+{
+    Blockers b;
+    b.weight = b.weightedDepth = 0.0f;
+    bool2 hit;
+    // Alternating axes retain the console multiply and mad operands.
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(0x3e8483efu), crossAxis, asfloat(uint2(0xbf7746eau, 0x3f7746eau)) * axis),
+        0x3d3504f3u, 0x3f74afb1u, true, b.weight, b.weightedDepth);
+    b.opaque0.x = hit.x; b.alpha0.x = hit.y;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(uint2(0x3f3504f5u, 0xbf3504f5u)), axis, asfloat(0xbf3504f1u) * crossAxis),
+        0x3dc2beedu, 0x3f67a822u, false, b.weight, b.weightedDepth);
+    b.opaque0.y = hit.x; b.alpha0.y = hit.y;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(0x3f7746eau), crossAxis, asfloat(uint2(0xbe8483f2u, 0x3e8483f2u)) * axis),
+        0x3e214c66u, 0x3f57ace6u, false, b.weight, b.weightedDepth);
+    b.opaque0.z = hit.x; b.alpha0.z = hit.y;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(uint2(0xbe8483fbu, 0x3e8483fbu)), axis, asfloat(0xbf7746e8u) * crossAxis),
+        0x3e6b26a9u, 0x3f453656u, false, b.weight, b.weightedDepth);
+    b.opaque0.w = hit.x; b.alpha0.w = hit.y;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(0x3f3504f4u), crossAxis, asfloat(uint2(0x3f3504f3u, 0xbf3504f3u)) * axis),
+        0x3e9edebeu, 0x3f3090a1u, false, b.weight, b.weightedDepth);
+    b.opaque1.x = hit.x; b.alpha1.x = hit.y;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(uint2(0xbf7746e8u, 0x3f7746e8u)), axis, asfloat(0xbe8483fdu) * crossAxis),
+        0x3ecc1ca0u, 0x3f19f1b0u, false, b.weight, b.weightedDepth);
+    b.opaque1.y = hit.x; b.alpha1.y = hit.y;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(uint2(0x3f7746f2u, 0xbf7746f2u)), axis, asfloat(0xbe8483b2u) * crossAxis),
+        0x3efcfb72u, 0x3f018247u, false, b.weight, b.weightedDepth);
+    b.opaque1.z = hit.x;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(0x3f3504efu), crossAxis, asfloat(uint2(0xbf3504f8u, 0x3f3504f8u)) * axis),
+        0x3f189d5fu, 0x3ecec542u, false, b.weight, b.weightedDepth);
+    b.opaque1.w = hit.x;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(uint2(0x3e848408u, 0xbe848408u)), axis, asfloat(0xbf7746e7u) * crossAxis),
+        0x3f3452f1u, 0x3e975a1eu, false, b.weight, b.weightedDepth);
+    b.opaque2.x = hit.x;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(0x3f7746f8u), crossAxis, asfloat(uint2(0x3e848388u, 0xbe848388u)) * axis),
+        0x3f518867u, 0x3e39de64u, false, b.weight, b.weightedDepth);
+    b.opaque2.y = hit.x;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(uint2(0xbf3504e0u, 0x3f3504e0u)), axis, asfloat(0xbf350507u) * crossAxis),
+        0x3f702af7u, 0x3d7d5090u, false, b.weight, b.weightedDepth);
+    b.opaque2.z = hit.x;
+    hit = blocker_tap(center, receiver, slope,
+        mad(asfloat(0x3e8483f4u), crossAxis, asfloat(uint2(0x3f7746e9u, 0xbf7746e9u)) * axis),
+        0x3f88152fu, 0xbd8152f0u, false, b.weight, b.weightedDepth);
+    b.opaque2.w = hit.x;
+    return b;
 }
 
 // Console-wave exchanges: [site][console wave].
@@ -181,7 +288,7 @@ float funkey(uint k) { return asfloat((k >> 31u) != 0u ? (k & 0x7fffffffu) : ~k)
 [WaveSize(32)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u, v4 = 0u, v5 = 0u, v6 = 0u, v7 = 0u, v8 = 0u, v9 = 0u, v10 = 0u, v11 = 0u, v12 = 0u, v13 = 0u, v14 = 0u, v15 = 0u, v16 = 0u, v17 = 0u, v18 = 0u, v19 = 0u, v20 = 0u, v21 = 0u, v22 = 0u, v23 = 0u, v24 = 0u, v25 = 0u, v26 = 0u, v27 = 0u, v28 = 0u, v29 = 0u, v30 = 0u, v31 = 0u, v32 = 0u, v33 = 0u, v34 = 0u, v35 = 0u, v36 = 0u, v37 = 0u, v38 = 0u, v39 = 0u, v40 = 0u, v41 = 0u, v42 = 0u, v43 = 0u, v44 = 0u, v45 = 0u, v46 = 0u, v47 = 0u, v48 = 0u, v49 = 0u, v50 = 0u, v51 = 0u, v52 = 0u, v53 = 0u, v54 = 0u, v55 = 0u, v56 = 0u, v57 = 0u, v58 = 0u, v59 = 0u, v60 = 0u, v61 = 0u, v62 = 0u, v63 = 0u, v64 = 0u, v65 = 0u, v66 = 0u, v67 = 0u, v68 = 0u, v69 = 0u, v70 = 0u, v71 = 0u, v72 = 0u, v73 = 0u, v74 = 0u, v75 = 0u, v76 = 0u, v77 = 0u, v78 = 0u, v79 = 0u, v80 = 0u, v81 = 0u, v82 = 0u, v83 = 0u, v84 = 0u, v85 = 0u, v86 = 0u, v87 = 0u, v88 = 0u, v89 = 0u, v90 = 0u, v91 = 0u, v92 = 0u, v93 = 0u, v94 = 0u, v95 = 0u, v96 = 0u, v97 = 0u, v98 = 0u, v99 = 0u;
+    uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u, v4 = 0u, v5 = 0u, v6 = 0u, v7 = 0u, v8 = 0u, v9 = 0u, v10 = 0u, v11 = 0u, v12 = 0u, v13 = 0u, v14 = 0u, v15 = 0u, v16 = 0u, v17 = 0u, v18 = 0u, v19 = 0u, v20 = 0u, v21 = 0u, v22 = 0u, v23 = 0u, v24 = 0u, v25 = 0u, v26 = 0u, v27 = 0u, v28 = 0u, v29 = 0u, v30 = 0u, v31 = 0u, v32 = 0u, v33 = 0u, v34 = 0u, v35 = 0u, v36 = 0u, v37 = 0u, v38 = 0u, v39 = 0u, v40 = 0u, v41 = 0u, v42 = 0u, v43 = 0u, v44 = 0u, v45 = 0u, v46 = 0u, v47 = 0u, v48 = 0u, v49 = 0u, v50 = 0u, v51 = 0u, v52 = 0u, v53 = 0u, v54 = 0u, v55 = 0u, v56 = 0u, v57 = 0u, v58 = 0u, v59 = 0u, v60 = 0u, v61 = 0u, v62 = 0u, v63 = 0u, v64 = 0u, v65 = 0u, v66 = 0u, v67 = 0u, v68 = 0u, v69 = 0u, v70 = 0u, v71 = 0u, v72 = 0u, v73 = 0u, v74 = 0u, v75 = 0u, v76 = 0u, v77 = 0u, v82 = 0u, v85 = 0u, v96 = 0u, v97 = 0u, v98 = 0u, v99 = 0u;
     uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u, s4 = 0u, s5 = 0u, s6 = 0u, s7 = 0u, s8 = 0u, s9 = 0u, s10 = 0u, s11 = 0u, s12 = 0u, s13 = 0u, s14 = 0u, s15 = 0u, s16 = 0u, s17 = 0u, s18 = 0u, s19 = 0u, s20 = 0u, s21 = 0u, s22 = 0u, s23 = 0u, s24 = 0u, s25 = 0u, s26 = 0u, s27 = 0u, s28 = 0u, s29 = 0u, s30 = 0u, s31 = 0u, s32 = 0u, s33 = 0u, s34 = 0u, s35 = 0u, s36 = 0u, s37 = 0u, s38 = 0u, s39 = 0u, s40 = 0u, s41 = 0u, s42 = 0u, s43 = 0u, s44 = 0u, s45 = 0u, s46 = 0u, s47 = 0u, s48 = 0u, s49 = 0u, s50 = 0u, s51 = 0u, s52 = 0u, s53 = 0u, s54 = 0u, s55 = 0u, s56 = 0u, s57 = 0u, s58 = 0u, s59 = 0u, s60 = 0u, s61 = 0u, s62 = 0u, s63 = 0u, s64 = 0u, s65 = 0u, s66 = 0u, s67 = 0u, s68 = 0u, s69 = 0u, s70 = 0u, s71 = 0u, s72 = 0u, s73 = 0u, s74 = 0u, s75 = 0u, s76 = 0u, s77 = 0u, s78 = 0u, s79 = 0u, s80 = 0u, s81 = 0u, s82 = 0u, s83 = 0u, s84 = 0u, s85 = 0u, s86 = 0u, s87 = 0u, s88 = 0u, s89 = 0u, s90 = 0u, s91 = 0u, s92 = 0u, s93 = 0u, s94 = 0u, s95 = 0u, s96 = 0u, s97 = 0u, s98 = 0u, s99 = 0u, s100 = 0u, s101 = 0u, s102 = 0u, s103 = 0u, s104 = 0u, s105 = 0u;
     bool exec = false, k0 = false, k10 = false, k12 = false, k14 = false, k16 = false, k18 = false, k2 = false, k20 = false, k22 = false, k24 = false, k26 = false, k28 = false, k30 = false, k32 = false, k34 = false, k36 = false, k38 = false, k40 = false, k42 = false, k44 = false, k46 = false, k48 = false, k50 = false, k52 = false, k54 = false, k56 = false, k58 = false, k6 = false, k60 = false, k62 = false, k64 = false, k66 = false, k68 = false, k70 = false, k72 = false, k78 = false, k8 = false, k84 = false, q1 = false, q10 = false, q100 = false, q101 = false, q102 = false, q103 = false, q104 = false, q105 = false, q106 = false, q107 = false, q109 = false, q11 = false, q110 = false, q111 = false, q112 = false, q114 = false, q115 = false, q117 = false, q118 = false, q119 = false, q12 = false, q120 = false, q121 = false, q122 = false, q123 = false, q124 = false, q125 = false, q126 = false, q127 = false, q128 = false, q129 = false, q13 = false, q130 = false, q131 = false, q132 = false, q133 = false, q134 = false, q135 = false, q136 = false, q137 = false, q138 = false, q139 = false, q14 = false, q140 = false, q141 = false, q143 = false, q144 = false, q145 = false, q146 = false, q147 = false, q148 = false, q149 = false, q15 = false, q150 = false, q151 = false, q152 = false, q153 = false, q154 = false, q155 = false, q156 = false, q157 = false, q158 = false, q159 = false, q16 = false, q160 = false, q161 = false, q162 = false, q163 = false, q164 = false, q165 = false, q166 = false, q168 = false, q17 = false, q170 = false, q171 = false, q172 = false, q173 = false, q174 = false, q175 = false, q176 = false, q178 = false, q179 = false, q18 = false, q180 = false, q181 = false, q184 = false, q185 = false, q186 = false, q187 = false, q188 = false, q189 = false, q19 = false, q190 = false, q191 = false, q192 = false, q193 = false, q194 = false, q195 = false, q196 = false, q197 = false, q198 = false, q199 = false, q20 = false, q200 = false, q201 = false, q202 = false, q203 = false, q204 = false, q205 = false, q206 = false, q207 = false, q208 = false, q209 = false, q21 = false, q210 = false, q211 = false, q213 = false, q214 = false, q215 = false, q216 = false, q218 = false, q219 = false, q22 = false, q221 = false, q222 = false, q223 = false, q224 = false, q225 = false, q226 = false, q227 = false, q228 = false, q229 = false, q23 = false, q230 = false, q231 = false, q232 = false, q233 = false, q234 = false, q235 = false, q236 = false, q237 = false, q238 = false, q239 = false, q24 = false, q240 = false, q241 = false, q242 = false, q243 = false, q244 = false, q245 = false, q247 = false, q248 = false, q249 = false, q25 = false, q250 = false, q251 = false, q252 = false, q253 = false, q254 = false, q255 = false, q256 = false, q257 = false, q258 = false, q259 = false, q26 = false, q260 = false, q261 = false, q262 = false, q263 = false, q264 = false, q265 = false, q266 = false, q267 = false, q268 = false, q269 = false, q27 = false, q271 = false, q272 = false, q273 = false, q274 = false, q275 = false, q276 = false, q277 = false, q278 = false, q279 = false, q28 = false, q280 = false, q281 = false, q282 = false, q283 = false, q284 = false, q285 = false, q286 = false, q287 = false, q288 = false, q289 = false, q29 = false, q290 = false, q291 = false, q292 = false, q293 = false, q294 = false, q295 = false, q296 = false, q297 = false, q298 = false, q299 = false, q30 = false, q300 = false, q301 = false, q302 = false, q304 = false, q305 = false, q306 = false, q307 = false, q308 = false, q309 = false, q31 = false, q310 = false, q311 = false, q312 = false, q313 = false, q314 = false, q315 = false, q316 = false, q317 = false, q318 = false, q319 = false, q32 = false, q320 = false, q321 = false, q322 = false, q323 = false, q324 = false, q325 = false, q326 = false, q327 = false, q328 = false, q329 = false, q331 = false, q333 = false, q335 = false, q336 = false, q337 = false, q338 = false, q339 = false, q340 = false, q341 = false, q343 = false, q344 = false, q345 = false, q346 = false, q349 = false, q35 = false, q350 = false, q351 = false, q352 = false, q353 = false, q354 = false, q355 = false, q356 = false, q357 = false, q358 = false, q359 = false, q36 = false, q360 = false, q361 = false, q362 = false, q363 = false, q364 = false, q365 = false, q366 = false, q367 = false, q368 = false, q369 = false, q37 = false, q370 = false, q371 = false, q372 = false, q373 = false, q374 = false, q375 = false, q377 = false, q378 = false, q379 = false, q38 = false, q380 = false, q382 = false, q383 = false, q385 = false, q386 = false, q387 = false, q388 = false, q389 = false, q39 = false, q390 = false, q391 = false, q392 = false, q393 = false, q394 = false, q395 = false, q396 = false, q397 = false, q398 = false, q399 = false, q40 = false, q400 = false, q401 = false, q402 = false, q403 = false, q404 = false, q405 = false, q406 = false, q407 = false, q408 = false, q409 = false, q41 = false, q411 = false, q412 = false, q413 = false, q414 = false, q415 = false, q416 = false, q417 = false, q418 = false, q419 = false, q42 = false, q420 = false, q421 = false, q422 = false, q423 = false, q424 = false, q425 = false, q426 = false, q427 = false, q428 = false, q429 = false, q43 = false, q430 = false, q431 = false, q432 = false, q433 = false, q434 = false, q435 = false, q436 = false, q437 = false, q438 = false, q44 = false, q440 = false, q442 = false, q443 = false, q444 = false, q445 = false, q446 = false, q447 = false, q448 = false, q45 = false, q450 = false, q451 = false, q452 = false, q453 = false, q456 = false, q457 = false, q458 = false, q459 = false, q46 = false, q460 = false, q461 = false, q462 = false, q463 = false, q464 = false, q465 = false, q466 = false, q467 = false, q468 = false, q469 = false, q47 = false, q470 = false, q471 = false, q472 = false, q473 = false, q474 = false, q475 = false, q476 = false, q477 = false, q478 = false, q479 = false, q48 = false, q480 = false, q481 = false, q482 = false, q484 = false, q485 = false, q486 = false, q487 = false, q489 = false, q49 = false, q490 = false, q492 = false, q493 = false, q494 = false, q495 = false, q496 = false, q497 = false, q498 = false, q499 = false, q5 = false, q50 = false, q500 = false, q501 = false, q502 = false, q503 = false, q504 = false, q505 = false, q506 = false, q507 = false, q508 = false, q509 = false, q51 = false, q510 = false, q511 = false, q512 = false, q513 = false, q514 = false, q515 = false, q516 = false, q518 = false, q519 = false, q52 = false, q520 = false, q521 = false, q522 = false, q523 = false, q524 = false, q525 = false, q526 = false, q527 = false, q528 = false, q529 = false, q53 = false, q530 = false, q531 = false, q532 = false, q533 = false, q534 = false, q535 = false, q536 = false, q537 = false, q538 = false, q539 = false, q54 = false, q540 = false, q541 = false, q542 = false, q543 = false, q544 = false, q545 = false, q546 = false, q55 = false, q56 = false, q57 = false, q58 = false, q59 = false, q60 = false, q62 = false, q64 = false, q66 = false, q67 = false, q68 = false, q69 = false, q7 = false, q70 = false, q71 = false, q72 = false, q74 = false, q75 = false, q76 = false, q77 = false, q8 = false, q80 = false, q81 = false, q82 = false, q83 = false, q84 = false, q85 = false, q86 = false, q87 = false, q88 = false, q89 = false, q9 = false, q90 = false, q91 = false, q92 = false, q93 = false, q94 = false, q95 = false, q96 = false, q97 = false, q98 = false, q99 = false, scc = false, u_k18 = false, u_k28 = false, u_k32 = false, u_k40 = false, u_k42 = false, u_k52 = false, u_k56 = false, u_k58 = false, u_k64 = false, u_k66 = false, u_k68 = false, u_k70 = false, u_k72 = false, u_k78 = false, u_k8 = false, u_k84 = false, vcc = false;
     uint hidx_048e4 = 0u, hidx_049a4 = 0u, hidx_04ab0 = 0u, hidx_04bc0 = 0u, hidx_04cd0 = 0u, hidx_04dfc = 0u, hidx_04f1c = 0u, hidx_0503c = 0u, hidx_0515c = 0u, hidx_0527c = 0u, hidx_0539c = 0u, hidx_054bc = 0u, hidx_05660 = 0u, hidx_05758 = 0u, hidx_05854 = 0u, hidx_059b8 = 0u, hidx_05ac4 = 0u, hidx_05be4 = 0u, hidx_05d04 = 0u, hidx_096a4 = 0u, hidx_09764 = 0u, hidx_09870 = 0u, hidx_09980 = 0u, hidx_09a90 = 0u, hidx_09bbc = 0u, hidx_09cdc = 0u, hidx_09dfc = 0u, hidx_09f1c = 0u, hidx_0a03c = 0u, hidx_0a15c = 0u, hidx_0a27c = 0u, hidx_0a420 = 0u, hidx_0a518 = 0u, hidx_0a614 = 0u, hidx_0a778 = 0u, hidx_0a884 = 0u, hidx_0a9a4 = 0u, hidx_0aac4 = 0u, hidx_0eb58 = 0u, hidx_0ec18 = 0u, hidx_0ed24 = 0u, hidx_0ee34 = 0u, hidx_0ef44 = 0u, hidx_0f070 = 0u, hidx_0f190 = 0u, hidx_0f2b0 = 0u, hidx_0f3d0 = 0u, hidx_0f4f0 = 0u, hidx_0f610 = 0u, hidx_0f730 = 0u, hidx_0f8cc = 0u, hidx_0f9c4 = 0u, hidx_0fac0 = 0u, hidx_0fc1c = 0u, hidx_0fd04 = 0u, hidx_0fe0c = 0u, hidx_0ff14 = 0u, hidx_1001c = 0u, hidx_10124 = 0u, hidx_1022c = 0u, hidx_10334 = 0u, hidx_132a0 = 0u, q108 = 0u, q113 = 0u, q116 = 0u, q142 = 0u, q167 = 0u, q169 = 0u, q177 = 0u, q182 = 0u, q183 = 0u, q2 = 0u, q212 = 0u, q217 = 0u, q220 = 0u, q246 = 0u, q270 = 0u, q3 = 0u, q303 = 0u, q33 = 0u, q330 = 0u, q332 = 0u, q334 = 0u, q34 = 0u, q342 = 0u, q347 = 0u, q348 = 0u, q376 = 0u, q381 = 0u, q384 = 0u, q4 = 0u, q410 = 0u, q439 = 0u, q441 = 0u, q449 = 0u, q454 = 0u, q455 = 0u, q483 = 0u, q488 = 0u, q491 = 0u, q517 = 0u, q547 = 0u, q6 = 0u, q61 = 0u, q63 = 0u, q65 = 0u, q73 = 0u, q78 = 0u, q79 = 0u;
@@ -193,6 +300,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     if (gi < 64u) { xs_first[gi >> 1u][gi & 1u] = 64u; xs_any[gi >> 1u][gi & 1u] = 0u; }
     if (gi < 2u) { xs_min[gi] = 0xff800000u; xs_max[gi] = 0x007fffffu; }
     GroupMemoryBarrierWithGroupSync();
+    uint4 rootWords;
+    // Keep the two uniform table words; resolve rows only in the paths using them.
+    const uint view7 = table1_word(7u);
+    const uint view8 = table1_word(8u);
     s80 = s5;   // 0002c
     s5 = 0u;   // 00030
     s81 = 0u;   // 00034
@@ -216,7 +327,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     q1 = exec;
     if (q1) {
         // 00084 s_buffer_load_dword s7, s[8:11], null
-        s7 = heap_cbv(6u, 0u);
+        s7 = heap_cbv(table1_word(6u), 0u);
         // 000a0 s_bfe_u32 s7, s7, lit(0x00050000)
         s7 = ubfe(s7, 0x00050000u & 31u, (0x00050000u >> 16u) & 0x7fu);
         scc = s7 != 0u;
@@ -256,10 +367,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     exec = k22;
     // 00104 s_buffer_load_dwordx4 s[76:79], s[0:3], 0x000044
     q3 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-    s76 = rs129.Load(q3 + 0u);
-    s77 = rs129.Load(q3 + 4u);
-    s78 = rs129.Load(q3 + 8u);
-    s79 = rs129.Load(q3 + 12u);
+    rootWords = rs129.Load4(q3);
+    s76 = rootWords.x; s77 = rootWords.y; s78 = rootWords.z; s79 = rootWords.w;
     // 0010c s_buffer_load_dword s88, s[16:19], 0x0005f0
     q4 = 1520u + (((ud[2].x >> 4u) & 3u) << 2u);
     s88 = rs130.Load(q4 + 0u);
@@ -315,10 +424,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         v10 = asuint((asfloat(s78) * asfloat(v4)));   // 001d0
     }
     // 001d8 s_buffer_load_dwordx4 s[72:75], s[20:23], 0x000020
-    s72 = heap_cbv(7u, 32u);
-    s73 = heap_cbv(7u, 36u);
-    s74 = heap_cbv(7u, 40u);
-    s75 = heap_cbv(7u, 44u);
+    heap_row(view7, 32u, s72, s73, s74, s75);
     // 001e0 s_buffer_load_dwordx2 s[82:83], s[0:3], 0x000040
     s82 = cb128[4].x;
     s83 = cb128[4].y;
@@ -331,14 +437,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         v14 = asuint(r4.w);
     }
     // 001f4 s_buffer_load_dwordx8 s[40:47], s[20:23], null
-    s40 = heap_cbv(7u, 0u);
-    s41 = heap_cbv(7u, 4u);
-    s42 = heap_cbv(7u, 8u);
-    s43 = heap_cbv(7u, 12u);
-    s44 = heap_cbv(7u, 16u);
-    s45 = heap_cbv(7u, 20u);
-    s46 = heap_cbv(7u, 24u);
-    s47 = heap_cbv(7u, 28u);
+    heap_row(view7, 0u, s40, s41, s42, s43);
+    heap_row(view7, 16u, s44, s45, s46, s47);
     // 00200 s_buffer_load_dwordx16 s[8:23], s[0:3], null
     s8 = cb128[0].x;
     s9 = cb128[0].y;
@@ -355,7 +455,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     s20 = cb128[3].x;
     s21 = cb128[3].y;
     s22 = cb128[3].z;
-    s23 = cb128[3].w;
+    // The repeated 16-dword loads in the contact march only use s23.
+    // Reuse the last word of this first transform in both pixel paths.
+    const uint marchOffset = cb128[3].w;
+    s23 = marchOffset;
     if (exec) {
         // 00208 image_load v17, [v34,v5], s[56:63] dmask:0x8 dim:SQ_RSRC_IMG_2D unorm
         r4 = t23.Load(int3(asint(v34), asint(v5), 0));
@@ -822,20 +925,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
     // 00724 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000008
     q33 = 8u + (((ud[2].x >> 2u) & 3u) << 2u);
-    s8 = rs129.Load(q33 + 0u);
-    s9 = rs129.Load(q33 + 4u);
-    s10 = rs129.Load(q33 + 8u);
-    s11 = rs129.Load(q33 + 12u);
-    s12 = rs129.Load(q33 + 16u);
-    s13 = rs129.Load(q33 + 20u);
-    s14 = rs129.Load(q33 + 24u);
-    s15 = rs129.Load(q33 + 28u);
+    rootWords = rs129.Load4(q33);
+    s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
+    rootWords = rs129.Load4(q33 + 16u);
+    s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
     // 0072c s_buffer_load_dwordx4 s[48:51], s[0:3], 0x000028
     q34 = 40u + (((ud[2].x >> 2u) & 3u) << 2u);
-    s48 = rs129.Load(q34 + 0u);
-    s49 = rs129.Load(q34 + 4u);
-    s50 = rs129.Load(q34 + 8u);
-    s51 = rs129.Load(q34 + 12u);
+    rootWords = rs129.Load4(q34);
+    s48 = rootWords.x; s49 = rootWords.y; s50 = rootWords.z; s51 = rootWords.w;
     if (exec) {
         v99 = asuint((asfloat(s9) + asfloat(0x3f800000u)));   // 00738
         v8 = asuint((asfloat(v99) - asfloat(v8)));   // 00740
@@ -1581,10 +1678,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             }
             // 010c4 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000110
             q61 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-            s0 = rs128.Load(q61 + 0u);
-            s1 = rs128.Load(q61 + 4u);
-            s2 = rs128.Load(q61 + 8u);
-            s3 = rs128.Load(q61 + 12u);
+            rootWords = rs128.Load4(q61);
+            s0 = rootWords.x; s1 = rootWords.y; s2 = rootWords.z; s3 = rootWords.w;
             if (exec) {
                 v22 = asuint((asfloat(s1) * asfloat(v25)));   // 010d0
                 v7 = asuint(mad(asfloat(v23), (-asfloat(s0)), (-asfloat(v22))));   // 010d4
@@ -1635,7 +1730,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 s20 = cb128[3].x;
                 s21 = cb128[3].y;
                 s22 = cb128[3].z;
-                s23 = cb128[3].w;
+                s23 = marchOffset;
                 s3 = (s28 >> (1u & 31u));   // 0116c
                 scc = s3 != 0u;
                 s3 = (1u & s3);   // 01170
@@ -1669,22 +1764,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 011dc s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                     q65 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                    s16 = rs131.Load(q65 + 0u);
-                    s17 = rs131.Load(q65 + 4u);
+                    rootWords.xy = rs131.Load2(q65);
+                    s16 = rootWords.x; s17 = rootWords.y;
                     // 011e4 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                    s8 = heap_cbv(7u, 528u);
-                    s9 = heap_cbv(7u, 532u);
-                    s10 = heap_cbv(7u, 536u);
-                    s11 = heap_cbv(7u, 540u);
-                    s12 = heap_cbv(7u, 544u);
-                    s13 = heap_cbv(7u, 548u);
-                    s14 = heap_cbv(7u, 552u);
-                    s15 = heap_cbv(7u, 556u);
+                    heap_row(view7, 528u, s8, s9, s10, s11);
+                    heap_row(view7, 544u, s12, s13, s14, s15);
                     // 011ec s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                    s0 = heap_cbv(7u, 560u);
-                    s1 = heap_cbv(7u, 564u);
-                    s2 = heap_cbv(7u, 568u);
-                    s3 = heap_cbv(7u, 572u);
+                    heap_row(view7, 560u, s0, s1, s2, s3);
                     if (exec) {
                         v7 = asuint((asfloat(s8) * asfloat(v55)));   // 011f8
                         v11 = asuint((asfloat(s12) * asfloat(v55)));   // 011fc
@@ -1777,15 +1863,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v36 = asuint(((float)(s8 & 0xffu)));   // 01338
                 }
                 // 0133c s_buffer_load_dwordx2 s[68:69], s[0:3], 0x000088
-                s68 = heap_cbv(7u, 136u);
-                s69 = heap_cbv(7u, 140u);
+                heap_pair(view7, 136u, s68, s69);
                 // 01344 s_buffer_load_dwordx4 s[52:55], s[0:3], 0x000150
-                s52 = heap_cbv(7u, 336u);
-                s53 = heap_cbv(7u, 340u);
-                s54 = heap_cbv(7u, 344u);
-                s55 = heap_cbv(7u, 348u);
+                heap_row(view7, 336u, s52, s53, s54, s55);
                 // 0134c s_buffer_load_dword s0, s[0:3], 0x0001c4
-                s0 = heap_cbv(7u, 452u);
+                s0 = heap_cbv(view7, 452u);
                 if (exec) {
                     v96 = asuint((asfloat(0x3f1e377au) * asfloat(v36)));   // 01354
                     v97 = asuint((asfloat(0x3e800000u) * asfloat(s55)));   // 01360
@@ -1845,7 +1927,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v45 = 0u;   // 01434
                 }
                 // 0143c s_buffer_load_dword s8, s[8:11], 0x00003c
-                s8 = heap_cbv(7u, 60u);
+                s8 = heap_cbv(view7, 60u);
                 scc = s8 != 0u;   // 01448
                 q70 = scc;   // 0144c
                 if (q70) {
@@ -1868,48 +1950,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v22 = asuint((asfloat(v50) * asfloat(v22)));   // 0148c
                     }
                     // 01494 s_buffer_load_dwordx8 s[28:35], s[44:47], 0x000050
-                    s28 = heap_cbv(7u, 80u);
-                    s29 = heap_cbv(7u, 84u);
-                    s30 = heap_cbv(7u, 88u);
-                    s31 = heap_cbv(7u, 92u);
-                    s32 = heap_cbv(7u, 96u);
-                    s33 = heap_cbv(7u, 100u);
-                    s34 = heap_cbv(7u, 104u);
-                    s35 = heap_cbv(7u, 108u);
+                    heap_row(view7, 80u, s28, s29, s30, s31);
+                    heap_row(view7, 96u, s32, s33, s34, s35);
                     // 0149c s_buffer_load_dwordx16 s[8:23], s[44:47], 0x000090
-                    s8 = heap_cbv(7u, 144u);
-                    s9 = heap_cbv(7u, 148u);
-                    s10 = heap_cbv(7u, 152u);
-                    s11 = heap_cbv(7u, 156u);
-                    s12 = heap_cbv(7u, 160u);
-                    s13 = heap_cbv(7u, 164u);
-                    s14 = heap_cbv(7u, 168u);
-                    s15 = heap_cbv(7u, 172u);
-                    s16 = heap_cbv(7u, 176u);
-                    s17 = heap_cbv(7u, 180u);
-                    s18 = heap_cbv(7u, 184u);
-                    s19 = heap_cbv(7u, 188u);
-                    s20 = heap_cbv(7u, 192u);
-                    s21 = heap_cbv(7u, 196u);
-                    s22 = heap_cbv(7u, 200u);
-                    s23 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s8, s9, s10, s11);
+                    heap_row(view7, 160u, s12, s13, s14, s15);
+                    heap_row(view7, 176u, s16, s17, s18, s19);
+                    heap_row(view7, 192u, s20, s21, s22, s23);
                     // 014a8 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x0000d0
-                    s16 = heap_cbv(7u, 208u);
-                    s17 = heap_cbv(7u, 212u);
-                    s18 = heap_cbv(7u, 216u);
-                    s19 = heap_cbv(7u, 220u);
-                    s20 = heap_cbv(7u, 224u);
-                    s21 = heap_cbv(7u, 228u);
-                    s22 = heap_cbv(7u, 232u);
-                    s23 = heap_cbv(7u, 236u);
-                    s24 = heap_cbv(7u, 240u);
-                    s25 = heap_cbv(7u, 244u);
-                    s26 = heap_cbv(7u, 248u);
-                    s27 = heap_cbv(7u, 252u);
-                    s28 = heap_cbv(7u, 256u);
-                    s29 = heap_cbv(7u, 260u);
-                    s30 = heap_cbv(7u, 264u);
-                    s31 = heap_cbv(7u, 268u);
+                    heap_row(view7, 208u, s16, s17, s18, s19);
+                    heap_row(view7, 224u, s20, s21, s22, s23);
+                    heap_row(view7, 240u, s24, s25, s26, s27);
+                    heap_row(view7, 256u, s28, s29, s30, s31);
                     if (exec) {
                         v22 = asuint(fmed3(asfloat(v22), asfloat(v42), asfloat(s90)));   // 014b0
                         v42 = asuint((asfloat(s75) * asfloat(v38)));   // 014b8
@@ -1984,39 +2036,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 015c4 s_mov_b64 exec, s[12:13]
                     exec = k12;
                     // 015c8 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                    s16 = heap_cbv(7u, 144u);
-                    s17 = heap_cbv(7u, 148u);
-                    s18 = heap_cbv(7u, 152u);
-                    s19 = heap_cbv(7u, 156u);
-                    s20 = heap_cbv(7u, 160u);
-                    s21 = heap_cbv(7u, 164u);
-                    s22 = heap_cbv(7u, 168u);
-                    s23 = heap_cbv(7u, 172u);
-                    s24 = heap_cbv(7u, 176u);
-                    s25 = heap_cbv(7u, 180u);
-                    s26 = heap_cbv(7u, 184u);
-                    s27 = heap_cbv(7u, 188u);
-                    s28 = heap_cbv(7u, 192u);
-                    s29 = heap_cbv(7u, 196u);
-                    s30 = heap_cbv(7u, 200u);
-                    s31 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s16, s17, s18, s19);
+                    heap_row(view7, 160u, s20, s21, s22, s23);
+                    heap_row(view7, 176u, s24, s25, s26, s27);
+                    heap_row(view7, 192u, s28, s29, s30, s31);
                     // 015d4 s_buffer_load_dwordx16 s[24:39], s[44:47], 0x0000d0
-                    s24 = heap_cbv(7u, 208u);
-                    s25 = heap_cbv(7u, 212u);
-                    s26 = heap_cbv(7u, 216u);
-                    s27 = heap_cbv(7u, 220u);
-                    s28 = heap_cbv(7u, 224u);
-                    s29 = heap_cbv(7u, 228u);
-                    s30 = heap_cbv(7u, 232u);
-                    s31 = heap_cbv(7u, 236u);
-                    s32 = heap_cbv(7u, 240u);
-                    s33 = heap_cbv(7u, 244u);
-                    s34 = heap_cbv(7u, 248u);
-                    s35 = heap_cbv(7u, 252u);
-                    s36 = heap_cbv(7u, 256u);
-                    s37 = heap_cbv(7u, 260u);
-                    s38 = heap_cbv(7u, 264u);
-                    s39 = heap_cbv(7u, 268u);
+                    heap_row(view7, 208u, s24, s25, s26, s27);
+                    heap_row(view7, 224u, s28, s29, s30, s31);
+                    heap_row(view7, 240u, s32, s33, s34, s35);
+                    heap_row(view7, 256u, s36, s37, s38, s39);
                     // 015dc s_and_b64 vcc, exec, s[84:85]
                     vcc = (exec && k84);
                     if (exec) {
@@ -2038,39 +2066,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 01628 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                    s16 = heap_cbv(7u, 144u);
-                    s17 = heap_cbv(7u, 148u);
-                    s18 = heap_cbv(7u, 152u);
-                    s19 = heap_cbv(7u, 156u);
-                    s20 = heap_cbv(7u, 160u);
-                    s21 = heap_cbv(7u, 164u);
-                    s22 = heap_cbv(7u, 168u);
-                    s23 = heap_cbv(7u, 172u);
-                    s24 = heap_cbv(7u, 176u);
-                    s25 = heap_cbv(7u, 180u);
-                    s26 = heap_cbv(7u, 184u);
-                    s27 = heap_cbv(7u, 188u);
-                    s28 = heap_cbv(7u, 192u);
-                    s29 = heap_cbv(7u, 196u);
-                    s30 = heap_cbv(7u, 200u);
-                    s31 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s16, s17, s18, s19);
+                    heap_row(view7, 160u, s20, s21, s22, s23);
+                    heap_row(view7, 176u, s24, s25, s26, s27);
+                    heap_row(view7, 192u, s28, s29, s30, s31);
                     // 01634 s_buffer_load_dwordx16 s[28:43], s[44:47], 0x0000d0
-                    s28 = heap_cbv(7u, 208u);
-                    s29 = heap_cbv(7u, 212u);
-                    s30 = heap_cbv(7u, 216u);
-                    s31 = heap_cbv(7u, 220u);
-                    s32 = heap_cbv(7u, 224u);
-                    s33 = heap_cbv(7u, 228u);
-                    s34 = heap_cbv(7u, 232u);
-                    s35 = heap_cbv(7u, 236u);
-                    s36 = heap_cbv(7u, 240u);
-                    s37 = heap_cbv(7u, 244u);
-                    s38 = heap_cbv(7u, 248u);
-                    s39 = heap_cbv(7u, 252u);
-                    s40 = heap_cbv(7u, 256u);
-                    s41 = heap_cbv(7u, 260u);
-                    s42 = heap_cbv(7u, 264u);
-                    s43 = heap_cbv(7u, 268u);
+                    heap_row(view7, 208u, s28, s29, s30, s31);
+                    heap_row(view7, 224u, s32, s33, s34, s35);
+                    heap_row(view7, 240u, s36, s37, s38, s39);
+                    heap_row(view7, 256u, s40, s41, s42, s43);
                     if (exec) {
                         v62 = (2u | v53);   // 0163c
                     }
@@ -2099,39 +2103,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 01694 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                    s16 = heap_cbv(7u, 144u);
-                    s17 = heap_cbv(7u, 148u);
-                    s18 = heap_cbv(7u, 152u);
-                    s19 = heap_cbv(7u, 156u);
-                    s20 = heap_cbv(7u, 160u);
-                    s21 = heap_cbv(7u, 164u);
-                    s22 = heap_cbv(7u, 168u);
-                    s23 = heap_cbv(7u, 172u);
-                    s24 = heap_cbv(7u, 176u);
-                    s25 = heap_cbv(7u, 180u);
-                    s26 = heap_cbv(7u, 184u);
-                    s27 = heap_cbv(7u, 188u);
-                    s28 = heap_cbv(7u, 192u);
-                    s29 = heap_cbv(7u, 196u);
-                    s30 = heap_cbv(7u, 200u);
-                    s31 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s16, s17, s18, s19);
+                    heap_row(view7, 160u, s20, s21, s22, s23);
+                    heap_row(view7, 176u, s24, s25, s26, s27);
+                    heap_row(view7, 192u, s28, s29, s30, s31);
                     // 0169c s_buffer_load_dwordx16 s[32:47], s[44:47], 0x0000d0
-                    s32 = heap_cbv(7u, 208u);
-                    s33 = heap_cbv(7u, 212u);
-                    s34 = heap_cbv(7u, 216u);
-                    s35 = heap_cbv(7u, 220u);
-                    s36 = heap_cbv(7u, 224u);
-                    s37 = heap_cbv(7u, 228u);
-                    s38 = heap_cbv(7u, 232u);
-                    s39 = heap_cbv(7u, 236u);
-                    s40 = heap_cbv(7u, 240u);
-                    s41 = heap_cbv(7u, 244u);
-                    s42 = heap_cbv(7u, 248u);
-                    s43 = heap_cbv(7u, 252u);
-                    s44 = heap_cbv(7u, 256u);
-                    s45 = heap_cbv(7u, 260u);
-                    s46 = heap_cbv(7u, 264u);
-                    s47 = heap_cbv(7u, 268u);
+                    heap_row(view7, 208u, s32, s33, s34, s35);
+                    heap_row(view7, 224u, s36, s37, s38, s39);
+                    heap_row(view7, 240u, s40, s41, s42, s43);
+                    heap_row(view7, 256u, s44, s45, s46, s47);
                     if (exec) {
                         v64 = (4u | v63);   // 016a4
                     }
@@ -2203,7 +2183,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v43 = asuint((asfloat(0x3f000000u) + asfloat(v58)));   // 017b4
                         // 017bc buffer_load_dword v46, v46, s[24:27], 0 idxen offset:8
                         q78 = (v46 << 4u) + 8u;
-                        v46 = heap_cbv(7u, q78 + 0u);
+                        v46 = heap_cbv(view7, q78 + 0u);
                         v61 = asuint((asfloat(v61) + asfloat(v61)));   // 017c4
                         // 017c8 image_sample_lz v[58:60], [v43,v42], s[16:23], s[40:43] dmask:0x7 dim:SQ_RSRC_IMG_2D
                         r4 = t8.SampleLevel(smp1, float2(asfloat(v43), asfloat(v42)), 0.0f);
@@ -2213,10 +2193,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 017e0 s_buffer_load_dwordx4 s[28:31], s[28:31], 0x000110
                     q79 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    s28 = rs128.Load(q79 + 0u);
-                    s29 = rs128.Load(q79 + 4u);
-                    s30 = rs128.Load(q79 + 8u);
-                    s31 = rs128.Load(q79 + 12u);
+                    rootWords = rs128.Load4(q79);
+                    s28 = rootWords.x; s29 = rootWords.y; s30 = rootWords.z; s31 = rootWords.w;
                     if (exec) {
                         v61 = asuint(mad(asfloat(v64), asfloat(v61), asfloat(0x3f800000u)));   // 017e8
                     }
@@ -2229,7 +2207,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v49 = asuint(mad(asfloat(s28), asfloat(v23), asfloat(v49)));   // 01810
                         v49 = asuint(mad(asfloat(s30), asfloat(v24), asfloat(v49)));   // 01814
                         v67 = asuint(saturate((asfloat(v49) + asfloat(0x3f800000u))));   // 01834
-                        v45 = heap_cbv(7u, 272u + column);
+                        v45 = heap_cbv(view7, 272u + column);
                     }
                     // 01858 v_cmp_eq_f32 s[8:9], 1.0, v59
                     k8 = exec && (asfloat(0x3f800000u) == asfloat(v59));
@@ -2237,7 +2215,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     k16 = exec && (asfloat(0x3f800000u) == asfloat(v58));
                     if (exec) {
                         v58 = asuint((1.0f / asfloat(v61)));   // 0186c
-                        v61 = heap_cbv(7u, 288u + column);
+                        v61 = heap_cbv(view7, 288u + column);
                         v62 = asuint((asfloat(v67) * asfloat(v66)));   // 01880
                     }
                     // 01884 v_cmp_eq_f32 s[18:19], 1.0, v60
@@ -2245,7 +2223,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 0188c s_and_b64 s[8:9], s[16:17], s[8:9]
                     k8 = (k16 && k8);
                     if (exec) {
-                        v53 = heap_cbv(7u, 304u + column);
+                        v53 = heap_cbv(view7, 304u + column);
                         // 01898 v_cndmask_b32 v60, v50, v48, s[10:11]
                         v60 = k10 ? v48 : v50;
                         v59 = asuint(mad(asfloat(v61), asfloat(v62), asfloat(v45)));   // 018a0
@@ -2323,10 +2301,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s30 = cb131[116].z;
                     s31 = cb131[116].w;
                     // 0195c s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                    s16 = heap_cbv(8u, 192u);
-                    s17 = heap_cbv(8u, 196u);
-                    s18 = heap_cbv(8u, 200u);
-                    s19 = heap_cbv(8u, 204u);
+                    heap_row(view8, 192u, s16, s17, s18, s19);
                     s14 = (s42 & 3u);   // 01968
                     scc = s14 != 0u;
                     if (exec) {
@@ -2519,7 +2494,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v49 = asuint((asfloat(v49) * asfloat(v55)));   // 01c30
                         }
                         // 01c38 s_buffer_load_dword s16, s[16:19], 0x00004c
-                        s16 = heap_cbv(7u, 76u);
+                        s16 = heap_cbv(view7, 76u);
                         if (exec) {
                             v49 = asuint(fmax_(asfloat(0u), asfloat(v49)));   // 01c40
                             v49 = asuint((asfloat(v50) * asfloat(v49)));   // 01c44
@@ -2537,19 +2512,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v53 = (8u & v30);   // 01c80
                     }
                     // 01c88 s_buffer_load_dwordx4 s[24:27], s[16:19], 0x000070
-                    s24 = heap_cbv(7u, 112u);
-                    s25 = heap_cbv(7u, 116u);
-                    s26 = heap_cbv(7u, 120u);
-                    s27 = heap_cbv(7u, 124u);
+                    heap_row(view7, 112u, s24, s25, s26, s27);
                     // 01c90 s_buffer_load_dwordx8 s[16:23], s[20:23], 0x000050
-                    s16 = heap_cbv(7u, 80u);
-                    s17 = heap_cbv(7u, 84u);
-                    s18 = heap_cbv(7u, 88u);
-                    s19 = heap_cbv(7u, 92u);
-                    s20 = heap_cbv(7u, 96u);
-                    s21 = heap_cbv(7u, 100u);
-                    s22 = heap_cbv(7u, 104u);
-                    s23 = heap_cbv(7u, 108u);
+                    heap_row(view7, 80u, s16, s17, s18, s19);
+                    heap_row(view7, 96u, s20, s21, s22, s23);
                     if (exec) {
                         v49 = s24;   // 01c9c
                         v47 = vcc ? s21 : v47;   // 01ca0
@@ -2595,14 +2561,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v47 = v50;   // 01d28
                         }
                         // 01d30 s_buffer_load_dwordx8 s[12:19], s[12:15], 0x000050
-                        s12 = heap_cbv(7u, 80u);
-                        s13 = heap_cbv(7u, 84u);
-                        s14 = heap_cbv(7u, 88u);
-                        s15 = heap_cbv(7u, 92u);
-                        s16 = heap_cbv(7u, 96u);
-                        s17 = heap_cbv(7u, 100u);
-                        s18 = heap_cbv(7u, 104u);
-                        s19 = heap_cbv(7u, 108u);
+                        heap_row(view7, 80u, s12, s13, s14, s15);
+                        heap_row(view7, 96u, s16, s17, s18, s19);
                         if (exec) {
                             v7 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 01d3c
                             v7 = asuint(mad(asfloat(v50), asfloat(v7), asfloat(0x3f800000u)));   // 01d44
@@ -3152,480 +3112,96 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 02788 s_cbranch_execz label_3614 (region)
                         q96 = exec;
                         if (q96) {
-                            if (exec) {
-                                v54 = asuint((asfloat(v51) * asfloat(v48)));   // 0278c
-                                v55 = asuint((asfloat(v52) * asfloat(v48)));   // 02790
-                                v56 = v43;   // 0279c
-                                v57 = v42;   // 027a0
-                                v50 = asuint((asfloat(s54) * asfloat(v54)));   // 027a4
-                                v53 = asuint((asfloat(v97) * asfloat(v55)));   // 027a8
-                                v55 = asuint((asfloat(s54) * asfloat(v55)));   // 027ac
-                                v54 = asuint((asfloat(v97) * asfloat(v54)));   // 027b0
-                            }
-                            s28 = 0x00000092u;   // 027b4
-                            if (exec) {
-                                v58 = asuint((asfloat(0xbf7746eau) * asfloat(v50)));   // 027b8
-                                v59 = asuint((asfloat(0x3f7746eau) * asfloat(v53)));   // 027c0
-                                v60 = asuint((asfloat(0xbf3504f1u) * asfloat(v55)));   // 027c8
-                                v61 = asuint((asfloat(0xbf3504f1u) * asfloat(v54)));   // 027d0
-                                v62 = asuint((asfloat(0xbe8483f2u) * asfloat(v50)));   // 027d8
-                                v58 = asuint(mad(asfloat(0x3e8483efu), asfloat(v55), asfloat(v58)));   // 027e0
-                                v59 = asuint(mad(asfloat(0x3e8483efu), asfloat(v54), asfloat(v59)));   // 027e8
-                                v63 = asuint((asfloat(0x3e8483f2u) * asfloat(v53)));   // 027f0
-                                v60 = asuint(mad(asfloat(0x3f3504f5u), asfloat(v50), asfloat(v60)));   // 027f8
-                                v61 = asuint(mad(asfloat(0xbf3504f5u), asfloat(v53), asfloat(v61)));   // 02800
-                                v56 = asuint(mad(asfloat(0x3d3504f3u), asfloat(v58), asfloat(v56)));   // 02808
-                                v58 = v43;   // 02810
-                                v57 = asuint(mad(asfloat(0x3d3504f3u), asfloat(v59), asfloat(v57)));   // 02814
-                                v59 = v42;   // 0281c
-                            }
-                            // 02820 s_mov_b32 s29, lit(0x00c00000)
-                            s29 = 0x00c00000u;
-                            s30 = reversebits(40u);   // 02828
-                            s31 = 0u;   // 0282c
-                            if (exec) {
-                                v65 = asuint((asfloat(0xbf7746e8u) * asfloat(v55)));   // 02830
-                                v66 = asuint((asfloat(0xbf7746e8u) * asfloat(v54)));   // 02838
-                                v58 = asuint(mad(asfloat(0x3dc2beedu), asfloat(v60), asfloat(v58)));   // 02840
-                                v59 = asuint(mad(asfloat(0x3dc2beedu), asfloat(v61), asfloat(v59)));   // 02848
-                                // 02854 image_sample_lz v64, [v56,v57], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v56), asfloat(v57)), 0.0f);
-                                v64 = asuint(r4.x);
-                                v62 = asuint(mad(asfloat(0x3f7746eau), asfloat(v55), asfloat(v62)));   // 02860
-                                v60 = v43;   // 02868
-                                v63 = asuint(mad(asfloat(0x3f7746eau), asfloat(v54), asfloat(v63)));   // 0286c
-                                v61 = v42;   // 02874
-                                v68 = asuint((asfloat(0x3f3504f3u) * asfloat(v50)));   // 02878
-                                v69 = asuint((asfloat(0xbf3504f3u) * asfloat(v53)));   // 02880
-                                v60 = asuint(mad(asfloat(0x3e214c66u), asfloat(v62), asfloat(v60)));   // 02888
-                                // 02890 image_sample_lz v67, [v58,v59], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v58), asfloat(v59)), 0.0f);
-                                v67 = asuint(r4.x);
-                                v61 = asuint(mad(asfloat(0x3e214c66u), asfloat(v63), asfloat(v61)));   // 0289c
-                                v65 = asuint(mad(asfloat(0xbe8483fbu), asfloat(v50), asfloat(v65)));   // 028a4
-                                v62 = v43;   // 028ac
-                                v66 = asuint(mad(asfloat(0x3e8483fbu), asfloat(v53), asfloat(v66)));   // 028b0
-                                v63 = v42;   // 028b8
-                                v71 = asuint((asfloat(0xbe8483fdu) * asfloat(v55)));   // 028bc
-                                v72 = asuint((asfloat(0xbe8483fdu) * asfloat(v54)));   // 028c4
-                                v62 = asuint(mad(asfloat(0x3e6b26a9u), asfloat(v65), asfloat(v62)));   // 028cc
-                                // 028d4 image_sample_lz v70, [v60,v61], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v60), asfloat(v61)), 0.0f);
-                                v70 = asuint(r4.x);
-                                v63 = asuint(mad(asfloat(0x3e6b26a9u), asfloat(v66), asfloat(v63)));   // 028e0
-                                v68 = asuint(mad(asfloat(0x3f3504f4u), asfloat(v55), asfloat(v68)));   // 028e8
-                                v65 = v43;   // 028f0
-                                v69 = asuint(mad(asfloat(0x3f3504f4u), asfloat(v54), asfloat(v69)));   // 028f4
-                                v66 = v42;   // 028fc
-                                v74 = asuint((asfloat(0xbe8483b2u) * asfloat(v55)));   // 02900
-                                v75 = asuint((asfloat(0xbe8483b2u) * asfloat(v54)));   // 02908
-                                v65 = asuint(mad(asfloat(0x3e9edebeu), asfloat(v68), asfloat(v65)));   // 02910
-                                // 02918 image_sample_lz v73, [v62,v63], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v62), asfloat(v63)), 0.0f);
-                                v73 = asuint(r4.x);
-                                v66 = asuint(mad(asfloat(0x3e9edebeu), asfloat(v69), asfloat(v66)));   // 02924
-                                v71 = asuint(mad(asfloat(0xbf7746e8u), asfloat(v50), asfloat(v71)));   // 0292c
-                                v68 = v43;   // 02934
-                                v72 = asuint(mad(asfloat(0x3f7746e8u), asfloat(v53), asfloat(v72)));   // 02938
-                                v69 = v42;   // 02940
-                                v77 = asuint((asfloat(0xbf3504f8u) * asfloat(v50)));   // 02944
-                                v78 = asuint((asfloat(0x3f3504f8u) * asfloat(v53)));   // 0294c
-                                v68 = asuint(mad(asfloat(0x3ecc1ca0u), asfloat(v71), asfloat(v68)));   // 02954
-                                // 0295c image_sample_lz v76, [v65,v66], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v65), asfloat(v66)), 0.0f);
-                                v76 = asuint(r4.x);
-                                v69 = asuint(mad(asfloat(0x3ecc1ca0u), asfloat(v72), asfloat(v69)));   // 02968
-                                v74 = asuint(mad(asfloat(0x3f7746f2u), asfloat(v50), asfloat(v74)));   // 02970
-                                v71 = v43;   // 02978
-                                v75 = asuint(mad(asfloat(0xbf7746f2u), asfloat(v53), asfloat(v75)));   // 0297c
-                                v72 = v42;   // 02984
-                                v80 = asuint((asfloat(0xbf7746e7u) * asfloat(v55)));   // 02988
-                                v81 = asuint((asfloat(0xbf7746e7u) * asfloat(v54)));   // 02990
-                                v71 = asuint(mad(asfloat(0x3efcfb72u), asfloat(v74), asfloat(v71)));   // 02998
-                                // 029a0 image_sample_lz v79, [v68,v69], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v68), asfloat(v69)), 0.0f);
-                                v79 = asuint(r4.x);
-                                v72 = asuint(mad(asfloat(0x3efcfb72u), asfloat(v75), asfloat(v72)));   // 029ac
-                                v77 = asuint(mad(asfloat(0x3f3504efu), asfloat(v55), asfloat(v77)));   // 029b4
-                                v74 = v43;   // 029bc
-                                v78 = asuint(mad(asfloat(0x3f3504efu), asfloat(v54), asfloat(v78)));   // 029c0
-                                v75 = v42;   // 029c8
-                                v83 = asuint((asfloat(0x3e848388u) * asfloat(v50)));   // 029cc
-                                v84 = asuint((asfloat(0xbe848388u) * asfloat(v53)));   // 029d4
-                                v74 = asuint(mad(asfloat(0x3f189d5fu), asfloat(v77), asfloat(v74)));   // 029dc
-                                // 029e4 image_sample_lz v82, [v71,v72], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v71), asfloat(v72)), 0.0f);
-                                v82 = asuint(r4.x);
-                                v75 = asuint(mad(asfloat(0x3f189d5fu), asfloat(v78), asfloat(v75)));   // 029f0
-                                v80 = asuint(mad(asfloat(0x3e848408u), asfloat(v50), asfloat(v80)));   // 029f8
-                                v77 = v43;   // 02a00
-                                v81 = asuint(mad(asfloat(0xbe848408u), asfloat(v53), asfloat(v81)));   // 02a04
-                                v78 = v42;   // 02a0c
-                                v86 = asuint((asfloat(0xbf350507u) * asfloat(v55)));   // 02a10
-                                v87 = asuint((asfloat(0xbf350507u) * asfloat(v54)));   // 02a18
-                                v77 = asuint(mad(asfloat(0x3f3452f1u), asfloat(v80), asfloat(v77)));   // 02a20
-                                // 02a28 image_sample_lz v85, [v74,v75], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v74), asfloat(v75)), 0.0f);
-                                v85 = asuint(r4.x);
-                                v78 = asuint(mad(asfloat(0x3f3452f1u), asfloat(v81), asfloat(v78)));   // 02a34
-                                v83 = asuint(mad(asfloat(0x3f7746f8u), asfloat(v55), asfloat(v83)));   // 02a3c
-                                v80 = v43;   // 02a44
-                                v84 = asuint(mad(asfloat(0x3f7746f8u), asfloat(v54), asfloat(v84)));   // 02a48
-                                v81 = v42;   // 02a50
-                                v89 = asuint((asfloat(0x3f7746e9u) * asfloat(v50)));   // 02a54
-                                v90 = asuint((asfloat(0xbf7746e9u) * asfloat(v53)));   // 02a5c
-                                v80 = asuint(mad(asfloat(0x3f518867u), asfloat(v83), asfloat(v80)));   // 02a64
-                                // 02a6c image_sample_lz v88, [v77,v78], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v77), asfloat(v78)), 0.0f);
-                                v88 = asuint(r4.x);
-                                v81 = asuint(mad(asfloat(0x3f518867u), asfloat(v84), asfloat(v81)));   // 02a78
-                                v86 = asuint(mad(asfloat(0xbf3504e0u), asfloat(v50), asfloat(v86)));   // 02a80
-                                v83 = v43;   // 02a88
-                                v87 = asuint(mad(asfloat(0x3f3504e0u), asfloat(v53), asfloat(v87)));   // 02a8c
-                                v84 = v42;   // 02a94
-                                // 02a98 image_sample_lz v91, [v80,v81], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v80), asfloat(v81)), 0.0f);
-                                v91 = asuint(r4.x);
-                                v89 = asuint(mad(asfloat(0x3e8483f4u), asfloat(v55), asfloat(v89)));   // 02aa4
-                                v83 = asuint(mad(asfloat(0x3f702af7u), asfloat(v86), asfloat(v83)));   // 02aac
-                                v86 = v43;   // 02ab4
-                                v84 = asuint(mad(asfloat(0x3f702af7u), asfloat(v87), asfloat(v84)));   // 02ab8
-                                v90 = asuint(mad(asfloat(0x3e8483f4u), asfloat(v54), asfloat(v90)));   // 02ac0
-                                v87 = v42;   // 02ac8
-                                v86 = asuint(mad(asfloat(0x3f88152fu), asfloat(v89), asfloat(v86)));   // 02ad4
-                                // 02adc image_sample_lz v92, [v83,v84], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v83), asfloat(v84)), 0.0f);
-                                v92 = asuint(r4.x);
-                                v87 = asuint(mad(asfloat(0x3f88152fu), asfloat(v90), asfloat(v87)));   // 02ae8
-                                // 02af0 image_sample_lz v89, [v86,v87], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t5.SampleLevel(smp2, float2(asfloat(v86), asfloat(v87)), 0.0f);
-                                v89 = asuint(r4.x);
-                                // 02b00 image_sample_lz v56, [v56,v57], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v56), asfloat(v57)), 0.0f);
-                                v56 = asuint(r4.x);
-                                // 02b0c image_sample_lz v57, [v58,v59], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v58), asfloat(v59)), 0.0f);
-                                v57 = asuint(r4.x);
-                                // 02b18 image_sample_lz v58, [v60,v61], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v60), asfloat(v61)), 0.0f);
-                                v58 = asuint(r4.x);
-                                // 02b24 image_sample_lz v59, [v62,v63], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v62), asfloat(v63)), 0.0f);
-                                v59 = asuint(r4.x);
-                                // 02b30 image_sample_lz v60, [v65,v66], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v65), asfloat(v66)), 0.0f);
-                                v60 = asuint(r4.x);
-                                // 02b3c image_sample_lz v61, [v68,v69], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v68), asfloat(v69)), 0.0f);
-                                v61 = asuint(r4.x);
-                                // 02b48 image_sample_lz v62, [v71,v72], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v71), asfloat(v72)), 0.0f);
-                                v62 = asuint(r4.x);
-                                // 02b54 image_sample_lz v63, [v74,v75], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v74), asfloat(v75)), 0.0f);
-                                v63 = asuint(r4.x);
-                                // 02b60 image_sample_lz v65, [v77,v78], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v77), asfloat(v78)), 0.0f);
-                                v65 = asuint(r4.x);
-                                // 02b6c image_sample_lz v66, [v80,v81], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v80), asfloat(v81)), 0.0f);
-                                v66 = asuint(r4.x);
-                                // 02b78 image_sample_lz v68, [v83,v84], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v83), asfloat(v84)), 0.0f);
-                                v68 = asuint(r4.x);
-                                // 02b84 image_sample_lz v69, [v86,v87], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                                r4 = t6.SampleLevel(smp2, float2(asfloat(v86), asfloat(v87)), 0.0f);
-                                v69 = asuint(r4.x);
-                                v72 = asuint((asfloat(v45) + asfloat(v45)));   // 02b9c
-                                v74 = asuint(mad(asfloat(v47), asfloat(0x3f000000u), asfloat(0x3f000000u)));   // 02ba0
-                                v72 = asuint((asfloat(v74) * asfloat(v72)));   // 02ba8
-                                v72 = asuint((asfloat(v48) * asfloat(v72)));   // 02bac
-                                v74 = asuint(mad(asfloat(0x3d3504f3u), (-asfloat(v72)), asfloat(v44)));   // 02bb0
-                                v75 = asuint(mad(asfloat(0x3dc2beedu), (-asfloat(v72)), asfloat(v44)));   // 02bbc
-                                v77 = asuint(mad(asfloat(0x3e214c66u), (-asfloat(v72)), asfloat(v44)));   // 02bc8
-                                v80 = asuint(mad(asfloat(0x3e6b26a9u), (-asfloat(v72)), asfloat(v44)));   // 02bd4
-                                v84 = asuint(mad(asfloat(0x3e9edebeu), (-asfloat(v72)), asfloat(v44)));   // 02be0
-                                v87 = asuint(mad(asfloat(0x3ecc1ca0u), (-asfloat(v72)), asfloat(v44)));   // 02bec
-                                v93 = asuint(mad(asfloat(0x3efcfb72u), (-asfloat(v72)), asfloat(v44)));   // 02bf8
-                            }
-                            // 02c08 v_cmp_gt_f32 s[44:45], v74, v64
-                            k44 = exec && (asfloat(v74) > asfloat(v64));
-                            if (exec) {
-                                // 02c10 v_cndmask_b32 v78, 0, lit(0x3f74afb1), s[44:45]
-                                v78 = k44 ? 0x3f74afb1u : 0u;
-                            }
-                            // 02c20 v_cmp_gt_f32 s[42:43], v75, v67
-                            k42 = exec && (asfloat(v75) > asfloat(v67));
-                            if (exec) {
-                                v83 = asuint((asfloat(0u) + asfloat(v78)));   // 02c28
-                                v64 = asuint(mad(asfloat(v64), asfloat(v78), asfloat(0u)));   // 02c2c
-                                // 02c34 v_cndmask_b32 v81, 0, lit(0x3f67a822), s[42:43]
-                                v81 = k42 ? 0x3f67a822u : 0u;
-                            }
-                            // 02c44 v_cmp_gt_f32 s[40:41], v77, v70
-                            k40 = exec && (asfloat(v77) > asfloat(v70));
-                            if (exec) {
-                                v83 = asuint((asfloat(v83) + asfloat(v81)));   // 02c4c
-                                v64 = asuint(mad(asfloat(v67), asfloat(v81), asfloat(v64)));   // 02c50
-                                // 02c54 v_cndmask_b32 v86, 0, lit(0x3f57ace6), s[40:41]
-                                v86 = k40 ? 0x3f57ace6u : 0u;
-                            }
-                            // 02c64 v_cmp_gt_f32 s[38:39], v80, v73
-                            k38 = exec && (asfloat(v80) > asfloat(v73));
-                            if (exec) {
-                                v83 = asuint((asfloat(v83) + asfloat(v86)));   // 02c6c
-                                v64 = asuint(mad(asfloat(v70), asfloat(v86), asfloat(v64)));   // 02c70
-                                v70 = asuint(mad(asfloat(0x3f518867u), (-asfloat(v72)), asfloat(v44)));   // 02c74
-                                // 02c80 v_cndmask_b32 v90, 0, lit(0x3f453656), s[38:39]
-                                v90 = k38 ? 0x3f453656u : 0u;
-                            }
-                            // 02c90 v_cmp_gt_f32 s[32:33], v84, v76
-                            k32 = exec && (asfloat(v84) > asfloat(v76));
-                            if (exec) {
-                                v78 = asuint((asfloat(v83) + asfloat(v90)));   // 02c98
-                                v83 = asuint(mad(asfloat(0x3f189d5fu), (-asfloat(v72)), asfloat(v44)));   // 02c9c
-                                v64 = asuint(mad(asfloat(v73), asfloat(v90), asfloat(v64)));   // 02ca8
-                                v73 = asuint(mad(asfloat(0x3f702af7u), (-asfloat(v72)), asfloat(v44)));   // 02cac
-                                // 02cb8 v_cndmask_b32 v94, 0, lit(0x3f3090a1), s[32:33]
-                                v94 = k32 ? 0x3f3090a1u : 0u;
-                            }
-                            // 02cc8 v_cmp_gt_f32 s[22:23], v87, v79
-                            k22 = exec && (asfloat(v87) > asfloat(v79));
-                            if (exec) {
-                                v67 = asuint((asfloat(v78) + asfloat(v94)));   // 02cd0
-                                v78 = asuint(mad(asfloat(0x3f3452f1u), (-asfloat(v72)), asfloat(v44)));   // 02cd4
-                                v64 = asuint(mad(asfloat(v76), asfloat(v94), asfloat(v64)));   // 02ce0
-                                v72 = asuint(mad(asfloat(0x3f88152fu), (-asfloat(v72)), asfloat(v44)));   // 02ce4
-                                // 02cf0 v_cndmask_b32 v95, 0, lit(0x3f19f1b0), s[22:23]
-                                v95 = k22 ? 0x3f19f1b0u : 0u;
-                            }
-                            // 02d00 v_cmp_gt_f32 s[24:25], v93, v82
-                            k24 = exec && (asfloat(v93) > asfloat(v82));
-                            if (exec) {
-                                v67 = asuint((asfloat(v67) + asfloat(v95)));   // 02d08
-                                v64 = asuint(mad(asfloat(v79), asfloat(v95), asfloat(v64)));   // 02d0c
-                                // 02d10 v_cndmask_b32 v81, 0, lit(0x3f018247), s[24:25]
-                                v81 = k24 ? 0x3f018247u : 0u;
-                            }
-                            // 02d20 v_cmp_gt_f32 s[26:27], v83, v85
-                            k26 = exec && (asfloat(v83) > asfloat(v85));
-                            if (exec) {
-                                v67 = asuint((asfloat(v67) + asfloat(v81)));   // 02d28
-                                v64 = asuint(mad(asfloat(v82), asfloat(v81), asfloat(v64)));   // 02d2c
-                                v82 = asuint((asfloat(0x3a800000u) * asfloat(v7)));   // 02d30
-                                // 02d38 v_cndmask_b32 v86, 0, lit(0x3ecec542), s[26:27]
-                                v86 = k26 ? 0x3ecec542u : 0u;
-                                // 02d44 v_cndmask_b32 v82, v82, lit(0x3a800000), s[8:9]
-                                v82 = k8 ? 0x3a800000u : v82;
-                            }
-                            // 02d54 v_cmp_gt_f32 s[28:29], v78, v88
-                            k28 = exec && (asfloat(v78) > asfloat(v88));
-                            if (exec) {
-                                v67 = asuint((asfloat(v67) + asfloat(v86)));   // 02d5c
-                                v64 = asuint(mad(asfloat(v85), asfloat(v86), asfloat(v64)));   // 02d60
-                                v85 = asuint((1.0f / asfloat(v48)));   // 02d64
-                                // 02d68 v_cndmask_b32 v90, 0, lit(0x3e975a1e), s[28:29]
-                                v90 = k28 ? 0x3e975a1eu : 0u;
-                            }
-                            // 02d78 v_cmp_gt_f32 s[30:31], v70, v91
-                            k30 = exec && (asfloat(v70) > asfloat(v91));
-                            if (exec) {
-                                v67 = asuint((asfloat(v67) + asfloat(v90)));   // 02d80
-                                // 02d84 v_cndmask_b32 v76, 0, lit(0x3e39de64), s[30:31]
-                                v76 = k30 ? 0x3e39de64u : 0u;
-                                v64 = asuint(mad(asfloat(v88), asfloat(v90), asfloat(v64)));   // 02d90
-                            }
-                            // 02d98 v_cmp_gt_f32 s[34:35], v73, v92
-                            k34 = exec && (asfloat(v73) > asfloat(v92));
-                            if (exec) {
-                                v67 = asuint((asfloat(v67) + asfloat(v76)));   // 02da0
-                                v64 = asuint(mad(asfloat(v91), asfloat(v76), asfloat(v64)));   // 02da4
-                                // 02da8 v_cndmask_b32 v79, 0, lit(0x3d7d5090), s[34:35]
-                                v79 = k34 ? 0x3d7d5090u : 0u;
-                            }
-                            // 02db8 v_cmp_gt_f32 s[36:37], v72, v89
-                            k36 = exec && (asfloat(v72) > asfloat(v89));
-                            if (exec) {
-                                v67 = asuint((asfloat(v67) + asfloat(v79)));   // 02dc0
-                                v64 = asuint(mad(asfloat(v92), asfloat(v79), asfloat(v64)));   // 02dc4
-                                // 02dc8 v_cndmask_b32 v81, 0, lit(0xbd8152f0), s[36:37]
-                                v81 = k36 ? 0xbd8152f0u : 0u;
-                                v67 = asuint((asfloat(v67) + asfloat(v81)));   // 02dd4
-                            }
-                            // 02ddc v_cmp_gt_f32 s[20:21], v74, v56
-                            k20 = exec && (asfloat(v74) > asfloat(v56));
-                            // 02de8 v_cmp_gt_f32 s[18:19], v75, v57
-                            k18 = exec && (asfloat(v75) > asfloat(v57));
-                            if (exec) {
-                                v64 = asuint(mad(asfloat(v89), asfloat(v81), asfloat(v64)));   // 02df0
-                            }
-                            // 02df8 v_cmp_gt_f32 s[16:17], v77, v58
-                            k16 = exec && (asfloat(v77) > asfloat(v58));
-                            if (exec) {
-                                v76 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v67)));   // 02e00
-                                // 02e08 v_cndmask_b32 v75, 0, lit(0x3f74afb1), s[20:21]
-                                v75 = k20 ? 0x3f74afb1u : 0u;
-                            }
-                            // 02e18 v_cmp_gt_f32 s[46:47], v93, v62
-                            k46 = exec && (asfloat(v93) > asfloat(v62));
-                            // 02e20 v_cmp_gt_f32 s[14:15], v80, v59
-                            k14 = exec && (asfloat(v80) > asfloat(v59));
-                            // 02e28 v_cmp_gt_f32 s[12:13], v84, v60
-                            k12 = exec && (asfloat(v84) > asfloat(v60));
-                            if (exec) {
-                                v74 = asuint((1.0f / asfloat(v76)));   // 02e30
-                                v77 = asuint(lmul(asfloat(v75), asfloat(v56)));   // 02e34
-                                // 02e38 v_cndmask_b32 v76, 0, lit(0x3f67a822), s[18:19]
-                                v76 = k18 ? 0x3f67a822u : 0u;
-                                // 02e44 v_cndmask_b32 v56, 0, lit(0x3f57ace6), s[16:17]
-                                v56 = k16 ? 0x3f57ace6u : 0u;
-                            }
-                            vcc = exec && (asfloat(v87) > asfloat(v61));   // 02e50
-                            if (exec) {
-                                v77 = asuint(mad(asfloat(v76), asfloat(v57), asfloat(v77)));   // 02e54
-                                // 02e58 v_cndmask_b32 v57, 0, lit(0x3f018247), s[46:47]
-                                v57 = k46 ? 0x3f018247u : 0u;
-                            }
-                            // 02e64 v_cmp_neq_f32 s[46:47], 0, v67
+                            v54 = asuint((asfloat(v51) * asfloat(v48)));   // 0278c
+                            v55 = asuint((asfloat(v52) * asfloat(v48)));   // 02790
+                            v50 = asuint((asfloat(s54) * asfloat(v54)));   // 027a4
+                            v53 = asuint((asfloat(v97) * asfloat(v55)));   // 027a8
+                            v55 = asuint((asfloat(s54) * asfloat(v55)));   // 027ac
+                            v54 = asuint((asfloat(v97) * asfloat(v54)));   // 027b0
+                            v72 = asuint((asfloat(v45) + asfloat(v45)));   // 02b9c
+                            v74 = asuint(mad(asfloat(v47), asfloat(0x3f000000u), asfloat(0x3f000000u)));   // 02ba0
+                            v72 = asuint((asfloat(v74) * asfloat(v72)));   // 02ba8
+                            v72 = asuint((asfloat(v48) * asfloat(v72)));   // 02bac
+                            Blockers b = search_blockers(float2(asfloat(v43), asfloat(v42)), asfloat(v44), asfloat(v72),
+                                float2(asfloat(v50), asfloat(v53)), float2(asfloat(v55), asfloat(v54)));
+                            v67 = asuint(b.weight.x);
+                            v64 = asuint(b.weightedDepth.x);
+                            v77 = asuint(b.weightedDepth.y);
+                            k44 = b.opaque0.x; k42 = b.opaque0.y; k40 = b.opaque0.z; k38 = b.opaque0.w;
+                            k32 = b.opaque1.x; k22 = b.opaque1.y; k24 = b.opaque1.z; k26 = b.opaque1.w;
+                            k28 = b.opaque2.x; k30 = b.opaque2.y; k34 = b.opaque2.z; k36 = b.opaque2.w;
+                            k20 = b.alpha0.x; k18 = b.alpha0.y; k16 = b.alpha0.z; k14 = b.alpha0.w;
+                            k12 = b.alpha1.x; vcc = b.alpha1.y;
+                            v82 = asuint((asfloat(0x3a800000u) * asfloat(v7)));   // 02d30
+                            v82 = k8 ? 0x3a800000u : v82;
+                            v85 = asuint((1.0f / asfloat(v48)));   // 02d64
+                            v76 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v67)));   // 02e00
+                            v74 = asuint((1.0f / asfloat(v76)));   // 02e30
                             k46 = exec && !(asfloat(0u) == asfloat(v67));
-                            if (exec) {
-                                v64 = asuint(mad((-asfloat(v64)), asfloat(v74), asfloat(v44)));   // 02e6c
-                                v74 = asuint((asfloat(v76) + asfloat(v75)));   // 02e74
-                                // 02e78 v_cndmask_b32 v75, 0, lit(0x3f453656), s[14:15]
-                                v75 = k14 ? 0x3f453656u : 0u;
-                                v77 = asuint(mad(asfloat(v56), asfloat(v58), asfloat(v77)));   // 02e84
-                                v64 = asuint((asfloat(v49) * asfloat(v64)));   // 02e88
-                                v74 = asuint((asfloat(v74) + asfloat(v56)));   // 02e8c
-                                v77 = asuint(mad(asfloat(v75), asfloat(v59), asfloat(v77)));   // 02e90
-                                // 02e94 v_cndmask_b32 v56, 0, v64, s[46:47]
-                                v56 = k46 ? v64 : 0u;
-                                // 02e9c v_cndmask_b32 v64, 0, lit(0x3f3090a1), s[12:13]
-                                v64 = k12 ? 0x3f3090a1u : 0u;
-                                v67 = asuint((asfloat(v74) + asfloat(v75)));   // 02ea8
-                            }
-                            // 02eb0 v_cmp_gt_f32 s[46:47], v83, v63
-                            k46 = exec && (asfloat(v83) > asfloat(v63));
-                            if (exec) {
-                                v74 = vcc ? 0x3f19f1b0u : 0u;   // 02eb8
-                                v56 = asuint(saturate((asfloat(v56) * asfloat(v85))));   // 02ec4
-                                v77 = asuint(mad(asfloat(v64), asfloat(v60), asfloat(v77)));   // 02ecc
-                                v67 = asuint((asfloat(v67) + asfloat(v64)));   // 02ed0
-                                // 02ed4 v_cndmask_b32 v58, 0, lit(0x3ecec542), s[46:47]
-                                v58 = k46 ? 0x3ecec542u : 0u;
-                            }
-                            // 02ee4 v_cmp_gt_f32 s[46:47], v78, v65
-                            k46 = exec && (asfloat(v78) > asfloat(v65));
-                            if (exec) {
-                                v56 = asuint(fmax_(asfloat(0x3d000000u), asfloat(v56)));   // 02eec
-                                v77 = asuint(mad(asfloat(v74), asfloat(v61), asfloat(v77)));   // 02ef4
-                                v64 = asuint((asfloat(v67) + asfloat(v74)));   // 02ef8
-                                // 02efc v_cndmask_b32 v59, 0, lit(0x3e975a1e), s[46:47]
-                                v59 = k46 ? 0x3e975a1eu : 0u;
-                                v67 = asuint((asfloat(v56) * asfloat(v56)));   // 02f08
-                            }
-                            // 02f10 v_cmp_gt_f32 s[46:47], v70, v66
-                            k46 = exec && (asfloat(v70) > asfloat(v66));
-                            if (exec) {
-                                v77 = asuint(mad(asfloat(v57), asfloat(v62), asfloat(v77)));   // 02f18
-                                v64 = asuint((asfloat(v64) + asfloat(v57)));   // 02f1c
-                                v70 = asuint(fmin_(asfloat(0x3affffffu), asfloat(v67)));   // 02f20
-                                v62 = asuint(fmin_(asfloat(0x3c1425eeu), asfloat(v67)));   // 02f28
-                                v77 = asuint(mad(asfloat(v58), asfloat(v63), asfloat(v77)));   // 02f30
-                                v64 = asuint((asfloat(v64) + asfloat(v58)));   // 02f34
-                                v58 = asuint(fmin_(asfloat(0x3ccb425eu), asfloat(v67)));   // 02f38
-                                v70 = asuint(saturate((asfloat(0xba800000u) + asfloat(v70))));   // 02f40
-                                v62 = asuint(saturate((asfloat(0xbaffffffu) + asfloat(v62))));   // 02f4c
-                                // 02f58 v_cndmask_b32 v60, 0, lit(0x3e39de64), s[46:47]
-                                v60 = k46 ? 0x3e39de64u : 0u;
-                                v77 = asuint(mad(asfloat(v59), asfloat(v65), asfloat(v77)));   // 02f64
-                                v58 = asuint(saturate((asfloat(0xbc1425eeu) + asfloat(v58))));   // 02f68
-                                // 02f74 v_cndmask_b32 v63, v70, 0, s[44:45]
-                                v63 = k44 ? 0u : v70;
-                                v70 = asuint(fmin_(asfloat(0x3d580000u), asfloat(v67)));   // 02f7c
-                                // 02f84 v_cndmask_b32 v62, v62, 0, s[42:43]
-                                v62 = k42 ? 0u : v62;
-                                v64 = asuint((asfloat(v64) + asfloat(v59)));   // 02f8c
-                                v59 = asuint(fmin_(asfloat(0x3dc52f69u), asfloat(v67)));   // 02f90
-                                v63 = asuint((asfloat(v82) + asfloat(v63)));   // 02f98
-                                v65 = asuint(saturate((asfloat(0xbccb425eu) + asfloat(v70))));   // 02f9c
-                                // 02fa8 v_cndmask_b32 v58, v58, 0, s[40:41]
-                                v58 = k40 ? 0u : v58;
-                            }
-                            // 02fb4 v_cmp_gt_f32 s[46:47], v73, v68
-                            k46 = exec && (asfloat(v73) > asfloat(v68));
-                            if (exec) {
-                                v59 = asuint(saturate((asfloat(0xbd580000u) + asfloat(v59))));   // 02fbc
-                                v62 = asuint((asfloat(v63) + asfloat(v62)));   // 02fc8
-                                v63 = asuint((asfloat(v64) + asfloat(v60)));   // 02fcc
-                                v64 = asuint(fmin_(asfloat(0x3e22bda2u), asfloat(v67)));   // 02fd0
-                                // 02fd8 v_cndmask_b32 v65, v65, 0, s[38:39]
-                                v65 = k38 ? 0u : v65;
-                                v77 = asuint(mad(asfloat(v60), asfloat(v66), asfloat(v77)));   // 02fe0
-                                v58 = asuint((asfloat(v62) + asfloat(v58)));   // 02fe4
-                                v60 = asuint(fmin_(asfloat(0x3e79ffffu), asfloat(v67)));   // 02fe8
-                                v62 = asuint(saturate((asfloat(0xbdc52f69u) + asfloat(v64))));   // 02ff0
-                                // 02ffc v_cndmask_b32 v59, v59, 0, s[32:33]
-                                v59 = k32 ? 0u : v59;
-                                // 03004 v_cndmask_b32 v61, 0, lit(0x3d7d5090), s[46:47]
-                                v61 = k46 ? 0x3d7d5090u : 0u;
-                                v58 = asuint((asfloat(v58) + asfloat(v65)));   // 03010
-                                v60 = asuint(saturate((asfloat(0xbe22bda2u) + asfloat(v60))));   // 03014
-                            }
-                            // 03024 v_cmp_gt_f32 s[46:47], v72, v69
-                            k46 = exec && (asfloat(v72) > asfloat(v69));
-                            if (exec) {
-                                v64 = asuint(fmin_(asfloat(0x3eb5f683u), asfloat(v67)));   // 0302c
-                                // 03034 v_cndmask_b32 v62, v62, 0, s[22:23]
-                                v62 = k22 ? 0u : v62;
-                                v58 = asuint((asfloat(v58) + asfloat(v59)));   // 0303c
-                                v59 = asuint(fmin_(asfloat(0x3efe097cu), asfloat(v67)));   // 03040
-                                // 03048 v_cndmask_b32 v57, 0, lit(0xbd8152f0), s[46:47]
-                                v57 = k46 ? 0xbd8152f0u : 0u;
-                                v77 = asuint(mad(asfloat(v61), asfloat(v68), asfloat(v77)));   // 03054
-                                v63 = asuint((asfloat(v63) + asfloat(v61)));   // 03058
-                                v61 = asuint(saturate((asfloat(0xbe79ffffu) + asfloat(v64))));   // 0305c
-                                v58 = asuint((asfloat(v58) + asfloat(v62)));   // 03068
-                                // 0306c v_cndmask_b32 v60, v60, 0, s[24:25]
-                                v60 = k24 ? 0u : v60;
-                                v59 = asuint(saturate((asfloat(0xbeb5f683u) + asfloat(v59))));   // 03074
-                                v62 = asuint((asfloat(v63) + asfloat(v57)));   // 03080
-                                v63 = asuint(fmin_(asfloat(0x3f2b8001u), asfloat(v67)));   // 03084
-                                // 0308c v_cndmask_b32 v61, v61, 0, s[26:27]
-                                v61 = k26 ? 0u : v61;
-                                v58 = asuint((asfloat(v58) + asfloat(v60)));   // 03094
-                                v64 = asuint(fmin_(asfloat(0x3f615096u), asfloat(v67)));   // 03098
-                                v60 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v62)));   // 030a0
-                                v63 = asuint(saturate((asfloat(0xbefe097cu) + asfloat(v63))));   // 030a8
-                                // 030b4 v_cndmask_b32 v59, v59, 0, s[28:29]
-                                v59 = k28 ? 0u : v59;
-                                v58 = asuint((asfloat(v58) + asfloat(v61)));   // 030bc
-                                v61 = asuint(fmin_(asfloat(0x3f90ad07u), asfloat(v67)));   // 030c0
-                                v60 = asuint((1.0f / asfloat(v60)));   // 030c8
-                                v64 = asuint(saturate((asfloat(0xbf2b8001u) + asfloat(v64))));   // 030cc
-                                // 030d8 v_cndmask_b32 v63, v63, 0, s[30:31]
-                                v63 = k30 ? 0u : v63;
-                                v58 = asuint((asfloat(v58) + asfloat(v59)));   // 030e0
-                                v77 = asuint(mad(asfloat(v57), asfloat(v69), asfloat(v77)));   // 030e4
-                                v57 = asuint(saturate((asfloat(0xbf615096u) + asfloat(v61))));   // 030e8
-                                // 030f4 v_cndmask_b32 v59, v64, 0, s[34:35]
-                                v59 = k34 ? 0u : v64;
-                                v61 = asuint((1.0f / asfloat(v67)));   // 030fc
-                                v58 = asuint((asfloat(v58) + asfloat(v63)));   // 03100
-                            }
-                            // 03104 v_cmp_lg_f32 s[22:23], 0, v62
+                            v64 = asuint(mad((-asfloat(v64)), asfloat(v74), asfloat(v44)));   // 02e6c
+                            v64 = asuint((asfloat(v49) * asfloat(v64)));   // 02e88
+                            v56 = k46 ? v64 : 0u;
+                            v56 = asuint(saturate((asfloat(v56) * asfloat(v85))));   // 02ec4
+                            v56 = asuint(fmax_(asfloat(0x3d000000u), asfloat(v56)));   // 02eec
+                            v67 = asuint((asfloat(v56) * asfloat(v56)));   // 02f08
+                            v70 = asuint(fmin_(asfloat(0x3affffffu), asfloat(v67)));   // 02f20
+                            v62 = asuint(fmin_(asfloat(0x3c1425eeu), asfloat(v67)));   // 02f28
+                            v58 = asuint(fmin_(asfloat(0x3ccb425eu), asfloat(v67)));   // 02f38
+                            v70 = asuint(saturate((asfloat(0xba800000u) + asfloat(v70))));   // 02f40
+                            v62 = asuint(saturate((asfloat(0xbaffffffu) + asfloat(v62))));   // 02f4c
+                            v58 = asuint(saturate((asfloat(0xbc1425eeu) + asfloat(v58))));   // 02f68
+                            v63 = k44 ? 0u : v70;
+                            v70 = asuint(fmin_(asfloat(0x3d580000u), asfloat(v67)));   // 02f7c
+                            v62 = k42 ? 0u : v62;
+                            v59 = asuint(fmin_(asfloat(0x3dc52f69u), asfloat(v67)));   // 02f90
+                            v63 = asuint((asfloat(v82) + asfloat(v63)));   // 02f98
+                            v65 = asuint(saturate((asfloat(0xbccb425eu) + asfloat(v70))));   // 02f9c
+                            v58 = k40 ? 0u : v58;
+                            v59 = asuint(saturate((asfloat(0xbd580000u) + asfloat(v59))));   // 02fbc
+                            v62 = asuint((asfloat(v63) + asfloat(v62)));   // 02fc8
+                            v64 = asuint(fmin_(asfloat(0x3e22bda2u), asfloat(v67)));   // 02fd0
+                            v65 = k38 ? 0u : v65;
+                            v58 = asuint((asfloat(v62) + asfloat(v58)));   // 02fe4
+                            v60 = asuint(fmin_(asfloat(0x3e79ffffu), asfloat(v67)));   // 02fe8
+                            v62 = asuint(saturate((asfloat(0xbdc52f69u) + asfloat(v64))));   // 02ff0
+                            v59 = k32 ? 0u : v59;
+                            v58 = asuint((asfloat(v58) + asfloat(v65)));   // 03010
+                            v60 = asuint(saturate((asfloat(0xbe22bda2u) + asfloat(v60))));   // 03014
+                            v64 = asuint(fmin_(asfloat(0x3eb5f683u), asfloat(v67)));   // 0302c
+                            v62 = k22 ? 0u : v62;
+                            v58 = asuint((asfloat(v58) + asfloat(v59)));   // 0303c
+                            v59 = asuint(fmin_(asfloat(0x3efe097cu), asfloat(v67)));   // 03040
+                            v61 = asuint(saturate((asfloat(0xbe79ffffu) + asfloat(v64))));   // 0305c
+                            v58 = asuint((asfloat(v58) + asfloat(v62)));   // 03068
+                            v60 = k24 ? 0u : v60;
+                            v59 = asuint(saturate((asfloat(0xbeb5f683u) + asfloat(v59))));   // 03074
+                            v62 = asuint(b.weight.y);
+                            v63 = asuint(fmin_(asfloat(0x3f2b8001u), asfloat(v67)));   // 03084
+                            v61 = k26 ? 0u : v61;
+                            v58 = asuint((asfloat(v58) + asfloat(v60)));   // 03094
+                            v64 = asuint(fmin_(asfloat(0x3f615096u), asfloat(v67)));   // 03098
+                            v60 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v62)));   // 030a0
+                            v63 = asuint(saturate((asfloat(0xbefe097cu) + asfloat(v63))));   // 030a8
+                            v59 = k28 ? 0u : v59;
+                            v58 = asuint((asfloat(v58) + asfloat(v61)));   // 030bc
+                            v61 = asuint(fmin_(asfloat(0x3f90ad07u), asfloat(v67)));   // 030c0
+                            v60 = asuint((1.0f / asfloat(v60)));   // 030c8
+                            v64 = asuint(saturate((asfloat(0xbf2b8001u) + asfloat(v64))));   // 030cc
+                            v63 = k30 ? 0u : v63;
+                            v58 = asuint((asfloat(v58) + asfloat(v59)));   // 030e0
+                            v57 = asuint(saturate((asfloat(0xbf615096u) + asfloat(v61))));   // 030e8
+                            v59 = k34 ? 0u : v64;
+                            v61 = asuint((1.0f / asfloat(v67)));   // 030fc
+                            v58 = asuint((asfloat(v58) + asfloat(v63)));   // 03100
                             k22 = exec && ((asfloat(0u) < asfloat(v62)) || (asfloat(0u) > asfloat(v62)));
-                            if (exec) {
-                                v60 = asuint(mad(asfloat(v77), (-asfloat(v60)), asfloat(v44)));   // 0310c
-                                // 03114 v_cndmask_b32 v57, v57, 0, s[36:37]
-                                v57 = k36 ? 0u : v57;
-                                v59 = asuint((asfloat(v58) + asfloat(v59)));   // 0311c
-                                v58 = 0x3f800000u;   // 03120
-                                v63 = asuint(lmul(asfloat(v60), asfloat(v49)));   // 03124
-                                v57 = asuint((asfloat(v59) + asfloat(v57)));   // 03128
-                                v60 = v58;   // 0312c
-                                // 03130 v_cndmask_b32 v59, 0, v63, s[22:23]
-                                v59 = k22 ? v63 : 0u;
-                            }
+                            v60 = asuint(mad(asfloat(v77), (-asfloat(v60)), asfloat(v44)));   // 0310c
+                            v57 = k36 ? 0u : v57;
+                            v59 = asuint((asfloat(v58) + asfloat(v59)));   // 0311c
+                            v58 = 0x3f800000u;   // 03120
+                            v63 = asuint(lmul(asfloat(v60), asfloat(v49)));   // 03124
+                            v57 = asuint((asfloat(v59) + asfloat(v57)));   // 03128
+                            v60 = v58;   // 0312c
+                            v59 = k22 ? v63 : 0u;
                             // 03138 s_mov_b64 s[22:23], exec
                             k22 = exec;
                             if (exec) {
@@ -4374,10 +3950,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 if (q107) {
                     // 03e14 s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                     q108 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    s8 = rs128.Load(q108 + 0u);
-                    s9 = rs128.Load(q108 + 4u);
-                    s10 = rs128.Load(q108 + 8u);
-                    s11 = rs128.Load(q108 + 12u);
+                    rootWords = rs128.Load4(q108);
+                    s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
                     if (exec) {
                         v41 = asuint((asfloat(s9) * asfloat(v25)));   // 03e20
                         v41 = asuint(mad(asfloat(s8), asfloat(v23), asfloat(v41)));   // 03e24
@@ -4434,8 +4008,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         if (q112) {
                             // 03ec8 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                             q113 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                            s2 = rs130.Load(q113 + 0u);
-                            s3 = rs130.Load(q113 + 4u);
+                            rootWords.xy = rs130.Load2(q113);
+                            s2 = rootWords.x; s3 = rootWords.y;
                             if (exec) {
                                 v42 = (s3 + v5);   // 03ed4
                                 v43 = (s2 + v34);   // 03ed8
@@ -4680,10 +4254,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s20 = cb128[18].z;
                         // 04300 s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                         q116 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        s12 = rs128.Load(q116 + 0u);
-                        s13 = rs128.Load(q116 + 4u);
-                        s14 = rs128.Load(q116 + 8u);
-                        s15 = rs128.Load(q116 + 12u);
+                        rootWords = rs128.Load4(q116);
+                        s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
                         // 0430c v_cmp_eq_u32 s[8:9], 1, v34
                         k8 = exec && (1u == v34);
                         if (exec) {
@@ -5062,11 +4634,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s22 = cb128[34].z;
                         s23 = cb128[34].w;
                         // 04748 s_buffer_load_dwordx2 s[34:35], s[0:3], 0x000168
-                        s34 = heap_cbv(8u, 360u);
-                        s35 = heap_cbv(8u, 364u);
+                        heap_pair(view8, 360u, s34, s35);
                         // 04750 s_buffer_load_dwordx2 s[32:33], s[0:3], 0x000178
-                        s32 = heap_cbv(8u, 376u);
-                        s33 = heap_cbv(8u, 380u);
+                        heap_pair(view8, 376u, s32, s33);
                         if (exec) {
                             v35 = asuint((asfloat(s9) * asfloat(v40)));   // 0475c
                             v42 = asuint((asfloat(s11) * asfloat(v40)));   // 04760
@@ -5078,20 +4648,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v43 = asuint(mad(asfloat(s12), asfloat(v30), asfloat(v43)));   // 04778
                         }
                         // 0477c s_buffer_load_dwordx2 s[8:9], s[0:3], 0x000188
-                        s8 = heap_cbv(8u, 392u);
-                        s9 = heap_cbv(8u, 396u);
+                        heap_pair(view8, 392u, s8, s9);
                         // 04784 s_buffer_load_dwordx2 s[12:13], s[24:27], 0x000044
                         q142 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                        s12 = rs129.Load(q142 + 0u);
-                        s13 = rs129.Load(q142 + 4u);
+                        rootWords.xy = rs129.Load2(q142);
+                        s12 = rootWords.x; s13 = rootWords.y;
                         if (exec) {
                             v35 = asuint(mad(asfloat(s17), asfloat(v32), asfloat(v35)));   // 0478c
                             v42 = asuint(mad(asfloat(s19), asfloat(v32), asfloat(v42)));   // 04790
                             v43 = asuint(mad(asfloat(s16), asfloat(v32), asfloat(v43)));   // 04794
                         }
                         // 04798 s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000198
-                        s0 = heap_cbv(8u, 408u);
-                        s1 = heap_cbv(8u, 412u);
+                        heap_pair(view8, 408u, s0, s1);
                         if (exec) {
                             v50 = asuint(mad(asfloat(s33), asfloat(v29), asfloat(v50)));   // 047a0
                             v35 = asuint((asfloat(s21) + asfloat(v35)));   // 047a4
@@ -5203,22 +4771,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v45)));   // 04934
                                 }
                                 // 0493c s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04944 s_mov_b64 s[2:3], exec
                                 k2 = exec;
                                 if (exec) {
@@ -5302,22 +4855,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v48 = asuint((asfloat(0x3f800000u) - asfloat(v39)));   // 04a40
                                 }
                                 // 04a48 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04a54 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -5402,22 +4940,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v48 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 04b50
                                 }
                                 // 04b58 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04b64 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -5502,22 +5025,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v48 = asuint((asfloat(0x3f800000u) - asfloat(v45)));   // 04c60
                                 }
                                 // 04c68 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04c74 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -5616,22 +5124,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 04d8c
                                 }
                                 // 04d94 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04da0 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -5725,22 +5218,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v35)));   // 04eac
                                 }
                                 // 04eb4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04ec0 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -5834,22 +5312,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v43)));   // 04fcc
                                 }
                                 // 04fd4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 04fe0 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -5941,22 +5404,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v10)));   // 050ec
                                 }
                                 // 050f4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 05100 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -6048,22 +5496,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v31)));   // 0520c
                                 }
                                 // 05214 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 05220 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -6155,22 +5588,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 0532c
                                 }
                                 // 05334 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 05340 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -6264,22 +5682,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v47 = asuint((asfloat(0x3f800000u) - asfloat(v45)));   // 0544c
                                 }
                                 // 05454 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 05460 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -6372,22 +5775,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 // 05560 s_mov_b64 s[2:3], exec
                                 k2 = exec;
                                 // 05568 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 if (exec) {
                                     v10 = asuint((asfloat(s23) + asfloat(v10)));   // 05574
                                     v30 = asuint((asfloat(s23) + asfloat(v30)));   // 05578
@@ -6443,22 +5831,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v48 = asuint((asfloat(0x3f800000u) - asfloat(v45)));   // 055f8
                                 }
                                 // 05600 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 05608 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -6538,22 +5911,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v49 = asuint((asfloat(0x3f800000u) - asfloat(v40)));   // 056f0
                                 }
                                 // 056f8 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 05700 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -6632,22 +5990,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v49 = asuint((asfloat(0x3f800000u) - asfloat(v31)));   // 057ec
                                 }
                                 // 057f4 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 057fc s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -6728,22 +6071,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v49 = asuint((asfloat(0x3f800000u) - asfloat(v44)));   // 058e8
                                 }
                                 // 058f0 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 058f8 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -6866,22 +6194,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v47 = asuint((asfloat(0x3f800000u) - asfloat(v35)));   // 05a48
                                         }
                                         // 05a50 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 05a58 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -6962,22 +6275,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v47 = asuint((asfloat(0x3f800000u) - asfloat(v43)));   // 05b68
                                         }
                                         // 05b70 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 05b78 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -7057,22 +6355,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v47 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 05c88
                                         }
                                         // 05c90 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 05c98 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -7154,22 +6437,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v47 = asuint((asfloat(0x3f800000u) - asfloat(v41)));   // 05da8
                                         }
                                         // 05db0 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 05db8 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -7293,7 +6561,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             s20 = cb128[3].x;
             s21 = cb128[3].y;
             s22 = cb128[3].z;
-            s23 = cb128[3].w;
+            s23 = marchOffset;
             s3 = (s28 >> (1u & 31u));   // 05f2c
             scc = s3 != 0u;
             s3 = (1u & s3);   // 05f30
@@ -7327,22 +6595,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 }
                 // 05f9c s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                 q169 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                s16 = rs131.Load(q169 + 0u);
-                s17 = rs131.Load(q169 + 4u);
+                rootWords.xy = rs131.Load2(q169);
+                s16 = rootWords.x; s17 = rootWords.y;
                 // 05fa4 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                s8 = heap_cbv(7u, 528u);
-                s9 = heap_cbv(7u, 532u);
-                s10 = heap_cbv(7u, 536u);
-                s11 = heap_cbv(7u, 540u);
-                s12 = heap_cbv(7u, 544u);
-                s13 = heap_cbv(7u, 548u);
-                s14 = heap_cbv(7u, 552u);
-                s15 = heap_cbv(7u, 556u);
+                heap_row(view7, 528u, s8, s9, s10, s11);
+                heap_row(view7, 544u, s12, s13, s14, s15);
                 // 05fac s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                s0 = heap_cbv(7u, 560u);
-                s1 = heap_cbv(7u, 564u);
-                s2 = heap_cbv(7u, 568u);
-                s3 = heap_cbv(7u, 572u);
+                heap_row(view7, 560u, s0, s1, s2, s3);
                 if (exec) {
                     v7 = asuint((asfloat(s8) * asfloat(v55)));   // 05fb8
                     v11 = asuint((asfloat(s12) * asfloat(v55)));   // 05fbc
@@ -7435,15 +6694,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 v36 = asuint(((float)(s8 & 0xffu)));   // 060f8
             }
             // 060fc s_buffer_load_dwordx2 s[66:67], s[0:3], 0x000088
-            s66 = heap_cbv(7u, 136u);
-            s67 = heap_cbv(7u, 140u);
+            heap_pair(view7, 136u, s66, s67);
             // 06104 s_buffer_load_dwordx4 s[52:55], s[0:3], 0x000150
-            s52 = heap_cbv(7u, 336u);
-            s53 = heap_cbv(7u, 340u);
-            s54 = heap_cbv(7u, 344u);
-            s55 = heap_cbv(7u, 348u);
+            heap_row(view7, 336u, s52, s53, s54, s55);
             // 0610c s_buffer_load_dword s0, s[0:3], 0x0001c4
-            s0 = heap_cbv(7u, 452u);
+            s0 = heap_cbv(view7, 452u);
             if (exec) {
                 v96 = asuint((asfloat(0x3f1e377au) * asfloat(v36)));   // 06114
                 v97 = asuint((asfloat(0x3e800000u) * asfloat(s55)));   // 06120
@@ -7503,7 +6758,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 v45 = 0u;   // 061f4
             }
             // 061fc s_buffer_load_dword s8, s[8:11], 0x00003c
-            s8 = heap_cbv(7u, 60u);
+            s8 = heap_cbv(view7, 60u);
             scc = s8 != 0u;   // 06208
             q174 = scc;   // 0620c
             if (q174) {
@@ -7526,48 +6781,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v22 = asuint((asfloat(v50) * asfloat(v22)));   // 0624c
                 }
                 // 06254 s_buffer_load_dwordx8 s[28:35], s[44:47], 0x000050
-                s28 = heap_cbv(7u, 80u);
-                s29 = heap_cbv(7u, 84u);
-                s30 = heap_cbv(7u, 88u);
-                s31 = heap_cbv(7u, 92u);
-                s32 = heap_cbv(7u, 96u);
-                s33 = heap_cbv(7u, 100u);
-                s34 = heap_cbv(7u, 104u);
-                s35 = heap_cbv(7u, 108u);
+                heap_row(view7, 80u, s28, s29, s30, s31);
+                heap_row(view7, 96u, s32, s33, s34, s35);
                 // 0625c s_buffer_load_dwordx16 s[8:23], s[44:47], 0x000090
-                s8 = heap_cbv(7u, 144u);
-                s9 = heap_cbv(7u, 148u);
-                s10 = heap_cbv(7u, 152u);
-                s11 = heap_cbv(7u, 156u);
-                s12 = heap_cbv(7u, 160u);
-                s13 = heap_cbv(7u, 164u);
-                s14 = heap_cbv(7u, 168u);
-                s15 = heap_cbv(7u, 172u);
-                s16 = heap_cbv(7u, 176u);
-                s17 = heap_cbv(7u, 180u);
-                s18 = heap_cbv(7u, 184u);
-                s19 = heap_cbv(7u, 188u);
-                s20 = heap_cbv(7u, 192u);
-                s21 = heap_cbv(7u, 196u);
-                s22 = heap_cbv(7u, 200u);
-                s23 = heap_cbv(7u, 204u);
+                heap_row(view7, 144u, s8, s9, s10, s11);
+                heap_row(view7, 160u, s12, s13, s14, s15);
+                heap_row(view7, 176u, s16, s17, s18, s19);
+                heap_row(view7, 192u, s20, s21, s22, s23);
                 // 06268 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x0000d0
-                s16 = heap_cbv(7u, 208u);
-                s17 = heap_cbv(7u, 212u);
-                s18 = heap_cbv(7u, 216u);
-                s19 = heap_cbv(7u, 220u);
-                s20 = heap_cbv(7u, 224u);
-                s21 = heap_cbv(7u, 228u);
-                s22 = heap_cbv(7u, 232u);
-                s23 = heap_cbv(7u, 236u);
-                s24 = heap_cbv(7u, 240u);
-                s25 = heap_cbv(7u, 244u);
-                s26 = heap_cbv(7u, 248u);
-                s27 = heap_cbv(7u, 252u);
-                s28 = heap_cbv(7u, 256u);
-                s29 = heap_cbv(7u, 260u);
-                s30 = heap_cbv(7u, 264u);
-                s31 = heap_cbv(7u, 268u);
+                heap_row(view7, 208u, s16, s17, s18, s19);
+                heap_row(view7, 224u, s20, s21, s22, s23);
+                heap_row(view7, 240u, s24, s25, s26, s27);
+                heap_row(view7, 256u, s28, s29, s30, s31);
                 if (exec) {
                     v22 = asuint(fmed3(asfloat(v22), asfloat(v42), asfloat(s90)));   // 06270
                     v42 = asuint((asfloat(s75) * asfloat(v38)));   // 06278
@@ -7642,39 +6867,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 // 06384 s_mov_b64 exec, s[12:13]
                 exec = k12;
                 // 06388 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                s16 = heap_cbv(7u, 144u);
-                s17 = heap_cbv(7u, 148u);
-                s18 = heap_cbv(7u, 152u);
-                s19 = heap_cbv(7u, 156u);
-                s20 = heap_cbv(7u, 160u);
-                s21 = heap_cbv(7u, 164u);
-                s22 = heap_cbv(7u, 168u);
-                s23 = heap_cbv(7u, 172u);
-                s24 = heap_cbv(7u, 176u);
-                s25 = heap_cbv(7u, 180u);
-                s26 = heap_cbv(7u, 184u);
-                s27 = heap_cbv(7u, 188u);
-                s28 = heap_cbv(7u, 192u);
-                s29 = heap_cbv(7u, 196u);
-                s30 = heap_cbv(7u, 200u);
-                s31 = heap_cbv(7u, 204u);
+                heap_row(view7, 144u, s16, s17, s18, s19);
+                heap_row(view7, 160u, s20, s21, s22, s23);
+                heap_row(view7, 176u, s24, s25, s26, s27);
+                heap_row(view7, 192u, s28, s29, s30, s31);
                 // 06394 s_buffer_load_dwordx16 s[24:39], s[44:47], 0x0000d0
-                s24 = heap_cbv(7u, 208u);
-                s25 = heap_cbv(7u, 212u);
-                s26 = heap_cbv(7u, 216u);
-                s27 = heap_cbv(7u, 220u);
-                s28 = heap_cbv(7u, 224u);
-                s29 = heap_cbv(7u, 228u);
-                s30 = heap_cbv(7u, 232u);
-                s31 = heap_cbv(7u, 236u);
-                s32 = heap_cbv(7u, 240u);
-                s33 = heap_cbv(7u, 244u);
-                s34 = heap_cbv(7u, 248u);
-                s35 = heap_cbv(7u, 252u);
-                s36 = heap_cbv(7u, 256u);
-                s37 = heap_cbv(7u, 260u);
-                s38 = heap_cbv(7u, 264u);
-                s39 = heap_cbv(7u, 268u);
+                heap_row(view7, 208u, s24, s25, s26, s27);
+                heap_row(view7, 224u, s28, s29, s30, s31);
+                heap_row(view7, 240u, s32, s33, s34, s35);
+                heap_row(view7, 256u, s36, s37, s38, s39);
                 // 0639c s_and_b64 vcc, exec, s[70:71]
                 vcc = (exec && k70);
                 if (exec) {
@@ -7696,39 +6897,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                 }
                 // 063e8 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                s16 = heap_cbv(7u, 144u);
-                s17 = heap_cbv(7u, 148u);
-                s18 = heap_cbv(7u, 152u);
-                s19 = heap_cbv(7u, 156u);
-                s20 = heap_cbv(7u, 160u);
-                s21 = heap_cbv(7u, 164u);
-                s22 = heap_cbv(7u, 168u);
-                s23 = heap_cbv(7u, 172u);
-                s24 = heap_cbv(7u, 176u);
-                s25 = heap_cbv(7u, 180u);
-                s26 = heap_cbv(7u, 184u);
-                s27 = heap_cbv(7u, 188u);
-                s28 = heap_cbv(7u, 192u);
-                s29 = heap_cbv(7u, 196u);
-                s30 = heap_cbv(7u, 200u);
-                s31 = heap_cbv(7u, 204u);
+                heap_row(view7, 144u, s16, s17, s18, s19);
+                heap_row(view7, 160u, s20, s21, s22, s23);
+                heap_row(view7, 176u, s24, s25, s26, s27);
+                heap_row(view7, 192u, s28, s29, s30, s31);
                 // 063f4 s_buffer_load_dwordx16 s[28:43], s[44:47], 0x0000d0
-                s28 = heap_cbv(7u, 208u);
-                s29 = heap_cbv(7u, 212u);
-                s30 = heap_cbv(7u, 216u);
-                s31 = heap_cbv(7u, 220u);
-                s32 = heap_cbv(7u, 224u);
-                s33 = heap_cbv(7u, 228u);
-                s34 = heap_cbv(7u, 232u);
-                s35 = heap_cbv(7u, 236u);
-                s36 = heap_cbv(7u, 240u);
-                s37 = heap_cbv(7u, 244u);
-                s38 = heap_cbv(7u, 248u);
-                s39 = heap_cbv(7u, 252u);
-                s40 = heap_cbv(7u, 256u);
-                s41 = heap_cbv(7u, 260u);
-                s42 = heap_cbv(7u, 264u);
-                s43 = heap_cbv(7u, 268u);
+                heap_row(view7, 208u, s28, s29, s30, s31);
+                heap_row(view7, 224u, s32, s33, s34, s35);
+                heap_row(view7, 240u, s36, s37, s38, s39);
+                heap_row(view7, 256u, s40, s41, s42, s43);
                 if (exec) {
                     v62 = (2u | v53);   // 063fc
                 }
@@ -7757,39 +6934,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                 }
                 // 06454 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                s16 = heap_cbv(7u, 144u);
-                s17 = heap_cbv(7u, 148u);
-                s18 = heap_cbv(7u, 152u);
-                s19 = heap_cbv(7u, 156u);
-                s20 = heap_cbv(7u, 160u);
-                s21 = heap_cbv(7u, 164u);
-                s22 = heap_cbv(7u, 168u);
-                s23 = heap_cbv(7u, 172u);
-                s24 = heap_cbv(7u, 176u);
-                s25 = heap_cbv(7u, 180u);
-                s26 = heap_cbv(7u, 184u);
-                s27 = heap_cbv(7u, 188u);
-                s28 = heap_cbv(7u, 192u);
-                s29 = heap_cbv(7u, 196u);
-                s30 = heap_cbv(7u, 200u);
-                s31 = heap_cbv(7u, 204u);
+                heap_row(view7, 144u, s16, s17, s18, s19);
+                heap_row(view7, 160u, s20, s21, s22, s23);
+                heap_row(view7, 176u, s24, s25, s26, s27);
+                heap_row(view7, 192u, s28, s29, s30, s31);
                 // 0645c s_buffer_load_dwordx16 s[32:47], s[44:47], 0x0000d0
-                s32 = heap_cbv(7u, 208u);
-                s33 = heap_cbv(7u, 212u);
-                s34 = heap_cbv(7u, 216u);
-                s35 = heap_cbv(7u, 220u);
-                s36 = heap_cbv(7u, 224u);
-                s37 = heap_cbv(7u, 228u);
-                s38 = heap_cbv(7u, 232u);
-                s39 = heap_cbv(7u, 236u);
-                s40 = heap_cbv(7u, 240u);
-                s41 = heap_cbv(7u, 244u);
-                s42 = heap_cbv(7u, 248u);
-                s43 = heap_cbv(7u, 252u);
-                s44 = heap_cbv(7u, 256u);
-                s45 = heap_cbv(7u, 260u);
-                s46 = heap_cbv(7u, 264u);
-                s47 = heap_cbv(7u, 268u);
+                heap_row(view7, 208u, s32, s33, s34, s35);
+                heap_row(view7, 224u, s36, s37, s38, s39);
+                heap_row(view7, 240u, s40, s41, s42, s43);
+                heap_row(view7, 256u, s44, s45, s46, s47);
                 if (exec) {
                     v64 = (4u | v63);   // 06464
                 }
@@ -7861,7 +7014,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v43 = asuint((asfloat(0x3f000000u) + asfloat(v58)));   // 06574
                     // 0657c buffer_load_dword v46, v46, s[24:27], 0 idxen offset:8
                     q182 = (v46 << 4u) + 8u;
-                    v46 = heap_cbv(7u, q182 + 0u);
+                    v46 = heap_cbv(view7, q182 + 0u);
                     v61 = asuint((asfloat(v61) + asfloat(v61)));   // 06584
                     // 06588 image_sample_lz v[58:60], [v43,v42], s[16:23], s[40:43] dmask:0x7 dim:SQ_RSRC_IMG_2D
                     r4 = t8.SampleLevel(smp1, float2(asfloat(v43), asfloat(v42)), 0.0f);
@@ -7871,10 +7024,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 }
                 // 065a0 s_buffer_load_dwordx4 s[28:31], s[28:31], 0x000110
                 q183 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                s28 = rs128.Load(q183 + 0u);
-                s29 = rs128.Load(q183 + 4u);
-                s30 = rs128.Load(q183 + 8u);
-                s31 = rs128.Load(q183 + 12u);
+                rootWords = rs128.Load4(q183);
+                s28 = rootWords.x; s29 = rootWords.y; s30 = rootWords.z; s31 = rootWords.w;
                 if (exec) {
                     v61 = asuint(mad(asfloat(v64), asfloat(v61), asfloat(0x3f800000u)));   // 065a8
                 }
@@ -7887,7 +7038,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v49 = asuint(mad(asfloat(s28), asfloat(v23), asfloat(v49)));   // 065d0
                     v49 = asuint(mad(asfloat(s30), asfloat(v24), asfloat(v49)));   // 065d4
                     v67 = asuint(saturate((asfloat(v49) + asfloat(0x3f800000u))));   // 065f4
-                    v45 = heap_cbv(7u, 272u + column);
+                    v45 = heap_cbv(view7, 272u + column);
                 }
                 // 06618 v_cmp_eq_f32 s[8:9], 1.0, v59
                 k8 = exec && (asfloat(0x3f800000u) == asfloat(v59));
@@ -7895,7 +7046,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 k16 = exec && (asfloat(0x3f800000u) == asfloat(v58));
                 if (exec) {
                     v58 = asuint((1.0f / asfloat(v61)));   // 0662c
-                    v61 = heap_cbv(7u, 288u + column);
+                    v61 = heap_cbv(view7, 288u + column);
                     v62 = asuint((asfloat(v67) * asfloat(v66)));   // 06640
                 }
                 // 06644 v_cmp_eq_f32 s[18:19], 1.0, v60
@@ -7903,7 +7054,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 // 0664c s_and_b64 s[8:9], s[16:17], s[8:9]
                 k8 = (k16 && k8);
                 if (exec) {
-                    v53 = heap_cbv(7u, 304u + column);
+                    v53 = heap_cbv(view7, 304u + column);
                     // 06658 v_cndmask_b32 v60, v50, v48, s[10:11]
                     v60 = k10 ? v48 : v50;
                     v59 = asuint(mad(asfloat(v61), asfloat(v62), asfloat(v45)));   // 06660
@@ -7979,10 +7130,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 s30 = cb131[116].z;
                 s31 = cb131[116].w;
                 // 0671c s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                s16 = heap_cbv(8u, 192u);
-                s17 = heap_cbv(8u, 196u);
-                s18 = heap_cbv(8u, 200u);
-                s19 = heap_cbv(8u, 204u);
+                heap_row(view8, 192u, s16, s17, s18, s19);
                 s14 = (s42 & 3u);   // 06728
                 scc = s14 != 0u;
                 if (exec) {
@@ -8175,7 +7323,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v49 = asuint((asfloat(v49) * asfloat(v55)));   // 069f0
                     }
                     // 069f8 s_buffer_load_dword s16, s[16:19], 0x00004c
-                    s16 = heap_cbv(7u, 76u);
+                    s16 = heap_cbv(view7, 76u);
                     if (exec) {
                         v49 = asuint(fmax_(asfloat(0u), asfloat(v49)));   // 06a00
                         v49 = asuint((asfloat(v50) * asfloat(v49)));   // 06a04
@@ -8193,19 +7341,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v53 = (8u & v30);   // 06a40
                 }
                 // 06a48 s_buffer_load_dwordx4 s[24:27], s[16:19], 0x000070
-                s24 = heap_cbv(7u, 112u);
-                s25 = heap_cbv(7u, 116u);
-                s26 = heap_cbv(7u, 120u);
-                s27 = heap_cbv(7u, 124u);
+                heap_row(view7, 112u, s24, s25, s26, s27);
                 // 06a50 s_buffer_load_dwordx8 s[16:23], s[20:23], 0x000050
-                s16 = heap_cbv(7u, 80u);
-                s17 = heap_cbv(7u, 84u);
-                s18 = heap_cbv(7u, 88u);
-                s19 = heap_cbv(7u, 92u);
-                s20 = heap_cbv(7u, 96u);
-                s21 = heap_cbv(7u, 100u);
-                s22 = heap_cbv(7u, 104u);
-                s23 = heap_cbv(7u, 108u);
+                heap_row(view7, 80u, s16, s17, s18, s19);
+                heap_row(view7, 96u, s20, s21, s22, s23);
                 if (exec) {
                     v49 = s24;   // 06a5c
                     v47 = vcc ? s21 : v47;   // 06a60
@@ -8251,14 +7390,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v47 = v50;   // 06ae8
                     }
                     // 06af0 s_buffer_load_dwordx8 s[12:19], s[12:15], 0x000050
-                    s12 = heap_cbv(7u, 80u);
-                    s13 = heap_cbv(7u, 84u);
-                    s14 = heap_cbv(7u, 88u);
-                    s15 = heap_cbv(7u, 92u);
-                    s16 = heap_cbv(7u, 96u);
-                    s17 = heap_cbv(7u, 100u);
-                    s18 = heap_cbv(7u, 104u);
-                    s19 = heap_cbv(7u, 108u);
+                    heap_row(view7, 80u, s12, s13, s14, s15);
+                    heap_row(view7, 96u, s16, s17, s18, s19);
                     if (exec) {
                         v7 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 06afc
                         v7 = asuint(mad(asfloat(v50), asfloat(v7), asfloat(0x3f800000u)));   // 06b04
@@ -8808,480 +7941,96 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 07548 s_cbranch_execz label_83D4 (region)
                     q200 = exec;
                     if (q200) {
-                        if (exec) {
-                            v54 = asuint((asfloat(v51) * asfloat(v48)));   // 0754c
-                            v55 = asuint((asfloat(v52) * asfloat(v48)));   // 07550
-                            v56 = v43;   // 0755c
-                            v57 = v42;   // 07560
-                            v50 = asuint((asfloat(s54) * asfloat(v54)));   // 07564
-                            v53 = asuint((asfloat(v97) * asfloat(v55)));   // 07568
-                            v55 = asuint((asfloat(s54) * asfloat(v55)));   // 0756c
-                            v54 = asuint((asfloat(v97) * asfloat(v54)));   // 07570
-                        }
-                        s28 = 0x00000092u;   // 07574
-                        if (exec) {
-                            v58 = asuint((asfloat(0xbf7746eau) * asfloat(v50)));   // 07578
-                            v59 = asuint((asfloat(0x3f7746eau) * asfloat(v53)));   // 07580
-                            v60 = asuint((asfloat(0xbf3504f1u) * asfloat(v55)));   // 07588
-                            v61 = asuint((asfloat(0xbf3504f1u) * asfloat(v54)));   // 07590
-                            v62 = asuint((asfloat(0xbe8483f2u) * asfloat(v50)));   // 07598
-                            v58 = asuint(mad(asfloat(0x3e8483efu), asfloat(v55), asfloat(v58)));   // 075a0
-                            v59 = asuint(mad(asfloat(0x3e8483efu), asfloat(v54), asfloat(v59)));   // 075a8
-                            v63 = asuint((asfloat(0x3e8483f2u) * asfloat(v53)));   // 075b0
-                            v60 = asuint(mad(asfloat(0x3f3504f5u), asfloat(v50), asfloat(v60)));   // 075b8
-                            v61 = asuint(mad(asfloat(0xbf3504f5u), asfloat(v53), asfloat(v61)));   // 075c0
-                            v56 = asuint(mad(asfloat(0x3d3504f3u), asfloat(v58), asfloat(v56)));   // 075c8
-                            v58 = v43;   // 075d0
-                            v57 = asuint(mad(asfloat(0x3d3504f3u), asfloat(v59), asfloat(v57)));   // 075d4
-                            v59 = v42;   // 075dc
-                        }
-                        // 075e0 s_mov_b32 s29, lit(0x00c00000)
-                        s29 = 0x00c00000u;
-                        s30 = reversebits(40u);   // 075e8
-                        s31 = 0u;   // 075ec
-                        if (exec) {
-                            v65 = asuint((asfloat(0xbf7746e8u) * asfloat(v55)));   // 075f0
-                            v66 = asuint((asfloat(0xbf7746e8u) * asfloat(v54)));   // 075f8
-                            v58 = asuint(mad(asfloat(0x3dc2beedu), asfloat(v60), asfloat(v58)));   // 07600
-                            v59 = asuint(mad(asfloat(0x3dc2beedu), asfloat(v61), asfloat(v59)));   // 07608
-                            // 07614 image_sample_lz v64, [v56,v57], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v56), asfloat(v57)), 0.0f);
-                            v64 = asuint(r4.x);
-                            v62 = asuint(mad(asfloat(0x3f7746eau), asfloat(v55), asfloat(v62)));   // 07620
-                            v60 = v43;   // 07628
-                            v63 = asuint(mad(asfloat(0x3f7746eau), asfloat(v54), asfloat(v63)));   // 0762c
-                            v61 = v42;   // 07634
-                            v68 = asuint((asfloat(0x3f3504f3u) * asfloat(v50)));   // 07638
-                            v69 = asuint((asfloat(0xbf3504f3u) * asfloat(v53)));   // 07640
-                            v60 = asuint(mad(asfloat(0x3e214c66u), asfloat(v62), asfloat(v60)));   // 07648
-                            // 07650 image_sample_lz v67, [v58,v59], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v58), asfloat(v59)), 0.0f);
-                            v67 = asuint(r4.x);
-                            v61 = asuint(mad(asfloat(0x3e214c66u), asfloat(v63), asfloat(v61)));   // 0765c
-                            v65 = asuint(mad(asfloat(0xbe8483fbu), asfloat(v50), asfloat(v65)));   // 07664
-                            v62 = v43;   // 0766c
-                            v66 = asuint(mad(asfloat(0x3e8483fbu), asfloat(v53), asfloat(v66)));   // 07670
-                            v63 = v42;   // 07678
-                            v71 = asuint((asfloat(0xbe8483fdu) * asfloat(v55)));   // 0767c
-                            v72 = asuint((asfloat(0xbe8483fdu) * asfloat(v54)));   // 07684
-                            v62 = asuint(mad(asfloat(0x3e6b26a9u), asfloat(v65), asfloat(v62)));   // 0768c
-                            // 07694 image_sample_lz v70, [v60,v61], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v60), asfloat(v61)), 0.0f);
-                            v70 = asuint(r4.x);
-                            v63 = asuint(mad(asfloat(0x3e6b26a9u), asfloat(v66), asfloat(v63)));   // 076a0
-                            v68 = asuint(mad(asfloat(0x3f3504f4u), asfloat(v55), asfloat(v68)));   // 076a8
-                            v65 = v43;   // 076b0
-                            v69 = asuint(mad(asfloat(0x3f3504f4u), asfloat(v54), asfloat(v69)));   // 076b4
-                            v66 = v42;   // 076bc
-                            v74 = asuint((asfloat(0xbe8483b2u) * asfloat(v55)));   // 076c0
-                            v75 = asuint((asfloat(0xbe8483b2u) * asfloat(v54)));   // 076c8
-                            v65 = asuint(mad(asfloat(0x3e9edebeu), asfloat(v68), asfloat(v65)));   // 076d0
-                            // 076d8 image_sample_lz v73, [v62,v63], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v62), asfloat(v63)), 0.0f);
-                            v73 = asuint(r4.x);
-                            v66 = asuint(mad(asfloat(0x3e9edebeu), asfloat(v69), asfloat(v66)));   // 076e4
-                            v71 = asuint(mad(asfloat(0xbf7746e8u), asfloat(v50), asfloat(v71)));   // 076ec
-                            v68 = v43;   // 076f4
-                            v72 = asuint(mad(asfloat(0x3f7746e8u), asfloat(v53), asfloat(v72)));   // 076f8
-                            v69 = v42;   // 07700
-                            v77 = asuint((asfloat(0xbf3504f8u) * asfloat(v50)));   // 07704
-                            v78 = asuint((asfloat(0x3f3504f8u) * asfloat(v53)));   // 0770c
-                            v68 = asuint(mad(asfloat(0x3ecc1ca0u), asfloat(v71), asfloat(v68)));   // 07714
-                            // 0771c image_sample_lz v76, [v65,v66], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v65), asfloat(v66)), 0.0f);
-                            v76 = asuint(r4.x);
-                            v69 = asuint(mad(asfloat(0x3ecc1ca0u), asfloat(v72), asfloat(v69)));   // 07728
-                            v74 = asuint(mad(asfloat(0x3f7746f2u), asfloat(v50), asfloat(v74)));   // 07730
-                            v71 = v43;   // 07738
-                            v75 = asuint(mad(asfloat(0xbf7746f2u), asfloat(v53), asfloat(v75)));   // 0773c
-                            v72 = v42;   // 07744
-                            v80 = asuint((asfloat(0xbf7746e7u) * asfloat(v55)));   // 07748
-                            v81 = asuint((asfloat(0xbf7746e7u) * asfloat(v54)));   // 07750
-                            v71 = asuint(mad(asfloat(0x3efcfb72u), asfloat(v74), asfloat(v71)));   // 07758
-                            // 07760 image_sample_lz v79, [v68,v69], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v68), asfloat(v69)), 0.0f);
-                            v79 = asuint(r4.x);
-                            v72 = asuint(mad(asfloat(0x3efcfb72u), asfloat(v75), asfloat(v72)));   // 0776c
-                            v77 = asuint(mad(asfloat(0x3f3504efu), asfloat(v55), asfloat(v77)));   // 07774
-                            v74 = v43;   // 0777c
-                            v78 = asuint(mad(asfloat(0x3f3504efu), asfloat(v54), asfloat(v78)));   // 07780
-                            v75 = v42;   // 07788
-                            v83 = asuint((asfloat(0x3e848388u) * asfloat(v50)));   // 0778c
-                            v84 = asuint((asfloat(0xbe848388u) * asfloat(v53)));   // 07794
-                            v74 = asuint(mad(asfloat(0x3f189d5fu), asfloat(v77), asfloat(v74)));   // 0779c
-                            // 077a4 image_sample_lz v82, [v71,v72], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v71), asfloat(v72)), 0.0f);
-                            v82 = asuint(r4.x);
-                            v75 = asuint(mad(asfloat(0x3f189d5fu), asfloat(v78), asfloat(v75)));   // 077b0
-                            v80 = asuint(mad(asfloat(0x3e848408u), asfloat(v50), asfloat(v80)));   // 077b8
-                            v77 = v43;   // 077c0
-                            v81 = asuint(mad(asfloat(0xbe848408u), asfloat(v53), asfloat(v81)));   // 077c4
-                            v78 = v42;   // 077cc
-                            v86 = asuint((asfloat(0xbf350507u) * asfloat(v55)));   // 077d0
-                            v87 = asuint((asfloat(0xbf350507u) * asfloat(v54)));   // 077d8
-                            v77 = asuint(mad(asfloat(0x3f3452f1u), asfloat(v80), asfloat(v77)));   // 077e0
-                            // 077e8 image_sample_lz v85, [v74,v75], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v74), asfloat(v75)), 0.0f);
-                            v85 = asuint(r4.x);
-                            v78 = asuint(mad(asfloat(0x3f3452f1u), asfloat(v81), asfloat(v78)));   // 077f4
-                            v83 = asuint(mad(asfloat(0x3f7746f8u), asfloat(v55), asfloat(v83)));   // 077fc
-                            v80 = v43;   // 07804
-                            v84 = asuint(mad(asfloat(0x3f7746f8u), asfloat(v54), asfloat(v84)));   // 07808
-                            v81 = v42;   // 07810
-                            v89 = asuint((asfloat(0x3f7746e9u) * asfloat(v50)));   // 07814
-                            v90 = asuint((asfloat(0xbf7746e9u) * asfloat(v53)));   // 0781c
-                            v80 = asuint(mad(asfloat(0x3f518867u), asfloat(v83), asfloat(v80)));   // 07824
-                            // 0782c image_sample_lz v88, [v77,v78], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v77), asfloat(v78)), 0.0f);
-                            v88 = asuint(r4.x);
-                            v81 = asuint(mad(asfloat(0x3f518867u), asfloat(v84), asfloat(v81)));   // 07838
-                            v86 = asuint(mad(asfloat(0xbf3504e0u), asfloat(v50), asfloat(v86)));   // 07840
-                            v83 = v43;   // 07848
-                            v87 = asuint(mad(asfloat(0x3f3504e0u), asfloat(v53), asfloat(v87)));   // 0784c
-                            v84 = v42;   // 07854
-                            // 07858 image_sample_lz v91, [v80,v81], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v80), asfloat(v81)), 0.0f);
-                            v91 = asuint(r4.x);
-                            v89 = asuint(mad(asfloat(0x3e8483f4u), asfloat(v55), asfloat(v89)));   // 07864
-                            v83 = asuint(mad(asfloat(0x3f702af7u), asfloat(v86), asfloat(v83)));   // 0786c
-                            v86 = v43;   // 07874
-                            v84 = asuint(mad(asfloat(0x3f702af7u), asfloat(v87), asfloat(v84)));   // 07878
-                            v90 = asuint(mad(asfloat(0x3e8483f4u), asfloat(v54), asfloat(v90)));   // 07880
-                            v87 = v42;   // 07888
-                            v86 = asuint(mad(asfloat(0x3f88152fu), asfloat(v89), asfloat(v86)));   // 07894
-                            // 0789c image_sample_lz v92, [v83,v84], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v83), asfloat(v84)), 0.0f);
-                            v92 = asuint(r4.x);
-                            v87 = asuint(mad(asfloat(0x3f88152fu), asfloat(v90), asfloat(v87)));   // 078a8
-                            // 078b0 image_sample_lz v89, [v86,v87], s[12:19], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t5.SampleLevel(smp2, float2(asfloat(v86), asfloat(v87)), 0.0f);
-                            v89 = asuint(r4.x);
-                            // 078c0 image_sample_lz v56, [v56,v57], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v56), asfloat(v57)), 0.0f);
-                            v56 = asuint(r4.x);
-                            // 078cc image_sample_lz v57, [v58,v59], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v58), asfloat(v59)), 0.0f);
-                            v57 = asuint(r4.x);
-                            // 078d8 image_sample_lz v58, [v60,v61], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v60), asfloat(v61)), 0.0f);
-                            v58 = asuint(r4.x);
-                            // 078e4 image_sample_lz v59, [v62,v63], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v62), asfloat(v63)), 0.0f);
-                            v59 = asuint(r4.x);
-                            // 078f0 image_sample_lz v60, [v65,v66], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v65), asfloat(v66)), 0.0f);
-                            v60 = asuint(r4.x);
-                            // 078fc image_sample_lz v61, [v68,v69], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v68), asfloat(v69)), 0.0f);
-                            v61 = asuint(r4.x);
-                            // 07908 image_sample_lz v62, [v71,v72], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v71), asfloat(v72)), 0.0f);
-                            v62 = asuint(r4.x);
-                            // 07914 image_sample_lz v63, [v74,v75], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v74), asfloat(v75)), 0.0f);
-                            v63 = asuint(r4.x);
-                            // 07920 image_sample_lz v65, [v77,v78], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v77), asfloat(v78)), 0.0f);
-                            v65 = asuint(r4.x);
-                            // 0792c image_sample_lz v66, [v80,v81], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v80), asfloat(v81)), 0.0f);
-                            v66 = asuint(r4.x);
-                            // 07938 image_sample_lz v68, [v83,v84], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v83), asfloat(v84)), 0.0f);
-                            v68 = asuint(r4.x);
-                            // 07944 image_sample_lz v69, [v86,v87], s[20:27], s[28:31] dim:SQ_RSRC_IMG_2D
-                            r4 = t6.SampleLevel(smp2, float2(asfloat(v86), asfloat(v87)), 0.0f);
-                            v69 = asuint(r4.x);
-                            v72 = asuint((asfloat(v45) + asfloat(v45)));   // 0795c
-                            v74 = asuint(mad(asfloat(v47), asfloat(0x3f000000u), asfloat(0x3f000000u)));   // 07960
-                            v72 = asuint((asfloat(v74) * asfloat(v72)));   // 07968
-                            v72 = asuint((asfloat(v48) * asfloat(v72)));   // 0796c
-                            v74 = asuint(mad(asfloat(0x3d3504f3u), (-asfloat(v72)), asfloat(v44)));   // 07970
-                            v75 = asuint(mad(asfloat(0x3dc2beedu), (-asfloat(v72)), asfloat(v44)));   // 0797c
-                            v77 = asuint(mad(asfloat(0x3e214c66u), (-asfloat(v72)), asfloat(v44)));   // 07988
-                            v80 = asuint(mad(asfloat(0x3e6b26a9u), (-asfloat(v72)), asfloat(v44)));   // 07994
-                            v84 = asuint(mad(asfloat(0x3e9edebeu), (-asfloat(v72)), asfloat(v44)));   // 079a0
-                            v87 = asuint(mad(asfloat(0x3ecc1ca0u), (-asfloat(v72)), asfloat(v44)));   // 079ac
-                            v93 = asuint(mad(asfloat(0x3efcfb72u), (-asfloat(v72)), asfloat(v44)));   // 079b8
-                        }
-                        // 079c8 v_cmp_gt_f32 s[44:45], v74, v64
-                        k44 = exec && (asfloat(v74) > asfloat(v64));
-                        if (exec) {
-                            // 079d0 v_cndmask_b32 v78, 0, lit(0x3f74afb1), s[44:45]
-                            v78 = k44 ? 0x3f74afb1u : 0u;
-                        }
-                        // 079e0 v_cmp_gt_f32 s[42:43], v75, v67
-                        k42 = exec && (asfloat(v75) > asfloat(v67));
-                        if (exec) {
-                            v83 = asuint((asfloat(0u) + asfloat(v78)));   // 079e8
-                            v64 = asuint(mad(asfloat(v64), asfloat(v78), asfloat(0u)));   // 079ec
-                            // 079f4 v_cndmask_b32 v81, 0, lit(0x3f67a822), s[42:43]
-                            v81 = k42 ? 0x3f67a822u : 0u;
-                        }
-                        // 07a04 v_cmp_gt_f32 s[40:41], v77, v70
-                        k40 = exec && (asfloat(v77) > asfloat(v70));
-                        if (exec) {
-                            v83 = asuint((asfloat(v83) + asfloat(v81)));   // 07a0c
-                            v64 = asuint(mad(asfloat(v67), asfloat(v81), asfloat(v64)));   // 07a10
-                            // 07a14 v_cndmask_b32 v86, 0, lit(0x3f57ace6), s[40:41]
-                            v86 = k40 ? 0x3f57ace6u : 0u;
-                        }
-                        // 07a24 v_cmp_gt_f32 s[38:39], v80, v73
-                        k38 = exec && (asfloat(v80) > asfloat(v73));
-                        if (exec) {
-                            v83 = asuint((asfloat(v83) + asfloat(v86)));   // 07a2c
-                            v64 = asuint(mad(asfloat(v70), asfloat(v86), asfloat(v64)));   // 07a30
-                            v70 = asuint(mad(asfloat(0x3f518867u), (-asfloat(v72)), asfloat(v44)));   // 07a34
-                            // 07a40 v_cndmask_b32 v90, 0, lit(0x3f453656), s[38:39]
-                            v90 = k38 ? 0x3f453656u : 0u;
-                        }
-                        // 07a50 v_cmp_gt_f32 s[32:33], v84, v76
-                        k32 = exec && (asfloat(v84) > asfloat(v76));
-                        if (exec) {
-                            v78 = asuint((asfloat(v83) + asfloat(v90)));   // 07a58
-                            v83 = asuint(mad(asfloat(0x3f189d5fu), (-asfloat(v72)), asfloat(v44)));   // 07a5c
-                            v64 = asuint(mad(asfloat(v73), asfloat(v90), asfloat(v64)));   // 07a68
-                            v73 = asuint(mad(asfloat(0x3f702af7u), (-asfloat(v72)), asfloat(v44)));   // 07a6c
-                            // 07a78 v_cndmask_b32 v94, 0, lit(0x3f3090a1), s[32:33]
-                            v94 = k32 ? 0x3f3090a1u : 0u;
-                        }
-                        // 07a88 v_cmp_gt_f32 s[22:23], v87, v79
-                        k22 = exec && (asfloat(v87) > asfloat(v79));
-                        if (exec) {
-                            v67 = asuint((asfloat(v78) + asfloat(v94)));   // 07a90
-                            v78 = asuint(mad(asfloat(0x3f3452f1u), (-asfloat(v72)), asfloat(v44)));   // 07a94
-                            v64 = asuint(mad(asfloat(v76), asfloat(v94), asfloat(v64)));   // 07aa0
-                            v72 = asuint(mad(asfloat(0x3f88152fu), (-asfloat(v72)), asfloat(v44)));   // 07aa4
-                            // 07ab0 v_cndmask_b32 v95, 0, lit(0x3f19f1b0), s[22:23]
-                            v95 = k22 ? 0x3f19f1b0u : 0u;
-                        }
-                        // 07ac0 v_cmp_gt_f32 s[24:25], v93, v82
-                        k24 = exec && (asfloat(v93) > asfloat(v82));
-                        if (exec) {
-                            v67 = asuint((asfloat(v67) + asfloat(v95)));   // 07ac8
-                            v64 = asuint(mad(asfloat(v79), asfloat(v95), asfloat(v64)));   // 07acc
-                            // 07ad0 v_cndmask_b32 v81, 0, lit(0x3f018247), s[24:25]
-                            v81 = k24 ? 0x3f018247u : 0u;
-                        }
-                        // 07ae0 v_cmp_gt_f32 s[26:27], v83, v85
-                        k26 = exec && (asfloat(v83) > asfloat(v85));
-                        if (exec) {
-                            v67 = asuint((asfloat(v67) + asfloat(v81)));   // 07ae8
-                            v64 = asuint(mad(asfloat(v82), asfloat(v81), asfloat(v64)));   // 07aec
-                            v82 = asuint((asfloat(0x3a800000u) * asfloat(v7)));   // 07af0
-                            // 07af8 v_cndmask_b32 v86, 0, lit(0x3ecec542), s[26:27]
-                            v86 = k26 ? 0x3ecec542u : 0u;
-                            // 07b04 v_cndmask_b32 v82, v82, lit(0x3a800000), s[8:9]
-                            v82 = k8 ? 0x3a800000u : v82;
-                        }
-                        // 07b14 v_cmp_gt_f32 s[28:29], v78, v88
-                        k28 = exec && (asfloat(v78) > asfloat(v88));
-                        if (exec) {
-                            v67 = asuint((asfloat(v67) + asfloat(v86)));   // 07b1c
-                            v64 = asuint(mad(asfloat(v85), asfloat(v86), asfloat(v64)));   // 07b20
-                            v85 = asuint((1.0f / asfloat(v48)));   // 07b24
-                            // 07b28 v_cndmask_b32 v90, 0, lit(0x3e975a1e), s[28:29]
-                            v90 = k28 ? 0x3e975a1eu : 0u;
-                        }
-                        // 07b38 v_cmp_gt_f32 s[30:31], v70, v91
-                        k30 = exec && (asfloat(v70) > asfloat(v91));
-                        if (exec) {
-                            v67 = asuint((asfloat(v67) + asfloat(v90)));   // 07b40
-                            // 07b44 v_cndmask_b32 v76, 0, lit(0x3e39de64), s[30:31]
-                            v76 = k30 ? 0x3e39de64u : 0u;
-                            v64 = asuint(mad(asfloat(v88), asfloat(v90), asfloat(v64)));   // 07b50
-                        }
-                        // 07b58 v_cmp_gt_f32 s[34:35], v73, v92
-                        k34 = exec && (asfloat(v73) > asfloat(v92));
-                        if (exec) {
-                            v67 = asuint((asfloat(v67) + asfloat(v76)));   // 07b60
-                            v64 = asuint(mad(asfloat(v91), asfloat(v76), asfloat(v64)));   // 07b64
-                            // 07b68 v_cndmask_b32 v79, 0, lit(0x3d7d5090), s[34:35]
-                            v79 = k34 ? 0x3d7d5090u : 0u;
-                        }
-                        // 07b78 v_cmp_gt_f32 s[36:37], v72, v89
-                        k36 = exec && (asfloat(v72) > asfloat(v89));
-                        if (exec) {
-                            v67 = asuint((asfloat(v67) + asfloat(v79)));   // 07b80
-                            v64 = asuint(mad(asfloat(v92), asfloat(v79), asfloat(v64)));   // 07b84
-                            // 07b88 v_cndmask_b32 v81, 0, lit(0xbd8152f0), s[36:37]
-                            v81 = k36 ? 0xbd8152f0u : 0u;
-                            v67 = asuint((asfloat(v67) + asfloat(v81)));   // 07b94
-                        }
-                        // 07b9c v_cmp_gt_f32 s[20:21], v74, v56
-                        k20 = exec && (asfloat(v74) > asfloat(v56));
-                        // 07ba8 v_cmp_gt_f32 s[18:19], v75, v57
-                        k18 = exec && (asfloat(v75) > asfloat(v57));
-                        if (exec) {
-                            v64 = asuint(mad(asfloat(v89), asfloat(v81), asfloat(v64)));   // 07bb0
-                        }
-                        // 07bb8 v_cmp_gt_f32 s[16:17], v77, v58
-                        k16 = exec && (asfloat(v77) > asfloat(v58));
-                        if (exec) {
-                            v76 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v67)));   // 07bc0
-                            // 07bc8 v_cndmask_b32 v75, 0, lit(0x3f74afb1), s[20:21]
-                            v75 = k20 ? 0x3f74afb1u : 0u;
-                        }
-                        // 07bd8 v_cmp_gt_f32 s[46:47], v93, v62
-                        k46 = exec && (asfloat(v93) > asfloat(v62));
-                        // 07be0 v_cmp_gt_f32 s[14:15], v80, v59
-                        k14 = exec && (asfloat(v80) > asfloat(v59));
-                        // 07be8 v_cmp_gt_f32 s[12:13], v84, v60
-                        k12 = exec && (asfloat(v84) > asfloat(v60));
-                        if (exec) {
-                            v74 = asuint((1.0f / asfloat(v76)));   // 07bf0
-                            v77 = asuint(lmul(asfloat(v75), asfloat(v56)));   // 07bf4
-                            // 07bf8 v_cndmask_b32 v76, 0, lit(0x3f67a822), s[18:19]
-                            v76 = k18 ? 0x3f67a822u : 0u;
-                            // 07c04 v_cndmask_b32 v56, 0, lit(0x3f57ace6), s[16:17]
-                            v56 = k16 ? 0x3f57ace6u : 0u;
-                        }
-                        vcc = exec && (asfloat(v87) > asfloat(v61));   // 07c10
-                        if (exec) {
-                            v77 = asuint(mad(asfloat(v76), asfloat(v57), asfloat(v77)));   // 07c14
-                            // 07c18 v_cndmask_b32 v57, 0, lit(0x3f018247), s[46:47]
-                            v57 = k46 ? 0x3f018247u : 0u;
-                        }
-                        // 07c24 v_cmp_neq_f32 s[46:47], 0, v67
+                        v54 = asuint((asfloat(v51) * asfloat(v48)));   // 0754c
+                        v55 = asuint((asfloat(v52) * asfloat(v48)));   // 07550
+                        v50 = asuint((asfloat(s54) * asfloat(v54)));   // 07564
+                        v53 = asuint((asfloat(v97) * asfloat(v55)));   // 07568
+                        v55 = asuint((asfloat(s54) * asfloat(v55)));   // 0756c
+                        v54 = asuint((asfloat(v97) * asfloat(v54)));   // 07570
+                        v72 = asuint((asfloat(v45) + asfloat(v45)));   // 0795c
+                        v74 = asuint(mad(asfloat(v47), asfloat(0x3f000000u), asfloat(0x3f000000u)));   // 07960
+                        v72 = asuint((asfloat(v74) * asfloat(v72)));   // 07968
+                        v72 = asuint((asfloat(v48) * asfloat(v72)));   // 0796c
+                        Blockers b = search_blockers(float2(asfloat(v43), asfloat(v42)), asfloat(v44), asfloat(v72),
+                            float2(asfloat(v50), asfloat(v53)), float2(asfloat(v55), asfloat(v54)));
+                        v67 = asuint(b.weight.x);
+                        v64 = asuint(b.weightedDepth.x);
+                        v77 = asuint(b.weightedDepth.y);
+                        k44 = b.opaque0.x; k42 = b.opaque0.y; k40 = b.opaque0.z; k38 = b.opaque0.w;
+                        k32 = b.opaque1.x; k22 = b.opaque1.y; k24 = b.opaque1.z; k26 = b.opaque1.w;
+                        k28 = b.opaque2.x; k30 = b.opaque2.y; k34 = b.opaque2.z; k36 = b.opaque2.w;
+                        k20 = b.alpha0.x; k18 = b.alpha0.y; k16 = b.alpha0.z; k14 = b.alpha0.w;
+                        k12 = b.alpha1.x; vcc = b.alpha1.y;
+                        v82 = asuint((asfloat(0x3a800000u) * asfloat(v7)));   // 07af0
+                        v82 = k8 ? 0x3a800000u : v82;
+                        v85 = asuint((1.0f / asfloat(v48)));   // 07b24
+                        v76 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v67)));   // 07bc0
+                        v74 = asuint((1.0f / asfloat(v76)));   // 07bf0
                         k46 = exec && !(asfloat(0u) == asfloat(v67));
-                        if (exec) {
-                            v64 = asuint(mad((-asfloat(v64)), asfloat(v74), asfloat(v44)));   // 07c2c
-                            v74 = asuint((asfloat(v76) + asfloat(v75)));   // 07c34
-                            // 07c38 v_cndmask_b32 v75, 0, lit(0x3f453656), s[14:15]
-                            v75 = k14 ? 0x3f453656u : 0u;
-                            v77 = asuint(mad(asfloat(v56), asfloat(v58), asfloat(v77)));   // 07c44
-                            v64 = asuint((asfloat(v49) * asfloat(v64)));   // 07c48
-                            v74 = asuint((asfloat(v74) + asfloat(v56)));   // 07c4c
-                            v77 = asuint(mad(asfloat(v75), asfloat(v59), asfloat(v77)));   // 07c50
-                            // 07c54 v_cndmask_b32 v56, 0, v64, s[46:47]
-                            v56 = k46 ? v64 : 0u;
-                            // 07c5c v_cndmask_b32 v64, 0, lit(0x3f3090a1), s[12:13]
-                            v64 = k12 ? 0x3f3090a1u : 0u;
-                            v67 = asuint((asfloat(v74) + asfloat(v75)));   // 07c68
-                        }
-                        // 07c70 v_cmp_gt_f32 s[46:47], v83, v63
-                        k46 = exec && (asfloat(v83) > asfloat(v63));
-                        if (exec) {
-                            v74 = vcc ? 0x3f19f1b0u : 0u;   // 07c78
-                            v56 = asuint(saturate((asfloat(v56) * asfloat(v85))));   // 07c84
-                            v77 = asuint(mad(asfloat(v64), asfloat(v60), asfloat(v77)));   // 07c8c
-                            v67 = asuint((asfloat(v67) + asfloat(v64)));   // 07c90
-                            // 07c94 v_cndmask_b32 v58, 0, lit(0x3ecec542), s[46:47]
-                            v58 = k46 ? 0x3ecec542u : 0u;
-                        }
-                        // 07ca4 v_cmp_gt_f32 s[46:47], v78, v65
-                        k46 = exec && (asfloat(v78) > asfloat(v65));
-                        if (exec) {
-                            v56 = asuint(fmax_(asfloat(0x3d000000u), asfloat(v56)));   // 07cac
-                            v77 = asuint(mad(asfloat(v74), asfloat(v61), asfloat(v77)));   // 07cb4
-                            v64 = asuint((asfloat(v67) + asfloat(v74)));   // 07cb8
-                            // 07cbc v_cndmask_b32 v59, 0, lit(0x3e975a1e), s[46:47]
-                            v59 = k46 ? 0x3e975a1eu : 0u;
-                            v67 = asuint((asfloat(v56) * asfloat(v56)));   // 07cc8
-                        }
-                        // 07cd0 v_cmp_gt_f32 s[46:47], v70, v66
-                        k46 = exec && (asfloat(v70) > asfloat(v66));
-                        if (exec) {
-                            v77 = asuint(mad(asfloat(v57), asfloat(v62), asfloat(v77)));   // 07cd8
-                            v64 = asuint((asfloat(v64) + asfloat(v57)));   // 07cdc
-                            v70 = asuint(fmin_(asfloat(0x3affffffu), asfloat(v67)));   // 07ce0
-                            v62 = asuint(fmin_(asfloat(0x3c1425eeu), asfloat(v67)));   // 07ce8
-                            v77 = asuint(mad(asfloat(v58), asfloat(v63), asfloat(v77)));   // 07cf0
-                            v64 = asuint((asfloat(v64) + asfloat(v58)));   // 07cf4
-                            v58 = asuint(fmin_(asfloat(0x3ccb425eu), asfloat(v67)));   // 07cf8
-                            v70 = asuint(saturate((asfloat(0xba800000u) + asfloat(v70))));   // 07d00
-                            v62 = asuint(saturate((asfloat(0xbaffffffu) + asfloat(v62))));   // 07d0c
-                            // 07d18 v_cndmask_b32 v60, 0, lit(0x3e39de64), s[46:47]
-                            v60 = k46 ? 0x3e39de64u : 0u;
-                            v77 = asuint(mad(asfloat(v59), asfloat(v65), asfloat(v77)));   // 07d24
-                            v58 = asuint(saturate((asfloat(0xbc1425eeu) + asfloat(v58))));   // 07d28
-                            // 07d34 v_cndmask_b32 v63, v70, 0, s[44:45]
-                            v63 = k44 ? 0u : v70;
-                            v70 = asuint(fmin_(asfloat(0x3d580000u), asfloat(v67)));   // 07d3c
-                            // 07d44 v_cndmask_b32 v62, v62, 0, s[42:43]
-                            v62 = k42 ? 0u : v62;
-                            v64 = asuint((asfloat(v64) + asfloat(v59)));   // 07d4c
-                            v59 = asuint(fmin_(asfloat(0x3dc52f69u), asfloat(v67)));   // 07d50
-                            v63 = asuint((asfloat(v82) + asfloat(v63)));   // 07d58
-                            v65 = asuint(saturate((asfloat(0xbccb425eu) + asfloat(v70))));   // 07d5c
-                            // 07d68 v_cndmask_b32 v58, v58, 0, s[40:41]
-                            v58 = k40 ? 0u : v58;
-                        }
-                        // 07d74 v_cmp_gt_f32 s[46:47], v73, v68
-                        k46 = exec && (asfloat(v73) > asfloat(v68));
-                        if (exec) {
-                            v59 = asuint(saturate((asfloat(0xbd580000u) + asfloat(v59))));   // 07d7c
-                            v62 = asuint((asfloat(v63) + asfloat(v62)));   // 07d88
-                            v63 = asuint((asfloat(v64) + asfloat(v60)));   // 07d8c
-                            v64 = asuint(fmin_(asfloat(0x3e22bda2u), asfloat(v67)));   // 07d90
-                            // 07d98 v_cndmask_b32 v65, v65, 0, s[38:39]
-                            v65 = k38 ? 0u : v65;
-                            v77 = asuint(mad(asfloat(v60), asfloat(v66), asfloat(v77)));   // 07da0
-                            v58 = asuint((asfloat(v62) + asfloat(v58)));   // 07da4
-                            v60 = asuint(fmin_(asfloat(0x3e79ffffu), asfloat(v67)));   // 07da8
-                            v62 = asuint(saturate((asfloat(0xbdc52f69u) + asfloat(v64))));   // 07db0
-                            // 07dbc v_cndmask_b32 v59, v59, 0, s[32:33]
-                            v59 = k32 ? 0u : v59;
-                            // 07dc4 v_cndmask_b32 v61, 0, lit(0x3d7d5090), s[46:47]
-                            v61 = k46 ? 0x3d7d5090u : 0u;
-                            v58 = asuint((asfloat(v58) + asfloat(v65)));   // 07dd0
-                            v60 = asuint(saturate((asfloat(0xbe22bda2u) + asfloat(v60))));   // 07dd4
-                        }
-                        // 07de4 v_cmp_gt_f32 s[46:47], v72, v69
-                        k46 = exec && (asfloat(v72) > asfloat(v69));
-                        if (exec) {
-                            v64 = asuint(fmin_(asfloat(0x3eb5f683u), asfloat(v67)));   // 07dec
-                            // 07df4 v_cndmask_b32 v62, v62, 0, s[22:23]
-                            v62 = k22 ? 0u : v62;
-                            v58 = asuint((asfloat(v58) + asfloat(v59)));   // 07dfc
-                            v59 = asuint(fmin_(asfloat(0x3efe097cu), asfloat(v67)));   // 07e00
-                            // 07e08 v_cndmask_b32 v57, 0, lit(0xbd8152f0), s[46:47]
-                            v57 = k46 ? 0xbd8152f0u : 0u;
-                            v77 = asuint(mad(asfloat(v61), asfloat(v68), asfloat(v77)));   // 07e14
-                            v63 = asuint((asfloat(v63) + asfloat(v61)));   // 07e18
-                            v61 = asuint(saturate((asfloat(0xbe79ffffu) + asfloat(v64))));   // 07e1c
-                            v58 = asuint((asfloat(v58) + asfloat(v62)));   // 07e28
-                            // 07e2c v_cndmask_b32 v60, v60, 0, s[24:25]
-                            v60 = k24 ? 0u : v60;
-                            v59 = asuint(saturate((asfloat(0xbeb5f683u) + asfloat(v59))));   // 07e34
-                            v62 = asuint((asfloat(v63) + asfloat(v57)));   // 07e40
-                            v63 = asuint(fmin_(asfloat(0x3f2b8001u), asfloat(v67)));   // 07e44
-                            // 07e4c v_cndmask_b32 v61, v61, 0, s[26:27]
-                            v61 = k26 ? 0u : v61;
-                            v58 = asuint((asfloat(v58) + asfloat(v60)));   // 07e54
-                            v64 = asuint(fmin_(asfloat(0x3f615096u), asfloat(v67)));   // 07e58
-                            v60 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v62)));   // 07e60
-                            v63 = asuint(saturate((asfloat(0xbefe097cu) + asfloat(v63))));   // 07e68
-                            // 07e74 v_cndmask_b32 v59, v59, 0, s[28:29]
-                            v59 = k28 ? 0u : v59;
-                            v58 = asuint((asfloat(v58) + asfloat(v61)));   // 07e7c
-                            v61 = asuint(fmin_(asfloat(0x3f90ad07u), asfloat(v67)));   // 07e80
-                            v60 = asuint((1.0f / asfloat(v60)));   // 07e88
-                            v64 = asuint(saturate((asfloat(0xbf2b8001u) + asfloat(v64))));   // 07e8c
-                            // 07e98 v_cndmask_b32 v63, v63, 0, s[30:31]
-                            v63 = k30 ? 0u : v63;
-                            v58 = asuint((asfloat(v58) + asfloat(v59)));   // 07ea0
-                            v77 = asuint(mad(asfloat(v57), asfloat(v69), asfloat(v77)));   // 07ea4
-                            v57 = asuint(saturate((asfloat(0xbf615096u) + asfloat(v61))));   // 07ea8
-                            // 07eb4 v_cndmask_b32 v59, v64, 0, s[34:35]
-                            v59 = k34 ? 0u : v64;
-                            v61 = asuint((1.0f / asfloat(v67)));   // 07ebc
-                            v58 = asuint((asfloat(v58) + asfloat(v63)));   // 07ec0
-                        }
-                        // 07ec4 v_cmp_lg_f32 s[22:23], 0, v62
+                        v64 = asuint(mad((-asfloat(v64)), asfloat(v74), asfloat(v44)));   // 07c2c
+                        v64 = asuint((asfloat(v49) * asfloat(v64)));   // 07c48
+                        v56 = k46 ? v64 : 0u;
+                        v56 = asuint(saturate((asfloat(v56) * asfloat(v85))));   // 07c84
+                        v56 = asuint(fmax_(asfloat(0x3d000000u), asfloat(v56)));   // 07cac
+                        v67 = asuint((asfloat(v56) * asfloat(v56)));   // 07cc8
+                        v70 = asuint(fmin_(asfloat(0x3affffffu), asfloat(v67)));   // 07ce0
+                        v62 = asuint(fmin_(asfloat(0x3c1425eeu), asfloat(v67)));   // 07ce8
+                        v58 = asuint(fmin_(asfloat(0x3ccb425eu), asfloat(v67)));   // 07cf8
+                        v70 = asuint(saturate((asfloat(0xba800000u) + asfloat(v70))));   // 07d00
+                        v62 = asuint(saturate((asfloat(0xbaffffffu) + asfloat(v62))));   // 07d0c
+                        v58 = asuint(saturate((asfloat(0xbc1425eeu) + asfloat(v58))));   // 07d28
+                        v63 = k44 ? 0u : v70;
+                        v70 = asuint(fmin_(asfloat(0x3d580000u), asfloat(v67)));   // 07d3c
+                        v62 = k42 ? 0u : v62;
+                        v59 = asuint(fmin_(asfloat(0x3dc52f69u), asfloat(v67)));   // 07d50
+                        v63 = asuint((asfloat(v82) + asfloat(v63)));   // 07d58
+                        v65 = asuint(saturate((asfloat(0xbccb425eu) + asfloat(v70))));   // 07d5c
+                        v58 = k40 ? 0u : v58;
+                        v59 = asuint(saturate((asfloat(0xbd580000u) + asfloat(v59))));   // 07d7c
+                        v62 = asuint((asfloat(v63) + asfloat(v62)));   // 07d88
+                        v64 = asuint(fmin_(asfloat(0x3e22bda2u), asfloat(v67)));   // 07d90
+                        v65 = k38 ? 0u : v65;
+                        v58 = asuint((asfloat(v62) + asfloat(v58)));   // 07da4
+                        v60 = asuint(fmin_(asfloat(0x3e79ffffu), asfloat(v67)));   // 07da8
+                        v62 = asuint(saturate((asfloat(0xbdc52f69u) + asfloat(v64))));   // 07db0
+                        v59 = k32 ? 0u : v59;
+                        v58 = asuint((asfloat(v58) + asfloat(v65)));   // 07dd0
+                        v60 = asuint(saturate((asfloat(0xbe22bda2u) + asfloat(v60))));   // 07dd4
+                        v64 = asuint(fmin_(asfloat(0x3eb5f683u), asfloat(v67)));   // 07dec
+                        v62 = k22 ? 0u : v62;
+                        v58 = asuint((asfloat(v58) + asfloat(v59)));   // 07dfc
+                        v59 = asuint(fmin_(asfloat(0x3efe097cu), asfloat(v67)));   // 07e00
+                        v61 = asuint(saturate((asfloat(0xbe79ffffu) + asfloat(v64))));   // 07e1c
+                        v58 = asuint((asfloat(v58) + asfloat(v62)));   // 07e28
+                        v60 = k24 ? 0u : v60;
+                        v59 = asuint(saturate((asfloat(0xbeb5f683u) + asfloat(v59))));   // 07e34
+                        v62 = asuint(b.weight.y);
+                        v63 = asuint(fmin_(asfloat(0x3f2b8001u), asfloat(v67)));   // 07e44
+                        v61 = k26 ? 0u : v61;
+                        v58 = asuint((asfloat(v58) + asfloat(v60)));   // 07e54
+                        v64 = asuint(fmin_(asfloat(0x3f615096u), asfloat(v67)));   // 07e58
+                        v60 = asuint(fmax_(asfloat(0x3727c5acu), asfloat(v62)));   // 07e60
+                        v63 = asuint(saturate((asfloat(0xbefe097cu) + asfloat(v63))));   // 07e68
+                        v59 = k28 ? 0u : v59;
+                        v58 = asuint((asfloat(v58) + asfloat(v61)));   // 07e7c
+                        v61 = asuint(fmin_(asfloat(0x3f90ad07u), asfloat(v67)));   // 07e80
+                        v60 = asuint((1.0f / asfloat(v60)));   // 07e88
+                        v64 = asuint(saturate((asfloat(0xbf2b8001u) + asfloat(v64))));   // 07e8c
+                        v63 = k30 ? 0u : v63;
+                        v58 = asuint((asfloat(v58) + asfloat(v59)));   // 07ea0
+                        v57 = asuint(saturate((asfloat(0xbf615096u) + asfloat(v61))));   // 07ea8
+                        v59 = k34 ? 0u : v64;
+                        v61 = asuint((1.0f / asfloat(v67)));   // 07ebc
+                        v58 = asuint((asfloat(v58) + asfloat(v63)));   // 07ec0
                         k22 = exec && ((asfloat(0u) < asfloat(v62)) || (asfloat(0u) > asfloat(v62)));
-                        if (exec) {
-                            v60 = asuint(mad(asfloat(v77), (-asfloat(v60)), asfloat(v44)));   // 07ecc
-                            // 07ed4 v_cndmask_b32 v57, v57, 0, s[36:37]
-                            v57 = k36 ? 0u : v57;
-                            v59 = asuint((asfloat(v58) + asfloat(v59)));   // 07edc
-                            v58 = 0x3f800000u;   // 07ee0
-                            v63 = asuint(lmul(asfloat(v60), asfloat(v49)));   // 07ee4
-                            v57 = asuint((asfloat(v59) + asfloat(v57)));   // 07ee8
-                            v60 = v58;   // 07eec
-                            // 07ef0 v_cndmask_b32 v59, 0, v63, s[22:23]
-                            v59 = k22 ? v63 : 0u;
-                        }
+                        v60 = asuint(mad(asfloat(v77), (-asfloat(v60)), asfloat(v44)));   // 07ecc
+                        v57 = k36 ? 0u : v57;
+                        v59 = asuint((asfloat(v58) + asfloat(v59)));   // 07edc
+                        v58 = 0x3f800000u;   // 07ee0
+                        v63 = asuint(lmul(asfloat(v60), asfloat(v49)));   // 07ee4
+                        v57 = asuint((asfloat(v59) + asfloat(v57)));   // 07ee8
+                        v60 = v58;   // 07eec
+                        v59 = k22 ? v63 : 0u;
                         // 07ef8 s_mov_b64 s[22:23], exec
                         k22 = exec;
                         if (exec) {
@@ -10026,10 +8775,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             if (q211) {
                 // 08bd4 s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                 q212 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                s8 = rs128.Load(q212 + 0u);
-                s9 = rs128.Load(q212 + 4u);
-                s10 = rs128.Load(q212 + 8u);
-                s11 = rs128.Load(q212 + 12u);
+                rootWords = rs128.Load4(q212);
+                s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
                 if (exec) {
                     v41 = asuint((asfloat(s9) * asfloat(v25)));   // 08be0
                     v41 = asuint(mad(asfloat(s8), asfloat(v23), asfloat(v41)));   // 08be4
@@ -10086,8 +8833,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     if (q216) {
                         // 08c88 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                         q217 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                        s2 = rs130.Load(q217 + 0u);
-                        s3 = rs130.Load(q217 + 4u);
+                        rootWords.xy = rs130.Load2(q217);
+                        s2 = rootWords.x; s3 = rootWords.y;
                         if (exec) {
                             v42 = (s3 + v5);   // 08c94
                             v43 = (s2 + v34);   // 08c98
@@ -10332,10 +9079,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s20 = cb128[18].z;
                     // 090c0 s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                     q220 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    s12 = rs128.Load(q220 + 0u);
-                    s13 = rs128.Load(q220 + 4u);
-                    s14 = rs128.Load(q220 + 8u);
-                    s15 = rs128.Load(q220 + 12u);
+                    rootWords = rs128.Load4(q220);
+                    s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
                     // 090cc v_cmp_eq_u32 s[8:9], 1, v34
                     k8 = exec && (1u == v34);
                     if (exec) {
@@ -10714,11 +9459,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s22 = cb128[34].z;
                     s23 = cb128[34].w;
                     // 09508 s_buffer_load_dwordx2 s[34:35], s[0:3], 0x000168
-                    s34 = heap_cbv(8u, 360u);
-                    s35 = heap_cbv(8u, 364u);
+                    heap_pair(view8, 360u, s34, s35);
                     // 09510 s_buffer_load_dwordx2 s[32:33], s[0:3], 0x000178
-                    s32 = heap_cbv(8u, 376u);
-                    s33 = heap_cbv(8u, 380u);
+                    heap_pair(view8, 376u, s32, s33);
                     if (exec) {
                         v35 = asuint((asfloat(s9) * asfloat(v40)));   // 0951c
                         v42 = asuint((asfloat(s11) * asfloat(v40)));   // 09520
@@ -10730,20 +9473,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v43 = asuint(mad(asfloat(s12), asfloat(v30), asfloat(v43)));   // 09538
                     }
                     // 0953c s_buffer_load_dwordx2 s[8:9], s[0:3], 0x000188
-                    s8 = heap_cbv(8u, 392u);
-                    s9 = heap_cbv(8u, 396u);
+                    heap_pair(view8, 392u, s8, s9);
                     // 09544 s_buffer_load_dwordx2 s[12:13], s[24:27], 0x000044
                     q246 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                    s12 = rs129.Load(q246 + 0u);
-                    s13 = rs129.Load(q246 + 4u);
+                    rootWords.xy = rs129.Load2(q246);
+                    s12 = rootWords.x; s13 = rootWords.y;
                     if (exec) {
                         v35 = asuint(mad(asfloat(s17), asfloat(v32), asfloat(v35)));   // 0954c
                         v42 = asuint(mad(asfloat(s19), asfloat(v32), asfloat(v42)));   // 09550
                         v43 = asuint(mad(asfloat(s16), asfloat(v32), asfloat(v43)));   // 09554
                     }
                     // 09558 s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000198
-                    s0 = heap_cbv(8u, 408u);
-                    s1 = heap_cbv(8u, 412u);
+                    heap_pair(view8, 408u, s0, s1);
                     if (exec) {
                         v50 = asuint(mad(asfloat(s33), asfloat(v29), asfloat(v50)));   // 09560
                         v35 = asuint((asfloat(s21) + asfloat(v35)));   // 09564
@@ -10855,22 +9596,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v46)));   // 096f4
                             }
                             // 096fc s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09704 s_mov_b64 s[2:3], exec
                             k2 = exec;
                             if (exec) {
@@ -10954,22 +9680,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v48 = asuint((asfloat(0x3f800000u) - asfloat(v39)));   // 09800
                             }
                             // 09808 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09814 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11054,22 +9765,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v48 = asuint((asfloat(0x3f800000u) - asfloat(v41)));   // 09910
                             }
                             // 09918 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09924 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11154,22 +9850,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v48 = asuint((asfloat(0x3f800000u) - asfloat(v35)));   // 09a20
                             }
                             // 09a28 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09a34 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11268,22 +9949,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 09b4c
                             }
                             // 09b54 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09b60 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11375,22 +10041,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v31)));   // 09c6c
                             }
                             // 09c74 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09c80 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11484,22 +10135,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v43)));   // 09d8c
                             }
                             // 09d94 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09da0 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11593,22 +10229,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v35)));   // 09eac
                             }
                             // 09eb4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09ec0 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11700,22 +10321,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v31)));   // 09fcc
                             }
                             // 09fd4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 09fe0 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11807,22 +10413,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 0a0ec
                             }
                             // 0a0f4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 0a100 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -11916,22 +10507,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v47 = asuint((asfloat(0x3f800000u) - asfloat(v42)));   // 0a20c
                             }
                             // 0a214 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 0a220 s_mov_b64 s[8:9], exec
                             k8 = exec;
                             if (exec) {
@@ -12024,22 +10600,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             // 0a320 s_mov_b64 s[2:3], exec
                             k2 = exec;
                             // 0a328 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             if (exec) {
                                 v10 = asuint((asfloat(s23) + asfloat(v10)));   // 0a334
                                 v30 = asuint((asfloat(s23) + asfloat(v30)));   // 0a338
@@ -12095,22 +10656,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v48 = asuint((asfloat(0x3f800000u) - asfloat(v46)));   // 0a3b8
                             }
                             // 0a3c0 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 0a3c8 s_mov_b64 s[0:1], exec
                             k0 = exec;
                             if (exec) {
@@ -12190,22 +10736,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v49 = asuint((asfloat(0x3f800000u) - asfloat(v40)));   // 0a4b0
                             }
                             // 0a4b8 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 0a4c0 s_mov_b64 s[0:1], exec
                             k0 = exec;
                             if (exec) {
@@ -12284,22 +10815,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v49 = asuint((asfloat(0x3f800000u) - asfloat(v31)));   // 0a5ac
                             }
                             // 0a5b4 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 0a5bc s_mov_b64 s[0:1], exec
                             k0 = exec;
                             if (exec) {
@@ -12380,22 +10896,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v49 = asuint((asfloat(0x3f800000u) - asfloat(v44)));   // 0a6a8
                             }
                             // 0a6b0 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                            s8 = cb128[0].x;
-                            s9 = cb128[0].y;
-                            s10 = cb128[0].z;
-                            s11 = cb128[0].w;
-                            s12 = cb128[1].x;
-                            s13 = cb128[1].y;
-                            s14 = cb128[1].z;
-                            s15 = cb128[1].w;
-                            s16 = cb128[2].x;
-                            s17 = cb128[2].y;
-                            s18 = cb128[2].z;
-                            s19 = cb128[2].w;
-                            s20 = cb128[3].x;
-                            s21 = cb128[3].y;
-                            s22 = cb128[3].z;
-                            s23 = cb128[3].w;
+                            s23 = marchOffset;
                             // 0a6b8 s_mov_b64 s[0:1], exec
                             k0 = exec;
                             if (exec) {
@@ -12516,22 +11017,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v47 = asuint((asfloat(0x3f800000u) - asfloat(v35)));   // 0a808
                                     }
                                     // 0a810 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0a818 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -12612,22 +11098,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v47 = asuint((asfloat(0x3f800000u) - asfloat(v43)));   // 0a928
                                     }
                                     // 0a930 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0a938 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -12707,22 +11178,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v47 = asuint((asfloat(0x3f800000u) - asfloat(v32)));   // 0aa48
                                     }
                                     // 0aa50 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0aa58 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -12804,22 +11260,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v47 = asuint((asfloat(0x3f800000u) - asfloat(v41)));   // 0ab68
                                     }
                                     // 0ab70 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0ab78 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -12980,7 +11421,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             v23 = 1u;   // 0ae04
         }
         // 0ae0c s_buffer_load_dword s0, s[0:3], 0x00018c
-        s0 = heap_cbv(7u, 396u);
+        s0 = heap_cbv(view7, 396u);
         scc = s0 == 0u;   // 0ae18
         q274 = !scc;   // 0ae1c
         if (q274) {
@@ -13072,14 +11513,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             v27 = r4u.y;
         }
         // 0af54 s_buffer_load_dwordx8 s[16:23], s[0:3], null
-        s16 = heap_cbv(7u, 0u);
-        s17 = heap_cbv(7u, 4u);
-        s18 = heap_cbv(7u, 8u);
-        s19 = heap_cbv(7u, 12u);
-        s20 = heap_cbv(7u, 16u);
-        s21 = heap_cbv(7u, 20u);
-        s22 = heap_cbv(7u, 24u);
-        s23 = heap_cbv(7u, 28u);
+        heap_row(view7, 0u, s16, s17, s18, s19);
+        heap_row(view7, 16u, s20, s21, s22, s23);
         // 0af5c s_buffer_load_dwordx8 s[8:15], s[8:11], null
         s8 = cb128[0].x;
         s9 = cb128[0].y;
@@ -13496,14 +11931,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         }
         // 0b3ac s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000008
         q303 = 8u + (((ud[2].x >> 2u) & 3u) << 2u);
-        s8 = rs129.Load(q303 + 0u);
-        s9 = rs129.Load(q303 + 4u);
-        s10 = rs129.Load(q303 + 8u);
-        s11 = rs129.Load(q303 + 12u);
-        s12 = rs129.Load(q303 + 16u);
-        s13 = rs129.Load(q303 + 20u);
-        s14 = rs129.Load(q303 + 24u);
-        s15 = rs129.Load(q303 + 28u);
+        rootWords = rs129.Load4(q303);
+        s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
+        rootWords = rs129.Load4(q303 + 16u);
+        s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
         if (exec) {
             v46 = asuint(mad(asfloat(s11), asfloat(v17), asfloat(s12)));   // 0b3b8
             v47 = asuint(mad(asfloat(s14), asfloat(v17), asfloat(s15)));   // 0b3c0
@@ -14219,10 +12650,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 k66 = exec;
                 // 0bce0 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000110
                 q330 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                s0 = rs128.Load(q330 + 0u);
-                s1 = rs128.Load(q330 + 4u);
-                s2 = rs128.Load(q330 + 8u);
-                s3 = rs128.Load(q330 + 12u);
+                rootWords = rs128.Load4(q330);
+                s0 = rootWords.x; s1 = rootWords.y; s2 = rootWords.z; s3 = rootWords.w;
                 if (exec) {
                     v32 = asuint(lmul(asfloat(s1), asfloat(v25)));   // 0bcec
                     v32 = asuint(mad(asfloat(v26), (-asfloat(s0)), (-asfloat(v32))));   // 0bcf0
@@ -14264,7 +12693,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s20 = cb128[3].x;
                     s21 = cb128[3].y;
                     s22 = cb128[3].z;
-                    s23 = cb128[3].w;
+                    s23 = marchOffset;
                     // 0bd70 v_cmp_eq_u32 s[0:1], 1, v32
                     k0 = exec && (1u == v32);
                     // 0bd78 s_and_b64 vcc, vcc, s[0:1]
@@ -14298,22 +12727,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                         // 0bde0 s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                         q334 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                        s16 = rs131.Load(q334 + 0u);
-                        s17 = rs131.Load(q334 + 4u);
+                        rootWords.xy = rs131.Load2(q334);
+                        s16 = rootWords.x; s17 = rootWords.y;
                         // 0bde8 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                        s8 = heap_cbv(7u, 528u);
-                        s9 = heap_cbv(7u, 532u);
-                        s10 = heap_cbv(7u, 536u);
-                        s11 = heap_cbv(7u, 540u);
-                        s12 = heap_cbv(7u, 544u);
-                        s13 = heap_cbv(7u, 548u);
-                        s14 = heap_cbv(7u, 552u);
-                        s15 = heap_cbv(7u, 556u);
+                        heap_row(view7, 528u, s8, s9, s10, s11);
+                        heap_row(view7, 544u, s12, s13, s14, s15);
                         // 0bdf0 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                        s0 = heap_cbv(7u, 560u);
-                        s1 = heap_cbv(7u, 564u);
-                        s2 = heap_cbv(7u, 568u);
-                        s3 = heap_cbv(7u, 572u);
+                        heap_row(view7, 560u, s0, s1, s2, s3);
                         if (exec) {
                             v22 = asuint(lmul(asfloat(s8), asfloat(v50)));   // 0bdfc
                             v40 = asuint(lmul(asfloat(s12), asfloat(v50)));   // 0be00
@@ -14407,10 +12827,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v41 = asuint(((float)(s8 & 0xffu)));   // 0bf40
                     }
                     // 0bf44 s_buffer_load_dwordx2 s[70:71], s[0:3], 0x000088
-                    s70 = heap_cbv(7u, 136u);
-                    s71 = heap_cbv(7u, 140u);
+                    heap_pair(view7, 136u, s70, s71);
                     // 0bf4c s_buffer_load_dword s0, s[0:3], 0x0001c4
-                    s0 = heap_cbv(7u, 452u);
+                    s0 = heap_cbv(view7, 452u);
                     scc = s0 != 0u;   // 0bf58
                     // 0bf5c v_cmp_lt_f32 s[0:1], 0, v45
                     k0 = exec && (asfloat(0u) < asfloat(v45));
@@ -14470,7 +12889,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v35 = v39;   // 0c01c
                     }
                     // 0c024 s_buffer_load_dword s8, s[8:11], 0x00003c
-                    s8 = heap_cbv(7u, 60u);
+                    s8 = heap_cbv(view7, 60u);
                     scc = s8 != 0u;   // 0c030
                     q339 = scc;   // 0c034
                     if (q339) {
@@ -14492,53 +12911,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v12 = asuint(lmul(asfloat(v12), asfloat(v42)));   // 0c078
                         }
                         // 0c080 s_buffer_load_dwordx8 s[28:35], s[52:55], 0x000050
-                        s28 = heap_cbv(7u, 80u);
-                        s29 = heap_cbv(7u, 84u);
-                        s30 = heap_cbv(7u, 88u);
-                        s31 = heap_cbv(7u, 92u);
-                        s32 = heap_cbv(7u, 96u);
-                        s33 = heap_cbv(7u, 100u);
-                        s34 = heap_cbv(7u, 104u);
-                        s35 = heap_cbv(7u, 108u);
+                        heap_row(view7, 80u, s28, s29, s30, s31);
+                        heap_row(view7, 96u, s32, s33, s34, s35);
                         // 0c088 s_buffer_load_dwordx4 s[48:51], s[52:55], 0x000150
-                        s48 = heap_cbv(7u, 336u);
-                        s49 = heap_cbv(7u, 340u);
-                        s50 = heap_cbv(7u, 344u);
-                        s51 = heap_cbv(7u, 348u);
+                        heap_row(view7, 336u, s48, s49, s50, s51);
                         // 0c090 s_buffer_load_dwordx16 s[8:23], s[52:55], 0x000090
-                        s8 = heap_cbv(7u, 144u);
-                        s9 = heap_cbv(7u, 148u);
-                        s10 = heap_cbv(7u, 152u);
-                        s11 = heap_cbv(7u, 156u);
-                        s12 = heap_cbv(7u, 160u);
-                        s13 = heap_cbv(7u, 164u);
-                        s14 = heap_cbv(7u, 168u);
-                        s15 = heap_cbv(7u, 172u);
-                        s16 = heap_cbv(7u, 176u);
-                        s17 = heap_cbv(7u, 180u);
-                        s18 = heap_cbv(7u, 184u);
-                        s19 = heap_cbv(7u, 188u);
-                        s20 = heap_cbv(7u, 192u);
-                        s21 = heap_cbv(7u, 196u);
-                        s22 = heap_cbv(7u, 200u);
-                        s23 = heap_cbv(7u, 204u);
+                        heap_row(view7, 144u, s8, s9, s10, s11);
+                        heap_row(view7, 160u, s12, s13, s14, s15);
+                        heap_row(view7, 176u, s16, s17, s18, s19);
+                        heap_row(view7, 192u, s20, s21, s22, s23);
                         // 0c09c s_buffer_load_dwordx16 s[16:31], s[52:55], 0x0000d0
-                        s16 = heap_cbv(7u, 208u);
-                        s17 = heap_cbv(7u, 212u);
-                        s18 = heap_cbv(7u, 216u);
-                        s19 = heap_cbv(7u, 220u);
-                        s20 = heap_cbv(7u, 224u);
-                        s21 = heap_cbv(7u, 228u);
-                        s22 = heap_cbv(7u, 232u);
-                        s23 = heap_cbv(7u, 236u);
-                        s24 = heap_cbv(7u, 240u);
-                        s25 = heap_cbv(7u, 244u);
-                        s26 = heap_cbv(7u, 248u);
-                        s27 = heap_cbv(7u, 252u);
-                        s28 = heap_cbv(7u, 256u);
-                        s29 = heap_cbv(7u, 260u);
-                        s30 = heap_cbv(7u, 264u);
-                        s31 = heap_cbv(7u, 268u);
+                        heap_row(view7, 208u, s16, s17, s18, s19);
+                        heap_row(view7, 224u, s20, s21, s22, s23);
+                        heap_row(view7, 240u, s24, s25, s26, s27);
+                        heap_row(view7, 256u, s28, s29, s30, s31);
                         if (exec) {
                             v12 = asuint(fmed3(asfloat(v12), asfloat(v13), asfloat(s90)));   // 0c0a4
                         }
@@ -14610,39 +12996,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 0c1b4 s_mov_b64 exec, s[12:13]
                         exec = k12;
                         // 0c1b8 s_buffer_load_dwordx16 s[16:31], s[52:55], 0x000090
-                        s16 = heap_cbv(7u, 144u);
-                        s17 = heap_cbv(7u, 148u);
-                        s18 = heap_cbv(7u, 152u);
-                        s19 = heap_cbv(7u, 156u);
-                        s20 = heap_cbv(7u, 160u);
-                        s21 = heap_cbv(7u, 164u);
-                        s22 = heap_cbv(7u, 168u);
-                        s23 = heap_cbv(7u, 172u);
-                        s24 = heap_cbv(7u, 176u);
-                        s25 = heap_cbv(7u, 180u);
-                        s26 = heap_cbv(7u, 184u);
-                        s27 = heap_cbv(7u, 188u);
-                        s28 = heap_cbv(7u, 192u);
-                        s29 = heap_cbv(7u, 196u);
-                        s30 = heap_cbv(7u, 200u);
-                        s31 = heap_cbv(7u, 204u);
+                        heap_row(view7, 144u, s16, s17, s18, s19);
+                        heap_row(view7, 160u, s20, s21, s22, s23);
+                        heap_row(view7, 176u, s24, s25, s26, s27);
+                        heap_row(view7, 192u, s28, s29, s30, s31);
                         // 0c1c4 s_buffer_load_dwordx16 s[24:39], s[52:55], 0x0000d0
-                        s24 = heap_cbv(7u, 208u);
-                        s25 = heap_cbv(7u, 212u);
-                        s26 = heap_cbv(7u, 216u);
-                        s27 = heap_cbv(7u, 220u);
-                        s28 = heap_cbv(7u, 224u);
-                        s29 = heap_cbv(7u, 228u);
-                        s30 = heap_cbv(7u, 232u);
-                        s31 = heap_cbv(7u, 236u);
-                        s32 = heap_cbv(7u, 240u);
-                        s33 = heap_cbv(7u, 244u);
-                        s34 = heap_cbv(7u, 248u);
-                        s35 = heap_cbv(7u, 252u);
-                        s36 = heap_cbv(7u, 256u);
-                        s37 = heap_cbv(7u, 260u);
-                        s38 = heap_cbv(7u, 264u);
-                        s39 = heap_cbv(7u, 268u);
+                        heap_row(view7, 208u, s24, s25, s26, s27);
+                        heap_row(view7, 224u, s28, s29, s30, s31);
+                        heap_row(view7, 240u, s32, s33, s34, s35);
+                        heap_row(view7, 256u, s36, s37, s38, s39);
                         // 0c1cc s_and_b64 vcc, exec, s[78:79]
                         vcc = (exec && k78);
                         if (exec) {
@@ -14664,39 +13026,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             }
                         }
                         // 0c218 s_buffer_load_dwordx16 s[16:31], s[52:55], 0x000090
-                        s16 = heap_cbv(7u, 144u);
-                        s17 = heap_cbv(7u, 148u);
-                        s18 = heap_cbv(7u, 152u);
-                        s19 = heap_cbv(7u, 156u);
-                        s20 = heap_cbv(7u, 160u);
-                        s21 = heap_cbv(7u, 164u);
-                        s22 = heap_cbv(7u, 168u);
-                        s23 = heap_cbv(7u, 172u);
-                        s24 = heap_cbv(7u, 176u);
-                        s25 = heap_cbv(7u, 180u);
-                        s26 = heap_cbv(7u, 184u);
-                        s27 = heap_cbv(7u, 188u);
-                        s28 = heap_cbv(7u, 192u);
-                        s29 = heap_cbv(7u, 196u);
-                        s30 = heap_cbv(7u, 200u);
-                        s31 = heap_cbv(7u, 204u);
+                        heap_row(view7, 144u, s16, s17, s18, s19);
+                        heap_row(view7, 160u, s20, s21, s22, s23);
+                        heap_row(view7, 176u, s24, s25, s26, s27);
+                        heap_row(view7, 192u, s28, s29, s30, s31);
                         // 0c224 s_buffer_load_dwordx16 s[28:43], s[52:55], 0x0000d0
-                        s28 = heap_cbv(7u, 208u);
-                        s29 = heap_cbv(7u, 212u);
-                        s30 = heap_cbv(7u, 216u);
-                        s31 = heap_cbv(7u, 220u);
-                        s32 = heap_cbv(7u, 224u);
-                        s33 = heap_cbv(7u, 228u);
-                        s34 = heap_cbv(7u, 232u);
-                        s35 = heap_cbv(7u, 236u);
-                        s36 = heap_cbv(7u, 240u);
-                        s37 = heap_cbv(7u, 244u);
-                        s38 = heap_cbv(7u, 248u);
-                        s39 = heap_cbv(7u, 252u);
-                        s40 = heap_cbv(7u, 256u);
-                        s41 = heap_cbv(7u, 260u);
-                        s42 = heap_cbv(7u, 264u);
-                        s43 = heap_cbv(7u, 268u);
+                        heap_row(view7, 208u, s28, s29, s30, s31);
+                        heap_row(view7, 224u, s32, s33, s34, s35);
+                        heap_row(view7, 240u, s36, s37, s38, s39);
+                        heap_row(view7, 256u, s40, s41, s42, s43);
                         if (exec) {
                             v56 = (2u | v55);   // 0c22c
                         }
@@ -14725,39 +13063,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             }
                         }
                         // 0c284 s_buffer_load_dwordx16 s[16:31], s[52:55], 0x000090
-                        s16 = heap_cbv(7u, 144u);
-                        s17 = heap_cbv(7u, 148u);
-                        s18 = heap_cbv(7u, 152u);
-                        s19 = heap_cbv(7u, 156u);
-                        s20 = heap_cbv(7u, 160u);
-                        s21 = heap_cbv(7u, 164u);
-                        s22 = heap_cbv(7u, 168u);
-                        s23 = heap_cbv(7u, 172u);
-                        s24 = heap_cbv(7u, 176u);
-                        s25 = heap_cbv(7u, 180u);
-                        s26 = heap_cbv(7u, 184u);
-                        s27 = heap_cbv(7u, 188u);
-                        s28 = heap_cbv(7u, 192u);
-                        s29 = heap_cbv(7u, 196u);
-                        s30 = heap_cbv(7u, 200u);
-                        s31 = heap_cbv(7u, 204u);
+                        heap_row(view7, 144u, s16, s17, s18, s19);
+                        heap_row(view7, 160u, s20, s21, s22, s23);
+                        heap_row(view7, 176u, s24, s25, s26, s27);
+                        heap_row(view7, 192u, s28, s29, s30, s31);
                         // 0c28c s_buffer_load_dwordx16 s[32:47], s[52:55], 0x0000d0
-                        s32 = heap_cbv(7u, 208u);
-                        s33 = heap_cbv(7u, 212u);
-                        s34 = heap_cbv(7u, 216u);
-                        s35 = heap_cbv(7u, 220u);
-                        s36 = heap_cbv(7u, 224u);
-                        s37 = heap_cbv(7u, 228u);
-                        s38 = heap_cbv(7u, 232u);
-                        s39 = heap_cbv(7u, 236u);
-                        s40 = heap_cbv(7u, 240u);
-                        s41 = heap_cbv(7u, 244u);
-                        s42 = heap_cbv(7u, 248u);
-                        s43 = heap_cbv(7u, 252u);
-                        s44 = heap_cbv(7u, 256u);
-                        s45 = heap_cbv(7u, 260u);
-                        s46 = heap_cbv(7u, 264u);
-                        s47 = heap_cbv(7u, 268u);
+                        heap_row(view7, 208u, s32, s33, s34, s35);
+                        heap_row(view7, 224u, s36, s37, s38, s39);
+                        heap_row(view7, 240u, s40, s41, s42, s43);
+                        heap_row(view7, 256u, s44, s45, s46, s47);
                         if (exec) {
                             v62 = (4u | v61);   // 0c294
                         }
@@ -14835,30 +13149,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v59 = asuint(r4.z);
                             // 0c3bc buffer_load_dword v43, v43, s[28:31], 0 idxen offset:8
                             q347 = (v43 << 4u) + 8u;
-                            v43 = heap_cbv(7u, q347 + 0u);
+                            v43 = heap_cbv(view7, q347 + 0u);
                         }
                         // 0c3d0 s_buffer_load_dwordx4 s[16:19], s[24:27], 0x000110
                         q348 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        s16 = rs128.Load(q348 + 0u);
-                        s17 = rs128.Load(q348 + 4u);
-                        s18 = rs128.Load(q348 + 8u);
-                        s19 = rs128.Load(q348 + 12u);
+                        rootWords = rs128.Load4(q348);
+                        s16 = rootWords.x; s17 = rootWords.y; s18 = rootWords.z; s19 = rootWords.w;
                         // 0c3dc s_buffer_load_dword s32, s[20:23], 0x000124
                         s32 = cb128[18].y;
                         // 0c3e4 s_buffer_load_dwordx8 s[20:27], s[28:31], 0x000110
-                        s20 = heap_cbv(7u, 272u);
-                        s21 = heap_cbv(7u, 276u);
-                        s22 = heap_cbv(7u, 280u);
-                        s23 = heap_cbv(7u, 284u);
-                        s24 = heap_cbv(7u, 288u);
-                        s25 = heap_cbv(7u, 292u);
-                        s26 = heap_cbv(7u, 296u);
-                        s27 = heap_cbv(7u, 300u);
+                        heap_row(view7, 272u, s20, s21, s22, s23);
+                        heap_row(view7, 288u, s24, s25, s26, s27);
                         // 0c3ec s_buffer_load_dwordx4 s[28:31], s[28:31], 0x000130
-                        s28 = heap_cbv(7u, 304u);
-                        s29 = heap_cbv(7u, 308u);
-                        s30 = heap_cbv(7u, 312u);
-                        s31 = heap_cbv(7u, 316u);
+                        heap_row(view7, 304u, s28, s29, s30, s31);
                         if (exec) {
                             v52 = asuint(lmul(asfloat(s17), asfloat(v25)));   // 0c3f4
                             v52 = asuint(mad(asfloat(s16), asfloat(v26), asfloat(v52)));   // 0c3f8
@@ -14976,10 +13279,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s30 = cb131[116].z;
                         s31 = cb131[116].w;
                         // 0c544 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                        s16 = heap_cbv(8u, 192u);
-                        s17 = heap_cbv(8u, 196u);
-                        s18 = heap_cbv(8u, 200u);
-                        s19 = heap_cbv(8u, 204u);
+                        heap_row(view8, 192u, s16, s17, s18, s19);
                         s14 = (s44 & 3u);   // 0c550
                         scc = s14 != 0u;
                         if (exec) {
@@ -15173,7 +13473,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v50 = asuint(lmul(asfloat(0xbfb8aa3bu), asfloat(v50)));   // 0c820
                             }
                             // 0c82c s_buffer_load_dword s16, s[16:19], 0x00004c
-                            s16 = heap_cbv(7u, 76u);
+                            s16 = heap_cbv(view7, 76u);
                             if (exec) {
                                 v46 = asuint(fmax_(asfloat(0u), asfloat(v46)));   // 0c834
                                 v46 = asuint(lmul(asfloat(v50), asfloat(v46)));   // 0c838
@@ -15186,23 +13486,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 0c850 s_mov_b64 exec, s[14:15]
                         exec = k14;
                         // 0c85c s_buffer_load_dwordx8 s[16:23], s[52:55], 0x000050
-                        s16 = heap_cbv(7u, 80u);
-                        s17 = heap_cbv(7u, 84u);
-                        s18 = heap_cbv(7u, 88u);
-                        s19 = heap_cbv(7u, 92u);
-                        s20 = heap_cbv(7u, 96u);
-                        s21 = heap_cbv(7u, 100u);
-                        s22 = heap_cbv(7u, 104u);
-                        s23 = heap_cbv(7u, 108u);
+                        heap_row(view7, 80u, s16, s17, s18, s19);
+                        heap_row(view7, 96u, s20, s21, s22, s23);
                         if (exec) {
                             v46 = asuint(saturate(asfloat(v52)));   // 0c864
                             v51 = (8u & v27);   // 0c86c
                         }
                         // 0c874 s_buffer_load_dwordx4 s[24:27], s[24:27], 0x000070
-                        s24 = heap_cbv(7u, 112u);
-                        s25 = heap_cbv(7u, 116u);
-                        s26 = heap_cbv(7u, 120u);
-                        s27 = heap_cbv(7u, 124u);
+                        heap_row(view7, 112u, s24, s25, s26, s27);
                         if (exec) {
                             v45 = vcc ? s21 : v45;   // 0c87c
                             v46 = asuint(mad(asfloat(s17), asfloat(v46), asfloat(s16)));   // 0c884
@@ -15245,14 +13536,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         q356 = exec;
                         if (q356) {
                             // 0c904 s_buffer_load_dwordx8 s[12:19], s[52:55], 0x000050
-                            s12 = heap_cbv(7u, 80u);
-                            s13 = heap_cbv(7u, 84u);
-                            s14 = heap_cbv(7u, 88u);
-                            s15 = heap_cbv(7u, 92u);
-                            s16 = heap_cbv(7u, 96u);
-                            s17 = heap_cbv(7u, 100u);
-                            s18 = heap_cbv(7u, 104u);
-                            s19 = heap_cbv(7u, 108u);
+                            heap_row(view7, 80u, s12, s13, s14, s15);
+                            heap_row(view7, 96u, s16, s17, s18, s19);
                             if (exec) {
                                 v44 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 0c910
                                 v44 = asuint(mad(asfloat(v44), asfloat(v50), asfloat(0x3f800000u)));   // 0c918
@@ -16525,10 +14810,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     if (q375) {
                         // 0e094 s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                         q376 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        s8 = rs128.Load(q376 + 0u);
-                        s9 = rs128.Load(q376 + 4u);
-                        s10 = rs128.Load(q376 + 8u);
-                        s11 = rs128.Load(q376 + 12u);
+                        rootWords = rs128.Load4(q376);
+                        s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
                         if (exec) {
                             v13 = asuint(lmul(asfloat(s9), asfloat(v25)));   // 0e0a0
                             v13 = asuint(mad(asfloat(s8), asfloat(v26), asfloat(v13)));   // 0e0a4
@@ -16585,8 +14868,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             if (q380) {
                                 // 0e148 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                                 q381 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                                s2 = rs130.Load(q381 + 0u);
-                                s3 = rs130.Load(q381 + 4u);
+                                rootWords.xy = rs130.Load2(q381);
+                                s2 = rootWords.x; s3 = rootWords.y;
                                 if (exec) {
                                     v34 = (s2 + v30);   // 0e154
                                     v35 = (s3 + v5);   // 0e158
@@ -16828,10 +15111,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             s20 = cb128[18].z;
                             // 0e55c s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                             q384 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                            s12 = rs128.Load(q384 + 0u);
-                            s13 = rs128.Load(q384 + 4u);
-                            s14 = rs128.Load(q384 + 8u);
-                            s15 = rs128.Load(q384 + 12u);
+                            rootWords = rs128.Load4(q384);
+                            s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
                             // 0e568 v_cmp_eq_u32 s[8:9], 1, v14
                             k8 = exec && (1u == v14);
                             if (exec) {
@@ -17217,22 +15498,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             s22 = cb128[34].z;
                             s23 = cb128[34].w;
                             // 0e9ac s_buffer_load_dwordx2 s[36:37], s[24:27], 0x000168
-                            s36 = heap_cbv(8u, 360u);
-                            s37 = heap_cbv(8u, 364u);
+                            heap_pair(view8, 360u, s36, s37);
                             // 0e9b4 s_buffer_load_dwordx2 s[32:33], s[24:27], 0x000178
-                            s32 = heap_cbv(8u, 376u);
-                            s33 = heap_cbv(8u, 380u);
+                            heap_pair(view8, 376u, s32, s33);
                             // 0e9bc s_buffer_load_dwordx2 s[34:35], s[24:27], 0x000188
-                            s34 = heap_cbv(8u, 392u);
-                            s35 = heap_cbv(8u, 396u);
+                            heap_pair(view8, 392u, s34, s35);
                             if (exec) {
                                 v34 = asuint(lmul(asfloat(s11), asfloat(v21)));   // 0e9c8
                                 v35 = asuint(lmul(asfloat(s9), asfloat(v21)));   // 0e9cc
                                 v36 = asuint(lmul(asfloat(s8), asfloat(v21)));   // 0e9d0
                             }
                             // 0e9d4 s_buffer_load_dwordx2 s[8:9], s[24:27], 0x000198
-                            s8 = heap_cbv(8u, 408u);
-                            s9 = heap_cbv(8u, 412u);
+                            heap_pair(view8, 408u, s8, s9);
                             if (exec) {
                                 v40 = asuint(lmul(asfloat(s37), asfloat(v17)));   // 0e9dc
                                 v34 = asuint(mad(asfloat(s15), asfloat(v24), asfloat(v34)));   // 0e9e0
@@ -17241,8 +15518,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             }
                             // 0e9ec s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000044
                             q410 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                            s0 = rs129.Load(q410 + 0u);
-                            s1 = rs129.Load(q410 + 4u);
+                            rootWords.xy = rs129.Load2(q410);
+                            s0 = rootWords.x; s1 = rootWords.y;
                             if (exec) {
                                 v21 = asuint(lmul(asfloat(s10), asfloat(v21)));   // 0e9f4
                                 v34 = asuint(mad(asfloat(s19), asfloat(v25), asfloat(v34)));   // 0e9f8
@@ -17356,22 +15633,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v26 = vcc ? v19 : v12;   // 0eba0
                                     }
                                     // 0eba8 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0ebb0 s_mov_b64 s[2:3], exec
                                     k2 = exec;
                                     if (exec) {
@@ -17452,22 +15714,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v38 = k0 ? v19 : v12;
                                     }
                                     // 0ecb4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0ecc0 s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -17553,22 +15800,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v38 = k0 ? v19 : v12;
                                     }
                                     // 0edc4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0edd0 s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -17652,22 +15884,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k0 ? v19 : v12;
                                     }
                                     // 0eed4 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0eee0 s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -17765,22 +15982,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k2 ? v19 : v12;
                                     }
                                     // 0f000 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f00c s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -17873,22 +16075,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k2 ? v19 : v12;
                                     }
                                     // 0f120 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f12c s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -17981,22 +16168,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k2 ? v19 : v12;
                                     }
                                     // 0f240 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f24c s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -18087,22 +16259,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k2 ? v19 : v12;
                                     }
                                     // 0f360 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f36c s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -18195,22 +16352,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k2 ? v19 : v12;
                                     }
                                     // 0f480 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f48c s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -18303,22 +16445,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v37 = k2 ? v19 : v12;
                                     }
                                     // 0f5a0 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f5ac s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -18411,22 +16538,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v36 = k2 ? v19 : v12;
                                     }
                                     // 0f6c0 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f6cc s_mov_b64 s[8:9], exec
                                     k8 = exec;
                                     if (exec) {
@@ -18514,22 +16626,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     // 0f7c4 s_mov_b64 s[2:3], exec
                                     k2 = exec;
                                     // 0f7cc s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     if (exec) {
                                         v23 = asuint((asfloat(s23) + asfloat(0x3f800000u)));   // 0f7d8
                                         v19 = asuint((asfloat(v23) - asfloat(v26)));   // 0f7e0
@@ -18584,22 +16681,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v38 = vcc ? v19 : v12;   // 0f85c
                                     }
                                     // 0f864 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f86c s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -18676,22 +16758,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v39 = vcc ? v19 : v12;   // 0f954
                                     }
                                     // 0f95c s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0f964 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -18769,22 +16836,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v39 = vcc ? v19 : v12;   // 0fa50
                                     }
                                     // 0fa58 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0fa60 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -18860,22 +16912,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v39 = vcc ? v19 : v12;   // 0fb4c
                                     }
                                     // 0fb54 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 0fb5c s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -18988,22 +17025,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 0fc94
                                         }
                                         // 0fc9c s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 0fca4 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19085,22 +17107,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 0fd9c
                                         }
                                         // 0fda4 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 0fdac s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19180,22 +17187,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 0fea4
                                         }
                                         // 0feac s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 0feb4 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19275,22 +17267,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 0ffac
                                         }
                                         // 0ffb4 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 0ffbc s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19370,22 +17347,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 100b4
                                         }
                                         // 100bc s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 100c4 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19465,22 +17427,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 101bc
                                         }
                                         // 101c4 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 101cc s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19560,22 +17507,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v37 = vcc ? v19 : v12;   // 102c4
                                         }
                                         // 102cc s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 102d4 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19653,22 +17585,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                             v19 = 0x3f800000u;   // 103c0
                                         }
                                         // 103c8 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                        s8 = cb128[0].x;
-                                        s9 = cb128[0].y;
-                                        s10 = cb128[0].z;
-                                        s11 = cb128[0].w;
-                                        s12 = cb128[1].x;
-                                        s13 = cb128[1].y;
-                                        s14 = cb128[1].z;
-                                        s15 = cb128[1].w;
-                                        s16 = cb128[2].x;
-                                        s17 = cb128[2].y;
-                                        s18 = cb128[2].z;
-                                        s19 = cb128[2].w;
-                                        s20 = cb128[3].x;
-                                        s21 = cb128[3].y;
-                                        s22 = cb128[3].z;
-                                        s23 = cb128[3].w;
+                                        s23 = marchOffset;
                                         // 103d0 s_mov_b64 s[0:1], exec
                                         k0 = exec;
                                         if (exec) {
@@ -19769,7 +17686,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 s20 = cb128[3].x;
                 s21 = cb128[3].y;
                 s22 = cb128[3].z;
-                s23 = cb128[3].w;
+                s23 = marchOffset;
                 // 104ec v_cmp_eq_u32 s[0:1], 1, v32
                 k0 = exec && (1u == v32);
                 // 104f4 s_and_b64 vcc, vcc, s[0:1]
@@ -19803,22 +17720,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 1055c s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                     q441 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                    s16 = rs131.Load(q441 + 0u);
-                    s17 = rs131.Load(q441 + 4u);
+                    rootWords.xy = rs131.Load2(q441);
+                    s16 = rootWords.x; s17 = rootWords.y;
                     // 10564 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                    s8 = heap_cbv(7u, 528u);
-                    s9 = heap_cbv(7u, 532u);
-                    s10 = heap_cbv(7u, 536u);
-                    s11 = heap_cbv(7u, 540u);
-                    s12 = heap_cbv(7u, 544u);
-                    s13 = heap_cbv(7u, 548u);
-                    s14 = heap_cbv(7u, 552u);
-                    s15 = heap_cbv(7u, 556u);
+                    heap_row(view7, 528u, s8, s9, s10, s11);
+                    heap_row(view7, 544u, s12, s13, s14, s15);
                     // 1056c s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                    s0 = heap_cbv(7u, 560u);
-                    s1 = heap_cbv(7u, 564u);
-                    s2 = heap_cbv(7u, 568u);
-                    s3 = heap_cbv(7u, 572u);
+                    heap_row(view7, 560u, s0, s1, s2, s3);
                     if (exec) {
                         v22 = asuint(lmul(asfloat(s8), asfloat(v49)));   // 10578
                         v40 = asuint(lmul(asfloat(s12), asfloat(v49)));   // 1057c
@@ -19914,10 +17822,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v53 = asuint(((float)(s8 & 0xffu)));   // 106c4
                 }
                 // 106c8 s_buffer_load_dwordx2 s[58:59], s[0:3], 0x000088
-                s58 = heap_cbv(7u, 136u);
-                s59 = heap_cbv(7u, 140u);
+                heap_pair(view7, 136u, s58, s59);
                 // 106d0 s_buffer_load_dword s2, s[0:3], 0x0001c4
-                s2 = heap_cbv(7u, 452u);
+                s2 = heap_cbv(view7, 452u);
                 // 106dc v_cmp_lt_f32 s[0:1], 0, v45
                 k0 = exec && (asfloat(0u) < asfloat(v45));
                 if (exec) {
@@ -19975,7 +17882,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v35 = v39;   // 1079c
                 }
                 // 107a4 s_buffer_load_dword s8, s[8:11], 0x00003c
-                s8 = heap_cbv(7u, 60u);
+                s8 = heap_cbv(view7, 60u);
                 scc = s8 != 0u;   // 107b0
                 q446 = scc;   // 107b4
                 if (q446) {
@@ -19996,53 +17903,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v12 = asuint(lmul(asfloat(v12), asfloat(v42)));   // 107f0
                     }
                     // 107f8 s_buffer_load_dwordx8 s[28:35], s[52:55], 0x000050
-                    s28 = heap_cbv(7u, 80u);
-                    s29 = heap_cbv(7u, 84u);
-                    s30 = heap_cbv(7u, 88u);
-                    s31 = heap_cbv(7u, 92u);
-                    s32 = heap_cbv(7u, 96u);
-                    s33 = heap_cbv(7u, 100u);
-                    s34 = heap_cbv(7u, 104u);
-                    s35 = heap_cbv(7u, 108u);
+                    heap_row(view7, 80u, s28, s29, s30, s31);
+                    heap_row(view7, 96u, s32, s33, s34, s35);
                     // 10800 s_buffer_load_dwordx4 s[48:51], s[52:55], 0x000150
-                    s48 = heap_cbv(7u, 336u);
-                    s49 = heap_cbv(7u, 340u);
-                    s50 = heap_cbv(7u, 344u);
-                    s51 = heap_cbv(7u, 348u);
+                    heap_row(view7, 336u, s48, s49, s50, s51);
                     // 10808 s_buffer_load_dwordx16 s[8:23], s[52:55], 0x000090
-                    s8 = heap_cbv(7u, 144u);
-                    s9 = heap_cbv(7u, 148u);
-                    s10 = heap_cbv(7u, 152u);
-                    s11 = heap_cbv(7u, 156u);
-                    s12 = heap_cbv(7u, 160u);
-                    s13 = heap_cbv(7u, 164u);
-                    s14 = heap_cbv(7u, 168u);
-                    s15 = heap_cbv(7u, 172u);
-                    s16 = heap_cbv(7u, 176u);
-                    s17 = heap_cbv(7u, 180u);
-                    s18 = heap_cbv(7u, 184u);
-                    s19 = heap_cbv(7u, 188u);
-                    s20 = heap_cbv(7u, 192u);
-                    s21 = heap_cbv(7u, 196u);
-                    s22 = heap_cbv(7u, 200u);
-                    s23 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s8, s9, s10, s11);
+                    heap_row(view7, 160u, s12, s13, s14, s15);
+                    heap_row(view7, 176u, s16, s17, s18, s19);
+                    heap_row(view7, 192u, s20, s21, s22, s23);
                     // 10814 s_buffer_load_dwordx16 s[16:31], s[52:55], 0x0000d0
-                    s16 = heap_cbv(7u, 208u);
-                    s17 = heap_cbv(7u, 212u);
-                    s18 = heap_cbv(7u, 216u);
-                    s19 = heap_cbv(7u, 220u);
-                    s20 = heap_cbv(7u, 224u);
-                    s21 = heap_cbv(7u, 228u);
-                    s22 = heap_cbv(7u, 232u);
-                    s23 = heap_cbv(7u, 236u);
-                    s24 = heap_cbv(7u, 240u);
-                    s25 = heap_cbv(7u, 244u);
-                    s26 = heap_cbv(7u, 248u);
-                    s27 = heap_cbv(7u, 252u);
-                    s28 = heap_cbv(7u, 256u);
-                    s29 = heap_cbv(7u, 260u);
-                    s30 = heap_cbv(7u, 264u);
-                    s31 = heap_cbv(7u, 268u);
+                    heap_row(view7, 208u, s16, s17, s18, s19);
+                    heap_row(view7, 224u, s20, s21, s22, s23);
+                    heap_row(view7, 240u, s24, s25, s26, s27);
+                    heap_row(view7, 256u, s28, s29, s30, s31);
                     if (exec) {
                         v12 = asuint(fmed3(asfloat(v12), asfloat(v13), asfloat(s90)));   // 1081c
                     }
@@ -20115,22 +17989,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 10934 s_mov_b64 exec, s[12:13]
                     exec = k12;
                     // 10938 s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    s32 = heap_cbv(7u, 144u);
-                    s33 = heap_cbv(7u, 148u);
-                    s34 = heap_cbv(7u, 152u);
-                    s35 = heap_cbv(7u, 156u);
-                    s36 = heap_cbv(7u, 160u);
-                    s37 = heap_cbv(7u, 164u);
-                    s38 = heap_cbv(7u, 168u);
-                    s39 = heap_cbv(7u, 172u);
-                    s40 = heap_cbv(7u, 176u);
-                    s41 = heap_cbv(7u, 180u);
-                    s42 = heap_cbv(7u, 184u);
-                    s43 = heap_cbv(7u, 188u);
-                    s44 = heap_cbv(7u, 192u);
-                    s45 = heap_cbv(7u, 196u);
-                    s46 = heap_cbv(7u, 200u);
-                    s47 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s32, s33, s34, s35);
+                    heap_row(view7, 160u, s36, s37, s38, s39);
+                    heap_row(view7, 176u, s40, s41, s42, s43);
+                    heap_row(view7, 192u, s44, s45, s46, s47);
                     // 10940 s_and_b64 vcc, exec, s[70:71]
                     vcc = (exec && k70);
                     if (exec) {
@@ -20152,22 +18014,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 1098c s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    s32 = heap_cbv(7u, 144u);
-                    s33 = heap_cbv(7u, 148u);
-                    s34 = heap_cbv(7u, 152u);
-                    s35 = heap_cbv(7u, 156u);
-                    s36 = heap_cbv(7u, 160u);
-                    s37 = heap_cbv(7u, 164u);
-                    s38 = heap_cbv(7u, 168u);
-                    s39 = heap_cbv(7u, 172u);
-                    s40 = heap_cbv(7u, 176u);
-                    s41 = heap_cbv(7u, 180u);
-                    s42 = heap_cbv(7u, 184u);
-                    s43 = heap_cbv(7u, 188u);
-                    s44 = heap_cbv(7u, 192u);
-                    s45 = heap_cbv(7u, 196u);
-                    s46 = heap_cbv(7u, 200u);
-                    s47 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s32, s33, s34, s35);
+                    heap_row(view7, 160u, s36, s37, s38, s39);
+                    heap_row(view7, 176u, s40, s41, s42, s43);
+                    heap_row(view7, 192u, s44, s45, s46, s47);
                     if (exec) {
                         v55 = (2u | v54);   // 10994
                     }
@@ -20196,22 +18046,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 109f4 s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    s32 = heap_cbv(7u, 144u);
-                    s33 = heap_cbv(7u, 148u);
-                    s34 = heap_cbv(7u, 152u);
-                    s35 = heap_cbv(7u, 156u);
-                    s36 = heap_cbv(7u, 160u);
-                    s37 = heap_cbv(7u, 164u);
-                    s38 = heap_cbv(7u, 168u);
-                    s39 = heap_cbv(7u, 172u);
-                    s40 = heap_cbv(7u, 176u);
-                    s41 = heap_cbv(7u, 180u);
-                    s42 = heap_cbv(7u, 184u);
-                    s43 = heap_cbv(7u, 188u);
-                    s44 = heap_cbv(7u, 192u);
-                    s45 = heap_cbv(7u, 196u);
-                    s46 = heap_cbv(7u, 200u);
-                    s47 = heap_cbv(7u, 204u);
+                    heap_row(view7, 144u, s32, s33, s34, s35);
+                    heap_row(view7, 160u, s36, s37, s38, s39);
+                    heap_row(view7, 176u, s40, s41, s42, s43);
+                    heap_row(view7, 192u, s44, s45, s46, s47);
                     if (exec) {
                         v55 = s30;   // 109fc
                         v61 = (4u | v60);   // 10a00
@@ -20283,7 +18121,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v35 = asuint((asfloat(0x3f000000u) + asfloat(v35)));   // 10af4
                         // 10afc buffer_load_dword v42, v42, s[28:31], 0 idxen offset:8
                         q454 = (v42 << 4u) + 8u;
-                        v42 = heap_cbv(7u, q454 + 0u);
+                        v42 = heap_cbv(view7, q454 + 0u);
                         v59 = asuint(mad(asfloat(v60), asfloat(v59), asfloat(0x3f800000u)));   // 10b04
                         // 10b0c v_cndmask_b32 v54, v41, v54, s[12:13]
                         v54 = k12 ? v54 : v41;
@@ -20296,26 +18134,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 10b34 s_buffer_load_dwordx4 s[16:19], s[24:27], 0x000110
                     q455 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    s16 = rs128.Load(q455 + 0u);
-                    s17 = rs128.Load(q455 + 4u);
-                    s18 = rs128.Load(q455 + 8u);
-                    s19 = rs128.Load(q455 + 12u);
+                    rootWords = rs128.Load4(q455);
+                    s16 = rootWords.x; s17 = rootWords.y; s18 = rootWords.z; s19 = rootWords.w;
                     // 10b40 s_buffer_load_dword s32, s[20:23], 0x000124
                     s32 = cb128[18].y;
                     // 10b48 s_buffer_load_dwordx8 s[20:27], s[28:31], 0x000110
-                    s20 = heap_cbv(7u, 272u);
-                    s21 = heap_cbv(7u, 276u);
-                    s22 = heap_cbv(7u, 280u);
-                    s23 = heap_cbv(7u, 284u);
-                    s24 = heap_cbv(7u, 288u);
-                    s25 = heap_cbv(7u, 292u);
-                    s26 = heap_cbv(7u, 296u);
-                    s27 = heap_cbv(7u, 300u);
+                    heap_row(view7, 272u, s20, s21, s22, s23);
+                    heap_row(view7, 288u, s24, s25, s26, s27);
                     // 10b50 s_buffer_load_dwordx4 s[28:31], s[28:31], 0x000130
-                    s28 = heap_cbv(7u, 304u);
-                    s29 = heap_cbv(7u, 308u);
-                    s30 = heap_cbv(7u, 312u);
-                    s31 = heap_cbv(7u, 316u);
+                    heap_row(view7, 304u, s28, s29, s30, s31);
                     if (exec) {
                         v51 = asuint(lmul(asfloat(s17), asfloat(v25)));   // 10b58
                         v51 = asuint(mad(asfloat(s16), asfloat(v26), asfloat(v51)));   // 10b5c
@@ -20432,10 +18259,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s30 = cb131[116].z;
                     s31 = cb131[116].w;
                     // 10ca8 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                    s16 = heap_cbv(8u, 192u);
-                    s17 = heap_cbv(8u, 196u);
-                    s18 = heap_cbv(8u, 200u);
-                    s19 = heap_cbv(8u, 204u);
+                    heap_row(view8, 192u, s16, s17, s18, s19);
                     s14 = (s44 & 3u);   // 10cb4
                     scc = s14 != 0u;
                     if (exec) {
@@ -20629,7 +18453,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v49 = asuint(lmul(asfloat(0xbfb8aa3bu), asfloat(v49)));   // 10f84
                         }
                         // 10f90 s_buffer_load_dword s16, s[16:19], 0x00004c
-                        s16 = heap_cbv(7u, 76u);
+                        s16 = heap_cbv(view7, 76u);
                         if (exec) {
                             v44 = asuint(fmax_(asfloat(0u), asfloat(v44)));   // 10f98
                             v44 = asuint(lmul(asfloat(v49), asfloat(v44)));   // 10f9c
@@ -20642,23 +18466,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 10fb4 s_mov_b64 exec, s[14:15]
                     exec = k14;
                     // 10fc0 s_buffer_load_dwordx8 s[16:23], s[52:55], 0x000050
-                    s16 = heap_cbv(7u, 80u);
-                    s17 = heap_cbv(7u, 84u);
-                    s18 = heap_cbv(7u, 88u);
-                    s19 = heap_cbv(7u, 92u);
-                    s20 = heap_cbv(7u, 96u);
-                    s21 = heap_cbv(7u, 100u);
-                    s22 = heap_cbv(7u, 104u);
-                    s23 = heap_cbv(7u, 108u);
+                    heap_row(view7, 80u, s16, s17, s18, s19);
+                    heap_row(view7, 96u, s20, s21, s22, s23);
                     if (exec) {
                         v44 = asuint(saturate(asfloat(v51)));   // 10fc8
                         v50 = (8u & v27);   // 10fd0
                     }
                     // 10fd8 s_buffer_load_dwordx4 s[24:27], s[24:27], 0x000070
-                    s24 = heap_cbv(7u, 112u);
-                    s25 = heap_cbv(7u, 116u);
-                    s26 = heap_cbv(7u, 120u);
-                    s27 = heap_cbv(7u, 124u);
+                    heap_row(view7, 112u, s24, s25, s26, s27);
                     if (exec) {
                         v49 = asuint(mad(asfloat(s17), asfloat(v44), asfloat(s16)));   // 10fe0
                         v44 = vcc ? s21 : v45;   // 10fe8
@@ -20701,14 +18516,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     q463 = exec;
                     if (q463) {
                         // 11068 s_buffer_load_dwordx8 s[12:19], s[52:55], 0x000050
-                        s12 = heap_cbv(7u, 80u);
-                        s13 = heap_cbv(7u, 84u);
-                        s14 = heap_cbv(7u, 88u);
-                        s15 = heap_cbv(7u, 92u);
-                        s16 = heap_cbv(7u, 96u);
-                        s17 = heap_cbv(7u, 100u);
-                        s18 = heap_cbv(7u, 104u);
-                        s19 = heap_cbv(7u, 108u);
+                        heap_row(view7, 80u, s12, s13, s14, s15);
+                        heap_row(view7, 96u, s16, s17, s18, s19);
                         if (exec) {
                             v43 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 11074
                             v43 = asuint(mad(asfloat(v43), asfloat(v49), asfloat(0x3f800000u)));   // 1107c
@@ -21965,10 +19774,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 if (q482) {
                     // 127fc s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                     q483 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    s8 = rs128.Load(q483 + 0u);
-                    s9 = rs128.Load(q483 + 4u);
-                    s10 = rs128.Load(q483 + 8u);
-                    s11 = rs128.Load(q483 + 12u);
+                    rootWords = rs128.Load4(q483);
+                    s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
                     if (exec) {
                         v13 = asuint(lmul(asfloat(s9), asfloat(v25)));   // 12808
                         v13 = asuint(mad(asfloat(s8), asfloat(v26), asfloat(v13)));   // 1280c
@@ -22025,8 +19832,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         if (q487) {
                             // 128b0 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                             q488 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                            s2 = rs130.Load(q488 + 0u);
-                            s3 = rs130.Load(q488 + 4u);
+                            rootWords.xy = rs130.Load2(q488);
+                            s2 = rootWords.x; s3 = rootWords.y;
                             if (exec) {
                                 v33 = (s2 + v30);   // 128bc
                                 v34 = (s3 + v5);   // 128c0
@@ -22268,10 +20075,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s20 = cb128[18].z;
                         // 12cc4 s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                         q491 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        s12 = rs128.Load(q491 + 0u);
-                        s13 = rs128.Load(q491 + 4u);
-                        s14 = rs128.Load(q491 + 8u);
-                        s15 = rs128.Load(q491 + 12u);
+                        rootWords = rs128.Load4(q491);
+                        s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
                         // 12cd0 v_cmp_eq_u32 s[8:9], 1, v5
                         k8 = exec && (1u == v5);
                         if (exec) {
@@ -22655,22 +20460,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s22 = cb128[34].z;
                         s23 = cb128[34].w;
                         // 13114 s_buffer_load_dwordx2 s[36:37], s[24:27], 0x000168
-                        s36 = heap_cbv(8u, 360u);
-                        s37 = heap_cbv(8u, 364u);
+                        heap_pair(view8, 360u, s36, s37);
                         // 1311c s_buffer_load_dwordx2 s[28:29], s[24:27], 0x000178
-                        s28 = heap_cbv(8u, 376u);
-                        s29 = heap_cbv(8u, 380u);
+                        heap_pair(view8, 376u, s28, s29);
                         // 13124 s_buffer_load_dwordx2 s[30:31], s[24:27], 0x000188
-                        s30 = heap_cbv(8u, 392u);
-                        s31 = heap_cbv(8u, 396u);
+                        heap_pair(view8, 392u, s30, s31);
                         if (exec) {
                             v25 = asuint(lmul(asfloat(s11), asfloat(v28)));   // 13130
                             v31 = asuint(lmul(asfloat(s9), asfloat(v28)));   // 13134
                             v33 = asuint(lmul(asfloat(s8), asfloat(v28)));   // 13138
                         }
                         // 1313c s_buffer_load_dwordx2 s[8:9], s[24:27], 0x000198
-                        s8 = heap_cbv(8u, 408u);
-                        s9 = heap_cbv(8u, 412u);
+                        heap_pair(view8, 408u, s8, s9);
                         if (exec) {
                             v37 = asuint(lmul(asfloat(s37), asfloat(v17)));   // 13144
                             v25 = asuint(mad(asfloat(s15), asfloat(v21), asfloat(v25)));   // 13148
@@ -22679,8 +20480,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                         // 13154 s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000044
                         q517 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                        s0 = rs129.Load(q517 + 0u);
-                        s1 = rs129.Load(q517 + 4u);
+                        rootWords.xy = rs129.Load2(q517);
+                        s0 = rootWords.x; s1 = rootWords.y;
                         if (exec) {
                             v39 = asuint(lmul(asfloat(s10), asfloat(v28)));   // 1315c
                             v25 = asuint(mad(asfloat(s19), asfloat(v24), asfloat(v25)));   // 13160
@@ -22790,22 +20591,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v25 = vcc ? v18 : v5;   // 132f0
                                 }
                                 // 132f8 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13300 s_mov_b64 s[2:3], exec
                                 k2 = exec;
                                 if (exec) {
@@ -22886,22 +20672,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v35 = k0 ? v18 : v5;
                                 }
                                 // 133f8 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13404 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -22983,22 +20754,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v35 = k0 ? v18 : v5;
                                 }
                                 // 134fc s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13508 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23080,22 +20836,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v35 = k0 ? v18 : v5;
                                 }
                                 // 13600 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 1360c s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23187,22 +20928,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13720 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 1372c s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23291,22 +21017,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13834 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13840 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23393,22 +21104,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13948 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13954 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23495,22 +21191,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13a5c s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13a68 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23597,22 +21278,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13b70 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13b7c s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23703,22 +21369,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13c84 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13c90 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23805,22 +21456,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v34 = k2 ? v18 : v5;
                                 }
                                 // 13d98 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13da4 s_mov_b64 s[8:9], exec
                                 k8 = exec;
                                 if (exec) {
@@ -23906,22 +21542,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 // 13e90 s_mov_b64 s[2:3], exec
                                 k2 = exec;
                                 // 13e98 s_buffer_load_dwordx16 s[8:23], s[8:11], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 if (exec) {
                                     v4 = asuint((asfloat(s23) + asfloat(0x3f800000u)));   // 13ea4
                                     v18 = asuint((asfloat(v4) - asfloat(v23)));   // 13eac
@@ -23976,22 +21597,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v35 = vcc ? v18 : v5;   // 13f28
                                 }
                                 // 13f30 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 13f38 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -24064,22 +21670,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v36 = vcc ? v18 : v5;   // 14014
                                 }
                                 // 1401c s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 14024 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -24157,22 +21748,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v36 = vcc ? v18 : v5;   // 14104
                                 }
                                 // 1410c s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 14114 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -24248,22 +21824,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v36 = vcc ? v18 : v5;   // 141f4
                                 }
                                 // 141fc s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                s8 = cb128[0].x;
-                                s9 = cb128[0].y;
-                                s10 = cb128[0].z;
-                                s11 = cb128[0].w;
-                                s12 = cb128[1].x;
-                                s13 = cb128[1].y;
-                                s14 = cb128[1].z;
-                                s15 = cb128[1].w;
-                                s16 = cb128[2].x;
-                                s17 = cb128[2].y;
-                                s18 = cb128[2].z;
-                                s19 = cb128[2].w;
-                                s20 = cb128[3].x;
-                                s21 = cb128[3].y;
-                                s22 = cb128[3].z;
-                                s23 = cb128[3].w;
+                                s23 = marchOffset;
                                 // 14204 s_mov_b64 s[0:1], exec
                                 k0 = exec;
                                 if (exec) {
@@ -24372,22 +21933,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 14330
                                     }
                                     // 14338 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 14340 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -24467,22 +22013,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 1442c
                                     }
                                     // 14434 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 1443c s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -24560,22 +22091,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 14528
                                     }
                                     // 14530 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 14538 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -24651,22 +22167,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 14624
                                     }
                                     // 1462c s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 14634 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -24744,22 +22245,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 14720
                                     }
                                     // 14728 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 14730 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -24835,22 +22321,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 1481c
                                     }
                                     // 14824 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 1482c s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -24928,22 +22399,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v34 = vcc ? v18 : v5;   // 14918
                                     }
                                     // 14920 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 14928 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -25021,22 +22477,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                         v4 = 0x3f800000u;   // 14a08
                                     }
                                     // 14a10 s_buffer_load_dwordx16 s[8:23], s[0:3], null
-                                    s8 = cb128[0].x;
-                                    s9 = cb128[0].y;
-                                    s10 = cb128[0].z;
-                                    s11 = cb128[0].w;
-                                    s12 = cb128[1].x;
-                                    s13 = cb128[1].y;
-                                    s14 = cb128[1].z;
-                                    s15 = cb128[1].w;
-                                    s16 = cb128[2].x;
-                                    s17 = cb128[2].y;
-                                    s18 = cb128[2].z;
-                                    s19 = cb128[2].w;
-                                    s20 = cb128[3].x;
-                                    s21 = cb128[3].y;
-                                    s22 = cb128[3].z;
-                                    s23 = cb128[3].w;
+                                    s23 = marchOffset;
                                     // 14a18 s_mov_b64 s[0:1], exec
                                     k0 = exec;
                                     if (exec) {
@@ -25143,8 +22584,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             scc = s26 != 0u;
             // 14b54 s_buffer_load_dwordx2 s[4:5], s[4:7], 0x000044
             q547 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-            s4 = rs129.Load(q547 + 0u);
-            s5 = rs129.Load(q547 + 4u);
+            rootWords.xy = rs129.Load2(q547);
+            s4 = rootWords.x; s5 = rootWords.y;
             if (exec) {
                 v1 = ((uint)asfloat(s4));   // 14b60
                 v4 = ((uint)asfloat(s5));   // 14b64
