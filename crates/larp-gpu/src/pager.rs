@@ -2424,9 +2424,9 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
 // title's pager refuses, and the title retries until its own fit has let the
 // old scene go. So while the title is refused for the budget and the card
 // has room under its target, the budget rises by [`ELASTIC_STEP`] a frame,
-// up to the arena (within which hand-outs come), and once the refusals have
-// stopped for [`ELASTIC_CALM`] frames, or the card is past its target, it
-// goes back down by a step a frame toward the title's own, never under what
+// up to the arena. After ELASTIC_SETTLE refusal-free frames it sheds one
+// step per frame, keeping a cushion until ELASTIC_CALM. Over target it
+// shrinks immediately without a cushion, never under what
 // the pool holds then: a budget lowered under the pool's use had the title
 // retry tens of thousands of times a frame and shed slowly
 // (`crate::cardmem` module comment), one at its use refuses only what is
@@ -2445,6 +2445,9 @@ static ELASTIC_MOST: AtomicU64 = AtomicU64::new(0);
 static ELASTIC_CALM_FRAMES: AtomicU64 = AtomicU64::new(0);
 const ELASTIC_STEP: u64 = 32 << 20;
 const ELASTIC_CALM: u64 = 300;
+// Reclaim large bursts early, but leave four growth steps for the next
+// road segment until the full quiet window has elapsed.
+const ELASTIC_SETTLE: u64 = 90;
 
 /// Arms the elastic budget when the arena of `arena` bytes opens: the
 /// title's own pool budget is the floor, the arena's size the ceiling
@@ -2495,9 +2498,10 @@ fn elastic_next(
     if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget <= most {
         return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
+    if budget > base && ((refused == 0 && calm >= ELASTIC_SETTLE) || card > target) {
         // Never under the pool's use, rounded up to a step.
-        let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+        let cushion = if card <= target && calm < ELASTIC_CALM { 4 * ELASTIC_STEP } else { 0 };
+        let floor = base.max(used.next_multiple_of(ELASTIC_STEP).saturating_add(cushion));
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
     }
     budget
@@ -2726,6 +2730,19 @@ mod tests {
         let base = elastic_floor(unlocked, own, target + GIB, target);
         let pressed = elastic_next(unlocked, base, 16 * GIB, GIB, 0, 0, target + GIB, 0, target);
         assert_eq!(pressed, unlocked - ELASTIC_STEP);
+    }
+
+    #[test]
+    fn elastic_returns_large_surpluses_before_releasing_driving_headroom() {
+        let step = ELASTIC_STEP;
+        let next = |budget, calm, refused| {
+            elastic_next(budget * step, step, 16 * step, step + 1, refused, calm, 0, 0, 16 * step)
+        };
+        assert_eq!(next(10, ELASTIC_SETTLE - 1, 0), 10 * step);
+        assert_eq!(next(10, ELASTIC_SETTLE, 0), 9 * step);
+        assert_eq!(next(6, ELASTIC_CALM - 1, 0), 6 * step);
+        assert_eq!(next(6, ELASTIC_SETTLE, 1), 7 * step);
+        assert_eq!(next(6, ELASTIC_CALM, 0), 5 * step);
     }
 
     #[test]
