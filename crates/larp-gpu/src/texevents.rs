@@ -412,8 +412,15 @@ fn shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Arc<Shape>> {
         return s.clone();
     }
     let made = make_shape(key, first, handle).map(Arc::new);
-    SHAPES.lock().unwrap_or_else(|e| e.into_inner()).insert((*key, first, handle), made.clone());
-    made
+    // Two threads may make the same shape at once: the first one cached
+    // stays, so every entry of a description shares one `Arc` and its
+    // footprints (made once, `Shape::footprints`).
+    SHAPES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((*key, first, handle))
+        .or_insert(made)
+        .clone()
 }
 
 /// The shape of a texture of description `key` whose view shows the levels
@@ -1382,8 +1389,24 @@ impl Registry {
 
     /// The starts of the entries whose range meets `[start, end)`.
     fn meeting(&self, start: u64, end: u64) -> Vec<u64> {
-        let before = self.entries.range(..start).next_back().filter(|(a, e)| e.shape.meets(**a, start, end)).map(|(a, _)| *a);
-        before.into_iter().chain(self.entries.range(start..end).map(|(a, _)| *a)).collect()
+        let mut hit = Vec::new();
+        self.each_meeting(start, end, |a, _| hit.push(a));
+        hit
+    }
+
+    /// [`Registry::meeting`] without a list: `f(start, entry)` for each, in
+    /// address order. A placement event (thousands a second while the title
+    /// streams) asks it under the registry lock, mostly to find only its own
+    /// entry: no allocation and no second lookup per entry met.
+    fn each_meeting(&self, start: u64, end: u64, mut f: impl FnMut(u64, &Entry)) {
+        if let Some((&a, e)) = self.entries.range(..start).next_back()
+            && e.shape.meets(a, start, end)
+        {
+            f(a, e);
+        }
+        for (&a, e) in self.entries.range(start..end) {
+            f(a, e);
+        }
     }
 }
 
@@ -2411,6 +2434,36 @@ pub(crate) fn drawn_object(resource: crate::object::This) {
     crate::texlevels::bound(kind, false, tex, (0, mips), 0, 0);
 }
 
+/// The entries other than the one at `address` that a placement of `len`
+/// bytes there meets ([`placed`]): whether there is one, and (diagnostics)
+/// each with its event, for [`follow`].
+#[derive(Default)]
+struct Overlaps {
+    any: bool,
+    #[cfg(feature = "diagnostics")]
+    list: Vec<(u64, u64)>,
+}
+
+impl Overlaps {
+    fn any(&self) -> bool {
+        self.any
+    }
+}
+
+/// [`Overlaps`] of a placement at `address` of `len` bytes, under the
+/// registry lock: allocates only in diagnostics, and only for an overlap.
+fn overlapping(r: &Registry, address: u64, len: u64) -> Overlaps {
+    let mut out = Overlaps::default();
+    r.each_meeting(address, address + len.max(1), |a, _e| {
+        if a != address {
+            out.any = true;
+            #[cfg(feature = "diagnostics")]
+            out.list.push((a, _e.serial));
+        }
+    });
+    out
+}
+
 /// Device method 0x230 wrote `view` (a texture view the registry takes,
 /// [`takes`]): the levels it shows go up, into the host texture made for
 /// them or into the entry's own. Called before the record is written, so a
@@ -2459,14 +2512,10 @@ pub(crate) fn placed(view: &View) {
             Some(_) => (OTHER, None),
             None => (NEW, None),
         };
-        // Other entries this event's range meets, with their events.
-        let others: Vec<(u64, u64)> = r
-            .meeting(address, address + shape.len.max(1))
-            .into_iter()
-            .filter(|&a| a != address)
-            .filter_map(|a| r.entries.get(&a).map(|e| (a, e.serial)))
-            .collect();
-        if !others.is_empty() {
+        // Other entries this event's range meets, with their events (kept
+        // for diagnostics only: else just whether there is one).
+        let others = overlapping(r, address, shape.len);
+        if others.any() {
             add(OVERLAPS, 1);
         }
         (found.0, found.1, others)
@@ -2533,7 +2582,7 @@ pub(crate) fn placed(view: &View) {
         // event or leaves; so are shown levels not there at the read.
         #[cfg(feature = "diagnostics")]
         {
-            for &other in &others {
+            for &other in &others.list {
                 follow(OVERLAP, other, Some((address, serial)), frame, String::new());
             }
         }
@@ -7945,5 +7994,92 @@ mod wave6j_tests {
         assert_eq!(pool.entries.len(), 2);
         assert_eq!(pool.total_bytes, 3 << 20);
         assert!(pool.entries.iter().all(|e| e.buf != 1));
+    }
+}
+
+#[cfg(test)]
+mod overlap_scan_tests {
+    use super::*;
+
+    // One linear RGBA8 64x64 level, no host resource or device required.
+    const KEY: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+
+    fn shape_len() -> u64 {
+        make_shape(&KEY, 0, true).unwrap().len
+    }
+
+    fn registry_at(addresses: &[u64]) -> Registry {
+        let shape = Arc::new(make_shape(&KEY, 0, true).unwrap());
+        let mut r = Registry::default();
+        for (serial, &at) in addresses.iter().enumerate() {
+            let hosted = Arc::new(Hosted::described(Default::default(), KEY, MIP_HANDLE));
+            hosted.enter();
+            r.entries.insert(at, Entry {
+                key: KEY, first: 0, serial: serial as u64 + 1, kind: NEW, shape: shape.clone(), hosted,
+                hash: None, frame: 0,
+                #[cfg(feature = "diagnostics")]
+                chain: Default::default(),
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn each_meeting_visits_what_meeting_lists_in_order() {
+        let (base, len) = (0x10_0000, shape_len());
+        let r = registry_at(&[base - len / 2, base + len / 4, base + 3 * len, base + 9 * len]);
+        for (start, end) in [(base, base + len), (base, base + 1), (base + 2 * len, base + 4 * len), (0, u64::MAX)] {
+            let mut seen = Vec::new();
+            r.each_meeting(start, end, |a, e| {
+                assert_eq!(e.key, KEY);
+                seen.push(a);
+            });
+            assert_eq!(seen, r.meeting(start, end));
+        }
+        assert_eq!(r.meeting(base, base + len), [base - len / 2, base + len / 4]);
+        assert!(r.meeting(base + 5 * len, base + 6 * len).is_empty());
+    }
+
+    #[test]
+    fn a_placement_meeting_only_its_own_entry_has_no_overlap() {
+        let (base, len) = (0x20_0000, shape_len());
+        let r = registry_at(&[base, base + len / 2, base + 4 * len]);
+        // Its own entry and one other.
+        let both = overlapping(&r, base, len);
+        assert!(both.any());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(both.list, [(base + len / 2, 2)]);
+        // Only its own entry (the common refill): nothing, nothing allocated.
+        let own = overlapping(&r, base + 4 * len, len);
+        assert!(!own.any());
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(own.list.capacity(), 0);
+        // A new address whose range reaches an entry after it.
+        assert!(overlapping(&r, base - len / 2, len).any());
+        // Clear of every entry.
+        assert!(!overlapping(&r, base + 8 * len, len).any());
+        // A zero length still meets what starts at its address.
+        assert!(!overlapping(&r, base, 0).any());
+    }
+
+    #[test]
+    fn concurrent_shape_misses_share_one_cached_arc() {
+        // A description no other test caches: 48x48.
+        let key = [3, 0, 0, 0, 48, 0, 48, 0x10001, 28, 1, 0, 1, 0, 0];
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let made: Vec<Arc<Shape>> = (0..8)
+            .map(|_| {
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    shape(&key, 0, true).unwrap()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        let cached = shape(&key, 0, true).unwrap();
+        assert!(made.iter().all(|s| Arc::ptr_eq(s, &cached)));
     }
 }

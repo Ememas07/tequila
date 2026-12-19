@@ -164,6 +164,18 @@ impl SlabRanges {
         Some(slice)
     }
 
+    /// Whether [`SlabRanges::take`] of `len` succeeds. A slab whose free
+    /// bytes in all are short of `len` is passed over without walking its
+    /// spans: in a burst of small buffers most older slabs are packed full.
+    fn fits(&self, len: u64) -> bool {
+        self.bump + len <= USABLE || (self.free.bytes >= len && self.free.spans.values().any(|&n| n >= len))
+    }
+
+    /// Bytes of live or retiring slices.
+    fn used(&self) -> u64 {
+        self.bump - self.free.bytes
+    }
+
     fn retire(&mut self) {
         self.live -= 1;
         self.retiring += 1;
@@ -248,23 +260,31 @@ impl SlabPool {
         }
     }
 
-    /// Tries to allocate `alloc_len` from an existing slab (oldest first so
-    /// newest slabs empty and release first). Returns `(slab_id, offset,
-    /// buffer, data, gpu, needs_zero)`.
-    fn try_take(&mut self, alloc_len: u64) -> Option<(u64, u64, ID3D12Resource, *mut u8, u64, bool)> {
-        for (&slab_id, slab) in &mut self.slabs {
-            if let Some((offset, needs_zero)) = slab.ranges.take(alloc_len) {
-                return Some((
-                    slab_id,
-                    offset,
-                    slab.buffer.clone(),
-                    slab.data,
-                    slab.gpu + offset,
-                    needs_zero,
-                ));
-            }
-        }
-        None
+    /// Tries to allocate `alloc_len` from an existing slab ([`pick`]).
+    /// Returns `(slab_id, offset, buffer, data, gpu, needs_zero)`.
+    fn try_take(&mut self, alloc_len: u64, fullest: bool) -> Option<(u64, u64, ID3D12Resource, *mut u8, u64, bool)> {
+        let slab_id = pick(self.slabs.iter().map(|(&id, slab)| (id, &slab.ranges)), alloc_len, fullest)?;
+        let slab = self.slabs.get_mut(&slab_id)?;
+        let (offset, needs_zero) = slab.ranges.take(alloc_len)?;
+        Some((slab_id, offset, slab.buffer.clone(), slab.data, slab.gpu + offset, needs_zero))
+    }
+}
+
+/// The slab a slice of `len` is cut from, of `slabs` in id order: the
+/// oldest that fits, so the newest slabs empty and are let go first; or,
+/// with `fullest` (the card's memory under pressure,
+/// `crate::cardmem::pressure_level() >= 1`), the one that fits with the
+/// most bytes in use (the oldest of equals), so slices pack into few slabs
+/// and the sparse ones empty and return their 4 MiB sooner. Without
+/// pressure the choice, and so the steady state, is as before.
+fn pick<'a>(slabs: impl Iterator<Item = (u64, &'a SlabRanges)>, len: u64, fullest: bool) -> Option<u64> {
+    let mut fitting = slabs.filter(|(_, ranges)| ranges.fits(len));
+    if fullest {
+        fitting
+            .max_by_key(|&(id, ranges)| (ranges.used(), std::cmp::Reverse(id)))
+            .map(|(id, _)| id)
+    } else {
+        fitting.next().map(|(id, _)| id)
     }
 }
 
@@ -431,11 +451,12 @@ fn eligible_slice(len: u64, readback: bool) -> Option<u64> {
 
 fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Option<DirectAlloc> {
     let finished = crate::host::finished();
+    let fullest = crate::cardmem::pressure_level() >= 1;
     let mut dropped = Vec::new();
     let hit = {
         let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
         pool.drain_retired(finished, &mut dropped);
-        pool.try_take(alloc_len)
+        pool.try_take(alloc_len, fullest)
     };
     drop(dropped);
 
@@ -456,7 +477,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
             // Another recording thread may have made a slab while the device
             // call ran. Pack into it and let ours go after unlocking rather
             // than pin 4 MiB with a single live slice (VODKA v0.8.0).
-            if let Some(hit) = pool.try_take(alloc_len) {
+            if let Some(hit) = pool.try_take(alloc_len, fullest) {
                 drop(pool);
                 drop(buf);
                 hit
@@ -603,6 +624,58 @@ mod tests {
         assert_eq!(f.bytes, 0);
         assert_eq!(f.take(ALIGN), None);
     }
+    #[test]
+    fn fits_matches_take_and_skips_packed_slabs() {
+        let mut ranges = SlabRanges::default();
+        // Packed to the end of the bump, with two separate one-unit holes.
+        while ranges.take(ALIGN).is_some() {}
+        for at in [ALIGN, 4 * ALIGN] {
+            ranges.retire();
+            assert!(!ranges.reclaim(at, ALIGN));
+        }
+        assert_eq!(ranges.free.bytes, 2 * ALIGN);
+        assert!(ranges.fits(ALIGN));
+        // Enough free bytes in all, but no span of two units: no take.
+        assert!(!ranges.fits(2 * ALIGN));
+        assert_eq!(ranges.take(2 * ALIGN), None);
+        // Short in all: rejected before walking spans.
+        assert!(!ranges.fits(3 * ALIGN));
+        assert_eq!(ranges.take(3 * ALIGN), None);
+        assert_eq!(ranges.used(), USABLE - 2 * ALIGN);
+        for len in [ALIGN, ALIGN] {
+            assert!(ranges.fits(len));
+            assert!(ranges.take(len).is_some());
+        }
+        assert!(!ranges.fits(ALIGN));
+        assert_eq!(ranges.take(ALIGN), None);
+        assert_eq!(ranges.used(), USABLE);
+    }
+
+    #[test]
+    fn pressure_packs_into_the_fullest_slab_and_steady_state_keeps_oldest_first() {
+        let mut sparse = SlabRanges::default();
+        sparse.take(ALIGN).unwrap();
+        let mut dense = SlabRanges::default();
+        for _ in 0..8 {
+            dense.take(ALIGN).unwrap();
+        }
+        let mut equal = SlabRanges::default();
+        for _ in 0..8 {
+            equal.take(ALIGN).unwrap();
+        }
+        let mut full = SlabRanges::default();
+        while full.take(ALIGN).is_some() {}
+        let slabs = [(1, &full), (2, &sparse), (3, &dense), (4, &equal)];
+        // Steady state: the oldest that fits, as before.
+        assert_eq!(pick(slabs.into_iter(), ALIGN, false), Some(2));
+        // Under pressure: the fullest that fits (the oldest of equals), so
+        // the sparse slab drains and is let go.
+        assert_eq!(pick(slabs.into_iter(), ALIGN, true), Some(3));
+        assert_eq!(pick([(1, &full)].into_iter(), ALIGN, true), None);
+        assert_eq!(pick([(1, &full)].into_iter(), ALIGN, false), None);
+        assert_eq!(pick(std::iter::empty(), ALIGN, true), None);
+    }
+
     #[test]
     fn readback_and_large_copies_do_not_take_a_slice() {
         assert_eq!(eligible_slice(MAX_PAYLOAD, false), Some(MAX_SLICE));
