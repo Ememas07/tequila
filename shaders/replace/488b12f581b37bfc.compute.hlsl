@@ -1,9 +1,6 @@
 // 488b12f581b37bfc. Reproject a 3x3 material mask and test history depth.
 // One 8x8 tile per group. Both waves share the same one-pixel border.
 // The two low bits of user dword 6 hold the bias of t128 in dwords.
-// Wave 9 DXIL -> cs_6_6 -O3: 639 -> 280 instructions, 4 -> 1 barriers,
-// 21 -> 10 static loads, peak live SSA 32 -> 23 (23 -> 18 excluding handles).
-// Both UAVs matched bitwise over 128 mocked groups in each FMad mode.
 cbuffer UserData : register(b0) { uint4 ud[2]; };
 cbuffer Parameters : register(b128, space1)
 {
@@ -34,17 +31,22 @@ float legacyMul(float a, float b)
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint2 origin = group.xy * 8;
+    float4 vp = viewport;
     // Cull invalid depths once at load time. The mask includes the border
     // even when it lies outside the viewport (texture loads return zero).
+    uint i = lane;
     [loop]
-    for (uint i = lane; i < 100; i += 64)
+    do
     {
         int2 p = origin + uint2(i % 10, i / 10) - 1;
         uint bits = material.Load(int3(p, 0)).y;
-        tileMask[i] = (bits & 3) == 1 ? 1 : ((bits & 7) == 2 ? 4 : 8);
-        bool valid = all(p >= 0) && !any(viewport.xy <= float2(p));
+        // One nibble per low-three-bit material ID, low to high:
+        // 8, 1, 4, 8, 8, 1, 8, 8.
+        tileMask[i] = (0x88188418u >> ((bits & 7) * 4)) & 15;
+        bool valid = all(p >= 0) && !any(vp.xy <= float2(p));
         tileDepth[i] = valid ? depth.Load(int3(p, 0)).x : farthest;
-    }
+        i += 64;
+    } while (i < 100);
     GroupMemoryBarrierWithGroupSync();
 
     uint2 local = uint2(lane & 7, lane >> 3);
@@ -60,21 +62,22 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         uint index = base + tap / 3 + 10 * (tap % 3);
         mask |= tileMask[index];
         float z = tileDepth[index];
-        winner = z > nearest ? tap : winner;
+        // Both coordinates are constants after unrolling.
+        winner = select(z > nearest, ((tap / 3) << 2) | (tap % 3), winner);
         nearest = max(z, nearest);
     }
 
-    uint2 source = nearest > farthest ? pixel + uint2(winner / 3, winner % 3) - 1 : 0;
+    uint2 source = select(nearest > farthest, pixel + uint2(winner >> 2, winner & 3) - 1, 0u);
     float2 delta = motion.Load(int3(source, 0)).xy;
+    uint bias = (ud[1].z & 3) * 4;
+    float2 proj = asfloat(projection.Load2(8 + bias));
     delta *= any(abs(delta) > 0.01f) ? 1.0f : 0.0f;
-    float2 uv = mad(viewport.zw, delta, viewport.zw * (float2(pixel) + 0.5f));
-    float2 history = mad(uv, viewport.xy, -0.5f);
+    float2 uv = mad(vp.zw, delta, vp.zw * (float2(pixel) + 0.5f));
+    float2 history = mad(uv, vp.xy, -0.5f);
     int2 start = int2(floor(history));
     float2 f = frac(history);
     f = select(f >= 1.0f, asfloat(0x3f7fffff), f);
 
-    uint bias = (ud[1].z & 3) * 4;
-    float2 proj = asfloat(projection.Load2(8 + bias));
     float offset = proj.y + 1.0f;
     precise float current = legacyMul(proj.x, rcp(offset - nearest));
 
@@ -87,6 +90,13 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     for (uint j = 0; j < 4; ++j)
     {
         uint2 corner = uint2(j & 1, j >> 1);
+        float wx = select(corner.x != 0, f.x, 1.0f - f.x);
+        float wy = select(corner.y != 0, f.y, 1.0f - f.y);
+        // Both factors are finite fractions. An exact texel center
+        // needs only one history tap and an exact row or column two.
+        float weight = wy * wx;
+        [branch]
+        if (weight == 0.0f) continue;
         int2 p = start + int2(corner);
         bool reject = true;
         [branch]
@@ -97,19 +107,10 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
             float difference = saturate(mad(-proj.x, inverse, current));
             reject = rejection.y < difference;
         }
-        float2 w = select(corner != 0, f, 1.0f - f);
-        float weight = legacyMul(w.y, w.x);
-        if (j == 0)
-        {
-            rejected = reject ? weight : 0.0f;
-            total = weight;
-        }
-        else
-        {
-            rejected = mad(float(reject), weight, rejected);
-            total = weight + total;
-        }
+        rejected += select(reject, weight, 0.0f);
+        total += weight;
     }
     maskTarget[pixel] = asfloat(mask).xxxx;
-    rejectionTarget[pixel] = legacyMul(rejected, rcp(total)).xxxx;
+    // At least one bilinear weight is >= 1/4, so the reciprocal is finite.
+    rejectionTarget[pixel] = (rejected * rcp(total)).xxxx;
 }

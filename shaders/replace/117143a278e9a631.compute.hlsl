@@ -1,7 +1,7 @@
 // ScreenSpaceBentConesCheckerboard, 117143a278e9a631.
 // Two Wave32s shade a 16x8 checkerboard tile. Each wave owns one 8x8
 // confidence cell, so its packed integer reduction needs no LDS atomics.
-// Only the three cross-lane taps for the missing pixels need shared memory.
+// Only horizontal taps can cross waves and need shared memory.
 // Bindings and constants match the promoted Wave 7 translation.
 //
 // Keep the FP32 evaluation order, including the approximate inverse lengths,
@@ -61,6 +61,13 @@ float reduceAngle(float angle)
     return (turns - round(turns)) * TAU;
 }
 
+// Inside half a turn the rounded turn count is zero. Keep both
+// multiplies: cancelling the constants would change FP32 rounding.
+float halfTurnAngle(float angle)
+{
+    return (angle * INV_TAU) * TAU;
+}
+
 float reduceThirdHarmonic(float angle)
 {
     float turns = mad(angle, INV_TAU, -trunc(angle * INV_TAU));
@@ -118,11 +125,13 @@ Slice integrate(Search s, float3 normal, float2 axis, float2 radius)
     float angle = sqrt(1 - c) * p;
     float tilt = side * angle;
 
+    // On [0,1] the polynomial is positive and at most its constant
+    // term (1.5707288). Even tilt +/- HALF_PI stays strictly inside pi.
+    float2 bounds = float2(-HALF_PI, HALF_PI);
+    float2 limit = cos(float2(halfTurnAngle(tilt + bounds.x),
+                              halfTurnAngle(tilt + bounds.y)));
     float2 nearStep = round(radius.x * axis);
     float2 farStep = round(radius.y * axis);
-    float2 bounds = float2(-HALF_PI, HALF_PI);
-    float2 limit = cos(float2(reduceAngle(tilt + bounds.x),
-                              reduceAngle(tilt + bounds.y)));
     float2 h;
     h.x = max(max(horizonTap(s, -nearStep, limit.x), -1), horizonTap(s, -farStep, limit.x));
     h.y = max(max(horizonTap(s,  nearStep, limit.y), -1), horizonTap(s,  farStep, limit.y));
@@ -133,14 +142,14 @@ Slice integrate(Search s, float3 normal, float2 axis, float2 radius)
     float2 ends = tilt + arc;
     float2 triple = mad(ends, 3, -tilt);
     float2 a = float2(reduceThirdHarmonic(triple.x), reduceThirdHarmonic(triple.y));
+    float sn = sin(halfTurnAngle(tilt));
+    float x = mad(16, sn, -sin(a.x)) - sin(a.y);
+    float z = mad(8, c, -cos(a.x)) - cos(a.y);
     float2 shifted = tilt + ends;
     float2 b = float2(reduceAngle(shifted.x), reduceAngle(shifted.y));
-    float sn = sin(reduceAngle(tilt));
-    float x = mad(16, sn, -sin(a.x)) - sin(a.y);
     x = mad(-3, sin(b.y) + sin(b.x), x);
-    x = mad(6, sin(reduceAngle(arc.y)) + sin(reduceAngle(arc.x)), x);
-    float z = mad(8, c, -cos(a.x)) - cos(a.y);
     z = mad(-3, cos(b.y) + cos(b.x), z);
+    x = mad(6, sin(reduceAngle(arc.y)) + sin(reduceAngle(arc.x)), x);
     float2 twice = mad(ends, 2, -tilt);
     float v = -cos(reduceAngle(twice.x)) - cos(reduceAngle(twice.y));
 
@@ -174,6 +183,11 @@ float3 rotateSlice(float3 v, float3 eye)
 
 float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bias, float z)
 {
+    // Both fetches are independent of the projection and eye direction.
+    uint index = (pixel.x & 127) | ((pixel.y & 127) << 7) | ((frame & 7) << 14);
+    uint bits = asuint(noise.Load(index).x);
+    uint4 bytes = uint4(255 * normals.Load(int3(pixel, 0)));
+
     Search s;
     s.center = float2(pixel) + 0.5f;
     s.invSize = invSize;
@@ -184,7 +198,6 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     s.origin = float3(mad(s.projection + s.projection, s.center * s.invSize, -s.projection) * z, z);
     s.eye = -s.origin * rsqrt(max(orderedDot(s.origin, s.origin), MIN_NORMAL));
 
-    uint4 bytes = uint4(255 * normals.Load(int3(pixel, 0)));
     uint packed = (bytes.z << 16) | (bytes.y << 8) | bytes.x;
     float2 oct = mad(asfloat(0x3a000801), float2(packed & 4095, (packed >> 12) & 4095), -1);
     float nz = 1 - (abs(oct.x) + abs(oct.y));
@@ -203,8 +216,6 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     float blend = saturate((pos - neg) * (1.0f / (pos + neg)));
     radius = mad(blend * blend, mad(ao[12].y, material, -base), base);
 
-    uint index = (pixel.x & 127) | ((pixel.y & 127) << 7) | ((frame & 7) << 14);
-    uint bits = asuint(noise.Load(index).x);
     float rotation = (bits & 255) + 0.5f;
     // Fold the half-step into the binary scale. Both the jitter and
     // its second tap are exact for all 256 byte values.
@@ -213,7 +224,8 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     float2 radii = mad(taps * taps, radius, 1.3f);
     float a = rotation * (TAU / 1024);
     Slice first = integrate(s, normal, float2(cos(a), sin(a)), radii);
-    float b = reduceAngle(mad(asfloat(0x3bc90fdb), rotation, HALF_PI));
+    // The last rotation is 255.5 steps, just below another quarter turn.
+    float b = halfTurnAngle(mad(asfloat(0x3bc90fdb), rotation, HALF_PI));
     Slice second = integrate(s, normal, float2(cos(b), sin(b)), radii);
 
     float3 p = rotateSlice(first.bent, s.eye);
@@ -238,19 +250,19 @@ struct Filter
     float lo, hi;
 };
 
-float tapWeight(float z, float pairZ)
+float tapWeight(float z, float pairZ, float invZ)
 {
-    float rel = abs(z - pairZ) * (1.0f / max(1e-5f, z));
+    float rel = abs(z - pairZ) * invZ;
     return saturate(mad(asfloat(0xc0d55555), rel, 1));
 }
 
-void addNeighbor(inout Filter f, uint i, float pairZ, float threshold)
+void addNeighbor(inout Filter f, float4 neighbor, float pairZ, float threshold)
 {
-    float z = linearZ[i];
+    float z = neighbor.w;
     if (threshold > z)
     {
-        float3 n = float3(normalX[i], normalY[i], normalZ[i]);
-        float w = tapWeight(z, pairZ);
+        float3 n = neighbor.xyz;
+        float w = tapWeight(z, pairZ, 1.0f / max(1e-5f, z));
         float l2 = orderedDot(n, n);
         float len = sqrt(l2);
         f.dir = mad(w * rsqrt(l2), n, f.dir);
@@ -266,24 +278,26 @@ float maxAbs(float4 v)
     return max(max(max(abs(v.x), abs(v.y)), abs(v.z)), abs(v.w));
 }
 
-float historyConfidence(float2 xy, float2 prevScale, float2 screen, float z, float threshold, Filter f)
+float historyConfidence(uint2 xy, float2 prevScale, float2 screen, float z, float invZ, float threshold, Filter f)
 {
-    float2 prev = (xy + 0.5f) + motion.Load(int3(xy, 0)).xy;
+    float2 prev = (float2(xy) + 0.5f) + motion.Load(int3(xy, 0)).xy;
     int2 ij = int2(prev);
     if (any(ij < 0) || !all(screen > float2(ij)))
         return 1;
     float4 depths = abs(history.GatherRed(historySampler, prevScale * prev));
+    if (!all(threshold > depths))
+        return 1;
     float4 delta = depths - z;
-    float inv = 1.0f / max(1e-5f, z);
-    float err = min(maxAbs(delta) * inv, maxAbs(ao[16].w + delta) * inv);
-    if (!(err < 0.125f && all(threshold > depths)))
+    float err = min(maxAbs(delta) * invZ, maxAbs(ao[16].w + delta) * invZ);
+    if (!(err < 0.125f))
         return 1;
     float level = float((stencil.Load(int3(ij, 0)).x >> 4) & 3);
     float v = level * (1.0f / 3);
-    float clamped = max(min(v, f.lo), min(max(v, f.lo), f.hi));
+    // Both bounds start at the center length and only expand.
+    float clamped = min(max(v, f.lo), f.hi);
     float diff = abs(mad(1.0f / 3, level, -clamped)) - ao[11].w;
     float r = 1.0f / (ao[11].z - ao[11].w);
-    return saturate(product(diff, isinf(r) ? abs(r) : r));
+    return saturate(product(diff, select(isinf(r), abs(r), r)));
 }
 
 [WaveSize(32)]
@@ -310,7 +324,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float d = abs(depth.Load(int3(coord, 0)).x);
     precise float z = product(scale, 1.0f / (bias - d));
     bool active = d != 0;
-    if (active && all(tile[157].zw != 0))
+    if (active & all(tile[157].zw != 0))
         active = tileMask.Load(int3(coord >> 4, 0)).x == 0;
 
     precise float3 n = 0;
@@ -326,29 +340,37 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     linearZ[i] = z;
     GroupMemoryBarrierWithGroupSync();
 
+    // All 32 lanes participate, including inactive pixels. The lane
+    // mapping above gives each wave eight rows of four samples.
+    float4 below = WaveReadLaneAt(float4(n, z), y == 7 ? lane : lane + 4);
+    float4 above = WaveReadLaneAt(float4(n, z), y == 0 ? lane : lane - 4);
+    // An inactive lane zero always writes confidence one for this cell.
+    bool needHistory = WaveReadLaneFirst(active) && flags.x != 0;
     uint2 pair = pixel ^ uint2(1, 0);
     precise float3 other = n;
     precise float confidence = 1;
     [branch]
     if (active)
     {
-        uint2 pairCoord = uint2(sizes.xy * (screen.zw * float2(pair)));
-        float pairD = abs(depth.Load(int3(pairCoord, 0)).x);
+        uint pairX = uint(sizes.x * (screen.z * float(pair.x)));
+        float pairD = abs(depth.Load(int3(pairX, coord.y, 0)).x);
         float pairZ = product(scale, 1.0f / (bias - pairD));
+        float invZ = 1.0f / max(1e-5f, z);
         Filter f = (Filter)0;
         float l2 = orderedDot(n, n);
         f.lo = f.hi = sqrt(l2);
         // The first tap uses zero-preserving products, the rest use mad.
         if (threshold > z)
         {
-            f.weight = tapWeight(z, pairZ);
+            f.weight = tapWeight(z, pairZ, invZ);
             f.dir = product3(f.weight * n, rsqrt(l2));
             f.lengthSum = f.lo * f.weight;
         }
         int dx = (y & 1) ? -1 : 1;
-        addNeighbor(f, clamp(int(x) + dx, 0, 7) * 8 + y, pairZ, threshold);
-        addNeighbor(f, x * 8 + min(y + 1, 7u), pairZ, threshold);
-        addNeighbor(f, x * 8 + max(int(y) - 1, 0), pairZ, threshold);
+        uint side = clamp(int(x) + dx, 0, 7) * 8 + y;
+        addNeighbor(f, float4(normalX[side], normalY[side], normalZ[side], linearZ[side]), pairZ, threshold);
+        addNeighbor(f, below, pairZ, threshold);
+        addNeighbor(f, above, pairZ, threshold);
         if (f.weight > 0)
         {
             float inv = 1.0f / f.weight;
@@ -356,13 +378,15 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             float len = product(f.lengthSum, inv);
             other = product3(len * mean, rsqrt(orderedDot(mean.yxz, mean.yxz)));
         }
-        if (flags.x != 0)
-            confidence = historyConfidence(pixel, sizes.zw, screen.xy, z, threshold, f);
+        if (needHistory)
+            confidence = historyConfidence(pixel, sizes.zw, screen.xy, z, invZ, threshold, f);
     }
     bentOut[pixel] = float4(mad(n, 0.5f, 0.5f), 0);
     bentOut[pair] = float4(mad(other, 0.5f, 0.5f), 0);
 
-    uint packed = active && confidence >= 0 ? 0xff0000u | uint(255 * confidence) : 0;
+    // Confidence is either one or saturated. An active lane zero thus
+    // contributes at least one count, and its reciprocal is finite.
+    uint packed = select(active, 0xff0000u | uint(255 * confidence), 0u);
     uint sum = WaveActiveSum(packed);
     if (lane == 0)
     {
@@ -370,7 +394,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         {
             float count = float(sum >> 16) * (1.0f / 255);
             float total = float(sum & 65535) * (1.0f / 255);
-            confidence = count > 0 ? product(total, 1.0f / count) : 1;
+            confidence = total * (1.0f / count);
         }
         confidenceOut[pixel >> 3] = float4(saturate(confidence), z, 0, 0);
     }
