@@ -66,11 +66,11 @@
 //! v0.7.0 PR #219, GPL-3.0-or-later). A copy goes to the heap alive with the
 //! fewest free bytes that holds it, so the emptier heaps drain and go with
 //! their last copy instead of being kept by one survivor each ("Copies" at
-//! 1.2 GB on a 12 GB card). The card's heaps are 4 MiB on a tight card or
-//! one over its target and 8 MiB otherwise ([`reuse_capacity`]). A heap kept
-//! for the next copies with none in it is let go by [`sweep`] once idle: at
-//! once past the budget, after 2 s (60 frames) over the target, after 10 s
-//! (300 frames) on a tight card. The heaps reserved (made or being made) are
+//! 1.2 GB on a 12 GB card). The card's heaps are 4 MiB through 12 GiB or
+//! under pressure and 8 MiB otherwise ([`reuse_capacity`]). [`sweep`] lets
+//! empty spares go immediately during spill recovery, after a short idle
+//! period under pressure, and after a longer one on smaller cards.
+//! The heaps reserved (made or being made) are
 //! counted for `crate::cardmem` ([`reserved`]), which prices their growth
 //! since its last look at the card.
 
@@ -307,15 +307,11 @@ impl Free {
         fit_in(self.next, bytes, self.capacity).is_some() || (want == Want::Any && self.dirty.holds(bytes, ALIGN))
     }
 
-    /// The bytes [`Self::take`] may still give: never placed, given back and
-    /// zeroed, and (`Want::Any`) given back not zeroed.
-    fn left(&self, want: Want) -> u64 {
-        let fresh = self.capacity.saturating_sub(self.next);
-        match want {
-            Want::Fresh => fresh,
-            Want::Zeroed => fresh + self.clean.bytes,
-            Want::Any => fresh + self.clean.bytes + self.dirty.bytes,
-        }
+    /// Rank by occupancy after checking eligibility with `holds`. A nearly
+    /// empty slab awaiting zeroing can otherwise look exactly full and
+    /// get pinned by one more small copy. Only `take` grants a range.
+    fn slack(&self) -> u64 {
+        self.capacity.saturating_sub(self.next) + self.clean.bytes + self.dirty.bytes + self.zeroing
     }
 
     /// Keep zeroed ranges separate from never-placed bytes when pressure falls.
@@ -591,7 +587,7 @@ impl<H: Clone> Slabs<H> {
                 if !free.holds(bytes, want) {
                     continue;
                 }
-                free.left(want)
+                free.slack()
             };
             if best.as_ref().is_none_or(|&(most, _)| left < most) {
                 let enough = left == bytes || left <= slab.capacity / 4;
@@ -715,11 +711,15 @@ fn reuse_capacity(tight: bool) -> u64 {
     if tight { CARD_HEAP } else { 2 * CARD_HEAP }
 }
 
-/// A card under [`crate::cardmem::tight_budget`], or one using more than its
-/// target: small card heaps, which go back with their last copy sooner.
-/// Asked outside the heaps' locks.
+/// Keep new heaps small through 12 GiB and during pressure or recovery.
+/// The last published budget lets the usual small-card path avoid a
+/// second look under the card memory lock. Reuse eligibility is unchanged.
 fn card_heaps_tight() -> bool {
-    crate::cardmem::tight_budget() || crate::cardmem::figures().is_none_or(|f| f.budget == 0 || f.used > f.target())
+    crate::cardmem::tight_budget()
+        || crate::texheap::compact_budget(crate::cardmem::last_budget())
+        || crate::cardmem::pressure_level() >= 1
+        || crate::cardmem::recovering()
+        || crate::cardmem::figures().is_none_or(|f| f.budget == 0 || f.used > f.target())
 }
 
 /// The bytes of the copies alive in the card's heaps and of those heaps
@@ -734,26 +734,31 @@ pub(crate) fn reserved() -> u64 {
     COUNTS.reserved.load(Relaxed)
 }
 
-/// Lets go of the card heaps kept for the next copies with none in them,
-/// once idle ([`Slabs::take_idle`]): at once past the budget, after 2 s and
-/// 60 frames over the target, after 10 s and 300 frames on a tight card;
-/// never on a card with room (VODKA v0.8.0 `ownedslab::sweep`,
-/// GPL-3.0-or-later). About once a second (`crate::cardmem::trim`); only
-/// what no other thread holds now.
+/// Require both elapsed time and frames, except when clearing a spill.
+/// Only the last strong reference is eligible, even at zero idle time.
+fn spare_idle(f: crate::cardmem::Figures, tight: bool, level: u32, recovering: bool) -> Option<(u64, u64)> {
+    if f.budget == 0 {
+        None
+    } else if f.over_budget() || recovering {
+        Some((0, 0))
+    } else if level >= 1 || f.used >= f.target() {
+        Some((1_000, 30))
+    } else if tight || crate::texheap::compact_budget(f.budget) {
+        Some((3_000, 90))
+    } else {
+        None
+    }
+}
+
+/// Sweep idle, unreferenced card heaps about once a second on the trim worker.
 pub(crate) fn sweep() {
     if !enabled() {
         return;
     }
-    let Some(f) = crate::cardmem::figures().filter(|f| f.budget != 0) else { return };
-    let (ms, frames) = if f.over_budget() {
-        (0, 0)
-    } else if f.used > f.target() {
-        (2_000, 60)
-    } else if crate::cardmem::tight_budget() {
-        (10_000, 300)
-    } else {
-        return;
-    };
+    let Some(f) = crate::cardmem::figures() else { return };
+    let Some((ms, frames)) = spare_idle(
+        f, crate::cardmem::tight_budget(), crate::cardmem::pressure_level(), crate::cardmem::recovering(),
+    ) else { return };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     let mut gone = Vec::new();
     let card = [&SLABS.0, &UPLOADED.0].into_iter().chain(&OWNED_BINS).chain(&UPLOADED_BINS);
@@ -1801,6 +1806,49 @@ mod tests {
         drop(placing);
         drop(slabs);
         assert_eq!((c.reserved.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn idle_card_spares_follow_pressure_and_spill_recovery() {
+        for budget in [8_u64 << 30, 12 << 30, 16 << 30] {
+            let f = crate::cardmem::Figures { budget, system: budget, used: 0 };
+            let policy = |used, level, recovery| spare_idle(crate::cardmem::Figures { used, ..f }, false, level, recovery);
+            assert_eq!(policy(0, 0, false), (budget <= 12 << 30).then_some((3_000, 90)));
+            assert_eq!(policy(0, 1, false), Some((1_000, 30)));
+            assert_eq!(policy(f.target(), 0, false), Some((1_000, 30)));
+            assert_eq!(policy(budget + 1, 0, false), Some((0, 0)));
+            assert_eq!(policy(0, 0, true), Some((0, 0)));
+        }
+    }
+
+    #[test]
+    fn dirty_or_zeroing_space_does_not_make_a_slab_look_full() {
+        let c = counts();
+        let mut slabs = Slabs::<u32>::with_capacity(c, 8 * ALIGN);
+        let mut made = 0;
+        let mut copies = fill(&mut slabs, 15, ALIGN, Want::Zeroed, &mut made);
+        let mut returned = copies.remove(0);
+        drop(returned.2.take_lease());
+        let first = &copies[0].2.slab;
+        // One reusable hole in heap 1. Heap 2 has a fresh tail but six dirty ranges.
+        let mut free = lock(&first.free);
+        let at = free.dirty.take(ALIGN, ALIGN).unwrap();
+        c.dirty.fetch_sub(ALIGN, Relaxed);
+        free.zeroed(at, ALIGN);
+        drop(free);
+        for copy in &mut copies[8..] {
+            drop(copy.2.take_lease());
+        }
+        let second = slabs.now.as_ref().unwrap();
+        let mut free = lock(&second.free);
+        assert_eq!(free.slack(), 7 * ALIGN);
+        free.dirty.take(ALIGN, ALIGN).unwrap();
+        c.dirty.fetch_sub(ALIGN, Relaxed);
+        free.zeroing += ALIGN;
+        assert_eq!(free.slack(), 7 * ALIGN);
+        drop(free);
+        let placed = slabs.place(ALIGN, || unreachable!()).unwrap();
+        assert_eq!((placed.0, placed.1), (1, 0));
     }
 
     #[test]

@@ -1182,6 +1182,10 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// texture of its own.
 fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
+    open_with_shape(store, r, first, new, shape);
+}
+
+fn open_with_shape(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32), shape: Option<Arc<Shape>>) {
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -1259,9 +1263,12 @@ pub fn hand_out(range: &Range) -> u64 {
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    // A shape always carries the full title layout. Look it up once, before
+    // taking MIPS, so a cache miss never builds this layout under both locks.
+    let shape = crate::texevents::handle_shape(&key, range.first);
+    let mips = shape.as_ref().map_or(0, |s| s.layout().desc.mips);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_with_shape(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)), shape);
         insert(m, record)
     })
 }
@@ -1289,7 +1296,11 @@ fn insert(m: &mut Mips, record: Record) -> u64 {
 /// The record of a mip handle, or the premise its use breaks ([`record`]'s,
 /// or [`OTHER_KIND`] for a loaded handle).
 fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
-    record(m, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
+    mip_record_in(&mut m.slots, handle)
+}
+
+fn mip_record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
+    record_in(slots, handle).and_then(|r| if r.loaded.is_some() { Err(OTHER_KIND) } else { Ok(r) })
 }
 
 /// `handle`'s record goes and its index is free: a handle used from now on
@@ -1424,10 +1435,10 @@ fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32,
 /// complete in the order they were opened.
 pub fn set_levels(handle: u64, first: u32) {
     with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let r = match mip_record_in(&mut m.slots, handle) {
+            Ok(r) => r,
+            Err(kind) => return premise(kind, || format!("set_levels({handle:#x}, {first})")),
+        };
         add(if first < r.target { GROWN } else { SHRUNK }, 1);
         let new = level_delta(r, first);
         open_change(&mut m.store, r, first, new);
@@ -1534,10 +1545,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 pub fn issued(handle: u64) {
     let mut pending = None;
     with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("issued({handle:#x})"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let r = match mip_record_in(&mut m.slots, handle) {
+            Ok(r) => r,
+            Err(kind) => return premise(kind, || format!("issued({handle:#x})")),
+        };
         match r.changes.iter_mut().rev().find(|c| !c.issued) {
             Some(c) => c.issued = true,
             None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
@@ -1575,17 +1586,15 @@ pub fn reads_pending(handle: u64) -> bool {
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
     with_mips(|m| {
-        let pending = match mip_record(m, handle) {
-            Ok(r) => r.changes.iter().any(|c| c.open > 0),
+        let r = match mip_record_in(&mut m.slots, handle) {
+            Ok(r) => r,
             Err(kind) => return premise(kind, || format!("release({handle:#x})")),
         };
-        if pending {
+        if r.changes.iter().any(|c| c.open > 0) {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
         }
         add(RELEASED, 1);
-        if let Ok(r) = record_in(&mut m.slots, handle) {
-            let_go(&mut m.store, r);
-        }
+        let_go(&mut m.store, r);
         free(m, handle);
     });
 }
@@ -1693,15 +1702,14 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let Some(m) = m else {
             return Some(Destination::Title);
         };
-        let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
-        let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
-        match (before, after) {
-            (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
-            }
-            (None, None) => Some(Destination::Title),
-            _ => None,
+        // Live allocations are disjoint. A hit needs only the predecessor
+        // lookup, including when a request crosses its end (refused).
+        if let Some((&a, b)) = m.buffers.range(..=at).next_back()
+            && at < a + b.memory.len
+        {
+            return (end <= a + b.memory.len).then(|| Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }));
         }
+        m.buffers.range(at..end).next().is_none().then_some(Destination::Title)
     });
     found.unwrap_or_else(|| {
         premise(OUTSIDE, || format!("a read into {at:#x}+{len:#x} runs past a mip handle's buffer"));
@@ -1713,7 +1721,7 @@ pub fn destination(at: usize, len: usize) -> Destination {
 /// start to end), joined with those it meets or touches: the bytes it adds
 /// to those covered, and whether it meets bytes already landed.
 fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize, bool) {
-    let joined: Vec<(usize, usize)> =
+    let joined: smallvec::SmallVec<[(usize, usize); 2]> =
         landed.range(..=to).rev().take_while(|&(_, &end)| end >= from).map(|(&s, &e)| (s, e)).collect();
     let (mut start, mut end, mut before, mut twice) = (from, to, 0, false);
     for (s, e) in joined {
@@ -1744,7 +1752,8 @@ pub fn landed(into: Destination, ok: bool) {
         Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
         Check(Box<Check>, Image),
     }
-    type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
+    // Copy the description while locked, then build shifted layouts alongside detiling.
+    type Image = Option<([u32; 14], u32)>;
     let mut pending = None;
     let complete = with_mips(|m| {
         // The hold keeps the memory, so no other buffer starts at its
@@ -1752,12 +1761,13 @@ pub fn landed(into: Destination, ok: bool) {
         // byte of it had landed before, all this request's among them.
         let start = hold.memory.at as usize;
         let (from, len) = (hold.from, hold.len);
-        let Some(b) = m.buffers.get_mut(&start) else {
+        let std::collections::btree_map::Entry::Occupied(mut entry) = m.buffers.entry(start) else {
             premise(OUTSIDE, || {
                 format!("a request of {len:#x} bytes at {from:#x} of a buffer at {start:#x} landed after all its bytes had")
             });
             return None;
         };
+        let b = entry.get_mut();
         let size = b.memory.len;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
@@ -1768,7 +1778,13 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        // A complete first request leaves the table now. Avoid allocating
+        // a coverage tree only to destroy it in the same critical section.
+        let (added, twice) = if b.covered == 0 && len == size {
+            (len, false)
+        } else {
+            cover(&mut b.landed, from, from + len)
+        };
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1783,7 +1799,7 @@ pub fn landed(into: Destination, ok: bool) {
         if b.covered < size {
             return None;
         }
-        let mut b = m.buffers.remove(&start)?;
+        let mut b = entry.remove();
         BUFFERS.fetch_sub(1, Relaxed);
         let handle = b.handle;
         if b.failed {
@@ -1795,7 +1811,7 @@ pub fn landed(into: Destination, ok: bool) {
             if b.failed {
                 return None;
             }
-            let image = (check.shifted && check.first > 0).then(|| (shifted_layout(&check.key, check.first), check.first));
+            let image = (check.shifted && check.first > 0).then_some((check.key, check.first));
             return Some((b, Work::Check(check, image)));
         }
         let Ok(r) = record_in(&mut m.slots, handle) else { return None };
@@ -1805,7 +1821,7 @@ pub fn landed(into: Destination, ok: bool) {
         let pos = r.changes.iter().position(|c| c.id == id)?;
         let c = &r.changes[pos];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
-            let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
+            let image = (r.range.shifted && c.first > 0).then_some((r.key, c.first));
             let new = read_levels(r, c, &shape, b.offset, b.memory.len);
             return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
         }
@@ -1817,19 +1833,18 @@ pub fn landed(into: Destination, ok: bool) {
     confirm_allocations(pending);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
-    let shifted_image = |image: Image| match image {
-        Some((Some(layout), first)) => Some((layout, first)),
-        Some((None, first)) => {
+    let shifted_image = |image: Image| image.and_then(|(key, first)| {
+        let layout = shifted_layout(&key, first);
+        if layout.is_none() {
             premise(PLACE, || {
                 format!(
                     "the layout library knows no console layout of handle {handle:#x}'s description shifted to level \
                      {first}: its read is detiled by the full one"
                 )
             });
-            None
         }
-        None => None,
-    };
+        layout.map(|layout| (layout, first))
+    });
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
     let (id, d, shape, new, origin) = match work {
@@ -3187,7 +3202,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: crate::host::FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -3229,8 +3244,8 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
-        let now = crate::keptagain::now_ms();
-        if self.guard.active() {
+        let now = self.guard.active().then(crate::keptagain::now_ms);
+        if let Some(now) = now {
             self.guard.asked((name.path, name.index, name.first), now, crate::keptagain::limit(self.kept.len()));
         }
         let Some(s) = self.by_name.get_mut(&name) else {
@@ -3249,7 +3264,9 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
-        self.guard.found((name.path, name.index, name.first), now);
+        if let Some(now) = now {
+            self.guard.found((name.path, name.index, name.first), now);
+        }
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -3270,7 +3287,9 @@ impl Store {
         if self.guard.active() {
             self.guard.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), crate::keptagain::limit(self.kept.len()));
         }
-        if let Some(s) = self.by_name.get(&name) {
+        let entry = self.by_name.entry(name);
+        if let std::collections::hash_map::Entry::Occupied(existing) = &entry {
+            let s = existing.get();
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
                 return false;
@@ -3279,7 +3298,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        entry.insert_entry(Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         true
     }
 
@@ -3368,51 +3387,41 @@ impl Store {
         true
     }
 
-    /// The kept textures `which` picks leave the store (counted, as
-    /// [`Store::drop_oldest`]'s): how many.
-    /// (LarpCity PR #5691: heap compaction.)
+    /// Evict cold entries on sparse heaps first. A page can cover thousands
+    /// of cached textures, only a few of whose heaps can drain this frame.
+    /// Stop walking as soon as this pass is full. Budget trim is independent.
     fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
-        let before = self.kept.len();
-        self.kept.retain(|_, name| {
+        self.kept.extract_if(.., |_, name| {
             if let std::collections::hash_map::Entry::Occupied(entry) = self.by_name.entry(*name)
                 && which(entry.get())
             {
-                entry
-                    .remove()
-                    .evict(frame, &mut self.kept_bytes, &mut self.going);
-                return false;
+                entry.remove().evict(frame, &mut self.kept_bytes, &mut self.going);
+                return true;
             }
-            true
-        });
-        (before - self.kept.len()) as u64
+            false
+        }).take(SYNC_TRIM_EVICTIONS).count() as u64
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let now = crate::keptagain::now_ms();
-        let mut skipped = Vec::new();
-        while let Some((since, name)) = self.kept.pop_first() {
-            let protected = self.guard.active() && self.by_name.get(&name).is_some_and(|stored| {
-                self.guard.pass_over((name.path, name.index, name.first), stored.bytes, now)
-            });
-            if protected {
-                skipped.push((since, name));
+        let now = self.guard.active().then(crate::keptagain::now_ms);
+        // Rotate protected entries directly to the back. Visit each at
+        // most once even if every remaining name has a second chance.
+        for _ in 0..self.kept.len() {
+            let (_, name) = self.kept.pop_first()?;
+            let std::collections::hash_map::Entry::Occupied(mut entry) = self.by_name.entry(name) else {
                 continue;
+            };
+            if let Some(now) = now {
+                let key = (name.path, name.index, name.first);
+                if self.guard.pass_over(key, entry.get().bytes, now) {
+                    self.tick += 1;
+                    entry.get_mut().since = self.tick;
+                    self.kept.insert(self.tick, name);
+                    continue;
+                }
+                self.guard.dropped(key, now);
             }
-            for (since, name) in skipped.drain(..) {
-                self.tick = self.tick.max(since).wrapping_add(1);
-                self.kept.insert(self.tick, name);
-                if let Some(stored) = self.by_name.get_mut(&name) { stored.since = self.tick; }
-            }
-            let stored = self.by_name.remove(&name)?;
-            if self.guard.active() {
-                self.guard.dropped((name.path, name.index, name.first), now);
-            }
-            return Some(stored.evict(frame, &mut self.kept_bytes, &mut self.going));
-        }
-        for (since, name) in skipped {
-            self.tick = self.tick.max(since).wrapping_add(1);
-            self.kept.insert(self.tick, name);
-            if let Some(stored) = self.by_name.get_mut(&name) { stored.since = self.tick; }
+            return Some(entry.remove().evict(frame, &mut self.kept_bytes, &mut self.going));
         }
         None
     }
@@ -3737,7 +3746,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // textures each, and the free space between them is the card's memory held
 // for nothing. So while the pools' free space is past their slack
 // (`crate::texheap::compaction_wanted`), the textures of the heaps that hold
-// least (at most half their size, `crate::texheap::sparse`) are moved into
+// least (normally at most half full, `crate::texheap::sparse`) are moved into
 // the free space of fuller heaps, a few each frame: kept ones
 // (`Store::kept`) are dropped, shown ones copied on the card into a texture
 // placed there (`crate::texheap::relocate`, never a new heap) which the
@@ -3758,7 +3767,7 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
 // gone. Textures of several planes are left where they are.
 //
 // The worker checks fragmentation at placement pressure, or at 72%
-// on tight cards if earlier. LARP_COMPACT_TEXTURES=sync always waits
+// through 12 GiB if earlier. LARP_COMPACT_TEXTURES=sync always waits
 // for placement pressure. Both publish on submit. 0 disables
 // compaction, and always forces checks even without pressure.
 
@@ -3864,10 +3873,22 @@ fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, ove
 // Start preventive work earlier only on the worker. Preserve tighter
 // thresholds for small budgets, upscalers and explicit synchronous mode.
 fn scan_threshold(mode: CompactionMode, budget: u64, placement: u64) -> u64 {
-    if mode == CompactionMode::Worker && crate::texheap::tight_texture_budget(budget) {
+    if mode == CompactionMode::Worker && crate::texheap::compact_budget(budget) {
         placement.min(budget * 72 / 100)
     } else {
         placement
+    }
+}
+
+// On a pressured card a half-full cutoff misses heaps just above half
+// after a transition. Periodically let the worker drain these too. Keep
+// regular passes so heaps in that band still serve as destinations for
+// sparser sources (the shim partitions sources and destinations by cutoff).
+fn sparse_cutoff(mode: CompactionMode, budget: u64, pressure: bool, frame: u64) -> u64 {
+    if mode == CompactionMode::Worker && pressure && crate::texheap::compact_budget(budget) && frame.is_multiple_of(4) {
+        625
+    } else {
+        SPARSE_MILLI
     }
 }
 
@@ -3884,8 +3905,12 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let figures = crate::cardmem::figures().map(|f| {
         (f, scan_threshold(mode, f.budget, crate::cardmem::compaction_threshold(f)))
     });
-    let card_over = compaction_pressure(figures, always)?;
-    let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    let budget = figures.map_or(0, |(f, _)| f.budget);
+    let recovery = mode == CompactionMode::Worker && budget != 0 && crate::cardmem::recovering();
+    let card_over = compaction_pressure(figures, always || recovery)?;
+    let level = crate::cardmem::pressure_level();
+    let cutoff = sparse_cutoff(mode, budget, card_over || recovery || level > 0, crate::frame::current());
+    let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS)?;
     if ids.is_empty() || free == 0 {
         return None;
     }
@@ -3895,12 +3920,11 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     // its own capacity before copying one revision per returned id.
     let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
     // Use the same budget sample for the scan and the slack gate.
-    let budget = figures.map_or(0, |(f, _)| f.budget);
     if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over, budget) {
         return None;
     }
     let pressure = Pressure {
-        level: crate::cardmem::pressure_level(),
+        level,
         over_target: card_over,
         at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
     };
@@ -6209,10 +6233,23 @@ mod kept_limit_tests {
     }
 
     #[test]
-    fn a_bounded_submission_trim_leaves_remaining_evictions_for_the_worker() {
-        use super::{Hosted, Name, Stored, SYNC_TRIM_EVICTIONS};
+    fn denser_sources_are_only_sampled_on_pressured_constrained_workers() {
+        use super::{sparse_cutoff, SPARSE_MILLI};
+        use CompactionMode::{UnderPressure, Worker};
+        for budget in [8 * GIB, 12 * GIB] {
+            assert_eq!(sparse_cutoff(Worker, budget, true, 4), 625);
+            assert_eq!(sparse_cutoff(Worker, budget, true, 5), SPARSE_MILLI);
+            assert_eq!(sparse_cutoff(Worker, budget, false, 4), SPARSE_MILLI);
+            assert_eq!(sparse_cutoff(UnderPressure, budget, true, 4), SPARSE_MILLI);
+        }
+        for budget in [0, 12 * GIB + 1, 16 * GIB] {
+            assert_eq!(sparse_cutoff(Worker, budget, true, 4), SPARSE_MILLI);
+        }
+    }
+
+    fn kept_mips(count: usize) -> Mips {
+        use super::{Hosted, Name, Stored};
         let mut m = Mips::default();
-        let count = SYNC_TRIM_EVICTIONS + 3;
         for i in 0..count as u64 {
             let name = Name { path: 0, index: i as u32, first: 0 };
             m.store.kept.insert(i, name);
@@ -6226,6 +6263,50 @@ mod kept_limit_tests {
             });
         }
         m.store.kept_bytes = count as u64;
+        m.store.tick = count as u64;
+        m
+    }
+
+    #[test]
+    fn sparse_eviction_is_bounded_and_preserves_newer_resident_hits() {
+        use super::{Name, SYNC_TRIM_EVICTIONS};
+        let mut m = kept_mips(SYNC_TRIM_EVICTIONS + 3);
+        let store = &mut m.store;
+        let dropped = store.drop_where(2, |s| s.hosted.heap() != 0);
+        assert_eq!(dropped, SYNC_TRIM_EVICTIONS as u64);
+        assert_eq!((store.kept.len(), store.by_name.len(), store.kept_bytes, store.going.bytes), (3, 3, 3, dropped));
+        let name = Name { path: 0, index: SYNC_TRIM_EVICTIONS as u32 + 1, first: 0 };
+        let (hosted, _) = store.find(name, &[0; 14], 0).unwrap();
+        assert_eq!(hosted.heap(), name.index as u64);
+        assert_eq!(store.drop_where(3, |s| s.hosted.heap() != 0), 1);
+        assert_eq!(store.by_name[&name].users, 1);
+        assert_eq!(store.kept_bytes, 1);
+        assert_eq!(store.kept.first_key_value().unwrap().0, &0);
+    }
+
+    #[test]
+    fn protected_entries_rotate_once_and_keep_their_store_keys() {
+        let mut m = kept_mips(3);
+        let store = &mut m.store;
+        store.guard = crate::keptagain::Guard::forced(true);
+        let now = crate::keptagain::now_ms();
+        for i in 0..2 {
+            store.guard.dropped((0, i, 0), now);
+            store.guard.asked((0, i, 0), now, 2);
+        }
+        assert_eq!(store.drop_oldest(1), Some(1));
+        assert_eq!(store.drop_oldest(1), None);
+        assert_eq!(store.kept.values().map(|name| name.index).collect::<Vec<_>>(), [0, 1]);
+        for (since, name) in &store.kept {
+            assert_eq!(store.by_name[name].since, *since);
+        }
+    }
+
+    #[test]
+    fn a_bounded_submission_trim_leaves_remaining_evictions_for_the_worker() {
+        use super::SYNC_TRIM_EVICTIONS;
+        let count = SYNC_TRIM_EVICTIONS + 3;
+        let mut m = kept_mips(count);
         let frame = crate::frame::current();
         m.store.looked = Some(frame);
         let mips = RwLock::new(Some(m));
@@ -6294,13 +6375,13 @@ mod kept_limit_tests {
     }
 
     #[test]
-    fn only_tight_budgets_get_preventive_worker_scans() {
+    fn only_constrained_budgets_get_preventive_worker_scans() {
         use super::scan_threshold;
         for budget in [8 * GIB, 10 * GIB, 10 * GIB + 1, 12 * GIB, 16 * GIB, 24 * GIB] {
             let f = card(budget, 0).unwrap();
             let placement = compaction_threshold_for(f, false);
             let threshold = scan_threshold(CompactionMode::Worker, budget, placement);
-            assert_eq!(threshold, if budget <= 10 * GIB { budget * 72 / 100 } else { placement });
+            assert_eq!(threshold, if budget <= 12 * GIB { budget * 72 / 100 } else { placement });
             assert_eq!(scan_threshold(CompactionMode::UnderPressure, budget, placement), placement);
             assert_eq!(scan_threshold(CompactionMode::Worker, budget, 0), 0);
             let scan = |used| compaction_pressure(Some((Figures { used, ..f }, threshold)), false);
