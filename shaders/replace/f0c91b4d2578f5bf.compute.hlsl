@@ -9,7 +9,7 @@
 // Optimizations vs translated DXIL (4,508 IR insts, 121 raw loads, 29 tex ops, 340 selects, 418 branches):
 // - Native [WaveSize(32)] [numthreads(64, 1, 1)]: eliminates Wave64 LDS emulation completely!
 //   Every 2x2 Morton quad (lanes 4k..4k+3) lives inside one Wave32, so quad reduction uses native
-//   WaveReadLaneAt(v, lane ^ 1) / WaveReadLaneAt(v, lane ^ 2) with zero barriers or groupshared memory.
+//   QuadReadAcrossX / QuadReadAcrossY with zero barriers or groupshared memory.
 // - Replaces two duplicated 27-branch matId switches with a single 32-entry MAT_FLAGS lookup table.
 // - Reduce quad bits before material decode so inactive lanes can retire immediately, even
 //   when an inactive top-left pixel has to write its neighbours' half-resolution mask.
@@ -394,9 +394,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint bits = (matFlags >> 6u) & 3u;
         quad = (bits << ((tid & 3u) * 2u)) | (((gbMetaY & 3u) == 1u) ? 256u : 0u);
     }
-    uint lane = WaveGetLaneIndex();
-    quad |= WaveReadLaneAt(quad, lane ^ 1u);
-    quad |= WaveReadLaneAt(quad, lane ^ 2u);
+    quad |= QuadReadAcrossX(quad);
+    quad |= QuadReadAcrossY(quad);
     if (((quad & 256u) != 0u) & ((tid & 3u) == 0u))
     {
         uavTab1_32[pix >> 1u] = asfloat(quad & 255u);
@@ -417,9 +416,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     float3 Ncoat = float3(0.0f, 0.0f, 1.0f);
     float3 Nwet  = float3(0.0f, 0.0f, 1.0f);
     float3 Ndiff = float3(0.0f, 0.0f, 1.0f);
-    float3 Tvec  = float3(0.0f, 0.0f, 1.0f);
+    // Eyes never have SSS. Reuse its three lanes for the iris tangent
+    // across reflection classification. Other tangents need one scalar.
+    float3 irisTangentOrSss = 0.0f;
+    float tangentRotation = 0.0f;
     float3 baseColor = float3(0.0f, 0.0f, 0.0f);
-    float3 sssEff = float3(1.0f, 1.0f, 1.0f);
 
     float roughBias = 0.0f;
     float rMainOrCar = 0.0f;
@@ -463,10 +464,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             skipWaterRT = (w2 & (1u << (pix.y & 15u))) == 0u;
         }
 
-        // Carry the water predicates and four metadata bits in the same
-        // word as the material. RT mode is uniform across the dispatch.
-        flags = matFlags | (uint(waterMaskBit) << 16u) | (uint(skipWaterRT) << 17u)
-              | ((gbMetaY & 15u) << 20u);
+        // Filtered water has the same RT bypass as type 3. Keep the
+        // original metadata for material decode and lobe selection.
+        uint rtMeta = skipWaterRT ? 3u : (gbMetaY & 15u);
+        flags = matFlags | (uint(waterMaskBit) << 16u) | (rtMeta << 20u);
 
         uint flags5696 = cb5696_d[3].w; // +48 .w
 
@@ -505,8 +506,14 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
         float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
-        Nwet           = decode_oct24(gb1.xyz);
-        auxInvY        = 1.0f - gbAux.y;
+        // Eyes and cars can blend before lobe selection. Otherwise a dry
+        // pixel cannot select Nwet, even when type 2 picks clearcoat.
+        [branch]
+        if ((wetMask > 0.0f) | ((matFlags & 9216u) != 0u))
+        {
+            Nwet = decode_oct24(gb1.xyz);
+        }
+        auxInvY = 1.0f - gbAux.y;
 
         // Material unpacker (unified replacement for L848..L2659).
         baseColor           = baseAlb;
@@ -590,7 +597,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                     float3 irisN = safe_normalize(mad(-rPow, w, w + eyeN), Nbase);
                     float3 blendedN = safe_normalize(lerp(N, irisN, irisMask), Nbase);
                     float3 negRad = -radial;
-                    Tvec   = safe_normalize(negRad - irisN * dot(negRad, irisN), eyeT);
+                    irisTangentOrSss = safe_normalize(negRad - irisN * dot(negRad, irisN), eyeT);
                     float4 cb64 = asfloat(cb5568_d[4]);
                     flags |= 5u;
                     rough0 = cb64.x;
@@ -685,7 +692,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             {
                 uint q2 = (uint)mad(3.98437476f, gbExt.x, 0.00392156886f);
                 float rem2 = saturate(4.04761887f * mad(-0.250980407f, (float)q2, gbExt.x));
-                Tvec = rot_onb_1bit(N, rem2, (q2 & 1u) != 0u);
+                tangentRotation = rem2;
+                flags |= (q2 & 1u) << 17u;
                 aniso = (q2 & 2u) ? -0.800000012f : 0.800000012f;
             }
         }
@@ -702,7 +710,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 // Anisotropic (2, 18, 19).
                 uint q1 = (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
                 aniso = mad(saturate(2.00787401f * mad(-0.501960814f, (float)q1, gbExt.y)), 2.0f, -1.0f);
-                Tvec  = rot_onb_1bit(N, gbExt.x, (q1 & 1u) != 0u);
+                tangentRotation = gbExt.x;
+                flags |= (q1 & 1u) << 17u;
             }
             if ((matFlags & 12u) == 12u)
             {
@@ -763,11 +772,12 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         bool hasSss = false;
         if (hasBit3)
         {
-            sssEff = sssRgb * auxInvY;
+            float3 sssEff = sssRgb * auxInvY;
             if (notUnderwater)
             {
                 sssEff *= (1.0f - wetEff);
             }
+            irisTangentOrSss = sssEff;
             hasSss = any(sssEff > 0.0f);
         }
         lobe0 = select(primaryWet, 3u, select(coatPick, 2u, select(hasSss & !wetPick, 1u, 0u)));
@@ -859,14 +869,18 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     // With RT disabled only a base anisotropic lobe uses the view ray.
     // The underwater test below is reachable only after a failed RT test.
     bool bendCandidate = (lobe0 == 0u) & ((flags & 4u) != 0u);
-    bool rtFlag = true;
+    uint rtType = (flags >> 20u) & 7u;
+    bool filtered = rtFilterMode & ((rtType == 3u) |
+        ((rtType == 4u) & ((flags & 16u) != 0u) & (specRoughAdj > 0.0f)));
+    bool rtFlag = !(rtEnable & ((flags & 1024u) != 0u));
     uint4 frameParams = cb5504_d[24];
     float3 ray = 0.0f;
     float3 cam48 = 0.0f;
+    // Eyes reject RT but may still need underwater depth. Filtered
+    // surfaces only need a ray for anisotropic bending.
+    bool testRT = rtEnable & !filtered;
     [branch]
-    // Foliage and the SSS lobe always keep RT and never bend. Eyes
-    // have neither, so they still resolve underwater depth.
-    if ((rtEnable | bendCandidate) & ((flags & 128u) == 0u) & (lobe0 != 1u))
+    if ((!rtFlag | testRT | bendCandidate) & ((flags & 128u) == 0u) & (lobe0 != 1u))
     {
         // Keep the camera basis, ray and stochastic inputs out of the material paths.
         float2 invWH = asfloat(camBuf.Load2(camBias + 76u));
@@ -883,42 +897,28 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             mad(cam32.z, ndc.x, mad(ndc.y, cam32.w, cam48.x)));
         float3 V = -normalize(ray);
 
-        uint gbufType = (flags >> 20u) & 7u;
-        bool skipWaterRT = (flags & 0x20000u) != 0u;
-
-        // Unified RT reflection acceptance test (replaces 3x frustum + 8x stochastic blocks in L3419..L4242).
-        if (rtEnable)
+        if (rtFlag && testRT && !(rtType == 6u && eval_planar_frustum(envBias, cam48.z, cam48.y, depth, ray)))
         {
-            if ((flags & 1024u) != 0u)
-            {
-                rtFlag = false;
-            }
-            else
-            {
-                bool needEval = !rtFilterMode || (!skipWaterRT && gbufType != 3u &&
-                    !(gbufType == 4u && (flags & 16u) != 0u && specRoughAdj > 0.0f));
-                if (needEval)
-                {
-                    if (!((gbufType == 6u) && eval_planar_frustum(envBias, cam48.z, cam48.y, depth, ray)))
-                    {
-                        bool gbufBit3 = (flags & 0x800000u) != 0u;
-                        bool isType2 = gbufType == 2u;
-                        float4 cb736 = asfloat(cb5504_d[46]);
-                        float2 rc = isType2 ? cb736.zw : cb736.xy;
-                        float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
+            bool gbufBit3 = (flags & 0x800000u) != 0u;
+            bool isType2 = rtType == 2u;
+            float4 cb736 = asfloat(cb5504_d[46]);
+            float2 rc = isType2 ? cb736.zw : cb736.xy;
+            float roughCurve = saturate(mad(rc.x, specRoughAdj, rc.y));
 
-                        float4 rtCurve = asfloat(cb5504_d[select(lobe0 == 3u, 12u, 19u)]);
-                        rtFlag = eval_rt_stochastic(
-                            frameParams.x, pCenter,
-                            gbufBit3, V, specN, specRoughAdj, roughCurve, rtCurve);
-                    }
-                }
-            }
+            float4 rtCurve = asfloat(cb5504_d[select(lobe0 == 3u, 12u, 19u)]);
+            rtFlag = eval_rt_stochastic(
+                frameParams.x, pCenter,
+                gbufBit3, V, specN, specRoughAdj, roughCurve, rtCurve);
         }
 
         // For the base lobe specN is Nbase, including the safe-normalize fallback.
         if (rtFlag & bendCandidate)
         {
+            float3 Tvec = irisTangentOrSss;
+            if ((flags & 1024u) == 0u)
+            {
+                Tvec = rot_onb_1bit(specN, tangentRotation, (flags & (1u << 17u)) != 0u);
+            }
             float3 A = (anisoClamped < 0.0f) ? Tvec : safe_normalize(cross(Tvec, specN), specN);
             float3 bent = cross(cross(A, V), A);
             float r2 = specRough0 * specRough0;
@@ -948,6 +948,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             float3 alb = baseColor;
             if ((flags & 12u) == 12u)
             {
+                float3 sssEff = irisTangentOrSss;
                 float3 c = saturate(25.0f * sssEff * alb);
                 if ((flags & (1u << 19u)) != 0u)
                 {
