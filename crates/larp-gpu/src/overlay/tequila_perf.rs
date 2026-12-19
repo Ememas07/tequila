@@ -944,7 +944,7 @@ pub(super) fn faded([r, g, b, a]: [u8; 4], factor: f32) -> [u8; 4] {
 }
 
 /// The shared Tequila shell: soft shadow, translucent midnight glass, a faint
-/// warm glow, the signature horizon beam on top and a hairline rim.
+/// warm glow and the signature horizon beam on top. No outline.
 pub(super) fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &GlassTheme, opacity: f32) {
     let radius = 12.0 * s;
     canvas.drop_shadow_rounded_rect(
@@ -975,7 +975,6 @@ pub(super) fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &Glas
     canvas.push_clip(beam);
     canvas.fill_rounded_rect_stops_h(beam, beam_h * 0.5, &theme.horizon_stops);
     canvas.pop_clip();
-    canvas.stroke_rounded_rect(shell, radius, 1.0, faded(theme.border_outer, 0.9));
 }
 
 fn draw_logo(canvas: &mut Canvas, x: f32, cy: f32, h: f32) -> Rect {
@@ -1373,7 +1372,6 @@ fn paint_limiter(c: &mut Canvas, r: Rect, s: f32, lim: &LimiterInfo, theme: &Gla
     let sev = severity_rgb(lim.severity, theme);
     let radius = 8.0 * s;
     c.fill_rounded_rect(r, radius, rgba(sev, if theme.is_light { 22 } else { 26 }));
-    c.stroke_rounded_rect(r, radius, 1.0, rgba(sev, if theme.is_light { 70 } else { 60 }));
 
     let x = r.x + 11.0 * s;
     let mut line = r.y + 13.0 * s;

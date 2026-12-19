@@ -1224,7 +1224,6 @@ fn draw_status_chip(
 fn draw_glass_card(canvas: &mut Canvas, rect: Rect, radius: f32, theme: &GlassTheme) {
     use super::tequila_perf::faded;
     canvas.fill_rounded_rect(rect, radius, faded(theme.card_bottom, 0.45));
-    canvas.stroke_rounded_rect(rect, radius, 1.0, faded(theme.border_card, 0.75));
 }
 
 fn paint_settings_card(
@@ -1421,11 +1420,10 @@ fn paint_settings_card(
 
                     // Clickable [Reset] pill
                     let rr = sl.reset_rect;
-                    canvas.stroke_rounded_rect(
+                    canvas.fill_rounded_rect(
                         rr,
                         rr.h * 0.5,
-                        1.0,
-                        if *reset_enabled { theme.border_card } else { theme.divider },
+                        super::tequila_perf::faded(if *reset_enabled { theme.border_card } else { theme.divider }, 0.6),
                     );
                     let (_, rh) = Canvas::measure_text(FontStyle::UiSemi, 11.0 * s, "Reset");
                     canvas.draw_text(
@@ -1451,7 +1449,6 @@ fn paint_settings_card(
                     rgba(theme.accent_primary, if theme.is_light { 30 } else { 54 }),
                     rgba(theme.accent_warm, if theme.is_light { 24 } else { 44 }),
                 );
-                canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.2, theme.border_focus);
                 let chev_size = 7.5 * s;
                 canvas.draw_chevron(
                     pill.x + 14.0 * s,
@@ -1498,7 +1495,6 @@ fn paint_settings_card(
                 let pill_w = (ctrl_x1 - ctrl_x0).min(196.0 * s);
                 let pill = Rect::new(ctrl_x1 - pill_w, rect.center_y() - pill_h * 0.5, pill_w, pill_h);
                 canvas.fill_rounded_rect(pill, pill_h * 0.5, rgba(p.warn, 38));
-                canvas.stroke_rounded_rect(pill, pill_h * 0.5, 1.2, rgba(p.warn, 195));
                 let (_, vh) = Canvas::measure_text(FontStyle::UiSemi, 12.0 * s, prompt);
                 canvas.draw_text(
                     pill.x + pill.w * 0.5,
@@ -1518,7 +1514,6 @@ fn paint_settings_card(
                 let pill = Rect::new(ctrl_x1 - pill_w, rect.center_y() - pill_h * 0.5, pill_w, pill_h);
                 let pill_r = metrics::RADIUS_INNER * s;
                 canvas.fill_rounded_rect(pill, pill_r, rgba(p.warn, if theme.is_light { 24 } else { 32 }));
-                canvas.stroke_rounded_rect(pill, pill_r, 1.0, rgba(p.warn, 130));
                 canvas.fill_circle(pill.x + 11.0 * s, pill.center_y(), 2.8 * s, rgba(p.warn, 255));
                 canvas.draw_text_ellipsis(
                     pill.x + 19.0 * s,
@@ -1538,7 +1533,7 @@ fn paint_settings_card(
                 let pill_w = (vw + 24.0 * s).clamp(58.0 * s, max_w);
                 let pill = Rect::new(ctrl_x1 - pill_w, rect.center_y() - pill_h * 0.5, pill_w, pill_h);
                 if row.selected {
-                    canvas.stroke_rounded_rect(pill, metrics::RADIUS_INNER * s, 1.0, theme.border_focus);
+                    canvas.fill_rounded_rect(pill, metrics::RADIUS_INNER * s, super::tequila_perf::faded(theme.border_focus, 0.22));
                 }
                 let val_rgb = if row.selected { p.fg } else { blend(p.fg, p.fg_muted, 0.25) };
                 if vw <= pill.w - 18.0 * s {
@@ -1798,7 +1793,6 @@ fn paint_inspector_card(
         10.0 * s,
         rgba(eff_rgb, if theme.is_light { 22 } else { 28 }),
     );
-    canvas.stroke_rounded_rect(eff_rect, 10.0 * s, 1.0, rgba(eff_rgb, 92));
     // Left vertical tint accent inside effect callout.
     canvas.fill_rounded_rect(
         Rect::new(eff_rect.x + 1.0, eff_rect.y + 8.0 * s, 3.0 * s, eff_rect.h - 16.0 * s),
@@ -1870,7 +1864,6 @@ fn paint_advisor_card(
         chip_h,
     );
     canvas.fill_rounded_rect(chip, chip_h * 0.5, rgba(lim_rgb, if theme.is_light { 26 } else { 38 }));
-    canvas.stroke_rounded_rect(chip, chip_h * 0.5, 1.0, rgba(lim_rgb, 130));
     canvas.fill_circle(chip.x + 8.0 * s, chip.center_y(), 2.5 * s, rgba(lim_rgb, 255));
     canvas.draw_text(
         chip.x + 15.0 * s,
@@ -2064,7 +2057,6 @@ fn draw_mini_tile(
 ) {
     let p = &theme.palette;
     canvas.fill_rounded_rect(rect, metrics::RADIUS_TILE * s, super::tequila_perf::faded(theme.pill_rail_bg, 0.5));
-    canvas.stroke_rounded_rect(rect, metrics::RADIUS_TILE * s, 1.0, theme.border_card);
     canvas.draw_text(
         rect.x + 11.0 * s,
         rect.y + 5.0 * s,
@@ -2133,7 +2125,6 @@ fn paint_footer(
         }
         let cap = Rect::new(x, cy - cap_h * 0.5, cap_w, cap_h);
         canvas.fill_rounded_rect(cap, metrics::RADIUS_INNER * s, theme.keycap_bg);
-        canvas.stroke_rounded_rect(cap, metrics::RADIUS_INNER * s, 1.0, theme.keycap_border);
         canvas.draw_text(
             cap.x + cap.w * 0.5,
             cap.center_y() - kh * 0.5,
@@ -2310,7 +2301,6 @@ fn draw_achievement(panel: &Panel, s: f32, theme: &GlassTheme) -> Canvas {
         card,
         radius,
     );
-    canvas.stroke_glass_rect(card, radius, s, theme.border_outer, theme.top_sheen);
     canvas.fill_rounded_rect_stops_h(r(35.0, 10.0, 394.0, 2.0), s, &theme.horizon_stops);
 
     // Trophy silhouette with open handles, stem and foot on a tinted medal.
@@ -2345,7 +2335,6 @@ fn draw_achievement(panel: &Panel, s: f32, theme: &GlassTheme) -> Canvas {
     );
     let chip = r(363.0, 35.0, 72.0, 34.0);
     canvas.fill_rounded_rect(chip, 17.0 * s, rgba(accent, 34));
-    canvas.stroke_rounded_rect(chip, 17.0 * s, s, rgba(accent, 108));
     let font = if badge.text.len() > 4 { 14.0 } else { 17.0 };
     let (_, h) = Canvas::measure_text(FontStyle::Numeric, font * s, &badge.text);
     canvas.draw_text(

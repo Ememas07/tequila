@@ -1002,7 +1002,6 @@ impl Canvas {
         let r = track.h * 0.5;
         // Recessed track
         self.fill_rounded_rect(track, r, theme.slider_track);
-        self.stroke_rounded_rect(track, r, 1.0, theme.border_card);
         // Active gradient fill
         let fill_w = (track.w * frac).max(if frac > 0.0 { track.h } else { 0.0 });
         if fill_w > 0.5 {
