@@ -1080,11 +1080,45 @@ pub(crate) struct Tag<'a> {
     pub extent: Extent,
 }
 
+/// Whether a texture `width` x `height` holds a non-empty `extent`: a tag
+/// past its texture, or of nothing, is one Streamline cannot use.
+const fn extent_fits(width: u64, height: u32, extent: Extent) -> bool {
+    extent.width != 0
+        && extent.height != 0
+        && (extent.left as u64) + (extent.width as u64) <= width
+        && (extent.top as u64) + (extent.height as u64) <= height as u64
+}
+
+impl Tag<'_> {
+    fn fits(&self) -> bool {
+        // SAFETY: a live texture of ours.
+        let desc = unsafe { self.texture.GetDesc() };
+        extent_fits(desc.Width, desc.Height, self.extent)
+    }
+}
+
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
+/// copies each there. Depth or motion vectors that cannot be tagged are not
+/// given at all (false: the caller has DLSS-G off for the present, so
+/// Streamline never looks for a `kBufferTypeDepth` or
+/// `kBufferTypeMotionVectors` the frame lacks); an optional input that
+/// cannot be is left out.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
+    if !depth.fits() || !vectors.fits() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                depth = format_args!("{}x{}", depth.extent.width, depth.extent.height),
+                vectors = format_args!("{}x{}", vectors.extent.width, vectors.extent.height),
+                "Streamline: depth or motion vectors outside their texture; DLSS-G off for such frames (said once)"
+            );
+        }
+        return false;
+    }
+    let hudless = hudless.filter(Tag::fits);
+    let distortion = distortion.filter(Tag::fits);
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
         // SAFETY: a live texture of ours.
@@ -1467,6 +1501,19 @@ mod tests {
         assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
         assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
         assert!(!dlssg_result_ok(1));
+    }
+
+    #[test]
+    fn tags_need_a_non_empty_extent_inside_their_texture() {
+        use super::{Extent, extent_fits};
+        let at = |left, top, width, height| Extent { top, left, width, height };
+        assert!(extent_fits(1707, 960, at(0, 0, 1707, 960)));
+        assert!(extent_fits(1920, 1080, at(0, 0, 1707, 960)), "a render region inside a larger copy");
+        assert!(!extent_fits(1707, 960, at(0, 0, 1920, 1080)), "past the texture");
+        assert!(!extent_fits(1707, 960, at(1, 0, 1707, 960)), "offset past the texture");
+        assert!(!extent_fits(1707, 960, at(0, 0, 0, 960)), "empty width");
+        assert!(!extent_fits(1707, 960, at(0, 0, 1707, 0)), "empty height");
+        assert!(!extent_fits(u64::from(u32::MAX), u32::MAX, at(u32::MAX, u32::MAX, u32::MAX, u32::MAX)), "no overflow");
     }
 
     #[test]
