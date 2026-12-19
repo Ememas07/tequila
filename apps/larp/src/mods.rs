@@ -267,7 +267,12 @@ pub fn load_mods() {
         report(event);
     });
     if loaded > 0 {
-        for key in quiet_job_hooks(|key| std::env::var_os(key).is_some(), std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok().as_deref()) {
+        let off = quiet_job_hooks(
+            |key| std::env::var_os(key).is_some(),
+            std::env::var("LARP_MODS_KEEP_JOB_HOOKS").ok().as_deref(),
+            std::env::var("LARP_MODS_DISABLE_JOB_HOOKS").ok().as_deref(),
+        );
+        for key in off {
             // SAFETY: Windows guards its environment block; the switches are
             // read later, when the title's hooks are placed.
             unsafe { std::env::set_var(key, "0") };
@@ -286,20 +291,53 @@ const JOB_HOOKS: &[&str] = &[
     "LARP_SYSDEP_LINKED_RECHECK",
 ];
 
+/// Which [`JOB_HOOKS`] `LARP_MODS_DISABLE_JOB_HOOKS` names: a comma list of
+/// switches, with or without their `LARP_` prefix, any case (`TTAS_SPINFIX`
+/// isolates the spin fix alone). `None` when unset, empty or `all`: every
+/// hook. Unknown names are reported and skipped.
+fn named_job_hooks(list: Option<&str>) -> Option<Vec<&'static str>> {
+    let list = list.map(str::trim).filter(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))?;
+    let mut named = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        let bare = item.get(..5).filter(|p| p.eq_ignore_ascii_case("LARP_")).map_or(item, |_| &item[5..]);
+        match JOB_HOOKS.iter().copied().find(|key| key[5..].eq_ignore_ascii_case(bare)) {
+            Some(key) if !named.contains(&key) => named.push(key),
+            Some(_) => {}
+            None => tracing::warn!(name = item, known = ?JOB_HOOKS, "mods: LARP_MODS_DISABLE_JOB_HOOKS names no job-system hook"),
+        }
+    }
+    Some(named)
+}
+
 /// With mods loaded, the [`JOB_HOOKS`] the user did not set are turned off,
-/// unless `LARP_MODS_KEEP_JOB_HOOKS=1`. Returns the switches to set to `0`.
-fn quiet_job_hooks(is_set: impl Fn(&str) -> bool, keep: Option<&str>) -> Vec<&'static str> {
+/// unless `LARP_MODS_KEEP_JOB_HOOKS=1`. `LARP_MODS_DISABLE_JOB_HOOKS` narrows
+/// that to the hooks it names ([`named_job_hooks`]), so a tester can find the
+/// one that clashes with their mods and keep the others. Returns the switches
+/// to set to `0`.
+fn quiet_job_hooks(is_set: impl Fn(&str) -> bool, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
     if keep.is_some_and(|v| v.trim() == "1") {
         tracing::info!("mods: job-system hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
         return Vec::new();
     }
-    let off: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(|key| !is_set(key)).collect();
-    if !off.is_empty() {
+    let named = named_job_hooks(only);
+    let off: Vec<&'static str> = JOB_HOOKS
+        .iter()
+        .copied()
+        .filter(|key| !is_set(key) && named.as_ref().is_none_or(|n| n.contains(key)))
+        .collect();
+    if named.is_some() {
+        let kept: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(|key| !off.contains(key)).collect();
+        tracing::info!(off = ?off, kept = ?kept, "mods: job-system hooks off as named (LARP_MODS_DISABLE_JOB_HOOKS)");
+        eprintln!("mods: job-system CPU hooks off while mods are loaded: {off:?} (LARP_MODS_DISABLE_JOB_HOOKS).");
+    } else if !off.is_empty() {
         tracing::info!(
             off = ?off,
             "mods: job-system hooks off, they clash with ASI mods (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them)"
         );
         eprintln!("mods: job-system CPU hooks are off while mods are loaded (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them).");
+        eprintln!(
+            "mods: to find the one that clashes, turn off only some, e.g. LARP_MODS_DISABLE_JOB_HOOKS=LARP_TTAS_SPINFIX."
+        );
     }
     off
 }
@@ -342,16 +380,37 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOB_HOOKS, ModEvent, error_meaning, load_folders, load_from, quiet_job_hooks};
+    use super::{JOB_HOOKS, ModEvent, error_meaning, load_folders, load_from, named_job_hooks, quiet_job_hooks};
     use std::path::{Path, PathBuf};
 
     #[test]
     fn mods_turn_off_the_job_hooks_the_user_did_not_set() {
-        let off = quiet_job_hooks(|key| key == "LARP_JOB_FUTEX", None);
+        let off = quiet_job_hooks(|key| key == "LARP_JOB_FUTEX", None, None);
         assert!(!off.contains(&"LARP_JOB_FUTEX"));
         assert!(off.contains(&"LARP_TTAS_SPINFIX"));
         assert_eq!(off.len(), JOB_HOOKS.len() - 1);
-        assert!(quiet_job_hooks(|_| false, Some("1")).is_empty());
+        assert!(quiet_job_hooks(|_| false, Some("1"), None).is_empty());
+    }
+
+    #[test]
+    fn a_named_list_turns_off_only_those_job_hooks() {
+        // Isolate the spin fix: every other hook stays on.
+        assert_eq!(quiet_job_hooks(|_| false, None, Some("LARP_TTAS_SPINFIX")), vec!["LARP_TTAS_SPINFIX"]);
+        assert_eq!(
+            quiet_job_hooks(|_| false, None, Some(" ttas_spinfix , LARP_JOB_FUTEX,bogus,TTAS_SPINFIX ")),
+            vec!["LARP_JOB_FUTEX", "LARP_TTAS_SPINFIX"]
+        );
+        // A hook the user set themselves is never overwritten.
+        assert!(quiet_job_hooks(|key| key == "LARP_TTAS_SPINFIX", None, Some("TTAS_SPINFIX")).is_empty());
+        // Unset, empty or `all`: the 0.4.3 default, every hook.
+        for all in [None, Some(""), Some("  "), Some("ALL")] {
+            assert_eq!(named_job_hooks(all), None);
+            assert_eq!(quiet_job_hooks(|_| false, None, all), JOB_HOOKS);
+        }
+        // Only unknown names: nothing is turned off.
+        assert!(quiet_job_hooks(|_| false, None, Some("nothing")).is_empty());
+        // Keeping them all still wins over a list.
+        assert!(quiet_job_hooks(|_| false, Some("1"), Some("TTAS_SPINFIX")).is_empty());
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {

@@ -1783,163 +1783,158 @@ pub fn sysdep_futex(blake3_hex: &str, base: usize) {
 }
 
 /// The two functions that bind a global block's shared table, as they
-/// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// were; where the title's byte per block is and how many blocks there are
+/// (no blocks until both binds are hooked); rewrites that took the writer
+/// lock, and those of them that found another rewrite holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-/// Written (exclusive) by a serialized rewrite; read (shared) by each
-/// sharded rewrite, so the two kinds never overlap.
-static GLOBAL_TABLE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-/// One lock per global block (retail has 62), each on its own cache line
-/// (`LARP_LOCK_SHARD`, from larp-more-better v0.6.3).
+static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One reader/writer lock per global block (retail has 62), each on its own
+/// cache line.
 #[repr(align(64))]
-struct AlignedMutex(std::sync::Mutex<()>);
-const GLOBAL_TABLE_SHARD_COUNT: usize = 64;
-static GLOBAL_TABLE_SHARDS: [AlignedMutex; GLOBAL_TABLE_SHARD_COUNT] =
-    [const { AlignedMutex(std::sync::Mutex::new(())) }; GLOBAL_TABLE_SHARD_COUNT];
-/// Nested binds that found their block's shard held by another rewrite for
-/// longer than [`NESTED_SHARD_SPINS`] and went on without it.
-static GLOBAL_TABLE_NESTED_GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// How long a nested bind tries for another block's shard (try-lock and a
-/// look at the block's byte each round) before going on without it.
-const NESTED_SHARD_SPINS: u32 = 4096;
-/// Whether list calls are written down (`larp_hle::thin_drain` gives a
-/// guard): unknown until the first serialized rewrite asks.
-static GLOBAL_TABLE_THIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(THIN_UNKNOWN);
-const THIN_UNKNOWN: u8 = 0;
-const THIN_OFF: u8 = 1;
-const THIN_ON: u8 = 2;
-thread_local! {
-    /// This thread is inside a serialized bind that holds the lock (a
-    /// block's setter may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Bitmask of `GLOBAL_TABLE_SHARDS` this thread holds (a nested bind of
-    /// a block it holds goes straight through).
-    static HELD_GLOBAL_SHARDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+struct BlockGate(std::sync::RwLock<()>);
+
+/// Per-block bind gate, adapted from VODKA v0.8.0, GPL-3.0-or-later.
+///
+/// A bind whose block's byte is set takes only its block's read lock, so
+/// binds of different blocks on the recording workers never meet on one
+/// lock. A rewrite holds the outer `writer` (one rewrite at a time, and the
+/// only holder of the deferred lists' table locks, `larp_hle::thin_drain`)
+/// and its block's write lock: a bind of that block waits for the rewrite to
+/// finish instead of reading a half-written table (the one-frame A-pose of
+/// 0.4.0's sharded lock). A nested bind (a setter binding another block)
+/// takes that block's write lock without the writer, and never gives up a
+/// lock to go on unsynchronized.
+struct GlobalTableGate {
+    // A setter can bind other blocks and acquire several thin-list table
+    // locks in arbitrary order. Only one outer rewrite may do that at once.
+    writer: std::sync::Mutex<()>,
+    blocks: [BlockGate; 64],
 }
 
-/// `LARP_LOCK_SHARD` (default off since 0.4.1; `1`/`on`/`true`/`yes` opts in).
-///
-/// Off, every rewrite is serialized as in 0.3.0. Sharded, two rewrites can
-/// run at once, and both give-up paths (a nested bind that stops waiting
-/// for another block's shard, and a deferred-list table owner that breaks a
-/// wait cycle) write a table while a draw may read it: the draw then sees
-/// the entry as null for one frame, which shows on peds as a one-frame
-/// bind pose (A-pose) during ragdoll and cutscenes.
+static GLOBAL_TABLE_GATE: GlobalTableGate = GlobalTableGate::new();
+thread_local! {
+    /// Stripes this setter already holds exclusively, including its parents.
+    static GLOBAL_TABLE_INSIDE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl GlobalTableGate {
+    const fn new() -> Self {
+        Self {
+            writer: std::sync::Mutex::new(()),
+            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+        }
+    }
+
+    /// Binds through `stripe`'s gate: `written` is the block's byte, `drain`
+    /// opens the deferred lists' table ownership for an outer rewrite, and
+    /// `bind` is the title's function.
+    #[inline]
+    fn bind<D, R>(
+        &self,
+        stripe: usize,
+        written: impl Fn() -> bool,
+        drain: impl FnOnce() -> D,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        let stripe = stripe % self.blocks.len();
+        let gate = &self.blocks[stripe].0;
+        let bit = 1u64 << stripe;
+        let inside = GLOBAL_TABLE_INSIDE.get();
+        if inside & bit != 0 {
+            return bind();
+        }
+        // A setter can set the byte before returning. Its write unlock
+        // publishes the table to this read lock. Never cache a
+        // positive result across calls: the same byte is reused every frame.
+        // Once set it stays set until the title drains recording, so the
+        // address-only bind itself needs neither lock.
+        let probe = gate.read().unwrap_or_else(|e| e.into_inner());
+        let ready = written();
+        drop(probe);
+        if ready {
+            return bind();
+        }
+
+        // Never wait for the writer while holding a stripe: the current
+        // setter may need that stripe recursively. Recheck under the writer
+        // before draining, and release it before a losing caller binds.
+        let writer = (inside == 0).then(|| match self.writer.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                global_table_waited();
+                self.writer.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        });
+        if written() {
+            drop(writer);
+            return bind();
+        }
+        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        let drained = writer.as_ref().map(|_| drain());
+        GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let result = bind();
+        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(drained);
+        drop(exclusive);
+        drop(writer);
+        result
+    }
+}
+
+/// Counts a rewrite that found the writer held, said at powers of two.
+fn global_table_waited() {
+    let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if waited.is_power_of_two() {
+        tracing::debug!(
+            "global tables: a frame's first bind waited for another rewrite {waited} times so far, of {} rewrites",
+            GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+        );
+    }
+}
+
+/// `LARP_LOCK_SHARD` (default on since 0.4.4; `0`/`off`/`false`/`no` opts
+/// out). On, each block has its own gate stripe ([`GlobalTableGate`]). Off,
+/// every block shares stripe 0: one lock for all binds, as in 0.4.3.
 fn lock_shard_requested(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
 }
 
 fn lock_shard_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = lock_shard_requested(std::env::var("LARP_LOCK_SHARD").ok().as_deref());
-        tracing::info!(on, "global tables: 64-way sharded bind lock (LARP_LOCK_SHARD)");
+        tracing::info!(on, "global tables: per-block bind gate (LARP_LOCK_SHARD)");
         on
     })
 }
 
-/// Clears this thread's bit of a shard when the bind holding it ends.
-struct ShardMaskGuard(u64);
-
-impl Drop for ShardMaskGuard {
-    fn drop(&mut self) {
-        let _ = HELD_GLOBAL_SHARDS.try_with(|m| m.set(m.get() & !self.0));
-    }
-}
-
-/// Clears this thread's serialized-bind flag when the bind ends.
-struct InsideGuard;
-
-impl Drop for InsideGuard {
-    fn drop(&mut self) {
-        let _ = GLOBAL_TABLE_INSIDE.try_with(|i| i.set(false));
-    }
+/// The gate stripe of block `index`.
+#[inline]
+fn global_table_stripe(sharded: bool, index: usize) -> usize {
+    if sharded { index } else { 0 }
 }
 
 /// Whether block `index`'s byte says its table is written this frame.
 #[inline]
 fn global_block_written(index: usize) -> bool {
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written {
-        // Pairs with the rewriter's last entry stores before its byte.
-        std::sync::atomic::fence(Ordering::Acquire);
-    }
-    written
-}
-
-/// Counts a first bind that found its lock held, said at powers of two.
-fn global_table_waited(what: &str) {
-    let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-    if waited.is_power_of_two() {
-        tracing::debug!(
-            "global tables: a frame's first bind found another thread in {what} {waited} times so far, of {} first binds",
-            GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-        );
-    }
-}
-
-/// How a bind of a block whose table is not yet written this frame runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BindPlan {
-    /// The thread already rewrites (serialized), or already holds this
-    /// block's shard: straight through.
-    Through,
-    /// One rewrite at a time, under the exclusive lock (and with the
-    /// deferred lists' table locks, `larp_hle::thin_drain`).
-    Serialized,
-    /// A first bind on this thread: shared lock, then the block's shard.
-    ShardOuter,
-    /// A bind inside a sharded rewrite, of another block: that block's shard
-    /// by try-lock only, so no two rewrites can wait on each other.
-    ShardNested,
-}
-
-/// Picks the plan. Sharded only where it cannot deadlock or break the
-/// deferred lists: switched on, at most 64 blocks (a block per shard, no
-/// two blocks on one), and once the first serialized rewrite has learnt
-/// whether list calls are written down. With them written down
-/// (`LARP_DEFER_LISTS`) sharded rewrites run at once too: each takes the
-/// tables it writes through `larp_gpu` `thin::table_writing`, which owns a
-/// table per rewrite and never lets two rewrites wait on each other (one
-/// that would goes on without that table's lock, as the title does). Before
-/// that ownership every rewrite stood in one queue behind the exclusive
-/// lock, holding up the translating threads that wait on its tables.
-fn bind_plan(sharded: bool, index: usize, block_count: usize, thin: u8, inside: bool, held: u64) -> BindPlan {
-    if inside {
-        return BindPlan::Through;
-    }
-    let shardable = sharded && block_count <= GLOBAL_TABLE_SHARD_COUNT && index < GLOBAL_TABLE_SHARD_COUNT;
-    if held != 0 {
-        // Inside a sharded rewrite: never the exclusive lock (this thread
-        // holds it shared), never a blocking wait for another shard.
-        return if shardable && held & (1u64 << index) == 0 { BindPlan::ShardNested } else { BindPlan::Through };
-    }
-    if shardable && thin != THIN_UNKNOWN { BindPlan::ShardOuter } else { BindPlan::Serialized }
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Acquire)
+        // SAFETY: this build's byte per block, in its image, protected
+        // against both bind functions by the stripe or the writer lock. The
+        // title clears the byte between frames, so read it anew on each check.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
-///
-/// "One at a time" is per block with `LARP_LOCK_SHARD=1` (opt-in, from
-/// larp-more-better v0.6.3): 64 cache-line locks, one per block, so threads
-/// rewriting different blocks no longer queue on one lock ([`bind_plan`]).
-/// While list calls are written down (`LARP_DEFER_LISTS`, whose table locks
-/// a rewrite takes in any order) the deferred lists own each table for one
-/// rewrite at a time and break any wait cycle between rewrites, so sharded
-/// rewrites run then too (only the first, which learns that, is serialized).
-/// Off by default: see [`lock_shard_requested`] for the one-frame null entry.
+/// one rewrite at a time while the block's byte says its table is not
+/// written this frame ([`GlobalTableGate`]). The first thread rewrites the
+/// table and sets the byte; the others wait, find the byte set and bind the
+/// address alone, so no thread rewrites a table that another already
+/// records draws from (`larp_game::hooks::GlobalTables`).
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1953,147 +1948,12 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    global_table_bound_with(lock_shard_enabled(), index, context, block, original, larp_hle::thin_drain)
-}
-
-/// The bind with its lock plan ([`bind_plan`]); `drain` is
-/// `larp_hle::thin_drain` (a stand-in in tests).
-fn global_table_bound_with<D>(
-    sharded: bool,
-    index: usize,
-    context: u64,
-    block: u64,
-    original: extern "system" fn(u64, u64) -> u64,
-    drain: fn() -> Option<D>,
-) -> u64 {
-    if global_block_written(index) {
-        return original(context, block);
-    }
-    let plan = bind_plan(
-        sharded,
-        index,
-        GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed),
-        GLOBAL_TABLE_THIN.load(Ordering::Acquire),
-        GLOBAL_TABLE_INSIDE.get(),
-        HELD_GLOBAL_SHARDS.get(),
-    );
-    match plan {
-        BindPlan::Through => original(context, block),
-        BindPlan::Serialized => {
-            let held = match GLOBAL_TABLE_LOCK.try_write() {
-                Ok(held) => held,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    global_table_waited("one");
-                    GLOBAL_TABLE_LOCK.write().unwrap_or_else(|e| e.into_inner())
-                }
-            };
-            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-            // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite
-            // writes are kept from the draws being translated until it ends.
-            // Under the exclusive lock: one rewrite at a time takes the
-            // tables' locks, in whatever order it writes them.
-            let drained = drain();
-            // Whether the lists are written down is fixed for the process:
-            // once known to be off, later first binds may shard.
-            let _ = GLOBAL_TABLE_THIN.compare_exchange(
-                THIN_UNKNOWN,
-                if drained.is_some() { THIN_ON } else { THIN_OFF },
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            );
-            GLOBAL_TABLE_INSIDE.set(true);
-            let inside = InsideGuard;
-            let result = original(context, block);
-            drop(inside);
-            drop(drained);
-            drop(held);
-            result
-        }
-        BindPlan::ShardOuter => {
-            // Lock order: the shared lock, then one shard. Nothing else is
-            // waited for while a shard is held (nested binds only try).
-            let shared = GLOBAL_TABLE_LOCK.read().unwrap_or_else(|e| e.into_inner());
-            let shard = &GLOBAL_TABLE_SHARDS[index].0;
-            let held = match shard.try_lock() {
-                Ok(held) => held,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    global_table_waited("its block");
-                    shard.lock().unwrap_or_else(|e| e.into_inner())
-                }
-            };
-            // The thread before us may have just written it.
-            if global_block_written(index) {
-                drop(held);
-                drop(shared);
-                return original(context, block);
-            }
-            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-            let bit = 1u64 << index;
-            HELD_GLOBAL_SHARDS.set(HELD_GLOBAL_SHARDS.get() | bit);
-            let mask = ShardMaskGuard(bit);
-            // Lists written down: this rewrite's tables are kept from the
-            // draws being translated until it ends. Rewrites of other
-            // blocks run alongside; the tables are owned one rewrite at a
-            // time, with no wait cycle between rewrites (`thin::own_table`).
-            // Only the outermost bind opens it (nested ones are inside it).
-            let drained = drain();
-            let result = original(context, block);
-            drop(drained);
-            drop(mask);
-            drop(held);
-            drop(shared);
-            result
-        }
-        BindPlan::ShardNested => {
-            let shard = &GLOBAL_TABLE_SHARDS[index].0;
-            let mut held = None;
-            for spin in 0..NESTED_SHARD_SPINS {
-                match shard.try_lock() {
-                    Ok(guard) => {
-                        held = Some(guard);
-                        break;
-                    }
-                    Err(std::sync::TryLockError::Poisoned(e)) => {
-                        held = Some(e.into_inner());
-                        break;
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => {}
-                }
-                // Its rewrite ended: a plain bind of a written table.
-                if global_block_written(index) {
-                    return original(context, block);
-                }
-                if spin % 64 == 63 {
-                    std::thread::yield_now();
-                } else {
-                    std::hint::spin_loop();
-                }
-            }
-            let Some(held) = held else {
-                // The block's rewrite may be waiting for one this thread
-                // holds: go on as the title does, unlocked, rather than wait.
-                let gave_up = GLOBAL_TABLE_NESTED_GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
-                if gave_up.is_power_of_two() {
-                    tracing::debug!(block = index, gave_up, "global tables: a nested bind went on without its block's lock");
-                }
-                return original(context, block);
-            };
-            if global_block_written(index) {
-                drop(held);
-                return original(context, block);
-            }
-            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-            let bit = 1u64 << index;
-            HELD_GLOBAL_SHARDS.set(HELD_GLOBAL_SHARDS.get() | bit);
-            let mask = ShardMaskGuard(bit);
-            let result = original(context, block);
-            drop(mask);
-            drop(held);
-            result
-        }
-    }
+    GLOBAL_TABLE_GATE.bind(
+        global_table_stripe(lock_shard_enabled(), index),
+        || global_block_written(index),
+        larp_hle::thin_drain,
+        || original(context, block),
+    )
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -2115,7 +1975,7 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         return;
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
-    GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
+    let mut complete = true;
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
         ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
@@ -2125,9 +1985,17 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         // `base`, and no title code runs yet.
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
-            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
+            Err(e) => {
+                complete = false;
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva);
+            }
         }
     }
+    // An unhooked setter does not take part in the gate (VODKA v0.8.0): on a
+    // partial install keep the hooked path conservative (every bind rewrites
+    // under the writer) and never sample a byte the other function could
+    // write unsynchronized.
+    GLOBAL_TABLE_WRITTEN[1].store(if complete { tables.blocks } else { 0 }, Ordering::Release);
 }
 
 /// The two fill functions as they were (graphics, async compute).
@@ -4358,16 +4226,6 @@ mod wave6i_tests {
         }
     }
 
-    #[test]
-    fn lock_shard_is_opt_in() {
-        for raw in [None, Some(""), Some("0"), Some(" off "), Some("FALSE"), Some("No"), Some("typo")] {
-            assert!(!lock_shard_requested(raw), "{raw:?}");
-        }
-        for raw in ["1", " on ", "TRUE", "Yes"] {
-            assert!(lock_shard_requested(Some(raw)), "{raw}");
-        }
-    }
-
     // ---- TTAS lock, MPMC pop, frame heap ----
 
     #[repr(C, align(8))]
@@ -4623,194 +4481,147 @@ mod wave6i_tests {
 
     // ---- global tables ----
 
-    /// Sets the table globals for a test: `blocks` blocks whose bytes are
-    /// `written`, and what is known of the deferred lists.
-    struct Tables {
-        _bytes: Box<[u8; 128]>,
-    }
-
-    impl Tables {
-        fn new(blocks: usize, thin: u8) -> Self {
-            let bytes = Box::new([0u8; 128]);
-            GLOBAL_TABLE_WRITTEN[0].store(bytes.as_ptr() as usize, Ordering::Relaxed);
-            GLOBAL_TABLE_WRITTEN[1].store(blocks, Ordering::Relaxed);
-            GLOBAL_TABLE_THIN.store(thin, Ordering::Release);
-            Self { _bytes: bytes }
+    #[test]
+    fn lock_shard_is_default_on_with_the_usual_opt_outs() {
+        assert!(lock_shard_requested(None));
+        for on in ["1", "on", "yes", "", " true "] {
+            assert!(lock_shard_requested(Some(on)), "{on:?}");
         }
-    }
-
-    impl Drop for Tables {
-        fn drop(&mut self) {
-            GLOBAL_TABLE_WRITTEN[1].store(0, Ordering::Relaxed);
-            GLOBAL_TABLE_WRITTEN[0].store(0, Ordering::Relaxed);
-            GLOBAL_TABLE_THIN.store(THIN_UNKNOWN, Ordering::Release);
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!lock_shard_requested(Some(off)), "{off:?}");
         }
-    }
-
-    fn no_drain() -> Option<()> {
-        None
-    }
-
-    fn some_drain() -> Option<()> {
-        Some(())
+        assert_eq!(global_table_stripe(true, 61), 61);
+        assert_eq!(global_table_stripe(false, 61), 0);
     }
 
     #[test]
-    fn bind_plan_shards_only_where_it_cannot_deadlock() {
-        use BindPlan::*;
-        // First binds.
-        assert_eq!(bind_plan(true, 7, 62, THIN_OFF, false, 0), ShardOuter);
-        assert_eq!(bind_plan(true, 7, 62, THIN_UNKNOWN, false, 0), Serialized, "lists not known yet");
-        assert_eq!(bind_plan(true, 7, 62, THIN_ON, false, 0), ShardOuter, "deferred lists: tables owned per rewrite");
-        assert_eq!(bind_plan(false, 7, 62, THIN_ON, false, 0), Serialized, "LARP_LOCK_SHARD=0 with deferred lists");
-        assert_eq!(bind_plan(false, 7, 62, THIN_OFF, false, 0), Serialized, "LARP_LOCK_SHARD=0");
-        assert_eq!(bind_plan(true, 7, 65, THIN_OFF, false, 0), Serialized, "more blocks than shards");
-        assert_eq!(bind_plan(true, 64, 62, THIN_OFF, false, 0), Serialized);
-        // Nested binds.
-        assert_eq!(bind_plan(true, 7, 62, THIN_OFF, true, 0), Through, "inside a serialized rewrite");
-        assert_eq!(bind_plan(true, 7, 62, THIN_OFF, false, 1 << 7), Through, "its own shard");
-        assert_eq!(bind_plan(true, 11, 62, THIN_OFF, false, 1 << 7), ShardNested);
-        assert_eq!(bind_plan(true, 64, 62, THIN_OFF, false, 1 << 7), Through, "never the exclusive lock while shared");
-        assert_eq!(bind_plan(true, 11, 62, THIN_ON, false, 1 << 7), ShardNested);
-    }
-
-    #[test]
-    fn sharded_global_table_reentrant_same_and_distinct_shards_do_not_deadlock() {
-        let _g = globals();
-        let _tables = Tables::new(62, THIN_OFF);
-        extern "system" fn leaf(_c: u64, b: u64) -> u64 {
-            b.wrapping_add(1)
-        }
-        extern "system" fn nested_same_and_other(c: u64, b: u64) -> u64 {
-            assert_eq!(HELD_GLOBAL_SHARDS.get(), 1 << b);
-            let same = global_table_bound_with(true, b as usize, c, b, leaf, no_drain);
-            let other = global_table_bound_with(true, 11, c, 11, leaf, no_drain);
-            same + other
-        }
-        assert_eq!(global_table_bound_with(true, 7, 0, 7, nested_same_and_other, no_drain), 8 + 12);
-        assert_eq!(HELD_GLOBAL_SHARDS.get(), 0, "every bit given back");
-        // More than 64 blocks: the one serialized lock.
-        GLOBAL_TABLE_WRITTEN[1].store(128, Ordering::Relaxed);
-        assert_eq!(global_table_bound_with(true, 7, 0, 7, leaf, no_drain), 8);
-        assert!(!GLOBAL_TABLE_INSIDE.get());
-    }
-
-    #[test]
-    fn the_first_serialized_rewrite_learns_whether_lists_are_written_down() {
-        let _g = globals();
-        extern "system" fn leaf(_c: u64, b: u64) -> u64 {
-            assert!(GLOBAL_TABLE_INSIDE.get(), "serialized");
-            assert_eq!(HELD_GLOBAL_SHARDS.get(), 0);
-            b
-        }
-        {
-            let _tables = Tables::new(62, THIN_UNKNOWN);
-            global_table_bound_with(true, 3, 0, 3, leaf, some_drain);
-            assert_eq!(GLOBAL_TABLE_THIN.load(Ordering::Acquire), THIN_ON);
-            // Sharded from then on, each outer rewrite opening the deferred
-            // lists' table ownership (`drain`).
-            static DRAINS: AtomicU32 = AtomicU32::new(0);
-            fn counted_drain() -> Option<()> {
-                DRAINS.fetch_add(1, Ordering::SeqCst);
-                Some(())
+    fn six_binders_publish_once_per_reset_even_when_the_byte_repeats() {
+        let gate = GlobalTableGate::new();
+        let barrier = Barrier::new(6);
+        let written = AtomicBool::new(false);
+        let payload = AtomicUsize::new(0);
+        let drains = AtomicUsize::new(0);
+        let failures = AtomicUsize::new(0);
+        let run = |worker| {
+            for frame in 1..=128 {
+                barrier.wait();
+                if worker == 0 {
+                    written.store(false, Ordering::Relaxed);
+                    payload.store(0, Ordering::Relaxed);
+                }
+                barrier.wait();
+                let seen = gate.bind(
+                    61,
+                    || written.load(Ordering::Relaxed),
+                    || drains.fetch_add(1, Ordering::Relaxed),
+                    || {
+                        if !written.load(Ordering::Relaxed) {
+                            written.store(true, Ordering::Relaxed);
+                            std::thread::yield_now();
+                            payload.store(frame, Ordering::Relaxed);
+                        }
+                        payload.load(Ordering::Relaxed)
+                    },
+                );
+                if seen != frame {
+                    failures.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            extern "system" fn sharded(_c: u64, b: u64) -> u64 {
-                assert!(!GLOBAL_TABLE_INSIDE.get(), "not serialized");
-                assert_eq!(HELD_GLOBAL_SHARDS.get(), 1 << b);
-                assert_eq!(DRAINS.load(Ordering::SeqCst), 1, "opened before the rewrite");
-                b
+        };
+        std::thread::scope(|scope| {
+            for worker in 0..6 {
+                scope.spawn(move || run(worker));
             }
-            global_table_bound_with(true, 4, 0, 4, sharded, counted_drain);
-            assert_eq!(GLOBAL_TABLE_THIN.load(Ordering::Acquire), THIN_ON);
-            assert_eq!(HELD_GLOBAL_SHARDS.get(), 0);
-        }
-        {
-            let _tables = Tables::new(62, THIN_UNKNOWN);
-            global_table_bound_with(true, 3, 0, 3, leaf, no_drain);
-            assert_eq!(GLOBAL_TABLE_THIN.load(Ordering::Acquire), THIN_OFF);
-        }
-        assert!(!GLOBAL_TABLE_INSIDE.get());
+        });
+        assert_eq!(failures.load(Ordering::Relaxed), 0);
+        assert_eq!(drains.load(Ordering::Relaxed), 128);
     }
 
     #[test]
-    fn a_written_block_binds_with_no_lock() {
-        let _g = globals();
-        let tables = Tables::new(62, THIN_OFF);
-        extern "system" fn leaf(_c: u64, b: u64) -> u64 {
-            assert!(!GLOBAL_TABLE_INSIDE.get());
-            assert_eq!(HELD_GLOBAL_SHARDS.get(), 0);
-            b
-        }
-        let bytes = tables._bytes.as_ptr() as *mut u8;
-        // SAFETY: the test's own array of block bytes.
-        unsafe { bytes.add(9).write(1) };
-        assert_eq!(global_table_bound_with(true, 9, 0, 9, leaf, no_drain), 9);
+    fn nested_rewrite_covers_both_stripes_and_leaves_other_blocks_available() {
+        let gate = GlobalTableGate::new();
+        let never_drain = || panic!("unexpected second drain");
+        gate.bind(1, || false, || (), || {
+            gate.bind(2, || false, never_drain, || {
+                assert!(gate.blocks[1].0.try_read().is_err());
+                assert!(gate.blocks[2].0.try_read().is_err());
+                gate.bind(1, || panic!("already held"), never_drain, || ());
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        gate.bind(3, || true, never_drain, || {
+                            assert!(gate.writer.try_lock().is_err());
+                            assert!(gate.blocks[3].0.try_write().is_ok());
+                        })
+                    });
+                });
+            });
+        });
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+        assert!(gate.writer.try_lock().is_ok());
     }
 
-    /// Two rewrites of different blocks overlap; two of one block do not.
     #[test]
-    fn distinct_blocks_rewrite_in_parallel_and_one_block_one_at_a_time() {
-        let _g = globals();
-        let _tables = Tables::new(62, THIN_OFF);
-        static INSIDE: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
-        static TOTAL_INSIDE: AtomicU32 = AtomicU32::new(0);
-        static PEAK_TOTAL: AtomicU32 = AtomicU32::new(0);
-        static SAME_BLOCK_OVERLAP: AtomicU32 = AtomicU32::new(0);
-        extern "system" fn rewrite(_c: u64, b: u64) -> u64 {
-            if INSIDE[b as usize].fetch_add(1, Ordering::SeqCst) != 0 {
-                SAME_BLOCK_OVERLAP.fetch_add(1, Ordering::SeqCst);
-            }
-            let now = TOTAL_INSIDE.fetch_add(1, Ordering::SeqCst) + 1;
-            PEAK_TOTAL.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            TOTAL_INSIDE.fetch_sub(1, Ordering::SeqCst);
-            INSIDE[b as usize].fetch_sub(1, Ordering::SeqCst);
-            b
-        }
-        let start = Arc::new(Barrier::new(8));
-        let threads: Vec<_> = (0..8u64)
-            .map(|t| {
-                let start = Arc::clone(&start);
-                std::thread::spawn(move || {
-                    start.wait();
-                    for round in 0..20u64 {
-                        // Blocks 0..3, two threads each: same-block pairs must serialize.
-                        let block = (t + round) % 4;
-                        global_table_bound_with(true, block as usize, 0, block, rewrite, no_drain);
-                    }
+    fn losing_binder_rechecks_and_runs_address_only_bind_outside_writer() {
+        let gate = GlobalTableGate::new();
+        let probes = AtomicUsize::new(0);
+        gate.bind(
+            5,
+            || probes.fetch_add(1, Ordering::Relaxed) != 0,
+            || panic!("completed block drained twice"),
+            || assert!(gate.writer.try_lock().is_ok()),
+        );
+        assert_eq!(probes.load(Ordering::Relaxed), 2);
+    }
+
+    /// A bind of a block being rewritten waits for the rewrite (no null
+    /// entry), while binds of other, written blocks go through meanwhile.
+    #[test]
+    fn a_bind_waits_for_its_blocks_rewrite_but_not_for_other_blocks() {
+        let gate = GlobalTableGate::new();
+        let written = [AtomicBool::new(false), AtomicBool::new(true)];
+        let entry = AtomicUsize::new(0);
+        let (started, finish) = (Barrier::new(2), Barrier::new(2));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                gate.bind(7, || written[0].load(Ordering::Relaxed), || (), || {
+                    // The title's rewrite: null entry first, then the view.
+                    entry.store(0, Ordering::Relaxed);
+                    written[0].store(true, Ordering::Relaxed);
+                    started.wait();
+                    finish.wait();
+                    entry.store(0xABC, Ordering::Relaxed);
                 })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(SAME_BLOCK_OVERLAP.load(Ordering::SeqCst), 0, "one block's table rewritten twice at once");
-        assert!(PEAK_TOTAL.load(Ordering::SeqCst) >= 2, "distinct blocks never overlapped");
+            });
+            started.wait();
+            // Another block's bind is not held up by block 7's rewrite.
+            assert_eq!(gate.bind(8, || written[1].load(Ordering::Relaxed), || (), || 8), 8);
+            let reader = scope.spawn(|| gate.bind(7, || written[0].load(Ordering::Relaxed), || (), || entry.load(Ordering::Relaxed)));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            finish.wait();
+            assert_eq!(reader.join().unwrap(), 0xABC, "read the entry mid-rewrite");
+        });
     }
 
-    /// Two rewrites whose setters each bind the other's block: with blocking
-    /// nested acquisitions this is a lock cycle; here both finish.
     #[test]
-    fn crossed_nested_binds_never_deadlock() {
+    fn a_written_block_binds_without_the_writer() {
         let _g = globals();
-        let _tables = Tables::new(62, THIN_OFF);
-        static BOTH_OUTER: std::sync::OnceLock<Barrier> = std::sync::OnceLock::new();
-        extern "system" fn leaf(_c: u64, b: u64) -> u64 {
-            b
-        }
-        extern "system" fn setter(c: u64, b: u64) -> u64 {
-            // Both threads hold their own block's shard before either nests.
-            BOTH_OUTER.get().unwrap().wait();
-            let other = if b == 20 { 21 } else { 20 };
-            global_table_bound_with(true, other as usize, c, other, leaf, no_drain) + b
-        }
-        let _ = BOTH_OUTER.set(Barrier::new(2));
-        let gave_up_before = GLOBAL_TABLE_NESTED_GAVE_UP.load(Ordering::Relaxed);
-        let a = std::thread::spawn(|| global_table_bound_with(true, 20, 0, 20, setter, no_drain));
-        let b = std::thread::spawn(|| global_table_bound_with(true, 21, 0, 21, setter, no_drain));
-        assert_eq!(a.join().unwrap(), 41);
-        assert_eq!(b.join().unwrap(), 41);
-        assert!(GLOBAL_TABLE_NESTED_GAVE_UP.load(Ordering::Relaxed) > gave_up_before);
+        let bytes = Box::new([0u8; 128]);
+        GLOBAL_TABLE_WRITTEN[0].store(bytes.as_ptr() as usize, Ordering::Relaxed);
+        GLOBAL_TABLE_WRITTEN[1].store(62, Ordering::Release);
+        let bytes = Box::into_raw(bytes);
+        // SAFETY: the test's own array of block bytes.
+        unsafe { (*bytes)[9] = 1 };
+        assert!(global_block_written(9));
+        assert!(!global_block_written(10));
+        assert!(!global_block_written(100), "past the build's blocks");
+        let writer = GLOBAL_TABLE_GATE.writer.lock().unwrap();
+        let bound = GLOBAL_TABLE_GATE.bind(9, || global_block_written(9), || panic!("drained"), || 9);
+        assert_eq!(bound, 9);
+        drop(writer);
+        GLOBAL_TABLE_WRITTEN[1].store(0, Ordering::Release);
+        GLOBAL_TABLE_WRITTEN[0].store(0, Ordering::Relaxed);
+        // SAFETY: from `Box::into_raw` above; nothing reads it any more.
+        drop(unsafe { Box::from_raw(bytes) });
     }
 
     // ---- range patch, mip clamp ----
