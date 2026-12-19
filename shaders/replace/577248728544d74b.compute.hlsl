@@ -127,12 +127,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
     const uint2 maskSize = rawFrame.Load2(900u + b131);
     const uint mx = min(maskSize.x - 1u, x);
-    const uint my = min(maskSize.y - 1u, y >> 4);
+    const uint my = min(maskSize.y - 1u, gid.y >> 1); // Eight rows per group, sixteen per mask bitfield.
     const float d = depthA.Load(int3(x, y, 0)).x;
     const bool isB = (tileMask.Load(int3(mx, my, 0)).x & bit) != 0u;
-    const float2 scale = asfloat(rawView.Load2(76u + b128));
-    precise float u = scale.x * (0.5f + float(x));
-    precise float v = scale.y * (0.5f + float(y));
     precise float Z0 = cbM[26].z * (1.0f / ((cbM[26].w + 1.0f) - d));
     const bool sky = 0.0f >= d;
 
@@ -146,6 +143,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             return;
     }
 
+    const float2 scale = asfloat(rawView.Load2(76u + b128));
+    precise float u = scale.x * (0.5f + float(x));
+    precise float v = scale.y * (0.5f + float(y));
     float3 T, I; // transmittance and exposed in-scatter
     {
         // Jittered footprint of the 4-tap test.
@@ -174,28 +174,32 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const float cw = cbM[145].w;
             const float rz = cbS[12].z;
             const float4 r16 = asfloat(rawView.Load4(16u + b128));
-            const float3 r40 = asfloat(rawView.Load3(40u + b128));
-            const float2 r28 = asfloat(rawView.Load2(32u + b128));
+            const float4 r32 = asfloat(rawView.Load4(32u + b128));
+            const float r48 = asfloat(rawView.Load(48u + b128));
             precise float ny = mad(v, -2.0f, 1.0f);
             precise float nx = mad(u, 2.0f, -1.0f);
             precise float twoC = cw + cw;
             precise float rr = ((cw + 1.0f) + max(rz, 0.0f)) - rz;
             precise float q = mad(rr, rr, -(cw * cw));
             precise float dx = mad(r16.x, nx, mad(ny, r16.y, r16.z));
-            precise float dy = mad(r40.x, nx, mad(ny, r40.y, r40.z));
+            precise float dy = mad(r32.z, nx, mad(ny, r32.w, r48));
             precise float bq = mad(rr, dy, rr * dy);
-            precise float dz = mad(r16.w, nx, mad(ny, r28.x, r28.y));
+            precise float dz = mad(r16.w, nx, mad(ny, r32.x, r32.y));
             precise float a = mad(dy, dy, mad(dx, dx, dz * dz));
             const bool aNz = 0.0f < a; // sum of squares
             precise float disc = mad(bq, bq, (-4.0f * a) * q);
             const bool hit = (0.0f <= disc) && aNz;
-            precise float sq = sqrt(disc);
-            precise float inv = 1.0f / (a + a);
-            precise float e0 = -bq - sq;
-            precise float e1 = sq - bq;
-            precise float t0 = hit ? legacy_mul(e0, inv) : -1.0f;
-            precise float t1 = hit ? legacy_mul(e1, inv) : -1.0f;
-            Z = ((0.0f > t0) && (0.0f > t1)) ? twoC : min(min(twoC, t0), t1);
+            // A miss previously selected two negative roots, hence twoC.
+            Z = twoC;
+            if (hit)
+            {
+                precise float sq = sqrt(disc);
+                precise float inv = 1.0f / (a + a);
+                precise float t0 = legacy_mul(-bq - sq, inv);
+                precise float t1 = legacy_mul(sq - bq, inv);
+                if (!((0.0f > t0) && (0.0f > t1)))
+                    Z = min(min(twoC, t0), t1);
+            }
         }
 
         // 4-tap edge test at the jittered corners: (uL, vT) (uR, vT) (uR, vB) (uL, vB).
@@ -244,10 +248,10 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         else
         {
             [loop]
-            for (uint k = 0; k < 9u; ++k)
+            for (uint shift = 0; shift < 18u; shift += 2u)
             {
-                const float ofx = float(int(TAP_X << (k << 1)) >> 30);
-                const float ofy = float(int(TAP_Y << (k << 1)) >> 30);
+                const float ofx = float(int(TAP_X << shift) >> 30);
+                const float ofy = float(int(TAP_Y << shift) >> 30);
                 precise float pu = mad(texel.x, ofx, u);
                 precise float pv = mad(texel.y, ofy, v);
                 const float2 gu = quad_grad(pu);
