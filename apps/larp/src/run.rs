@@ -7,6 +7,41 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
+// Match title_opt's opt-ins (including the legacy CAS alias). Verification
+// alone does not enable the cache. Skip even the installer's log and stores
+// when no optimization was requested.
+fn title_opt_requested(mut get: impl FnMut(&str) -> Option<String>) -> bool {
+    let mut flag = |key: &str| match get(key)?.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    };
+    flag("LARP_CAS_TO_LOCK_ADD").or_else(|| flag("LARP_RAGE_REFCOUNT_PATCH")) == Some(true)
+        || [
+            "LARP_PSO_CACHE",
+            "LARP_DIV4_PATCH",
+            "LARP_FAST_TANF",
+            "LARP_FAST_SCAN_4DA9EC0",
+            "LARP_RT_COLLECTOR_PREFETCH",
+            "LARP_FAST_SCAN_4D9D9F0",
+        ]
+        .iter()
+        .any(|key| flag(key) == Some(true))
+}
+
+#[test]
+fn title_optimizations_require_an_explicit_switch() {
+    let requested = |vars: &[(&str, &str)]| {
+        title_opt_requested(|key| vars.iter().find(|(name, _)| *name == key).map(|(_, v)| v.to_string()))
+    };
+    assert!(!requested(&[]));
+    assert!(!requested(&[("LARP_PSO_CACHE_VERIFY", "1"), ("LARP_PSO_CACHE", "auto")]));
+    assert!(!requested(&[("LARP_CAS_TO_LOCK_ADD", "off"), ("LARP_RAGE_REFCOUNT_PATCH", "1")]));
+    assert!(requested(&[("LARP_RAGE_REFCOUNT_PATCH", "1")]));
+    assert!(requested(&[("LARP_PSO_CACHE", "1")]));
+    assert!(requested(&[("LARP_FAST_SCAN_4D9D9F0", " YES ")]));
+}
+
 // VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess
 // bypasses the LLVM profile runtime's normal exit handler.
 #[cfg(feature = "pgo-flush")]
@@ -70,15 +105,24 @@ pub fn run(
     }
 
     // Patch only the loader's private copy. The original hash selects the
-    // supported image, and both ends of the table must be file-backed.
+    // supported image, and both ends of each span must be file-backed.
     if hash.as_str() == gi_ultra::BUILD {
-        let start = prepared.info.rva_to_file_offset(gi_ultra::TABLE);
-        let end = prepared.info.rva_to_file_offset(gi_ultra::TABLE + gi_ultra::SIZE as u32 - 1);
-        let table = start.zip(end).and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize));
-        if table.is_some_and(gi_ultra::repair) {
+        let mut repair = |rva: u32, len: usize, fix: fn(&mut [u8]) -> bool| {
+            let start = prepared.info.rva_to_file_offset(rva);
+            let end = prepared.info.rva_to_file_offset(rva + len as u32 - 1);
+            start.zip(end)
+                .and_then(|(lo, hi)| prepared.bytes.get_mut(lo as usize..=hi as usize))
+                .is_some_and(fix)
+        };
+        if repair(gi_ultra::TABLE, gi_ultra::SIZE, gi_ultra::repair) {
             tracing::info!("reflections: restored finite Ultra GI ranges in the prepared image");
         } else {
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
+        }
+        if repair(gi_ultra::PROBE_LATCH_RVA, gi_ultra::PROBE_LATCH_LEN, gi_ultra::repair_probe_latch) {
+            tracing::info!("reflections: repaired screen probe reset for live GI preset changes");
+        } else {
+            tracing::warn!("reflections: unrecognized screen probe reset, leaving it unchanged");
         }
     }
     let images = cfg.cache_subdir("images")?;
@@ -91,6 +135,12 @@ pub fn run(
         Err(error) => tracing::warn!(%error, "dstorage store: cache unavailable, decoding directly"),
     }
     let image = larp_loader::load(&prepared, &images)?;
+    if execute {
+        // SAFETY: load finished TLS redirection and clzero patching. This
+        // thread exclusively owns the mapped image until the hooks below.
+        unsafe { larp_ultrawide::apply_now(image.base()) }.context("applying ultrawide patches")?;
+        larp_ultrawide::settle();
+    }
     // The title's watchdog is fed while a draw or dispatch waits for its
     // pipeline (`larp_gpu::pipeline`, "wait for every pipeline").
     if let Some(heartbeat) = larp_loader::watchdog_heartbeat(image.base(), &prepared.original_hash) {
@@ -358,6 +408,11 @@ pub fn run(
     // vehicle free list's cycle/out-of-bounds checks and lock.
     crate::jobpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    // VODKA #3802 (GPL-3.0-or-later). Pool sizing defaults on, but the
+    // scratch fallback can omit textures on overflow and is opt-in only.
+    if std::env::var_os("LARP_RECORD_POOL_FALLBACK").is_some_and(|v| v == "1") {
+        crate::record_room::install_fallback(&hash, image.base());
+    }
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::vehlock::install();
@@ -427,9 +482,13 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Last of the hooks: other hooks check the entry bytes of the lock and
+    // Other hooks check the entry bytes of the lock and
     // the job pop these replace (`LARP_TTAS_SPINFIX`).
     crate::hooks::spin_fixes(&hash, image.base());
+    // larp-more-better v0.6.3 (GPL-3.0-or-later): after all detours, before title threads.
+    if title_opt_requested(|key| std::env::var(key).ok()) {
+        crate::title_opt::install(&hash, image.base(), image.info());
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
