@@ -87,7 +87,15 @@ const PRESSURE_IDLE_US: u64 = 500_000;
 /// more, while the card recovers from a spill, or past the budget
 /// (`over_budget`, asked only when the rest do not decide).
 fn idle_timeout_for(level: u32, recovering: bool, over_budget: impl FnOnce() -> bool) -> u64 {
-    if level >= 3 || recovering || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+    if level >= 3 || recovering || over_budget() {
+        PRESSURE_IDLE_US
+    } else if level == 2 {
+        // Pressure can linger at the margin after a burst. Keep a full
+        // second of reuse for quick reversals before returning tiles.
+        1_000_000
+    } else {
+        NORMAL_IDLE_US
+    }
 }
 
 fn idle_timeout_us() -> u64 {
@@ -759,7 +767,9 @@ mod tests {
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
         assert_eq!(idle_timeout_for(0, false, || false), 2_000_000);
-        assert_eq!(idle_timeout_for(2, false, || false), 2_000_000);
+        assert_eq!(idle_timeout_for(1, false, || false), 2_000_000);
+        assert_eq!(idle_timeout_for(2, false, || false), 1_000_000);
+        assert_eq!(idle_timeout_for(2, false, || true), PRESSURE_IDLE_US);
         assert_eq!(idle_timeout_for(0, false, || true), 500_000);
         assert_eq!(idle_timeout_for(3, false, || unreachable!()), 500_000);
         assert_eq!(idle_timeout_for(4, false, || unreachable!()), 500_000);
@@ -787,8 +797,8 @@ mod tests {
         let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, false, || over));
         assert_eq!(cutoff(500_000, false), None);
         assert_eq!(cutoff(500_000, true), Some(at));
-        assert_eq!(cutoff(1_999_999, false), None);
-        assert_eq!(cutoff(2_000_000, false), Some(at));
+        assert_eq!(cutoff(999_999, false), None);
+        assert_eq!(cutoff(1_000_000, false), Some(at));
         assert_eq!(cutoff(2_000_000, true), Some(at + 1_500_000));
     }
 
