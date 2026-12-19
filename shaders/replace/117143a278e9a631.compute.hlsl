@@ -1,7 +1,7 @@
 // ScreenSpaceBentConesCheckerboard, 117143a278e9a631.
 // Two Wave32s shade a 16x8 checkerboard tile. Each wave owns one 8x8
 // confidence cell, so its packed integer reduction needs no LDS atomics.
-// Only horizontal taps can cross waves and need shared memory.
+// Stage all three neighbors in shared memory and read one tap at a time.
 // Bindings and constants match the promoted Wave 7 translation.
 //
 // Keep the FP32 evaluation order, including the approximate inverse lengths,
@@ -183,11 +183,6 @@ float3 rotateSlice(float3 v, float3 eye)
 
 float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bias, float z)
 {
-    // Both fetches are independent of the projection and eye direction.
-    uint index = (pixel.x & 127) | ((pixel.y & 127) << 7) | ((frame & 7) << 14);
-    uint bits = asuint(noise.Load(index).x);
-    uint4 bytes = uint4(255 * normals.Load(int3(pixel, 0)));
-
     Search s;
     s.center = float2(pixel) + 0.5f;
     s.invSize = invSize;
@@ -198,6 +193,7 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     s.origin = float3(mad(s.projection + s.projection, s.center * s.invSize, -s.projection) * z, z);
     s.eye = -s.origin * rsqrt(max(orderedDot(s.origin, s.origin), MIN_NORMAL));
 
+    uint4 bytes = uint4(255 * normals.Load(int3(pixel, 0)));
     uint packed = (bytes.z << 16) | (bytes.y << 8) | bytes.x;
     float2 oct = mad(asfloat(0x3a000801), float2(packed & 4095, (packed >> 12) & 4095), -1);
     float nz = 1 - (abs(oct.x) + abs(oct.y));
@@ -216,6 +212,8 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     float blend = saturate((pos - neg) * (1.0f / (pos + neg)));
     radius = mad(blend * blend, mad(ao[12].y, material, -base), base);
 
+    uint index = (pixel.x & 127) | ((pixel.y & 127) << 7) | ((frame & 7) << 14);
+    uint bits = asuint(noise.Load(index).x);
     float rotation = (bits & 255) + 0.5f;
     // Fold the half-step into the binary scale. Both the jitter and
     // its second tap are exact for all 256 byte values.
@@ -241,7 +239,7 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     return product3(len * world, rsqrt(orderedDot(world.yxz, world.yxz)));
 }
 
-groupshared float normalX[64], normalY[64], normalZ[64], linearZ[64];
+groupshared float normalX[64], normalY[64], normalZ[64], linearZ[64], normalLen2[64];
 
 struct Filter
 {
@@ -256,14 +254,14 @@ float tapWeight(float z, float pairZ, float invZ)
     return saturate(mad(asfloat(0xc0d55555), rel, 1));
 }
 
-void addNeighbor(inout Filter f, float4 neighbor, float pairZ, float threshold)
+void addNeighbor(inout Filter f, uint i, float pairZ, float threshold)
 {
-    float z = neighbor.w;
+    float z = linearZ[i];
     if (threshold > z)
     {
-        float3 n = neighbor.xyz;
+        float3 n = float3(normalX[i], normalY[i], normalZ[i]);
         float w = tapWeight(z, pairZ, 1.0f / max(1e-5f, z));
-        float l2 = orderedDot(n, n);
+        float l2 = normalLen2[i];
         float len = sqrt(l2);
         f.dir = mad(w * rsqrt(l2), n, f.dir);
         f.lengthSum = mad(len, w, f.lengthSum);
@@ -338,12 +336,11 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     normalY[i] = n.y;
     normalZ[i] = n.z;
     linearZ[i] = z;
+    // Each normal is reused by three taps. Share its ordered dot too.
+    precise float centerLen2 = orderedDot(n, n);
+    normalLen2[i] = centerLen2;
     GroupMemoryBarrierWithGroupSync();
 
-    // All 32 lanes participate, including inactive pixels. The lane
-    // mapping above gives each wave eight rows of four samples.
-    float4 below = WaveReadLaneAt(float4(n, z), y == 7 ? lane : lane + 4);
-    float4 above = WaveReadLaneAt(float4(n, z), y == 0 ? lane : lane - 4);
     // An inactive lane zero always writes confidence one for this cell.
     bool needHistory = WaveReadLaneFirst(active) && flags.x != 0;
     uint2 pair = pixel ^ uint2(1, 0);
@@ -357,7 +354,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         float pairZ = product(scale, 1.0f / (bias - pairD));
         float invZ = 1.0f / max(1e-5f, z);
         Filter f = (Filter)0;
-        float l2 = orderedDot(n, n);
+        float l2 = centerLen2;
         f.lo = f.hi = sqrt(l2);
         // The first tap uses zero-preserving products, the rest use mad.
         if (threshold > z)
@@ -368,9 +365,9 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         }
         int dx = (y & 1) ? -1 : 1;
         uint side = clamp(int(x) + dx, 0, 7) * 8 + y;
-        addNeighbor(f, float4(normalX[side], normalY[side], normalZ[side], linearZ[side]), pairZ, threshold);
-        addNeighbor(f, below, pairZ, threshold);
-        addNeighbor(f, above, pairZ, threshold);
+        addNeighbor(f, side, pairZ, threshold);
+        addNeighbor(f, i + uint(y < 7), pairZ, threshold);
+        addNeighbor(f, i - uint(y > 0), pairZ, threshold);
         if (f.weight > 0)
         {
             float inv = 1.0f / f.weight;
