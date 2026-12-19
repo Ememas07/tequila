@@ -23,18 +23,32 @@
 //! before submission `n`'s cut is seen by `n` whole, exactly as a copy queued
 //! then would be.
 //!
-//! Per [`SPAN`]-byte stripe of the heap, two marks, each a host submission
-//! number:
-//! - `COPY`: the submission whose cut took the newest queued copy into the
-//!   stripe, or [`PENDING`] while that copy waits for a cut. Its copy has run
+//! Two marks, each a host submission number, over stripes of two sizes:
+//! - `COPY`, per [`COPY_SPAN`]-byte stripe: the submission whose cut took the
+//!   newest queued copy into the stripe, or [`PENDING`] while that copy waits
+//!   for a cut. Its copy has run
 //!   once that submission has finished (`crate::host::finished`). Until then
 //!   a write in place could be overwritten by that older copy, so the stripe
 //!   is queued.
-//! - `DIRECT`: the first submission that can see the stripe's newest write
-//!   in place: the one after the newest cut when the write was decided. While
+//! - `DIRECT`, per [`SPAN`]-byte stripe: the first submission that can see
+//!   the stripe's newest write in place: the one after the newest cut when the
+//!   write was decided. While
 //!   that submission is cut and not finished, a write in place could change
 //!   bytes it reads, so the stripe is queued instead, as today: its copy goes
 //!   with the next cut.
+//!
+//! Why two sizes (D-O12). A queued copy writes exactly the bytes it was
+//! queued with (`Feed::push_queued` marks every byte of it, bridged gaps and
+//! staging tails included), so `COPY` is about which bytes a copy not yet run
+//! could overwrite: nothing finer than the copy itself, and a page is plenty.
+//! At 64 KiB, one ~210-byte queued copy held 2,048 neighbouring descriptors
+//! queued until its submission finished, and every announcement into that
+//! stripe meanwhile queued a copy of its own and re-armed it: a stripe the
+//! title writes every frame never came back to writes in place (live Wave C
+//! steady: 1,657 ranges of 0.34 MB a frame queued for a pending copy, sent as
+//! 1,365 copies). `DIRECT` guesses which bytes a submission in flight reads,
+//! and stays as coarse as before ([`SPAN`]): no finer page is ever used for
+//! that guess.
 //!
 //! Title submissions waiting in submit-ahead's line (or held at a memory
 //! wait) are not counted as in flight, on purpose: none of them is cut yet,
@@ -55,9 +69,16 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
-/// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
+/// Bytes of a `DIRECT` stripe: the heap's title range is cut into stripes of
+/// this size from address 0. Its size is the margin of the in-flight guess
+/// (a submission in flight may read anywhere in a stripe it is the first to
+/// see a write in place in), so it is never made finer.
 const SPAN: usize = 64 << 10;
+
+/// Bytes of a `COPY` stripe (and of the scratch's [`Held`] stripes): a queued
+/// copy's own bytes, rounded out to a page. Divides [`SPAN`].
+const COPY_SPAN: usize = 4 << 10;
+const _: () = assert!(COPY_SPAN <= SPAN && SPAN.is_multiple_of(COPY_SPAN));
 
 /// CPU-mapped card memory for the fed heap (`LARP_HEAP_DIRECT`; adapted from
 /// VGLALALA/vodka-rdna#79, @ddxsuperman). On by default: across 25+
@@ -108,48 +129,51 @@ enum Verdict {
     InFlight,
 }
 
-/// The two marks of every stripe of the heap.
+/// The marks of the heap: `COPY` per [`COPY_SPAN`] stripe, `DIRECT` per
+/// [`SPAN`] stripe.
 struct Marks {
     copy: Box<[AtomicU64]>,
     direct: Box<[AtomicU64]>,
 }
 
-fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
-    from / SPAN..=(to - 1) / SPAN
+/// The `span`-byte stripes heap offsets `[from, to)` (`from < to`) touch.
+fn stripes_of(from: usize, to: usize, span: usize) -> std::ops::RangeInclusive<usize> {
+    from / span..=(to - 1) / span
 }
 
 impl Marks {
     /// For a heap of `heap_len` bytes whose first fill is queued: every
     /// stripe waits for its cut.
     fn new(heap_len: usize) -> Marks {
-        let stripes = heap_len.div_ceil(SPAN);
         Marks {
-            copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
-            direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
+            copy: (0..heap_len.div_ceil(COPY_SPAN)).map(|_| AtomicU64::new(PENDING)).collect(),
+            direct: (0..heap_len.div_ceil(SPAN)).map(|_| AtomicU64::new(0)).collect(),
         }
     }
 
     /// Heap offsets `[from, to)` (`from < to`) against submissions cut up to
-    /// `cut` and finished up to `finished`.
+    /// `cut` and finished up to `finished`: [`may_write`] over every stripe
+    /// of either size they touch, a pending copy first.
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
-        let mut verdict = Verdict::InPlace;
-        for s in stripes_of(from, to) {
-            let (Some(c), Some(d)) = (self.copy.get(s), self.direct.get(s)) else { return Verdict::CopyPending };
-            let (c, d) = (c.load(Relaxed), d.load(Relaxed));
-            if !may_write(c, d, finished, cut) {
-                if c > finished {
-                    return Verdict::CopyPending;
-                }
-                verdict = Verdict::InFlight;
+        for s in stripes_of(from, to, COPY_SPAN) {
+            let Some(c) = self.copy.get(s) else { return Verdict::CopyPending };
+            if !may_write(c.load(Relaxed), 0, finished, cut) {
+                return Verdict::CopyPending;
             }
         }
-        verdict
+        for s in stripes_of(from, to, SPAN) {
+            let Some(d) = self.direct.get(s) else { return Verdict::CopyPending };
+            if !may_write(0, d.load(Relaxed), finished, cut) {
+                return Verdict::InFlight;
+            }
+        }
+        Verdict::InPlace
     }
 
     /// `[from, to)` written in place with submissions up to `cut` cut: the
     /// next one is the first to see it.
     fn wrote(&self, from: usize, to: usize, cut: u64) {
-        for s in stripes_of(from, to) {
+        for s in stripes_of(from, to, SPAN) {
             if let Some(d) = self.direct.get(s) {
                 d.fetch_max(cut + 1, Relaxed);
             }
@@ -158,7 +182,7 @@ impl Marks {
 
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
-        for s in stripes_of(from, to) {
+        for s in stripes_of(from, to, COPY_SPAN) {
             if let Some(c) = self.copy.get(s) {
                 c.store(PENDING, Relaxed);
             }
@@ -170,7 +194,7 @@ impl Marks {
     /// under its lock), so each stripe's newest copy is among them.
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
-            for s in stripes_of(at as usize, (at + len) as usize) {
+            for s in stripes_of(at as usize, (at + len) as usize, COPY_SPAN) {
                 if let Some(c) = self.copy.get(s) {
                     c.store(number, Relaxed);
                 }
@@ -192,8 +216,8 @@ impl Marks {
 /// have decided, and a candidate in no held stripe is written in place
 /// with the scratch left whole, since it touches none of its bytes. The
 /// scratch is flushed once, at the drain (or at its cap), and its touching
-/// and overlapping writes go up as one copy. Same 64 KiB stripes as the
-/// marks; nothing here is finer than them.
+/// and overlapping writes go up as one copy. Same [`COPY_SPAN`] stripes as
+/// the `COPY` marks; nothing here is finer than them.
 pub(super) struct Held {
     words: Vec<u64>,
     /// Words `[lo, hi)` that may have bits set: a clear touches only these.
@@ -208,7 +232,7 @@ impl Held {
 
     /// Heap offsets `[from, to)` (`from < to`) are in the scratch.
     pub(super) fn hold(&mut self, from: usize, to: usize) {
-        let stripes = stripes_of(from, to);
+        let stripes = stripes_of(from, to, COPY_SPAN);
         let (first, last) = (*stripes.start() / 64, *stripes.end() / 64);
         if self.words.len() <= last {
             self.words.resize(last + 1, 0);
@@ -226,7 +250,7 @@ impl Held {
         if self.lo >= self.hi {
             return false;
         }
-        stripes_of(from, to).any(|s| self.words.get(s / 64).is_some_and(|w| w & (1 << (s % 64)) != 0))
+        stripes_of(from, to, COPY_SPAN).any(|s| self.words.get(s / 64).is_some_and(|w| w & (1 << (s % 64)) != 0))
     }
 
     /// The scratch is empty.
@@ -466,30 +490,30 @@ pub(super) fn line(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Held, Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+    use super::{COPY_SPAN, Held, Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
     fn held_stripes_cover_every_stripe_a_scratch_write_touches() {
         let mut held = Held::new();
         assert!(!held.holds(0, 1), "empty holds nothing");
-        held.hold(SPAN - 8, SPAN + 8);
-        assert!(held.holds(0, 1) && held.holds(SPAN, SPAN + 1) && held.holds(2 * SPAN - 1, 2 * SPAN));
-        assert!(!held.holds(2 * SPAN, 2 * SPAN + 4), "the next stripe is free");
+        held.hold(COPY_SPAN - 8, COPY_SPAN + 8);
+        assert!(held.holds(0, 1) && held.holds(COPY_SPAN, COPY_SPAN + 1) && held.holds(2 * COPY_SPAN - 1, 2 * COPY_SPAN));
+        assert!(!held.holds(2 * COPY_SPAN, 2 * COPY_SPAN + 4), "the next stripe is free");
         // Past 64 stripes (a second word), and a range over the word's edge.
-        held.hold(64 * SPAN - 1, 64 * SPAN + 1);
-        assert!(held.holds(63 * SPAN, 63 * SPAN + 1) && held.holds(64 * SPAN + 9, 64 * SPAN + 10));
-        assert!(!held.holds(65 * SPAN, 65 * SPAN + 1));
+        held.hold(64 * COPY_SPAN - 1, 64 * COPY_SPAN + 1);
+        assert!(held.holds(63 * COPY_SPAN, 63 * COPY_SPAN + 1) && held.holds(64 * COPY_SPAN + 9, 64 * COPY_SPAN + 10));
+        assert!(!held.holds(65 * COPY_SPAN, 65 * COPY_SPAN + 1));
         // Far past anything held: no word there, not held.
-        assert!(!held.holds(1000 * SPAN, 1000 * SPAN + 1));
+        assert!(!held.holds(1000 * COPY_SPAN, 1000 * COPY_SPAN + 1));
         // A candidate over several stripes is held by any of them.
-        assert!(held.holds(10 * SPAN, 64 * SPAN));
+        assert!(held.holds(10 * COPY_SPAN, 64 * COPY_SPAN));
         held.clear();
         for s in [0, 1, 63, 64, 65, 1000] {
-            assert!(!held.holds(s * SPAN, s * SPAN + 1), "cleared stripe {s}");
+            assert!(!held.holds(s * COPY_SPAN, s * COPY_SPAN + 1), "cleared stripe {s}");
         }
         // Reusable after a clear.
-        held.hold(3 * SPAN, 3 * SPAN + 1);
-        assert!(held.holds(3 * SPAN, 3 * SPAN + 1) && !held.holds(0, 1));
+        held.hold(3 * COPY_SPAN, 3 * COPY_SPAN + 1);
+        assert!(held.holds(3 * COPY_SPAN, 3 * COPY_SPAN + 1) && !held.holds(0, 1));
     }
 
     /// Two feeds over the same announcements, sends and finishes: the one
@@ -531,9 +555,8 @@ mod tests {
                     old_queued.clear();
                     new_pending.clear();
                     held.clear();
-                    for s in 0..old.copy.len() {
-                        assert_eq!(old.copy[s].load(std::sync::atomic::Ordering::Relaxed), new.copy[s].load(std::sync::atomic::Ordering::Relaxed));
-                        assert_eq!(old.direct[s].load(std::sync::atomic::Ordering::Relaxed), new.direct[s].load(std::sync::atomic::Ordering::Relaxed));
+                    for (o, n) in old.copy.iter().zip(&new.copy).chain(old.direct.iter().zip(&new.direct)) {
+                        assert_eq!(o.load(std::sync::atomic::Ordering::Relaxed), n.load(std::sync::atomic::Ordering::Relaxed));
                     }
                 }
                 1 | 2 => finished = cut,
@@ -596,6 +619,157 @@ mod tests {
         marks.sent([(at as u64, len)].into_iter(), 5);
         assert_eq!(marks.check(SPAN, SPAN + 1, 4, 5), Verdict::CopyPending);
         assert_eq!(marks.check(SPAN, SPAN + 1, 5, 5), Verdict::InPlace);
+    }
+
+    /// D-O12: a ~210-byte queued copy holds its own page, not the 2,048
+    /// descriptors around it, while the in-flight guess keeps its [`SPAN`].
+    #[test]
+    fn a_small_queued_copy_holds_its_page_and_the_in_flight_guess_keeps_its_span() {
+        let m = Marks::new(2 * SPAN);
+        m.sent([(0, 2 * SPAN as u64)].into_iter(), 0);
+        m.queued(100, 310);
+        assert_eq!(m.check(300, 320, 4, 4), Verdict::CopyPending, "a byte of the copy");
+        assert_eq!(m.check(COPY_SPAN - 32, COPY_SPAN, 4, 4), Verdict::CopyPending, "its page");
+        assert_eq!(m.check(COPY_SPAN, COPY_SPAN + 32, 4, 4), Verdict::InPlace, "the next page");
+        assert_eq!(m.check(SPAN - 32, SPAN, 4, 4), Verdict::InPlace, "the rest of the old stripe");
+        assert_eq!(m.check(COPY_SPAN - 8, COPY_SPAN + 8, 4, 4), Verdict::CopyPending, "over the page's edge");
+        // Cut by 5: pending until 5 has finished.
+        m.sent([(100, 210)].into_iter(), 5);
+        assert_eq!(m.check(100, 310, 4, 5), Verdict::CopyPending);
+        assert_eq!(m.check(100, 310, 5, 5), Verdict::InPlace);
+        // A write in place first seen by 6, cut and running: its whole SPAN
+        // stripe is guessed read, pages away included; the next stripe is not.
+        m.wrote(100, 132, 5);
+        assert_eq!(m.check(SPAN - 32, SPAN, 5, 6), Verdict::InFlight);
+        assert_eq!(m.check(SPAN, SPAN + 32, 5, 6), Verdict::InPlace);
+        assert_eq!(m.check(SPAN - 32, SPAN, 6, 6), Verdict::InPlace);
+        // A pending copy still wins over the in-flight reason, page by page.
+        m.queued(COPY_SPAN * 3, COPY_SPAN * 3 + 64);
+        assert_eq!(m.check(COPY_SPAN * 3, COPY_SPAN * 3 + 8, 5, 6), Verdict::CopyPending);
+        assert_eq!(m.check(COPY_SPAN * 4, COPY_SPAN * 4 + 8, 5, 6), Verdict::InFlight);
+    }
+
+    /// D-O12: a title-like stream through the feed's decision exactly as
+    /// `Feed::put_direct` makes it (a held stripe queues; else the marks
+    /// decide), with the drain's flush (touching and overlapping writes
+    /// merged, no gap bridged), sends, and a card a frame behind. Shaped
+    /// after the live Wave C steady lines: large frame writes marching
+    /// through three frame regions in turn (mostly written in place), and
+    /// small (~210-byte) writes clustered in a table of long-lived slots
+    /// (mostly queued). Run once with the `COPY` marks and the scratch's
+    /// stripes rounded out to [`SPAN`] (as before D-O12) and once as they
+    /// are. Every write in place is checked byte by byte against a model of
+    /// the copies (no copy not yet run, or not yet cut, covers any of its
+    /// bytes, so nothing can overwrite it with older bytes) and of the first
+    /// viewers (no submission in flight is the first to see a write in place
+    /// in its `SPAN` stripe: the in-flight guess is unchanged). Page marks
+    /// queue fewer announcements, so fewer copies go up.
+    #[test]
+    fn page_copy_marks_queue_less_and_never_let_a_copy_overwrite_a_write_in_place() {
+        const FRAME: usize = 16 * SPAN;
+        const TABLE: usize = 3 * FRAME;
+        const HEAP: usize = TABLE + 32 * SPAN;
+        /// In place, queued for a pending copy, queued for a submission in
+        /// flight, copies sent.
+        fn run(coarse: bool) -> [u32; 4] {
+            let round = |a: usize, b: usize| {
+                if coarse { (a / SPAN * SPAN, b.next_multiple_of(SPAN).min(HEAP)) } else { (a, b) }
+            };
+            let marks = Marks::new(HEAP);
+            marks.sent([(0, HEAP as u64)].into_iter(), 0);
+            let mut held = Held::new();
+            // The model: per byte, the submission whose cut took the newest
+            // copy over it (`u32::MAX` before its cut); per SPAN stripe, the
+            // first submission to see its newest write in place.
+            let mut copy_of = vec![0u32; HEAP];
+            let mut viewer = vec![0u64; HEAP / SPAN];
+            let mut pending: Vec<(usize, usize)> = Vec::new();
+            let (mut cut, mut finished) = (0u64, 0u64);
+            let (mut cursor, mut near, mut burst) = (0usize, TABLE, 0u32);
+            let mut counts = [0u32; 4];
+            let mut x = 0x9E37_79B9_7F4A_7C15u64;
+            for step in 1..=120_000u32 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                if step.is_multiple_of(100) {
+                    cut += 1;
+                    pending.sort_unstable();
+                    let mut copies: Vec<(usize, usize)> = Vec::new();
+                    for &(a, b) in &pending {
+                        match copies.last_mut() {
+                            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                            _ => copies.push((a, b)),
+                        }
+                    }
+                    counts[3] += copies.len() as u32;
+                    for &(a, b) in &copies {
+                        let (ra, rb) = round(a, b);
+                        marks.queued(ra, rb);
+                        copy_of[a..b].fill(cut as u32);
+                    }
+                    marks.sent(copies.iter().map(|&(a, b)| round(a, b)).map(|(a, b)| (a as u64, (b - a) as u64)), cut);
+                    pending.clear();
+                    held.clear();
+                    // Four sends a frame; the card about a frame behind.
+                    finished = finished.max(cut.saturating_sub(4 + (x >> 40) % 2));
+                    continue;
+                }
+                let (a, b) = if (x >> 20) % 10 < 7 {
+                    // The frame's next allocation: 0.5 to 8 KiB.
+                    let len = 512 * (1 + (x >> 8) as usize % 16);
+                    let base = (cut / 4) as usize % 3 * FRAME;
+                    if cursor < base || cursor + len > base + FRAME {
+                        cursor = base;
+                    }
+                    let a = cursor;
+                    cursor += len;
+                    (a, a + len)
+                } else {
+                    // A long-lived slot: 32 to 416 bytes, in bursts near one
+                    // another.
+                    let len = 32 * (1 + (x >> 8) as usize % 13);
+                    if burst == 0 {
+                        near = TABLE + ((x >> 24) as usize % ((HEAP - TABLE - 2 * COPY_SPAN) / 32)) * 32;
+                        burst = 1 + (x >> 50) as u32 % 6;
+                    }
+                    burst -= 1;
+                    let a = near + ((x >> 32) as usize % 32) * 32;
+                    (a, a + len)
+                };
+                let verdict = if held.holds(a, b) { Verdict::CopyPending } else { marks.check(a, b, finished, cut) };
+                match verdict {
+                    Verdict::InPlace => {
+                        assert!(
+                            copy_of[a..b].iter().all(|&c| u64::from(c) <= finished),
+                            "[{a:#x}, {b:#x}) written in place under a copy not yet run (cut {cut}, finished {finished})"
+                        );
+                        for v in &mut viewer[a / SPAN..=(b - 1) / SPAN] {
+                            assert!(!(*v > finished && *v <= cut), "[{a:#x}, {b:#x}) seen by submission {v} in flight");
+                            *v = (*v).max(cut + 1);
+                        }
+                        marks.wrote(a, b, cut);
+                        counts[0] += 1;
+                    }
+                    queued => {
+                        pending.push((a, b));
+                        let (ra, rb) = round(a, b);
+                        held.hold(ra, rb);
+                        copy_of[a..b].fill(u32::MAX);
+                        counts[if queued == Verdict::CopyPending { 1 } else { 2 }] += 1;
+                    }
+                }
+            }
+            counts
+        }
+        let before = run(true);
+        let now = run(false);
+        // As written: [42386, 73569, 2845, 15189] before, [75462, 34507,
+        // 8831, 11944] now: 43 % fewer queued, 21 % fewer copies.
+        let queued = |c: [u32; 4]| c[1] + c[2];
+        assert!(before[0] > 10_000 && queued(before) > 10_000, "both outcomes exercised before: {before:?}");
+        assert!(queued(now) * 3 < queued(before) * 2, "queued: {now:?} now, {before:?} before");
+        assert!(now[3] * 10 < before[3] * 9, "copies: {} now, {} before", now[3], before[3]);
     }
 
     #[test]
