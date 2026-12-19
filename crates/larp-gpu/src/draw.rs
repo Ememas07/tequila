@@ -5077,6 +5077,9 @@ struct Picks<T = crate::shadow::Shadow> {
     /// `published` sorted by what the pass does with each copy
     /// ([`HeldSplit`], `LARP_HEAP_HELD_SNAP`): made anew with it.
     held_split: Option<std::sync::Arc<HeldSplit<T>>>,
+    /// The pass's slot list, kept for its capacity: a full look names some
+    /// 80,000 slots, and growing a fresh list to that every pass is waste.
+    scratch: Vec<u32>,
 }
 
 impl<T> Default for Picks<T> {
@@ -5096,6 +5099,7 @@ impl<T> Default for Picks<T> {
             views: 0,
             published: None,
             held_split: None,
+            scratch: Vec::new(),
         }
     }
 }
@@ -5148,6 +5152,24 @@ fn setting_off(value: Option<&str>) -> bool {
 fn fast_heap_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !setting_off(std::env::var("LARP_FAST_HEAP_PASS").ok().as_deref()))
+}
+
+/// What a [`State::heap_buffers_pass`] makes ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeapPassScope {
+    /// Every copy the heap's buffer views read (unwatched memory among
+    /// them, refreshed every frame).
+    Full,
+    /// Only the copies of the slots named since the last pass: the catch-up
+    /// of a list whose full pass was recorded ahead at Present
+    /// (`LARP_HEAP_AHEAD=hybrid`), for what the title wrote after it.
+    Delta,
+}
+
+/// Whether a held copy's read by the heap pass is noted
+/// (`Shadow::note_owned_use`).
+fn heap_pass_needs_owned_use(shadow: &crate::shadow::Shadow) -> bool {
+    cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
 }
 
 /// `LARP_HEAP_HELD_SNAP` (default on; `0`, `off`, `false` or `no` turns it
@@ -5502,6 +5524,26 @@ impl<T> Picks<T> {
     fn held_split(&mut self, kind: impl Fn(&T) -> HoldKind) -> std::sync::Arc<HeldSplit<T>> {
         let spans = self.published_spans();
         self.held_split.get_or_insert_with(|| std::sync::Arc::new(HeldSplit::of(&spans, kind))).clone()
+    }
+
+    /// The whole span of every copy a view of one of `slots` reads now,
+    /// each copy once (a delta pass, [`HeapPassScope::Delta`]): the span
+    /// of all the copy's views, not only those in `slots`, as a full pass
+    /// refreshes it. A slot that reads no copy names none.
+    fn touched_spans(&self, slots: &[u32]) -> Vec<(std::sync::Arc<T>, u64, u64)> {
+        let mut seen = crate::host::FastSet::<usize>::default();
+        let mut out = Vec::new();
+        for slot in slots {
+            if let Some(Picked { copy: Some((shadow, ..)), .. }) = self.slots.get(slot) {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                if seen.insert(key)
+                    && let Some(span) = self.spans.get(&key)
+                {
+                    out.push((span.shadow.clone(), span.min_from, span.max_to));
+                }
+            }
+        }
+        out
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -8683,6 +8725,13 @@ impl State {
         }
         if let Some(pass) = crate::heapahead::request(heap_handle, list) {
             self.ahead.push(pass);
+            // `LARP_HEAP_AHEAD=hybrid`: the pass recorded at Present runs
+            // first on the GPU; what the title named since (the frame's
+            // skinning and bone views among it) is made ready here, before
+            // this list's first draw reads it.
+            if crate::heapahead::catches_up() {
+                Self::heap_buffers_pass(list, heap, host, HeapPassScope::Delta);
+            }
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -8758,15 +8807,20 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         pass: PassRun<'_>,
     ) {
-        Self::heap_buffers_pass(list, heap, host);
+        Self::heap_buffers_pass(list, heap, host, HeapPassScope::Full);
         pass.finish();
     }
 
+    /// `scope`: [`HeapPassScope::Full`] makes every copy the heap's views
+    /// read ready; [`HeapPassScope::Delta`] only those of the slots named
+    /// since the last pass (a list whose full pass was recorded ahead,
+    /// `LARP_HEAP_AHEAD=hybrid`).
     #[inline(never)]
     pub(crate) fn heap_buffers_pass(
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
+        scope: HeapPassScope,
     ) {
         /// Views of the pass between two looks at whether the device is gone.
         const HEAP_DEVICE_CHECK: usize = 512;
@@ -8794,7 +8848,9 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
-        let mut slots = host.buffer_changes();
+        let mut slots = std::mem::take(&mut picks.scratch);
+        slots.clear();
+        slots.append(&mut host.buffer_changes());
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -8822,14 +8878,27 @@ impl State {
                 true
             }
         };
-        slots.sort_unstable();
-        slots.dedup();
+        if slots.len() > 1 {
+            slots.sort_unstable();
+            slots.dedup();
+        }
         if all {
             why[3] = slots.len() as u64;
         }
         picks.seq = seq;
         picks.ended = ended;
         picks.passes += 1;
+        // A delta whose logs were lost looked at every slot: it makes every
+        // copy ready, as a full pass does.
+        let delta = scope == HeapPassScope::Delta && !all;
+        if delta && slots.is_empty() {
+            // Nothing named since the last pass: no slot to look at, no
+            // copy to refresh, and no device query.
+            picks.scratch = slots;
+            drop(kept);
+            crate::heapahead::caught_up(0, 0, started);
+            return;
+        }
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
         // in `SWEEP_PASSES` passes. It checks the events above: a slot it
@@ -8841,7 +8910,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if !all && !delta {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -8861,7 +8930,8 @@ impl State {
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let mut alive =
+            !slots.is_empty() && !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -8951,20 +9021,29 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
+        let looked = slots.len();
+        if delta {
+            // Only the copies the named slots read now: the rest were made
+            // ready by the full pass this list depends on.
+            let spans = picks.touched_spans(&slots);
+            picks.scratch = slots;
+            drop(kept);
+            Self::ready_spans(list, &spans);
+            crate::heapahead::caught_up(looked, spans.len(), started);
+            return;
+        }
+        picks.scratch = slots;
         // The pass itself is gated to once per frame above, so every copy's
         // span is already refreshed at most once a frame (including unwatched
         // memory, which must be refreshed every frame so streamed geometry is
         // never drawn from stale buffers).
-        let needs_owned_use = |shadow: &crate::shadow::Shadow| {
-            cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
-        };
         if heap_held_snap_enabled() {
             // The copies sorted once per change of the span set
             // (`LARP_HEAP_HELD_SNAP`): the same holds, refreshes and notes as
             // below, in the same batch.
             let split = picks.held_split(|shadow| {
                 if shadow.only_held() {
-                    HoldKind::Held { note: needs_owned_use(shadow) }
+                    HoldKind::Held { note: heap_pass_needs_owned_use(shadow) }
                 } else {
                     HoldKind::Refreshed
                 }
@@ -8983,7 +9062,7 @@ impl State {
                 shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
             }
             let copies = split.held.len() + split.refreshed.len();
-            HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+            HEAP_PASS_VIEWS[0].fetch_add(looked as u64, Ordering::Relaxed);
             HEAP_PASS_VIEWS[1].fetch_add(copies as u64, Ordering::Relaxed);
             HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
             HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -8992,7 +9071,7 @@ impl State {
             if u64::from(views) > seen + seen / 2 {
                 LOGGED_SPLIT.store(u64::from(views), Ordering::Relaxed);
                 tracing::debug!(
-                    slots = slots.len(),
+                    slots = looked,
                     views,
                     copies,
                     held = split.held.len(),
@@ -9004,16 +9083,40 @@ impl State {
         }
         let spans = picks.published_spans();
         drop(kept);
-        // The held copies that need an owned use, by index: every held copy
-        // is held in the batch (one list lock), and the reads of those that
-        // need noting are noted after it, outside its lock (open-lock and
-        // fed reads may take the list lock themselves; VODKA v0.7.7 976bcc1).
+        Self::ready_spans(list, &spans);
+        HEAP_PASS_VIEWS[0].fetch_add(looked as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        // The first pass and every growth of the set by half.
+        let seen = LOGGED.load(Ordering::Relaxed);
+        if u64::from(views) > seen + seen / 2 {
+            LOGGED.store(u64::from(views), Ordering::Relaxed);
+            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+            tracing::debug!(
+                slots = looked,
+                views,
+                copies = spans.len(),
+                mb = bytes >> 20,
+                ms = started.elapsed().as_millis(),
+                "buffer views picked by index: those of the heap made ready"
+            );
+        }
+    }
+
+    /// Makes `spans` ready for `list` (a heap pass's copies): a copy the list
+    /// only holds is held in the batch (one list lock), and the reads of
+    /// those that need noting are noted after it, outside its lock
+    /// (open-lock and fed reads may take the list lock themselves; VODKA
+    /// v0.7.7 976bcc1, GPL-3.0-or-later); the rest are brought up to date.
+    fn ready_spans(list: &HostList, spans: &[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]) {
         let mut notes: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
         list.defer_refresh_batch(|batch| {
             for (i, (shadow, from, to)) in spans.iter().enumerate() {
                 if shadow.only_held() {
                     batch.hold_plain(shadow);
-                    if needs_owned_use(shadow) {
+                    if heap_pass_needs_owned_use(shadow) {
                         notes.push(i);
                     }
                 } else {
@@ -9025,25 +9128,6 @@ impl State {
         for &i in &notes {
             let (shadow, from, to) = &spans[i];
             shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
-            LOGGED.store(u64::from(views), Ordering::Relaxed);
-            let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
-            tracing::debug!(
-                slots = slots.len(),
-                views,
-                copies = spans.len(),
-                mb = bytes >> 20,
-                ms = started.elapsed().as_millis(),
-                "buffer views picked by index: those of the heap made ready"
-            );
         }
     }
 
@@ -13623,6 +13707,139 @@ impl State {
     }
 }
 
+// Adaptive indirect splits (`LARP_INDIRECT_ADAPTIVE_SPLIT=1`): the bound
+// tile list's capacity against the live render grid. Ported from VODKA
+// v0.8.0 #4224 (`draw.rs` `split_extent` / `split_texture` /
+// `split_buffer` / `State::split_groups`, GPL-3.0-or-later).
+
+/// Only a full-size single-slice texture identifies the screen grid.
+fn split_extent(desc: &D3D12_RESOURCE_DESC) -> Option<(u32, u32)> {
+    let limit = D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    let width = u32::try_from(desc.Width).ok()?;
+    (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && desc.MipLevels != 0
+        && (1..=limit).contains(&width)
+        && (1..=limit).contains(&desc.Height))
+    .then_some((width, desc.Height))
+}
+
+/// The extent of the 2D texture a whole-resource view reads.
+fn split_texture(view: View, kind: ResourceType) -> Option<(u32, u32)> {
+    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+    let resource = match (kind, view) {
+        (ResourceType::Srv, View::Shader(r, None)) | (ResourceType::Uav, View::Unordered(r, 0, None)) => r,
+        (ResourceType::Srv, View::Shader(r, Some(d)))
+            if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[5] != 0 && d[6] == 0 && d[7] == 0 =>
+        {
+            r
+        }
+        (ResourceType::Uav, View::Unordered(r, 0, Some(d)))
+            if d[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32 && d[2] == 0 && d[3] == 0 =>
+        {
+            r
+        }
+        _ => return None,
+    };
+    let copy = crate::resource::host_copy_made(resource as This)?;
+    // SAFETY: the shared copy retains the texture.
+    split_extent(&unsafe { copy.texture.GetDesc() })
+}
+
+/// The bytes of a typed gather list or a raw/structured decal UAV: a
+/// complete view from element zero, with no counter.
+fn split_buffer(view: &View, kind: ResourceType, stride: u32) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT};
+    let words: &[u32] = match (kind, view) {
+        (ResourceType::Srv, View::Shader(_, Some(d))) | (ResourceType::Uav, View::Unordered(_, 0, Some(d))) => d,
+        (ResourceType::Srv, View::Placed(false, r, d)) | (ResourceType::Uav, View::Placed(true, r, d))
+            if r[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 =>
+        {
+            d
+        }
+        _ => return None,
+    };
+    let valid = match kind {
+        ResourceType::Srv => {
+            words[1] == D3D12_SRV_DIMENSION_BUFFER.0 as u32
+                && words[0] == DXGI_FORMAT_R32_UINT.0 as u32
+                && words[4..6] == [0, 0]
+                && words[7..9] == [0, 0]
+        }
+        ResourceType::Uav => {
+            words[1] == D3D12_UAV_DIMENSION_BUFFER.0 as u32
+                && words[2..4] == [0, 0]
+                && words[6..8] == [0, 0]
+                && ((words[0] == 0 && words[5] == stride && words[8] == 0)
+                    || (words[0] == DXGI_FORMAT_R32_TYPELESS.0 as u32
+                        && words[5] == 0
+                        && words[8] == D3D12_BUFFER_UAV_FLAG_RAW.0 as u32))
+        }
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    let (at, bytes) = crate::descriptor::host::buffer_range(view)?;
+    let (base, size) = crate::descriptor::host::buffer_extent(view)?;
+    (base != 0 && at == base && bytes != 0 && bytes <= size && base.checked_add(size).is_some()).then_some(bytes)
+}
+
+impl State {
+    /// The groups the bound tile list of `layout` can name at most
+    /// ([`crate::indirect::active_parts`]); none unless every view is
+    /// the exact shape the layout expects.
+    fn split_groups(&self, p: &HostPipeline, layout: crate::indirect::TileList) -> Option<u64> {
+        use crate::indirect::TileList;
+        use ResourceType::{Srv, Uav};
+        let stage = p.stages.first()?.translated();
+        // Table offsets in dwords. Never read a partial heap slot or an
+        // entry absent from the current program.
+        let view = |slot: u8, offset: u32, kind| {
+            if !stage.used.iter().any(|u| {
+                u.root == RootType::Table && u.slot == slot && u.kind == kind && u.table_offset_dwords == offset
+            }) {
+                return None;
+            }
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else {
+                return None;
+            };
+            let heap = self.heap_of(table)?;
+            let handle = table.checked_add(u64::from(offset) * 4)?;
+            if heap.samplers() || heap.handle(heap.index(handle)?)? != handle {
+                return None;
+            }
+            crate::descriptor::view(handle)
+        };
+        match layout {
+            TileList::Gather => {
+                // Full-rate metadata and flags, never the half-size UAV.
+                let output = split_texture(view(1, 88, Uav)?, Uav)?;
+                if split_texture(view(1, 64, Srv)?, Srv)? != output {
+                    return None;
+                }
+                let mask = split_texture(view(0, 448, Srv)?, Srv)?;
+                let list = split_buffer(&view(1, 8, Srv)?, Srv, 4)?;
+                crate::indirect::gather_groups(output, mask, list)
+            }
+            TileList::DecalReduce | TileList::DecalResolve => {
+                // Reduce writes the list and masks only. Resolve also
+                // writes the G-buffer at the visibility texel coordinates.
+                let resolve = layout == TileList::DecalResolve;
+                let offset = if resolve { 24 } else { 8 };
+                let visibility = split_texture(view(1, offset, Srv)?, Srv)?;
+                if resolve && split_texture(view(1, 48, Uav)?, Uav)? != visibility {
+                    return None;
+                }
+                let masks = split_buffer(&view(1, offset + 8, Uav)?, Uav, 16)?;
+                let list = split_buffer(&view(1, offset + 16, Uav)?, Uav, 4)?;
+                crate::indirect::decal_groups(visibility, list, masks)
+            }
+        }
+    }
+}
+
 impl State {
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
@@ -13743,8 +13960,25 @@ impl State {
             None
         };
         let hash = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
-        let exempt = hash.and_then(crate::indirect::bounded)
-            .filter(|_| !water.is_some_and(|r| r.needs_split));
+        let mut exempt = hash.and_then(crate::indirect::bounded)
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
+        // `LARP_INDIRECT_ADAPTIVE_SPLIT=1`: only the parts the bound tile
+        // list's capacity can reach. Ported from VODKA v0.8.0 #4224
+        // (`draw.rs`, GPL-3.0-or-later).
+        let active_parts = match hash {
+            Some(hash) if exempt.is_none() && water.is_none() => crate::indirect::active_parts(
+                crate::indirect::adaptive_split_enabled(),
+                hash,
+                p.stages[0].translated().threads,
+                |layout| self.split_groups(p, layout),
+            ),
+            _ => crate::indirect::SPLIT,
+        };
+        if active_parts == 1 {
+            // One part holds every group the list can name: the direct path,
+            // with `record_check` in diagnostics builds.
+            exempt = Some(crate::indirect::Bound::Screen);
+        }
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
@@ -13930,7 +14164,7 @@ impl State {
         }
         if let Some((param, dword)) = parts {
             unsafe {
-                for part in 0..crate::indirect::SPLIT {
+                for part in 0..active_parts {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
@@ -16962,6 +17196,36 @@ mod picks_tests {
     }
 
     #[test]
+    fn delta_catch_up_readies_whole_spans_of_only_the_named_slots_copies() {
+        // The ahead pass at Present: bones (copy 1) over two views, a mesh
+        // (copy 2), and a slot with no copy.
+        let mut picks = Picks::<u32>::default();
+        let (bones, mesh, fresh) = (Arc::new(1u32), Arc::new(2u32), Arc::new(3u32));
+        picks.update(1, Some(Picked { copy: Some((bones.clone(), 100, 200)), watch: (100, 200), entry: None }));
+        picks.update(2, Some(Picked { copy: Some((bones.clone(), 300, 400)), watch: (300, 400), entry: None }));
+        picks.update(3, Some(Picked { copy: Some((mesh.clone(), 0, 64)), watch: (0, 64), entry: None }));
+        picks.update(4, Some(Picked { copy: None, watch: (900, 950), entry: None }));
+        assert!(picks.touched_spans(&[]).is_empty());
+        // After Present the title writes a bone view that widens the copy's
+        // span and a skinning view of memory the ahead pass never saw.
+        picks.update(5, Some(Picked { copy: Some((bones.clone(), 400, 512)), watch: (400, 512), entry: None }));
+        picks.update(6, Some(Picked { copy: Some((fresh.clone(), 64, 128)), watch: (64, 128), entry: None }));
+        let mut spans: Vec<_> = picks.touched_spans(&[5, 6, 4, 99]).iter().map(|(c, f, t)| (**c, *f, *t)).collect();
+        spans.sort_unstable();
+        // Each copy once over all its views' span; the untouched mesh, the
+        // copyless slot and an unknown slot name nothing.
+        assert_eq!(spans, [(1, 100, 512), (3, 64, 128)]);
+        let mut twice: Vec<_> = picks.touched_spans(&[1, 2, 5]).iter().map(|(c, f, t)| (**c, *f, *t)).collect();
+        twice.sort_unstable();
+        assert_eq!(twice, [(1, 100, 512)]);
+        // Every delta copy is one a full pass would make ready, with the
+        // same span.
+        let full = snap_sorted(&mut picks);
+        assert!(spans.iter().all(|s| full.contains(s)));
+        assert_eq!(full, expected_from_slots(&picks));
+    }
+
+    #[test]
     fn held_pick_keeps_its_span_and_skips_the_sweep_until_drain() {
         let mut picks = Picks::<u32>::default();
         picks.update(7, Some(Picked { copy: Some((Arc::new(1), 100, 200)), watch: (80, 256), entry: Some(3) }));
@@ -18671,5 +18935,45 @@ mod uber_twin_and_provenance_tests {
         // Without per-pair versioning only a stage that stores nothing does.
         assert_eq!(keeps_twins(false, false, || true, [Stores::ReadOnly].into_iter()), on);
         assert!(!keeps_twins(false, false, || true, [Stores::Buffer].into_iter()));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    use super::split_extent;
+
+    fn texture(width: u64, height: u32, slices: u16, samples: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: slices,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn adaptive_split_reads_the_grid_only_from_a_plain_screen_texture() {
+        assert_eq!(split_extent(&texture(3840, 2160, 1, 1)), Some((3840, 2160)));
+        assert_eq!(split_extent(&texture(1920, 1080, 1, 1)), Some((1920, 1080)));
+        // Arrays, multisampled, empty and over-limit textures say nothing.
+        assert_eq!(split_extent(&texture(3840, 2160, 2, 1)), None);
+        assert_eq!(split_extent(&texture(3840, 2160, 1, 4)), None);
+        assert_eq!(split_extent(&texture(0, 2160, 1, 1)), None);
+        assert_eq!(split_extent(&texture(u64::from(D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) + 1, 2160, 1, 1)), None);
+        let mut buffer = texture(3840, 1, 1, 1);
+        buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        assert_eq!(split_extent(&buffer), None);
+        // A 4K gather grid needs four of the six parts.
+        let (w, h) = split_extent(&texture(3840, 2160, 1, 1)).unwrap();
+        let tiles = u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16));
+        let groups = crate::indirect::gather_groups((w, h), (w.div_ceil(16), h.div_ceil(16)), tiles * 8);
+        let parts = crate::indirect::active_parts(true, "2dc364df5d3278b8", Some([8, 4, 1]), |_| groups);
+        assert_eq!(parts, 4);
+        assert!(parts < crate::indirect::SPLIT);
     }
 }

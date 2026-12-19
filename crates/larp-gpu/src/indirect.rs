@@ -607,14 +607,10 @@ pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
-// `LARP_INDIRECT_ADAPTIVE_SPLIT=1` (opt-in): run only as many of the
-// [`SPLIT`] parts as the live render grid needs for the tile lists whose
-// layout is known. Adapted from VODKA v0.8.0 #4224, GPL-3.0-or-later.
-// TODO(post-merge): draw.rs computes `active_parts(adaptive_split_enabled(),
-// hash, threads, |layout| ...)` for a split dispatch and executes that many
-// parts (VODKA draw.rs 13394-13415, 13587-13595, 13782); register
-// LARP_INDIRECT_ADAPTIVE_SPLIT in manifest RUNTIME_ONLY.
-#[allow(dead_code)]
+/// `LARP_INDIRECT_ADAPTIVE_SPLIT=1` (opt-in): run only as many of the
+/// [`SPLIT`] parts as the live render grid needs for the tile lists whose
+/// layout is known (`draw.rs` `State::split_groups`). Adapted from VODKA
+/// v0.8.0 #4224, GPL-3.0-or-later.
 pub(crate) fn adaptive_split_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
@@ -622,7 +618,6 @@ pub(crate) fn adaptive_split_enabled() -> bool {
 
 /// Only one-dimensional lists with a known entry layout. A texture by
 /// itself says nothing about how many times the writer can append a tile.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TileList {
     Gather,
@@ -633,7 +628,6 @@ pub(crate) enum TileList {
 // Two equal lists, each one word per 16x16 tile. List 1 starts at
 // tilesW * tilesH (940c2635dc1312f4). Both index within their list by
 // group >> 3, or >> 2 for checkerboarding.
-#[allow(dead_code)]
 pub(crate) fn gather_groups((w, h): (u32, u32), mask: (u32, u32), list_bytes: u64) -> Option<u64> {
     let grid = (w.div_ceil(16), h.div_ceil(16));
     let tiles = u64::from(grid.0) * u64::from(grid.1);
@@ -642,7 +636,6 @@ pub(crate) fn gather_groups((w, h): (u32, u32), mask: (u32, u32), list_bytes: u6
 
 // One word and one four-word mask per 8x8 group. The two variants
 // walk the same allocation from opposite ends. Allow 16x16 padding.
-#[allow(dead_code)]
 pub(crate) fn decal_groups((w, h): (u32, u32), list_bytes: u64, mask_bytes: u64) -> Option<u64> {
     let dense = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8));
     let padded = u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 4;
@@ -654,7 +647,6 @@ fn parts_for_groups(groups: u64) -> u32 {
     if parts == 0 { SPLIT } else { parts.min(u64::from(SPLIT)) as u32 }
 }
 
-#[allow(dead_code)]
 pub(crate) fn active_parts(
     enabled: bool,
     hash: &str,
