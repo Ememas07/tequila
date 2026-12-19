@@ -855,7 +855,8 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
-        batch: BATCHED_LANE_READS.contains(&h),
+        // AlphTransmissionPrefilterMip and DepthProcessingHBO read lane 32 in runs.
+        batch: BATCHED_LANE_READS.contains(&h) || matches!(h, 0x2da4_beb3_8650_9b77 | 0x2f03_a2df_1050_3cef),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
@@ -2434,6 +2435,17 @@ mod wave5_tests {
             assert_eq!(WHOLE.iter().filter(|e| e.0 == h).count(), 1, "{h:016x}");
             assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
             assert_eq!(idle_lds_reads_of(h), in_idle, "{h:016x}");
+        }
+    }
+
+    #[test]
+    fn lane_32_batches_exclude_the_sorts_and_their_scan_siblings() {
+        for h in [0x2da4_beb3_8650_9b77, 0x2f03_a2df_1050_3cef] {
+            assert!(lowering_of(h).batch, "{h:016x}");
+        }
+        let siblings = [0x1f1f_bd86_759b_3da2, 0x0f93_82de_7390_1605, 0x926c_46ba_b3b8_6bd6];
+        for h in SORT_RAY_TILES.into_iter().chain(siblings) {
+            assert!(!lowering_of(h).batch, "{h:016x}");
         }
     }
 
