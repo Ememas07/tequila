@@ -130,7 +130,6 @@ pub(crate) fn inline_still_last(at: usize, lists: usize, prelude_pending: bool, 
 /// the list's own commands. Of the list's value write only the fence mark it
 /// counts from moves, to the submission's last signal, as it does for the
 /// copies back.
-#[allow(dead_code)]
 pub(crate) fn absorbs_trailing(title_tail: bool, prelude_pending: bool, at: usize, lists: usize) -> bool {
     !title_tail && prelude_pending && at == lists
 }
@@ -155,7 +154,6 @@ pub(crate) fn inlined() {
 
 /// A title list kept open by [`inline`] took the trailing maintenance
 /// ([`absorbs_trailing`]).
-#[allow(dead_code)]
 pub(crate) fn absorbed() {
     TAILS[TAIL_ABSORBED].fetch_add(1, Relaxed);
 }
