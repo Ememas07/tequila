@@ -12,32 +12,6 @@
 use super::font;
 use super::theme::{GlassTheme, blend};
 
-/// Below this size a condensed sign face stops reading well, so small live
-/// numbers use the body face (still with tabular digits).
-const SIGN_NUMERIC_MIN_PX: f32 = 20.0;
-/// The sign face is narrow with a short cap height; set it a little larger
-/// so it sits level with the body text around it.
-const SIGN_SIZE_BOOST: f32 = 1.18;
-
-/// Headings and tags are set like a sign: the condensed display face, always
-/// in capitals. Body text and numbers keep their case.
-fn signage(style: FontStyle, size_px: f32, text: &str) -> (FontStyle, f32, std::borrow::Cow<'_, str>) {
-    match style {
-        FontStyle::Display | FontStyle::UiBold => {
-            let text = if text.chars().any(char::is_lowercase) {
-                std::borrow::Cow::Owned(text.to_uppercase())
-            } else {
-                std::borrow::Cow::Borrowed(text)
-            };
-            (style, size_px * SIGN_SIZE_BOOST, text)
-        }
-        FontStyle::Numeric if size_px < SIGN_NUMERIC_MIN_PX => {
-            (FontStyle::NumericBody, size_px, std::borrow::Cow::Borrowed(text))
-        }
-        _ => (style, size_px, std::borrow::Cow::Borrowed(text)),
-    }
-}
-
 /// Axis-aligned rectangle in logical/device pixels (`x`, `y`, `w`, `h`).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct Rect {
@@ -108,9 +82,6 @@ pub(crate) enum FontStyle {
     Numeric,
     /// Monospace for keycap hints and binding badges.
     Mono,
-    /// Small live numbers: body face with tabular digits (chosen by
-    /// `signage` for `Numeric` below `SIGN_NUMERIC_MIN_PX`).
-    NumericBody,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -625,7 +596,6 @@ impl Canvas {
 
     /// Realistic glassmorphism border: crisp 1px rim around all edges with an
     /// elevated top specular sheen along the top curve and edge.
-    #[allow(dead_code)]
     pub(crate) fn stroke_glass_rect(
         &mut self,
         rect: Rect,
@@ -1365,8 +1335,6 @@ impl Canvas {
 
     /// Measures `(width, height)` in pixels of `text` in `style` at `size_px`.
     pub(crate) fn measure_text(style: FontStyle, size_px: f32, text: &str) -> (f32, f32) {
-        let (style, size_px, text) = signage(style, size_px, text);
-        let text = &*text;
         if text.is_empty() || size_px <= 0.5 {
             return (0.0, size_px.max(0.0));
         }
@@ -1392,8 +1360,6 @@ impl Canvas {
         align: TextAlign,
         text: &str,
     ) -> f32 {
-        let (style, size_px, text) = signage(style, size_px, text);
-        let text = &*text;
         if text.is_empty() || size_px <= 0.5 || color[3] == 0 {
             return 0.0;
         }
@@ -1705,48 +1671,6 @@ mod text_engine {
             ) -> i32;
             fn GetTextFaceW(hdc: *mut c_void, count: i32, face: *mut u16) -> i32;
             fn GdiFlush() -> i32;
-            fn AddFontMemResourceEx(
-                data: *const c_void,
-                len: u32,
-                reserved: *mut c_void,
-                fonts: *mut u32,
-            ) -> *mut c_void;
-        }
-
-        /// Tequila's own faces, private to this process: Big Shoulders
-        /// Display for signage headings and numbers, Inter for body text.
-        /// Both SIL OFL 1.1 (see `overlay/fonts`).
-        const SIGN_HEAVY: &str = "Big Shoulders Display ExtraBold";
-        const SIGN: &str = "Big Shoulders Display";
-        const BODY: &str = "Inter";
-        const BODY_SEMI: &str = "Inter SemiBold";
-
-        static EMBEDDED_FONTS: [&[u8]; 4] = [
-            include_bytes!("fonts/BigShouldersDisplay-ExtraBold.ttf"),
-            include_bytes!("fonts/BigShouldersDisplay-Bold.ttf"),
-            include_bytes!("fonts/Inter-Regular.ttf"),
-            include_bytes!("fonts/Inter-SemiBold.ttf"),
-        ];
-
-        fn register_embedded_fonts() {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                for data in EMBEDDED_FONTS {
-                    let mut count = 0u32;
-                    // SAFETY: GDI copies the bytes; the static outlives the call.
-                    let handle = unsafe {
-                        AddFontMemResourceEx(
-                            data.as_ptr().cast(),
-                            data.len() as u32,
-                            std::ptr::null_mut(),
-                            &mut count,
-                        )
-                    };
-                    if handle.is_null() {
-                        tracing::warn!("overlay: an embedded font was refused by GDI; using Segoe UI");
-                    }
-                }
-            });
         }
 
         const TRANSPARENT: i32 = 1;
@@ -1801,7 +1725,6 @@ mod text_engine {
 
         impl GdiEngine {
             fn new() -> Option<Self> {
-                register_embedded_fonts();
                 let (bw, bh) = (4096u32, 512u32);
                 let info = BitmapInfo {
                     header: BitmapInfoHeader {
@@ -1894,15 +1817,7 @@ mod text_engine {
                 if !self.resolved.contains_key(&style) {
                     let spec = match style {
                         FontStyle::Display => {
-                            if self.probe_face(SIGN_HEAVY, 800) {
-                                FontSpec {
-                                    face_name: SIGN_HEAVY,
-                                    weight: 800,
-                                    fixed: false,
-                                    tabular_digits: false,
-                                    y_bias_ratio: -0.02,
-                                }
-                            } else if self.probe_face("Bahnschrift SemiBold", 600) {
+                            if self.probe_face("Bahnschrift SemiBold", 600) {
                                 FontSpec {
                                     face_name: "Bahnschrift SemiBold",
                                     weight: 600,
@@ -1920,26 +1835,15 @@ mod text_engine {
                                 }
                             }
                         }
-                        FontStyle::Ui => {
-                            let inter = self.probe_face(BODY, 400);
-                            FontSpec {
-                                face_name: if inter { BODY } else { "Segoe UI" },
-                                weight: 400,
-                                fixed: false,
-                                tabular_digits: false,
-                                y_bias_ratio: 0.0,
-                            }
-                        }
+                        FontStyle::Ui => FontSpec {
+                            face_name: "Segoe UI",
+                            weight: 400,
+                            fixed: false,
+                            tabular_digits: false,
+                            y_bias_ratio: 0.0,
+                        },
                         FontStyle::UiSemi => {
-                            if self.probe_face(BODY_SEMI, 600) {
-                                FontSpec {
-                                    face_name: BODY_SEMI,
-                                    weight: 600,
-                                    fixed: false,
-                                    tabular_digits: false,
-                                    y_bias_ratio: 0.0,
-                                }
-                            } else if self.probe_face("Segoe UI Semibold", 600) {
+                            if self.probe_face("Segoe UI Semibold", 600) {
                                 FontSpec {
                                     face_name: "Segoe UI Semibold",
                                     weight: 600,
@@ -1957,26 +1861,15 @@ mod text_engine {
                                 }
                             }
                         }
-                        FontStyle::UiBold => {
-                            let sign = self.probe_face(SIGN_HEAVY, 800);
-                            FontSpec {
-                                face_name: if sign { SIGN_HEAVY } else { "Segoe UI" },
-                                weight: if sign { 800 } else { 700 },
-                                fixed: false,
-                                tabular_digits: false,
-                                y_bias_ratio: 0.0,
-                            }
-                        }
+                        FontStyle::UiBold => FontSpec {
+                            face_name: "Segoe UI",
+                            weight: 700,
+                            fixed: false,
+                            tabular_digits: false,
+                            y_bias_ratio: 0.0,
+                        },
                         FontStyle::Numeric => {
-                            if self.probe_face(SIGN, 700) {
-                                FontSpec {
-                                    face_name: SIGN,
-                                    weight: 700,
-                                    fixed: false,
-                                    tabular_digits: true,
-                                    y_bias_ratio: -0.02,
-                                }
-                            } else if self.probe_face("Bahnschrift SemiBold", 600) {
+                            if self.probe_face("Bahnschrift SemiBold", 600) {
                                 FontSpec {
                                     face_name: "Bahnschrift SemiBold",
                                     weight: 600,
@@ -1992,16 +1885,6 @@ mod text_engine {
                                     tabular_digits: true,
                                     y_bias_ratio: 0.0,
                                 }
-                            }
-                        }
-                        FontStyle::NumericBody => {
-                            let inter = self.probe_face(BODY_SEMI, 600);
-                            FontSpec {
-                                face_name: if inter { BODY_SEMI } else { "Segoe UI" },
-                                weight: 600,
-                                fixed: false,
-                                tabular_digits: true,
-                                y_bias_ratio: 0.0,
                             }
                         }
                         FontStyle::Mono => {

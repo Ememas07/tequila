@@ -56,7 +56,7 @@ fn tequila_logo_pixels() -> &'static [[u8; 4]] {
 
 /// Logical widths (before outer drop-shadow padding and DPI/panel scaling).
 pub(crate) const SIMPLE_W: f32 = 232.0;
-pub(crate) const FULL_W: f32 = 332.0;
+pub(crate) const FULL_W: f32 = 316.0;
 /// Soft drop-shadow margin around the floating glass shell (logical px).
 const SHADOW_PAD: f32 = 10.0;
 /// Desired visual clearance from the top-left output edge (logical px).
