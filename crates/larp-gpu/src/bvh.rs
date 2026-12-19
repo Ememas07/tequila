@@ -32,6 +32,105 @@ pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
 
+// Far-structure V-buffer gather barriers (`LARP_GATHER_BARRIERS=auto|on|off`).
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0 (`bvh.rs`, commit 862f596), GPL-3.0-or-later.
+// Full barriers before and after the two gathers that trace the far
+// structures: needed on AMD/Intel (RDNA 2 RT GI / V-buffer corruption),
+// redundant on NVIDIA, where auto leaves them out.
+//
+// Coordinator hook (draw.rs, not owned here): around direct and indirect compute
+// dispatches, `crate::bvh::far_gather_barriers(&stage.shader.hash, stage.plan.structures)`
+// and record a full UAV barrier where `before` / `after` say; register
+// `LARP_GATHER_BARRIERS` in `pipeline/manifest.rs` `RUNTIME_ONLY`.
+
+/// The primary V-buffer gather that also traces the far structures.
+pub const PRIMARY_GATHER_WITH_FAR: &str = "3592426e3e9142d8";
+/// The irradiance gather that also traces the far structures.
+pub const IRRADIANCE_GATHER_WITH_FAR: &str = "b58eb3ca6ee46427";
+const NVIDIA_VENDOR: u32 = 0x10de;
+
+/// Full UAV barriers to record around a far-structure gather ([`far_gather_barriers`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatherBarriers {
+    /// A full UAV barrier before the dispatch.
+    pub before: bool,
+    /// A full UAV barrier after the dispatch.
+    pub after: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatherBarrierMode {
+    Auto,
+    On,
+    Off,
+}
+
+fn gather_barrier_mode(value: Option<&std::ffi::OsStr>) -> GatherBarrierMode {
+    let Some(value) = value else { return GatherBarrierMode::Auto };
+    let said = value.to_string_lossy();
+    let said = said.trim();
+    let is = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(said));
+    if is(&["1", "on", "true", "yes"]) {
+        GatherBarrierMode::On
+    } else if is(&["0", "off", "false", "no"]) {
+        GatherBarrierMode::Off
+    } else {
+        if !said.is_empty() && !said.eq_ignore_ascii_case("auto") {
+            tracing::warn!(value = said, "LARP_GATHER_BARRIERS: not auto, on or off; auto");
+        }
+        GatherBarrierMode::Auto
+    }
+}
+
+fn gather_barriers_wanted(mode: GatherBarrierMode, vendor: Option<u32>) -> bool {
+    match mode {
+        GatherBarrierMode::On => true,
+        GatherBarrierMode::Off => false,
+        GatherBarrierMode::Auto => vendor != Some(NVIDIA_VENDOR),
+    }
+}
+
+fn is_far_gather(hash: &str) -> bool {
+    matches!(hash, PRIMARY_GATHER_WITH_FAR | IRRADIANCE_GATHER_WITH_FAR)
+}
+
+fn gather_barriers_with(hash: &str, traces_host_structures: bool, wanted: bool) -> GatherBarriers {
+    let around = wanted && traces_host_structures && is_far_gather(hash);
+    GatherBarriers { before: around, after: around }
+}
+
+fn gather_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let mode = gather_barrier_mode(std::env::var_os("LARP_GATHER_BARRIERS").as_deref());
+        // Only asked while recording a gather, so the host device exists.
+        let vendor = if mode == GatherBarrierMode::Auto {
+            crate::host::host().and_then(crate::host::Host::nr_adapter).map(|a| a.VendorId)
+        } else {
+            None
+        };
+        let on = gather_barriers_wanted(mode, vendor);
+        tracing::info!(
+            on,
+            ?mode,
+            vendor = format_args!("{:#06x}", vendor.unwrap_or(0)),
+            "host ray tracing: full barriers around the far-structure V-buffer gathers \
+             (LARP_GATHER_BARRIERS=auto|on|off; auto is on for every card that is not NVIDIA)"
+        );
+        on
+    })
+}
+
+/// The barriers around a compute program `hash` that traces host
+/// structures when `traces_host_structures`: none for any other program,
+/// and none for the gathers on NVIDIA under `auto` (the default).
+pub fn far_gather_barriers(hash: &str, traces_host_structures: bool) -> GatherBarriers {
+    if !traces_host_structures || !is_far_gather(hash) {
+        return GatherBarriers::default();
+    }
+    gather_barriers_with(hash, traces_host_structures, gather_barriers_enabled())
+}
+
 /// Reads a `T` of title memory at `at` (any title address); None if it is
 /// not readable. Uses VEH-protected in-place copy (`safecopy::copy_known`)
 /// first to avoid `ReadProcessMemory` kernel transitions on hot RT arena checks.
@@ -437,6 +536,62 @@ mod tests {
         RECORDS_SCRATCH, RECORDS_SCRATCH_KEEP, packed_indices, packed_indices_len, packed_len_read, read_records,
         read_records_with, with_records_scratch,
     };
+    use super::{
+        GatherBarrierMode, GatherBarriers, IRRADIANCE_GATHER_WITH_FAR, PRIMARY_GATHER_WITH_FAR, gather_barrier_mode,
+        gather_barriers_wanted, gather_barriers_with,
+    };
+    use std::ffi::OsStr;
+
+    const AROUND: GatherBarriers = GatherBarriers { before: true, after: true };
+    const NONE: GatherBarriers = GatherBarriers { before: false, after: false };
+
+    #[test]
+    fn gather_barrier_switch_reads_auto_on_and_off_words() {
+        for auto in [None, Some(""), Some("auto"), Some(" AUTO "), Some("maybe")] {
+            assert_eq!(gather_barrier_mode(auto.map(OsStr::new)), GatherBarrierMode::Auto, "{auto:?}");
+        }
+        for on in ["1", "on", "ON", "true", "yes", " on\r\n"] {
+            assert_eq!(gather_barrier_mode(Some(OsStr::new(on))), GatherBarrierMode::On, "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "false", "no", "\toff "] {
+            assert_eq!(gather_barrier_mode(Some(OsStr::new(off))), GatherBarrierMode::Off, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn auto_gather_barriers_are_on_for_every_card_but_nvidia() {
+        let auto = GatherBarrierMode::Auto;
+        assert!(!gather_barriers_wanted(auto, Some(0x10de)));
+        assert!(gather_barriers_wanted(auto, Some(0x1002)));
+        assert!(gather_barriers_wanted(auto, Some(0x8086)));
+        assert!(gather_barriers_wanted(auto, Some(0x1414)));
+        assert!(gather_barriers_wanted(auto, None));
+    }
+
+    #[test]
+    fn a_forced_gather_barrier_switch_wins_over_the_card() {
+        for vendor in [Some(0x10de), Some(0x1002), Some(0x8086), None] {
+            assert!(gather_barriers_wanted(GatherBarrierMode::On, vendor), "{vendor:?}");
+            assert!(!gather_barriers_wanted(GatherBarrierMode::Off, vendor), "{vendor:?}");
+        }
+    }
+
+    #[test]
+    fn both_far_gathers_that_trace_get_a_barrier_before_and_after() {
+        assert_eq!(gather_barriers_with(PRIMARY_GATHER_WITH_FAR, true, true), AROUND);
+        assert_eq!(gather_barriers_with(IRRADIANCE_GATHER_WITH_FAR, true, true), AROUND);
+    }
+
+    #[test]
+    fn no_gather_barrier_when_switched_off_not_tracing_or_another_program() {
+        for hash in [PRIMARY_GATHER_WITH_FAR, IRRADIANCE_GATHER_WITH_FAR] {
+            assert_eq!(gather_barriers_with(hash, true, false), NONE);
+            assert_eq!(gather_barriers_with(hash, false, true), NONE);
+        }
+        for other in ["36f04a4ed0ad1d9b", "6d7fe7745ab9c6d8", "f607780aa8e502d0", "214cae4f6e1ef745", ""] {
+            assert_eq!(gather_barriers_with(other, true, true), NONE, "{other}");
+        }
+    }
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {
