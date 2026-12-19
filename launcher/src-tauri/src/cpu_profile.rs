@@ -14,8 +14,14 @@ use serde::Serialize;
 pub const PROFILES: &[Profile] = &[
     Profile { id: "x3d", label: "AMD X3D", workers: 8, async_compute: false },
     Profile { id: "hybrid", label: "Intel P+E cores", workers: 5, async_compute: true },
+    // Tester report (Core Ultra 9 275HX, 24 threads): 3-4 more base FPS with
+    // 8 workers and Async Compute Off than with the 5 + On above.
+    Profile { id: "hybrid_large", label: "Intel P+E cores, 24+ threads", workers: 8, async_compute: false },
     Profile { id: "safe", label: "Safe", workers: 5, async_compute: true },
 ];
+
+/// From this many threads a hybrid CPU gets [`PROFILES`]' `hybrid_large`.
+pub const LARGE_HYBRID_THREADS: usize = 24;
 
 /// What Auto falls back to on a CPU that is neither hybrid nor X3D: the 0.4
 /// defaults (engine-chosen worker count, async compute left on).
@@ -88,6 +94,12 @@ pub fn auto_choice(cpu: &CpuInfo) -> AutoChoice {
         return pick(
             "x3d",
             format!("Detected {name} ({threads} threads) with AMD 3D V-Cache."),
+        );
+    }
+    if cpu.hybrid == Some(true) && threads >= LARGE_HYBRID_THREADS {
+        return pick(
+            "hybrid_large",
+            format!("Detected {name} ({threads} threads) with performance and efficiency cores."),
         );
     }
     if cpu.hybrid == Some(true) {
@@ -250,6 +262,10 @@ mod tests {
         assert_eq!(choice.profile, Some("hybrid"));
         assert_eq!(choice.values, Values { workers: 5, async_compute: true });
         assert!(choice.reason.contains("efficiency cores"), "{}", choice.reason);
+
+        let large = cpu("Intel(R) Core(TM) Ultra 9 275HX", Some(true), 24);
+        assert_eq!(auto_choice(&large).profile, Some("hybrid_large"));
+        assert_eq!(resolve("auto", &large), Some(Values { workers: 8, async_compute: false }));
 
         let x3d = cpu("AMD Ryzen 7 7800X3D 8-Core Processor", Some(false), 16);
         assert_eq!(auto_choice(&x3d).profile, Some("x3d"));

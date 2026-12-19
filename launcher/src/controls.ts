@@ -199,7 +199,7 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'CPU Profile',
     description: 'Picks Subrender Workers and Async Compute for your CPU. Custom keeps your manual values.',
     control: 'select',
-    choices: [['auto', 'Auto'], ['x3d', 'AMD X3D'], ['hybrid', 'Intel P+E cores'], ['safe', 'Safe'], ['custom', 'Custom']],
+    choices: [['auto', 'Auto'], ['x3d', 'AMD X3D'], ['hybrid', 'Intel P+E cores'], ['hybrid_large', 'Intel P+E cores, 24+ threads'], ['safe', 'Safe'], ['custom', 'Custom']],
   },
   {
     key: 'asyncCompute',
