@@ -116,7 +116,7 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // after consuming an interrupted session. A second process cannot mistake
 // a live marker for a crash or disarm another process's marker.
 static RUN: OnceLock<Mutex<Run>> = OnceLock::new();
-static DIRECT_LEGACY: AtomicBool = AtomicBool::new(false);
+static DIRECT_LEGACY: AtomicBool = AtomicBool::new(true);
 static CLOSED: AtomicBool = AtomicBool::new(false);
 
 struct Run {
@@ -211,15 +211,13 @@ impl Run {
     }
 }
 
-/// `LARP_NR_DIRECT_LEGACY=1` forces openNR on beside DLSS FG through the MFG
-/// Unlocker or the INT8 DLSS-G hook, at the player's own risk. Unset (or any
-/// other value), the VODKA v0.8.0 #3790 guard holds (`runtime::Evidence::conflict`):
-/// RTX 50 always runs, RTX 40 runs with native 2x DLSS FG and pauses openNR
-/// only for unlocked 3x/4x, RTX 20/30 pause with any unlocked DLSS FG; these
-/// combinations hung the GPU (#2435/#3756, DXGI_ERROR_DEVICE_HUNG).
-/// Tequila 0.4.3 allowed them all by default; RTX 40 native 2x keeps working.
+/// Tequila 0.4.3+: openNR keeps running with DLSS FG and the MFG Unlocker by
+/// default (it worked on RTX 40 in testing); `LARP_NR_DIRECT_LEGACY=0` enables
+/// the VODKA v0.8.0 #3790 guard (`runtime::Evidence::conflict`): RTX 50 always
+/// runs, RTX 40 runs with native 2x DLSS FG and pauses openNR only for unlocked
+/// 3x/4x, RTX 20/30 pause with any unlocked DLSS FG (#2435/#3756).
 fn direct_override(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
+    value.map(str::trim) != Some("0")
 }
 
 fn guardrails() -> bool {
@@ -1823,12 +1821,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn direct_route_is_forced_only_by_an_explicit_one() {
-        assert!(direct_override(Some("1")));
-        assert!(direct_override(Some(" 1 ")));
-        for value in [None, Some(""), Some("0"), Some(" 0 "), Some("true"), Some("on")] {
-            assert!(!direct_override(value));
+    fn direct_route_is_allowed_unless_turned_off() {
+        for value in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("on")] {
+            assert!(direct_override(value));
         }
+        assert!(!direct_override(Some("0")));
+        assert!(!direct_override(Some(" 0 ")));
         assert!(DIRECT_PAUSE.contains("LARP_NR_DIRECT_LEGACY=1"));
         assert!(DIRECT_PAUSE.chars().count() <= 74, "one F10 row");
     }
