@@ -10686,26 +10686,35 @@ impl State {
         if address == 0 || size == 0 {
             return Ok(crate::shadow::zeros().unwrap_or(0));
         }
+        let need = u64::from(size).next_multiple_of(256);
+        let pad_tail = |to: *mut u8| {
+            let tail = (need as usize).saturating_sub(size as usize);
+            if tail > 0 {
+                // SAFETY: `scratch_view(need)` reserves `need` bytes starting at `to`.
+                unsafe { std::ptr::write_bytes(to.add(size as usize), 0, tail) };
+            }
+        };
         // Use the fed heap directly when aligned. Only CPU-written ranges can
         // use cached scratch when a copy is needed.
         if let Some(shadow) = crate::heapfeed::copy_holding(address, u64::from(size)) {
             hold_fed_once(&mut self.fed_held, list, shadow, address, u64::from(size), Who::TableCbv);
             let gpu = shadow.gpu(address);
-            let need = u64::from(size).next_multiple_of(256);
             if gpu % 256 == 0 && shadow.room(address) >= need {
                 return Ok(gpu);
             }
             if crate::heapfeed::touches_cards_own(address, u64::from(size)) {
                 *steady_out = false;
                 return Ok(list
-                    .card_constants(shadow, address, u64::from(size))
+                    .card_srv_padded(shadow, address, u64::from(size), need)
+                    .or_else(|| list.card_constants(shadow, address, u64::from(size)))
                     .unwrap_or_else(|| crate::shadow::zeros().unwrap_or(0)));
             }
             if let Some(&cached) = self.cbv_gpu_cache.get(&(address, size)) {
                 return Ok(cached);
             }
-            if let Some((_, _, sg, to)) = list.scratch_view(u64::from(size)) {
+            if let Some((_, _, sg, to)) = list.scratch_view(need) {
                 list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+                pad_tail(to);
                 self.cbv_gpu_cache.insert((address, size), sg);
                 return Ok(sg);
             }
@@ -10729,29 +10738,34 @@ impl State {
         }
         if let Some(shadow) = self.promoted_constant_shadow(list, address, u64::from(size))? {
             let gpu = shadow.gpu(address);
-            if gpu % 256 == 0 && shadow.room(address) >= u64::from(size).next_multiple_of(256) {
+            if gpu % 256 == 0 && shadow.room(address) >= need {
                 self.cbv_gpu_cache.insert((address, size), gpu);
                 return Ok(gpu);
             }
             if shadow.pieces_buffer()
                 && let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants)
-                && let Some((_, _, sg, to)) = list.scratch_view(u64::from(size))
+                && let Some((_, _, sg, to)) = list.scratch_view(need)
             {
-                // SAFETY: `size` bytes of list scratch held until reset.
+                // SAFETY: `need` bytes of list scratch held until reset.
                 let into = unsafe { std::slice::from_raw_parts_mut(to, size as usize) };
                 if crate::host::read_title(from as *const u8, into) {
+                    pad_tail(to);
                     self.cbv_gpu_cache.insert((address, size), sg);
                     return Ok(sg);
                 }
             }
             *steady_out = false;
-            return list.card_constants(shadow, address, u64::from(size)).ok_or(UploadUnavailable);
+            return list
+                .card_srv_padded(shadow, address, u64::from(size), need)
+                .or_else(|| list.card_constants(shadow, address, u64::from(size)))
+                .ok_or(UploadUnavailable);
         }
         if crate::regions::touches_owned(address as usize, size as usize) {
             crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
         }
-        if let Some((_, _, sg, to)) = list.scratch_view(u64::from(size)) {
+        if let Some((_, _, sg, to)) = list.scratch_view(need) {
             list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+            pad_tail(to);
             self.cbv_gpu_cache.insert((address, size), sg);
             return Ok(sg);
         }

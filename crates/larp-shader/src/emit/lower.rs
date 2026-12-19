@@ -14646,17 +14646,18 @@ impl<'a> Lower<'a> {
                     continue;
                 };
                 let cbv_read = match &inst.fields {
-                    Fields::Smem { .. } => {
-                        self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv)
-                    }
-                    Fields::Buffer { .. } => {
-                        let name = inst.name();
-                        let typed = name.contains("_format_");
-                        let is_load = name.contains("_load_");
-                        !typed
-                            && is_load
+                    Fields::Smem { soffset, .. } => {
+                        // A D3D12 root CBV carries no size and is never range-checked:
+                        // only promote a table CBV when every read uses a fixed offset
+                        // (`soffset == NULL`), leaving computed-offset CBVs in the
+                        // bounds-checked descriptor table while keeping sibling fixed-
+                        // offset CBVs in the same program promoted.
+                        matches!(soffset, Operand::Scalar { code: NULL, .. })
                             && self.used_kind(src).is_some_and(|u| u.kind == ResourceType::Cbv)
                     }
+                    // Per-lane `buffer_load` of a CBV computes a per-lane byte offset;
+                    // leave that CBV unpromoted so out-of-range reads return zero.
+                    Fields::Buffer { .. } => false,
                     _ => false,
                 };
                 if cbv_read {
