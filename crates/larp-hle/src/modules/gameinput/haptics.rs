@@ -1,5 +1,5 @@
 //! DualSense haptics (`LARP_DS_HAPTICS`, default on when a PlayStation
-//! controller is detected; `0` disables): the PS5 build's haptic sounds,
+//! controller is detected; `0` disables the actuators): the PS5 build's haptic sounds,
 //! played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
 //! (`crates/victory-loader/src/haptics.rs`, f9b5585), Windows only.
 //!
@@ -20,8 +20,11 @@
 //! instead of creating a Pad group. With USB playback available and
 //! LARP_DS_SPEAKER=1 we restore that group and play it on channels 1 and 2
 //! (off by default: the pad speaker stays silent unless asked for;
-//! LARP_DS_SPEAKER_GAIN_DB defaults to 0 dB). The mixer can skip either
-//! group independently, so each has its own queue.
+//! LARP_DS_SPEAKER_GAIN_DB defaults to 0 dB). Only the game's mono route 6
+//! goes to the front pair, with linked peak limiting. The mixer can skip
+//! either group independently, so each has its own queue. Speaker-only USB
+//! playback is available with LARP_DS_HAPTICS=0 and LARP_DS_SPEAKER=1.
+//! The title's feedback mute still stops both and restores the main route.
 //!
 //! Gain: the title's audio settings give haptics +14 dB on PC with a PS5
 //! controller (`Haptics_PC_With_PS5_Controller_Gain`, our case: Windows
@@ -77,6 +80,7 @@ static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
+static SPEAKER_ONLY: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -262,11 +266,37 @@ impl SpeakerQueue {
 static SPEAKER_QUEUE: SpeakerQueue = SpeakerQueue::new();
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
+// Keep the quiet part of the Pad mix linear. Reduce both channels together
+// before a peak reaches full scale and release over 50 ms of audio. State
+// survives WASAPI packet boundaries. No lookahead or added actuator latency.
+struct SpeakerLimiter {
+    gain: f32,
+    level: f32,
+}
+
+impl SpeakerLimiter {
+    const CEILING: f32 = 0.98;
+
+    fn new(gain: f32) -> Self {
+        Self { gain, level: gain }
+    }
+
+    fn process(&mut self, frame: [f32; 2]) -> [f32; 2] {
+        let clean = frame.map(|s| if s.is_finite() { s } else { 0.0 });
+        let peak = clean[0].abs().max(clean[1].abs());
+        self.level = (self.level + self.gain / (RATE as f32 * 0.05)).min(self.gain);
+        if peak * self.level > Self::CEILING {
+            self.level = Self::CEILING / peak;
+        }
+        clean.map(|s| s * self.level)
+    }
+}
+
 fn interleave(
     haptics: &[[f32; 2]],
     gain: f32,
     speaker: &[[f32; 2]],
-    speaker_gain: f32,
+    limiter: &mut SpeakerLimiter,
     channels: usize,
     out: &mut [f32],
 ) {
@@ -279,11 +309,7 @@ fn interleave(
         o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
     for (frame, o) in speaker.iter().zip(out.chunks_exact_mut(channels)) {
-        for (dst, &sample) in o.iter_mut().zip(frame) {
-            if sample.is_finite() {
-                *dst = (sample * speaker_gain).clamp(-1.0, 1.0);
-            }
-        }
+        o[..2].copy_from_slice(&limiter.process(*frame));
     }
 }
 
@@ -795,7 +821,7 @@ mod speaker {
         let queue = SpeakerQueue::new();
         let mut group = [0usize; GROUP_SIZE / 8];
         let ptr = group.as_mut_ptr() as usize;
-        let mono = std::array::from_fn::<_, FRAME, _>(|i| i as f32 / FRAME as f32);
+        let mono = std::array::from_fn::<_, FRAME, _>(|i| i as f32 / (2 * FRAME) as f32);
         let unrelated = [-0.75f32; FRAME];
         // SAFETY: private aligned group and live planes. Test both absent
         // and unrelated data in other channels.
@@ -811,7 +837,14 @@ mod speaker {
                 let mut speaker = [[0.0; 2]; FRAME];
                 assert_eq!(queue.pop_into(&mut speaker), FRAME);
                 let mut output = [0.0; FRAME * 4];
-                interleave(&[[0.25, -0.5]; FRAME], 1.0, &speaker, 1.0, 4, &mut output);
+                interleave(
+                    &[[0.25, -0.5]; FRAME],
+                    1.0,
+                    &speaker,
+                    &mut SpeakerLimiter::new(1.0),
+                    4,
+                    &mut output,
+                );
                 for (frame, sample) in output.chunks_exact(4).zip(mono) {
                     assert_eq!(frame, [sample, sample, 0.25, -0.5]);
                 }
@@ -886,7 +919,9 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group, feedback);
+                if !SPEAKER_ONLY.load(Ordering::Relaxed) {
+                    take(group, feedback);
+                }
             } else {
                 #[cfg(windows)]
                 speaker::capture(group);
@@ -947,6 +982,10 @@ fn start_player() {
         ACTIVE.store(false, Ordering::Release);
         PLAYER_STARTED.store(false, Ordering::Release);
         tracing::warn!(error = %e, "haptics: the player thread did not start");
+        return;
+    }
+    if SPEAKER_ONLY.load(Ordering::Relaxed) {
+        tracing::info!("haptics: DualSense USB Pad speaker only, actuators disabled");
         return;
     }
     tracing::info!(
@@ -1099,25 +1138,24 @@ enum HookDisabledBy {
     DualSense,
 }
 
-// Only Auto consults the HID setting. Explicit haptics can use USB audio
-// independently of HID.
+// Speaker-only playback respects the same controller opt-out as Auto.
+// Explicit haptics can use USB audio independently of HID.
 #[cfg(windows)]
 fn hook_disabled_by(
     setting: HapticsSetting,
+    speaker: bool,
     mode: impl FnOnce() -> super::playstation::Mode,
 ) -> Option<HookDisabledBy> {
     match setting {
-        HapticsSetting::Off => Some(HookDisabledBy::Haptics),
-        HapticsSetting::Auto if mode() == super::playstation::Mode::Off => {
-            Some(HookDisabledBy::DualSense)
-        }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => None,
+        HapticsSetting::Off if !speaker => Some(HookDisabledBy::Haptics),
+        HapticsSetting::ForceOn => None,
+        _ => (mode() == super::playstation::Mode::Off).then_some(HookDisabledBy::DualSense),
     }
 }
 
 /// Puts the hook in front of the mixer's output step and starts the player
 /// when enabled (on by default when a PlayStation controller is detected or
-/// connects later; `LARP_DS_HAPTICS=0` disables it).
+/// connects later; `LARP_DS_HAPTICS=0` disables VCM capture independently).
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
@@ -1127,7 +1165,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
-    match hook_disabled_by(setting, super::playstation::mode) {
+    let enabled = speaker_enabled(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
+    match hook_disabled_by(setting, enabled, super::playstation::mode) {
         Some(HookDisabledBy::Haptics) => {
             #[cfg(feature = "diagnostics")]
             cadence::on_hook(Err(
@@ -1139,7 +1178,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         Some(HookDisabledBy::DualSense) => {
             #[cfg(feature = "diagnostics")]
             cadence::on_hook(Err(
-                "LARP_DUALSENSE=0 disables the mixer hook with automatic haptics. Restore Auto for DualSense and restart.",
+                "LARP_DUALSENSE=0 disables automatic haptics and speaker-only playback. Restore Auto for DualSense and restart.",
             ));
             tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
             return;
@@ -1217,7 +1256,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         VirtualProtect(at as *const _, patch.len(), old, &mut old);
     }
     // Opt-in: route-6 sounds stay in the main mix unless LARP_DS_SPEAKER=1.
-    let enabled = speaker_enabled(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
+    SPEAKER_ONLY.store(setting == HapticsSetting::Off, Ordering::Relaxed);
     let gain = speaker_gain(std::env::var("LARP_DS_SPEAKER_GAIN_DB").ok().as_deref());
     SPEAKER_GAIN.store(gain.to_bits(), Ordering::Relaxed);
     // SAFETY: still at startup. The speaker hooks check their own signatures
@@ -1225,8 +1264,14 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     let installed = enabled && unsafe { speaker::install(base, size) };
     if enabled && !installed {
         tracing::warn!("haptics: Pad speaker hook unavailable, keeping the original audio route");
+        if setting == HapticsSetting::Off {
+            // No output requested remains. Do not arm hotplug or start WASAPI.
+            #[cfg(feature = "diagnostics")]
+            cadence::on_hook(Err("Pad speaker hook unavailable and USB haptics disabled"));
+            return;
+        }
     }
-    if LOG.load(Ordering::Relaxed) {
+    if enabled || LOG.load(Ordering::Relaxed) {
         tracing::info!(
             enabled,
             installed,
@@ -1241,7 +1286,7 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
         start_player();
     } else {
         tracing::info!(
-            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects; LARP_DS_HAPTICS=0 disables)"
+            "haptics: mixer hook ready in standby (will start automatically when a PlayStation pad connects)"
         );
     }
 }
@@ -1251,8 +1296,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 mod player {
     use super::super::Feedback;
     use super::{
-        ACTIVE, BACKLOG, GAIN, LOG, RATE, SPEAKER_GAIN, SPEAKER_QUEUE, STOPPING, interleave, lock,
-        speaker,
+        ACTIVE, BACKLOG, GAIN, LOG, RATE, SPEAKER_GAIN, SPEAKER_QUEUE, STOPPING, SpeakerLimiter,
+        interleave, lock, speaker,
     };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -1465,6 +1510,7 @@ mod player {
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut speaker_frames = vec![[0f32; 2]; size as usize];
             let speaker_gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
+            let mut limiter = SpeakerLimiter::new(speaker_gain);
             let mut mixed = vec![0f32; size as usize * channels];
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
@@ -1478,6 +1524,7 @@ mod player {
                 let now = Feedback::current();
                 if now != applied {
                     speaker::set_playing(false);
+                    limiter = SpeakerLimiter::new(speaker_gain);
                     if applied.enabled() {
                         client.Stop()?;
                         client.Reset()?;
@@ -1524,7 +1571,7 @@ mod player {
                         &frames[..actuators],
                         gain,
                         &speaker_frames[..speakers],
-                        speaker_gain,
+                        &mut limiter,
                         channels,
                         out,
                     );
@@ -1562,8 +1609,7 @@ mod player {
     }
 }
 
-/// Hooks the mixer when `LARP_DS_HAPTICS` is on (default on when a PlayStation
-/// controller is detected; `0` disables), once, in the main image.
+/// Hooks the mixer once in the main image for USB haptics or the opt-in speaker.
 #[cfg(windows)]
 pub(super) fn install() {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -1670,7 +1716,15 @@ mod tests {
     #[test]
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
-        interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, &[], 1.0, 4, &mut out);
+        let mut limiter = SpeakerLimiter::new(1.0);
+        interleave(
+            &[[0.1, -0.2], [0.5, 0.9]],
+            2.0,
+            &[],
+            &mut limiter,
+            4,
+            &mut out,
+        );
         assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
@@ -1678,7 +1732,7 @@ mod tests {
             &[[0.1, 0.2], [0.3, 0.4]],
             1.0,
             &[[1.0; 2]],
-            1.0,
+            &mut limiter,
             2,
             &mut out,
         );
@@ -1698,22 +1752,60 @@ mod tests {
     #[test]
     fn speaker_and_actuators_have_independent_levels_and_lengths() {
         let mut out = [9.0; 12];
-        let speaker = [[0.25, -2.0], [f32::NAN, f32::INFINITY], [1.0, -0.25]];
-        interleave(&[[0.2, -0.3]], 1.0, &speaker, 2.0, 4, &mut out);
+        let speaker = [[0.25, -0.375], [f32::NAN, f32::INFINITY], [0.125, -0.25]];
+        let mut limiter = SpeakerLimiter::new(2.0);
+        interleave(&[[0.2, -0.3]], 1.0, &speaker, &mut limiter, 4, &mut out);
         assert_eq!(
             out,
             [
-                0.5, -1.0, 0.2, -0.3, 0.0, 0.0, 0.0, 0.0, 1.0, -0.5, 0.0, 0.0
+                0.5, -0.75, 0.2, -0.3, 0.0, 0.0, 0.0, 0.0, 0.25, -0.5, 0.0, 0.0
             ]
         );
-        interleave(&[], 4.0, &speaker[..1], 0.5, 4, &mut out);
-        assert_eq!(out[..4], [0.125, -1.0, 0.0, 0.0]);
+        interleave(
+            &[],
+            4.0,
+            &speaker[..1],
+            &mut SpeakerLimiter::new(0.5),
+            4,
+            &mut out,
+        );
+        assert_eq!(out[..4], [0.125, -0.1875, 0.0, 0.0]);
         assert_eq!(out[4..], [0.0; 8]);
         for input in [None, Some(""), Some("NaN"), Some("inf"), Some("oops")] {
             assert_eq!(speaker_gain(input), 1.0);
         }
         assert_eq!(speaker_gain(Some(" 50 ")), linear_gain(24.0).unwrap());
         assert_eq!(speaker_gain(Some("-6")), linear_gain(-6.0).unwrap());
+    }
+
+    #[test]
+    fn speaker_peaks_are_limited_across_packets_without_attenuating_actuators() {
+        let mut limiter = SpeakerLimiter::new(speaker_gain(Some("24")));
+        let mut out = [0.0; 4];
+        let mut render = |sample| {
+            interleave(&[[0.25, -0.375]], 2.0, &[sample], &mut limiter, 4, &mut out);
+            assert_eq!(out[2..], [0.5, -0.75]);
+            assert!(out[..2].iter().all(|s| s.is_finite() && s.abs() < 1.0));
+            [out[0], out[1]]
+        };
+        let peak = render([2.0, -1.0]);
+        assert_eq!(
+            peak,
+            [SpeakerLimiter::CEILING, -SpeakerLimiter::CEILING / 2.0]
+        );
+        let quiet = [0.03125; 2];
+        let first = render(quiet);
+        assert!(first[0] > 0.0 && first[0] < 0.02);
+        let mut previous = first;
+        for _ in 0..RATE / 20 {
+            let next = render(quiet);
+            assert_eq!(next[0], next[1]);
+            assert!(next[0] >= previous[0]);
+            previous = next;
+        }
+        assert_eq!(previous, [quiet[0] * speaker_gain(Some("24")); 2]);
+        render([f32::MAX, f32::NEG_INFINITY]);
+        assert_eq!(render([f32::NAN, f32::INFINITY]), [0.0; 2]);
     }
 
     #[test]
@@ -1827,7 +1919,15 @@ mod tests {
         use super::super::playstation::Mode;
 
         for mode in [Mode::Off, Mode::Auto, Mode::Both, Mode::Native] {
-            let blocker = |raw| hook_disabled_by(parse_haptics_setting(raw), || mode);
+            let blocker = |raw| hook_disabled_by(parse_haptics_setting(raw), false, || mode);
+            let speaker = |setting| hook_disabled_by(setting, true, || mode);
+            for setting in [HapticsSetting::Off, HapticsSetting::Auto] {
+                assert_eq!(
+                    speaker(setting),
+                    (mode == Mode::Off).then_some(HookDisabledBy::DualSense)
+                );
+            }
+            assert_eq!(speaker(HapticsSetting::ForceOn), None);
             assert_eq!(blocker(Some("0")), Some(HookDisabledBy::Haptics));
             assert_eq!(blocker(Some("1")), None);
             for raw in [None, Some("auto")] {
@@ -1843,13 +1943,13 @@ mod tests {
     #[test]
     fn explicit_haptics_skips_dualsense_mode_lookup() {
         let mode = || -> super::super::playstation::Mode {
-            panic!("only Auto should consult LARP_DUALSENSE")
+            panic!("explicit haptics without speaker should skip LARP_DUALSENSE")
         };
         assert_eq!(
-            hook_disabled_by(HapticsSetting::Off, mode),
+            hook_disabled_by(HapticsSetting::Off, false, mode),
             Some(HookDisabledBy::Haptics)
         );
-        assert_eq!(hook_disabled_by(HapticsSetting::ForceOn, mode), None);
+        assert_eq!(hook_disabled_by(HapticsSetting::ForceOn, false, mode), None);
     }
 
     #[test]
