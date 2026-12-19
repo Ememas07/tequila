@@ -6612,7 +6612,7 @@ impl State {
     fn masked_out_with(&mut self, p: &HostPipeline) -> bool {
         let out = skip_masked_draw(self.quad_class(p), || {
             p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images)
-        });
+        }) || self.faint_without_variant(p);
         if out {
             crate::culltrace::note(crate::culltrace::Why::QuadMaskedOut);
         }
@@ -6663,6 +6663,27 @@ impl State {
                 p
             }
         }
+    }
+
+    /// A draw whose quad mask enables at most one pixel of the quad while its
+    /// mask variant is not made yet, and whose first stage stores nothing:
+    /// left out for those frames instead of drawn whole. Such a mask is a
+    /// screen-door fade near its invisible end (a ped spawning in bind pose
+    /// before its animation, a LOD fading out); drawn whole it flashes fully
+    /// opaque for a frame, which upscalers then smear into a ghost.
+    fn faint_without_variant(&mut self, p: &HostPipeline) -> bool {
+        let Quad::Pixels(pixels, _) = self.quad_class(p) else {
+            return false;
+        };
+        if pixels.count_ones() > 1 || p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images) {
+            return false;
+        }
+        let missing = !crate::pipeline::quad_pipeline(self.pipeline as This)
+            .is_some_and(|v| v.rects == p.rects && v.mesh == p.mesh);
+        if missing {
+            crate::culltrace::note(crate::culltrace::Why::QuadMaskedOut);
+        }
+        missing
     }
 
     /// Diagnostics: a draw used the quad sample mask set last.

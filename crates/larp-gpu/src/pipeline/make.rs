@@ -2304,15 +2304,6 @@ fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) ->
     (variant || drawn.contains(key), variant)
 }
 
-/// Whether the startup list queues the quad mask variant of a pipeline whose
-/// target set a recorded quad draw used (`target_hit`): every such variant
-/// while quad prewarming is on (`LARP_QUAD_PREWARM`), else only the ones a
-/// past session drew (`drawn`). With prewarming off the first fade queues the
-/// rest, as VODKA does, instead of thousands at the menu.
-fn startup_quad_variant(target_hit: bool, prewarm: super::QuadPrewarm, drawn: bool) -> bool {
-    target_hit && (drawn || prewarm != super::QuadPrewarm::Off)
-}
-
 /// Select by recorded stage names and original state before resolving any
 /// containers. Exact history never consumes the optional prediction budget.
 fn select_lazy(
@@ -2481,12 +2472,14 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
-            let prewarm = super::quad_prewarm();
+            // Every variant whose target set a recorded quad draw used is
+            // queued, prewarm or not (as in 0.4.0). 0.4.1 queued only the ones
+            // drawn before: the rest were drawn whole at their first fade,
+            // and peds fading in (bind pose, near-zero coverage) flashed.
             for p in pending {
                 let target_hit = !target_sets.is_empty()
                     && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                let drawn = target_hit && drawn_keys.contains(&quad_key(p.key()));
-                enqueue(p, startup_quad_variant(target_hit, prewarm, drawn));
+                enqueue(p, target_hit);
             }
         }
         geometry.report();
@@ -3437,29 +3430,33 @@ fn in_play_cap() -> Option<usize> {
 }
 
 /// The in-world caps (any work, asked-for work) under the in-play cap
-/// `play` once `playing`.
+/// `play` once `capped` ([`play_capped`]).
 ///
-/// A backlog of [`IN_PLAY_BACKLOG_UNCAPPED`] or more waiting pipelines keeps
-/// every worker: the in-play signal (presents past the title's splash) fires
-/// long before the menu's startup list has drained, and two workers left
-/// thousands of pipelines queued for minutes.
-fn capped_for_play(
-    (cap, req_cap): (usize, usize),
-    play: Option<usize>,
-    playing: bool,
-    backlog: u64,
-) -> (usize, usize) {
+/// The cap holds whatever the backlog once the world is drawn: 0.4.1 lifted
+/// it from 2048 waiting pipelines, and a first start after an update (the
+/// whole startup list queued again) then took every core in the world, with
+/// hitches and late textures until it drained.
+fn capped_for_play((cap, req_cap): (usize, usize), play: Option<usize>, capped: bool) -> (usize, usize) {
     match play {
-        Some(most) if playing && backlog < IN_PLAY_BACKLOG_UNCAPPED => (cap.min(most), req_cap.min(most)),
+        Some(most) if capped => (cap.min(most), req_cap.min(most)),
         _ => (cap, req_cap),
     }
 }
 
-/// Waiting pipelines at or past which the in-play cap is lifted
-/// ([`capped_for_play`]).
-const IN_PLAY_BACKLOG_UNCAPPED: u64 = 2048;
+/// Draws per frame from which the world counts as drawn: the menu and
+/// loading screens draw a few tens, the world thousands.
+const WORLD_DRAWS_PER_FRAME: u64 = 1000;
 
-/// Whether the workers last looked at the queue in play ([`next`]).
+/// Whether the in-play cap applies: in play ([`in_play`]) with the world
+/// drawn. The in-play signal (presents past the title's splash) fires at the
+/// menu, long before the startup list has drained; until the world is drawn
+/// every worker keeps building, as before play.
+fn play_capped(playing: bool, draws_per_frame: u64) -> bool {
+    playing && draws_per_frame >= WORLD_DRAWS_PER_FRAME
+}
+
+/// Whether the workers last looked at the queue under the in-play cap
+/// ([`play_capped`], [`next`]).
 static IN_PLAY: AtomicBool = AtomicBool::new(false);
 
 /// Whether burst worker `index` leaves once startup compilation ends
@@ -3597,15 +3594,16 @@ fn next<'a>(
         }
         let bulk = bulk_building();
         let playing = in_play(bulk, crate::queue::presented());
-        if IN_PLAY.load(Ordering::Relaxed) != playing {
+        let capped = play_capped(playing, crate::host::recent_draws_per_frame());
+        if IN_PLAY.load(Ordering::Relaxed) != capped {
             // Workers asleep on a lane they no longer serve (or may serve
             // again) look at the queue again under the new caps.
-            IN_PLAY.store(playing, Ordering::Relaxed);
+            IN_PLAY.store(capped, Ordering::Relaxed);
             for work in [Work::Any, Work::Requested, Work::Parked] {
                 work.signal().notify_all();
             }
         }
-        let (cap, req_cap) = capped_for_play(world_caps, in_play_cap(), playing, WAITING.load(Ordering::Relaxed));
+        let (cap, req_cap) = capped_for_play(world_caps, in_play_cap(), capped);
         let mut headroom = None;
         let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
         if bulk && queue.pause_for_memory(worker, &mut sample) {
@@ -5488,20 +5486,6 @@ mod tests {
     }
 
     #[test]
-    fn startup_quad_variants_follow_prewarm_or_drawn_history() {
-        use super::super::QuadPrewarm::{Masked, Mesh, Off};
-        for prewarm in [Masked, Mesh] {
-            assert!(startup_quad_variant(true, prewarm, false));
-            assert!(startup_quad_variant(true, prewarm, true));
-            assert!(!startup_quad_variant(false, prewarm, false));
-        }
-        // Prewarming off: only variants a past session drew.
-        assert!(!startup_quad_variant(true, Off, false));
-        assert!(startup_quad_variant(true, Off, true));
-        assert!(!startup_quad_variant(false, Off, true));
-    }
-
-    #[test]
     fn listed_quad_key_reuses_only_the_exact_recorded_names() {
         let vertex = "0123456789abcdef";
         let pixel = "fedcba9876543210";
@@ -6275,16 +6259,17 @@ mod wave6h_tests {
         assert!(!in_play(true, 10_000));
 
         let world = (4, 5);
-        assert_eq!(capped_for_play(world, Some(2), true, 0), (2, 2));
-        assert_eq!(capped_for_play(world, Some(2), false, 0), world);
-        assert_eq!(capped_for_play(world, None, true, 0), world);
-        assert_eq!(capped_for_play((1, 2), Some(2), true, 0), (1, 2));
-        // A startup backlog still draining keeps every worker in play.
-        assert_eq!(capped_for_play(world, Some(2), true, IN_PLAY_BACKLOG_UNCAPPED - 1), (2, 2));
-        assert_eq!(capped_for_play(world, Some(2), true, IN_PLAY_BACKLOG_UNCAPPED), world);
-        assert_eq!(capped_for_play(world, None, true, u64::MAX), world);
+        assert_eq!(capped_for_play(world, Some(2), true), (2, 2));
+        assert_eq!(capped_for_play(world, Some(2), false), world);
+        assert_eq!(capped_for_play(world, None, true), world);
+        assert_eq!(capped_for_play((1, 2), Some(2), true), (1, 2));
+        // The menu and loading screens keep every worker; the drawn world is capped.
+        assert!(!play_capped(false, 50_000));
+        assert!(!play_capped(true, 14));
+        assert!(!play_capped(true, WORLD_DRAWS_PER_FRAME - 1));
+        assert!(play_capped(true, WORLD_DRAWS_PER_FRAME));
         // Workers past the cap sleep in play, for queued and asked-for work alike.
-        let (cap, req) = capped_for_play(world, Some(2), true, 0);
+        let (cap, req) = capped_for_play(world, Some(2), true);
         let lanes: Vec<_> = (0..5).map(|w| Work::for_worker(w, cap, req, false)).collect();
         assert!(lanes[..2].iter().all(|&w| w == Work::Any));
         assert!(lanes[2..].iter().all(|&w| w == Work::Parked));

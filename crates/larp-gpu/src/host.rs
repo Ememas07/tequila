@@ -67,6 +67,16 @@ const DSV_PIN_WINDOW: u64 = 4;
 /// reused COM pointer can never match a stale cached descriptor.
 static TARGET_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Draws per presented frame over the last second of the frame report
+/// (the figure the log prints as `draws/frame`); 0 before the first report.
+static RECENT_DRAWS_PER_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`RECENT_DRAWS_PER_FRAME`]: a menu or loading screen draws tens, the
+/// world thousands (`pipeline::make` keeps every pipeline worker until then).
+pub(crate) fn recent_draws_per_frame() -> u64 {
+    RECENT_DRAWS_PER_FRAME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[inline]
 pub(crate) fn invalidate_target_views() {
     TARGET_VIEW_EPOCH.fetch_add(1, Ordering::Release);
@@ -19211,6 +19221,7 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        RECENT_DRAWS_PER_FRAME.store(draws as u64, std::sync::atomic::Ordering::Relaxed);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
