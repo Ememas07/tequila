@@ -45,6 +45,15 @@
 //! Disabled automatically when `LARP_GPU_TIMING` is enabled (no late flights).
 //! Logs a periodic summary line alongside the frame line ([`line`]).
 //!
+//! Wake latency: a worker whose line runs dry spins for the next call for
+//! [`IDLE_SPIN`] before it parks ([`Spin`]): the title's calls come in
+//! bursts (a submission, then its signal and the next wait), and a park and
+//! wake between them is a gap on the card where nothing was sent yet. The
+//! spin backs off after [`MISSES_TO_PARK`] dry spins in a row (loading,
+//! menus) and comes back once a park ends within [`REARM`]. A producer wakes
+//! the worker only when it is parked ([`Line::parked`]). A drain spins on the
+//! lock-free done count for [`DRAIN_SPIN`] before it waits on the line.
+//!
 //! Coalesced calls (`LARP_WDDM_BATCH`, default on): the run of calls queued
 //! back to back at the front of the line (queue `Signal` / `Wait` calls and
 //! title submissions alike, at most [`CALL_GROUP_MOST`]) is taken from the
@@ -65,7 +74,23 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Whether `LARP_SUBMIT_AHEAD` is on when unset, and whether its submissions
+/// then wait for their translation on the worker (`LARP_SUBMIT_AHEAD_WAIT`
+/// unset): the A/B-tested pair (`=1` with `=worker`) becomes the default
+/// when this is `true`. Explicit values win either way.
+const DEFAULT_ON: bool = false;
+
+/// How long `larp-submit-ahead` spins for the next call once its line runs
+/// dry, before it parks ([`Spin`]).
+const IDLE_SPIN: Duration = Duration::from_micros(50);
+/// Dry spins in a row after which the worker parks at once ([`Spin`]).
+const MISSES_TO_PARK: u8 = 8;
+/// A park that ended within this turns spinning back on ([`Spin`]).
+const REARM: Duration = Duration::from_micros(250);
+/// How long a drain spins on the lock-free done count before it waits.
+const DRAIN_SPIN: Duration = Duration::from_micros(50);
 
 /// Maximum queued calls before the title thread waits for room (counted).
 const MOST_QUEUED: usize = 64;
@@ -96,14 +121,22 @@ fn default_off(value: Option<&str>) -> bool {
     })
 }
 
-/// Whether `LARP_SUBMIT_AHEAD` is active: off by default;
-/// `LARP_SUBMIT_AHEAD=1|on|true|yes` turns it on. Read once.
+/// A switch's state for its value (`None`: unset) with its `default`.
+fn switch(value: Option<&str>, default: bool) -> bool {
+    if default { default_on(value) } else { default_off(value) }
+}
+
+/// Whether `LARP_SUBMIT_AHEAD` is active ([`DEFAULT_ON`] when unset;
+/// `1|on|true|yes` turns it on, `0|off|false|no` off). Read once.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_SUBMIT_AHEAD").ok();
-        if !default_off(asked.as_deref()) {
-            tracing::info!("submit ahead (LARP_SUBMIT_AHEAD, default off): title queue calls run on the title's threads");
+        if !switch(asked.as_deref(), DEFAULT_ON) {
+            tracing::info!(
+                default = DEFAULT_ON,
+                "submit ahead (LARP_SUBMIT_AHEAD): title queue calls run on the title's threads"
+            );
             return false;
         }
         if !crate::host::late() {
@@ -116,7 +149,8 @@ pub(crate) fn on() -> bool {
             return false;
         }
         tracing::info!(
-            "submit ahead (LARP_SUBMIT_AHEAD, opt-in): title queue calls run in order on larp-submit-ahead; \
+            default = DEFAULT_ON,
+            "submit ahead (LARP_SUBMIT_AHEAD): title queue calls run in order on larp-submit-ahead; \
              ExecuteCommandLists returns once host lists are detached"
         );
         true
@@ -125,12 +159,13 @@ pub(crate) fn on() -> bool {
 
 /// `LARP_SUBMIT_AHEAD_WAIT`'s value: whether submissions whose lists' calls
 /// are written down (`crate::list::thin_on`) wait for their translation on
-/// `larp-submit-ahead` rather than on the title's thread. The title's thread
-/// by default (latency as in 0.4.3); `worker` opts in, to A/B smoothness
-/// against latency. Adapted from tequila-smooth Wave 12D, after NEAT v0.2.0
-/// 50a7f84, GPL-3.0-or-later.
-fn wait_here(asked: Option<&str>) -> bool {
-    asked.is_some_and(|v| v.trim().eq_ignore_ascii_case("worker"))
+/// `larp-submit-ahead` rather than on the title's thread. Unset: the worker
+/// when [`DEFAULT_ON`], else the title's thread (latency as in 0.4.3);
+/// `worker` opts in, any other value keeps the title's thread, to A/B
+/// smoothness against latency. Adapted from tequila-smooth Wave 12D, after
+/// NEAT v0.2.0 50a7f84, GPL-3.0-or-later.
+fn wait_here(asked: Option<&str>, default: bool) -> bool {
+    asked.map_or(default, |v| v.trim().eq_ignore_ascii_case("worker"))
 }
 
 /// Whether written-down submissions wait for their translation on
@@ -140,7 +175,7 @@ fn wait_here(asked: Option<&str>) -> bool {
 pub(crate) fn waits_for_translation() -> bool {
     static HERE: OnceLock<bool> = OnceLock::new();
     *HERE.get_or_init(|| {
-        let here = on() && wait_here(std::env::var("LARP_SUBMIT_AHEAD_WAIT").ok().as_deref());
+        let here = on() && wait_here(std::env::var("LARP_SUBMIT_AHEAD_WAIT").ok().as_deref(), DEFAULT_ON);
         tracing::info!(
             here,
             "submit ahead: deferred lists' translation waited for on {} (LARP_SUBMIT_AHEAD_WAIT=title|worker)",
@@ -198,6 +233,9 @@ struct Line {
     done: u64,
     blocked_producers: usize,
     drains: VecDeque<u64>,
+    /// The worker waits on [`GIVEN`]: a push must wake it. Not while it runs
+    /// a group or spins ([`Spin`]), when it looks at the line again anyway.
+    parked: bool,
 }
 
 impl Line {
@@ -208,6 +246,7 @@ impl Line {
             done: 0,
             blocked_producers: 0,
             drains: VecDeque::new(),
+            parked: false,
         }
     }
 
@@ -296,7 +335,12 @@ const LATE: usize = DRAINS + 8;
 /// Queue calls run in a group behind another ([`take_group`]).
 const GROUPED: usize = LATE + 1;
 const WHOLE: usize = GROUPED + 1;
-const N: usize = WHOLE + 1;
+/// Idle spins of the worker that found a call, and parks ([`Spin`]).
+const SPUN: usize = WHOLE + 1;
+const PARKS: usize = SPUN + 1;
+/// Drains met while spinning, without the line's lock ([`DRAIN_SPIN`]).
+const DRAIN_SPUN: usize = PARKS + 1;
+const N: usize = DRAIN_SPUN + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -335,7 +379,7 @@ fn push(work: Work) {
         }
         line.blocked_producers -= 1;
     }
-    let idle = line.done == line.pushed;
+    let wake = line.parked;
     if work.submits() {
         OUTSTANDING.fetch_add(1, Relaxed);
     }
@@ -345,7 +389,7 @@ fn push(work: Work) {
     PUSHED.store(line.pushed, SeqCst);
     let queued = line.queue.len();
     drop(line);
-    if idle {
+    if wake {
         GIVEN.notify_one();
     }
     STATS[QUEUED_MOST].fetch_max(queued as u64, Relaxed);
@@ -390,6 +434,15 @@ pub(crate) fn drain(why: Drain) {
 
 fn wait_all(why: Drain) {
     let began = Instant::now();
+    // Every call this thread pushed is counted in `PUSHED` (stored under the
+    // line's lock), and `DONE` is published after the calls it counts ran.
+    let target = PUSHED.load(SeqCst);
+    if spin_until(DRAIN_SPIN, || DONE.load(SeqCst) >= target) {
+        add(DRAIN_SPUN, 1);
+        add(DRAINS + 2 * why as usize, 1);
+        add(DRAINS + 2 * why as usize + 1, began.elapsed().as_micros() as u64);
+        return;
+    }
     let mut line = lock();
     let target = line.pushed;
     if line.done >= target {
@@ -441,6 +494,54 @@ fn finish_early(drain_at: u64, base: u64, ran: u64, left: bool) -> bool {
     left && drain_at != 0 && drain_at <= base + ran
 }
 
+/// Spins (with the processor's pause hint) until `ready`, for at most `most`.
+fn spin_until(most: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let began = Instant::now();
+    loop {
+        for _ in 0..32 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if began.elapsed() >= most {
+            return ready();
+        }
+    }
+}
+
+/// Whether the worker spins for the next call before it parks: on while
+/// spins find calls, off after [`MISSES_TO_PARK`] dry ones in a row, on
+/// again once a park ends within [`REARM`] (the call came soon after).
+struct Spin {
+    on: bool,
+    misses: u8,
+}
+
+impl Spin {
+    const fn new() -> Self {
+        Self { on: true, misses: 0 }
+    }
+
+    fn spun(&mut self, found: bool) {
+        if found {
+            self.misses = 0;
+        } else {
+            self.misses += 1;
+            if self.misses >= MISSES_TO_PARK {
+                self.on = false;
+                self.misses = 0;
+            }
+        }
+    }
+
+    fn woke_after(&mut self, parked: Duration) {
+        if parked <= REARM {
+            self.on = true;
+        }
+    }
+}
+
 /// Worker loop for `larp-submit-ahead`: executes queued calls in strict FIFO order.
 fn worker() {
     WORKER.set(true);
@@ -458,13 +559,34 @@ fn worker() {
     }
     let coalesce = crate::perf_flags::wddm_batch();
     let mut group: Vec<(Work, Instant)> = Vec::with_capacity(CALL_GROUP_MOST);
+    let mut spin = Spin::new();
+    // Whether the worker has looked for a call since its last group (spun or parked).
+    let mut looked = false;
     let mut line = lock();
     loop {
         take_group(&mut line.queue, coalesce, &mut group);
         if group.is_empty() {
+            if !looked && spin.on {
+                // Every taken call is done: the next push moves `PUSHED` past it.
+                let idle_at = line.pushed;
+                drop(line);
+                let found = spin_until(IDLE_SPIN, || PUSHED.load(SeqCst) != idle_at);
+                spin.spun(found);
+                add(SPUN, u64::from(found));
+                looked = true;
+                line = lock();
+                continue;
+            }
+            looked = true;
+            line.parked = true;
+            let parked = Instant::now();
             line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+            line.parked = false;
+            spin.woke_after(parked.elapsed());
+            add(PARKS, 1);
             continue;
         }
+        looked = false;
         let needs_room = line.blocked_producers != 0;
         let base = line.done;
         drop(line);
@@ -558,7 +680,8 @@ pub(crate) fn line(frames: f64) {
          {:.3} for room in a full line ({:.1}); on larp-submit-ahead {:.3} ms running them, begun {:.3} ms after \
          enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.1} calls \
          (signals, waits and title submissions) taken behind another without the line's lock, {:.1} multi-list \
-         calls kept whole under backlog (LARP_WDDM_BATCH)",
+         calls kept whole under backlog (LARP_WDDM_BATCH); {:.1} calls found spinning and {:.1} parks on \
+         larp-submit-ahead, {:.1} drains met spinning",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -580,15 +703,19 @@ pub(crate) fn line(frames: f64) {
         s[QUEUED_MOST],
         per(s[GROUPED]),
         per(s[WHOLE]),
+        per(s[SPUN]),
+        per(s[PARKS]),
+        per(s[DRAIN_SPUN]),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CALL_GROUP_MOST, Drain, Line, Work, default_off, default_on, finish_early, opted_out, push,
-        take_group, wait_all,
+        CALL_GROUP_MOST, DEFAULT_ON, Drain, Line, MISSES_TO_PARK, REARM, Spin, Work, default_off, default_on,
+        finish_early, opted_out, push, spin_until, switch, take_group, wait_all,
     };
+    use std::time::Duration;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
 
@@ -688,13 +815,63 @@ mod tests {
 
     #[test]
     fn translation_wait_stays_on_the_title_thread_unless_worker() {
-        assert!(!super::wait_here(None), "unset: title");
-        for v in ["", "title", "TITLE", " Title ", "1", "0", "here", "workers"] {
-            assert!(!super::wait_here(Some(v)), "{v:?}: title");
+        assert!(!super::wait_here(None, false), "unset: title");
+        assert!(super::wait_here(None, true), "unset with submit ahead on by default: worker");
+        for default in [false, true] {
+            for v in ["", "title", "TITLE", " Title ", "1", "0", "here", "workers"] {
+                assert!(!super::wait_here(Some(v), default), "{v:?}: title");
+            }
+            for v in ["worker", "WORKER", " Worker "] {
+                assert!(super::wait_here(Some(v), default), "{v:?}: worker");
+            }
         }
-        for v in ["worker", "WORKER", " Worker "] {
-            assert!(super::wait_here(Some(v)), "{v:?}: worker");
+    }
+
+    /// Submit ahead stays opt-in until the Wave D A/B; explicit values win
+    /// over either default.
+    #[test]
+    fn submit_ahead_default_is_one_constant_and_explicit_values_win() {
+        assert!(!DEFAULT_ON, "opt-in until the full A/B");
+        for default in [false, true] {
+            assert_eq!(switch(None, default), default);
+            assert!(switch(Some("1"), default) && switch(Some(" yes "), default));
+            assert!(!switch(Some("0"), default) && !switch(Some("off"), default));
         }
+    }
+
+    /// The idle spin backs off after dry spins and comes back after a park
+    /// that a call ended soon.
+    #[test]
+    fn idle_spin_backs_off_when_dry_and_rearms_on_a_quick_wake() {
+        let mut spin = Spin::new();
+        assert!(spin.on);
+        for _ in 1..MISSES_TO_PARK {
+            spin.spun(false);
+            assert!(spin.on);
+        }
+        spin.spun(true);
+        for _ in 1..MISSES_TO_PARK {
+            spin.spun(false);
+        }
+        assert!(spin.on, "a found call starts the count again");
+        spin.spun(false);
+        assert!(!spin.on, "dry in a row: parks at once");
+        spin.woke_after(REARM * 4);
+        assert!(!spin.on, "a long park keeps it off");
+        spin.woke_after(REARM);
+        assert!(spin.on, "a call soon after parking: spins again");
+    }
+
+    #[test]
+    fn spin_until_returns_when_ready_or_after_its_budget() {
+        let mut n = 0;
+        assert!(spin_until(Duration::from_secs(5), || {
+            n += 1;
+            n == 100
+        }));
+        let began = std::time::Instant::now();
+        assert!(!spin_until(Duration::from_micros(200), || false));
+        assert!(began.elapsed() >= Duration::from_micros(200));
     }
 
     /// Only the default can adapt to a backlog of title submissions.
