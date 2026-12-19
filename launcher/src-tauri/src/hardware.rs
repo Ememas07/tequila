@@ -6,6 +6,11 @@ use crate::cpu_profile::{self, AutoChoice, CpuInfo, Profile};
 #[serde(rename_all = "camelCase")]
 pub struct Hardware {
     pub gpu: Option<String>,
+    pub display_width: Option<u32>,
+    pub display_height: Option<u32>,
+    pub estimated_vram_mib: Option<i64>,
+    #[serde(skip)]
+    pub(crate) vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     /// DXGI local-memory budget the OS grants this process (`QueryVideoMemoryInfo`).
     pub vram_budget_bytes: Option<u64>,
@@ -17,7 +22,49 @@ pub struct Hardware {
     pub cpu_profiles: &'static [Profile],
 }
 
+// Adapted from VODKA 94ca6b8 (GPL-3.0-or-later). Match larp-ultrawide's
+// physical primary screen size even when Windows display scaling is active.
+#[cfg(windows)]
+fn primary_display() -> Option<(u32, u32)> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    // SAFETY: use the documented per-monitor V2 context and restore it on this thread.
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(-4);
+        let (w, h) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        if previous != 0 {
+            SetThreadDpiAwarenessContext(previous);
+        }
+        (w > 0 && h > 0).then_some((w as u32, h as u32))
+    }
+}
+
+#[cfg(not(windows))]
+fn primary_display() -> Option<(u32, u32)> {
+    None
+}
+
+pub(crate) fn output_size(opt: &crate::LaunchOptions, display: Option<(u32, u32)>) -> String {
+    if opt.resolution != crate::settings::DEFAULT {
+        return opt.resolution.clone();
+    }
+    if let Some((w @ 640..=7680, h @ 360..=4320)) = display.filter(|_| opt.ultrawide) {
+        return format!("{w}x{h}");
+    }
+    // Tequila leaves Auto unset on both consoles, without a preset clamp.
+    if opt.console == "series-x" {
+        "3840x2160"
+    } else {
+        "1920x1080"
+    }
+    .into()
+}
+
 fn finish(
+    vendor_id: Option<u32>,
     gpu: Option<String>,
     vram_bytes: Option<usize>,
     vram_budget_bytes: Option<u64>,
@@ -25,7 +72,12 @@ fn finish(
 ) -> Hardware {
     let cpu = cpu_profile::detect();
     let ram = crate::config::host_ram();
+    let display = primary_display();
     Hardware {
+        display_width: display.map(|d| d.0),
+        display_height: display.map(|d| d.1),
+        vendor_id,
+        estimated_vram_mib: None,
         gpu,
         vram_bytes,
         vram_budget_bytes,
@@ -106,6 +158,7 @@ pub fn detect() -> Hardware {
         "Windows".into()
     };
     finish(
+        adapter.as_ref().map(|desc| desc.VendorId),
         adapter.as_ref().map(|desc| {
             String::from_utf16_lossy(&desc.Description)
                 .trim_end_matches('\0')
@@ -119,5 +172,36 @@ pub fn detect() -> Hardware {
 
 #[cfg(not(windows))]
 pub fn detect() -> Hardware {
-    finish(None, None, None, std::env::consts::OS.to_owned())
+    finish(None, None, None, None, std::env::consts::OS.to_owned())
+}
+
+#[test]
+fn auto_ultrawide_budgets_native_pixels_and_preserves_explicit_modes() {
+    use crate::{Config, budget, settings::Values};
+    let mut hw = finish(Some(0x10de), None, Some(10 << 30), None, String::new());
+    let mut cfg = Config::default();
+    let values = Values::new();
+    for (console, fallback) in [("series-s", "1920x1080"), ("series-x", "3840x2160")] {
+        cfg.launch.console = console.into();
+        for (w, h) in [(3840, 1600), (5120, 2160), (5120, 1440), (2560, 1080)] {
+            hw.display_width = Some(w);
+            hw.display_height = Some(h);
+            let display = Some((w, h));
+            cfg.launch.ultrawide = true;
+            cfg.launch.resolution = crate::settings::DEFAULT.into();
+            let auto = budget::estimate(&hw, &cfg, &values);
+            let native = format!("{w}x{h}");
+            assert_eq!(output_size(&cfg.launch, display), native);
+            assert_eq!(output_size(&cfg.launch, None), fallback);
+            assert_eq!(output_size(&cfg.launch, Some((7681, 2160))), fallback);
+            cfg.launch.ultrawide = false;
+            assert_eq!(output_size(&cfg.launch, display), fallback);
+            cfg.launch.resolution = native;
+            assert_eq!(auto, budget::estimate(&hw, &cfg, &values));
+            cfg.launch.ultrawide = true;
+            cfg.launch.resolution = "3440x1440".into();
+            assert_eq!(output_size(&cfg.launch, display), "3440x1440");
+            assert_ne!(auto, budget::estimate(&hw, &cfg, &values));
+        }
+    }
 }
