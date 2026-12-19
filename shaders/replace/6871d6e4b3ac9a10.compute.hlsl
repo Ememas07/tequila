@@ -12,7 +12,9 @@ void grid_views(uint aBase, uint bBase)
     uint2 a0 = table_lists.Load2(aBase);
     rA_0 = raw(a0.x);
     rA_20 = raw(a0.y);
-    rA_80 = raw(table_lists.Load(aBase + (0x80u >> 3)));
+    uint3 a80Slots = table_lists.Load3(aBase + (0x80u >> 3));
+    rA_80 = raw(a80Slots.x);
+    sA_c0 = min(a80Slots.z, NULL_SLOT);
     rA_120 = raw(table_lists.Load(aBase + (0x120u >> 3)));
     rA_180 = raw(table_lists.Load(aBase + (0x180u >> 3)));
     uint4 a1e0 = table_lists.Load4(aBase + (0x1e0u >> 3));
@@ -26,14 +28,14 @@ void grid_views(uint aBase, uint bBase)
     cA_9c0 = cbv(a980.z);
     cA_9e0 = cbv(a980.w);
 
-    sA_c0 = min(table_lists.Load(aBase + (0xc0u >> 3)), NULL_SLOT);
     uint2 a2c0 = min(table_lists.Load2(aBase + (0x2c0u >> 3)), NULL_SLOT);
     sA_2c0 = a2c0.x;
     sA_2e0 = a2c0.y;
     sA_3e0 = min(table_lists.Load(aBase + (0x3e0u >> 3)), NULL_SLOT);
     sA_440 = min(table_lists.Load(aBase + (0x440u >> 3)), NULL_SLOT);
-    sA_4a0 = min(table_lists.Load(aBase + (0x4a0u >> 3)), NULL_SLOT);
-    sA_4e0 = min(table_lists.Load(aBase + (0x4e0u >> 3)), NULL_SLOT);
+    uint3 a4a0Slots = table_lists.Load3(aBase + (0x4a0u >> 3));
+    sA_4a0 = min(a4a0Slots.x, NULL_SLOT);
+    sA_4e0 = min(a4a0Slots.z, NULL_SLOT);
     sA_5a0 = min(table_lists.Load(aBase + (0x5a0u >> 3)), NULL_SLOT);
     uint2 a660 = min(table_lists.Load2(aBase + (0x660u >> 3)), NULL_SLOT);
     sA_660 = a660.x;
@@ -76,7 +78,8 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint first = 0u;
     if (WaveIsFirstLane()) InterlockedAdd(g_count, 1u, first);
     wave_id = WaveReadLaneFirst(first);
-    wave_n = (64u + WaveGetLaneCount() - 1u) / WaveGetLaneCount();
+    // DX wave widths are powers of two. Count the wave containing lane 63 too.
+    wave_n = 1u + (63u >> firstbithigh(WaveGetLaneCount()));
     meet_set = 0u;
 
     tables = ud[1].xyz;
@@ -84,9 +87,9 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint2 outputs = min(table_lists.Load2(bBase + (0x240u >> 3)), NULL_SLOT);
     sB_240 = outputs.x;
     sB_260 = outputs.y;
-    uint4 depths = min(table_lists.Load4(bBase + (0x100u >> 3)), NULL_SLOT);
-    sB_100 = depths.x;
-    sB_160 = depths.w;
+    uint4 depths = table_lists.Load4(bBase + (0x100u >> 3));
+    sB_100 = min(depths.x, NULL_SLOT);
+    sB_160 = min(depths.w, NULL_SLOT);
     uint4 frameSlots = table_lists.Load4(bBase + (0x280u >> 3));
     cB_2c0 = cbv(frameSlots.z);
 
@@ -107,11 +110,11 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
         transmittance[p] = float4(1.0f, 1.0f, 1.0f, 0.0f);
     }
 
-    uint own = live && !dry ? (dry160 ? 1u : 2u) : 0u;
+    uint own = live ? (dry160 ? (dry ? 0u : 1u) : 2u) : 0u;
     uint copies = group_or(WaveActiveBitOr(own));
     if (copies == 0u) return;
 
-    sB_140 = depths.z;
+    sB_140 = min(depths.z, NULL_SLOT);
     cB_280 = cbv(frameSlots.x);
     cB_2a0 = cbv(frameSlots.y);
     cB_2e0 = cbv(frameSlots.w);
