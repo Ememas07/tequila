@@ -179,7 +179,8 @@ float shadowAlpha(float y)
         // For shifts >= 25 every 24-bit significand rounds to zero.
         uint shift = min(126u - (mag >> 23u), 25u);
         uint mantissa = (mag & 0x7fffffu) | 0x800000u;
-        uint bias = (1u << (shift - 1u)) - 1u;
+        // shift is in [14, 25], so reuse the same shift count for the rounding bit.
+        uint bias = ((1u << shift) >> 1u) - 1u;
         h = (mantissa + bias + ((mantissa >> shift) & 1u)) >> shift;
     }
     else if (mag > 0x7f800000u)

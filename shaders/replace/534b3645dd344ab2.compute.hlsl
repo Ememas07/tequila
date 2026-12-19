@@ -168,7 +168,8 @@ float shadow_alpha(float green)
     uint mag = bits & 0x7fffffffu;
     uint shift = 126u - clamp(mag >> 23u, 95u, 113u);
     uint value = mag < 0x38800000u ? (mag & 0x7fffffu) | 0x800000u : mag - 0x38000000u;
-    uint bias = (1u << (shift - 1u)) - 1u + ((value >> shift) & 1u);
+    // shift is in [13, 31], so reuse the same shift count for the rounding bit.
+    uint bias = ((1u << shift) >> 1u) - 1u + ((value >> shift) & 1u);
     uint rounded = min((value + bias) >> shift, 0x7c00u);
     uint result = mag > 0x7f800000u ? 0x7e00u | ((mag >> 13u) & 0x3ffu) : rounded;
     return f16tof32(result | ((bits >> 16u) & 0x8000u));
@@ -192,7 +193,8 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
     uint instanceID = rq.CandidateInstanceID();
     uint instance = ((instanceID >> 10u) & 8191u) * 68u + views.instances.y;
     ByteAddressBuffer instances = heap_ByteAddressBuffer(views.instances.x);
-    uint row = ((instances.Load(instance + 60u) >> 16u) + (instanceID & 1023u)) * 32u + views.transforms.y;
+    uint2 fields = instances.Load4(instance + 48u).xw;
+    uint row = ((fields.y >> 16u) + (instanceID & 1023u)) * 32u + views.transforms.y;
     ByteAddressBuffer transforms = heap_ByteAddressBuffer(views.transforms.x);
     float t = rq.CandidateTriangleRayT();
     float3 p = direction * t + origin;
@@ -205,7 +207,7 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
     float vW = asfloat(transforms.Load(row + 28u));
     float2 uv = float2(((uXYZ.z * p.z + uXYZ.y * p.y) + uW) + uXYZ.x * p.x,
                        ((vXYZ.x * p.x + vXYZ.y * p.y) + vXYZ.z * p.z) + vW);
-    uint textureIndex = min(instances.Load(instance + 48u) & 0x7ffffffu, 606782u);
+    uint textureIndex = min(fields.x & 0x7ffffffu, 606782u);
     float green = heap_Texture2D_float4(NonUniformResourceIndex(textureIndex)).SampleLevel(_68, uv, 0.0f).y;
     return shadow_alpha(green) >= asfloat(materials.Load(record + 84u));
 }
