@@ -938,6 +938,76 @@ pub(crate) struct HostPipeline {
     /// `super::gfx_canon`), not its own.
     #[allow(dead_code)]
     pub(crate) canonical_root: bool,
+    /// The root parameter of the layer's constants (`b13 space50`, `crate::tonemap`): a root
+    /// CBV after every stage's parameters, present only with `LARP_RENODX=1`
+    /// (`crate::hdr::renodx_host`) for a stage whose DXIL declares it
+    /// ([`declares_layer_constants`]). `crate::draw` fills it at each full bind.
+    pub(crate) layer_constants: Option<u32>,
+    /// The root parameters whose data is static while set (`crate::draw::static_data_params`
+    /// of [`Self::stages`]), laid out once here rather than at each bind's epoch sync.
+    // Ported from VODKA v0.8.1 (`derive_static_param_masks`), GPL-3.0-or-later.
+    pub(crate) static_data_params: u64,
+}
+
+/// The layer's constants (`b13 space50`) as a root CBV visible to `visibility`. Its data
+/// is the bind's own scratch upload (`crate::draw`), fixed once recorded.
+fn layer_constants_param(visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
+/// Whether DXIL container `dxil` binds the layer's constants: a CBV range in its PSV0
+/// resource bindings that holds `b13` of `space50` (`crate::tonemap`). This is what the
+/// translator's `Shader::layer_constants_handle` (larp-shader `hdr_join`) and a replacement
+/// reading `RenoDXConfig` declare, so the host's root signature matches the code exactly.
+pub(crate) fn declares_layer_constants(dxil: &[u8]) -> bool {
+    /// `PSVResourceType::CBV`.
+    const CBV: u32 = 2;
+    let Some(psv) = larp_shader::Container::parse(dxil)
+        .ok()
+        .and_then(|c| c.part(larp_shader::FourCC::PSV0).map(|p| p.data))
+    else {
+        return false;
+    };
+    let word = |at: usize| psv.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let Some(at) = word(0).map(|info| 4 + info as usize) else {
+        return false;
+    };
+    // The record size follows the count only when there are records.
+    let (Some(count), Some(size)) = (word(at), word(at + 4)) else {
+        return false;
+    };
+    let (register, space) = (crate::tonemap::LAYER_CONSTANTS_REGISTER, crate::tonemap::LAYER_CONSTANTS_SPACE);
+    let size = size as usize;
+    size >= 16
+        && (0..count as usize).any(|i| {
+            let r = at + 8 + i * size;
+            word(r) == Some(CBV)
+                && word(r + 4) == Some(space)
+                && word(r + 8).is_some_and(|lower| lower <= register)
+                && word(r + 12).is_some_and(|upper| upper >= register)
+        })
+}
+
+/// The visibility of the one layer-constants root CBV of a pipeline whose stage `i` has
+/// visibility `visibilities[i]` and declares the constants when `declares(i)`: that stage's
+/// when only one does, every stage's when more do, none when no stage does.
+fn layer_constants_visibility(
+    visibilities: &[D3D12_SHADER_VISIBILITY],
+    declares: impl Fn(usize) -> bool,
+) -> Option<D3D12_SHADER_VISIBILITY> {
+    let mut found = (0..visibilities.len()).filter(|&i| declares(i));
+    let first = found.next()?;
+    Some(if found.next().is_some() { D3D12_SHADER_VISIBILITY_ALL } else { visibilities[first] })
 }
 
 // The draw path's side of the W11 twins (`crate::draw`, a later wave).
@@ -1603,6 +1673,21 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // RenoDX (`LARP_RENODX=1` only; unset, nothing is read and every root signature
+        // is as before): one root CBV of the layer's constants after every stage's
+        // parameters, for the stages whose DXIL (linked, as created) declares them.
+        let layer_constants = if crate::hdr::renodx_host() {
+            let visibilities: Vec<_> = stages.iter().map(|&(_, vis, _)| vis).collect();
+            layer_constants_visibility(&visibilities, |i| {
+                dxils.get(i).and_then(|d| d.as_deref()).is_some_and(declares_layer_constants)
+            })
+            .map(|visibility| {
+                params.push(layer_constants_param(visibility));
+                (params.len() - 1) as u32
+            })
+        } else {
+            None
+        };
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
@@ -1645,9 +1730,11 @@ impl HostPipeline {
         // `LARP_GFX_UNIFIED_ROOT`): the same bindings at shared places, after
         // the #2810 budget retries above. A pipeline whose bindings do not fit
         // keeps its own layout untouched; one whose PSO is refused with the
-        // shared root is made again with its own (`rejected`).
+        // shared root is made again with its own (`rejected`). The canonical layouts have
+        // no place for the layer's constants: such a pipeline keeps its own.
         let mut canonical = None;
         if canon
+            && layer_constants.is_none()
             && !quad
             && quad_stage.is_none()
             && !zero_gs_rect
@@ -1795,6 +1882,8 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                layer_constants,
+                static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1866,6 +1955,8 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                layer_constants,
+                static_data_params: crate::draw::static_data_params(&bound),
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -2046,6 +2137,8 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            layer_constants,
+            static_data_params: crate::draw::static_data_params(&bound),
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },
@@ -3239,5 +3332,86 @@ mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    /// A DXBC container with one PSV0 part listing `bindings` (`[type, space, lower,
+    /// upper]`, 16-byte records) after a runtime info block of `info` bytes.
+    fn psv_container(info: usize, bindings: &[[u32; 4]]) -> Vec<u8> {
+        let mut psv = Vec::new();
+        psv.extend_from_slice(&(info as u32).to_le_bytes());
+        psv.resize(4 + info, 0xcd);
+        psv.extend_from_slice(&(bindings.len() as u32).to_le_bytes());
+        if !bindings.is_empty() {
+            psv.extend_from_slice(&16u32.to_le_bytes());
+            for word in bindings.iter().flatten() {
+                psv.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        let offset = 0x20 + 4;
+        let total = offset + 8 + psv.len();
+        let mut c = b"DXBC".to_vec();
+        c.extend_from_slice(&[0; 16]);
+        c.extend_from_slice(&[1, 0, 0, 0]);
+        c.extend_from_slice(&(total as u32).to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&(offset as u32).to_le_bytes());
+        c.extend_from_slice(b"PSV0");
+        c.extend_from_slice(&(psv.len() as u32).to_le_bytes());
+        c.extend_from_slice(&psv);
+        c
+    }
+
+    #[test]
+    fn layer_constants_are_found_only_as_the_b13_space50_cbv() {
+        const CBV: u32 = 2;
+        const SRV: u32 = 3;
+        assert_eq!((crate::tonemap::LAYER_CONSTANTS_REGISTER, crate::tonemap::LAYER_CONSTANTS_SPACE), (13, 50));
+        // As larp-shader's `Shader::layer_constants_handle` declares it (its own test reads the
+        // same record from translated DXIL), beside the title's root CBVs.
+        assert!(declares_layer_constants(&psv_container(52, &[[CBV, 50, 13, 13]])));
+        assert!(declares_layer_constants(&psv_container(24, &[[CBV, ROOT_CBV_SPACE, 0, 3], [CBV, 50, 13, 13]])));
+        assert!(declares_layer_constants(&psv_container(52, &[[CBV, 50, 10, 15]])));
+        // Not the layer's constants: another register, space or kind.
+        for other in [[CBV, 50, 12, 12], [CBV, 50, 14, 14], [CBV, 0, 13, 13], [SRV, 50, 13, 13]] {
+            assert!(!declares_layer_constants(&psv_container(52, &[other])), "{other:?}");
+        }
+        // No bindings (no record size after the count), no PSV0, not a container.
+        assert!(!declares_layer_constants(&psv_container(52, &[])));
+        assert!(!declares_layer_constants(b"DXBC"));
+        assert!(!declares_layer_constants(&[]));
+        let mut cut = psv_container(52, &[[CBV, 50, 13, 13]]);
+        let total = cut.len() - 4;
+        cut[0x18..0x1c].copy_from_slice(&(total as u32).to_le_bytes());
+        cut.truncate(total);
+        assert!(!declares_layer_constants(&cut), "a truncated record is not read");
+    }
+
+    #[test]
+    fn one_layer_constants_parameter_sees_every_stage_that_declares_them() {
+        let (vs, ps) = (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL);
+        // None declare: no parameter, the root signature is untouched.
+        assert_eq!(layer_constants_visibility(&[vs, ps], |_| false), None);
+        assert_eq!(layer_constants_visibility(&[], |_| true), None);
+        assert_eq!(layer_constants_visibility(&[vs, ps], |i| i == 1), Some(ps));
+        assert_eq!(layer_constants_visibility(&[vs, ps], |i| i == 0), Some(vs));
+        assert_eq!(layer_constants_visibility(&[vs, ps], |_| true), Some(D3D12_SHADER_VISIBILITY_ALL));
+        assert_eq!(
+            layer_constants_visibility(&[D3D12_SHADER_VISIBILITY_ALL], |_| true),
+            Some(D3D12_SHADER_VISIBILITY_ALL)
+        );
+    }
+
+    #[test]
+    fn the_layer_constants_parameter_is_a_static_root_cbv_of_32_dwords_at_b13_space50() {
+        let p = layer_constants_param(D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+        assert_eq!(p.ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
+        // SAFETY: a CBV parameter's union member.
+        let d = unsafe { p.Anonymous.Descriptor };
+        assert_eq!((d.ShaderRegister, d.RegisterSpace), (13, 50));
+        assert_eq!(d.Flags, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
+        // A root descriptor: two root-signature dwords, whatever the buffer's size.
+        assert_eq!(root_param_dwords(&[p]), 2);
+        assert_eq!(crate::tonemap::LAYER_CONSTANTS_DWORDS, 32);
     }
 }

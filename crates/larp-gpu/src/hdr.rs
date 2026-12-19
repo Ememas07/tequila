@@ -55,6 +55,20 @@ pub fn publish_hdr_join() {
     });
 }
 
+/// The host side of the RenoDX HDR join (`LARP_RENODX=1`; default off), the same strict
+/// gate as larp-shader's `hdr_join::renodx_enabled`: whether `crate::pipeline::host` looks
+/// for the layer's constants (`b13 space50`) in a pipeline's DXIL and gives it their root
+/// CBV, which `crate::draw` fills. Off, no DXIL is read and every root signature, PSO and
+/// bind is as without RenoDX.
+pub(crate) fn renodx_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| renodx_asked(std::env::var("LARP_RENODX").ok().as_deref()))
+}
+
+fn renodx_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
 fn asked_on(value: &str) -> bool {
     matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
 }
@@ -386,6 +400,20 @@ mod tests {
         }
         for v in ["", "0", " 0 ", "off", "false"] {
             assert!(!asked_on(v), "{v:?} does not");
+        }
+    }
+
+    #[test]
+    fn renodx_host_is_strictly_opt_in() {
+        // Matches larp-shader's `hdr_join::renodx_enabled`: only `1` turns it on.
+        for v in [None, Some(""), Some("0"), Some("on"), Some("true"), Some("yes"), Some("2")] {
+            assert!(!renodx_asked(v), "{v:?} leaves RenoDX off");
+        }
+        for v in ["1", " 1", "1 "] {
+            assert!(renodx_asked(Some(v)), "{v:?} turns it on");
+        }
+        if std::env::var_os("LARP_RENODX").is_none() {
+            assert!(!renodx_host(), "unset: the host binds nothing for RenoDX");
         }
     }
 
