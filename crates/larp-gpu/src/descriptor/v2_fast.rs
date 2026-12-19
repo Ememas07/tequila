@@ -30,6 +30,16 @@ pub(crate) fn env_enabled() -> bool {
 #[repr(align(64))]
 struct CachePaddedCursor(AtomicU32);
 
+/// Runs of at most this many slots are small: a list's single batches
+/// (8 or 16 slots) and the views it makes one at a time. They are packed
+/// into words small runs opened (and only those), opening free words from
+/// the top of the pool down, while runs past it (promoted table bundles,
+/// 33..=64 slots and more) go round the other words side by side. Mixed first fit let the
+/// small runs a few lists hold for long scatter a slot or two into every
+/// word: a heap with 28% of its slots free then had no run of 42 left
+/// (`n=42 free=36750 capacity=130816`) and dropped the draw.
+const SMALL_RUN: u32 = 16;
+
 /// Each claimed bit belongs to its allocator until that owner gives it back.
 /// Bits acquired during a multiword claim stay private until the claim succeeds.
 pub(crate) struct AtomicSlotPool {
@@ -38,6 +48,22 @@ pub(crate) struct AtomicSlotPool {
     kept_mask: Box<[AtomicU64]>,
     cursor: CachePaddedCursor,
     free: AtomicU32,
+    /// The last word's slots past `total`, always set.
+    padding: u64,
+    /// A bit per word of `bits`, set while the word has a taken slot
+    /// (padding aside), and one set while all its bits are: hints only
+    /// (`note`), which a claim checks against the word itself. 32 words of
+    /// each for 131,072 slots, so a search passes 4,096 slots at a load.
+    used: Box<[AtomicU64]>,
+    full: Box<[AtomicU64]>,
+    /// A bit per word a small run opened, until it is free again: the words
+    /// small runs pack into. A large run's tail is never one, so a small
+    /// run held long cannot pin a bundle's word after the bundle is gone.
+    small: Box<[AtomicU64]>,
+    /// The word the last small run was packed into, tried first.
+    small_at: AtomicU32,
+    /// The slot past the last large run, where the next one is looked for.
+    large_at: AtomicU32,
 }
 
 fn low_bits(len: u32) -> u64 {
@@ -52,6 +78,18 @@ fn word_mask(w: usize, start: u32, end: u32) -> u64 {
     low_bits(last) & !low_bits(first)
 }
 
+/// Sets or clears `bit` of a hint word, writing only on a change.
+#[inline]
+fn hint(summary: &AtomicU64, bit: u64, set: bool) {
+    if (summary.load(SeqCst) & bit != 0) != set {
+        if set {
+            summary.fetch_or(bit, SeqCst);
+        } else {
+            summary.fetch_and(!bit, SeqCst);
+        }
+    }
+}
+
 impl AtomicSlotPool {
     pub(crate) fn new(total: u32) -> Self {
         let words = total.div_ceil(64) as usize;
@@ -60,7 +98,8 @@ impl AtomicSlotPool {
         } else {
             !low_bits(total % 64)
         };
-        Self {
+        let summaries = words.div_ceil(64);
+        let pool = Self {
             total,
             bits: (0..words)
                 .map(|w| AtomicU64::new(if w + 1 == words { padding } else { 0 }))
@@ -68,7 +107,17 @@ impl AtomicSlotPool {
             kept_mask: (0..words).map(|_| AtomicU64::new(0)).collect(),
             cursor: CachePaddedCursor(AtomicU32::new(0)),
             free: AtomicU32::new(total),
+            padding,
+            used: (0..summaries).map(|_| AtomicU64::new(0)).collect(),
+            full: (0..summaries).map(|_| AtomicU64::new(0)).collect(),
+            small: (0..summaries).map(|_| AtomicU64::new(0)).collect(),
+            small_at: AtomicU32::new(u32::MAX),
+            large_at: AtomicU32::new(0),
+        };
+        if let Some(last) = words.checked_sub(1) {
+            pool.note(last);
         }
+        pool
     }
 
     /// Includes in-flight allocations and releases until their accounting is
@@ -80,85 +129,246 @@ impl AtomicSlotPool {
         if free <= self.total { free } else { 0 }
     }
 
+    /// Takes the first `n` slots (the ones a heap never hands out), before
+    /// any other claim.
+    pub(crate) fn reserve(&self, n: u32) -> bool {
+        n > 0 && n <= self.total && self.claim_range(0, n)
+    }
+
     pub(crate) fn alloc(&self, n: u32) -> Option<u32> {
         if n == 0 || n > self.total {
             return None;
         }
+        let placed = if n <= SMALL_RUN {
+            self.alloc_small(n)
+        } else {
+            self.alloc_large(n)
+        };
+        // The hints can lag a word another thread just changed: the plain
+        // scan of every word is the last word on whether a run is had.
+        placed.or_else(|| self.alloc_scan(n))
+    }
+
+    /// A small run: in the word the last one went to, else in the highest
+    /// word of small runs with room (from that word down, then from the
+    /// top), else in the highest free word, which becomes one.
+    fn alloc_small(&self, n: u32) -> Option<u32> {
         let words = self.bits.len();
-        let cursor = self.cursor.0.load(Relaxed) as usize % words;
-        for offset in 0..words {
-            let w = (cursor + offset) % words;
-            let word = &self.bits[w];
-            let mut bits = word.load(Relaxed);
-            match n {
-                1 => {
-                    while bits != u64::MAX {
-                        let bit = (!bits).trailing_zeros();
-                        let mask = 1 << bit;
-                        let prev = word.fetch_or(mask, Acquire);
-                        bits = prev | mask;
-                        if prev & mask == 0 {
-                            self.claimed(n, w, bits == u64::MAX);
-                            return Some(w as u32 * 64 + bit);
-                        }
-                    }
+        let at = self.small_at.load(Relaxed) as usize;
+        let packed = if at < words {
+            let (sw, bit) = (at / 64, 1u64 << (at % 64));
+            (self.small[sw].load(Relaxed) & self.used[sw].load(Relaxed) & bit != 0)
+                .then(|| self.claim_in_word(at, n))
+                .flatten()
+        } else {
+            None
+        };
+        let below = at.min(words);
+        let placed = packed
+            .or_else(|| {
+                self.each_word_down(
+                    below,
+                    |sw| {
+                        self.small[sw].load(Relaxed)
+                            & self.used[sw].load(Relaxed)
+                            & !self.full[sw].load(Relaxed)
+                    },
+                    |w| self.claim_in_word(w, n),
+                )
+            })
+            .or_else(|| {
+                self.each_word_down(
+                    words,
+                    |sw| !self.used[sw].load(Relaxed),
+                    |w| {
+                        let at = self.claim_in_word(w, n)?;
+                        hint(&self.small[w / 64], 1 << (w % 64), true);
+                        Some(at)
+                    },
+                )
+            })?;
+        let w = placed as usize / 64;
+        if w != at {
+            self.small_at.store(w as u32, Relaxed);
+        }
+        Some(placed)
+    }
+
+    /// A large run: the first from the slot past the last one round, in
+    /// words no small run packs into. Bundles live a few frames and go in
+    /// the order they came, so they go round as a ring, side by side.
+    fn alloc_large(&self, n: u32) -> Option<u32> {
+        let at = self.large_at.load(Relaxed).min(self.total);
+        for (mut from, to) in [(at, self.total), (0, at.saturating_add(n).min(self.total))] {
+            while let Some(start) = self.find_large_run(from, to, n) {
+                if self.claim_range(start, n) {
+                    self.large_at.store((start + n) % self.total, Relaxed);
+                    return Some(start);
                 }
-                64 => {
-                    if bits == 0 && word.compare_exchange(0, u64::MAX, Acquire, Relaxed).is_ok() {
-                        self.claimed(n, w, true);
-                        return Some(w as u32 * 64);
-                    }
-                }
-                _ if n < 64 => {
-                    while let Some(bit) = zero_run(bits, n) {
-                        let claimed = bits | (low_bits(n) << bit);
-                        match word.compare_exchange_weak(bits, claimed, Acquire, Relaxed) {
-                            Ok(_) => {
-                                self.claimed(n, w, claimed == u64::MAX);
-                                return Some(w as u32 * 64 + bit);
-                            }
-                            Err(current) => bits = current,
-                        }
-                    }
-                }
-                _ => break,
+                from = start + 1;
             }
         }
-        if n == 1 {
-            return None;
-        }
+        None
+    }
 
+    /// The first run of `n` free slots from `at` (starting before `to`)
+    /// that meets no word of small runs and no full word, by the hints.
+    fn find_large_run(&self, mut at: u32, to: u32, n: u32) -> Option<u32> {
+        let mut len = 0;
+        while at < to {
+            let w = (at / 64) as usize;
+            let (sw, bit) = (w / 64, 1u64 << (w % 64));
+            if (self.small[sw].load(Relaxed) | self.full[sw].load(Relaxed)) & bit != 0 {
+                len = 0;
+                at = (w as u32 + 1) * 64;
+                continue;
+            }
+            let offset = at % 64;
+            let bits = self.bits[w].load(Relaxed) >> offset;
+            if bits & 1 != 0 {
+                len = 0;
+                at += bits.trailing_ones().min(64 - offset);
+            } else {
+                let clear = bits.trailing_zeros().min(64 - offset);
+                let start = at - len;
+                len += clear;
+                if len >= n {
+                    return Some(start);
+                }
+                at += clear;
+            }
+        }
+        None
+    }
+
+    /// Tries `claim` on each word `pick` names (by its summary word), the
+    /// highest first: those below word `below`, then the rest.
+    fn each_word_down(
+        &self,
+        below: usize,
+        pick: impl Fn(usize) -> u64,
+        mut claim: impl FnMut(usize) -> Option<u32>,
+    ) -> Option<u32> {
+        let words = self.bits.len();
+        for upper in [false, true] {
+            if upper && below >= words {
+                break;
+            }
+            for sw in (0..self.used.len()).rev() {
+                let base = sw * 64;
+                let valid = low_bits((words - base).min(64) as u32);
+                let under = low_bits(below.saturating_sub(base).min(64) as u32);
+                let mut picked = pick(sw) & valid & if upper { !under } else { under };
+                while picked != 0 {
+                    let bit = 63 - picked.leading_zeros() as usize;
+                    picked &= !(1u64 << bit);
+                    if let Some(at) = claim(base + bit) {
+                        return Some(at);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// The first word with a run of `n` (at most 64) from the cursor round,
+    /// else (for more than one slot) a run anywhere, across words too.
+    fn alloc_scan(&self, n: u32) -> Option<u32> {
+        let words = self.bits.len();
+        if n <= 64 {
+            let cursor = self.cursor.0.load(Relaxed) as usize % words;
+            for offset in 0..words {
+                if let Some(at) = self.claim_in_word((cursor + offset) % words, n) {
+                    return Some(at);
+                }
+            }
+            if n == 1 {
+                return None;
+            }
+        }
         // Search from the physical start so a run through the cursor is seen.
         let mut from = 0;
         while let Some(start) = self.find_run(from, n) {
-            let end = start + n;
-            let first = (start / 64) as usize;
-            let last = ((end - 1) / 64) as usize;
-            let mut w = first;
-            while w <= last {
-                let mask = word_mask(w, start, end);
-                let old = self.bits[w].load(Relaxed);
-                if old & mask != 0
-                    || self.bits[w]
-                        .fetch_update(Acquire, Relaxed, |word| {
-                            (word & mask == 0).then_some(word | mask)
-                        })
-                        .is_err()
-                {
-                    break;
-                }
-                w += 1;
-            }
-            if w > last {
-                self.claimed(n, last, self.bits[last].load(Relaxed) == u64::MAX);
+            if self.claim_range(start, n) {
                 return Some(start);
-            }
-            for claimed in first..w {
-                self.bits[claimed].fetch_and(!word_mask(claimed, start, end), Release);
             }
             from = start + 1;
         }
         None
+    }
+
+    /// A run of `n` (at most 64) free slots within word `w`, claimed.
+    fn claim_in_word(&self, w: usize, n: u32) -> Option<u32> {
+        let word = &self.bits[w];
+        let mut bits = word.load(Relaxed);
+        while let Some(bit) = zero_run(bits, n) {
+            let claimed = bits | (low_bits(n) << bit);
+            match word.compare_exchange_weak(bits, claimed, Acquire, Relaxed) {
+                Ok(_) => {
+                    self.claimed(n, w, claimed == u64::MAX);
+                    self.note(w);
+                    return Some(w as u32 * 64 + bit);
+                }
+                Err(current) => bits = current,
+            }
+        }
+        None
+    }
+
+    /// Claims slots `start..start + n`, all or none.
+    fn claim_range(&self, start: u32, n: u32) -> bool {
+        let end = start + n;
+        let first = (start / 64) as usize;
+        let last = ((end - 1) / 64) as usize;
+        let mut w = first;
+        while w <= last {
+            let mask = word_mask(w, start, end);
+            let old = self.bits[w].load(Relaxed);
+            if old & mask != 0
+                || self.bits[w]
+                    .fetch_update(Acquire, Relaxed, |word| {
+                        (word & mask == 0).then_some(word | mask)
+                    })
+                    .is_err()
+            {
+                break;
+            }
+            w += 1;
+        }
+        if w > last {
+            self.claimed(n, last, self.bits[last].load(Relaxed) == u64::MAX);
+            (first..=last).for_each(|w| self.note(w));
+            return true;
+        }
+        for claimed in first..w {
+            self.bits[claimed].fetch_and(!word_mask(claimed, start, end), Release);
+            self.note(claimed);
+        }
+        false
+    }
+
+    /// Brings word `w`'s hints up to its bits. A thread whose hint lands
+    /// after another's change reads the word again and writes them over.
+    fn note(&self, w: usize) {
+        let (sw, bit) = (w / 64, 1u64 << (w % 64));
+        let padding = if w + 1 == self.bits.len() {
+            self.padding
+        } else {
+            0
+        };
+        let mut bits = self.bits[w].load(SeqCst);
+        loop {
+            hint(&self.used[sw], bit, bits & !padding != 0);
+            hint(&self.full[sw], bit, bits == u64::MAX);
+            if bits & !padding == 0 {
+                hint(&self.small[sw], bit, false);
+            }
+            let now = self.bits[w].load(SeqCst);
+            if now == bits {
+                return;
+            }
+            bits = now;
+        }
     }
 
     fn claimed(&self, n: u32, word: usize, full: bool) {
@@ -234,6 +444,7 @@ impl AtomicSlotPool {
                 self.kept_mask[w].fetch_and(!kept, Release);
             }
             let prev = self.bits[w].fetch_and(!taken, Release);
+            self.note(w);
             freed += (prev & taken).count_ones();
         }
         if freed != 0 && self.free.fetch_add(freed, Relaxed) == 0 {
@@ -452,7 +663,7 @@ mod tests {
         assert_eq!(pool.free(), total);
 
         let short = AtomicSlotPool::new(70);
-        assert_eq!(short.alloc(1), Some(0));
+        assert!(short.reserve(1));
         assert_eq!(
             short.alloc(64),
             Some(1),
@@ -464,6 +675,109 @@ mod tests {
         assert_eq!(
             short.release_with(1, 64, |_| panic!("cleared kept bit")),
             64
+        );
+
+        // Small runs pack from the top, large ones take free words from
+        // the bottom, so neither splits the other's room.
+        let split = AtomicSlotPool::new(64 * 8);
+        assert_eq!(
+            split.alloc(8),
+            Some(7 * 64),
+            "a small run opens the highest free word"
+        );
+        assert_eq!(
+            split.alloc(16),
+            Some(7 * 64 + 8),
+            "and the next packs beside it"
+        );
+        assert_eq!(split.alloc(42), Some(0), "a bundle starts at the bottom");
+        assert_eq!(split.alloc(130), Some(42), "the next lies beside it");
+        assert_eq!(split.alloc(1), Some(7 * 64 + 24));
+        assert_eq!(split.release_with(7 * 64, 8, |_| {}), 8);
+        assert_eq!(
+            split.alloc(4),
+            Some(7 * 64),
+            "a hole of a word in use is filled first"
+        );
+    }
+
+    /// A long session's lists: single batches (1, 8, 16 slots) and promoted
+    /// table bundles (33..=64) held until their list retires a few frames
+    /// on, a few of each held for hundreds of frames, kept at `free_pct`%
+    /// of the slots free. Each frame also asks for every bundle of 42..=64.
+    /// The bundles refused and asked for.
+    fn churn(cap: u32, free_pct: u32, frames: u32) -> (u32, u32) {
+        let pool = AtomicSlotPool::new(cap);
+        assert!(pool.reserve(1));
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rand = move |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let floor = cap / 100 * free_pct;
+        let mut held: Vec<(u32, u32, u32)> = Vec::new();
+        let (mut refused, mut asked) = (0u32, 0u32);
+        for frame in 0..frames {
+            held.retain(|&(retire, at, n)| {
+                if retire > frame {
+                    return true;
+                }
+                assert_eq!(pool.release_with(at, n, |_| {}), n);
+                false
+            });
+            while pool.free() > floor {
+                let small = rand(10) < 7;
+                let n = if small {
+                    [1, 8, 16][rand(3) as usize]
+                } else {
+                    [33, 42, 48, 64][rand(4) as usize]
+                };
+                let long = rand(1000) < if small { 15 } else { 5 };
+                let life = if long { 100 + rand(700) } else { 1 + rand(3) } as u32;
+                asked += u32::from(!small);
+                match pool.alloc(n) {
+                    Some(at) => held.push((frame + life, at, n)),
+                    None => {
+                        refused += u32::from(!small);
+                        break;
+                    }
+                }
+            }
+            for n in 42..=64 {
+                asked += 1;
+                match pool.alloc(n) {
+                    Some(at) => assert_eq!(pool.release_with(at, n, |_| {}), n),
+                    None => refused += 1,
+                }
+            }
+        }
+        for &(_, at, n) in &held {
+            assert_eq!(pool.release_with(at, n, |_| {}), n);
+        }
+        assert_eq!(pool.free(), cap - 1);
+        (refused, asked)
+    }
+
+    /// The support bundle's refusal, `n=42 free=36750 capacity=130816`
+    /// (28% free): mixed first fit let long-held small runs split every
+    /// word (3,528 of 142k bundles refused at 28% of 32Ki free). With small
+    /// runs kept to words of their own none is refused there, and at 24%
+    /// free fewer than one in a thousand.
+    #[test]
+    fn atomic_slot_pool_mixed_lifetimes_never_strand_a_bundle_run() {
+        for cap in [130_816, 32 * 1024] {
+            let (refused, asked) = churn(cap, 28, 1200);
+            assert_eq!(
+                refused, 0,
+                "{refused} of {asked} bundles refused at 28% of {cap} free"
+            );
+        }
+        let (refused, asked) = churn(32 * 1024, 24, 1500);
+        assert!(
+            refused * 1000 < asked,
+            "{refused} of {asked} bundles refused at 24% free"
         );
     }
 
