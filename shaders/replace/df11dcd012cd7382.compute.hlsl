@@ -202,20 +202,21 @@ uint neighbour(uint i)
     return i / 3 + (i % 3) * 10;
 }
 
-int2 dilate(uint start, int2 src, out float best)
+int2 dilate(uint start, int2 src, float centre, out float best)
 {
     // Strict greater keeps the first sample on ties. If no depth beats
     // -FLT_MAX the console leaves both motion coordinates at zero.
     best = -LIMIT;
     // Two bits per axis, with column 3 reserved for no winner.
     uint winner = 12;
-    [loop]
+    [unroll]
     for (uint x = 0; x < 3; ++x)
     {
         [unroll]
         for (uint y = 0; y < 3; ++y)
         {
-            float d = tileDepth[start + x + 10 * y];
+            // The centre is already live for motion selection.
+            float d = (x == 1 && y == 1) ? centre : tileDepth[start + x + 10 * y];
             winner = select(d > best, 4 * x + y, winner);
             best = max(d, best);
         }
@@ -372,14 +373,16 @@ float flicker_edge(uint start, bool active, out float edge)
     for (uint i = 0; i < 8; ++i)
     {
         uint k = i + uint(i >= 4);
-        float r = legacy(abs(samples[k] - samples[4]), inv);
+        // Zero differences never exceed the threshold. Even 0 * infinity
+        // gives NaN, which fails the ordered comparison just like legacy zero.
+        precise float r = abs(samples[k] - samples[4]) * inv;
         mask |= select(r > 0.75f, 0u, 1u << k);
     }
     // In the 3x3 bit grid only bits 0, 1, 3 and 4 can start a 2x2
     // square. A full ring also fills every square since bit 4 is set.
     uint pairs = mask & (mask >> 1);
     uint squares = pairs & (pairs >> 3) & 0x1bu;
-    edge = float(!active && mask != 16 && squares == 0);
+    edge = float((!active) & (mask != 16) & (squares == 0));
     float mean = NINTH * sum;
     precise float sigma = sqrt(abs(mad(NINTH, square, -(mean * mean))));
     return saturate(3.0f * sigma) * edge;
@@ -500,9 +503,9 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     precise float2 coord = sourceSize.xy * uv;
     int2 src = int2(floor(coord));
     float2 centreMotion = motion(src);
-    float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
     float centre = preload(index, lane, origin, gains.x, tone, useLight);
     float centreSpeed = saturate(velocity(centreMotion));
+    float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
 
     // Slow and non-sky can come from different lanes or different waves.
     // Each wave keeps its own vote and reads only its peer's after sync.
@@ -514,7 +517,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 
     uint start = lane.x + lane.y * 10;
     float best;
-    int2 dilated = dilate(start, src, best);
+    int2 dilated = dilate(start, src, centre, best);
     float2 nearMotion = motion(dilated);
     bool useCentre = magnitude(sourceSize.zw * nearMotion) > abs(motionParams.x) || reactive.z > 0.0f;
     float2 mv = useCentre ? centreMotion : nearMotion;
@@ -531,7 +534,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     maskParams = params[5];
     float width = clip_width(uv, int2(coord), reactive, speed, reproj, delta, linearDepth, edge);
 
-    bool useFlicker = useLight && votes == 3u;
+    bool useFlicker = useLight & (votes == 3u);
     // Finish the lightness reads before building the colour moments.
     // Keep only previous, current and the retention factor until blending.
     float3 samples = 0;
