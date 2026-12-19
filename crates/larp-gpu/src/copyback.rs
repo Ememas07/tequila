@@ -119,6 +119,22 @@ pub(crate) fn inline_still_last(at: usize, lists: usize, prelude_pending: bool, 
     !tail_open && !prelude_pending && at == lists
 }
 
+/// Whether the maintenance waiting to be recorded behind a list kept by
+/// [`may_take_inline`] at place `at` goes at that list's tail
+/// (`prelude_pending`: the preludes and folded barriers of later runs that
+/// sent no list), so that it no longer keeps the copies back out of it
+/// ([`inline_still_last`]): the list is still the end of the submission
+/// (`lists`), and no title list was left open to take the maintenance
+/// (`title_tail`). Recording it there is what a title tail does with it
+/// (`can_append_prelude` in `crate::host`): same queue, same order, behind
+/// the list's own commands. Of the list's value write only the fence mark it
+/// counts from moves, to the submission's last signal, as it does for the
+/// copies back.
+#[allow(dead_code)]
+pub(crate) fn absorbs_trailing(title_tail: bool, prelude_pending: bool, at: usize, lists: usize) -> bool {
+    !title_tail && prelude_pending && at == lists
+}
+
 /// Where a submission's copies back were recorded: at the tail of a title
 /// list, in a trailing maintenance list it shares, in a list of their own.
 const TAIL_TITLE: usize = 0;
@@ -126,11 +142,22 @@ const TAIL_PRELUDE: usize = 1;
 const TAIL_OWN: usize = 2;
 /// Of [`TAIL_TITLE`], those kept open by [`inline`] alone.
 const TAIL_INLINE: usize = 3;
-static TAILS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Lists kept open by [`inline`] that took the trailing maintenance too
+/// ([`absorbs_trailing`]).
+const TAIL_ABSORBED: usize = 4;
+const TAIL_KINDS: usize = 5;
+static TAILS: [AtomicU64; TAIL_KINDS] = [const { AtomicU64::new(0) }; TAIL_KINDS];
 
 /// A title list kept open by [`inline`] took a submission's tail.
 pub(crate) fn inlined() {
     TAILS[TAIL_INLINE].fetch_add(1, Relaxed);
+}
+
+/// A title list kept open by [`inline`] took the trailing maintenance
+/// ([`absorbs_trailing`]).
+#[allow(dead_code)]
+pub(crate) fn absorbed() {
+    TAILS[TAIL_ABSORBED].fetch_add(1, Relaxed);
 }
 
 fn tail_kind(tail: &SubmissionTail<'_>) -> usize {
@@ -281,23 +308,24 @@ pub(crate) fn mapped(
 
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-    // Each list is sorted. Collapse even repeated prefixes of later
-    // lists before sorting. A descending start can never be discarded:
-    // it might bridge a gap to an earlier interval. Preserve isolated
-    // point markers used by queue touch tracking.
+    // Each list is sorted. Collapse runs that touch in either direction
+    // before sorting. A descending start can bridge a gap to an earlier
+    // interval, so recheck the remaining runs. Keep isolated point markers.
     let mut ordered = true;
     ranges.dedup_by(|next, last| {
         if next.0 < last.0 {
             ordered = false;
-            return false;
-        }
-        if next.0 > last.1 {
+            if next.1 < last.0 {
+                return false;
+            }
+            last.0 = next.0;
+        } else if next.0 > last.1 {
             return false;
         }
         last.1 = last.1.max(next.1);
         true
     });
-    if ordered {
+    if ordered || ranges.len() == 1 {
         return ranges;
     }
     ranges.sort_unstable_by_key(|r| r.0);
@@ -309,6 +337,22 @@ pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         true
     });
     ranges
+}
+
+/// Scan every list once for both types of copy. Retain the texture writers
+/// in submission order for written(), falling back to all lists if the
+/// inline storage fills. Even then we must finish collecting buffer writes.
+fn scan_writers<'a, 's, T>(
+    runs: &'s [&'a T],
+    writers: &'s mut smallvec::SmallVec<[&'a T; 16]>,
+    mut inspect: impl FnMut(&'a T) -> bool,
+) -> &'s [&'a T] {
+    for &run in runs {
+        if inspect(run) && writers.len() < writers.capacity() {
+            writers.push(run);
+        }
+    }
+    if writers.len() == writers.capacity() { runs } else { writers }
 }
 
 /// Bracket each source once while retaining every distinct mapped destination.
@@ -346,13 +390,22 @@ pub(crate) fn behind<'a>(
     // its first copy even on an otherwise empty submission. will_copy
     // checks that debt too, including retries from a failed recording.
     let mut textures = smallvec::SmallVec::new();
+    let mut texture_runs = smallvec::SmallVec::new();
     let mut writers = smallvec::SmallVec::<[&HostList; 8]>::new();
-    for &run in runs {
+    let texture_writers = scan_writers(runs, &mut texture_runs, |run| {
+        let before = textures.len();
         if run.copyback_candidates(&mut textures) {
             writers.push(run);
         }
-    }
-    let kept = if buffers::will_copy(&textures) { buffers::written(runs) } else { Vec::new() };
+        textures.len() != before
+    });
+    // written() takes the deferred lock again for each list it visits.
+    // A list with no keys cannot supply a source, even for an owed copy.
+    let kept = if buffers::will_copy(&textures) {
+        buffers::written(texture_writers)
+    } else {
+        Vec::new()
+    };
     // readbacks::copies groups all lists by live object generation and
     // clips before joined(). The same intervals drive GPU copies and CPU
     // landing, so neither side can overwrite a gap between writes.
@@ -514,17 +567,19 @@ pub(crate) fn report(frames: f64) {
         ever[MAP_OFFSET],
     );
     {
-        static LAST_TAILS: Mutex<[u64; 4]> = Mutex::new([0; 4]);
-        let now: [u64; 4] = std::array::from_fn(|i| TAILS[i].load(Relaxed));
+        static LAST_TAILS: Mutex<[u64; TAIL_KINDS]> = Mutex::new([0; TAIL_KINDS]);
+        let now: [u64; TAIL_KINDS] = std::array::from_fn(|i| TAILS[i].load(Relaxed));
         let mut last = LAST_TAILS.lock().unwrap_or_else(|e| e.into_inner());
-        let t: [f64; 4] = std::array::from_fn(|i| (now[i] - last[i]) as f64 / frames);
+        let t: [f64; TAIL_KINDS] = std::array::from_fn(|i| (now[i] - last[i]) as f64 / frames);
         *last = now;
         tracing::debug!(
             "  copies back per frame: at the tail of a title list {:.2} (kept open for them, LARP_COPYBACK_INLINE {}: \
-             {:.2}), in a trailing maintenance list {:.2}, in a list of their own {:.2}",
+             {:.2}, of them taking the trailing maintenance too {:.2}), in a trailing maintenance list {:.2}, in a \
+             list of their own {:.2}",
             t[TAIL_TITLE],
             if inline() { "on" } else { "off" },
             t[TAIL_INLINE],
+            t[TAIL_ABSORBED],
             t[TAIL_PRELUDE],
             t[TAIL_OWN],
         );
@@ -546,6 +601,27 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copyback_scans_all_lists_but_revisits_only_texture_writers_within_capacity() {
+        let ids: Vec<_> = (0..40).collect();
+        let runs: Vec<_> = ids.iter().collect();
+        for n in [0, 3, 15, 16, 20] {
+            let mut visited = Vec::new();
+            let mut scratch = smallvec::SmallVec::new();
+            let selected = scan_writers(&runs, &mut scratch, |&id| {
+                visited.push(id);
+                id % 2 == 0 && id / 2 < n
+            });
+            assert_eq!(visited, ids);
+            if n < 16 {
+                assert!(selected.iter().copied().copied().eq((0..n).map(|i| i * 2)));
+            } else {
+                assert_eq!(selected, runs);
+            }
+            assert!(!scratch.spilled());
+        }
+    }
 
     #[test]
     fn copyback_joins_across_lists_in_place_and_preserves_single_byte_gaps() {
@@ -618,6 +694,20 @@ mod tests {
         assert!(!inline_still_last(5, 5, true, false));
         // A shared trailing maintenance list already takes the copies.
         assert!(!inline_still_last(5, 5, false, true));
+    }
+
+    #[test]
+    fn trailing_maintenance_joins_the_kept_list_only_while_it_is_the_end() {
+        // Preludes of later runs that sent no list wait behind the kept list.
+        assert!(absorbs_trailing(false, true, 5, 5));
+        // Once they are taken the kept list is still last and takes the copies back.
+        assert!(inline_still_last(5, 5, false, false));
+        // Nothing waits: nothing to take; the copies go there as before.
+        assert!(!absorbs_trailing(false, false, 5, 5));
+        // A list was put in behind it: it is no longer the end.
+        assert!(!absorbs_trailing(false, true, 5, 6));
+        // A title list left open takes the maintenance itself.
+        assert!(!absorbs_trailing(true, true, 5, 5));
     }
 
     #[test]
