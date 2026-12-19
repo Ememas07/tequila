@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! Brand-new Tequila F10 In-Game Menu: Top-Bar Navigation + Glassmorphism Bento
 //! Card Layout.
 //!
@@ -14,11 +15,12 @@
 //! Vice Sunset pink & Tequila amber accents, and full adaptation across all
 //! `LARP_OVERLAY_THEME` presets.
 
-use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
+use std::sync::{Mutex, OnceLock};
 
 use super::canvas::{Canvas, FontStyle, Rect, TextAlign};
 use super::theme::{GlassTheme, blend, glass_theme, metrics, rgba};
-use super::{Band, Panel, Tone};
+use super::{Band, Panel, Place, Row, Span, Tone};
 
 /// Embedded high-DPI chrome Tequila script logo (`320×156` premultiplied RGBA,
 /// zlib-compressed from `launcher/src/assets/tequila-logo.png`).
@@ -218,9 +220,12 @@ pub(crate) struct MenuModel {
     pub(crate) telemetry: TelemetrySnapshot,
 }
 
-/// Returns `true` when `panel` is a full F10 settings menu emitted by
-/// `larp_hle::settings::menu` (rather than a minimal synthetic grid panel).
+/// Routes the middle slot to the glass renderer. Only F10 has a menu model.
 pub(crate) fn is_settings_menu(panel: &Panel) -> bool {
+    is_f10(panel) || is_achievement(panel)
+}
+
+fn is_f10(panel: &Panel) -> bool {
     panel.columns >= 70
         && panel.rows.first().is_some_and(|r| {
             r.band == Band::Title
@@ -234,7 +239,7 @@ impl MenuModel {
     /// Parses a live [`Panel`] from `larp_hle::settings::menu` into a structured
     /// [`MenuModel`] enriched with `telemetry`.
     pub(crate) fn from_panel(panel: &Panel, telemetry: TelemetrySnapshot) -> Option<Self> {
-        if !is_settings_menu(panel) {
+        if !is_f10(panel) {
             return None;
         }
         // Row 0: Title bar with tabs.
@@ -515,6 +520,22 @@ fn parse_hints(raw: &str) -> Vec<HintItem> {
             HintItem { key: "Esc / B".into(), action: "Cancel".into() },
         ];
     }
+    if lower.contains("preview") && lower.contains("cancel") {
+        return vec![
+            HintItem {
+                key: "Left/Right".into(),
+                action: "Preview".into(),
+            },
+            HintItem {
+                key: "Enter / A".into(),
+                action: "Keep".into(),
+            },
+            HintItem {
+                key: "Esc / B".into(),
+                action: "Cancel".into(),
+            },
+        ];
+    }
     if lower.contains("choose") && lower.contains("cancel") {
         return vec![
             HintItem { key: "Left/Right".into(), action: "Choose".into() },
@@ -561,7 +582,7 @@ pub(crate) enum HitTarget {
 
 /// Computed pixel layout of the Tequila F10 menu in both canvas-local and
 /// output-screen coordinates.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MenuLayout {
     pub(crate) scale: f32,
     pub(crate) canvas_w: u32,
@@ -2305,6 +2326,259 @@ fn paint_footer(
     }
 }
 
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
+// The middle slot is the only public, alpha-blended panel path. Use a
+// two-row panel so the legacy renderer also has a readable fallback. F10
+// takes precedence, including when it replaces an already visible toast.
+const TOAST_COLUMNS: u16 = 44;
+
+fn is_achievement(panel: &Panel) -> bool {
+    panel.columns == TOAST_COLUMNS
+        && matches!(&panel.rows[..], [header, body]
+            if header.band == Band::Title && header.spans.len() == 2
+            && header.spans[1].column == 36 && body.band == Band::Plain
+            && body.spans.len() == 1)
+}
+
+struct ToastGuard(u64);
+
+impl Drop for ToastGuard {
+    fn drop(&mut self) {
+        let slot = &super::SLOTS[Place::Middle as usize];
+        let current = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+        if current
+            .as_ref()
+            .is_some_and(|(number, _)| *number == self.0)
+        {
+            super::hide();
+        }
+        drop(current);
+        let mut cached = TOAST_CARD.lock().unwrap_or_else(|e| e.into_inner());
+        if cached.as_ref().is_some_and(|card| card.number == self.0) {
+            *cached = None;
+        }
+    }
+}
+
+struct ToastCard {
+    number: u64,
+    panel: Panel,
+    compact: Canvas,
+    first_upload: Option<Canvas>,
+}
+
+static TOAST_CARD: Mutex<Option<ToastCard>> = Mutex::new(None);
+
+impl Panel {
+    fn achievement(heading: &str, title: &str, badge: &str, rare: bool) -> Self {
+        Self {
+            columns: TOAST_COLUMNS,
+            rows: vec![
+                Row {
+                    band: Band::Title,
+                    spans: vec![
+                        Span {
+                            column: 0,
+                            text: heading.into(),
+                            tone: Tone::Heading,
+                        },
+                        Span {
+                            column: 36,
+                            text: badge.into(),
+                            tone: if rare { Tone::Later } else { Tone::Value },
+                        },
+                    ],
+                },
+                Row {
+                    band: Band::Plain,
+                    spans: vec![Span {
+                        column: 0,
+                        text: title.into(),
+                        tone: Tone::Text,
+                    }],
+                },
+            ],
+        }
+    }
+
+    /// Called only by the achievement worker. The returned guard owns this
+    /// generation until expiry. A busy menu leaves the notice queued.
+    pub fn try_show_achievement(
+        heading: &str,
+        title: &str,
+        badge: &str,
+        rare: bool,
+    ) -> Option<impl Drop + use<>> {
+        if super::menu_shown() {
+            return None;
+        }
+        let slot = &super::SLOTS[Place::Middle as usize];
+        let previous = slot
+            .panel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(number, _)| *number);
+        let panel = Self::achievement(heading, title, badge, rare);
+        // Rasterize text, gradients and shadows before publishing to Present.
+        let height = crate::dlss::output_size()
+            .map(|(_, h)| h)
+            .or_else(|| crate::host::shown_dpi().map(|(_, h)| h))
+            .filter(|h| (360..=16384).contains(h))
+            .unwrap_or(1080);
+        let compact = draw_achievement(&panel, toast_scale(height), glass_theme());
+        let first_upload =
+            (!super::legacy_menu_forced()).then(|| top_centered(compact.clone(), height));
+        let mut current = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+        if super::menu_shown() || current.as_ref().map(|(n, _)| *n) != previous {
+            return None;
+        }
+        let number = super::NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
+        *TOAST_CARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(ToastCard {
+            number,
+            panel: panel.clone(),
+            compact,
+            first_upload,
+        });
+        *current = Some((number, panel));
+        super::mark_shown(Place::Middle);
+        Some(ToastGuard(number))
+    }
+}
+
+fn toast_scale(height: u32) -> f32 {
+    (height as f32 / 1080.0).clamp(0.75, 1.75)
+}
+
+fn draw_achievement(panel: &Panel, s: f32, theme: &GlassTheme) -> Canvas {
+    let header = &panel.rows[0].spans;
+    let badge = &header[1];
+    let accent = if badge.tone == Tone::Later {
+        theme.accent_warm
+    } else {
+        theme.accent_primary
+    };
+    let mut canvas = Canvas::new((464.0 * s).round() as u32, (108.0 * s).ceil() as u32);
+    let r = |x, y, w, h| Rect::new(x * s, y * s, w * s, h * s);
+    let card = r(12.0, 10.0, 440.0, 84.0);
+    let radius = 22.0 * s;
+    canvas.drop_shadow_rounded_rect(
+        card,
+        radius,
+        11.0 * s,
+        3.0 * s,
+        theme.shadow_rgb,
+        theme.shadow_alpha,
+    );
+    canvas.fill_rounded_rect_grad_v(card, radius, theme.shell_top, theme.shell_bottom);
+    canvas.fill_radial_glow(
+        50.0 * s,
+        28.0 * s,
+        170.0 * s,
+        102.0 * s,
+        rgba(accent, 45),
+        card,
+        radius,
+    );
+    canvas.stroke_glass_rect(card, radius, s, theme.border_outer, theme.top_sheen);
+    canvas.fill_rounded_rect_stops_h(r(35.0, 10.0, 394.0, 2.0), s, &theme.horizon_stops);
+
+    // Trophy silhouette with open handles, stem and foot on a tinted medal.
+    let ink = rgba(blend(accent, theme.palette.fg, 0.32), 255);
+    canvas.fill_circle(58.0 * s, 52.0 * s, 27.0 * s, rgba(accent, 34));
+    canvas.stroke_circle(58.0 * s, 52.0 * s, 27.0 * s, s, rgba(accent, 120));
+    for x in [48.0, 68.0] {
+        canvas.stroke_circle(x * s, 47.0 * s, 5.5 * s, 2.6 * s, ink);
+    }
+    canvas.fill_rounded_rect(r(48.0, 39.0, 20.0, 19.0), 9.5 * s, ink);
+    canvas.fill_rounded_rect(r(48.0, 39.0, 20.0, 10.0), 1.8 * s, ink);
+    canvas.fill_rounded_rect(r(56.0, 55.0, 4.0, 9.0), s, ink);
+    canvas.fill_rounded_rect(r(49.5, 63.0, 17.0, 3.5), 1.75 * s, ink);
+
+    canvas.draw_text_ellipsis(
+        101.0 * s,
+        28.0 * s,
+        250.0 * s,
+        FontStyle::UiSemi,
+        14.0 * s,
+        ink,
+        &header[0].text,
+    );
+    canvas.draw_text_ellipsis(
+        100.0 * s,
+        47.0 * s,
+        251.0 * s,
+        FontStyle::UiBold,
+        21.0 * s,
+        rgba(theme.palette.fg, 255),
+        &panel.rows[1].spans[0].text,
+    );
+    let chip = r(363.0, 35.0, 72.0, 34.0);
+    canvas.fill_rounded_rect(chip, 17.0 * s, rgba(accent, 34));
+    canvas.stroke_rounded_rect(chip, 17.0 * s, s, rgba(accent, 108));
+    let font = if badge.text.len() > 4 { 14.0 } else { 17.0 };
+    let (_, h) = Canvas::measure_text(FontStyle::Numeric, font * s, &badge.text);
+    canvas.draw_text(
+        399.0 * s,
+        chip.center_y() - h * 0.5,
+        FontStyle::Numeric,
+        font * s,
+        rgba(theme.palette.fg, 255),
+        TextAlign::Center,
+        &badge.text,
+    );
+    canvas
+}
+
+// The compositor centers its upload. Extend only the narrow transparent
+// strip below the card to anchor it at the top, clear of the reticle.
+// Never add padding to the opaque copy fallback.
+fn top_centered(mut card: Canvas, out_h: u32) -> Canvas {
+    let scale = card.width as f32 / 464.0;
+    card.height = out_h - 2 * (24.0 * scale).round() as u32;
+    card.pixels
+        .resize(card.width as usize * card.height as usize, [0; 4]);
+    card
+}
+
+fn achievement_canvas(
+    panel: &Panel,
+    out_w: u32,
+    out_h: u32,
+    blended: bool,
+) -> Option<(Canvas, MenuLayout)> {
+    if out_w < 640 || out_h < 360 {
+        return None;
+    }
+    let scale = toast_scale(out_h).min(out_w as f32 / 464.0);
+    // Move the prebuilt upload into the first present. Repaints on the F10
+    // telemetry worker reuse the small card without rasterizing text.
+    let ready = TOAST_CARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .filter(|c| c.panel == *panel && c.compact.width == (464.0 * scale).round() as u32)
+        .map(|c| {
+            if blended && let Some(upload) = c.first_upload.take() {
+                return upload;
+            }
+            c.compact.clone()
+        });
+    let mut canvas = ready.unwrap_or_else(|| draw_achievement(panel, scale, glass_theme()));
+    if blended {
+        canvas = top_centered(canvas, out_h);
+    }
+    let layout = MenuLayout {
+        scale,
+        canvas_w: canvas.width,
+        canvas_h: canvas.height,
+        origin_x: ((out_w - canvas.width) / 2) as f32,
+        origin_y: ((out_h - canvas.height) / 2) as f32,
+        ..MenuLayout::default()
+    };
+    Some((canvas, layout))
+}
+
 /// Fast premultiplied RGBA render for hardware alpha-blended presentation:
 /// skips both CPU un-premultiply division AND the unused opaque RGB fallback.
 pub(crate) fn paint_settings_panel_premul(
@@ -2312,6 +2586,10 @@ pub(crate) fn paint_settings_panel_premul(
     out_w: u32,
     out_h: u32,
 ) -> Option<(u32, u32, Vec<[u8; 4]>, MenuLayout)> {
+    if is_achievement(panel) {
+        let (canvas, layout) = achievement_canvas(panel, out_w, out_h, true)?;
+        return Some((canvas.width, canvas.height, canvas.pixels, layout));
+    }
     let telemetry = TelemetrySnapshot::capture_live();
     let model = MenuModel::from_panel(panel, telemetry)?;
     let theme = glass_theme();
@@ -2343,6 +2621,11 @@ pub(crate) fn paint_settings_panel_solid(
     out_w: u32,
     out_h: u32,
 ) -> Option<(u32, u32, Vec<[u8; 3]>, MenuLayout)> {
+    if is_achievement(panel) {
+        let (canvas, layout) = achievement_canvas(panel, out_w, out_h, false)?;
+        let rgb = canvas.composite_over_rgb(glass_theme().palette.bg);
+        return Some((canvas.width, canvas.height, rgb, layout));
+    }
     let telemetry = TelemetrySnapshot::capture_live();
     let model = MenuModel::from_panel(panel, telemetry)?;
     let theme = glass_theme();
@@ -3296,6 +3579,113 @@ mod tests {
             ],
         };
         assert!(!is_settings_menu(&minimal));
+    }
+
+    #[test]
+    fn live_visual_choices_keep_the_glass_controls_and_preview_hints() {
+        for value in [
+            "+0.25 EV",
+            "D",
+            "E",
+            "F",
+            "1000 nits",
+            "RenoDX",
+            "Follow upscaler",
+        ] {
+            let edit = format!("< {value} >");
+            assert_eq!(
+                classify_row_control(&edit, Tone::Value, "now"),
+                RowControl::SegmentedEdit {
+                    value: value.to_owned()
+                }
+            );
+            assert_eq!(
+                classify_row_control(value, Tone::Value, "now"),
+                RowControl::Choice {
+                    value: value.to_owned()
+                }
+            );
+        }
+        let hints = parse_hints("Left/Right preview   A/Enter keep   B/Esc cancel");
+        assert_eq!(
+            hints.iter().map(|h| h.action.as_str()).collect::<Vec<_>>(),
+            ["Preview", "Keep", "Cancel"]
+        );
+    }
+
+    #[test]
+    fn achievement_card_is_top_centered_premultiplied_and_has_no_controls() {
+        let toast = Panel::achievement(
+            "Secret achievement unlocked",
+            "Sunset Over Vice",
+            "100G",
+            true,
+        );
+        assert!(is_settings_menu(&toast));
+        assert!(MenuModel::from_panel(&toast, TelemetrySnapshot::default()).is_none());
+        assert!(!is_achievement(&sample_panel_picture_page()));
+        for (w, h) in [
+            (640, 360),
+            (647, 2160),
+            (1920, 1080),
+            (3440, 1440),
+            (3840, 2160),
+        ] {
+            let (pw, ph, pixels, layout) = paint_settings_panel_premul(&toast, w, h).unwrap();
+            assert_eq!(pixels.len(), (pw * ph) as usize);
+            assert!(layout.sliders.is_empty() && layout.tab_rects.is_empty());
+            assert_eq!(layout.origin_x as u32, (w - pw) / 2);
+            assert!(layout.origin_y > 0.0 && layout.origin_y < h as f32 * 0.1);
+            assert!(pixels.iter().all(|&[r, g, b, a]| r.max(g).max(b) <= a));
+            assert!(pixels.iter().any(|pixel| pixel[3] > 220));
+            assert!(
+                pixels[(pw * ph / 2) as usize..]
+                    .iter()
+                    .all(|&p| p == [0; 4])
+            );
+            let (sw, sh, rgb, _) = paint_settings_panel_solid(&toast, w, h).unwrap();
+            assert!(sw <= w && sh < h / 2);
+            assert_eq!(rgb.len(), (sw * sh) as usize);
+        }
+        assert!(paint_settings_panel_premul(&toast, 320, 180).is_none());
+    }
+
+    #[test]
+    fn achievement_expiry_cannot_hide_f10_or_claim_an_open_menu() {
+        use crate::overlay;
+        let show = || {
+            Panel::try_show_achievement("Achievement unlocked", "Daredevil Circuit", "40G", false)
+        };
+        let active = show().expect("vacant middle slot");
+        assert!(overlay::menu_shown());
+        let panel = Panel::achievement("Achievement unlocked", "Daredevil Circuit", "40G", false);
+        let first = paint_settings_panel_premul(&panel, 1920, 1080).unwrap();
+        let repaint = paint_settings_panel_premul(&panel, 1920, 1080).unwrap();
+        assert_eq!(first.2, repaint.2);
+        overlay::show(sample_panel_picture_page());
+        drop(active);
+        assert!(overlay::menu_shown());
+        assert!(show().is_none());
+        overlay::hide();
+        drop(show().expect("menu closed"));
+        assert!(!overlay::menu_shown());
+        assert!(TOAST_CARD.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn achievement_card_presets_and_long_localized_titles() {
+        let toast = Panel::achievement(
+            "Achievement unlocked",
+            "A long localized title with non-ASCII characters — à bientôt",
+            "40G",
+            false,
+        );
+        for preset in ["sunset", "paper", "ember", "ink"] {
+            let theme = GlassTheme::from_palette(OverlayPalette::parse(preset));
+            let card = draw_achievement(&toast, 1.0, &theme);
+            assert_eq!(card.pixels[0], [0; 4]);
+            assert!(card.pixels[(52 * card.width + 58) as usize][3] > 200);
+        }
     }
 
     #[test]

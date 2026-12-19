@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! `gameinput.dll`: input devices from the host. The title gets two: one
 //! gamepad and the keyboard, both connected from the start to the end.
 //!
@@ -50,6 +51,45 @@ pub(crate) fn f10_open() -> bool {
 mod script;
 mod sdl;
 mod stats;
+mod xbox_led;
+
+/// Session controls stay independent of keyboard bindings and launcher defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PadControl {
+    XboxLed,
+    Lightbar,
+    TriggerStrength,
+}
+
+impl PadControl {
+    pub(crate) const ALL: [Self; 3] = [Self::XboxLed, Self::Lightbar, Self::TriggerStrength];
+
+    pub(crate) fn choices(self) -> &'static [&'static str] {
+        match self {
+            Self::XboxLed | Self::Lightbar => xbox_led::COLORS,
+            Self::TriggerStrength => &["strong", "medium", "weak", "off"],
+        }
+    }
+
+    pub(crate) fn current(self) -> usize {
+        match self {
+            Self::XboxLed | Self::Lightbar => xbox_led::live_index(self == Self::Lightbar),
+            Self::TriggerStrength => playstation::trigger_intensity() as usize,
+        }
+    }
+
+    pub(crate) fn apply(self, index: usize) {
+        let Some(&name) = self.choices().get(index) else {
+            return;
+        };
+        let color = (index != 0).then_some(name);
+        match self {
+            Self::XboxLed => xbox_led::set_live(false, color),
+            Self::Lightbar => playstation::set_live_lightbar(color),
+            Self::TriggerStrength => playstation::set_live_trigger_intensity(name),
+        }
+    }
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -308,6 +348,8 @@ pub fn stop_playstation_rumble() -> bool {
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        sdl::shutdown();
+        xbox_led::shutdown();
         haptics::stop();
         playstation::stop_rumble();
     }
@@ -595,7 +637,11 @@ fn alert_key_waits_for_the_settings_menu() {
     // the advisor's or the title's.
     assert_eq!(press(&[0x79]), Vec::<u8>::new());
     // Tab three times to Controls, then move to the first binding and press Enter.
-    for vk in [0x09; 3].into_iter().chain([0x28; 10]).chain([0x0d]) {
+    for vk in [0x09; 3]
+        .into_iter()
+        .chain([0x28; 10 + PadControl::ALL.len()])
+        .chain([0x0d])
+    {
         assert!(press(&[vk]).is_empty());
     }
     assert_eq!(press(&[ALERT_KEY]), Vec::<u8>::new());
@@ -635,10 +681,167 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 58ac30e (GPL-3.0-or-later).
-// Require both buttons on one routed pad. Report the held action just like
-// F10 so the menu owns the rising edge and the hold after closing.
-fn menu_chord(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> bool {
-    pads.iter().chain([&hid]).flatten().any(|pad| pad.buttons & (VIEW | MENU) == (VIEW | MENU))
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (gameinput/overlay.rs,
+// larp-ingame-ui/input.rs). F10 owns the rising edge of the held chord.
+const CHORD: u32 = MENU | VIEW;
+const CHORD_US: u64 = 80_000;
+// A deferred tap must still reach the title's once-per-frame reader at 30 Hz.
+const VIEW_TAP_US: u64 = 34_000;
+
+// Coordinator: add LARP_OVERLAY_PAD_CHORD, LARP_CONTROLLER_LED and LARP_XBOX_LED to pipeline/manifest.rs RUNTIME_ONLY.
+/// Only LARP_OVERLAY_PAD_CHORD=1 allows the poller to defer View or claim Start.
+fn pad_chord_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// One connection on the poll thread. Never form a chord across controllers
+/// or feed a deferred View press to a replacement pad in the same slot.
+#[derive(Default)]
+struct PadChord {
+    id: u64,
+    held: u32,
+    pressed_at: u64,
+    consumed: u32,
+    view_pending: bool,
+    replay_until: u64,
+}
+
+impl PadChord {
+    fn poll(&mut self, id: u64, pad: Option<&mut PadState>, now: u64) -> bool {
+        let Some(pad) = pad else {
+            *self = Self::default();
+            return false;
+        };
+        if self.id != id {
+            *self = Self {
+                id,
+                ..Self::default()
+            };
+        }
+        let down = pad.buttons & CHORD;
+        let was = std::mem::replace(&mut self.held, down);
+        let pressed = down & !was;
+        let elapsed = now.saturating_sub(self.pressed_at);
+        // Start alone is immediate. Select first can be held indefinitely.
+        // Once claimed, hide each half through its own release, even after
+        // F10's closing grace period ends.
+        if down == CHORD && (pressed & MENU != 0 || (pressed == VIEW && elapsed <= CHORD_US)) {
+            self.consumed = CHORD;
+        }
+        self.consumed &= down;
+        if pressed != 0 {
+            self.pressed_at = now;
+        }
+        if pressed & VIEW != 0 {
+            self.view_pending = true;
+            self.replay_until = 0;
+        }
+        if self.consumed != 0 {
+            self.view_pending = false;
+            self.replay_until = 0;
+            pad.buttons &= !self.consumed;
+            return self.consumed == CHORD;
+        }
+        // Give Start time to reclaim View. Replay on release or timeout.
+        if self.view_pending {
+            if down & VIEW != 0 && now - self.pressed_at <= CHORD_US {
+                pad.buttons &= !VIEW;
+            } else {
+                self.view_pending = false;
+                self.replay_until = now + VIEW_TAP_US;
+            }
+        }
+        if now < self.replay_until {
+            pad.buttons |= VIEW;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct MenuChords([PadChord; PADS + 1]);
+
+impl MenuChords {
+    fn poll(
+        &mut self,
+        pads: &mut [Option<PadState>; PADS],
+        ids: [u32; PADS],
+        hid: Option<&mut (u64, PadState)>,
+        now: u64,
+    ) -> bool {
+        let mut toggle = false;
+        for (slot, pad) in pads.iter_mut().enumerate() {
+            toggle |= self.0[slot].poll(u64::from(ids[slot]), pad.as_mut(), now);
+        }
+        let id = hid.as_ref().map_or(0, |p| p.0);
+        toggle | self.0[PADS].poll(id, hid.map(|p| &mut p.1), now)
+    }
+}
+
+#[test]
+fn pad_chord_is_optional_and_only_claims_the_chord_buttons() {
+    assert!(!pad_chord_enabled(None));
+    assert!(pad_chord_enabled(Some("1")));
+    for off in ["0", " OFF ", "no", "false", "", "true", "on", "2", "01"] {
+        assert!(!pad_chord_enabled(Some(off)));
+    }
+    let mut chord = PadChord::default();
+    let mut sample = |time, buttons| {
+        let mut pad = PadState {
+            buttons: buttons | A,
+            left_x: 0.01,
+            right_trigger: 0.02,
+            ..Default::default()
+        };
+        let before = pad;
+        let toggle = chord.poll(3, Some(&mut pad), time);
+        assert_eq!(
+            PadState {
+                buttons: before.buttons,
+                ..pad
+            },
+            before
+        );
+        assert_eq!(pad.buttons & !CHORD, A);
+        (toggle, pad.buttons & CHORD)
+    };
+    assert_eq!(sample(0, VIEW), (false, 0));
+    assert_eq!(sample(CHORD_US, CHORD), (true, 0));
+    assert_eq!(sample(3_000_000, CHORD), (true, 0));
+    assert_eq!(sample(3_004_000, MENU), (false, 0));
+    assert_eq!(sample(3_008_000, 0), (false, 0));
+    assert_eq!(sample(3_012_000, MENU), (false, MENU));
+    assert_eq!(sample(3_024_000, CHORD), (true, 0));
+    assert_eq!(sample(3_028_000, VIEW), (false, 0));
+    assert_eq!(sample(3_032_000, CHORD), (true, 0));
+}
+
+#[test]
+fn solo_view_replays_but_never_crosses_a_disconnect() {
+    let mut chord = PadChord::default();
+    let mut sample = |id, time, buttons| {
+        let mut pad = PadState {
+            buttons,
+            ..Default::default()
+        };
+        (chord.poll(id, Some(&mut pad), time), pad.buttons)
+    };
+    assert_eq!(sample(1, 0, VIEW), (false, 0));
+    assert_eq!(sample(1, 8_000, 0), (false, VIEW));
+    assert_eq!(sample(1, 42_000, 0), (false, 0));
+    assert_eq!(sample(1, 50_000, VIEW), (false, 0));
+    assert_eq!(sample(2, 54_000, 0), (false, 0));
+    assert_eq!(sample(2, 60_000, VIEW), (false, 0));
+    assert_eq!(sample(2, 150_000, VIEW), (false, VIEW));
+    assert_eq!(sample(2, 500_000, CHORD), (true, 0));
+    assert_eq!(sample(3, 600_000, MENU), (false, MENU));
+    assert_eq!(sample(3, 700_000, CHORD), (false, MENU));
+    assert_eq!(sample(3, 800_000, CHORD), (false, CHORD));
+    // A short tap released on the very poll Start arrives is still a
+    // separate press. Replayed buttons never re-enter chord detection.
+    assert_eq!(sample(4, 900_000, VIEW), (false, 0));
+    assert_eq!(sample(4, 904_000, MENU), (false, VIEW | MENU));
+    assert_eq!(sample(4, 950_000, MENU), (false, MENU));
 }
 
 /// Menu inputs held on the host's pads (joined) and keyboard.
@@ -690,13 +893,17 @@ fn view_and_menu_have_the_same_toggle_edges_as_f10() {
     let pad = |buttons| Some(PadState { buttons, ..Default::default() });
     let mut pads = [None; PADS];
     pads[0] = pad(VIEW);
-    assert!(!menu_chord(&pads, pad(MENU)));
-    assert!(menu_chord(&pads, pad(VIEW | MENU)));
+    let mut chords = MenuChords::default();
+    let mut hid = (10, pad(MENU).unwrap());
+    assert!(!chords.poll(&mut pads, [1; PADS], Some(&mut hid), 0));
+    hid.1.buttons |= VIEW;
+    assert!(chords.poll(&mut pads, [1; PADS], Some(&mut hid), 4_000));
     let both = VIEW | MENU;
     let mut previous = 0;
     let edges = [VIEW, MENU, both, both, both, VIEW, both, 0, both].map(|buttons| {
         pads[0] = pad(buttons);
-        let held = menu_held(&pads[0].unwrap(), &[], 0, menu_chord(&pads, None));
+        let chord = chords.poll(&mut pads, [1; PADS], None, 8_000);
+        let held = menu_held(&pads[0].unwrap(), &[], 0, chord);
         let keys = [KeyState { virtual_key: 0x79, ..Default::default() }];
         let f10 = if buttons == both { &keys[..] } else { &[] };
         assert_eq!(held, menu_held(&PadState::default(), f10, 0, false));
@@ -705,6 +912,77 @@ fn view_and_menu_have_the_same_toggle_edges_as_f10() {
         pressed
     });
     assert_eq!(edges, [0, 0, TOGGLE, 0, 0, 0, TOGGLE, 0, TOGGLE]);
+}
+
+#[test]
+fn xbox_and_lone_dualsense_toggle_the_same_menu_without_leaking_the_release() {
+    const CHILD: &str = "LARP_TEST_PAD_QUICK_MENU";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && log.contains("1 passed;"),
+            "{log}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("larp-pad-menu-{}.ini", std::process::id()));
+    std::fs::write(&path, "[picture]\nvignette = off\n").unwrap();
+    crate::settings::load(path.clone());
+    std::fs::remove_file(path).unwrap();
+    let mut chords = MenuChords::default();
+    let mut sample = |time, xbox, dualsense: Option<PadState>| {
+        let mut pads = [None; PADS];
+        pads[0] = xbox;
+        let mut hid = dualsense.map(|p| (42, p));
+        let toggle = chords.poll(&mut pads, [1; PADS], hid.as_mut(), time);
+        let pad = joined_input(playstation::Mode::Auto, &pads, hid.map(|p| p.1));
+        menu_input(pad, Vec::new(), Default::default(), toggle).0
+    };
+    let both = PadState {
+        buttons: CHORD,
+        ..Default::default()
+    };
+    // With no chord filter the whole press reaches the title immediately.
+    assert_eq!(
+        menu_input(both, Vec::new(), Default::default(), false).0,
+        both
+    );
+    assert!(!f10_open());
+    let idle = PadState::default();
+    assert_eq!(sample(0, Some(both), None), idle);
+    assert!(f10_open());
+    sample(4_000, Some(both), None);
+    sample(8_000, Some(idle), None);
+    assert!(f10_open());
+    assert_eq!(sample(12_000, None, Some(both)), idle);
+    assert_eq!(
+        sample(
+            16_000,
+            None,
+            Some(PadState {
+                buttons: VIEW,
+                ..idle
+            })
+        ),
+        idle
+    );
+    assert!(!f10_open());
+    let fine = PadState {
+        left_x: 0.01,
+        right_trigger: 0.02,
+        ..idle
+    };
+    assert_eq!(sample(20_000, None, Some(fine)), fine);
 }
 
 fn menu_back_buttons(pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> u32 {
@@ -811,9 +1089,6 @@ fn menu_input(
     let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     let (taken, closing) = crate::settings::input_with_pad_ids(held, anything, &raw_vks, back.ids);
     filter_menu_input(&mut pad, &mut keys, back.held, closing);
-    if chord && closing & crate::settings::TOGGLE != 0 {
-        pad.buttons &= !(VIEW | MENU);
-    }
     mnk::CLOSING_INPUTS.store(closing, Ordering::Release);
     mnk::MENU_OPEN.store(taken, Ordering::Release);
     mnk::update_pad_cursor(pad.pressed(), !raw_vks.is_empty());
@@ -1049,6 +1324,8 @@ impl AutoHid {
             self.id = id;
             self.presses = HidPresses::default();
             self.hid_previous = None;
+            // Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later
+            self.hid_recent = 0;
         }
         // The HID pad's own press edge, and whether one is within the window.
         let hid_pressed = report.as_ref().is_some_and(|r| hid_press(self.hid_previous, &r.1));
@@ -1108,11 +1385,12 @@ impl AutoHid {
 }
 
 fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PADS], hid: Option<PadState>) -> PadState {
-    let physical = merged(pads);
     match (mode, hid) {
-        (_, None) => physical,
-        (playstation::Mode::Auto, Some(ps)) => merged(&[Some(physical), Some(ps)]),
-        (_, Some(ps)) => with_keys(physical, &ps),
+        (_, None) => merged(pads),
+        // A synthetic idle host would apply the multi-pad deadzone to a lone HID pad.
+        (playstation::Mode::Auto, Some(ps)) if pads.iter().all(Option::is_none) => ps,
+        (playstation::Mode::Auto, Some(ps)) => merged(&[Some(merged(pads)), Some(ps)]),
+        (_, Some(ps)) => with_keys(merged(pads), &ps),
     }
 }
 
@@ -1597,6 +1875,35 @@ mod auto_hid_tests {
         assert_eq!(presses, 2, "{seen:?}");
         assert!(seen[..2 * STEP].iter().all(|&b| b == 0), "held back while armed: {seen:?}");
         assert_eq!(*seen.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn auto_preserves_small_analog_inputs_only_for_a_lone_pad() {
+        let tiny = REST * 0.25;
+        let ps = PadState {
+            left_x: tiny,
+            right_y: -tiny,
+            left_trigger: tiny,
+            ..pad(A)
+        };
+        let mut pads = [None; PADS];
+        assert_eq!(joined_input(Mode::Auto, &pads, Some(ps)), ps);
+        pads[0] = Some(pad(0));
+        assert_eq!(joined_input(Mode::Auto, &pads, Some(ps)), pad(A));
+    }
+
+    #[test]
+    fn replacing_a_hid_pad_forgets_the_previous_pads_press_window() {
+        let mut auto = AutoHid::default();
+        let mut pads = [None; PADS];
+        pads[0] = Some(pad(0));
+        auto.route(&pads, Some(&mut (1, pad(A))));
+        assert_ne!(auto.hid_recent, 0);
+        auto.route(&pads, Some(&mut (2, pad(0))));
+        assert_eq!(auto.hid_recent, 0);
+        pads[0] = Some(pad(B));
+        auto.route(&pads, Some(&mut (2, pad(0))));
+        assert!(!auto.slots[0].armed);
     }
 
     #[test]
@@ -2103,32 +2410,41 @@ impl Hub {
         larp_gpu::queue::on_present(stats::presented);
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
-        hub.poll(&mut auto, &mut reports);
+        let mut chords = pad_chord_enabled(std::env::var("LARP_OVERLAY_PAD_CHORD").ok().as_deref())
+            .then(MenuChords::default);
+        hub.poll(&mut auto, &mut reports, chords.as_mut());
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
             let ticker = Ticker::new();
             loop {
                 ticker.wait(POLL);
-                hub.poll(&mut auto, &mut reports);
+                hub.poll(&mut auto, &mut reports, chords.as_mut());
             }
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             let mut last = Feedback::default();
+            let mut accent = xbox_led::Accent::default();
             let mut previous = Vec::new();
             let ticker = Ticker::new();
             loop {
                 ticker.wait(POLL);
-                hub.rumble(&mut last, &mut previous);
+                hub.rumble(&mut last, &mut previous, &mut accent);
             }
         });
         hub
     }
 
     /// Route the newest motor levels to the active input source.
-    fn rumble(&self, last: &mut Feedback, previous: &mut Vec<MotorTarget>) {
+    fn rumble(
+        &self,
+        last: &mut Feedback,
+        previous: &mut Vec<MotorTarget>,
+        accent: &mut xbox_led::Accent,
+    ) {
         let wanted = Motors(self.rumble.swap(0, Ordering::Relaxed));
+        accent.tick(wanted);
         let send = wanted.needs_send(last, Feedback::current());
         // Snapshot changes only. Never hold up a poll on slow host I/O.
         let changed = {
@@ -2140,10 +2456,15 @@ impl Hub {
         }
         let current = changed.as_ref().unwrap_or(previous);
         let mut rumbler = lock(&self.rumbler);
-        motor_updates(previous, current, send.then_some(wanted), |target, output| match target {
-            MotorTarget::Host(slot) => rumbler(slot, output),
-            MotorTarget::Hid(id) => playstation::rumble(id, output),
-        });
+        motor_updates(
+            previous,
+            current,
+            send.then_some(wanted),
+            |target, output| match target {
+                MotorTarget::Host(slot) => rumbler(slot, output),
+                MotorTarget::Hid(id) => playstation::rumble(id, output),
+            },
+        );
         if let Some(targets) = changed {
             *previous = targets;
         }
@@ -2154,7 +2475,12 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
+    fn poll(
+        &self,
+        auto: &mut AutoHid,
+        reports: &mut Vec<(u64, PadState)>,
+        chords: Option<&mut MenuChords>,
+    ) {
         stats::poll_begins();
         let mode = playstation::mode();
         let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
@@ -2187,7 +2513,7 @@ impl Hub {
         let activity = host_activity(&pads, &ps_slots);
         let physical_zero = pads[0];
         pads[0] = scripted;
-        let hid = reports.first().copied();
+        let mut hid = reports.first().copied();
         let hid_ps_pad = hid.map(|(_, pad)| pad);
         let activity = select_host_pads(mode, &mut pads, activity, hid_ps_pad);
         if let Some(input) = activity {
@@ -2198,16 +2524,17 @@ impl Hub {
                 tracing::debug!(?input, "input: a pad is in use, keyboard fallback disabled");
             }
         }
-        stats::host_pads(&pads, now());
+        let sampled = now();
+        stats::host_pads(&pads, sampled);
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
-        let host_pad = joined_input(mode, &pads, hid_ps_pad);
+        let chord = chords.is_some_and(|c| c.poll(&mut pads, host_ids, hid.as_mut(), sampled));
+        let host_pad = joined_input(mode, &pads, hid.map(|(_, pad)| pad));
         let back = if host_pad.buttons & B != 0 {
             menu_back(&pads, host_ids, hid, physical_zero, script_b)
         } else {
             Default::default()
         };
-        let chord = host_pad.buttons & (VIEW | MENU) == (VIEW | MENU) && menu_chord(&pads, hid_ps_pad);
         let (pad, keys) = hotkeys_and_menu(host_pad, keys, back, chord);
         let events = self.state().poll(&self.devices, pad, keys);
         stats::polled();
@@ -2273,6 +2600,13 @@ impl State {
         if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
+        // Compare the title's keys after F10 and pipeline filtering, before
+        // storing this poll. A retained virtual pad tap is not a new key.
+        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+            Some(Value::Keys(keys)) => keys.as_slice(),
+            _ => &[],
+        };
+        menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
         let typed = self.taps.poll(typed, retain_taps, now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -2335,6 +2669,7 @@ fn host() -> Box<dyn Source> {
         Ok(sdl) => sdl,
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            xbox_led::start();
             Box::new(host::Host::default())
         }
     }

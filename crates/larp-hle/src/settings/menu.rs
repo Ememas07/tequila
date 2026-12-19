@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! The settings menu over the game: toggled with F10, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
@@ -9,10 +10,14 @@ mod fov;
 
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, Target, When};
+use larp_game::settings::{
+    Choice, LIVE_PICTURE, LiveControl, LivePicture, PRESENTATION_SETTINGS, Page,
+    PresentationTarget, Setting, Target, When,
+};
+use larp_gpu::dlss;
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
 
-use crate::modules::gameinput::mnk;
+use crate::modules::gameinput::{PadControl, mnk};
 use crate::vehicle::AutoCenterMode;
 
 use super::{Pick, QUEUED, State, file, save_choice, state};
@@ -86,6 +91,7 @@ enum ControlRow {
     WheelWeaponSwitch,
     AutoPadLayout,
     PromptStyle,
+    Pad(PadControl),
     Bind(usize),
     ResetDefaults,
 }
@@ -103,6 +109,7 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
     ];
+    rows.extend(PadControl::ALL.map(ControlRow::Pad));
     for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
@@ -141,7 +148,54 @@ struct CloseHold {
     deadline: Instant,
 }
 
-#[derive(Default)]
+// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
+// settings::install builds Menu after applying the saved screen effects.
+// Keep the composite masks in the shader even for a launch with vignette=off.
+// The first input poll has the installed options and can set their strength.
+#[derive(PartialEq)]
+enum Vignette {
+    LaunchOnly,
+    Pending,
+    Live,
+    Preview(f32),
+}
+
+fn picture() -> &'static LivePicture {
+    LIVE_PICTURE.get_or_init(LivePicture::default)
+}
+
+impl Vignette {
+    fn initial() -> Self {
+        if picture().vignette.is_some() {
+            larp_gpu::shader_cache::ask_vignette(true);
+            Self::Pending
+        } else {
+            Self::LaunchOnly
+        }
+    }
+
+    fn controls(&self, key: &str) -> bool {
+        key == "vignette" && *self != Self::LaunchOnly
+    }
+
+    fn apply(choice: Option<f64>) {
+        if let Some(control) = picture().vignette {
+            (control.write)(choice);
+        }
+    }
+
+    fn strength() -> f32 {
+        (picture().vignette.expect("live vignette").read)()
+    }
+
+    fn cancel(&mut self) {
+        if let Self::Preview(original) = *self {
+            Self::apply(Some(f64::from(original)));
+            *self = Self::Live;
+        }
+    }
+}
+
 pub(super) struct Menu {
     open: bool,
     page: usize,
@@ -151,6 +205,12 @@ pub(super) struct Menu {
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default on settings pages).
     edit: Option<usize>,
+    // Session-only choices have no Target in the settings.ini dispatcher.
+    rr_mode: Pick,
+    rr_preset: Pick,
+    /// Original value, including off-grid launch overrides, until Enter.
+    preview: Option<(Visual, f64)>,
+    vignette: Vignette,
     /// Present only while the FOV row is visible on HDR & FX.
     slider: Option<fov::Slider>,
     /// While listening for a key or Mouse1..Mouse5 click to rebind.
@@ -168,6 +228,33 @@ pub(super) struct Menu {
     limiter_seen: u64,
 }
 
+impl Default for Menu {
+    fn default() -> Self {
+        // settings::install runs before the first title block. Resolve the active
+        // backend on every TAA apply so a later fallback restores the saved 0.
+        larp_game::settings::set_external_upscaler_query(|| dlss::wanted() && dlss::answers());
+        Self {
+            open: false,
+            page: PICTURE_PAGE,
+            cursor: [0; PAGE_COUNT],
+            top: [0; PAGE_COUNT],
+            edit: None,
+            rr_mode: None,
+            rr_preset: None,
+            preview: None,
+            vignette: Vignette::initial(),
+            slider: None,
+            rebind: None,
+            held: 0,
+            back_ids: [0; BACK_PADS],
+            repeat: None,
+            swallow: None,
+            note: None,
+            limiter_seen: 0,
+        }
+    }
+}
+
 /// Split `[picture]` only in F10. New settings stay on Picture unless routed here.
 fn picture_page(key: &str) -> usize {
     match key {
@@ -180,20 +267,442 @@ fn picture_page(key: &str) -> usize {
     }
 }
 
-/// Visible option indices in the settings table's order.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
-    (0..s.opts.len())
-        .filter(|&i| {
-            let def = s.opts[i].def;
-            if def.at_launch() || def.ini_only() {
-                return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entry {
+    Saved(usize),
+    Visual(Visual),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Visual {
+    RrMode,
+    RrPreset,
+    Exposure,
+    Peak,
+    Brightness,
+    Mapper,
+}
+
+const BRIGHTNESS: &[Choice] = &[
+    Choice {
+        text: "0.25x",
+        value: 0.25,
+    },
+    Choice {
+        text: "0.50x",
+        value: 0.50,
+    },
+    Choice {
+        text: "0.75x",
+        value: 0.75,
+    },
+    Choice {
+        text: "0.875x",
+        value: 0.875,
+    },
+    Choice {
+        text: "1.00x",
+        value: 1.0,
+    },
+    Choice {
+        text: "1.125x",
+        value: 1.125,
+    },
+    Choice {
+        text: "1.25x",
+        value: 1.25,
+    },
+    Choice {
+        text: "1.50x",
+        value: 1.50,
+    },
+    Choice {
+        text: "1.75x",
+        value: 1.75,
+    },
+    Choice {
+        text: "2.00x",
+        value: 2.0,
+    },
+    Choice {
+        text: "2.50x",
+        value: 2.5,
+    },
+    Choice {
+        text: "3.00x",
+        value: 3.0,
+    },
+    Choice {
+        text: "3.50x",
+        value: 3.5,
+    },
+    Choice {
+        text: "4.00x",
+        value: 4.0,
+    },
+];
+
+const MAPPERS: &[Choice] = &[
+    Choice {
+        text: "Bypass",
+        value: -1.0,
+    },
+    Choice {
+        text: "Game",
+        value: 0.0,
+    },
+    Choice {
+        text: "RenoDRT",
+        value: 1.0,
+    },
+    Choice {
+        text: "ACES",
+        value: 2.0,
+    },
+    Choice {
+        text: "DICE",
+        value: 3.0,
+    },
+    Choice {
+        text: "Reinhard",
+        value: 4.0,
+    },
+    Choice {
+        text: "RenoDX",
+        value: 5.0,
+    },
+    Choice {
+        text: "PsychoV-22",
+        value: 6.0,
+    },
+];
+
+const PEAKS: &[Choice] = &[
+    Choice {
+        text: "Display",
+        value: 0.0,
+    },
+    Choice {
+        text: "100",
+        value: 100.0,
+    },
+    Choice {
+        text: "200",
+        value: 200.0,
+    },
+    Choice {
+        text: "300",
+        value: 300.0,
+    },
+    Choice {
+        text: "400",
+        value: 400.0,
+    },
+    Choice {
+        text: "500",
+        value: 500.0,
+    },
+    Choice {
+        text: "600",
+        value: 600.0,
+    },
+    Choice {
+        text: "700",
+        value: 700.0,
+    },
+    Choice {
+        text: "800",
+        value: 800.0,
+    },
+    Choice {
+        text: "900",
+        value: 900.0,
+    },
+    Choice {
+        text: "1000",
+        value: 1000.0,
+    },
+    Choice {
+        text: "1200",
+        value: 1200.0,
+    },
+    Choice {
+        text: "1400",
+        value: 1400.0,
+    },
+    Choice {
+        text: "1500",
+        value: 1500.0,
+    },
+    Choice {
+        text: "1600",
+        value: 1600.0,
+    },
+    Choice {
+        text: "2000",
+        value: 2000.0,
+    },
+    Choice {
+        text: "3000",
+        value: 3000.0,
+    },
+    Choice {
+        text: "4000",
+        value: 4000.0,
+    },
+    Choice {
+        text: "10000",
+        value: 10000.0,
+    },
+];
+
+fn presentation(target: PresentationTarget) -> &'static Setting<PresentationTarget> {
+    PRESENTATION_SETTINGS
+        .iter()
+        .find(|d| d.target == target)
+        .expect("presentation setting")
+}
+
+impl Visual {
+    fn details(self) -> (&'static str, &'static str, &'static [Choice]) {
+        let (label, target) = match self {
+            Self::RrMode => ("RR Mode", PresentationTarget::RrScale),
+            Self::RrPreset => ("RR Preset", PresentationTarget::RrPreset),
+            Self::Exposure => ("Exposure (EV)", PresentationTarget::Exposure),
+            Self::Brightness => {
+                return (
+                    "HDR Brightness Multiplier",
+                    "Scale HDR scene exposure from 0.25x to 4x. The highlight limit and HUD brightness stay the same.",
+                    BRIGHTNESS,
+                );
             }
-            match def.page {
-                Page::Picture => picture_page(def.key) == page,
-                Page::Untested => page == UNTESTED_PAGE,
+            Self::Peak => {
+                return (
+                    "HDR Peak Nits",
+                    "Set the highlight limit for HDR tone mapping. Display follows the reported peak.",
+                    PEAKS,
+                );
             }
-        })
-        .collect()
+            Self::Mapper => {
+                return (
+                    "HDR Tone Mapper",
+                    "Choose a highlight curve for HDR10. Bypass uses the original picture without the HDR layer.",
+                    MAPPERS,
+                );
+            }
+        };
+        let def = presentation(target);
+        (label, def.about, def.choices)
+    }
+
+    // These two launch overrides win even over the live DLSS setters.
+    fn locked(self) -> Option<(&'static str, &'static str)> {
+        use std::sync::OnceLock;
+        static MODE: OnceLock<Option<String>> = OnceLock::new();
+        static PRESET: OnceLock<Option<String>> = OnceLock::new();
+        let (slot, def) = match self {
+            Self::RrMode => (&MODE, presentation(PresentationTarget::RrScale)),
+            Self::RrPreset => (&PRESET, presentation(PresentationTarget::RrPreset)),
+            _ => return None,
+        };
+        let key = def.env?;
+        let value = slot.get_or_init(|| {
+            let text = std::env::var(key).ok()?.trim().to_ascii_lowercase();
+            if let Some(c) = def.choices.iter().find(|c| c.text == text) {
+                return Some(c.text.to_owned());
+            }
+            match self {
+                Self::RrMode => text
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| (0.33..=1.0).contains(v))
+                    .map(|v| format!("{:.1}%", 100.0 * v)),
+                Self::RrPreset => match text.as_str() {
+                    "default" | "0" => Some("auto".into()),
+                    "4" => Some("D".into()),
+                    "5" => Some("E".into()),
+                    "6" => Some("F".into()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        });
+        Some((key, value.as_deref()?))
+    }
+
+    fn control(self) -> Option<LiveControl> {
+        match self {
+            Self::Exposure => picture().exposure,
+            Self::Brightness => picture().brightness,
+            Self::Peak => picture().peak,
+            Self::Mapper => picture().mapper,
+            _ => None,
+        }
+    }
+
+    fn available(self) -> bool {
+        match self {
+            Self::RrMode => picture().rr_scale.is_some(),
+            Self::RrPreset => picture().rr_preset.is_some(),
+            _ => self.control().is_some(),
+        }
+    }
+
+    fn live_value(self) -> Option<f64> {
+        Some(f64::from((self.control()?.read)()))
+    }
+
+    fn current(self, menu: &Menu) -> Pick {
+        match self {
+            Self::RrMode => menu.rr_mode,
+            Self::RrPreset => menu.rr_preset,
+            _ => {
+                let value = self.live_value()?;
+                self.details().2.iter().position(|c| c.value == value)
+            }
+        }
+    }
+
+    fn hidden(self, at: usize) -> bool {
+        self == Self::RrMode
+            && pick(at).is_some_and(|i| self.details().2[i].value == 1.0)
+            && !dlss::native_available()
+    }
+
+    fn text(self, menu: &Menu, edit: Option<usize>) -> String {
+        let label = match edit {
+            Some(e) if menu.preview.is_some() || matches!(self, Self::RrMode | Self::RrPreset) => {
+                pick(e)
+            }
+            _ => self.current(menu),
+        };
+        if let Some(i) = label {
+            let choice = self.details().2[i];
+            return match self {
+                Self::RrPreset if choice.value != 0.0 => choice.text.to_ascii_uppercase(),
+                Self::Exposure => format!("{} EV", choice.text),
+                Self::Peak if choice.value > 0.0 => format!("{} nits", choice.text),
+                _ => choice.text.to_owned(),
+            };
+        }
+        match self {
+            Self::RrMode => "Follow upscaler".into(),
+            Self::Exposure => format!("{:+.2} EV", self.live_value().expect("available control")),
+            Self::Brightness if edit.is_none() || menu.preview.is_none() => {
+                format!("{:.3}x", self.live_value().expect("available control"))
+            }
+            Self::Peak if edit.is_none() || menu.preview.is_none() => {
+                format!("{:.0} nits", self.live_value().expect("available control"))
+            }
+            _ => "Launch default".into(),
+        }
+    }
+
+    fn apply(self, menu: &mut Menu, choice: Pick) {
+        let value = choice.map(|i| self.details().2[i].value);
+        match self {
+            Self::RrMode => {
+                (picture().rr_scale.expect("RR mode"))(value);
+                menu.rr_mode = choice;
+            }
+            Self::RrPreset => {
+                (picture().rr_preset.expect("RR preset"))(value.map(|v| v as u32));
+                menu.rr_preset = choice;
+            }
+            _ => self.preview(value),
+        }
+    }
+
+    fn preview(self, value: Option<f64>) {
+        (self.control().expect("only scalar controls preview").write)(value);
+    }
+
+    fn adjust(self, menu: &mut Menu, e: usize, act: u32) {
+        let choices = self.details().2;
+        if act & BACK != 0 {
+            cancel_preview(menu);
+            menu.edit = None;
+        } else if act & CONFIRM != 0 {
+            if matches!(self, Self::RrMode | Self::RrPreset) {
+                if self.hidden(e) {
+                    menu.note =
+                        Some("Native mode is unavailable on this profile or backend.".into());
+                } else {
+                    self.apply(menu, pick(e));
+                }
+            }
+            menu.preview = None;
+            menu.edit = None;
+        } else if act & DIRECTIONS != 0 {
+            let n = choices.len() + 1;
+            let back = act & (UP | LEFT) != 0;
+            let step = if back { n - 1 } else { 1 };
+            let original = self.live_value();
+            let mut next = (e + step) % n;
+            // A custom launch value may lie between stops. The first
+            // arrow moves to the adjacent stop in the requested direction.
+            if e == 0
+                && menu.preview.is_none()
+                && let Some(value) = original
+            {
+                let below = choices.partition_point(|c| c.value < value);
+                next = (below + usize::from(!back)) % n;
+            }
+            if (self == Self::Exposure && next == 0) || self.hidden(next) {
+                next = (next + step) % n;
+            }
+            menu.edit = Some(next);
+            if let Some(old) = original {
+                menu.preview.get_or_insert((self, old));
+                self.apply(menu, pick(next));
+            }
+        }
+    }
+}
+
+fn cancel_preview(menu: &mut Menu) {
+    menu.vignette.cancel();
+    if let Some((setting, original)) = menu.preview.take() {
+        setting.preview(Some(original));
+    }
+}
+
+/// Insert session controls beside their related settings without changing
+/// the title's option indices or the four-page navigation model.
+fn on_page(s: &State, page: usize) -> Vec<Entry> {
+    let mut rows = Vec::with_capacity(s.opts.len());
+    for (i, opt) in s.opts.iter().enumerate() {
+        let def = opt.def;
+        if def.at_launch() || def.ini_only() {
+            continue;
+        }
+        let target_page = match def.page {
+            Page::Picture => picture_page(def.key),
+            Page::Untested => UNTESTED_PAGE,
+        };
+        if target_page != page {
+            continue;
+        }
+        rows.push(Entry::Saved(i));
+        let extra: &[Visual] = match def.key {
+            "ray_reconstruction" => &[Visual::RrMode, Visual::RrPreset],
+            "hdr_paper_white" => &[
+                Visual::Peak,
+                Visual::Mapper,
+                Visual::Brightness,
+                Visual::Exposure,
+            ],
+            _ => &[],
+        };
+        rows.extend(
+            extra
+                .iter()
+                .copied()
+                .filter(|v| v.available())
+                .map(Entry::Visual),
+        );
+    }
+    rows
 }
 
 fn index(pick: Pick) -> usize {
@@ -249,6 +758,12 @@ pub(crate) fn input_with_pad_ids(held: u32, anything: bool, raw_vks: &[u8], ids:
 }
 
 fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], ids: [u64; BACK_PADS]) -> bool {
+    if s.menu.vignette == Vignette::Pending {
+        if let Some(opt) = s.opts.iter().find(|o| o.def.key == "vignette") {
+            Vignette::apply(opt.written());
+        }
+        s.menu.vignette = Vignette::Live;
+    }
     // Retire a replaced connection permanently, even if it returns during grace.
     // Leave the navigation mask alone so uninterrupted B is still one Back edge.
     if let Some(hold) = &mut s.menu.swallow {
@@ -392,6 +907,7 @@ fn close(s: &mut State) {
 }
 
 fn close_with(s: &mut State, sources: u32) {
+    cancel_preview(&mut s.menu);
     fov::cancel(s);
     s.menu.slider = None;
     mnk::set_capturing_rebind(false);
@@ -409,6 +925,7 @@ fn close_with(s: &mut State, sources: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
+        ControlRow::Pad(control) => control.choices().len(),
         ControlRow::AimSensitivity => AIM_SENS_STEPS.len(),
         ControlRow::StickSensitivity => STICK_SENS_STEPS.len(),
         ControlRow::InvertY
@@ -425,6 +942,7 @@ fn control_choice_count(row: ControlRow) -> usize {
 
 fn control_current_idx(row: ControlRow) -> usize {
     match row {
+        ControlRow::Pad(control) => control.current(),
         ControlRow::AimSensitivity => nearest_idx(AIM_SENS_STEPS, mnk::aim_sensitivity()),
         ControlRow::StickSensitivity => nearest_idx(STICK_SENS_STEPS, mnk::stick_sensitivity()),
         ControlRow::InvertY => usize::from(mnk::invert_y()),
@@ -451,6 +969,7 @@ fn control_current_idx(row: ControlRow) -> usize {
 
 fn control_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::Pad(control) => control.choices()[idx].to_owned(),
         ControlRow::AimSensitivity => {
             format!("{:.4}", AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)])
         }
@@ -494,6 +1013,11 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
             .to_owned()
     };
     let res = match row {
+        ControlRow::Pad(control) => {
+            control.apply(idx);
+            s.menu.note = Some("Applied for this session.".into());
+            return;
+        }
         ControlRow::AimSensitivity => {
             let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
             mnk::set_aim_sensitivity(v).map(|p| format!("AimSensitivity -> {v:.4} ({})", file_label(&p)))
@@ -594,7 +1118,7 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        if !mnk::enabled() {
+        if !matches!(row, ControlRow::Pad(_)) && !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
             return;
         }
@@ -637,12 +1161,34 @@ fn act_on(s: &mut State, act: u32) {
     }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
+    let Some(&entry) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
+        let o = match entry {
+            Entry::Visual(v) => return v.adjust(&mut s.menu, e, act),
+            Entry::Saved(o) => o,
+        };
         let def = s.opts[o].def;
         if def.target == Target::FirstPersonFov {
             fov::adjust(s, o, e, act);
+            return;
+        }
+        if s.menu.vignette.controls(def.key) {
+            if act & BACK != 0 {
+                s.menu.vignette.cancel();
+                s.menu.edit = None;
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                change(s, o, pick(e));
+            } else if act & DIRECTIONS != 0 {
+                if !matches!(s.menu.vignette, Vignette::Preview(_)) {
+                    s.menu.vignette = Vignette::Preview(Vignette::strength());
+                }
+                let n = def.choices.len() + 1;
+                let next = (e + if act & (UP | LEFT) != 0 { n - 1 } else { 1 }) % n;
+                s.menu.edit = Some(next);
+                Vignette::apply(pick(next).map(|i| def.choices[i].value));
+            }
             return;
         }
         let n = def.choices.len() + 1;
@@ -669,7 +1215,27 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+        let o = match entry {
+            Entry::Visual(v) => {
+                if let Some((key, _)) = v.locked() {
+                    s.menu.note = Some(format!("Fixed by {key} in the environment."));
+                } else {
+                    s.menu.edit = Some(index(v.current(&s.menu)));
+                }
+                return;
+            }
+            Entry::Saved(o) => o,
+        };
+        let opt = &s.opts[o];
+        if s.menu.vignette.controls(opt.def.key) && opt.env.is_some() {
+            // An explicit launch override makes F10 edits session-only.
+            let on = Vignette::strength() > 0.0;
+            s.menu.edit = Some(index(
+                opt.def.choices.iter().position(|c| (c.value > 0.0) == on),
+            ));
+            return;
+        }
+        match opt.def.env.filter(|_| opt.env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(format!(
                     "Fixed by {var} in the environment: not changed here."
@@ -701,18 +1267,33 @@ fn act_on(s: &mut State, act: u32) {
     }
 }
 
+fn dof_enabled() -> bool {
+    (picture().dof.expect("live depth of field").read)() > 0.0
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
+    let vignette = s.menu.vignette.controls(opt.def.key);
+    if vignette && (opt.env.is_some() || opt.wanted == to) {
+        Vignette::apply(to.map(|i| opt.def.choices[i].value));
+        s.menu.vignette = Vignette::Live;
+        return;
+    }
+    let dof = picture().dof.filter(|_| opt.def.key == "depth_of_field");
     if opt.wanted == to {
+        // The launch override may differ from the saved explicit choice.
+        if let Some(dof) = dof {
+            (dof.write)(to.map(|i| opt.def.choices[i].value));
+        }
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     let text = to.map_or("default", |i| def.choices[i].text);
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
-        // The FOV slider previews before confirmation. All other choices
-        // remain unapplied until the save succeeds, so retry stays possible.
+        // Restore live previews on a failed save so retry stays possible.
+        s.menu.vignette.cancel();
         if def.target == Target::FirstPersonFov {
             super::ours(def.target, opt.written());
         }
@@ -722,19 +1303,32 @@ fn change(s: &mut State, o: usize, to: Pick) {
     }
     opt.wanted = to;
     let saved = format!("written to {}", s.path.display());
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
+    let when = match (dof, opt.when(s.live)) {
+        _ if vignette => {
+            opt.running = to;
+            Vignette::apply(opt.written());
+            s.menu.vignette = Vignette::Live;
+            "at once, by the live vignette switch".to_owned()
+        }
+        // The saved setting still controls translation on the next launch.
+        // Change only the draw/dispatch switch now, leaving the shader cache
+        // and the record of which shaders were stripped at startup alone.
+        (Some(dof), _) => {
+            (dof.write)(to.map(|i| def.choices[i].value));
+            "at once, by the live depth of field switch".to_owned()
+        }
+        (None, w @ (When::Now | When::Reset)) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
             if w == When::Now { "at once, by the layer" } else { "at the title's frame reset, which the layer asks for" }
                 .to_owned()
         }
-        w @ (When::Now | When::Reset) => {
+        (None, w @ (When::Now | When::Reset)) => {
             opt.queued = Some(to);
             QUEUED.store(true, std::sync::atomic::Ordering::Release);
             if w == When::Now { "at once" } else { "at once, by the title's frame reset" }.to_owned()
         }
-        When::Start(why) => format!("at the next start ({why})"),
+        (None, When::Start(why)) => format!("at the next start ({why})"),
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
@@ -811,6 +1405,28 @@ fn limiter_row() -> Row {
 
 fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     match r {
+        ControlRow::Pad(control) => {
+            let (label, help) = match control {
+                PadControl::XboxLed => (
+                    "Xbox Guide light",
+                    "Dynamic follows game effects. White LEDs use brightness only. Requires a compatible driver and controller.",
+                ),
+                PadControl::Lightbar => (
+                    "PlayStation light bar",
+                    "Dynamic follows game effects. Launch default restores the original light bar setting.",
+                ),
+                PadControl::TriggerStrength => (
+                    "DualSense trigger strength",
+                    "Change resistance and vibration on adaptive triggers. Requires DualSense trigger effects.",
+                ),
+            };
+            (
+                label,
+                control.choices()[control.current()].into(),
+                "now",
+                help,
+            )
+        }
         ControlRow::AimSensitivity => (
             "Aim sensitivity",
             format!("{:.4}", mnk::aim_sensitivity()),
@@ -899,7 +1515,11 @@ fn show_controls(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Live Mouse & Keyboard (set in-game Controls preset to Classic).", Tone::Dim),
+            span(
+                1,
+                "Controller and mouse & keyboard (use Classic for bindings).",
+                Tone::Dim,
+            ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -942,6 +1562,8 @@ fn show_controls(s: &State) {
 
     let effect_text = if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+    } else if matches!(list.get(at), Some(ControlRow::Pad(_))) {
+        "Confirm to apply for this session. Launch settings are unchanged.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
     } else {
@@ -957,6 +1579,7 @@ fn show_controls(s: &State) {
     }
 
     let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
+        _ if matches!(list.get(at), Some(ControlRow::Pad(_))) => String::new(),
         Some(p) => format!("File: {}", p.display()),
         None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
     });
@@ -985,6 +1608,82 @@ fn show_controls(s: &State) {
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel { columns: COLUMNS, rows });
+}
+
+impl Visual {
+    fn row(self, menu: &Menu, selected: bool) -> Row {
+        let label = span(
+            LABEL_AT,
+            self.details().0,
+            if selected { Tone::Heading } else { Tone::Text },
+        );
+        let (value, when) = if let Some((_, text)) = self.locked() {
+            (
+                span(VALUE_AT, text, Tone::Fixed),
+                span(WHEN_AT, "environment", Tone::Fixed),
+            )
+        } else {
+            let edit = menu.edit.filter(|_| selected);
+            let text = self.text(menu, edit);
+            let value = if edit.is_some() {
+                format!("< {text} >")
+            } else {
+                text
+            };
+            let timing = match self {
+                Self::RrMode => span(WHEN_AT, "now, resets", Tone::Now),
+                Self::Peak | Self::Mapper | Self::Brightness if !larp_gpu::hdr::hdr_active() => {
+                    span(WHEN_AT, "HDR only", Tone::Dim)
+                }
+                _ => span(WHEN_AT, "now", Tone::Now),
+            };
+            (span(VALUE_AT, value, Tone::Value), timing)
+        };
+        row(
+            if selected {
+                Band::Selected
+            } else {
+                Band::Plain
+            },
+            vec![label, value, when],
+        )
+    }
+
+    fn inspector(self) -> (String, Tone, String) {
+        if let Some((key, text)) = self.locked() {
+            return (
+                format!("Fixed by {key}={text} at launch."),
+                Tone::Fixed,
+                larp_gpu::rr::status(),
+            );
+        }
+        let (effect, status) = match self {
+            Self::RrMode => (
+                "Applies this session at the next DLSS frame reset when RR is active.",
+                larp_gpu::rr::status(),
+            ),
+            Self::RrPreset => (
+                "Applies this session on the next RR dispatch.",
+                larp_gpu::rr::status(),
+            ),
+            Self::Exposure => (
+                "Preview live. Confirm to keep this exposure for this session.",
+                String::new(),
+            ),
+            Self::Peak | Self::Mapper | Self::Brightness if !larp_gpu::hdr::hdr_active() => {
+                return (
+                    "Requires HDR10 output and tone mapping enabled at launch.".into(),
+                    Tone::Dim,
+                    "HDR10 is inactive.".into(),
+                );
+            }
+            Self::Peak | Self::Mapper | Self::Brightness => (
+                "Preview live. Confirm to keep this setting for this session.",
+                larp_gpu::hdr::status(),
+            ),
+        };
+        (effect.into(), Tone::Now, status)
+    }
 }
 
 /// The panel for the menu as it stands, shown from the next present.
@@ -1017,12 +1716,19 @@ fn show(s: &mut State) {
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
-            rows.push(row(Band::Plain, Vec::new()));
-            continue;
+        let selected = top + slot == at;
+        let o = match list.get(top + slot) {
+            Some(Entry::Saved(o)) => *o,
+            Some(Entry::Visual(v)) => {
+                rows.push(v.row(&s.menu, selected));
+                continue;
+            }
+            None => {
+                rows.push(row(Band::Plain, Vec::new()));
+                continue;
+            }
         };
         let opt = &s.opts[o];
-        let selected = top + slot == at;
         if opt.def.target == Target::FirstPersonFov {
             let edit = s.menu.edit.filter(|_| selected);
             rows.push(fov::row(opt, selected, edit));
@@ -1032,11 +1738,48 @@ fn show(s: &mut State) {
             continue;
         }
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
+        let vignette = s.menu.vignette.controls(opt.def.key);
+        let label = if vignette {
+            "Vignette (Dark Edges)"
+        } else {
+            opt.def.label
+        };
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
+            (_, edit) if vignette => {
+                let state = if Vignette::strength() > 0.0 {
+                    "on"
+                } else {
+                    "off"
+                };
+                let text = match edit {
+                    Some(0) => format!("< default ({state}) >"),
+                    Some(e) => format!("< {} >", opt.text(pick(e))),
+                    None if opt.wanted.is_none() && opt.env.is_none() => {
+                        format!("default ({state})")
+                    }
+                    None => state.to_owned(),
+                };
+                spans.push(span(VALUE_AT, text, Tone::Value));
+                spans.push(span(WHEN_AT, "now", Tone::Now));
+            }
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
+            }
+            (None, edit) if opt.def.key == "depth_of_field" && picture().dof.is_some() => {
+                let text = if let Some(e) = edit {
+                    format!("< {} >", opt.text(pick(e)))
+                } else {
+                    let state = if dof_enabled() { "on" } else { "off" };
+                    if opt.wanted.is_none() {
+                        format!("default ({state})")
+                    } else {
+                        state.to_owned()
+                    }
+                };
+                spans.push(span(VALUE_AT, text, Tone::Value));
+                spans.push(span(WHEN_AT, "now", Tone::Now));
             }
             (None, Some(e)) => {
                 spans.push(span(
@@ -1063,14 +1806,31 @@ fn show(s: &mut State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let (selected, visual, description) = match list.get(at) {
+        Some(Entry::Saved(i)) if s.menu.vignette.controls(s.opts[*i].def.key) => (
+            Some(&s.opts[*i]),
+            None,
+            "Darken the corners in SDR and HDR. The screen gradient and aim vignette have separate controls.",
+        ),
+        Some(Entry::Saved(i)) => (Some(&s.opts[*i]), None, s.opts[*i].def.about),
+        Some(Entry::Visual(v)) => (None, Some(*v), v.details().1),
+        None => (None, None, ""),
+    };
+    let mut about = wrap(description, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
+            _ if s.menu.vignette.controls(o.def.key) => {
+                let help = if o.env.is_some() {
+                    "Preview live. LARP_VIGNETTE sets the launch value. Changes last for this session."
+                } else {
+                    "Preview live. Confirm to save to settings.ini."
+                };
+                (help.into(), Tone::Now, String::new())
+            }
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
@@ -1080,6 +1840,14 @@ fn show(s: &mut State) {
                     String::new()
                 },
             ),
+            _ if o.def.key == "depth_of_field" && picture().dof.is_some() => {
+                let status = if o.written() == Some(0.0) && dof_enabled() {
+                    "Started with blur stripped. Restart with depth of field on to restore it."
+                } else {
+                    "Off skips the depth of field blur passes."
+                };
+                ("Applies now and saves to settings.ini. Launch overrides still take priority.".into(), Tone::Now, status.into())
+            }
             _ => {
                 let when = o.when(s.live);
                 let tone = if matches!(when, When::Now | When::Reset) {
@@ -1095,7 +1863,7 @@ fn show(s: &mut State) {
                 (file::when(when), tone, running)
             }
         },
-        None => (String::new(), Tone::Dim, String::new()),
+        None => visual.map_or_else(|| (String::new(), Tone::Dim, String::new()), Visual::inspector),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -1116,7 +1884,15 @@ fn show(s: &mut State) {
         );
     }
     rows.push(rule());
-    let hints = if s.menu.edit.is_some() && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov) {
+    let live_preview = matches!(
+        visual,
+        Some(Visual::Exposure | Visual::Peak | Visual::Mapper | Visual::Brightness)
+    ) || selected.is_some_and(|o| s.menu.vignette.controls(o.def.key));
+    let hints = if s.menu.edit.is_some() && live_preview {
+        "Left/Right preview   A/Enter keep   B/Esc cancel"
+    } else if s.menu.edit.is_some()
+        && selected.is_some_and(|o| o.def.target == Target::FirstPersonFov)
+    {
         "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel"
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
@@ -1153,10 +1929,29 @@ mod tests {
     }
 
     #[test]
+    fn absent_renderer_controls_leave_saved_effects_and_title_rows_alone() {
+        let s = menu_with_options();
+        assert!(matches!(s.menu.vignette, Vignette::LaunchOnly));
+        for page in [PICTURE_PAGE, HDR_FX_PAGE] {
+            assert!(
+                on_page(&s, page)
+                    .iter()
+                    .all(|row| matches!(row, Entry::Saved(_)))
+            );
+        }
+    }
+
+    #[test]
     fn picture_and_hdr_fx_partition_the_visible_picture_settings() {
         let s = menu_with_options();
         let keys = |page| {
-            on_page(&s, page).into_iter().map(|i| s.opts[i].def.key).collect::<Vec<_>>()
+            on_page(&s, page)
+                .into_iter()
+                .filter_map(|item| match item {
+                    Entry::Saved(i) => Some(s.opts[i].def.key),
+                    Entry::Visual(_) => None,
+                })
+                .collect::<Vec<_>>()
         };
         let visible = |page| {
             larp_game::settings::SETTINGS.iter()
@@ -1192,6 +1987,245 @@ mod tests {
             assert!(fx.contains(&key), "{key}");
         }
         assert_eq!(picture_page("future_picture_option"), PICTURE_PAGE);
+    }
+
+    fn visual_controls_fit_beside_their_saved_settings() {
+        let s = menu_with_options();
+        for (page, key, visuals) in [
+            (
+                PICTURE_PAGE,
+                "ray_reconstruction",
+                &[Visual::RrMode, Visual::RrPreset][..],
+            ),
+            (
+                HDR_FX_PAGE,
+                "hdr_paper_white",
+                &[
+                    Visual::Peak,
+                    Visual::Mapper,
+                    Visual::Brightness,
+                    Visual::Exposure,
+                ][..],
+            ),
+        ] {
+            let entries = on_page(&s, page);
+            let anchor = s.opts.iter().position(|o| o.def.key == key).unwrap();
+            let at = entries
+                .iter()
+                .position(|e| *e == Entry::Saved(anchor))
+                .unwrap();
+            for (offset, &v) in visuals.iter().enumerate() {
+                assert!(at + 1 + offset < VISIBLE);
+                assert_eq!(entries[at + 1 + offset], Entry::Visual(v));
+                let (label, about, choices) = v.details();
+                assert!(label.len() < usize::from(VALUE_AT - LABEL_AT));
+                assert!(wrap(about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+                assert!(
+                    choices
+                        .iter()
+                        .all(|c| c.text.len() + 4 < usize::from(WHEN_AT - VALUE_AT))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visual_controls_preview_cancel_and_commit_without_touching_sr_or_title_options() {
+        // GPU switches and their launch defaults are process-global.
+        const CHILD: &str = "LARP_TEST_VISUAL_MENU";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env_remove("LARP_DLSS_RR_SCALE")
+                .env_remove("LARP_DLSS_RR_PRESET")
+                .env_remove("LARP_DEPTH_OF_FIELD")
+                .env_remove("LARP_VIGNETTE")
+                .env_remove("LARP_NO_VIGNETTE")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        // Run against isolated renderer callbacks, including custom launch values.
+        macro_rules! control {
+            ($default:expr) => {{
+                use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+                const DEFAULT: f32 = $default;
+                static VALUE: AtomicU32 = AtomicU32::new(DEFAULT.to_bits());
+                Some(LiveControl {
+                    read: || f32::from_bits(VALUE.load(Relaxed)),
+                    write: |v| VALUE.store(v.map_or(DEFAULT, |n| n as f32).to_bits(), Relaxed),
+                })
+            }};
+        }
+        assert!(
+            LIVE_PICTURE
+                .set(LivePicture {
+                    rr_scale: Some(|scale| assert_eq!(scale, Some(1.0 / 3.0))),
+                    rr_preset: Some(|p| assert!(matches!(p, Some(0 | 4..=6) | None))),
+                    exposure: control!(0.13),
+                    brightness: control!(1.17),
+                    peak: control!(975.0),
+                    mapper: control!(2.0),
+                    vignette: control!(0.625),
+                    dof: control!(1.0),
+                })
+                .is_ok()
+        );
+        visual_controls_fit_beside_their_saved_settings();
+        let mut s = menu_with_options();
+        let select = |s: &mut State, page, entry| {
+            s.menu.page = page;
+            s.menu.cursor[page] = on_page(s, page)
+                .iter()
+                .position(|&row| row == entry)
+                .unwrap();
+            act_on(s, CONFIRM);
+            assert!(s.menu.edit.is_some());
+            show(s);
+        };
+        select(&mut s, HDR_FX_PAGE, Entry::Visual(Visual::Exposure));
+        assert_eq!(Visual::Exposure.live_value().unwrap() as f32, 0.13);
+        act_on(&mut s, RIGHT);
+        assert_eq!(Visual::Exposure.live_value().unwrap() as f32, 0.25);
+        act_on(&mut s, BACK);
+        assert_eq!(Visual::Exposure.live_value().unwrap() as f32, 0.13);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(Visual::Exposure.live_value().unwrap() as f32, 0.0);
+
+        select(&mut s, HDR_FX_PAGE, Entry::Visual(Visual::Brightness));
+        assert_eq!(Visual::Brightness.live_value().unwrap() as f32, 1.17);
+        act_on(&mut s, RIGHT);
+        assert_eq!(Visual::Brightness.live_value().unwrap() as f32, 1.25);
+        act_on(&mut s, BACK);
+        assert_eq!(Visual::Brightness.live_value().unwrap() as f32, 1.17);
+        act_on(&mut s, CONFIRM);
+        act_on(&mut s, LEFT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(Visual::Brightness.live_value().unwrap() as f32, 1.125);
+        assert_eq!(Visual::Exposure.live_value().unwrap() as f32, 0.0);
+
+        Visual::Peak.preview(Some(975.0));
+        select(&mut s, HDR_FX_PAGE, Entry::Visual(Visual::Peak));
+        act_on(&mut s, LEFT);
+        assert_eq!(Visual::Peak.live_value().unwrap() as f32, 900.0);
+        act_on(&mut s, BACK);
+        assert_eq!(Visual::Peak.live_value().unwrap() as f32, 975.0);
+        Visual::Peak.preview(Some(1000.0));
+        select(&mut s, HDR_FX_PAGE, Entry::Visual(Visual::Peak));
+        act_on(&mut s, RIGHT);
+        assert_eq!(Visual::Peak.live_value().unwrap() as f32, 1200.0);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(Visual::Peak.live_value().unwrap() as f32, 1200.0);
+        select(&mut s, HDR_FX_PAGE, Entry::Visual(Visual::Mapper));
+        act_on(&mut s, RIGHT);
+        assert_eq!(Visual::Mapper.live_value().unwrap() as f32, 3.0);
+        close_with(&mut s, TOGGLE);
+        assert_eq!(Visual::Mapper.live_value().unwrap() as f32, 2.0);
+        s.menu.open = true;
+
+        let sr = s
+            .opts
+            .iter()
+            .find(|o| o.def.target == Target::UpscalerScale)
+            .unwrap()
+            .wanted;
+        select(&mut s, PICTURE_PAGE, Entry::Visual(Visual::RrMode));
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.rr_mode, None);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(Visual::RrMode.text(&s.menu, None), "ultra performance");
+        for label in ["auto", "D", "E", "F", "Launch default"] {
+            select(&mut s, PICTURE_PAGE, Entry::Visual(Visual::RrPreset));
+            act_on(&mut s, RIGHT);
+            act_on(&mut s, CONFIRM);
+            assert_eq!(Visual::RrPreset.text(&s.menu, None), label);
+        }
+        assert_eq!(
+            s.opts
+                .iter()
+                .find(|o| o.def.target == Target::UpscalerScale)
+                .unwrap()
+                .wanted,
+            sr
+        );
+        assert!(s.file.text().trim().is_empty());
+
+        let dof = s
+            .opts
+            .iter()
+            .position(|o| o.def.key == "depth_of_field")
+            .unwrap();
+        s.path = std::env::temp_dir().join(format!("larp-visual-menu-{}.ini", std::process::id()));
+        std::fs::write(&s.path, "[picture]\ndepth_of_field = default\n").unwrap();
+        for enabled in [false, true] {
+            select(&mut s, HDR_FX_PAGE, Entry::Saved(dof));
+            act_on(&mut s, RIGHT);
+            act_on(&mut s, CONFIRM);
+            assert_eq!(dof_enabled(), enabled);
+            assert_eq!(s.opts[dof].queued, None);
+            let text = std::fs::read_to_string(&s.path).unwrap();
+            assert!(text.contains(if enabled {
+                "depth_of_field = on"
+            } else {
+                "depth_of_field = off"
+            }));
+        }
+        let vignette = s.opts.iter().position(|o| o.def.key == "vignette").unwrap();
+        let row = Entry::Saved(vignette);
+        select(&mut s, HDR_FX_PAGE, row);
+        act_on(&mut s, RIGHT);
+        assert_eq!(Vignette::strength(), 0.0);
+        close_with(&mut s, TOGGLE);
+        assert_eq!(Vignette::strength(), 0.625);
+        s.menu.open = true;
+        select(&mut s, HDR_FX_PAGE, row);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(Vignette::strength(), 0.0);
+        assert_eq!(s.opts[vignette].written(), Some(0.0));
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains("vignette = off")
+        );
+
+        // The next run keeps both mask sites, even with a saved off choice.
+        s.menu = Menu {
+            open: true,
+            ..Menu::default()
+        };
+        Vignette::apply(Some(1.0));
+        poll_with_pad_ids(&mut s, 0, false, &[], [0; BACK_PADS]);
+        assert_eq!(Vignette::strength(), 0.0);
+        select(&mut s, HDR_FX_PAGE, row);
+        act_on(&mut s, RIGHT);
+        assert_eq!(Vignette::strength(), 1.0);
+        act_on(&mut s, BACK);
+        assert_eq!(Vignette::strength(), 0.0);
+        select(&mut s, HDR_FX_PAGE, row);
+        act_on(&mut s, RIGHT);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(Vignette::strength(), 1.0);
+        assert!(
+            std::fs::read_to_string(&s.path)
+                .unwrap()
+                .contains("vignette = on")
+        );
+        std::fs::remove_file(s.path).unwrap();
     }
 
     #[test]
@@ -1257,7 +2291,7 @@ mod tests {
         assert!(s.menu.slider.is_some());
         let row = on_page(&s, HDR_FX_PAGE)
             .iter()
-            .position(|&i| s.opts[i].def.target == Target::FirstPersonFov)
+            .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.target == Target::FirstPersonFov))
             .unwrap();
         // Wrapping to the last row scrolls the slider out of mouse reach.
         act_on(&mut s, UP);
@@ -1280,6 +2314,58 @@ mod tests {
         assert_eq!(s.menu.cursor[HDR_FX_PAGE], row);
         assert!(s.menu.slider.is_some());
         overlay::hide();
+    }
+
+    #[test]
+    fn pad_controls_are_live_without_keyboard_bindings_and_cancel_is_inert() {
+        // The hardware settings are shared with the device threads.
+        const CHILD: &str = "LARP_TEST_PAD_CONTROLS";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("LARP_MNK", "0")
+                .env("LARP_DS_TRIGGER_STRENGTH", "strong")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && log.contains("1 passed"),
+                "{log}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let mut s = open_menu();
+        s.menu.page = CONTROLS_PAGE;
+        for setting in PadControl::ALL {
+            let at = control_rows()
+                .iter()
+                .position(|row| matches!(row, ControlRow::Pad(p) if *p == setting))
+                .unwrap();
+            s.menu.cursor[CONTROLS_PAGE] = at;
+            assert_eq!(setting.current(), 0);
+            for action in [CONFIRM, RIGHT, BACK] {
+                act_on(&mut s, action);
+            }
+            assert_eq!(setting.current(), 0);
+            for i in 1..=setting.choices().len() {
+                for action in [CONFIRM, RIGHT, CONFIRM] {
+                    act_on(&mut s, action);
+                }
+                let selected = i % setting.choices().len();
+                assert_eq!(setting.current(), selected);
+                assert_eq!(
+                    control_row_view(ControlRow::Pad(setting)).1,
+                    setting.choices()[selected]
+                );
+            }
+        }
+        assert!(s.file.text().trim().is_empty());
     }
 
     #[test]
@@ -1630,7 +2716,7 @@ mod tests {
                 s.menu.page = UNTESTED_PAGE;
                 let rows = on_page(s, UNTESTED_PAGE);
                 let row = rows.iter()
-                    .position(|&i| s.opts[i].def.key == "reflection_quality")
+                    .position(|&item| matches!(item, Entry::Saved(i) if s.opts[i].def.key == "reflection_quality"))
                     .unwrap();
                 s.menu.cursor[UNTESTED_PAGE] = row;
                 act_on(s, CONFIRM);
@@ -1638,7 +2724,10 @@ mod tests {
                     act_on(s, action);
                 }
                 act_on(s, CONFIRM);
-                let opt = &s.opts[rows[row]];
+                let Entry::Saved(i) = rows[row] else {
+                    unreachable!()
+                };
+                let opt = &s.opts[i];
                 assert_eq!(when_text(opt.when(s.live)).0, "next start");
                 assert_ne!(opt.wanted, opt.running);
                 assert_eq!(opt.queued, None);
@@ -1713,7 +2802,7 @@ mod tests {
         let i = s.opts.iter().position(|o| o.def.target == Target::UpscalerScale).unwrap();
         s.opts[i].env = None;
         let def = s.opts[i].def;
-        assert!(on_page(&s, PICTURE_PAGE).contains(&i));
+        assert!(on_page(&s, PICTURE_PAGE).contains(&Entry::Saved(i)));
         assert!(wrap(def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
         assert!(def.label.len() < usize::from(VALUE_AT - LABEL_AT));
         for (profile, label) in [
@@ -1752,7 +2841,7 @@ mod tests {
         s.file = file::File::parse(contents);
         s.opts = crate::settings::options(&s.path, &s.file);
         let i = s.opts.iter().position(|o| o.def.target == Target::RainFix).unwrap();
-        assert!(on_page(&s, HDR_FX_PAGE).contains(&i));
+        assert!(on_page(&s, HDR_FX_PAGE).contains(&Entry::Saved(i)));
         assert_eq!(s.opts[i].when(false), When::Now);
         assert_eq!(s.opts[i].written(), None);
         for (pick, expected) in [(Some(1), Some(true)), (Some(0), Some(false)), (None, None)] {
@@ -1782,7 +2871,7 @@ mod tests {
         let scale = find(Target::NeuralRenderingScale);
         for index in [on, scale] {
             let opt = &s.opts[index];
-            assert!(on_page(&s, PICTURE_PAGE).contains(&index));
+            assert!(on_page(&s, PICTURE_PAGE).contains(&Entry::Saved(index)));
             assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
             assert!(opt.def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT));
             assert_eq!(opt.when(false), When::Now);

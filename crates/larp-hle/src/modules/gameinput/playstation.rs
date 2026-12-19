@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 //! PlayStation pads read straight from HID: the PS4's DualShock 4 (both
 //! revisions and Sony's wireless adapter) and the PS5's DualSense and
 //! DualSense Edge. They are not XInput devices, so without a remapper (Steam
@@ -9,7 +10,7 @@
 //! two polls for a host translation. Sticks and a lone HID pad stay live.
 //!
 //! Unset, `LARP_DS_TRIGGERS` defaults to on when a PlayStation controller is
-//! detected (forwarding the title's PS5 adaptive-trigger effects, light bar, R2
+//! detected (forwarding the title's PS5 adaptive-trigger effects, R2
 //! vehicle notch and PS5 rumble curve); set `0` to turn them off.
 //!
 //! The DualShock 4 reading and the rumble reports (both pads, with the CRC
@@ -21,7 +22,7 @@
 
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
-    RIGHT_STICK, UP, VIEW, X, Y,
+    RIGHT_STICK, UP, VIEW, X, Y, xbox_led,
 };
 
 const SONY: u16 = 0x054C;
@@ -197,7 +198,7 @@ pub(super) fn hooks_enabled() -> bool {
     }
 }
 
-/// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, title light bar, R2 notch and PS5 rumble curve.
+/// `LARP_DS_TRIGGERS=0`: disable adaptive triggers, R2 notch and PS5 rumble curve.
 /// `LARP_DS_TRIGGERS=1`: forward the title's DualSense effects & trigger rumble (default when a PlayStation controller is connected, including pads connected after launch).
 /// `LARP_DS_TRIGGERS=2`: fixed strong feedback test on both triggers.
 /// `LARP_DS_TRIGGERS=3`: the title's PlayStation preset demo (left = brake curve, right = rifle break).
@@ -237,22 +238,10 @@ pub(super) fn clear_triggers() {
 
 fn clear_effects() {
     clear_triggers();
-    *TITLE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    xbox_led::title(None);
 }
 
-/// Optional DualSense lightbar override via `LARP_DS_LIGHTBAR`
-/// (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`).
-pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
-    static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
-        let raw = std::env::var("LARP_DS_LIGHTBAR").ok()?;
-        parse_lightbar_color(&raw)
-    });
-    *LIGHTBAR
-}
-
-fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
+pub(super) fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
     if s.eq_ignore_ascii_case("off") {
         return Some([0, 0, 0]);
@@ -266,14 +255,17 @@ fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     if s.eq_ignore_ascii_case("amber") || s.eq_ignore_ascii_case("orange") {
         return Some(title_presets::LIGHTBAR_AMBER);
     }
-    if s.eq_ignore_ascii_case("magenta") || s.eq_ignore_ascii_case("pink") {
+    if s.eq_ignore_ascii_case("magenta")
+        || s.eq_ignore_ascii_case("pink")
+        || s.eq_ignore_ascii_case("tequila")
+    {
         return Some(title_presets::LIGHTBAR_MAGENTA);
     }
     if s.eq_ignore_ascii_case("white") {
         return Some(title_presets::LIGHTBAR_WHITE);
     }
     let hex = s.strip_prefix('#').unwrap_or(s);
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -389,7 +381,6 @@ pub(super) fn trigger_intensity() -> super::ps5_trigger::Intensity {
 }
 
 /// Updates the DualSense trigger effect intensity live from the F10 menu.
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
 pub(super) fn set_live_trigger_intensity(spec: &str) {
     let intensity = super::ps5_trigger::Intensity::parse(Some(spec));
     LIVE_TRIGGER_INTENSITY.store(intensity as u8, std::sync::atomic::Ordering::Release);
@@ -520,72 +511,21 @@ const APPLY_SLOT_RVA: usize = 0x65f1cf0;
 #[cfg(windows)]
 const IMAGE_MAX: usize = 0xb06c200;
 
-/// The light bar colour the title's own effects asked for last (target 4 of
-/// its effect objects: type 1 sets the colour from the bytes at +0x10, type 2
-/// puts the default back), as the PS5 build shows it (police lights and the
-/// like). From lobomfz/VIctory-xmem#273 (`pad_effects.rs`). `None`: the pad's
-/// own colour, or `LARP_DS_LIGHTBAR`'s.
-static TITLE_LIGHTBAR: std::sync::Mutex<Option<[u8; 3]>> = std::sync::Mutex::new(None);
-
-/// Optional live override set from the F10 settings menu:
-/// - `None`: no menu override yet (follow `LARP_DS_LIGHTBAR` env, else title)
-/// - `Some(None)`: menu explicitly picked `dynamic` (follow title)
-/// - `Some(Some(rgb))`: menu picked a fixed color (or `off`)
-static LIVE_LIGHTBAR: std::sync::Mutex<Option<Option<[u8; 3]>>> = std::sync::Mutex::new(None);
-
-/// Updates the DualSense light bar live from the F10 settings menu (`None` or
-/// `"dynamic"` returns control to the title's live PS5 light bar effects).
-#[allow(dead_code)] // live F10 setting in LarpCity; VODKA sets it at start
+/// A live F10 selection takes priority over environment defaults.
 pub(super) fn set_live_lightbar(spec: Option<&str>) {
-    let parsed = spec.and_then(|s| {
-        let s = s.trim();
-        if s.is_empty() || s.eq_ignore_ascii_case("dynamic") {
-            None
-        } else {
-            parse_lightbar_color(s)
-        }
-    });
-    if parsed.is_none() {
-        let mut title = TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if title.is_none() {
-            *title = Some(LIGHTBAR_DEFAULT);
-        }
-    }
-    *LIVE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(parsed);
+    xbox_led::set_live(true, spec);
 }
 
-/// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
-/// else the title's live PS5 light bar colour.
 pub(super) fn lightbar() -> Option<[u8; 3]> {
-    let live = *LIVE_LIGHTBAR
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match live {
-        Some(Some(rgb)) => Some(rgb),
-        Some(None) => *TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        None => configured_lightbar().or_else(|| {
-            *TITLE_LIGHTBAR
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }),
-    }
+    Some(xbox_led::color(true))
 }
 
-/// The colour the PS5 build puts back with a type 2 effect on the light bar.
-const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
+pub(super) const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
 
 /// Points the title's pad apply at [`apply_hook`], which forwards the effects
-/// it builds and then runs the original, and installs the PS5 R2 vehicle notch
-/// and rumble curve. Placed unless `LARP_DS_TRIGGERS=0` (or `LARP_DUALSENSE=0`
-/// in auto mode), and only when the slot still holds the expected function.
-/// Hooks activate automatically when a PlayStation pad is present at startup or
-/// connects later, leaving Xbox controllers untouched while none is connected.
+/// it builds after calling the original. Light-only capture is independent of
+/// PlayStation detection. The notch and rumble patches stay in standby until
+/// enabled, including when a Sony controller connects after startup.
 #[cfg(windows)]
 pub(super) fn install_hook() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -596,8 +536,7 @@ pub(super) fn install_hook() {
         return;
     }
     CONNECTED_NOW.store(present(), Ordering::Release);
-    if !hooks_enabled() {
-        tracing::debug!("adaptive triggers: disabled (LARP_DS_TRIGGERS=0 or LARP_DUALSENSE=0)");
+    if !hooks_enabled() && !xbox_led::enabled() {
         return;
     }
     let active = enabled();
@@ -632,15 +571,11 @@ pub(super) fn install_hook() {
     // SAFETY: writable now, and the original is called before it is replaced.
     unsafe { std::ptr::write_volatile(slot, apply_hook as *const () as usize) };
     // SAFETY: restore the page's protection.
-    unsafe {
-        VirtualProtect(
-            slot.cast(),
-            std::mem::size_of::<usize>(),
-            old,
-            &mut old,
-        )
-    };
+    unsafe { VirtualProtect(slot.cast(), std::mem::size_of::<usize>(), old, &mut old) };
     ORIGINAL.store(original, Ordering::Release);
+    if !hooks_enabled() {
+        return;
+    }
     if active {
         tracing::info!("adaptive triggers: forwarding the title's DualSense effects");
     } else {
@@ -666,7 +601,10 @@ unsafe extern "system" fn apply_hook(
     list: *const std::ffi::c_void,
 ) -> u8 {
     use std::sync::atomic::Ordering;
-    larp_loader::vehicle_notch::set_pad(pad as usize);
+    let triggers_active = enabled();
+    if triggers_active {
+        larp_loader::vehicle_notch::set_pad(pad as usize);
+    }
     let original = ORIGINAL.load(Ordering::Acquire);
     if original == 0 {
         return 0;
@@ -676,12 +614,12 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if enabled()
+    if (triggers_active || xbox_led::enabled())
         && !RELEASING.load(Ordering::Acquire)
         && let Some(base) = crate::runtime::main_image()
     {
         // SAFETY: the list is the title's, and `capture` checks every pointer.
-        unsafe { capture(base, list) };
+        unsafe { capture(base, list, triggers_active) };
     }
     result
 }
@@ -690,17 +628,23 @@ unsafe extern "system" fn apply_hook(
 #[cfg(windows)]
 fn note_target(ty: i32, target: u32) {
     static SEEN: std::sync::Mutex<Vec<(i32, u32)>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if seen.len() < 64 && !seen.contains(&(ty, target)) {
         seen.push((ty, target));
-        tracing::info!(kind = ty, target, "adaptive triggers: first effect of this kind for this target (0/1 motors, 2 L2, 3 R2, 4 light bar)");
+        tracing::info!(
+            kind = ty,
+            target,
+            "adaptive triggers: first effect of this kind for this target (0/1 motors, 2 L2, 3 R2, 4 light bar)"
+        );
     }
 }
 
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
 #[cfg(windows)]
-unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
+unsafe fn capture(base: usize, list: *const std::ffi::c_void, triggers_active: bool) {
     // The title sends an effect when it changes, not every frame: a trigger
     // keeps its effect until the title sends another or releases it.
     if list.is_null() {
@@ -716,8 +660,8 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let feedback = super::Feedback::current();
-    let mut found = lock_triggers(&HOOKED);
+    let mut triggers =
+        triggers_active.then(|| (super::Feedback::current(), lock_triggers(&HOOKED)));
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -731,6 +675,13 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         if !in_image(vtable, 16) {
             continue;
         }
+        // SAFETY: every effect has a target at +8. Skip non-light
+        // objects before invoking even their getter on the Xbox path.
+        let target =
+            unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+        if !triggers_active && target != 4 {
+            continue;
+        }
         // SAFETY: the type getter is the object's second vtable method.
         let getter = unsafe { std::ptr::read_unaligned((vtable as *const usize).add(1)) };
         if !in_image(getter, 1) {
@@ -740,30 +691,32 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             unsafe { std::mem::transmute(getter) };
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
-        // SAFETY: the object has its target at +8 and its values from +0x10.
-        let target = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
-        let values = unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
-        note_target(ty, target);
-        // Targets: 0 and 1 the rumble motors (they reach the pad as rumble
-        // already), 2 L2, 3 R2, 4 the light bar (lobomfz/VIctory-xmem#273).
         if target == 4 {
-            let colour = match ty {
-                1 => Some([values[0], values[1], values[2]]),
-                2 => Some(LIGHTBAR_DEFAULT),
-                _ => None,
-            };
-            if let Some(colour) = colour {
-                *TITLE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(colour);
+            match ty {
+                1 => {
+                    // SAFETY: a type 1 light effect contains RGB at +0x10.
+                    let rgb = unsafe {
+                        std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 3]>())
+                    };
+                    xbox_led::title(Some(rgb));
+                }
+                2 => xbox_led::title(None),
+                _ => {}
             }
             continue;
         }
+        let Some((_, found)) = &mut triggers else {
+            continue;
+        };
+        note_target(ty, target);
         let slot = match target {
             2 => &mut found.left,
             3 => &mut found.right,
             _ => continue,
         };
+        // SAFETY: only a trigger effect needs the full 16-byte payload.
+        let values =
+            unsafe { std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>()) };
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
         };
@@ -771,7 +724,9 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         let bytes = super::ps5_trigger::encode(effect);
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
     }
-    // Always process lightbar events above, even with feedback muted.
+    let Some((feedback, found)) = triggers else {
+        return;
+    };
     let mut hooked = HOOKED
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1024,7 +979,9 @@ pub(super) fn rumble_report_with_lightbar(
                 && r.len() > common + 46
             {
                 // DS_OUTPUT_VALID_FLAG1_LIGHTBAR_CONTROL_ENABLE (0x04)
-                r[common + 1] |= 0x04;
+                // Keep player one steady during fast title flashes.
+                r[common + 1] |= 0x04 | 0x10;
+                r[common + 43] = if [red, green, blue] == [0; 3] { 0 } else { 0x04 };
                 r[common + 38] |= 0x02; // lightbar setup enable
                 r[common + 41] = 0x02; // enable LEDs immediately
                 r[common + 44] = red;
@@ -1062,7 +1019,7 @@ pub(super) fn release_report(
     length: usize,
     reset_lightbar: bool,
 ) -> Vec<u8> {
-    rumble_report_with_lightbar(
+    let mut report = rumble_report_with_lightbar(
         pad,
         bluetooth,
         length,
@@ -1073,7 +1030,15 @@ pub(super) fn release_report(
             right: effect_off(),
         },
         reset_lightbar.then_some(LIGHTBAR_DEFAULT),
-    )
+    );
+    if reset_lightbar && pad == Sony::DualSense {
+        report[if bluetooth { 46 } else { 44 }] = 0;
+        if bluetooth {
+            let crc = crc32(&[&[0xA2], &report[..74]]);
+            report[74..78].copy_from_slice(&crc.to_le_bytes());
+        }
+    }
+    report
 }
 
 #[cfg(windows)]
@@ -1380,7 +1345,8 @@ mod host {
         if !any_open {
             sync_active_hooks();
             if !enabled() {
-                clear_effects();
+                // Xbox and SDL pads still need the current title colour.
+                super::clear_triggers();
             }
         }
     }
@@ -2457,6 +2423,8 @@ mod tests {
             Some(title_presets::LIGHTBAR_MAGENTA),
         );
         assert_eq!(usb[2] & 0x04, 0x04);
+        assert_eq!(usb[2] & 0x10, 0x10);
+        assert_eq!(usb[44], 0x04);
         assert_eq!(&usb[45..48], &[0xF3, 0x30, 0xD9]);
 
         let bt = rumble_report_with_lightbar(
@@ -2469,6 +2437,7 @@ mod tests {
             Some(title_presets::LIGHTBAR_RED),
         );
         assert_eq!(bt[4] & 0x04, 0x04);
+        assert_eq!(bt[46], 0x04);
         assert_eq!(&bt[47..50], &[0xFF, 0x00, 0x00]);
     }
 
@@ -2589,6 +2558,7 @@ mod tests {
         assert_eq!((bt[5], bt[6]), (0, 0));
         assert_eq!(&bt[13..24], &effect_off());
         assert_eq!(&bt[24..35], &effect_off());
+        assert_eq!(bt[46], 0);
         assert_eq!(&bt[47..50], &LIGHTBAR_DEFAULT);
         let crc = crc32(&[&[0xA2], &bt[..74]]);
         assert_eq!(&bt[74..78], &crc.to_le_bytes());
@@ -2644,6 +2614,41 @@ mod tests {
         assert_eq!(released.right, effect_off());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn light_only_capture_skips_trigger_getters_and_preserves_trigger_state() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn getter(object: *const c_void) -> i32 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the synthetic effect stores the type at offset 12.
+            unsafe { object.cast::<u32>().add(3).read() as i32 }
+        }
+        static TABLE: [unsafe extern "system" fn(*const c_void) -> i32; 2] = [getter; 2];
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = (TABLE.as_ptr() as usize).min(getter as *const () as usize);
+        let trigger = [TABLE.as_ptr() as usize, 2 | (1 << 32), 0, 0];
+        let before = lock_triggers(&HOOKED);
+        set_live_lightbar(Some("dynamic"));
+        for ty in [1, 2] {
+            let light = [TABLE.as_ptr() as usize, 4 | (ty << 32), 0x090807, 0];
+            let objects = [trigger.as_ptr(), light.as_ptr()];
+            let list = [objects.as_ptr() as usize, objects.len()];
+            // SAFETY: local objects and static table match the title list layout.
+            unsafe { capture(base, list.as_ptr().cast(), false) };
+            assert_eq!(
+                lightbar(),
+                Some(if ty == 1 { [7, 8, 9] } else { LIGHTBAR_DEFAULT })
+            );
+            assert_eq!(lock_triggers(&HOOKED), before);
+        }
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        xbox_led::reset_live();
+    }
+
     #[test]
     fn lightbar_color_parser_supports_off_and_named_presets() {
         assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));
@@ -2664,12 +2669,7 @@ mod tests {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
-                *LIVE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-                *TITLE_LIGHTBAR
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                xbox_led::reset_live();
             }
         }
         let _reset = Reset;
@@ -2682,10 +2682,7 @@ mod tests {
         assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
         set_live_lightbar(Some("dynamic"));
         assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
-        *TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(title_presets::LIGHTBAR_RED);
+        xbox_led::title(Some(title_presets::LIGHTBAR_RED));
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
     }
 
@@ -2789,17 +2786,14 @@ mod tests {
         *HOOKED
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
-        *TITLE_LIGHTBAR
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(title_presets::LIGHTBAR_RED);
+        xbox_led::title(Some(title_presets::LIGHTBAR_RED));
         assert_eq!(triggers(), active);
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
 
         host::on_pad_disconnected(9001);
         assert!(!CONNECTED_NOW.load(Ordering::Acquire));
         assert_eq!(triggers(), Triggers::default());
-        assert_eq!(lightbar(), None);
+        assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
         // Any active trigger transitions cleanly to DualSense mode 0x05 (off).
         let transition = resolve_trigger_transition(active, triggers());
         assert_eq!(transition.right, effect_off());
