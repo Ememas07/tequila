@@ -168,9 +168,11 @@ float shadow_alpha(float green)
 {
     uint bits = asuint(green);
     uint mag = bits & 0x7fffffffu;
-    uint shift = 126u - clamp(mag >> 23u, 95u, 113u);
+    uint exponent = clamp(mag >> 23u, 95u, 113u);
+    uint shift = 126u - exponent;
     uint value = mag < 0x38800000u ? (mag & 0x7fffffu) | 0x800000u : mag - 0x38000000u;
-    uint bias = (1u << (shift - 1u)) - 1u + ((value >> shift) & 1u);
+    // The low shift - 1 bits are set (33 - shift = exponent - 93).
+    uint bias = (0xffffffffu >> (exponent - 93u)) + ((value >> shift) & 1u);
     uint rounded = min((value + bias) >> shift, 0x7c00u);
     uint result = mag > 0x7f800000u ? 0x7e00u | ((mag >> 13u) & 0x3ffu) : rounded;
     return f16tof32(result | ((bits >> 16u) & 0x8000u));
@@ -230,7 +232,7 @@ void comp_main()
     uint _240;
     uint _241;
     uint _242;
-    if (firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+    if (WaveIsFirstLane())
     {
         uint _160 = table_lists.Load(rt_table_offset(_108 + 448u));
         bool _162 = (_160 >> 31u) != 0u;
