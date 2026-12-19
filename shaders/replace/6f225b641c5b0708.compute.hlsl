@@ -62,14 +62,6 @@ void tiled_views(uint aBase, uint bBase)
     sB_60 = min(b60.y, NULL_SLOT);
     sB_80 = min(b60.z, NULL_SLOT);
     sB_a0 = min(b60.w, NULL_SLOT);
-    uint2 be0 = min(table_lists.Load2(bBase + (0xe0u >> 3)), NULL_SLOT);
-    sB_c0 = be0.x;
-    sB_e0 = be0.y;
-    sB_140 = min(table_lists.Load(bBase + (0x160u >> 3)), NULL_SLOT);
-    sB_1a0 = min(table_lists.Load(bBase + (0x1c0u >> 3)), NULL_SLOT);
-    uint2 b200 = min(table_lists.Load2(bBase + (0x200u >> 3)), NULL_SLOT);
-    sB_1e0 = b200.x;
-    sB_200 = b200.y;
 }
 
 [numthreads(64, 1, 1)]
@@ -90,9 +82,12 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     uint2 outputs = min(table_lists.Load2(bBase + (0x260u >> 3)), NULL_SLOT);
     sB_240 = outputs.x;
     sB_260 = outputs.y;
-    sB_1c0 = min(table_lists.Load(bBase + (0x1e0u >> 3)), NULL_SLOT);
-    sB_160 = min(table_lists.Load(bBase + (0x180u >> 3)), NULL_SLOT);
-    sB_100 = min(table_lists.Load(bBase + (0x120u >> 3)), NULL_SLOT);
+    uint3 depthSlots = min(table_lists.Load3(bBase + (0xe0u >> 3)), NULL_SLOT);
+    sB_100 = depthSlots.z;
+    uint2 shadowSlots = min(table_lists.Load2(bBase + (0x160u >> 3)), NULL_SLOT);
+    sB_160 = shadowSlots.y;
+    uint4 targets = min(table_lists.Load4(bBase + (0x1c0u >> 3)), NULL_SLOT);
+    sB_1c0 = targets.y;
     uint4 frameSlots = table_lists.Load4(bBase + (0x2a0u >> 3));
     cB_2c0 = cbv(frameSlots.z);
     Cbv frame = cB_2c0;
@@ -118,13 +113,14 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     Texture2D<float4> t100 = ResourceDescriptorHeap[sB_100];
     float4 g160 = t160.GatherRed(samp_a, uv);
     float4 g100 = t100.GatherRed(samp_a, uv);
-    P float m18 = fmax_c(fmax_c(fmax_c(g160.x, g160.y), g160.z), g160.w);
-    P float m19 = fmax_c(fmax_c(fmax_c(g100.x, g100.y), g100.z), g100.w);
-    bool front = m18 > m19;                                       // 0x1b8: B+0x160 lies in front of B+0x100
-    float4 g = front ? g160 : g100;                               // 0x1d8-0x1f0
-
-    // 0x90-0x13c. Dword 6 selects the side of the depth comparison to write.
-    bool selected = live && (front == (tables.z == 0u));
+    // Maxima only feed > and != 0, so the signed-zero tie is immaterial.
+    P float m18 = max(max(max(g160.x, g160.y), g160.z), g160.w);
+    P float m19 = max(max(max(g100.x, g100.y), g100.z), g100.w);
+    // Every participating lane has this same side. Nonparticipants only
+    // contribute identities to the group and quad operations in run_copy.
+    bool front = tables.z == 0u;
+    bool selected = live && ((m18 > m19) == front);
+    float4 g = front ? g160 : g100;
     bool dry = all(g == 0.0f);
     if (selected && dry) {
         RWTexture2D<float4> scatter = ResourceDescriptorHeap[sB_260];
@@ -140,6 +136,12 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     // has a wet pixel, all 64 lanes must reach the later barriers.
     if (!group_any(wet)) return;
 
+    sB_c0 = depthSlots.x;
+    sB_e0 = depthSlots.y;
+    sB_140 = shadowSlots.x;
+    sB_1a0 = targets.x;
+    sB_1e0 = targets.z;
+    sB_200 = targets.w;
     cB_280 = cbv(frameSlots.x);
     cB_2a0 = cbv(frameSlots.y);
     cB_2e0 = cbv(frameSlots.w);
