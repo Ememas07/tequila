@@ -122,7 +122,7 @@ select:disabled {
   width: 100%;
   border: 0;
   background: var(--frame);
-  box-shadow: inset 0 0 0 1px var(--line);
+  box-shadow: none;
 }
 
 .app-frame.is-maximized {
@@ -1206,7 +1206,7 @@ select:disabled {
 .theme-chip[aria-pressed="true"] {
   border: 0;
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1.5px var(--accent);
+  box-shadow: none;
 }
 
 .palette-trigger {
@@ -1381,7 +1381,8 @@ select:disabled {
 
 .preset-card[aria-pressed="true"] {
   background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1.5px var(--accent);
+  box-shadow: none;
+  background: var(--accent-soft);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1562,7 +1563,7 @@ select:disabled {
   background:
     radial-gradient(640px 280px at 0% 0%, rgba(255, 116, 190, 0.14), transparent 68%),
     linear-gradient(180deg, #091a38 0%, #061024 100%);
-  box-shadow: inset 0 0 0 1px rgba(170, 210, 255, 0.18);
+  box-shadow: none;
 }
 
 /* Signature 2px Chrome-Pink-Cobalt horizon beam across top edge */
@@ -1632,7 +1633,7 @@ select:disabled {
 :root[data-theme="sunset"] .nav-item[aria-selected="true"] {
   background: linear-gradient(90deg, rgba(255, 116, 190, 0.2) 0%, rgba(37, 99, 235, 0.18) 100%);
   color: #ffffff;
-  box-shadow: inset 0 0 0 1px rgba(255, 148, 208, 0.3);
+  box-shadow: none;
 }
 
 :root[data-theme="sunset"] .nav-item[aria-selected="true"]::before {
@@ -1717,7 +1718,7 @@ select:disabled {
 :root[data-theme="sunset"] .btn.primary:hover:not(:disabled) {
   background: var(--album-grad-hi);
   transform: translateY(-1px);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48), 0 8px 28px rgba(255, 116, 190, 0.46), 0 0 0 1px rgba(232, 242, 255, 0.32);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48), 0 8px 28px rgba(255, 116, 190, 0.46);
 }
 
 :root[data-theme="sunset"] .btn-launch {
@@ -1727,7 +1728,7 @@ select:disabled {
 /* Segmented pills, switches, sliders, progress */
 :root[data-theme="sunset"] .segmented {
   background: rgba(5, 14, 34, 0.82);
-  box-shadow: inset 0 0 0 1px rgba(160, 200, 255, 0.14);
+  box-shadow: none;
 }
 
 :root[data-theme="sunset"] .seg-btn[aria-pressed="true"] {
@@ -1775,7 +1776,7 @@ select:disabled {
 :root[data-theme="sunset"] .runtimes-header-bar,
 :root[data-theme="sunset"] .mfg-inline-bar {
   background: rgba(14, 34, 74, 0.72);
-  box-shadow: inset 0 0 0 1px rgba(160, 200, 255, 0.15);
+  box-shadow: none;
 }
 
 :root[data-theme="sunset"] .live-stat:first-child,
@@ -1783,7 +1784,7 @@ select:disabled {
 :root[data-theme="sunset"] .callout,
 :root[data-theme="sunset"] .update-banner {
   background: linear-gradient(90deg, rgba(255, 116, 190, 0.16) 0%, rgba(37, 99, 235, 0.12) 100%);
-  box-shadow: inset 3px 0 0 #ff74be, inset 0 0 0 1px rgba(255, 148, 208, 0.2);
+  box-shadow: inset 3px 0 0 #ff74be;
 }
 
 :root[data-theme="sunset"] .dot.ok,

@@ -1711,3 +1711,16 @@
   font-size: 11px;
   color: var(--fg-muted, color-mix(in srgb, var(--fg) 60%, transparent));
 }
+
+/* ── Borderless ───────────────────────────────────────────────
+   No outlines or rims anywhere: surfaces read by their fill and
+   depth. Borders keep their width so nothing moves, they are just
+   transparent. A few borders that carry meaning stay. */
+:root *:not(.dot):not(.kb-capture-box):not(.kb-add-btn):not([aria-invalid="true"]) {
+  border-color: transparent !important;
+}
+
+:root .theme-chip[aria-pressed="true"],
+:root .vodka-opt-tile.is-checked {
+  background: var(--accent-soft);
+}
