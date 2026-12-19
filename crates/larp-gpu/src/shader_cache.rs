@@ -15,13 +15,25 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
+//!
+//! The translator's identity ([`BuildState`]) is the normalized digest of
+//! its sources ([`sources_digest`]) plus the BLAKE3 of the process-wide
+//! [`larp_shader::emit::EffectiveSettings`] (`encode()`: host facts, their
+//! effective values, every translator switch) and whether offline WARP
+//! translates. It is a snapshot retaken whenever the host facts move, so a
+//! key computed before the host was selected is never reused after. Older
+//! entry formats (`VSH4`, `VSH1`) and entries keyed by another identity
+//! simply miss and are translated again. Adapted from VODKA v0.8.1
+//! `shader_cache.rs` (skuza-oss/vodka `fca2777`; manifest framework by
+//! ka1qux / Clancy), GPL-3.0-or-later. Without a build-time translation
+//! manifest every key is source-bound: a changed pass never serves stale DXIL.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, CacheKey};
-use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
+use larp_shader::emit::{EffectiveSettings, HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -174,13 +186,6 @@ pub fn stats() -> (u64, u64) {
     counts()
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`translation_key`]), of this file (the entries' encoding),
-/// each without its test modules ([`without_test_modules`]), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 /// Feeds a Rust source file into `hash` with comments (`//...`, `/*...*/`) and
 /// inconsequential whitespace stripped so comment-only edits never invalidate
 /// the translated shader cache.
@@ -353,7 +358,9 @@ fn test_module_end(lines: &[&str], at: usize) -> Option<usize> {
     (line.trim_end() == "}").then_some(end)
 }
 
-// Shared by the translation cache and the warm pipeline manifest.
+// The warm pipeline manifest's view of the AMD translation settings
+// (`pipeline::manifest`). The translation cache keys the complete
+// `EffectiveSettings` instead ([`build`]), which holds all of these.
 // Include the *effective* kill policy, which varies by Radeon generation
 // even when the environment is identical (vodka-rdna 48f5910).
 pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
@@ -375,60 +382,93 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
     }
 }
 
-fn build() -> &'static [u8; 32] {
-    static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let limit = larp_shader::emit::loop_limit();
-        if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::info!(
-                limit,
-                "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
+/// The translator's sources as one digest (the `SOURCES_DIGEST` of VODKA's
+/// key): `larp_shader::sources` (the rules by hash are not among them, each
+/// program's key takes its own, [`translation_key`]) and this file (the
+/// entries' encoding), each without its test modules
+/// ([`without_test_modules`]) and normalized ([`hash_source_normalized`]).
+fn sources_digest() -> &'static [u8; 32] {
+    static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+    DIGEST.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash_source_normalized(&mut hash, &without_test_modules(source));
         }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then) plus its reported max wave size for wave-bound folds:
-        // known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        hash_amd_settings(&mut hash);
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And whether the ray-tile sorts scan behind a group barrier or through LDS
-        // (`LARP_F1_FAST_SCAN`, larp-more-better v0.7.0, GPL-3.0-or-later): the effective
-        // setting, so a run with the off-switch is never served the other form.
-        // Coordinator hook: also list "LARP_F1_FAST_SCAN" in `larp_shader::SWITCHES` (lib.rs).
-        hash.update(b"LARP_F1_FAST_SCAN=");
-        hash.update(&[u8::from(larp_shader::emit::f1_fast_scan_enabled())]);
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// What identifies the translator a key is for, as snapshotted by [`build`].
+struct BuildState {
+    warp: bool,
+    settings: EffectiveSettings,
+    /// [`source_stamp`]: the `build` part of every [`cache_key`].
+    source: [u8; 32],
+}
+
+impl BuildState {
+    /// Whether the host facts and the WARP choice are still those it was taken with.
+    fn current(&self) -> bool {
+        self.matches(larp_shader::emit::translator_facts(), offline_warp())
+    }
+
+    fn matches(&self, facts: larp_shader::emit::TranslatorFacts, warp: bool) -> bool {
+        self.settings.facts == facts && self.warp == warp
+    }
+}
+
+/// The full source-bound identity: sources, settings and the WARP choice.
+fn source_stamp(sources: &[u8; 32], settings: &EffectiveSettings, warp: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"VSH5 source\0");
+    hash.update(sources);
+    hash.update(&larp_shader::emit::settings_hash(settings));
+    hash.update(&[u8::from(warp)]);
+    *hash.finalize().as_bytes()
+}
+
+/// The current translator identity. Resolves the view heap's limits first
+/// (they differ by host GPU), then reuses the last snapshot while the host
+/// facts and the WARP choice are unchanged; any setter that moved them makes
+/// a new one, so no key outlives the settings it was made with.
+fn build() -> Arc<BuildState> {
+    static STATE: RwLock<Option<Arc<BuildState>>> = RwLock::new(None);
+    crate::descriptor::host::probe_view_limit();
+    let warp = offline_warp();
+    let facts = larp_shader::emit::translator_facts();
+    if let Some(state) = STATE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|s| s.matches(facts, warp))
+    {
+        return state.clone();
+    }
+    let settings = larp_shader::emit::effective_settings();
+    let state = Arc::new(BuildState {
+        warp,
+        source: source_stamp(sources_digest(), &settings, warp),
+        settings,
+    });
+    let mut slot = STATE.write().unwrap_or_else(PoisonError::into_inner);
+    if let Some(current) = slot.as_ref().filter(|s| s.matches(state.settings.facts, warp)) {
+        return current.clone();
+    }
+    let s = &state.settings;
+    if s.loop_limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
+        tracing::info!(limit = s.loop_limit, "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner");
+    }
+    let hex = |b: &[u8; 32]| blake3::Hash::from_bytes(*b).to_hex()[..16].to_owned();
+    tracing::info!(
+        sources = %hex(sources_digest()),
+        settings = %hex(&larp_shader::emit::settings_hash(s)),
+        custom = s.custom(),
+        warp,
+        max_wave = s.facts.max_wave,
+        "shader cache: translation identity"
+    );
+    *slot = Some(state.clone());
+    state
 }
 
 /// The translation of a console shader container, from the cache when
@@ -485,11 +525,14 @@ fn variant_id(variant: Variant) -> &'static str {
     }
 }
 
-fn translation_key(container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
+/// Per program: the variant, the container, its rules by hash and the screen
+/// effects left out of it; per process: the identity `state` (sources and
+/// settings) and the host's wave width as `state` saw it.
+fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strips: Strips) -> CacheKey {
     cache_key(
         variant_id(variant),
-        build(),
-        larp_shader::emit::host_uses_wave32(),
+        &state.source,
+        state.settings.facts.wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
         &postfx_key(larp_shader::emit::rules_for(container), strips),
         container,
@@ -510,7 +553,12 @@ pub(crate) fn cached_dxil_variant(container: &[u8], quad: bool, unpromoted: bool
         (false, true) => Variant::BaseUnpromoted,
         (true, true) => Variant::QuadUnpromoted,
     };
-    CACHE.cached_dxil(|| translation_key(container, variant, postfx_strips(container)))
+    // The identity is taken only once a cache is open, and an entry read
+    // under facts that moved meanwhile is not given out.
+    let state = std::cell::OnceCell::new();
+    let dxil =
+        CACHE.cached_dxil(|| translation_key(state.get_or_init(build), container, variant, postfx_strips(container)))?;
+    state.get().is_none_or(|s| s.current()).then_some(dxil)
 }
 
 fn translation(
@@ -522,11 +570,22 @@ fn translation(
     // including an unreadable entry, or when no cache is available.
     let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = CACHE.cached(
-        container,
-        || translation_key(container, variant, strips),
-        translate,
-    );
+    // A setter that moves the host facts during the lookup or translation
+    // makes the result unkeyed: it is neither stored nor given out, and the
+    // program is looked up again under the new identity.
+    let out = loop {
+        let state = std::cell::OnceCell::new();
+        let current = || state.get().is_none_or(|s: &Arc<BuildState>| s.current());
+        let result = CACHE.cached(
+            container,
+            || translation_key(state.get_or_init(build), container, variant, strips),
+            &translate,
+            current,
+        );
+        if current() {
+            break result;
+        }
+    };
     if strips.any() {
         stripped(container, variant_id(variant), strips, &out);
     }
@@ -717,6 +776,7 @@ impl ShaderCache {
         container: &[u8],
         key: impl FnOnce() -> CacheKey,
         translate: impl FnOnce(&[u8]) -> Result<HostShader, String>,
+        current: impl FnOnce() -> bool,
     ) -> Result<HostShader, String> {
         let Some(cache) = self.disk.get() else {
             return translate(container);
@@ -733,6 +793,9 @@ impl ShaderCache {
         // translation, or keep offline preparation from checking the pipeline.
         let shader = translate(container)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
+        if !current() {
+            return Ok(shader);
+        }
         let bytes = {
             let _zone = larp_tracy::zone!("shader cache: encode");
             encode(&key, &shader)
@@ -1202,10 +1265,15 @@ mod tests {
             &self,
             translate: impl FnOnce() -> Result<HostShader, String>,
         ) -> Result<HostShader, String> {
-            self.cache.cached(b"container", Self::key, |bytes| {
-                assert_eq!(bytes, b"container");
-                translate()
-            })
+            self.cache.cached(
+                b"container",
+                Self::key,
+                |bytes| {
+                    assert_eq!(bytes, b"container");
+                    translate()
+                },
+                || true,
+            )
         }
     }
 
@@ -1253,7 +1321,7 @@ mod tests {
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 0);
         cache.open(blocked.clone());
         cache.open(blocked);
-        let result = cache.cached(b"container", no_key, |_| Ok(shader()));
+        let result = cache.cached(b"container", no_key, |_| Ok(shader()), || true);
         assert_eq!(result.unwrap(), shader());
         assert_eq!(cache.cached_dxil(no_key), None);
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 1);
@@ -1317,10 +1385,10 @@ mod tests {
         let wave64 = || key(2, false);
         let wave32 = || key(2, true);
         for existing in [previous(), wave64()] {
-            cache.cached(b"container", || existing, |_| Ok(shader())).unwrap();
+            cache.cached(b"container", || existing, |_| Ok(shader()), || true).unwrap();
         }
         assert_eq!(cache.cached_dxil(wave32), None);
-        let refused = cache.cached(b"container", wave32, |_| Err("lane pairs refused".into()));
+        let refused = cache.cached(b"container", wave32, |_| Err("lane pairs refused".into()), || true);
         assert_eq!(refused.unwrap_err(), "lane pairs refused");
         assert_eq!(cache.cached_dxil(wave32), None);
         assert_eq!(cache.cached_dxil(wave64), Some(shader().dxil));
@@ -1376,7 +1444,7 @@ mod tests {
         assert_eq!(cache.cached_dxil(Fixture::key), None);
         assert_eq!(cache.cached_dxil(quad), None);
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
-        let rebuilt = cache.cached(b"container", quad, |_| Ok(masked.clone())).unwrap();
+        let rebuilt = cache.cached(b"container", quad, |_| Ok(masked.clone()), || true).unwrap();
         assert_eq!(rebuilt, masked);
         assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
         assert_eq!(cache.cached_dxil(quad), Some(masked.dxil));
@@ -1556,6 +1624,47 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn a_translation_made_while_the_host_facts_moved_is_never_stored() {
+        let fixture = Fixture::new("moved");
+        let cache = &fixture.cache;
+        let moved = cache.cached(b"container", Fixture::key, |_| Ok(shader()), || false);
+        assert_eq!(moved.unwrap(), shader());
+        assert!(!fixture.path.exists());
+        assert_eq!(cache.cached_dxil(Fixture::key), None);
+        assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
+        assert_eq!(cache.cached_dxil(Fixture::key), Some(shader().dxil));
+    }
+
+    #[test]
+    fn the_identity_moves_with_sources_settings_and_warp() {
+        let settings = larp_shader::emit::effective_settings();
+        let base = source_stamp(&[1; 32], &settings, false);
+        assert_eq!(base, source_stamp(&[1; 32], &settings.clone(), false));
+        assert_ne!(base, source_stamp(&[2; 32], &settings, false));
+        assert_ne!(base, source_stamp(&[1; 32], &settings, true));
+        let mut opt = settings.clone();
+        opt.shader_opt ^= 1;
+        assert_ne!(base, source_stamp(&[1; 32], &opt, false));
+        let mut facts = settings.clone();
+        facts.facts.view_heap += 1;
+        assert_ne!(base, source_stamp(&[1; 32], &facts, false));
+        let mut switched = settings.clone();
+        switched.switches[0].1 = Some(match &settings.switches[0].1 {
+            Some(v) if v == "1" => "0".into(),
+            _ => "1".into(),
+        });
+        assert_ne!(base, source_stamp(&[1; 32], &switched, false));
+        // A snapshot is current only for the facts and the WARP choice it was taken with.
+        let state = BuildState { warp: false, source: base, settings: settings.clone() };
+        assert!(state.matches(settings.facts, false));
+        assert!(!state.matches(settings.facts, true));
+        assert!(!state.matches(facts.facts, false));
+        // The sources digest is this build's, taken once.
+        assert_eq!(sources_digest(), sources_digest());
+        assert_ne!(sources_digest(), &[0; 32]);
     }
 
     #[test]

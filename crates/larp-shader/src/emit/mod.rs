@@ -247,6 +247,341 @@ pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     selected
 }
 
+/// Whether [`set_host_rx_9000`] selected an RX 9070 / 9060 family adapter.
+pub fn host_rx_9000() -> bool {
+    RX_9000.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub use key::{EffectiveSettings, TranslatorFacts, effective_settings, settings_hash, translator_facts};
+
+/// Process-wide translation inputs: everything outside a program's container, its rules by
+/// hash and its screen-effect strips that can change its translation, as one snapshot the
+/// shader cache keys every kept translation on (`larp-gpu` `shader_cache`, together with the
+/// translator's sources). Per-call scopes (forced wave32, unpromoted bindings, lane pairs,
+/// postfx strips) never enter it: the cache keys those per variant and per program.
+///
+/// Adapted from VODKA v0.8.1 `crates/larp-shader/src/emit/key.rs` (skuza-oss/vodka `fca2777`,
+/// `EffectiveSettings` / `TranslatorFacts`; manifest framework by ka1qux / Clancy),
+/// GPL-3.0-or-later.
+pub mod key {
+    use std::ffi::OsString;
+
+    /// Switches a translation reads that [`crate::SWITCHES`] does not list. Their raw values
+    /// enter [`EffectiveSettings`] only when set, so a default run's key does not depend on
+    /// this list; their effective values are keyed as well where they have one
+    /// ([`EffectiveSettings::float_bits`], [`EffectiveSettings::shader_opt`],
+    /// [`EffectiveSettings::kills`]).
+    pub const LATER_SWITCHES: &[&str] = &[
+        "LARP_AMD_FAST_FP",
+        "LARP_CUBE_ARRAYS",
+        "LARP_HAIR_SHADOWS",
+        "LARP_HOST_FLOAT",
+        "LARP_KILLS_GO_ON",
+        "LARP_LOAD_VEC_STALE",
+        "LARP_LOCAL_WAVE_BODY",
+        "LARP_OPT_BISECT",
+        "LARP_RENODX",
+        "LARP_SHADER_PROFILES",
+        "LARP_SITES_LOCAL_ONLY",
+        "LARP_TILED_SHADOWS",
+        "LARP_TILED_SHADOWS_OPEN",
+        "LARP_WATER_TAPS",
+    ];
+
+    /// What the host told the translator through the `set_host_*` and `set_view_*` setters.
+    /// Cheap to read (atomics only): the cache compares it on every lookup and takes a new
+    /// [`EffectiveSettings`] snapshot when it moved, so no setter has to announce itself.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct TranslatorFacts {
+        pub max_wave: u32,
+        pub amd: bool,
+        pub wine: bool,
+        pub rdna2: bool,
+        pub rx9000: bool,
+        pub nvidia: bool,
+        pub blackwell: bool,
+        pub native_16bit: bool,
+        pub view_heap: u32,
+        pub view_title: u32,
+    }
+
+    impl TranslatorFacts {
+        /// Whether the host runs waves of 32 (its widest wave), whatever scope asks.
+        pub fn wave32(&self) -> bool {
+            self.max_wave == 32
+        }
+    }
+
+    /// The host facts as the setters left them.
+    pub fn translator_facts() -> TranslatorFacts {
+        TranslatorFacts {
+            max_wave: super::lower::host_max_wave(),
+            amd: super::lower::host_is_amd(),
+            wine: super::lower::host_on_wine(),
+            rdna2: super::lower::host_is_rdna2(),
+            rx9000: super::host_rx_9000(),
+            nvidia: super::lower::host_nvidia(),
+            blackwell: super::host_blackwell(),
+            native_16bit: super::host_native_16bit(),
+            view_heap: super::shader::view_heap_limit(),
+            view_title: super::shader::view_title_limit(),
+        }
+    }
+
+    /// The process-wide settings a translation runs with: the host facts, the effective
+    /// values derived from them and the environment, and the raw switches.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct EffectiveSettings {
+        pub facts: TranslatorFacts,
+        pub float_bits: u32,
+        pub loop_limit: u32,
+        pub loop_report: bool,
+        pub shader_opt: u32,
+        pub plain_ints: bool,
+        pub classifier_uint: bool,
+        pub coherent_views: bool,
+        pub bvh_fences: bool,
+        pub heap_first_lane: bool,
+        pub root_budget_guard: bool,
+        pub no_live_quads: bool,
+        pub join_edges: bool,
+        pub kills: Option<String>,
+        pub switches: Vec<(&'static str, Option<OsString>)>,
+        pub later: Vec<(&'static str, OsString)>,
+        /// Digest of the `LARP_SHADER_PROFILES=@file` contents (and whether it was readable).
+        pub profile_file: Option<[u8; 32]>,
+    }
+
+    /// A consistent snapshot: retaken when a setter moved the facts while it was read.
+    pub fn effective_settings() -> EffectiveSettings {
+        loop {
+            let facts = translator_facts();
+            let s = EffectiveSettings {
+                facts,
+                float_bits: super::lower::host_float_bits(),
+                loop_limit: super::loop_limit(),
+                loop_report: super::loop_report(),
+                shader_opt: super::shader_opt(),
+                plain_ints: super::lower::plain_ints_enabled(),
+                classifier_uint: super::by_hash::classifier_uint(),
+                coherent_views: super::lower::coherent_views_enabled(),
+                bvh_fences: super::lower::bvh_fences_enabled(),
+                heap_first_lane: super::lower::heap_first_lane_enabled(),
+                root_budget_guard: super::lower::root_budget_guard(),
+                no_live_quads: super::no_live_quads(),
+                join_edges: super::bitcode::join_edges_enabled(),
+                kills: super::kills_go_on_key(),
+                switches: crate::SWITCHES.iter().map(|&name| (name, std::env::var_os(name))).collect(),
+                later: LATER_SWITCHES
+                    .iter()
+                    .filter_map(|&name| std::env::var_os(name).map(|v| (name, v)))
+                    .collect(),
+                profile_file: profile_file_digest(),
+            };
+            if translator_facts() == facts {
+                return s;
+            }
+        }
+    }
+
+    /// `LARP_SHADER_PROFILES=@path` names a file whose rules `by_hash` reads: its contents,
+    /// not only its name, select the profiles, so they are keyed (a failed read included).
+    fn profile_file_digest() -> Option<[u8; 32]> {
+        let value = std::env::var("LARP_SHADER_PROFILES").ok()?;
+        let path = value.trim().strip_prefix('@')?;
+        let read = std::fs::read_to_string(path);
+        let mut hash = blake3::Hasher::new();
+        hash.update(&[u8::from(read.is_ok())]);
+        hash.update(read.unwrap_or_default().as_bytes());
+        Some(*hash.finalize().as_bytes())
+    }
+
+    fn bytes(out: &mut Vec<u8>, v: &[u8]) {
+        out.extend((v.len() as u64).to_le_bytes());
+        out.extend(v);
+    }
+
+    impl EffectiveSettings {
+        /// Whether any translator switch is set: such a run keys its translations apart.
+        pub fn custom(&self) -> bool {
+            self.switches.iter().any(|(_, v)| v.is_some()) || !self.later.is_empty() || self.profile_file.is_some()
+        }
+
+        /// A versioned, length-prefixed encoding of every field: destructured so that a field
+        /// added to the struct cannot be left out of the key.
+        pub fn encode(&self) -> Vec<u8> {
+            let Self {
+                facts,
+                float_bits,
+                loop_limit,
+                loop_report,
+                shader_opt,
+                plain_ints,
+                classifier_uint,
+                coherent_views,
+                bvh_fences,
+                heap_first_lane,
+                root_budget_guard,
+                no_live_quads,
+                join_edges,
+                kills,
+                switches,
+                later,
+                profile_file,
+            } = self;
+            let TranslatorFacts {
+                max_wave,
+                amd,
+                wine,
+                rdna2,
+                rx9000,
+                nvidia,
+                blackwell,
+                native_16bit,
+                view_heap,
+                view_title,
+            } = facts;
+            let mut out = 1u32.to_le_bytes().to_vec();
+            out.extend(max_wave.to_le_bytes());
+            out.extend([amd, wine, rdna2, rx9000, nvidia, blackwell, native_16bit].map(|v| u8::from(*v)));
+            for n in [view_heap, view_title, float_bits, loop_limit] {
+                out.extend(n.to_le_bytes());
+            }
+            out.push(u8::from(*loop_report));
+            out.extend(shader_opt.to_le_bytes());
+            out.extend(
+                [
+                    plain_ints,
+                    classifier_uint,
+                    coherent_views,
+                    bvh_fences,
+                    heap_first_lane,
+                    root_budget_guard,
+                    no_live_quads,
+                    join_edges,
+                ]
+                .map(|v| u8::from(*v)),
+            );
+            out.push(u8::from(kills.is_some()));
+            if let Some(v) = kills {
+                bytes(&mut out, v.as_bytes());
+            }
+            out.extend((switches.len() as u64).to_le_bytes());
+            for (name, value) in switches {
+                bytes(&mut out, name.as_bytes());
+                out.push(u8::from(value.is_some()));
+                if let Some(v) = value {
+                    bytes(&mut out, v.as_encoded_bytes());
+                }
+            }
+            out.extend((later.len() as u64).to_le_bytes());
+            for (name, v) in later {
+                bytes(&mut out, name.as_bytes());
+                bytes(&mut out, v.as_encoded_bytes());
+            }
+            out.push(u8::from(profile_file.is_some()));
+            if let Some(hash) = profile_file {
+                out.extend(hash);
+            }
+            out
+        }
+    }
+
+    /// The BLAKE3 of [`EffectiveSettings::encode`], domain-separated.
+    pub fn settings_hash(s: &EffectiveSettings) -> [u8; 32] {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"larp translation settings\0");
+        hash.update(&s.encode());
+        *hash.finalize().as_bytes()
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::key::*;
+
+    #[test]
+    fn forced_wave_and_lean_scopes_never_enter_the_snapshot() {
+        let before = effective_settings();
+        super::lower::with_forced_wave32(|| {
+            assert!(super::host_uses_wave32());
+            assert_eq!(effective_settings(), before);
+            assert_eq!(super::with_promote_cbvs_disabled(effective_settings), before);
+        });
+        assert_eq!(effective_settings(), before);
+    }
+
+    #[test]
+    fn every_fact_and_switch_moves_the_settings_hash() {
+        let base = effective_settings();
+        let h = settings_hash(&base);
+        let facts = base.facts;
+        let mut moved = vec![
+            TranslatorFacts { max_wave: facts.max_wave ^ 96, ..facts },
+            TranslatorFacts { amd: !facts.amd, ..facts },
+            TranslatorFacts { wine: !facts.wine, ..facts },
+            TranslatorFacts { rdna2: !facts.rdna2, ..facts },
+            TranslatorFacts { rx9000: !facts.rx9000, ..facts },
+            TranslatorFacts { nvidia: !facts.nvidia, ..facts },
+            TranslatorFacts { blackwell: !facts.blackwell, ..facts },
+            TranslatorFacts { native_16bit: !facts.native_16bit, ..facts },
+            TranslatorFacts { view_heap: facts.view_heap + 1, ..facts },
+            TranslatorFacts { view_title: facts.view_title + 1, ..facts },
+        ]
+        .into_iter()
+        .map(|facts| EffectiveSettings { facts, ..base.clone() })
+        .collect::<Vec<_>>();
+        moved.push(EffectiveSettings { shader_opt: base.shader_opt ^ 1, ..base.clone() });
+        moved.push(EffectiveSettings { join_edges: !base.join_edges, ..base.clone() });
+        moved.push(EffectiveSettings { kills: Some("all".into()), ..base.clone() });
+        moved.push(EffectiveSettings { profile_file: Some([1; 32]), ..base.clone() });
+        let mut later = base.clone();
+        later.later.push(("LARP_CUBE_ARRAYS", "0".into()));
+        moved.push(later);
+        let mut switched = base.clone();
+        switched.switches[0].1 = Some(match &switched.switches[0].1 {
+            Some(v) if v == "1" => "0".into(),
+            _ => "1".into(),
+        });
+        moved.push(switched);
+        let hashes: Vec<_> = moved.iter().map(settings_hash).collect();
+        for (n, moved_hash) in hashes.iter().enumerate() {
+            assert_ne!(*moved_hash, h, "{:?}", moved[n]);
+            assert!(hashes[n + 1..].iter().all(|other| other != moved_hash), "{n}");
+        }
+        assert_eq!(settings_hash(&base.clone()), h);
+    }
+
+    #[test]
+    fn a_set_switch_is_custom_and_cannot_alias_its_neighbour() {
+        let mut s = effective_settings();
+        s.switches.iter_mut().for_each(|(_, v)| *v = None);
+        s.later.clear();
+        s.profile_file = None;
+        assert!(!s.custom());
+        let mut a = s.clone();
+        a.switches[0].1 = Some("1".into());
+        assert!(a.custom());
+        let mut b = s.clone();
+        b.switches[1].1 = Some("1".into());
+        assert_ne!(a.encode(), b.encode());
+        // Length-prefixed: an empty value is not an unset one.
+        let mut empty = s.clone();
+        empty.switches[0].1 = Some("".into());
+        assert_ne!(empty.encode(), s.encode());
+        let mut later = s.clone();
+        later.later.push(("LARP_WATER_TAPS", "1".into()));
+        assert!(later.custom());
+    }
+
+    #[test]
+    fn later_switches_are_disjoint_from_the_listed_ones() {
+        for name in LATER_SWITCHES {
+            assert!(!crate::SWITCHES.contains(name), "{name}");
+        }
+    }
+}
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass except fast floating-point math on AMD devices
