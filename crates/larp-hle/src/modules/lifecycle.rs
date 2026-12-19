@@ -322,6 +322,10 @@ fn end() {
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    // TerminateProcess skips atexit: clear the DLSS 5 (openNR) session
+    // marker here, or a normal close reads as a crash and the next run
+    // turns DLSS 5 off ("Previous NR session was interrupted").
+    larp_gpu::dlss::nr::clean_exit(0);
     larp_core::logging::shutdown();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
