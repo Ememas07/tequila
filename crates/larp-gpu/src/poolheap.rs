@@ -705,6 +705,9 @@ struct AliasPolicy {
     /// ([`TILED_MIN`]).
     explicit_min: bool,
     automatic: bool,
+    /// DLSS-RR G-buffer guide targets get memory of their own
+    /// ([`rr_guide_target`]); cleared by [`Self::degraded`].
+    guides: bool,
 }
 
 /// Default minimum overlap in the tiled pool when `LARP_ALIAS_SHARE_MIN` is
@@ -732,7 +735,20 @@ impl AliasPolicy {
             min: asked.unwrap_or(0.0).clamp(0.0, 1.0),
             explicit_min: asked.is_some(),
             automatic: own.is_none(),
+            guides: false,
         }
+    }
+
+    /// [`Self::current`] with RR guide isolation decided for this layout:
+    /// DLSS-RR can be switched on at run time, so it is read per placement.
+    fn for_layout() -> Self {
+        Self { guides: rr_guides_isolated(), ..Self::current().clone() }
+    }
+
+    /// Whether member `desc` keeps memory of its own: an [`Self::own`]
+    /// format, or an RR guide target while [`Self::guides`] holds.
+    fn isolates(&self, desc: &D3D12_RESOURCE_DESC) -> bool {
+        self.own.contains(&desc.Format.0) || (self.guides && rr_guide_target(desc))
     }
 
     /// The overlap a pair needs to share memory: [`Self::min`] on the placed
@@ -756,6 +772,7 @@ impl AliasPolicy {
     /// Count distinct shared guest pages against the smaller member's
     /// original page count. The tile packer also indexes pages directly,
     /// so denying a pair in the matrix alone would not keep it apart.
+    #[cfg(test)]
     fn sharing(
         &self,
         formats: &[i32],
@@ -763,9 +780,23 @@ impl AliasPolicy {
         by_page: &HashMap<[usize; 2], Vec<usize>>,
         tiled: bool,
     ) -> Vec<Vec<bool>> {
+        self.sharing_kept(formats, &vec![false; formats.len()], pages, by_page, tiled)
+    }
+
+    /// [`Self::sharing`] with `kept` members (RR guide targets) given memory
+    /// of their own as well as [`Self::own`]'s formats. Adapted from
+    /// tequila-smooth Wave 13F, GPL-3.0-or-later.
+    fn sharing_kept(
+        &self,
+        formats: &[i32],
+        kept: &[bool],
+        pages: &mut [Vec<[usize; 2]>],
+        by_page: &HashMap<[usize; 2], Vec<usize>>,
+        tiled: bool,
+    ) -> Vec<Vec<bool>> {
         let n = pages.len();
         let mut shares = vec![vec![false; n]; n];
-        let own: Vec<_> = formats.iter().map(|f| self.own.contains(f)).collect();
+        let own: Vec<_> = formats.iter().zip(kept).map(|(f, &k)| k || self.own.contains(f)).collect();
         let base_min = self.min_for(tiled);
         if base_min == 0.0 && self.whole.is_empty() {
             // Usual path. Preserve the original page walk without
@@ -834,7 +865,7 @@ impl AliasPolicy {
                 whole.push(*format);
             }
         }
-        Self { own: Vec::new(), whole, automatic: false, ..self.clone() }
+        Self { own: Vec::new(), whole, automatic: false, guides: false, ..self.clone() }
     }
 
     fn fits(&self, memory: Option<crate::cardmem::Figures>, protected_bytes: u64) -> bool {
@@ -842,6 +873,32 @@ impl AliasPolicy {
             protected_bytes <= f.target().saturating_sub(f.used).saturating_sub(f.reserve())
         })
     }
+
+    /// [`Self::fits`] for automatic isolation's `protected_bytes`, crediting
+    /// `draining_bytes` of superseded alias-pool heaps that WDDM's `used`
+    /// still counts on a replacement ([`draining_alias_pool_bytes`]).
+    /// Adapted from tequila-smooth Wave 12E, after NEAT v0.2.0 0b50429,
+    /// GPL-3.0-or-later.
+    fn fits_isolation(&self, memory: Option<crate::cardmem::Figures>, protected_bytes: u64, draining_bytes: u64) -> bool {
+        let adjusted = memory.map(|f| crate::cardmem::Figures { used: f.used.saturating_sub(draining_bytes), ..f });
+        self.fits(adjusted, protected_bytes)
+    }
+}
+
+/// Superseded alias-pool heap bytes still draining on a replacement
+/// placement (`placement > 1`: a live preset or resolution switch), credited
+/// back into WDDM headroom so the switch does not strip automatic
+/// `R11G11B10_FLOAT` isolation (the old pool's heaps go once the new layout
+/// replaces them). The first placement has nothing to drain. Adapted from
+/// tequila-smooth Wave 12E, after NEAT v0.2.0 0b50429, GPL-3.0-or-later.
+fn draining_alias_pool_bytes(placement: u64, live_pool_bytes: u64, last_held_bytes: u64) -> u64 {
+    if placement > 1 { live_pool_bytes.max(last_held_bytes) } else { 0 }
+}
+
+/// The alias pool's heap bytes on the card, as the account stands.
+fn live_alias_pool_bytes() -> u64 {
+    let account = crate::hostmem::now();
+    account.pools[crate::hostmem::Pool::AliasPool as usize][crate::hostmem::Place::Card as usize]
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -862,10 +919,10 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// formats sharing whole overlaps only ([`AliasPolicy::degraded`]) before
 /// anything is published (never every member on memory of its own).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
-    let policy = AliasPolicy::current();
+    let policy = &AliasPolicy::for_layout();
     match try_layout(members, range, placement, policy) {
-        Err(Why::NoHeap) if policy.automatic
-            && members.range(range.0..range.1).any(|(_, m)| m.fits(placement, range.1) && policy.own.contains(&m.desc.Format.0)) =>
+        Err(Why::NoHeap) if (policy.automatic || policy.guides)
+            && members.range(range.0..range.1).any(|(_, m)| m.fits(placement, range.1) && policy.isolates(&m.desc)) =>
         {
             // Retry before publishing any places. Never fall straight to
             // a committed allocation for *every* member on an 8 GiB card,
@@ -982,7 +1039,11 @@ fn try_layout(
         });
     }
     let formats: Vec<_> = ones.iter().map(|o| o.desc.Format.0).collect();
-    let mut shares = policy.sharing(&formats, &mut pages_of, &by_page, tiled);
+    let kept: Vec<bool> = ones.iter().map(|o| policy.guides && rr_guide_target(&o.desc)).collect();
+    if kept.iter().any(|&k| k) {
+        tracing::debug!(guides = kept.iter().filter(|&&k| k).count(), "alias pool: DLSS-RR guide targets kept apart");
+    }
+    let mut shares = policy.sharing_kept(&formats, &kept, &mut pages_of, &by_page, tiled);
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -1020,8 +1081,15 @@ fn try_layout(
             let conflict = if tiled {
                 incompatible_tiled_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b))
             } else {
-                is_shoreline_float_pair(&a.desc, &b.desc)
-                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b))
+                // Placed heaps (AMD, Wine, `LARP_ALIAS_TILED=0`) keep the
+                // cross-format HDR float pairs apart as well: RDNA 2's opaque
+                // layouts fringe the same way through a partial overlap
+                // (`LARP_ALIAS_HDR_PAIRS=0` restores 0.4.3). Adapted from
+                // tequila-smooth Wave 13F, after NEAT c2e2353, GPL-3.0-or-later.
+                (is_shoreline_float_pair(&a.desc, &b.desc)
+                    && incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common_bytes(a, b)))
+                    || (placed_hdr_pairs()
+                        && incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common_bytes(a, b)))
             };
             if !conflict {
                 continue;
@@ -1030,14 +1098,13 @@ fn try_layout(
             shares[j][i] = false;
             // The tile packer puts members on one tile only where every pair
             // there may share (`TileHeap::joins`), so clearing the pair is
-            // enough: each keeps sharing whole pages with everyone else.
-            if tiled {
-                isolated += 1;
-            }
+            // enough: each keeps sharing whole pages with everyone else. The
+            // placed packers check `shares` before any overlap as well.
+            isolated += 1;
         }
     }
     if isolated != 0 {
-        tracing::info!(isolated, "alias pool: separated partially overlapping writable textures in the tiled heap");
+        tracing::info!(isolated, tiled, "alias pool: separated partially overlapping writable textures");
     }
     let common: Vec<Vec<u64>> = if limit_overlap {
         let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
@@ -1106,7 +1173,9 @@ fn try_layout(
         let allow = |i: usize, j: usize| -> u64 {
             let (a, b) = (&ones[i], &ones[j]);
             let common = common[i][j];
-            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common) {
+            if incompatible_float_alias((&a.desc, a.bytes), (&b.desc, b.bytes), common)
+                || (placed_hdr_pairs() && incompatible_tiled_2d_pair((&a.desc, a.bytes), (&b.desc, b.bytes), || common))
+            {
                 return 0;
             }
             allowed_overlap(common, a.bytes, a.size, b.bytes, b.size)
@@ -1191,13 +1260,20 @@ fn try_layout(
             there.iter().map(|p| ones.get(p.2).map_or(PAGE as u64, |o| o.alignment)).max().unwrap_or(PAGE as u64);
         (top.next_multiple_of(alignment), alignment)
     };
-    let protected_bytes = ones.iter().filter(|o| policy.own.contains(&o.desc.Format.0)).map(|o| o.size).sum::<u64>();
-    if protected_bytes != 0 && policy.automatic {
+    let protected_bytes = ones.iter().filter(|o| policy.isolates(&o.desc)).map(|o| o.size).sum::<u64>();
+    if protected_bytes != 0 && (policy.automatic || policy.guides) {
         // The shared layout also needs the base pool. Charge isolation
         // only for its protected members, an upper bound on the extra cost.
         let memory = crate::cardmem::fresh_figures();
-        if !policy.fits(memory, protected_bytes) {
-            tracing::warn!(protected_bytes, ?memory, "alias pool: insufficient headroom for R11G11B10 isolation");
+        let draining = draining_alias_pool_bytes(placement, live_alias_pool_bytes(), LAST[2].load(Relaxed));
+        if !policy.fits_isolation(memory, protected_bytes, draining) {
+            tracing::warn!(
+                protected_bytes,
+                draining,
+                ?memory,
+                guides = policy.guides,
+                "alias pool: insufficient headroom for R11G11B10 / RR guide isolation"
+            );
             return Err(Why::NoHeap);
         }
     }
@@ -1816,6 +1892,50 @@ fn incompatible_float_alias(
         return false;
     }
     is_shoreline_float_pair(a, b)
+}
+
+/// Whether placed alias heaps keep cross-format HDR float pairs apart as the
+/// tiled heap does ([`incompatible_tiled_2d_pair`]): on unless
+/// `LARP_ALIAS_HDR_PAIRS=0`. Read once.
+fn placed_hdr_pairs() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let off = std::env::var("LARP_ALIAS_HDR_PAIRS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if off {
+            tracing::info!("alias pool: placed heaps share cross-format HDR float pairs (LARP_ALIAS_HDR_PAIRS=0)");
+        }
+        !off
+    });
+    *ON
+}
+
+/// Whether DLSS-RR's G-buffer guide targets keep memory of their own in the
+/// alias pool: while RR is asked for and available, unless
+/// `LARP_ALIAS_RR_GUIDES=0`. Aliased by a later transient target, a guide
+/// read back UNDEFINED and RR fell back to SR every other frame on 16 GB
+/// cards ("dirty face", RR<->SR flapping). Adapted from larp-more-better
+/// v0.7.0 Hotfix 1 via tequila-smooth Wave 13F, GPL-3.0-or-later.
+fn rr_guides_isolated() -> bool {
+    static OFF: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_ALIAS_RR_GUIDES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    });
+    !*OFF && crate::rr::asked() && crate::dlss::rr_available()
+}
+
+/// The G-buffer guide surfaces DLSS-RR reads (`RGBA8_UNORM_SRGB` diffuse
+/// albedo, `RGBA8_UNORM` normals and specular albedo): single-sample,
+/// single-mip 2D render targets of those formats at least 640x360. About
+/// 96 MiB for the three at native 4K.
+fn rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count <= 1
+        && desc.Width >= 640
+        && desc.Height >= 360
 }
 
 /// Cross-format HDR writes through partially shared tiles can leave bright
@@ -2564,6 +2684,64 @@ mod tiled_layout_tests {
 #[cfg(test)]
 mod alias_policy_tests {
     use super::*;
+
+    #[test]
+    fn replacement_layout_with_draining_pool_retains_r11g11b10_isolation() {
+        use crate::cardmem::Figures;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let auto = AliasPolicy::new(None, None, None);
+        assert!(auto.automatic);
+        assert_eq!(auto.own, [DXGI_FORMAT_R11G11B10_FLOAT.0]);
+        // A 12 GiB card whose WDDM `used` still counts a 600 MiB alias pool
+        // draining from placement 1: ~100 MiB headroom below target - reserve.
+        let draining_old = 600 << 20;
+        let protected = 128 << 20;
+        let base = Figures { system: 12 << 30, budget: 11 << 30, used: 0 };
+        let memory = Figures { used: base.target() - base.reserve() - (100 << 20), ..base };
+        assert!(!auto.fits(Some(memory), protected));
+        // Placement 1: nothing drains, nothing credited.
+        let credit_first = draining_alias_pool_bytes(1, draining_old, draining_old);
+        assert_eq!(credit_first, 0);
+        assert!(!auto.fits_isolation(Some(memory), protected, credit_first));
+        // A replacement credits the draining pool and keeps isolation.
+        let credit_replace = draining_alias_pool_bytes(2, draining_old, 0);
+        assert_eq!(credit_replace, draining_old);
+        assert!(auto.fits_isolation(Some(memory), protected, credit_replace));
+        assert_eq!(draining_alias_pool_bytes(2, 0, draining_old), draining_old);
+        // A truly starved card still refuses after the credit.
+        let starved = Figures { used: base.target() + draining_old, ..base };
+        assert!(!auto.fits_isolation(Some(starved), protected, credit_replace));
+        assert!(!auto.fits_isolation(None, protected, credit_replace));
+        // An explicit policy is never gated.
+        assert!(AliasPolicy::new(Some("26"), None, None).fits_isolation(None, protected, 0));
+    }
+
+    #[test]
+    fn rr_guides_are_kept_apart_only_while_isolated() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE};
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let guide = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 3840,
+            Height: 2160,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        assert!(rr_guide_target(&guide));
+        assert!(!rr_guide_target(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..guide }));
+        assert!(!rr_guide_target(&D3D12_RESOURCE_DESC { MipLevels: 2, ..guide }));
+        assert!(!rr_guide_target(&D3D12_RESOURCE_DESC { Width: 320, ..guide }));
+        assert!(!rr_guide_target(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..guide }));
+        let mut policy = AliasPolicy::new(Some(""), None, None);
+        assert!(!policy.isolates(&guide));
+        policy.guides = true;
+        assert!(policy.isolates(&guide));
+        assert!(!policy.degraded().isolates(&guide));
+    }
 
     /// CRITICAL INVARIANT: exact-page tiled isolation at 0.0. At 1.0 the
     /// alias pool grew from 2.18 GiB to 5.62 GiB (+3.44 GiB).

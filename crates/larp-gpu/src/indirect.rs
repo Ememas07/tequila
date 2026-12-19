@@ -607,6 +607,75 @@ pub(crate) const PART: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
 pub(crate) const PART_BYTES: u64 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u64;
 const SPLIT_BYTES: u64 = SPLIT as u64 * PART_BYTES;
 
+// `LARP_INDIRECT_ADAPTIVE_SPLIT=1` (opt-in): run only as many of the
+// [`SPLIT`] parts as the live render grid needs for the tile lists whose
+// layout is known. Adapted from VODKA v0.8.0 #4224, GPL-3.0-or-later.
+// TODO(post-merge): draw.rs computes `active_parts(adaptive_split_enabled(),
+// hash, threads, |layout| ...)` for a split dispatch and executes that many
+// parts (VODKA draw.rs 13394-13415, 13587-13595, 13782); register
+// LARP_INDIRECT_ADAPTIVE_SPLIT in manifest RUNTIME_ONLY.
+#[allow(dead_code)]
+pub(crate) fn adaptive_split_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
+}
+
+/// Only one-dimensional lists with a known entry layout. A texture by
+/// itself says nothing about how many times the writer can append a tile.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TileList {
+    Gather,
+    DecalReduce,
+    DecalResolve,
+}
+
+// Two equal lists, each one word per 16x16 tile. List 1 starts at
+// tilesW * tilesH (940c2635dc1312f4). Both index within their list by
+// group >> 3, or >> 2 for checkerboarding.
+#[allow(dead_code)]
+pub(crate) fn gather_groups((w, h): (u32, u32), mask: (u32, u32), list_bytes: u64) -> Option<u64> {
+    let grid = (w.div_ceil(16), h.div_ceil(16));
+    let tiles = u64::from(grid.0) * u64::from(grid.1);
+    (tiles != 0 && mask == grid && list_bytes == tiles * 2 * 4).then_some(tiles * 8)
+}
+
+// One word and one four-word mask per 8x8 group. The two variants
+// walk the same allocation from opposite ends. Allow 16x16 padding.
+#[allow(dead_code)]
+pub(crate) fn decal_groups((w, h): (u32, u32), list_bytes: u64, mask_bytes: u64) -> Option<u64> {
+    let dense = u64::from(w.div_ceil(8)) * u64::from(h.div_ceil(8));
+    let padded = u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) * 4;
+    [dense, padded].into_iter().find(|&n| n != 0 && list_bytes == n * 4 && mask_bytes == n * 16)
+}
+
+fn parts_for_groups(groups: u64) -> u32 {
+    let parts = groups.div_ceil(u64::from(PART));
+    if parts == 0 { SPLIT } else { parts.min(u64::from(SPLIT)) as u32 }
+}
+
+#[allow(dead_code)]
+pub(crate) fn active_parts(
+    enabled: bool,
+    hash: &str,
+    threads: Option<[u32; 3]>,
+    inspect: impl FnOnce(TileList) -> Option<u64>,
+) -> u32 {
+    if !enabled {
+        return SPLIT;
+    }
+    let layout = match (hash, threads) {
+        ("2dc364df5d3278b8" | "940c2635dc1312f4", Some([8, 4, 1])) => TileList::Gather,
+        ("1f1fbd86759b3da2" | "b96880482a17f632", Some([64, 1, 1])) => TileList::DecalReduce,
+        ("c4183d3cbee28e8e" | "e4a9f58e3acfcf7b", Some([64, 1, 1])) => TileList::DecalResolve,
+        // The shadow counts depend on content. Neither a reflection
+        // texture (possibly half size) nor Transmission establishes the
+        // writer's grid. This also leaves redirected water unchanged.
+        _ => return SPLIT,
+    };
+    inspect(layout).map_or(SPLIT, parts_for_groups)
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
@@ -711,18 +780,79 @@ pub(crate) enum Bound {
 /// ([`bound_split`]): by their writer's arithmetic the record can pass
 /// [`PART`] groups in x at a render size the layer gives.
 /// By hash, in order.
+///
+/// Only a dispatch whose pipeline reads the host's group base
+/// (`larp_shader::emit::USER_GROUP_BASE`) is ever split (`crate::draw`'s
+/// `based`): an entry whose pipeline does not is executed as made, as before
+/// it was listed, so no part re-runs groups from zero.
+///
+/// The full-resolution GI, reflection, volumetric, alpha, transmission and
+/// 1-RPP shadow passes past the original eleven come from tequila-smooth
+/// Wave 12E, after NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer
+/// 0b50429 + f4a371c): at native 2160p each passes 65,535 groups in x and
+/// was truncated when executed as made. The trail and in-scattering passes
+/// are from VODKA v0.8.0 #4224. GPL-3.0-or-later.
 const OVER: &[&str] = &[
+    "002e93a6cc2aa355", // Lamp shadow trace (1/2 rate): by content; .interface group-base
+    "03e3e26783a5799b", // CS_RayBudgeting_Cull_RayBinning: 129,600 at 2160p full-res
+    "049459e0c78e0d50", // CS_RayPrePass_Water: 129,600 at 2160p full-res
+    "04e36794ef6fdf63", // CS_DenoiseShadowMask: by content
+    "07c93bfb77fecebb", // Lamp shadow trace (packed): by content; .interface group-base
+    "09a73f5bcb3ee2e8", // CS_RayBudgeting_Fill: 129,600 at 2160p full-res
+    "0e64f14fae060d04", // Lamp shadow trace (1/4 rate): by content; .interface group-base
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning: 259,200 at 2160p full-res
+    "0ffd3b911e35e7d0", // TemporalResolve1_Opaque_FrameStatistics: 129,600 at 2160p full-res
+    "11276d0c8bbe180a", // CS_RayPrePass_Water_SSR: 129,600 at 2160p full-res
+    "1250dc0656b3c091", // RTShadowTrace32TemporalHQ_Tiled (1 RPP): 129,600 at 2160p
+    "1963cfb471a3cf19", // CS_DenoiseShadowMaskPacked: by content
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
+    "2d16a9b30ad8b6bb", // CS_BilateralBlurAndUpdateHistory: 129,600 at 2160p full-res
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+    "3257f01e42c55983", // CS_ResolveVBuffer_Voxels: 259,200 at 2160p full-res
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "381b0f5373ee35d4", // CS_ResolveVBuffer: 259,200 at 2160p full-res
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar: 259,200 at 2160p full-res
+    "3b91b8b7fbd36f87", // CS_ResolveGBuffer_Water: 259,200 at 2160p full-res
+    "4e816e1ef600ddcf", // TraceShadowRays_Fullres: by content
+    "534b3645dd344ab2", // RTShadowTrace32HQ_TiledFarOnly (1 RPP): 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
+    "6547aeeef562cc81", // TemporalResolve1_Opaque: 129,600 at 2160p full-res
+    "6fad2980c2774c90", // CS_UpdateHistory: 129,600 at 2160p full-res
+    "7168dd781ca7efb9", // CS_RayPrePass_Opaque_SSR: 129,600 at 2160p full-res
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
+    "813783478ebb80e6", // RTShadowTrace32TemporalHQ_TiledFarOnly (1 RPP): 129,600 at 2160p
+    "8673201660135e58", // CS_DeferredFallbacksWater_SkyProbe: 129,600 at 2160p full-res
+    "88def822f75bd744", // CS_RayBudgeting_Cull: 129,600 at 2160p full-res
+    "89ed0b981f99573c", // CS_ResolveVolumetrics: 129,600 at 2160p full-res
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "96ccb14ef981fd85", // Lamp shadow trace (1/8 rate): by content; .interface group-base
+    "9a33a94e28209a2f", // CS_TemporalResolve2_Water: 129,600 at 2160p full-res
+    "a41f0b553a07e79d", // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly: 86,400 at 5120x2160
+    "a6478bc7f3711c07", // CS_ResolveGBuffer_Opaque: 259,200 at 2160p full-res
+    "a7ea75e2653e54d1", // CS_DenoiseShadowMaskLDS: by content
+    "b1eb5db361c10621", // Lamp shadow blur (unpacked): by content
+    "b7953a05b189dfc1", // CS_DeferredFallbacksAlpha_SkyProbe: 129,600 at 2160p full-res
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
+    "bb85ae39b74872a7", // CS_ResolveGBuffer_Alpha: 259,200 at 2160p full-res
+    "c07823591d4c66c0", // Lamp shadow blur (packed): by content
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
+    "cdaa46da629ca631", // TemporalResolve1_Water: 129,600 at 2160p full-res
+    "d2b169b82f67ec5b", // CS_RayPrePass_Alpha: 129,600 at 2160p full-res
+    "dbdbf36298727135", // Lamp shadow trace (full rate): by content; .interface group-base
+    "dce085c07b9414b6", // CS_BilateralBlur: 129,600 at 2160p full-res
+    "dd411d22d78b3625", // CS_GenerateRayBins: 129,600 at 2160p full-res
     "e4a9f58e3acfcf7b", // ProjDecalResolve_Scalarized
+    "e6ac855a4cddb16d", // CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard: by content
+    "eb9a057a81d18c42", // CS_TraceShadowRays_ScreenSpaceOnlyFullRes: by content
+    "edb8e66237fc38e6", // CS_RayPrePass_Alpha_SSR: 129,600 at 2160p full-res
+    "fb515ca95d694c18", // RTShadowTrace32HQ_Tiled (1 RPP): 129,600 at 2160p
+    "fd8393c7f4e0e3da", // CS_RayPrePass_Opaque: 129,600 at 2160p full-res
+    "ffd9788ba9fec033", // RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled: 86,400 at 5120x2160
 ];
 
 /// The programs whose record's bound is read ([`Bound`]), by hash, in
@@ -815,15 +945,15 @@ const BOUNDED: &[(&str, Bound)] = &[
 
 /// RT lighting dispatches that normally bypass the clamp. Adapted from
 /// shadow9owo's iceboerg00/larp-amd#873 (82e580c). Keep sorted by hash.
+/// RaytraceVBuffer_ShaderBinning (and `_WithFar`) moved to [`OVER`]
+/// (tequila-smooth Wave 12E): they are executed in parts instead.
 const GUARDED: &[&str] = &[
     "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
     "0f9382de73901605", // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
-    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
     "117143a278e9a631", // ScreenSpaceBentConesCheckerboard
     "306e8053bb5c7b83", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
     "3592426e3e9142d8", // Primary_GatherVBuffer_WithFar
     "36f04a4ed0ad1d9b", // GatherAlphaVBuffer_WithFar
-    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
     "3adb6fc86da11a5b", // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
     "3d121c93c7f9a057", // GatherAlphaVBuffer
     "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
@@ -1153,6 +1283,109 @@ mod guarded_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_parts_round_up_and_preserve_the_full_clamp_limit() {
+        assert_eq!(parts_for_groups(0), SPLIT);
+        assert_eq!(parts_for_groups(65_535), 1);
+        assert_eq!(parts_for_groups(65_536), 2);
+        for n in 1..=SPLIT {
+            let edge = u64::from(n * PART);
+            assert_eq!(parts_for_groups(edge - 1), n);
+            assert_eq!(parts_for_groups(edge), n);
+            assert_eq!(parts_for_groups(edge + 1), (n + 1).min(SPLIT));
+        }
+        assert_eq!(parts_for_groups(u64::MAX), SPLIT);
+    }
+
+    #[test]
+    fn adaptive_lists_use_the_current_render_grid() {
+        // Revisit a smaller grid after an ultrawide one. Neither the
+        // display nor a previous dispatch sets the bound.
+        for (w, h, x, y, gather, decal) in [
+            (1280, 720, 80, 45, 1, 1),
+            (1920, 1080, 120, 68, 1, 1),
+            (1920, 1089, 120, 69, 2, 1),
+            (2560, 1440, 160, 90, 2, 1),
+            (3440, 1440, 215, 90, 3, 2),
+            (3840, 2160, 240, 135, 4, 2),
+            (3840, 2176, 240, 136, 4, 2),
+            (5120, 2160, 320, 135, 6, 3),
+            (7680, 4320, 480, 270, 6, 6),
+            (1279, 719, 80, 45, 1, 1),
+        ] {
+            let tiles = u64::from(x) * u64::from(y);
+            let groups = gather_groups((w, h), (x, y), tiles * 8).unwrap();
+            assert_eq!(groups, tiles * 8);
+            assert_eq!(parts_for_groups(groups), gather, "{w}x{h}");
+            let groups = decal_groups((w, h), tiles * 16, tiles * 64).unwrap();
+            assert_eq!(groups, tiles * 4);
+            assert_eq!(parts_for_groups(groups), decal, "{w}x{h}");
+        }
+        assert_eq!(decal_groups((1920, 1080), 32_400 * 4, 32_400 * 16), Some(32_400));
+        assert_eq!(decal_groups((2048, 2048), 65_536 * 4, 65_536 * 16), Some(65_536));
+    }
+
+    #[test]
+    fn adaptive_lists_require_matching_capacities() {
+        assert_eq!(gather_groups((0, 720), (0, 45), 0), None);
+        assert_eq!(gather_groups((1280, 720), (45, 80), 28_800), None);
+        assert_eq!(gather_groups((1280, 720), (80, 45), 65_280), None);
+        assert_eq!(gather_groups((1280, 720), (80, 45), 14_400), None);
+        assert_eq!(decal_groups((1280, 0), 0, 0), None);
+        assert_eq!(decal_groups((1280, 720), 14_400 * 4, 14_399 * 16), None);
+        assert_eq!(decal_groups((1280, 720), 14_400 * 4 + 1, 14_400 * 16), None);
+        assert_eq!(decal_groups((u32::MAX, u32::MAX), 4, 16), None);
+    }
+
+    #[test]
+    fn adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list() {
+        for &hash in OVER {
+            let (shape, layout) = match hash {
+                "2dc364df5d3278b8" | "940c2635dc1312f4" => ([8, 4, 1], TileList::Gather),
+                "1f1fbd86759b3da2" | "b96880482a17f632" => ([64, 1, 1], TileList::DecalReduce),
+                "c4183d3cbee28e8e" | "e4a9f58e3acfcf7b" => ([64, 1, 1], TileList::DecalResolve),
+                _ => {
+                    for shape in [[8, 4, 1], [64, 1, 1], [8, 8, 1]] {
+                        assert_eq!(active_parts(true, hash, Some(shape), |_| unreachable!()), SPLIT);
+                    }
+                    continue;
+                }
+            };
+            assert_eq!(active_parts(false, hash, Some(shape), |_| unreachable!()), SPLIT);
+            assert_eq!(active_parts(true, hash, Some(shape), |_| None), SPLIT);
+            for other in [None, Some([8, 4, 2]), Some([1, 64, 1])] {
+                assert_eq!(active_parts(true, hash, other, |_| unreachable!()), SPLIT);
+            }
+            for (groups, expected) in [(65_280, 1), (115_200, 2), (345_600, SPLIT)] {
+                let n = active_parts(true, hash, Some(shape), |actual| {
+                    assert_eq!(actual, layout);
+                    Some(groups)
+                });
+                assert_eq!(n, expected, "{hash}");
+            }
+        }
+        for hash in ["9a33a94e28209a2f", "unknown"] {
+            assert_eq!(active_parts(true, hash, Some([8, 4, 1]), |_| unreachable!()), SPLIT);
+        }
+    }
+
+    #[test]
+    fn over_table_is_sorted_disjoint_and_splits_4k_passes() {
+        assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]), "OVER must be strictly sorted");
+        // The original eleven, Wave 12E's 46 and VODKA #4224's three.
+        assert_eq!(OVER.len(), 60);
+        for &h in OVER {
+            assert_eq!(h.len(), 16, "{h}");
+            assert!(h.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{h}");
+            assert_eq!(bounded(h), None, "{h} must split in parts");
+            assert!(BOUNDED.binary_search_by(|(b, _)| (*b).cmp(h)).is_err(), "{h} in both OVER and BOUNDED");
+            assert!(!guarded(h), "{h} in both OVER and GUARDED");
+        }
+        for h in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert_eq!(bounded(h), None, "{h}");
+        }
+    }
 
     #[test]
     fn both_final_gathers_split_through_native_5k2k() {
