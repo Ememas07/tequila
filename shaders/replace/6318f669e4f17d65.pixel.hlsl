@@ -142,8 +142,11 @@ float radial_weight(float2 uv)
 {
     float x = max(0.0f, radius(uv, c[37], c[39], c[40]));
     // Cap exponent so extreme radii cannot overflow exp2() to +Inf and poison rgb with NaN/Inf.
-    float outer = (x > 1.0f) ? exp2(min(mad(10.0f, x, -20.0f), 120.0f)) : 0.0f;
-    float ramp = x < 1.0f ? 1.0f - exp2(-10.0f * x) : 0.998049974f + outer;
+    bool inner = x < 1.0f;
+    float power = exp2(inner ? -10.0f * x : min(mad(10.0f, x, -20.0f), 120.0f));
+    // Exactly at the boundary the outer contribution is zero.
+    float outer = x > 1.0f ? power : 0.0f;
+    float ramp = inner ? 1.0f - power : 0.998049974f + outer;
     return c[38].w * ramp;
 }
 
@@ -230,22 +233,22 @@ float3 film_curve(float3 color)
     return saturate(mad(numer, select(safe, rcp(denom), 0.0f), -b.w) * a.z);
 }
 
-float apply_curve(float x)
+float apply_curve(float x, float2 slopes)
 {
     bool below = c[83].x > x;
     if (below || c[83].y < x)
     {
         float2 endpoint = select(below, c[83].xz, c[83].yw);
-        return mad(select(below, c[84].x, c[84].y), x - endpoint.x, endpoint.y);
+        return mad(select(below, slopes.x, slopes.y), x - endpoint.x, endpoint.y);
     }
     return curve.SampleLevel(s1, mad(c[80].y, x, c[80].z), 0).x;
 }
 
 float grade_weight(float z, float4 range, float bias)
 {
-    float nearWeight = saturate((z - range.x) * range.y);
-    float farWeight = saturate(-range.w * (z - range.z) + 1.0f);
-    return saturate((range.z > z ? nearWeight : farWeight) + bias);
+    float nearWeight = (z - range.x) * range.y;
+    float farWeight = -range.w * (z - range.z) + 1.0f;
+    return saturate(saturate(range.z > z ? nearWeight : farWeight) + bias);
 }
 
 float3 grade(float3 color, float2 uv)
@@ -300,7 +303,10 @@ float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter
         x = guarded_mul(c[82].xxx, exp2(power));
     }
     if (asuint(c[80].x) != 0u)
-        x = float3(apply_curve(x.r), apply_curve(x.g), apply_curve(x.b));
+    {
+        float2 slopes = c[84].xy;
+        x = float3(apply_curve(x.r, slopes), apply_curve(x.g, slopes), apply_curve(x.b, slopes));
+    }
     return grade(x, tc.xy);
 }
 
@@ -358,7 +364,8 @@ float4 main(noperspective float4 pos : SV_Position,
 
     float3 rgb = spatial_gain(uv, mad(1.0f - over.a, source, over.rgb), meterV, meterH);
 
-    bool radial = asuint(c[38].w) != 0u;
+    float4 radialTint = c[38];
+    bool radial = asuint(radialTint.w) != 0u;
     float weight = radial ? radial_weight(uv) : 0.0f;
     if (asuint(c[5].x) != 0u)
     {
@@ -370,7 +377,7 @@ float4 main(noperspective float4 pos : SV_Position,
     rgb = finite_hdr(gain * rgb);
     float lum = luma(rgb);
     if (radial)
-        rgb = mad(mad(c[38].rgb, rgb, -rgb), weight, rgb);
+        rgb = mad(mad(radialTint.rgb, rgb, -rgb), weight, rgb);
 
     // Raster positions are nonnegative. The two paths use the same noise
     // texel for bloom jitter and final dither, including the frame mask.
