@@ -176,6 +176,9 @@
 //   Committed: triangle pointer v33, t max v28, cap flag v51. The candidate: t v48, the
 //   kind v52, the bit v54 (0), triangle pointer v31.
 
+// Two-query facing walk: Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later.
+#include "facing_walk.hlsli"
+
 static uint _587;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -2435,14 +2438,24 @@ void comp_main()
                             else
                             {
                                 bool _2013 = !any(isnan(float3(_658, _661, _664))) && directionValid;
-                                if (_2013)
+                                // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                // Read: F only as X > F and B < F on a hit or a capped lane, X = 0.001 + cb +448.w (_2094).
+                                bool cap_ok4 = _cap >= 65535u;
+                                float x4 = 0.001000000047497451305389404296875f + asfloat(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0));
+                                FacingFast ff4 = facing_walk_needed();
+                                if (_2013 && cap_ok4)
+                                {
+                                    ff4 = facing_fast(_38, float3(_658, _661, _664), float3(_460, _471, _476), 10000.0f, 1176256512u, true, facing_band_end(x4, 1176256512u, 10000.0f), false);
+                                }
+                                bool walk4 = facing_walks(_2013, ff4);
+                                if (walk4)
                                 {
                                     RayDesc _13ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
                                     // Site 4 (console entry 0x2ff0): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
                                     insideQuery.TraceRayInline(_38, 2u, 255u, _13ident);
                                 }
                                 uint _2019;
-                                _2019 = 1176256512u;
+                                _2019 = facing_front0(ff4, 1176256512u);
                                 uint _2020;
                                 bool _3983;
                                 bool _4449;
@@ -2452,7 +2465,7 @@ void comp_main()
                                 for (;;)
                                 {
                                     bool _2022;
-                                    if (_2013)
+                                    if (walk4)
                                     {
                                         bool _2021 = insideQuery.Proceed();
                                         _2022 = _2021;
@@ -2499,12 +2512,17 @@ void comp_main()
                                 {
                                     bool _2049;
                                     float _2050;
-                                    if (_2013)
+                                    if (walk4)
                                     {
                                         uint _2046 = insideQuery.CommittedStatus();
                                         float _2048 = insideQuery.CommittedRayT();
                                         _2049 = _2046 == 1u;
                                         _2050 = _2048;
+                                    }
+                                    else if (_2013)
+                                    {
+                                        _2049 = ff4.hit;
+                                        _2050 = ff4.t;
                                     }
                                     else
                                     {
@@ -2607,14 +2625,24 @@ void comp_main()
                                 if (0u == (_1936 | _2128))
                                 {
                                     bool _2203 = !any(isnan(float3(_658, _661, _664))) && directionValid;
-                                    if (_2203)
+                                    // Facing walk (facing_walk.hlsli): two opaque queries; the walk runs only for the lanes they do not answer.
+                                    // Read: F only as X > F and B < F on a hit or a capped lane, X = cb +448.w + D (_2246).
+                                    bool cap_ok5 = _cap >= 65535u;
+                                    float x5 = asfloat(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 448u), 2147483584u) >> 2u) + 3u) * 4 + 0)) + asfloat(_1938);
+                                    FacingFast ff5 = facing_walk_needed();
+                                    if (_2203 && cap_ok5)
+                                    {
+                                        ff5 = facing_fast(_38, float3(_658, _661, _664), float3(_460, _471, _476), 10000.0f, 1176256512u, true, facing_band_end(x5, 1176256512u, 10000.0f), false);
+                                    }
+                                    bool walk5 = facing_walks(_2203, ff5);
+                                    if (walk5)
                                     {
                                         RayDesc _14ident = {float3(_658, _661, _664), 0.0f, float3(_460, _471, _476), 10000.0f};
                                         // Site 5 (console entry 0x39f8): structure view 2, flags RAY_FLAG_FORCE_NON_OPAQUE, mask 0xff; its candidate body runs in the Proceed() loop; told by the diagnostics build's counters.
                                         insideQuery.TraceRayInline(_38, 2u, 255u, _14ident);
                                     }
                                     uint _2208;
-                                    _2208 = 1176256512u;
+                                    _2208 = facing_front0(ff5, 1176256512u);
                                     uint _2209;
                                     bool _3987;
                                     bool _4452;
@@ -2624,7 +2652,7 @@ void comp_main()
                                     for (;;)
                                     {
                                         bool _2211;
-                                        if (_2203)
+                                        if (walk5)
                                         {
                                             bool _2210 = insideQuery.Proceed();
                                             _2211 = _2210;
@@ -2668,12 +2696,17 @@ void comp_main()
                                     {
                                         bool _2217;
                                         float _2218;
-                                        if (_2203)
+                                        if (walk5)
                                         {
                                             uint _2214 = insideQuery.CommittedStatus();
                                             float _2216 = insideQuery.CommittedRayT();
                                             _2217 = _2214 == 1u;
                                             _2218 = _2216;
+                                        }
+                                        else if (_2203)
+                                        {
+                                            _2217 = ff5.hit;
+                                            _2218 = ff5.t;
                                         }
                                         else
                                         {
