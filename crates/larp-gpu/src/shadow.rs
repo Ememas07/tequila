@@ -457,6 +457,12 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
+/// Whether optional VRAM copy placement (`card_for`, `window_mapped_for`) is
+/// allowed at the current streaming pressure level.
+fn pressure_allows_card_alloc(pressure_level: u32) -> bool {
+    pressure_level == 0
+}
+
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
@@ -466,9 +472,9 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // Only while the card has room by the layer's budget
+    // Only while VRAM pressure is calm, the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
+    if !pressure_allows_card_alloc(crate::cardmem::pressure_level()) || !crate::cardmem::may_place(size) {
         *spilled = true;
         return None;
     }
@@ -569,7 +575,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
+    let room = pressure_allows_card_alloc(crate::cardmem::pressure_level()) && crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
@@ -2282,10 +2288,17 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let sampled = std::cell::Cell::new(None);
+    let card = crate::cardmem::figures();
+    let pressure = crate::cardmem::pressure_level();
     let_go_idle_with(
         &LOOSE,
         &CARDED,
-        crate::host::sample_shadow_ram,
+        |have_windows| {
+            let available = crate::host::sample_shadow_ram(have_windows);
+            sampled.set(available);
+            available
+        },
         |s, idle_ms| {
             // A window of memory the GPU owns holds its bytes alone: kept.
             !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
@@ -2297,9 +2310,10 @@ pub(crate) fn let_go_idle() {
         },
         retire_idle,
     );
+    let_go_idle_carded(sampled.get(), card, pressure);
 }
 
-/// The frames a window goes unasked before it is let go
+/// The frames a window or carded copy goes unasked before it is let go
 /// ([`let_go_idle`], [`unmapped`]).
 const IDLE_FRAMES: u64 = 4;
 
@@ -2316,21 +2330,204 @@ fn unreferenced(s: &Shadow) -> bool {
 }
 
 /// How long a window goes unasked before [`let_go_idle`] lets it go: the
-/// RAM-dependent time (`crate::host::ram_idle_ms`), at most
-/// [`CARD_PRESSED_IDLE_MS`] while the card's memory in use passes 60% of
-/// its budget (`crate::cardmem`; windows the CPU writes may be in it).
+/// RAM-dependent time (`crate::host::ram_idle_ms`), shortened under VRAM use
+/// or streaming pressure (`crate::cardmem`).
 fn idle_ms(available: Option<u64>) -> u64 {
-    idle_ms_on_card(crate::host::ram_idle_ms(available), crate::cardmem::figures())
+    idle_ms_on_card_with_pressure(
+        crate::host::ram_idle_ms(available),
+        crate::cardmem::figures(),
+        crate::cardmem::pressure_level(),
+    )
 }
 
 /// See [`idle_ms`].
 const CARD_PRESSED_IDLE_MS: u64 = 3_000;
+/// Budget ceiling at or below which idle carded copies are also reclaimed
+/// before pressure starts (e.g. 12 GiB cards). Does not alter `SHARE_UNDER`.
+const CARD_LOW_BUDGET_BYTES: u64 = 12 << 30;
+const CARD_TIGHT_IDLE_MS: u64 = 2_000;
+const CARD_PRESSURE_IDLE_MS: u64 = 1_000;
+const CARD_HIGH_PRESSURE_IDLE_MS: u64 = 500;
+const CARD_CALM_LOW_BUDGET_IDLE_MS: u64 = 10_000;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn idle_ms_on_card(idle_ms: u64, card: Option<crate::cardmem::Figures>) -> u64 {
-    match card {
-        Some(f) if f.budget != 0 && u128::from(f.used) * 10 > u128::from(f.budget) * 6 => idle_ms.min(CARD_PRESSED_IDLE_MS),
-        _ => idle_ms,
+    idle_ms_on_card_with_pressure(idle_ms, card, 0)
+}
+
+fn idle_ms_on_card_with_pressure(
+    idle_ms: u64,
+    card: Option<crate::cardmem::Figures>,
+    pressure: u32,
+) -> u64 {
+    let mut cap = idle_ms;
+    if let Some(f) = card
+        && f.budget != 0
+    {
+        if u128::from(f.used) * 10 > u128::from(f.budget) * 6 {
+            cap = cap.min(CARD_PRESSED_IDLE_MS);
+        }
+        if f.budget <= CARD_LOW_BUDGET_BYTES && u128::from(f.used) * 10 > u128::from(f.budget) * 7 {
+            cap = cap.min(CARD_TIGHT_IDLE_MS);
+        }
     }
+    if pressure >= 2 {
+        cap = cap.min(CARD_HIGH_PRESSURE_IDLE_MS);
+    } else if pressure == 1 {
+        cap = cap.min(CARD_PRESSURE_IDLE_MS);
+    }
+    cap
+}
+
+/// Idle timeout for reclaiming unreferenced carded `BUFFERS` mirrors
+/// (`card_for`), or `None` when VRAM is roomy and calm.
+fn carded_idle_ms(
+    ram_idle_ms: u64,
+    card: Option<crate::cardmem::Figures>,
+    pressure: u32,
+) -> Option<u64> {
+    let effective = idle_ms_on_card_with_pressure(ram_idle_ms, card, pressure);
+    if pressure >= 1 {
+        return Some(effective);
+    }
+    let f = card?;
+    if f.budget == 0 {
+        return None;
+    }
+    if u128::from(f.used) * 10 > u128::from(f.budget) * 6 {
+        return Some(effective);
+    }
+    if f.budget <= CARD_LOW_BUDGET_BYTES {
+        return Some(effective.max(CARD_CALM_LOW_BUDGET_IDLE_MS));
+    }
+    None
+}
+
+/// Pure eligibility predicate for evicting a carded mirrored copy in `BUFFERS`.
+#[allow(clippy::too_many_arguments)]
+fn card_evictable_state(
+    window: bool,
+    owned: bool,
+    fed: bool,
+    uploaded: bool,
+    pieces: bool,
+    taken: bool,
+    has_card: bool,
+    has_pending: bool,
+    has_dirty: bool,
+    has_sent: bool,
+    unreferenced: bool,
+    idle: bool,
+) -> bool {
+    !window
+        && !owned
+        && !fed
+        && !uploaded
+        && !pieces
+        && !taken
+        && has_card
+        && !has_pending
+        && !has_dirty
+        && !has_sent
+        && unreferenced
+        && idle
+}
+
+fn card_evictable(s: &Shadow, idle_ms: u64) -> bool {
+    let Some(card) = &s.card else { return false };
+    card_evictable_state(
+        s.window,
+        s.owned,
+        s.fed,
+        s.uploaded.is_some(),
+        s.pieces,
+        s.taken,
+        true,
+        s.has_pending.load(Ordering::Acquire),
+        card.has_dirty.load(Ordering::Acquire),
+        card.has_sent.load(Ordering::Acquire),
+        unreferenced(s),
+        crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES),
+    )
+}
+
+/// Reclaims idle, unreferenced, non-pending carded mirrored title buffers
+/// (`card_for`, `Pool::Copies`) from `BUFFERS` behind the GPU fence.
+fn let_go_idle_carded(available: Option<u64>, card: Option<crate::cardmem::Figures>, pressure: u32) {
+    let Some(card_idle_ms) = carded_idle_ms(crate::host::ram_idle_ms(available), card, pressure) else {
+        return;
+    };
+    let candidates: Vec<(u64, u64, std::sync::Weak<Shadow>)> = {
+        let Ok(carded) = CARDED.try_lock() else { return };
+        carded
+            .iter()
+            .filter_map(|weak| {
+                let s = weak.upgrade()?;
+                card_evictable(&s, card_idle_ms).then_some((s.start, s.id, weak.clone()))
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers_mut();
+        let radix_on = shadow_radix_enabled();
+        let mut gone = Vec::new();
+        for (start, id, weak) in candidates {
+            let target = weak.as_ptr();
+            let evict_key = {
+                let BuffersMut { map: map_guard, mirror, .. } = &mut map;
+                let Some((&key, entry)) = map_guard
+                    .range_mut((start, 0)..=(start, usize::MAX))
+                    .find(|(_, entry)| {
+                        entry
+                            .shadow
+                            .as_ref()
+                            .is_some_and(|s| s.id == id && std::ptr::eq(Arc::as_ptr(s), target))
+                    })
+                else {
+                    continue;
+                };
+                let Some(shadow) = entry.shadow.as_ref() else { continue };
+                let radix_holds =
+                    radix_on && mirror.handles.get(&key).is_some_and(radix::RadixHandle::has_shadow);
+                let expected_refs = 1 + usize::from(radix_holds);
+                if Arc::strong_count(shadow) != expected_refs || !card_evictable(shadow, card_idle_ms) {
+                    continue;
+                }
+                let end = entry.end;
+                let old = entry.shadow.take();
+                old.map(|old| (key, end, old))
+            };
+            if let Some((key, end, old)) = evict_key {
+                map.radix_shadow(key);
+                crate::descriptor::stage::changed(key.0, end);
+                gone.push(old);
+            }
+        }
+        gone
+    };
+    if gone.is_empty() {
+        return;
+    }
+    let went = gone.len();
+    let bytes: u64 = gone.iter().filter_map(|s| s.card.as_ref().map(|c| c.size)).sum();
+    for shadow in gone {
+        crate::host::retire(shadow);
+    }
+    tracing::info!(
+        reclaimed = went,
+        reclaimed_mb = bytes >> 20,
+        pressure,
+        idle_ms = card_idle_ms,
+        carded_mb = CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+        carded_hash_mb = CARD_BYTES[1].load(Ordering::Relaxed) >> 20,
+        mapped_windows_mb = MAPPED[0].load(Ordering::Relaxed) >> 20,
+        owned_mb = OWNED_LIVE[1].load(Ordering::Relaxed) >> 20,
+        uploaded_mb = UPLOADED_LIVE[1].load(Ordering::Relaxed) >> 20,
+        "sweep: reclaimed idle carded title buffer copies"
+    );
 }
 
 /// Title memory `[at, at + len)` went back to the streaming allocator
@@ -2552,7 +2749,7 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || self.card.is_some() {
             crate::host::note_used(&self.used);
         }
     }
@@ -5996,6 +6193,9 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
+    if shadow.card.is_some() {
+        crate::host::note_used(&shadow.used);
+    }
     if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
@@ -7187,12 +7387,55 @@ mod idle_sweep_tests {
         assert_eq!(idle_ms_on_card(10_000, None), 10_000);
         assert_eq!(idle_ms_on_card(10_000, card(6 * GIB, 10 * GIB)), 10_000);
         assert_eq!(idle_ms_on_card(10_000, card(6 * GIB + 1, 10 * GIB)), CARD_PRESSED_IDLE_MS);
-        assert_eq!(idle_ms_on_card(5_000, card(9 * GIB, 10 * GIB)), CARD_PRESSED_IDLE_MS);
+        assert_eq!(idle_ms_on_card(5_000, card(10 * GIB, 16 * GIB)), CARD_PRESSED_IDLE_MS);
+        // On <= 12 GiB past 70% used, idle time tightens further to CARD_TIGHT_IDLE_MS.
+        assert_eq!(idle_ms_on_card(5_000, card(9 * GIB, 10 * GIB)), CARD_TIGHT_IDLE_MS);
         // Shorter RAM-pressed times stand.
-        assert_eq!(idle_ms_on_card(2_000, card(9 * GIB, 10 * GIB)), 2_000);
+        assert_eq!(idle_ms_on_card(1_000, card(9 * GIB, 10 * GIB)), 1_000);
         // No budget: no pressure signal.
         assert_eq!(idle_ms_on_card(10_000, card(9 * GIB, 0)), 10_000);
         assert_eq!(idle_ms_on_card(10_000, card(u64::MAX, u64::MAX - 1)), CARD_PRESSED_IDLE_MS);
+    }
+
+    #[test]
+    fn pressure_and_low_budget_tighten_copies_placement_and_reclaim() {
+        let card = |used, budget| Some(crate::cardmem::Figures { budget, system: budget, used });
+        const GIB: u64 = 1 << 30;
+
+        // Pressure gates new optional carded/mapped Pool::Copies allocations.
+        assert!(pressure_allows_card_alloc(0));
+        assert!(!pressure_allows_card_alloc(1));
+        assert!(!pressure_allows_card_alloc(3));
+
+        // 12 GiB card past 70% tightens idle timeout to 2 s; pressure 1 -> 1 s; pressure 2+ -> 0.5 s.
+        assert_eq!(idle_ms_on_card_with_pressure(10_000, card(9 * GIB, 12 * GIB), 0), CARD_TIGHT_IDLE_MS);
+        assert_eq!(idle_ms_on_card_with_pressure(10_000, card(5 * GIB, 12 * GIB), 0), 10_000);
+        assert_eq!(idle_ms_on_card_with_pressure(10_000, card(5 * GIB, 16 * GIB), 1), CARD_PRESSURE_IDLE_MS);
+        assert_eq!(idle_ms_on_card_with_pressure(10_000, card(5 * GIB, 16 * GIB), 2), CARD_HIGH_PRESSURE_IDLE_MS);
+        assert_eq!(idle_ms_on_card_with_pressure(250, card(5 * GIB, 16 * GIB), 2), 250);
+
+        // Carded BUFFERS reclaim stays off on roomy calm cards, enables on <= 12 GiB, >60%, or pressure >= 1.
+        assert_eq!(carded_idle_ms(10_000, None, 0), None);
+        assert_eq!(carded_idle_ms(10_000, card(9 * GIB, 16 * GIB), 0), None);
+        assert_eq!(carded_idle_ms(10_000, card(10 * GIB, 16 * GIB), 0), Some(CARD_PRESSED_IDLE_MS));
+        assert_eq!(carded_idle_ms(10_000, card(5 * GIB, 12 * GIB), 0), Some(CARD_CALM_LOW_BUDGET_IDLE_MS));
+        assert_eq!(carded_idle_ms(10_000, card(9 * GIB, 12 * GIB), 0), Some(CARD_TIGHT_IDLE_MS));
+        assert_eq!(carded_idle_ms(10_000, card(10 * GIB, 16 * GIB), 1), Some(CARD_PRESSURE_IDLE_MS));
+        assert_eq!(carded_idle_ms(10_000, card(10 * GIB, 16 * GIB), 3), Some(CARD_HIGH_PRESSURE_IDLE_MS));
+
+        // Eviction predicate rejects every non-mirror or in-flight/referenced state.
+        assert!(card_evictable_state(false, false, false, false, false, false, true, false, false, false, true, true));
+        for bit in 0..12 {
+            let mut flags = [false, false, false, false, false, false, true, false, false, false, true, true];
+            flags[bit] = !flags[bit];
+            assert!(
+                !card_evictable_state(
+                    flags[0], flags[1], flags[2], flags[3], flags[4], flags[5],
+                    flags[6], flags[7], flags[8], flags[9], flags[10], flags[11],
+                ),
+                "flipping flag {bit} must prevent eviction"
+            );
+        }
     }
 
     #[test]

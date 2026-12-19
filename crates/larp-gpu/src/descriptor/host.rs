@@ -988,8 +988,8 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
     Some((stride, raw, format.0 as u32))
 }
 
-fn view_stride(view: &View) -> Option<u32> {
-    let (stride, raw, format) = view_elements(view)?;
+fn stride_from_elements(elements: Option<(u32, bool, u32)>) -> Option<u32> {
+    let (stride, raw, format) = elements?;
     Some(if stride > 0 {
         stride
     } else if raw {
@@ -997,6 +997,20 @@ fn view_stride(view: &View) -> Option<u32> {
     } else {
         crate::resource::element(format).map_or(0, |(bytes, _)| bytes as u32)
     })
+}
+
+fn kind_from_elements(elements: Option<(u32, bool, u32)>) -> u32 {
+    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    match elements {
+        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
+        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+fn view_stride(view: &View) -> Option<u32> {
+    stride_from_elements(view_elements(view))
 }
 
 // t255 layout adapted from lemonteaau's iceboerg00/larp-amd#209 via
@@ -1010,13 +1024,9 @@ fn stride_word(stride: Option<u32>, kind: u32, constant: bool, amd: bool) -> u32
     }
 }
 
+#[cfg(test)]
 fn view_kind(view: &View) -> u32 {
-    use larp_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
-    match view_elements(view) {
-        Some((0, false, 3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62)) => VIEW_INTEGER,
-        Some((0, false, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)) => VIEW_INTEGER | VIEW_SIGNED,
-        _ => 0,
-    }
+    kind_from_elements(view_elements(view))
 }
 
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
@@ -2891,6 +2901,16 @@ impl HostHeap {
     /// buffers from the heap: its element stride in the table, and whether
     /// it is a buffer view at all.
     fn note_buffer(&self, index: u32, publication: Option<(&View, By)>) {
+        let elements = publication.and_then(|(view, _)| view_elements(view));
+        self.note_buffer_with(index, publication, elements);
+    }
+
+    fn note_buffer_with(
+        &self,
+        index: u32,
+        publication: Option<(&View, By)>,
+        elements: Option<(u32, bool, u32)>,
+    ) {
         if self.sampler {
             return;
         }
@@ -2906,8 +2926,8 @@ impl HostHeap {
             }
             _ => {}
         }
-        let stride = view.and_then(view_stride);
-        let kind = view.map_or(0, view_kind);
+        let stride = stride_from_elements(elements);
+        let kind = kind_from_elements(elements);
         let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.amd);
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
@@ -3860,10 +3880,11 @@ impl HostHeap {
             // Radeon, and with the mirror (`LARP_OPT_VIEW_MIRROR`), so no
             // wave reads a texture still in the slot as a buffer (ordering
             // from larp-more-better v0.6.1, GPL-3.0-or-later).
+            let elements = view_elements(&view);
             let publish_late = (self.amd || self.mirror.is_some())
-                && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
+                && (matches!(view, View::Constant(..)) || elements.is_some());
             if !publish_late {
-                self.note_buffer(index, Some((&view, by)));
+                self.note_buffer_with(index, Some((&view, by)), elements);
             }
             // A view of a texture object that has no host copy yet waits
             // for it, as buffer views wait for a draw: the slot is made
@@ -4024,7 +4045,7 @@ impl HostHeap {
                 // protects reuse by the GPU, including writes to
                 // write-combined mappings.
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                self.note_buffer(index, Some((&view, by)));
+                self.note_buffer_with(index, Some((&view, by)), elements);
             }
             if let (Some(slots), Ok(key)) = (&self.ready_slots, &publication)
                 && *key != 0
@@ -4420,6 +4441,61 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
     try_buffer_copy(view).ok().flatten()
 }
 
+/// Computes `(range, extent)` for a buffer view in a single pass, resolving
+/// `resource::buffer_bytes` once instead of twice for non-placed views.
+fn buffer_range_and_extent_with<B>(
+    view: &View,
+    buffer_bytes: B,
+) -> Option<((u64, u64), Option<(u64, u64)>)>
+where
+    B: FnOnce(usize) -> Option<(usize, u64)>,
+{
+    match view {
+        View::Shader(r, Some(desc)) => {
+            let (data, width) = buffer_bytes(*r)?;
+            let base = data as u64;
+            let d = srv_desc(desc);
+            let element = element_size(&d);
+            // SAFETY: a buffer view's union member.
+            let buffer = unsafe { d.Anonymous.Buffer };
+            let len = u64::from(buffer.NumElements) * element;
+            if len == 0 {
+                return None;
+            }
+            Some(((base + buffer.FirstElement * element, len), Some((base, width))))
+        }
+        View::Unordered(r, _, Some(desc)) => {
+            let (data, width) = buffer_bytes(*r)?;
+            let base = data as u64;
+            let (address, len) = unordered_range(base, desc)?;
+            if len == 0 {
+                return None;
+            }
+            Some(((address, len), Some((base, width))))
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            let (address, len) = if *unordered {
+                unordered_range(base, words)?
+            } else {
+                let d = srv_desc(words);
+                let element = element_size(&d);
+                // SAFETY: a buffer view's union member.
+                let buffer = unsafe { d.Anonymous.Buffer };
+                (base + buffer.FirstElement * element, u64::from(buffer.NumElements) * element)
+            };
+            if len == 0 {
+                return None;
+            }
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            let end = address.saturating_add(len);
+            Some(((address, len), Some((base, crate::shadow::view_extent(base, width, end)))))
+        }
+        _ => None,
+    }
+}
+
 /// The host copy as [`try_buffer_copy`] gives it, if the view's memory has
 /// one, with the title memory `[start, end)` whose host copies decide the
 /// answer: the range the view reads together with the whole buffer it is
@@ -4429,11 +4505,12 @@ pub(crate) fn buffer_copy(view: &View) -> Option<BufferCopy> {
 pub(crate) fn buffer_copy_watched(
     view: &View,
 ) -> MakeResult<(Option<BufferCopy>, (u64, u64))> {
-    let Some((address, len)) = buffer_range(view).filter(|&(_, len)| len != 0) else {
+    let Some(((address, len), extent)) = buffer_range_and_extent_with(view, |r| {
+        crate::resource::buffer_bytes(r as crate::object::This).map(|(data, width)| (data as usize, width))
+    }) else {
         return Ok(None);
     };
     let end = address.saturating_add(len);
-    let extent = buffer_extent_with_read_end(view, Some(end));
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
     });
@@ -8409,5 +8486,79 @@ mod wave6f_tests {
         shard.prune(0, &|_| 0);
         assert!(shard.by_key.is_empty());
         assert_eq!(shard.listed, 0);
+    }
+
+    #[test]
+    fn buffer_range_and_extent_resolves_buffer_bytes_once_for_non_placed_views() {
+        let mut srv = [0u32; 10];
+        srv[0] = DXGI_FORMAT_UNKNOWN.0 as u32;
+        srv[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        srv[4] = 2; // FirstElement
+        srv[6] = 5; // NumElements
+        srv[7] = 16; // StructureByteStride
+        let view = View::Shader(7, Some(srv));
+        let mut lookups = 0usize;
+        let out = buffer_range_and_extent_with(&view, |r| {
+            lookups += 1;
+            assert_eq!(r, 7);
+            Some((0x10_0000, 0x1000))
+        });
+        assert_eq!(lookups, 1);
+        assert_eq!(out, Some(((0x10_0020, 80), Some((0x10_0000, 0x1000)))));
+
+        // UAV path also performs a single lookup and honors zero-length early exit.
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC: [2..4]=FirstElement (u64), [4]=NumElements, [5]=StructureByteStride.
+        let mut uav = [0u32; 10];
+        uav[0] = DXGI_FORMAT_UNKNOWN.0 as u32;
+        uav[1] = D3D12_UAV_DIMENSION_BUFFER.0 as u32;
+        uav[2] = 1; // FirstElement
+        uav[4] = 4; // NumElements
+        uav[5] = 8; // StructureByteStride
+        let view = View::Unordered(9, 0, Some(uav));
+        lookups = 0;
+        let out = buffer_range_and_extent_with(&view, |r| {
+            lookups += 1;
+            assert_eq!(r, 9);
+            Some((0x20_0000, 0x400))
+        });
+        assert_eq!(lookups, 1);
+        assert_eq!(out, Some(((0x20_0008, 32), Some((0x20_0000, 0x400)))));
+
+        // Zero-length buffer view returns None without touching extent.
+        uav[4] = 0;
+        lookups = 0;
+        assert_eq!(
+            buffer_range_and_extent_with(&View::Unordered(9, 0, Some(uav)), |_| {
+                lookups += 1;
+                Some((0x20_0000, 0x400))
+            }),
+            None
+        );
+        assert_eq!(lookups, 1);
+
+        // Placed buffer view avoids buffer_bytes entirely and keeps view_extent semantics.
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = 0x2000;
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&srv);
+        desc[10] = 0x30_0000;
+        let out = buffer_range_and_extent_with(&View::Placed(false, resource, desc), |_| {
+            panic!("placed view must not query resource::buffer_bytes");
+        });
+        assert_eq!(out, Some(((0x30_0020, 80), Some((0x30_0000, 0x2000)))));
+    }
+
+    #[test]
+    fn single_decode_stride_and_kind_match_helpers() {
+        let mut srv = [0u32; 10];
+        srv[0] = 42; // integer format (R32_UINT-family in console numbering)
+        srv[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        let view = View::Shader(1, Some(srv));
+        let elements = view_elements(&view);
+        assert_eq!(stride_from_elements(elements), view_stride(&view));
+        assert_eq!(kind_from_elements(elements), view_kind(&view));
+        assert_eq!(stride_from_elements(None), None);
+        assert_eq!(kind_from_elements(None), 0);
     }
 }
