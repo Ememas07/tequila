@@ -5,7 +5,8 @@
 //! empty card heaps, RT spare slabs past the budget) before WDDM paging
 //! forces it. Never the title's memory. Once a second it also lets the
 //! copies' idle empty card heaps go (`crate::ownedslab::sweep`), whatever
-//! `LARP_VRAM_TRIM` says.
+//! `LARP_VRAM_TRIM` says, and at once on entering [`Tier::Over`] (Tequila
+//! v0.4.4 Wave C: a burst past the budget gets their room back that tick).
 //!
 //! Adapted from larp-more-better v0.7.0 (`cardmem/trim.rs`, commit 862f596)
 //! by way of the Tequila Wave 13F port, GPL-3.0-or-later; there adapted from
@@ -93,12 +94,13 @@ pub(crate) struct Tick {
 /// released.
 pub(crate) fn step(state: &mut State, load: Option<Load>, sources: &mut impl Sources, tiered: bool) -> Tick {
     state.ticks = state.ticks.saturating_add(1);
-    if state.ticks.is_multiple_of(SWEEP_TICKS) {
-        sources.sweep();
-    }
     let was = state.tier;
     let tier = load.filter(|_| tiered).map_or(Tier::Calm, |l| rules::tier(&l, was));
     state.tier = tier;
+    let entered_over = tier == Tier::Over && was < Tier::Over;
+    if entered_over || state.ticks.is_multiple_of(SWEEP_TICKS) {
+        sources.sweep();
+    }
     let mut out = Tick { tier: Some(tier), was: Some(was), ..Tick::default() };
     if tier < Tier::Critical {
         return out;
@@ -106,7 +108,7 @@ pub(crate) fn step(state: &mut State, load: Option<Load>, sources: &mut impl Sou
     let now = sources.now_ms();
     // Entering Over releases at once; otherwise releases are spaced, the
     // spacing doubling while they find nothing (Hotfix 1).
-    if now < state.heaps_after_ms && !(tier == Tier::Over && was < Tier::Over) {
+    if now < state.heaps_after_ms && !entered_over {
         return out;
     }
     out.released = true;
@@ -342,6 +344,24 @@ mod tests {
         assert!(tick.released);
         assert_eq!(tick.released_bytes, 64 << 20);
         assert_eq!(state.heaps_cooldown_ms, HEAP_COOLDOWN_LEAST_MS);
+    }
+
+    #[test]
+    fn entering_over_sweeps_the_copy_heaps_at_once() {
+        let mut state = State::new();
+        let mut fake = fake();
+        let warm = Load { used: 15 * GIB, budget: 16 * GIB };
+        step(&mut state, Some(warm), &mut fake, true);
+        assert_eq!(fake.sweeps, 0);
+        let over = Load { used: 16 * GIB, budget: 16 * GIB };
+        let tick = step(&mut state, Some(over), &mut fake, true);
+        assert!(tick.released);
+        assert_eq!(fake.sweeps, 1, "the copies' empty heaps go the tick the budget is crossed");
+        // Held over: back to once a second.
+        step(&mut state, Some(over), &mut fake, true);
+        assert_eq!(fake.sweeps, 1);
+        step(&mut state, Some(over), &mut fake, true);
+        assert_eq!(fake.sweeps, 2);
     }
 
     #[test]
