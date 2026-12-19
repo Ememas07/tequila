@@ -1724,3 +1724,18 @@
 :root .vodka-opt-tile.is-checked {
   background: var(--accent-soft);
 }
+
+/* Lists of row-cards (runtimes, mods, saves, PC checks): the parent .card is
+ * only a container, so it must not paint its own gradient behind the rows. */
+.teq-shell .card:has(> .runtime-row),
+:root[data-theme="sunset"] .teq-shell .card:has(> .runtime-row) {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  overflow: visible;
+}
+
+.teq-shell .card > .runtime-row:last-child {
+  margin-bottom: 0;
+}
