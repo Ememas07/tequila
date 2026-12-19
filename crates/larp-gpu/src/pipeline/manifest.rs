@@ -397,6 +397,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HELD_RUN_MERGE",
     "LARP_DS_SPEAKER",
     "LARP_DS_SPEAKER_GAIN_DB",
+    // Wave B runtime-only switches (none change a pipeline description).
+    "LARP_THIN_WAIT_HELP",
+    "LARP_COLD_PSO_EVICT",
+    "LARP_COLD_PSO_AFTER_S",
+    "LARP_SHORT_SLEEP_HIRES",
     // Native 4K FPS Wave 4 (LMB v0.6.3 store provenance, deep barriers, uber-spec, offlock/v2/slabs/heapahead/ramtrim/nvapi/untile)
     "LARP_STORE_PROVENANCE",
     "LARP_DEEP_BARRIERS",

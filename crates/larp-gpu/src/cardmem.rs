@@ -1037,7 +1037,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // tag names.
         let hint = crate::hostmem::nopool_hint_now(f.used, f.system);
         tracing::info!(no_pool_mb = mb(no_pool), "card memory: in no pool{}", hint.format_summary());
-        // Coordinator (after merging b-o1): call `crate::pipeline::sweep_cold_now()` here when `cold_pipelines_wanted_for` holds.
+    }
+    if cold_pipelines_wanted_for(level, recovering(), f, named) {
+        let _ = crate::pipeline::sweep_cold_now();
     }
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();

@@ -1458,6 +1458,7 @@ impl Read {
         }
     }
 
+    #[cfg(test)]
     fn statements(&self) -> impl Iterator<Item = (usize, &Texture, bool)> {
         self.textures.iter().zip(&self.says).map(|(texture, &(at, written))| (at, texture, written))
     }

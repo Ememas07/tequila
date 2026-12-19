@@ -1,3 +1,4 @@
+// The entries of `by_hash::tune_table`: per-shader pass-vector tuning table.
 // Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 //! Per-shader Blackwell `sm_120` pass-vector tuning table (`Cache: PARTIAL`).
 //!

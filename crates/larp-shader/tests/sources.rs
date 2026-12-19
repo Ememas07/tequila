@@ -9,9 +9,22 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// First line of a data-entries file: its hash keys its own programs, not
-/// the translator's.
+/// First line (or second line right after a license attribution header) of a
+/// data-entries file: its hash keys its own programs, not the translator's.
 const DATA_ENTRIES: &str = "// The entries of ";
+const ONE_ENTRY: &str = "// One entry of ";
+
+fn is_data_entries(text: &str) -> bool {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("");
+    if first.starts_with(DATA_ENTRIES) || first.starts_with(ONE_ENTRY) {
+        return true;
+    }
+    first.starts_with("// Adapted from ")
+        && lines
+            .next()
+            .is_some_and(|l| l.starts_with(DATA_ENTRIES) || l.starts_with(ONE_ENTRY))
+}
 
 /// Whether `name` (relative to `src`, `/`-separated) is a module its parent
 /// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
@@ -75,7 +88,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .replace('\\', "/");
         let text = std::fs::read_to_string(&path).unwrap();
         let in_sources = listed.contains(text.as_str());
-        if text.starts_with(DATA_ENTRIES) {
+        if is_data_entries(&text) {
             assert!(
                 !in_sources,
                 "{name}: data entries are not the translator's sources"

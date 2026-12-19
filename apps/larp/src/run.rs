@@ -119,11 +119,6 @@ pub fn run(
         } else {
             tracing::warn!("reflections: unrecognized GI table, leaving ranges unchanged");
         }
-        if repair(gi_ultra::PROBE_LATCH_RVA, gi_ultra::PROBE_LATCH_LEN, gi_ultra::repair_probe_latch) {
-            tracing::info!("reflections: repaired screen probe reset for live GI preset changes");
-        } else {
-            tracing::warn!("reflections: unrecognized screen probe reset, leaving it unchanged");
-        }
     }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
