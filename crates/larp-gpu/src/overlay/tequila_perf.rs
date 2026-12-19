@@ -921,6 +921,7 @@ struct PerfBackdropEntry {
     scale_bits: u32,
     mode: HudMode,
     theme_name: &'static str,
+    opacity_bits: u32,
     canvas: Canvas,
 }
 
@@ -952,7 +953,7 @@ pub(super) fn paint_shell(canvas: &mut Canvas, shell: Rect, s: f32, theme: &Glas
         8.0 * s,
         2.0 * s,
         theme.shadow_rgb,
-        (theme.shadow_alpha * 0.55).min(0.40),
+        (theme.shadow_alpha * 0.55).min(0.40) * (opacity / GLASS_OPACITY).min(1.0),
     );
     canvas.fill_rounded_rect_grad_v(
         shell,
@@ -987,6 +988,8 @@ fn draw_logo(canvas: &mut Canvas, x: f32, cy: f32, h: f32) -> Rect {
 fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
     let scale_bits = layout.scale.to_bits();
     let theme_name = theme.palette.name;
+    let opacity = super::panel_opacity();
+    let opacity_bits = opacity.to_bits();
     {
         let guard = PERF_BACKDROP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.iter().find(|e| {
@@ -995,6 +998,7 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
                 && e.scale_bits == scale_bits
                 && e.mode == layout.mode
                 && e.theme_name == theme_name
+                && e.opacity_bits == opacity_bits
         }) {
             return hit.canvas.clone();
         }
@@ -1002,7 +1006,7 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
 
     let mut canvas = Canvas::new(layout.canvas_w, layout.canvas_h);
     let s = layout.scale;
-    paint_shell(&mut canvas, layout.shell, s, theme, GLASS_OPACITY);
+    paint_shell(&mut canvas, layout.shell, s, theme, opacity);
     if let Some(header) = layout.section(Section::Header) {
         let logo_h = if layout.mode == HudMode::Simple { 14.0 } else { 16.0 } * s;
         draw_logo(&mut canvas, header.x - 1.0 * s, header.center_y(), logo_h);
@@ -1018,6 +1022,7 @@ fn backdrop_canvas(layout: &HudLayout, theme: &GlassTheme) -> Canvas {
         scale_bits,
         mode: layout.mode,
         theme_name,
+        opacity_bits,
         canvas: canvas.clone(),
     });
     canvas

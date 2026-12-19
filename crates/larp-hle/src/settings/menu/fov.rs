@@ -49,10 +49,10 @@ pub(super) fn row(opt: &Opt, selected: bool, edit: Option<usize>) -> Row {
 }
 
 pub(super) struct Slider {
-    row: usize,
+    pub(super) row: usize,
     option: usize,
     held: bool,
-    dragging: bool,
+    pub(super) dragging: bool,
 }
 
 impl Slider {
@@ -101,7 +101,7 @@ pub(super) fn adjust(s: &mut State, o: usize, index: usize, act: u32) {
     }
 }
 
-fn cursor() -> Option<[f32; 2]> {
+pub(super) fn cursor() -> Option<[f32; 2]> {
     let mut pid = 0;
     let mut point = POINT::default();
     let mut rect = RECT::default();

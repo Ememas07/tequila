@@ -194,6 +194,19 @@ pub fn ask_panel_scale(percent: u32) {
     PANEL_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
 }
 
+/// F9 background opacity in percent of the theme's glass (default 80%).
+static PANEL_OPACITY: AtomicU32 = AtomicU32::new(80);
+
+/// Set the F9 background opacity on its next drawing, within 20% to 100%.
+pub fn ask_panel_opacity(percent: u32) {
+    PANEL_OPACITY.store(percent.clamp(20, 100), Ordering::Relaxed);
+}
+
+/// The F9 background opacity as a fraction of the theme's glass.
+pub(crate) fn panel_opacity() -> f32 {
+    PANEL_OPACITY.load(Ordering::Relaxed) as f32 / 100.0
+}
+
 /// The requested F9 size before fitting the panel to the output.
 pub fn panel_scale() -> u32 {
     PANEL_PERCENT.load(Ordering::Relaxed)
@@ -371,6 +384,45 @@ pub fn menu_slider_column(output: (u32, u32), cursor: [f32; 2], dragging: bool) 
         return layout.slider_column(output.0, output.1, cursor, dragging);
     }
     slider_column(panel, output, cursor, dragging)
+}
+
+/// What a click at `cursor` lands on in the Tequila settings menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuHit {
+    /// A page tab, by index.
+    Tab(usize),
+    /// A visible setting row, counted from the first one shown.
+    Row(usize),
+    /// The FOV slider's track or reset button (its own drag code handles it).
+    Slider,
+}
+
+/// Hit-tests a normalized client cursor against the shown settings menu.
+/// `None` when the menu is not shown, is the legacy one, or nothing is hit.
+pub fn menu_hit(output: (u32, u32), cursor: [f32; 2]) -> Option<MenuHit> {
+    let slot = &SLOTS[Place::Middle as usize];
+    if !slot.shown.load(Ordering::Acquire) {
+        return None;
+    }
+    let guard = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+    let panel = &guard.as_ref()?.1;
+    if legacy_menu_forced() || !tequila_ui::is_settings_menu(panel) {
+        return None;
+    }
+    let cached = LAST_MENU_LAYOUT.lock().unwrap_or_else(|e| e.into_inner());
+    let hit = match cached.as_ref() {
+        Some((size, layout)) if *size == output => layout.hit_test(output.0, output.1, cursor),
+        _ => {
+            drop(cached);
+            let model = tequila_ui::MenuModel::from_panel(panel, tequila_ui::TelemetrySnapshot::default())?;
+            tequila_ui::MenuLayout::compute(&model, output.0, output.1)?.hit_test(output.0, output.1, cursor)
+        }
+    }?;
+    Some(match hit {
+        tequila_ui::HitTarget::Tab(i) => MenuHit::Tab(i),
+        tequila_ui::HitTarget::Row(i) | tequila_ui::HitTarget::Toggle(i) => MenuHit::Row(i),
+        tequila_ui::HitTarget::SliderTrack(_) | tequila_ui::HitTarget::SliderReset(_) => MenuHit::Slider,
+    })
 }
 
 fn slider_column(panel: &Panel, (width, height): (u32, u32), [x, y]: [f32; 2], dragging: bool) -> Option<f32> {

@@ -92,6 +92,8 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// F9 performance overlay background opacity (how much of the game shows through).
+    PanelOpacity,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
     /// When the performance advisor shows alerts or its limiter bar
@@ -129,6 +131,7 @@ impl Target {
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::PanelOpacity => Some("80%"),
         }
     }
 
@@ -159,6 +162,7 @@ impl Target {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::PanelOpacity
             | Target::RainFix
             | Target::PerfAlerts => false,
         }
@@ -549,6 +553,14 @@ const DRAW_SCALE: &[Choice] = &[
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
+];
+const PANEL_OPACITIES: &[Choice] = &[
+    c("30%", 0.30),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("80%", 0.80),
+    c("90%", 0.90),
+    c("100%", 1.0),
 ];
 const PANEL_SCALES: &[Choice] = &[
     c("75%", 0.75),
@@ -1106,6 +1118,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_PANEL_SCALE"),
     },
     Setting {
+        key: "panel_opacity",
+        page: Page::Picture,
+        label: "Performance overlay opacity",
+        about: "How solid the F9 overlay's background is. Lower lets more of the game show through.",
+        target: Target::PanelOpacity,
+        choices: TitleChoices::Fixed(PANEL_OPACITIES),
+        when: When::Now,
+        env: Some("LARP_PANEL_OPACITY"),
+    },
+    Setting {
         key: "perf_alerts",
         page: Page::Picture,
         label: "Perf Alerts",
@@ -1388,7 +1410,8 @@ mod tests {
         assert!(def.about.contains("F11") && !def.about.contains('\u{2014}'));
         // Next to the performance overlay's own option.
         let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
-        assert_eq!(at("perf_alerts"), at("panel_scale") + 1);
+        assert_eq!(at("panel_opacity"), at("panel_scale") + 1);
+        assert_eq!(at("perf_alerts"), at("panel_opacity") + 1);
     }
 
     #[test]

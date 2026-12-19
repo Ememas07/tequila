@@ -6,6 +6,7 @@
 //! while open and through release of the closing press. Other held inputs
 //! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
+mod click;
 mod fov;
 
 use std::time::{Duration, Instant};
@@ -226,6 +227,8 @@ pub(super) struct Menu {
     /// The advisor's generation the `Limiter:` row was drawn at
     /// (`larp_gpu::overlay::advisor::generation`).
     limiter_seen: u64,
+    /// Left and right mouse buttons at the last poll (clicks on rows and tabs).
+    mouse_held: [bool; 2],
 }
 
 impl Default for Menu {
@@ -251,6 +254,7 @@ impl Default for Menu {
             swallow: None,
             note: None,
             limiter_seen: 0,
+            mouse_held: [false; 2],
         }
     }
 }
@@ -894,7 +898,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
-    } else if fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
+    } else if click::click(s) || fov::mouse(s) || s.menu.limiter_seen != advisor::generation() {
         // The `Limiter:` row follows the advisor's samples (twice a
         // second at most, only when its text changed).
         show(s);

@@ -378,6 +378,7 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(text),
+        Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(text).map(f64::from),
     }
 }
@@ -443,6 +444,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity((value.unwrap_or(0.80) * 100.0).round() as u32),
         Target::PerfAlerts => {
             use larp_gpu::overlay::advisor;
             advisor::set_mode(advisor::Mode::from_setting(value));
@@ -487,6 +489,7 @@ fn ours_status(def: &Setting) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::PanelOpacity
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -917,6 +920,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::PanelOpacity
             | Target::RainFix
             | Target::PerfAlerts => None,
         }
@@ -961,6 +965,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
+            | Target::PanelOpacity
             | Target::RainFix
             | Target::PerfAlerts => {}
         }
