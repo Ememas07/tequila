@@ -1,13 +1,27 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
+mod budget;
 mod config;
 mod cpu_profile;
 mod hardware;
 mod migrate;
 mod mods;
 mod pcsetup;
+#[cfg(windows)]
+mod platform {
+    pub(crate) mod windows;
+    pub(crate) use windows::dll_search;
+}
+
+#[cfg(not(test))]
 mod process;
+#[cfg(test)]
+mod process {
+    // Keep launch regressions next to the private command builder in test builds.
+    include!("process.rs");
+    mod tests_launch;
+}
 mod runtimes;
 mod saves;
 mod settings;
@@ -68,8 +82,20 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
+    let mut hw = hardware::detect();
+    let _lock = state.settings_io.lock().unwrap();
+    // Read a snapshot without running config migrations during hardware detection.
+    let config = match fs::read(state.base.join("launcher-config.json")) {
+        Ok(bytes) => serde_json::from_slice::<Config>(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Config::initial(&state.base)),
+        Err(_) => None,
+    };
+    if let Some(config) = config {
+        let values = settings::load(&config.paths.data_dir).unwrap_or_default();
+        hw.estimated_vram_mib = Some(budget::estimate(&hw, &config, &values));
+    }
+    hw
 }
 
 #[tauri::command]
@@ -480,6 +506,8 @@ fn support_bundle(state: State<'_, Launcher>) -> Reply<SupportBundle> {
 static BUILD_ID: &str = concat!("TEQUILA-BUILD-ID:", env!("TEQUILA_BUILD_ID"), ";");
 
 fn main() {
+    #[cfg(windows)]
+    platform::dll_search::restrict();
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
