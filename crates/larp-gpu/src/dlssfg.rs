@@ -368,9 +368,19 @@ fn wanted() -> (Generator, u32) {
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
-    !crate::xefg::on() && {
-        let (generator, count) = wanted();
-        generator == Generator::Dlss && count != 0
+    dlss_wanted_count() != 0
+}
+
+// Adapted from VODKA v0.8.0 (GPL-3.0-or-later).
+/// Requested DLSS frames per real frame, limited to what the runtime offers
+/// (0: DLSS FG is not asked for, or XeSS presents).
+pub(crate) fn dlss_wanted_count() -> u32 {
+    if crate::xefg::on() {
+        return 0;
+    }
+    match wanted() {
+        (Generator::Dlss, count) => count,
+        (Generator::Fsr, _) => 0,
     }
 }
 
@@ -1421,6 +1431,7 @@ impl Presenting {
     fn reap(&mut self) -> u64 {
         let value = self.observe();
         let Some(done) = completion(value) else {
+            // COORDINATOR (VODKA #3716): switch to crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, ..) once host.rs has it (DRED reason).
             crate::host::fail(format_args!("{:?} reap: device removed, sent {}, observed {value}", self.owner, self.sent));
         };
         if self.owner == Generator::Dlss {
@@ -1512,6 +1523,7 @@ impl Presenting {
             crate::host::fail(format_args!("{:?} signal exhausted at {}", self.owner, self.sent));
         };
         if let Err(error) = host.run_own(&own.list, &self.fence, next) {
+            // COORDINATOR (VODKA #3716): switch to crate::host::fail_hr(error.code(), ..) once host.rs has it.
             crate::host::fail(format_args!("frame generation: a submitted list could not be tracked ({error})"));
         }
         self.sent = next;
@@ -2856,6 +2868,7 @@ pub(crate) fn before_resize() {
         let done = match preflight(sent, deadline, Instant::now,
             || owners.map(|p| p.map_or(0, Presenting::observe)), std::thread::sleep) {
             Ok(done) => done,
+            // COORDINATOR (VODKA #3716): switch to crate::host::fail_hr(DXGI_ERROR_DEVICE_REMOVED, ..) once host.rs has it (DRED reason).
             Err(ResizeError::Removed(i)) => crate::host::fail(format_args!(
                 "{} resize: device removed, sent {}, observed {}", ["FSR", "DLSS"][i], sent[i], u64::MAX)),
             Err(ResizeError::TimedOut(values)) => crate::host::fail(format_args!(

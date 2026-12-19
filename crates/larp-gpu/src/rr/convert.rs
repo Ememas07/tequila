@@ -67,8 +67,11 @@ impl Kinds {
     }
 }
 
+// VODKA v0.8.0 #4047 (GPL-3.0-or-later): the root signature is made in code
+// ([`root_signature`]), not embedded with `[RootSignature(...)]`: Wine's
+// `vkd3d-shader` compiler drops that attribute, and `CreateRootSignature` on
+// its blob fails, which left Ray Reconstruction without guides on Proton.
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=20, b0), DescriptorTable(SRV(t0, numDescriptors=7), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -133,7 +136,6 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
-[RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
@@ -146,9 +148,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
-    float3 albedo = albedo_in[id.xy].rgb;
+    float4 albedo_texel = albedo_in[id.xy];
+    float3 albedo = albedo_texel.rgb;
     float3 specular = specular_in[id.xy].rgb;
+    // Wave 12B (adapted from NEAT v0.2.0, clemthohere/NEAT-Xbox-compatibility-layer,
+    // GPL-3.0-or-later, `0b50429`): an OCT24 normal lives in .gba, so a written texel can have
+    // .rgb all zero (its normal's low bytes) and only .a set: the whole texel decides.
+#if OCT24
+    if (!any(normal_texel) && !any(albedo) && !any(specular)) {
+#else
     if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+#endif
         // No surface (the sky, a cleared texel): neutral albedo, no specular or
         // normal guide, and the sky's steady hit distance (never left unwritten).
         albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
@@ -177,6 +187,16 @@ void main(uint3 id : SV_DispatchThreadID) {
 #if SPECULAR == 2
     float3 x2 = saturate(specular) * saturate(specular);
     specular = x2 * (2.0 - x2);
+    // Wave 12B (NEAT `0b50429`): the material id in the albedo target's alpha (low 5 bits) says
+    // where the specular target holds no coloured F0: skin, hair and SSS cloth (19, 21, 22) keep
+    // a grey F0 from its red; kind 6 stores a scaled reflectance, decoded as the game's lighting
+    // does (0.0464609563 * max(0.5, saturate(21.5234489 * x))).
+    uint mat_id = ((uint)round(saturate(albedo_texel.a) * 255.0)) & 31u;
+    if (mat_id == 19u || mat_id == 21u || mat_id == 22u) {
+        specular = specular.rrr;
+    } else if (mat_id == 6u) {
+        specular = (0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))).xxx;
+    }
 #endif
     float n_dot_v = nov;
     if (camera != 0) {
@@ -195,6 +215,47 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The 32-bit root constants at `b0` (the `Constants` cbuffer).
+const CONSTANTS: u32 = 20;
+/// The table's shader resource views, `t0..t6`, from its start.
+const SRVS: u32 = 7;
+/// The table's unordered access views, `u0..u4`, after the SRVs.
+const UAVS: u32 = 5;
+
+/// The root table's ranges, in the order the descriptor slot is filled.
+fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: at,
+    };
+    [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAVS, SRVS)]
+}
+
+/// Root parameter 0: the constants; 1: the table over `ranges`.
+fn params(ranges: &[D3D12_DESCRIPTOR_RANGE; 2]) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, CONSTANTS),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+    let ranges = ranges();
+    crate::host::root_signature_from_params(device, &params(&ranges))
+}
+
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
@@ -208,11 +269,9 @@ impl Made {
         let source = kinds.source();
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
-        // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
+        let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
+        // SAFETY: valid compiled DXBC blob; the root signature is live.
         unsafe {
-            let root: ID3D12RootSignature = device
-                .CreateRootSignature(0, &code)
-                .map_err(|e| format!("CreateRootSignature: {e}"))?;
             let pso: ID3D12PipelineState = device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
@@ -710,6 +769,63 @@ mod tests {
         let none = constants([1920, 1080], None, Some([0, 540]), false, None);
         assert_eq!(none[15], 0, "an empty snapshot is no snapshot");
         assert_eq!((none[16], none[17], none[18], none[19]), (0, 0, 0, 0));
+    }
+
+    /// VODKA #4047: no embedded root signature (Wine's compiler drops it);
+    /// the one made in code covers every constant and view the shader names.
+    #[test]
+    fn the_root_signature_is_made_in_code_and_matches_the_shader() {
+        assert!(!SOURCE.contains("RootSignature"), "vkd3d-shader drops an embedded root signature");
+        assert_eq!(CONSTANTS as usize, constants([1920, 1080], None, None, false, None).len());
+        for t in 0..SRVS {
+            assert!(SOURCE.contains(&format!("register(t{t})")), "t{t}");
+        }
+        assert!(!SOURCE.contains(&format!("register(t{SRVS})")));
+        for u in 0..UAVS {
+            assert!(SOURCE.contains(&format!("register(u{u})")), "u{u}");
+        }
+        assert!(!SOURCE.contains(&format!("register(u{UAVS})")));
+        let [srv, uav] = ranges();
+        assert_eq!((srv.NumDescriptors, srv.OffsetInDescriptorsFromTableStart), (SRVS, 0));
+        assert_eq!((uav.NumDescriptors, uav.OffsetInDescriptorsFromTableStart), (UAVS, SRVS));
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            return;
+        }
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        assert!(Made::new(&device.unwrap(), Kinds::of(&map)).is_ok(), "the PSO takes the code-made root signature");
+    }
+
+    /// Wave 12B (NEAT `0b50429`): the OCT24 unwritten test reads the whole normal texel, and the
+    /// F0-squared decode reads the material id from the albedo's alpha.
+    #[test]
+    fn oct24_unwritten_check_inspects_alpha_and_specular_decodes_material_ids() {
+        assert!(SOURCE.contains("#if OCT24
+    if (!any(normal_texel) && !any(albedo) && !any(specular)) {"));
+        assert!(SOURCE.contains("#else
+    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {"));
+        let f0 = &SOURCE[SOURCE.find("#if SPECULAR == 2").unwrap()..];
+        let f0 = &f0[..f0.find("#endif").unwrap()];
+        assert!(f0.contains("uint mat_id = ((uint)round(saturate(albedo_texel.a) * 255.0)) & 31u;"));
+        assert!(f0.contains("if (mat_id == 19u || mat_id == 21u || mat_id == 22u)"));
+        assert!(f0.contains("0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))"));
+        for (oct24, specular) in [(false, 0), (true, 2), (false, 2), (true, 1)] {
+            let kinds = Kinds { oct24, rough_channel: 3, gloss: false, specular };
+            let code = crate::host::compile(&kinds.source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("RR convert HLSL (oct24 {oct24}, specular {specular}) must compile: {e}"));
+            assert!(!code.is_empty());
+        }
+    }
+
+    /// The decode of kind 6 in numbers: a floor of half the scale, saturating at 1 / 21.52.
+    #[test]
+    fn kind_6_specular_decodes_to_the_games_reflectance() {
+        let decode = |x: f32| 0.046_460_956_f32 * (21.523_449_f32 * x).clamp(0.0, 1.0).max(0.5);
+        assert!((decode(0.0) - 0.023_230_478).abs() < 1e-7);
+        assert!((decode(1.0) - 0.046_460_956).abs() < 1e-7);
+        assert!((decode(0.04) - 0.046_460_956 * 0.860_937_9).abs() < 1e-6);
     }
 
     #[test]
