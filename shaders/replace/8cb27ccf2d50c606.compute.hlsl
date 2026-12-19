@@ -4,22 +4,22 @@
 // first entry only), clamps against the 3x3 in-tile neighbourhood, and lane 0 writes the
 // tile summary.
 //
-// Same arithmetic in the same operation order and the same reads as the translation:
+// Translation details retained by the original replacement:
 // - legacy multiplies (zero when an operand is zero) where the console used them, except
 //   where an operand is provably nonzero: the normal decode mad(2/255, byte, -1) is never 0,
 //   so its products, the frame reciprocals 1/(z + sign(z)) (|.| >= 1) and the per-lane
 //   direction terms of an 8x8 tile (t151 in [0.125, 0.875], sqrt(2 - t151^2) >= 1) skip it;
 // - both cell walks keep their cell order and list order in one loop each;
 // - the second walk's four duplicated accumulators are kept once (equal by construction);
-// - the 3x3 neighbourhood reads a 64-texel LDS copy of each lane's own t2 texel (every tap
-//   lies inside the tile) instead of 9 texture and 9 raw reads per lane;
-// - the group counters are summed per wave and added once per wave; the wave-gated blocks
+// - the 3x3 neighbourhood reads an LDS copy of the tile's contributing t2 texels
+//   (every tap lies inside the tile) instead of 9 texture and 9 raw reads per lane;
+// - the clamp count is reduced per wave and added once per wave; the wave-gated blocks
 //   are per-lane branches (their results are per-lane);
 // - the cell division is an integer divide (the console sequence is exact for D >= 1;
 //   D == 0 reproduces its result, max(a, 1) + 1);
 // - mad(a, b, -0) (bitwise a * b) keeps DXC from folding constant factors into products.
 //
-// Wave 10 cached RTX 4080 translation -> cs_6_6 -O3 (main): 2481 -> 1976 DXIL instructions,
+// Original replacement: Wave 10 cached RTX 4080 translation -> cs_6_6 -O3 (main): 2481 -> 1976 DXIL instructions,
 // peak live SSA values 110 -> 87 (dxstats metric 90 -> 74), phis 298 -> 131.
 // Bitwise identical to the translation on the RTX 4080 (D3D12, 80 seeds x 256 groups).
 
@@ -48,7 +48,10 @@ RWBuffer<float4> tileCount : register(u2, space2);
 SamplerState smp : register(s0, space0);
 
 groupshared float3 nbr[64];
-groupshared uint counters[2];
+groupshared uint clampedCount;
+groupshared float3 tileBasis[3];
+groupshared float historyKey;
+groupshared uint historyMask;
 
 static const float K2_255 = asfloat(0x3c008081u);
 static const float LUM_R = asfloat(0x3e59999au);
@@ -65,6 +68,9 @@ float lm2x(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : mad(a, b
 // sqrt above 1, the value itself otherwise (both computed, then selected).
 float sq1(float x) { float r = sqrt(x); return 1.0f < x ? r : x; }
 
+// The five-bit RGBE exponent gives exact, positive powers of two from 2^-24 to 2^7.
+float rgbeScale(uint rgbe) { return asfloat(((rgbe >> 27) + (127u - 24u)) << 23); }
+
 float atanPoly(float t)
 {
     float p = mad(t, asfloat(0xbccdf082u), asfloat(0x3d2ba368u));
@@ -79,7 +85,9 @@ void octa(float x, float y, float z, out float u, out float v)
 {
     float ax = abs(x), ay = abs(y);
     float hi = max(ax, ay), lo = min(ax, ay);
-    float t = lm2(lo, 1.0f / (asfloat(0x1f800000u) + hi));
+    // Components are bounded frame rotations. The epsilon keeps the reciprocal
+    // finite and positive at the pole, and lo is an absolute value.
+    float t = lo * (1.0f / (asfloat(0x1f800000u) + hi));
     float q = atanPoly(t);
     float a1 = mad(-q, t, asfloat(0x3f7fffbcu));
     float a2 = mad(q, t, asfloat(0x36887c4bu));
@@ -139,6 +147,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float3 m0 = frame.Load<float3>(16u + ((shifts >> 2) & 12u));
     float3 m2 = frame.Load<float3>(40u + ((shifts >> 2) & 12u));
     float3 m1 = frame.Load<float3>(28u + ((shifts >> 2) & 12u));
+    // Save the projection before the first walk. The neighbourhood barrier below
+    // makes the rows visible to both waves before the second walk reads them.
+    if (gi == 0u)
+    {
+        tileBasis[0] = m0;
+        tileBasis[1] = m1;
+        tileBasis[2] = m2;
+    }
     float ndcY0 = scale.y * hy;
     float ndcX0 = scale.x * hx;
     float vy = mad(ndcY0, -2.0f, 1.0f);
@@ -152,22 +168,21 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float oy = mad(0.25f, 0.5f + float(ty), -1.0f);
     float ou = (ox + oy) * 0.5f;
     float ov = (ox - oy) * 0.5f;
-    float t148 = (1.0f - abs(ou)) - abs(ov);
-    float t151 = 1.0f - abs(t148);
+    // These are exact eighths. |ou| + |ov| = max(|ox|, |oy|) <= 7/8.
+    float t151 = max(abs(ox), abs(oy));
     float ang = asfloat(0x3f490fdbu) * mad(abs(ov) - abs(ou), 1.0f / t151, 1.0f);
     uint ybase = (tile >> 5) & 134217720u;
     uint xbase = (tile << 3) & 2040u;
     uint2 pixel = uint2(xbase | tx, ybase + ty);
-    float t211 = mad(-t151, t151, 1.0f);
+    float dz = mad(-t151, t151, 1.0f);
     uint3 dims = grid.Load3(1796u + ((shifts & 3u) << 2));
     float2 jit = jitter.Load(int3(px0, py0, 0)).xy;
     float sq = sqrt(mad(-t151, t151, 2.0f));
     float ownHit = hitDist.Load(int3(pixel, 0)).x;
-    float turn = mad(ang, asfloat(0x3e22f983u), -trunc(mad(asfloat(0x3e22f983u), ang, -0.0f)));
-    float rad = (turn - round(turn)) * asfloat(0x40c90fdbu);
+    // ang is in [0, pi/2] up to rounding, so both trunc(turn) and round(turn) are zero.
+    float turn = mad(ang, asfloat(0x3e22f983u), -0.0f);
+    float rad = turn * asfloat(0x40c90fdbu);
     float rr = sq * t151;
-    uint zb = asuint(t211) & 0x7fffffffu;
-    float dz = asfloat(0.0f > t148 ? zb ^ 0x80000000u : zb);
     uint cb = asuint(cos(rad)) & 0x7fffffffu;
     float dx = asfloat(0.0f > ou ? cb ^ 0x80000000u : cb);
     uint sb = asuint(sin(rad)) & 0x7fffffffu;
@@ -176,33 +191,25 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     int count = asint(P[31].y);
     float zbias = asfloat(P[16].w);
     float3 c23 = asfloat(P[23].xyz);
-    float rdx = lm2(dx, rr);
-    float rdy = lm2(dy, rr);
-    float t283 = lm2(rdx, sy);
+    float rdx = lm1(dx, rr);
+    float rdy = lm1(dy, rr);
+    // sy and t189 are products of nonzero decoded normal components and frame factors.
+    float t283 = lm1(rdx, sy);
     float t292 = lm2(rdx, t186);
-    float t296 = lm2(t189, rdx);
+    float t296 = lm1(rdx, t189);
     float W = float(dims.x);
     float H = float(dims.y);
     float invCut = 1.0f / (1.0f - cut);
     float dirX = mad(fy, dz, mad(rdy, bxy, t292));
     float dirY = mad(fx, dz, mad(rdy, t188, t296));
     float dirZ = mad(fz, dz, mad(fx, rdy, t283));
-    uint q1, q2;
-    if (dims.z != 0u)
-    {
-        q1 = px0 / dims.z;
-        q2 = py0 / dims.z;
-    }
-    else
-    {
-        q1 = max(px0, 1u) + 1u;
-        q2 = max(py0, 1u) + 1u;
-    }
     float jx = lm2(scale.x, jit.x + hx);
     float jy = lm2(scale.y, jit.y + hy);
     int cx0 = int(mad(W, jx, -0.5f));
     int cy0 = int(mad(H, jy, -0.5f));
-    float minZ = max(asfloat(0x3727c5acu), depth);
+    float iz = 1.0f / max(asfloat(0x3727c5acu), depth);
+    uint listLimit = min(uint(count), 4096u);
+    uint cellStride = dims.x * dims.y;
     uint lsh = (shifts >> 26) & 12u;
     uint llim = 2147483584u - lsh;
 
@@ -222,7 +229,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             bool more = false;
             if ((cy | cx) >= 0 && uint(cx) < dims.x && uint(cy) < dims.y && count > 0)
             {
-                uint idx = dims.x * uint(cy) + uint(cx) + dims.x * k * dims.y;
+                uint idx = dims.x * uint(cy) + uint(cx) + cellStride * k;
                 uint3 e = lists.Load3(min(idx * 12u, llim) + lsh);
                 float ey = asfloat(e.y);
                 if (!(ey < 0.0f))
@@ -233,10 +240,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     uint key = asuint(entryKey[min(idx, 134217727u)].x);
                     float hy1 = 0.5f + float((e.x >> 13) & 8191u);
                     float hx1 = 0.5f + float(e.x & 8191u);
-                    float iz = 1.0f / minZ;
                     float edepth = zbias + ey;
-                    float t448 = lm1(H, mad(scale.y, -hy1, ndcY0));
-                    float t453 = lm1(W, mad(scale.x, -hx1, ndcX0));
+                    // A live cell implies both grid dimensions are positive.
+                    float t448 = H * mad(scale.y, -hy1, ndcY0);
+                    float t453 = W * mad(scale.x, -hx1, ndcX0);
                     float d460 = abs(ey - depth);
                     float d464 = abs(edepth - depth);
                     float t460 = iz == 0.0f ? 0.0f : d460 * iz;
@@ -247,46 +254,42 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float ex = e0 * er;
                     float m476 = min(t460, t464);
                     float t485 = fx * ex;
-                    float t491 = saturate((m476 == 0.0f ? 0.0f : m476 * -4.0f) + 1.0f);
+                    float t491 = saturate(mad(m476, -4.0f, 1.0f));
                     float t492 = 1.0f / t468;
                     float ew = e1 * er;
                     a391 = t491 + a391;
                     a392 = mad(float(key), t491, a392);
+                    float t498 = mad(fz, ez, mad(fy, ew, t485));
+                    float t502 = lm1(t491, t492);
+                    float t507 = max(0.0f, t498);
+                    if (((e.x >> 26) & 1u) != 0u && k == 0u)
+                    {
+                        float w529 = lm2(t502, t507);
+                        a387 = mad(t502, t507, a387);
+                        uint rgbe = asuint(entryRgbe[min(idx, 134217727u)].x);
+                        float ex2 = rgbeScale(rgbe);
+                        float w547 = lm1(w529, ex2);
+                        a385 = mad(w547, float(rgbe & 511u), a385);
+                        a386 = mad(w547, float((rgbe >> 9) & 511u), a386);
+                        a384 = mad(w547, float((rgbe >> 18) & 511u), a384);
+                    }
                     float esg = 0.0f <= ez ? 1.0f : -1.0f;
                     float t503 = 1.0f / mad(e2, er, esg);
-                    float t498 = mad(fz, ez, mad(fy, ew, t485));
                     float ndcX1 = scale.x * hx1;
-                    float t502 = lm1(t491, t492);
                     float ndcY1 = scale.y * hy1;
                     float t505 = esg * ew;
-                    float t507 = max(0.0f, t498);
                     float t511 = ex * t503;
                     float t514 = t503 * ew;
                     float t518 = t511 * ew;
                     float t519 = mad(t514, t505, -1.0f);
                     float t521 = mad(t511, ex, -esg);
                     float t522 = esg * t518;
-                    if (((e.x >> 26) & 1u) != 0u && k == 0u)
-                    {
-                        float w529 = lm2(t502, t507);
-                        a387 = mad(t502, t507, a387);
-                        uint rgbe = asuint(entryRgbe[min(idx, 134217727u)].x);
-                        float ex2 = exp2(float(int(rgbe >> 27) - 24));
-                        float w547 = lm2(ex2, w529);
-                        a385 = mad(w547, float(rgbe & 511u), a385);
-                        a386 = mad(w547, float((rgbe >> 9) & 511u), a386);
-                        a384 = mad(w547, float((rgbe >> 18) & 511u), a384);
-                    }
                     float t563 = lm2(t519, dirX);
                     float t566 = lm1(dirX, t518);
                     float t569 = lm1(dirX, ew);
                     float ux = mad(t505, dirZ, mad(t522, dirY, t563));
                     float uy = mad(ex, dirZ, mad(t521, dirY, t566));
                     float uz = mad(ez, dirZ, mad(ex, dirY, t569));
-                    float vY = mad(ndcY1, -2.0f, 1.0f);
-                    float vX = mad(ndcX1, 2.0f, -1.0f);
-                    a395 = mad(t507, t491, a395);
-                    float ewz = mad(c23.x, vX, mad(c23.y, vY, c23.z));
                     float ou1, ov1;
                     octa(ux, uy, uz, ou1, ov1);
                     uint ox1 = min(7u, uint(mad(ou1, 4.0f, 4.0f)));
@@ -297,6 +300,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float3 c22 = asfloat(P[22].xyz);
                     float pd = probeDist.Load(int3(et, 0)).x;
                     float3 pc = probeRgb.Load(int3(et, 0)).xyz;
+                    float vY = mad(ndcY1, -2.0f, 1.0f);
+                    float vX = mad(ndcX1, 2.0f, -1.0f);
+                    a395 = mad(t507, t491, a395);
+                    float ewz = mad(c23.x, vX, mad(c23.y, vY, c23.z));
                     float ewy = mad(c22.x, vX, mad(c22.y, vY, c22.z));
                     float ewx = mad(c21.x, vX, mad(c21.y, vY, c21.z));
                     float hd = min(ownHit, pd);
@@ -311,15 +318,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
                     float vis = saturate(lm2(fade, cosg - cut));
                     float w718 = vis == 0.0f ? 0.0f : t502 * vis;
-                    float w720 = t491 == 0.0f ? 0.0f : t507 * t491;
+                    float w720 = t507 * t491; // finite nonnegative weights
                     float up = 0.0f < uz ? 1.0f : 0.0f;
-                    float w724 = up == 0.0f ? 0.0f : w718 * up;
+                    float w724 = 0.0f < uz ? w718 : 0.0f;
                     a393 = mad(float(aux), w720, a393);
                     a394 = mad(w718, up, a394);
                     a388 = mad(w724, pc.z, a388);
                     a389 = mad(w724, pc.y, a389);
                     a390 = mad(w724, pc.x, a390);
-                    more = (e.x >> 31) != 0u && k + 1u < 4096u && int(k + 1u) < count;
+                    more = (e.x >> 31) != 0u && k + 1u < listLimit;
                 }
             }
             cell += more ? 0u : 1u;
@@ -331,16 +338,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 
     // Normalize the first walk.
     float c5y = asfloat(P[5].y);
-    float lum = lm2(c5y, one.Load(int3(0, 0, 0)).x);
+    float oneX = one.Load(int3(0, 0, 0)).x;
+    float lum = lm2(c5y, oneX);
     float ownScale = scaleB.Load<float>((shifts >> 4) & 12u);
     bool pos394 = 0.0f < a394;
     float iw394 = 1.0f / a394;
-    float n822 = lm2(ownScale, lm2(a390, iw394));
-    float n821 = lm2(ownScale, lm2(a389, iw394));
-    float n820 = lm2(ownScale, lm2(a388, iw394));
-    float g822 = pos394 ? n822 : a390;
-    float g821 = pos394 ? n821 : a389;
-    float g820 = pos394 ? n820 : a388;
+    float g822 = lm2(ownScale, lm2(a390, iw394));
+    float g821 = lm2(ownScale, lm2(a389, iw394));
+    float g820 = lm2(ownScale, lm2(a388, iw394));
     uint b395 = asuint(a395);
     uint inv395 = asuint(1.0f / a395);
     uint ex395 = ((b395 >> 23) & 255u) - 1u;
@@ -356,29 +361,50 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
     float t862 = mad(a393, asfloat(inv395), 0.5f);
     bool pos387 = !(0.0f >= a387);
-    float iw387 = 1.0f / a387;
-    float n901 = lm2(ownScale, lm2(a385, iw387));
-    float n902 = lm2(ownScale, lm2(a386, iw387));
-    float n900 = lm2(ownScale, lm2(a384, iw387));
-    float g900 = pos387 ? n900 : a384;
-    float g901 = pos387 ? n901 : a385;
-    float g902 = pos387 ? n902 : a386;
-    float g903 = pos387 ? 1.0f : a387;
-    int r = (dims.x * dims.y <= tile) ? 1 : 2;
+    int r = (cellStride <= tile) ? 1 : 2;
     uint t908 = 0.0f < a395 ? uint(t862) : 0u;
     bool pos391 = 0.0f < a391;
-    float g918 = pos391 ? lm2(a392, 1.0f / a391) : a392;
     float2 expo = exposure.Load<float2>(shifts & 12u);
     float3 own = radiance.Load(int3(pixel, 0)).xyz;
     float oG = lm2(expo.x, own.y);
     float oR = lm2(expo.x, own.x);
     float oB = lm2(expo.x, own.z);
     float oW = 1.0f / mad(mad(LUM_B, oB, mad(LUM_R, oR, LUM_G * oG)), lum, 1.0f);
-    nbr[gi] = own;
+
+    // The neighbourhood excludes index zero. Use it for lane 0's summary
+    // so its RGB values need no live registers across the second walk.
+    if (gi == 0u)
+    {
+        clampedCount = 0u;
+        float iw387 = 1.0f / a387;
+        float n901 = lm2(ownScale, lm2(a385, iw387));
+        float n902 = lm2(ownScale, lm2(a386, iw387));
+        float n900 = lm2(ownScale, lm2(a384, iw387));
+        nbr[0] = float3(n901, n902, n900); // only read when pos387
+        historyKey = lm2(a392, 1.0f / a391); // only read when pos391
+        uint flags = rec.z >> 24;
+        bool compareKey = pos391 && (flags & 3u) != 1u && (flags & 7u) != 2u;
+        historyMask = (compareKey ? 1u : 0u) | (pos387 ? 2u : 0u);
+    }
+    else
+        nbr[gi] = own;
+    GroupMemoryBarrierWithGroupSync();
 
     // Second walk: the (2r+1)^2 cells around the probe's cell. Lists of the other
     // cells contribute their first entry only.
+    uint q1, q2;
+    if (dims.z != 0u)
+    {
+        q1 = px0 / dims.z;
+        q2 = py0 / dims.z;
+    }
+    else
+    {
+        q1 = max(px0, 1u) + 1u;
+        q2 = max(py0, 1u) + 1u;
+    }
     float s968 = t908 == 0u ? 0.0625f : 0.5f;
+    float2 tsz = grid.Load<float2>(1812u + ((shifts & 3u) << 2));
     float sW = s968 * W;
     float sH = s968 * H;
     bool ownFirst = ((rec.x >> 26) & 1u) == 1u;
@@ -390,196 +416,181 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     {
         int xo = -r, yo = -r;
         uint k = 0u;
-        uint cellN = 0u;
-        uint cells = uint(2 * r + 1) * uint(2 * r + 1);
+        uint cells = r == 1 ? 9u : 25u; // (2r+1)^2
         [loop]
         for (;;)
         {
             int cx = xo + int(q1);
             int cy = yo + int(q2);
-            uint idx = dims.x * uint(cy) + uint(cx) + dims.x * k * dims.y;
+            uint idx = dims.x * uint(cy) + uint(cx) + cellStride * k;
             uint3 e = tiles.Load3(min(idx * 12u, tlim) + tsh);
             float ey = asfloat(e.y);
             // An entry: a cell inside the grid with a list, not its end marker.
             bool live = (cy | cx) >= 0 && uint(cx) < dims.x && uint(cy) < dims.y && count != 0 && !(ey < 0.0f);
-            // The frame rows again per entry (`opq` is 0 as k < 4096, opaque to LICM): short live ranges.
-            uint opq = (k >> 31) << 4;
-            uint fb = ((shifts >> 2) & 12u) + opq;
-            float2 scl = frame.Load<float2>(76u + fb);
-            float3 r0 = frame.Load<float3>(16u + fb);
-            float3 r1 = frame.Load<float3>(28u + fb);
-            float3 r2 = frame.Load<float3>(40u + fb);
-            float hx1 = 0.5f + float(e.x & 8191u);
-            float hy1 = 0.5f + float((e.x >> 13) & 8191u);
-            float vX = mad(scl.x * hx1, 2.0f, -1.0f);
-            float vY = mad(scl.y * hy1, -2.0f, 1.0f);
-            float epx = lm2(ey, mad(r0.x, vX, mad(r0.y, vY, r0.z)));
-            float epy = lm2(ey, mad(r1.x, vX, mad(r1.y, vY, r1.z)));
-            float epz = lm2(ey, mad(r2.x, vX, mad(r2.y, vY, r2.z)));
-            float t1181 = lm1(sW, mad(hx1, scl.x, -ndcX0));
-            float t1186 = lm1(sH, mad(hy1, scl.y, -ndcY0));
-            float e0 = mad(K2_255, float((e.z >> 8) & 255u), -1.0f);
-            float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
-            float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
-            float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
-            float ew = e1 * er;
-            float ex = e0 * er;
-            float ez = e2 * er;
-            float esg = ez >= 0.0f ? 1.0f : -1.0f;
-            float ra2 = 1.0f / mad(e2, er, esg);
-            float t1119 = ex * ra2;
-            float t1124 = ew * t1119;
-            float t1126 = mad(t1119, ex, -esg);
-            float t1127 = t1124 * esg;
-            float t1130 = ew * ra2;
-            float t1131 = ew * esg;
-            float iz = 1.0f / minZ;
-            float t1134 = mad(t1130, t1131, -1.0f);
-            float d1139 = abs(ey - depth);
-            float t1139 = iz == 0.0f ? 0.0f : d1139 * iz;
-            float t1145 = saturate((t1139 == 0.0f ? 0.0f : t1139 * -4.0f) + 1.0f);
-            float t1192 = lm1(t1145, 1.0f / mad(t1181, t1181, mad(t1186, t1186, 1.0f)));
-            if (live && k == 0u && ownFirst && ((e.x >> 26) & 1u) == 1u)
+            if (live)
             {
-                uint rgbe = asuint(tileRgbe[min(idx, 134217727u)].x);
-                float ex2 = exp2(float(int(rgbe >> 27) - 24));
-                float cg = lm1(float((rgbe >> 9) & 511u), ex2);
-                float cb2 = lm1(float((rgbe >> 18) & 511u), ex2);
-                float cr = lm1(float(rgbe & 511u), ex2);
-                float eG = lm2(expo.x, cg);
-                float eR = lm2(cr, expo.x);
-                float eB = lm2(expo.x, cb2);
-                float t1244 = saturate(mad(fz, ez, mad(ew, fy, ex * fx)));
-                float iw = 1.0f / mad(mad(LUM_B, eB, mad(LUM_R, eR, LUM_G * eG)), lum, 1.0f);
-                float w1249 = t1244 == 0.0f ? 0.0f : t1192 * t1244;
-                float nR = lm2(eR, iw);
-                float nG = lm2(eG, iw);
-                float nB = lm2(eB, iw);
-                A0 = mad(t1192, t1244, A0);
-                A3 = mad(w1249, nR, A3);
-                A4 = mad(nG, w1249, A4);
-                A2 = mad(nB, w1249, A2);
-                A6 = mad(w1249, nR * nR, A6);
-                A7 = mad(w1249, nG * nG, A7);
-                A5 = mad(w1249, nB * nB, A5);
-            }
-            if (live && idx != tile)
-            {
-                float t1295 = lm2(t1134, dirX);
-                float t1298 = lm1(dirX, t1124);
-                float t1301 = lm1(dirX, ew);
-                float ux = mad(t1131, dirZ, mad(t1127, dirY, t1295));
-                float uy = mad(ex, dirZ, mad(t1126, dirY, t1298));
-                float uz = mad(ez, dirZ, mad(ex, dirY, t1301));
-                float ou1, ov1;
-                octa(ux, uy, uz, ou1, ov1);
-                float2 tsz = grid.Load<float2>(1812u + ((shifts & 3u) << 2));
-                float tyb = float((idx >> 5) & 134217720u);
-                float u1 = mad(ou1, 4.0f, 4.0f);
-                float v1 = mad(ov1, 4.0f, 4.0f);
-                float txb = float((idx << 3) & 2040u);
-                float3 smpc = radiance.SampleLevel(smp, float2(tsz.x * (min(max(u1, 0.5f), 7.5f) + txb),
-                                                              tsz.y * (min(max(v1, 0.5f), 7.5f) + tyb)), 0.0f).xyz;
-                float sG = lm2(expo.x, smpc.y);
-                float sR = lm2(expo.x, smpc.x);
-                float sB = lm2(expo.x, smpc.z);
-                float up = 0.0f < uz ? 1.0f : 0.0f;
-                A1 = mad(t1145, up, A1);
-                float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
-                float t1457 = 0.0f;
-                [branch]
-                if (0.0f < uz)
+                float hx1 = 0.5f + float(e.x & 8191u);
+                float hy1 = 0.5f + float((e.x >> 13) & 8191u);
+                float t1181 = sW * mad(hx1, scale.x, -ndcX0);
+                float t1186 = sH * mad(hy1, scale.y, -ndcY0);
+                float e0 = mad(K2_255, float((e.z >> 8) & 255u), -1.0f);
+                float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
+                float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
+                float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
+                float ew = e1 * er;
+                float ex = e0 * er;
+                float ez = e2 * er;
+                float d1139 = abs(ey - depth);
+                float t1139 = iz == 0.0f ? 0.0f : d1139 * iz;
+                float t1145 = saturate(mad(t1139, -4.0f, 1.0f));
+                float t1192 = lm1(t1145, 1.0f / mad(t1181, t1181, mad(t1186, t1186, 1.0f)));
+                if (k == 0u && ownFirst && ((e.x >> 26) & 1u) == 1u)
                 {
-                    float hd = min(ownHit, hitDist.Load(int3(((idx << 3) & 2040u) + uint(min(7.0f, u1)),
-                                                            ((idx >> 5) & 134217720u) + uint(min(7.0f, v1)), 0)).x);
-                    float hx2 = mad(hd, dirY, epy - wpy);
-                    float hy2 = mad(hd, dirX, epx - wpx);
-                    float hz2 = mad(hd, dirZ, epz - wpz);
-                    float hr = rsqrt(mad(hz2, hz2, mad(hy2, hy2, hx2 * hx2)));
-                    float gx = lm2(hx2, hr);
-                    float gy = lm2(hy2, hr);
-                    float gz = lm2(hz2, hr);
-                    float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
-                    float occ = saturate(asfloat(0x419ffffeu) * (asfloat(0xbf733333u) + cosg));
-                    t1457 = (occ == 0.0f ? 0.0f : t1192 * occ) * up;
+                    uint rgbe = asuint(tileRgbe[min(idx, 134217727u)].x);
+                    float ex2 = rgbeScale(rgbe);
+                    float cg = float((rgbe >> 9) & 511u) * ex2;
+                    float cb2 = float((rgbe >> 18) & 511u) * ex2;
+                    float cr = float(rgbe & 511u) * ex2;
+                    float eG = lm2(expo.x, cg);
+                    float eR = lm2(cr, expo.x);
+                    float eB = lm2(expo.x, cb2);
+                    float t1244 = saturate(mad(fz, ez, mad(ew, fy, ex * fx)));
+                    float iw = 1.0f / mad(mad(LUM_B, eB, mad(LUM_R, eR, LUM_G * eG)), lum, 1.0f);
+                    float w1249 = t1244 == 0.0f ? 0.0f : t1192 * t1244;
+                    float nR = lm2(eR, iw);
+                    float nG = lm2(eG, iw);
+                    float nB = lm2(eB, iw);
+                    A0 = mad(t1192, t1244, A0);
+                    A3 = mad(w1249, nR, A3);
+                    A4 = mad(nG, w1249, A4);
+                    A2 = mad(nB, w1249, A2);
+                    A6 = mad(w1249, nR * nR, A6);
+                    A7 = mad(w1249, nG * nG, A7);
+                    A5 = mad(w1249, nB * nB, A5);
                 }
-                float t1462 = lm2(t1457, iw);
-                float wu = t1145 * up;
-                Wsum = mad(t1457, iw, Wsum);
-                Rw = mad(t1462, sR, Rw);
-                Gw = mad(t1462, sG, Gw);
-                Bw = mad(t1462, sB, Bw);
-                G = mad(wu, sG, G);
-                R = mad(wu, sR, R);
-                B = mad(wu, sB, B);
-                B2 = mad(sB * sB, wu, B2);
-                R2 = mad(sR * sR, wu, R2);
-                G2 = mad(sG * sG, wu, G2);
+                if (idx != tile)
+                {
+                    float esg = ez >= 0.0f ? 1.0f : -1.0f;
+                    float ra2 = 1.0f / mad(e2, er, esg);
+                    float t1119 = ex * ra2;
+                    float t1124 = ew * t1119;
+                    float t1126 = mad(t1119, ex, -esg);
+                    float t1127 = t1124 * esg;
+                    float t1130 = ew * ra2;
+                    float t1131 = ew * esg;
+                    float t1134 = mad(t1130, t1131, -1.0f);
+                    float t1295 = lm2(t1134, dirX);
+                    float t1298 = lm1(dirX, t1124);
+                    float t1301 = lm1(dirX, ew);
+                    float ux = mad(t1131, dirZ, mad(t1127, dirY, t1295));
+                    float uy = mad(ex, dirZ, mad(t1126, dirY, t1298));
+                    float uz = mad(ez, dirZ, mad(ex, dirY, t1301));
+                    float ou1, ov1;
+                    octa(ux, uy, uz, ou1, ov1);
+                    float tyb = float((idx >> 5) & 134217720u);
+                    float u1 = mad(ou1, 4.0f, 4.0f);
+                    float v1 = mad(ov1, 4.0f, 4.0f);
+                    float txb = float((idx << 3) & 2040u);
+                    float3 smpc = radiance.SampleLevel(smp, float2(tsz.x * (min(max(u1, 0.5f), 7.5f) + txb),
+                                                                  tsz.y * (min(max(v1, 0.5f), 7.5f) + tyb)), 0.0f).xyz;
+                    float sG = lm2(expo.x, smpc.y);
+                    float sR = lm2(expo.x, smpc.x);
+                    float sB = lm2(expo.x, smpc.z);
+                    float up = 0.0f < uz ? 1.0f : 0.0f;
+                    A1 = mad(t1145, up, A1);
+                    float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
+                    float t1457 = 0.0f;
+                    [branch]
+                    if (0.0f < uz)
+                    {
+                        float hd = min(ownHit, hitDist.Load(int3(((idx << 3) & 2040u) + uint(min(7.0f, u1)),
+                                                                ((idx >> 5) & 134217720u) + uint(min(7.0f, v1)), 0)).x);
+                        float vX = mad(scale.x * hx1, 2.0f, -1.0f);
+                        float vY = mad(scale.y * hy1, -2.0f, 1.0f);
+                        float3 r0 = tileBasis[0];
+                        float3 r1 = tileBasis[1];
+                        float3 r2 = tileBasis[2];
+                        float epx = lm2(ey, mad(r0.x, vX, mad(r0.y, vY, r0.z)));
+                        float epy = lm2(ey, mad(r1.x, vX, mad(r1.y, vY, r1.z)));
+                        float epz = lm2(ey, mad(r2.x, vX, mad(r2.y, vY, r2.z)));
+                        float hx2 = mad(hd, dirY, epy - wpy);
+                        float hy2 = mad(hd, dirX, epx - wpx);
+                        float hz2 = mad(hd, dirZ, epz - wpz);
+                        float hr = rsqrt(mad(hz2, hz2, mad(hy2, hy2, hx2 * hx2)));
+                        float gx = lm2(hx2, hr);
+                        float gy = lm2(hy2, hr);
+                        float gz = lm2(hz2, hr);
+                        float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
+                        float occ = saturate(asfloat(0x419ffffeu) * (asfloat(0xbf733333u) + cosg));
+                        t1457 = lm1(occ, t1192);
+                    }
+                    float t1462 = lm2(t1457, iw);
+                    float wu = 0.0f < uz ? t1145 : 0.0f;
+                    Wsum = mad(t1457, iw, Wsum);
+                    Rw = mad(t1462, sR, Rw);
+                    Gw = mad(t1462, sG, Gw);
+                    Bw = mad(t1462, sB, Bw);
+                    G = mad(wu, sG, G);
+                    R = mad(wu, sR, R);
+                    B = mad(wu, sB, B);
+                    B2 = mad(sB * sB, wu, B2);
+                    R2 = mad(sR * sR, wu, R2);
+                    G2 = mad(sG * sG, wu, G2);
+                }
             }
-            bool more = live && (yo | xo) == 0 && !ownLast && k + 1u < uint(count) && k + 1u < 4096u;
-            cellN += more ? 0u : 1u;
-            if (cellN == cells)
+            bool more = live && (yo | xo) == 0 && !ownLast && k + 1u < listLimit;
+            cells -= more ? 0u : 1u;
+            if (cells == 0u)
                 break;
-            bool last = yo >= r;
-            int yoN = last ? -r : yo + 1;
-            int xoN = last ? xo + 1 : xo;
+            bool nextColumn = !more && yo == r;
+            xo += nextColumn ? 1 : 0;
+            yo = nextColumn ? -r : (more ? yo : yo + 1);
             k = more ? k + 1u : 0u;
-            yo = more ? yo : yoN;
-            xo = more ? xo : xoN;
         }
     }
 
-    float invA0 = 1.0f / A0;
-    bool posA0 = 0.0f < A0;
     bool posW = 0.0f < Wsum;
     float invW = 1.0f / Wsum;
     float nRw = lm2(Rw, invW);
     float nGw = lm2(Gw, invW);
     float nBw = lm2(Bw, invW);
-    float nA3 = lm2(A3, invA0);
-    float nA2 = lm2(A2, invA0);
-    float nA4 = lm2(A4, invA0);
     float g1619 = posW ? nRw : Rw;
     float g1620 = posW ? nGw : Gw;
     float g1925 = posW ? nBw : Bw;
-    float g1621 = posA0 ? nA3 : A3;
-    float g1622 = posA0 ? nA2 : A2;
-    float g1624 = posA0 ? nA4 : A4;
-    if (gi == 0u)
-    {
-        counters[0] = 0u;
-        counters[1] = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
 
-    // 3x3 neighbourhood inside the tile, column by column, without the tile's first texel.
+    // 3x3 neighbourhood in column order. Skip the summary at (0,0) as in the translation.
     float n1776 = A1;
     float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
-    [loop]
-    for (uint tap = 0u; tap < 9u; tap++)
+    uint mode = P[2].x;
+    bool pack = P[2].w != 0u;
+    // Only the temporal clamp and lane 0's summary consume neighbourhood statistics.
+    if ((mode != 0u && pos394) || gi == 0u)
     {
-        uint qx = (gi & 7u) + tap / 3u - 1u;
-        uint qy = (gi >> 3u) + tap % 3u - 1u;
-        if (qx < 8u && qy < 8u && (qx | qy) != 0u)
+        [loop]
+        for (uint tap = 0u; tap < 9u; tap++)
         {
-            float3 c = nbr[qy * 8u + qx];
-            n1776 = 1.0f + n1776;
-            float pR = lm2(expo.x, c.x);
-            float pG = lm2(expo.x, c.y);
-            float pB = lm2(expo.x, c.z);
-            nB = mad(expo.x, c.z, nB);
-            nG = mad(expo.x, c.y, nG);
-            nR = mad(expo.x, c.x, nR);
-            nG2 = mad(pG, pG, nG2);
-            nB2 = mad(pB, pB, nB2);
-            nR2 = mad(pR, pR, nR2);
+            uint qx = (gi & 7u) + tap / 3u - 1u;
+            uint qy = (gi >> 3u) + tap % 3u - 1u;
+            if (qx < 8u && qy < 8u && (qx | qy) != 0u)
+            {
+                float3 c = nbr[qy * 8u + qx];
+                n1776 = 1.0f + n1776;
+                float pR = lm2(expo.x, c.x);
+                float pG = lm2(expo.x, c.y);
+                float pB = lm2(expo.x, c.z);
+                nB = mad(expo.x, c.z, nB);
+                nG = mad(expo.x, c.y, nG);
+                nR = mad(expo.x, c.x, nR);
+                nG2 = mad(pG, pG, nG2);
+                nB2 = mad(pB, pB, nB2);
+                nR2 = mad(pR, pR, nR2);
+            }
         }
     }
 
-    uint mode = P[2].x;
     float t1940 = 0.0f;
     int t1936 = 1;
-    float g2135 = 0.0f;
+    bool clamped = false;
     float g2132 = g1620;
     float g2133 = g1925;
     float g2134 = g1619;
@@ -601,7 +612,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             float sdR = sqrt(abs(mad(-mR, mR, mR2)));
             float sdB = sqrt(abs(mad(-mB, mB, mB2)));
             float3 c33 = asfloat(P[33].xyz);
-            float ex2 = mad(c33.x, one.Load(int3(0, 0, 0)).x, c33.y);
+            float ex2 = mad(c33.x, oneX, c33.y);
             float lG = lm2x(ex2, g821);
             float lMG = lm2x(ex2, mG);
             float lSG = lm2x(ex2, sdG);
@@ -614,13 +625,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             float y0 = mad(LUM_B, lB, mad(LUM_R, lR, LUM_G * lG));
             float y1 = mad(LUM_B, lSB, mad(LUM_R, lSR, LUM_G * lSG));
             float y2 = mad(LUM_B, lMB, mad(LUM_R, lMR, LUM_G * lMG));
-            float cR = max(min(g822, mad(nR, ic, -sdR)), min(max(g822, mad(nR, ic, -sdR)), mad(nR, ic, sdR)));
-            float cG = max(min(g821, mad(nG, ic, -sdG)), min(max(g821, mad(nG, ic, -sdG)), mad(nG, ic, sdG)));
-            float cB = max(min(g820, mad(nB, ic, -sdB)), min(max(g820, mad(nB, ic, -sdB)), mad(nB, ic, sdB)));
+            float cR = clamp(g822, mad(nR, ic, -sdR), mad(nR, ic, sdR));
+            float cG = clamp(g821, mad(nG, ic, -sdG), mad(nG, ic, sdG));
+            float cB = clamp(g820, mad(nB, ic, -sdB), mad(nB, ic, sdB));
             float y1c = max(asfloat(0x3c23d70au), y1);
             float d0 = sq1(y0) - sq1(y2);
             float bl = mad(-c33.z, sq1(y1c), abs(d0));
-            float k2078 = saturate(bl == 0.0f ? 0.0f : asfloat(0x7f800000u) * bl);
+            // saturate(legacy_mul(+inf, bl)) is exactly the positive predicate.
+            clamped = bl > 0.0f;
+            float k2078 = clamped ? 1.0f : 0.0f;
             float hG = mad(k2078, cG - g821, g821);
             float hR = mad(k2078, cR - g822, g822);
             float hB = mad(k2078, cB - g820, g820);
@@ -633,31 +646,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             float fR = mad(sR1 - sR0, t1940, sR0);
             float fG = mad(sG1 - sG0, t1940, sG0);
             float fB = mad(sB1 - sB0, t1940, sB0);
-            g2135 = k2078;
             g2134 = 1.0f < fR ? fR * fR : fR;
             g2132 = 1.0f < fG ? fG * fG : fG;
             float fB2 = fB * fB;
             g2133 = 1.0f < fB ? fB2 : fB;
         }
     }
-    uint add = 0u;
-    if (0.0f < g2135)
-        add = uint(2047.0f * g2135);
-    uint waveAdd = WaveActiveSum(add);
-    uint waveCount = WaveActiveCountBits(true) * 2047u;
-    float expoY = exposure.Load<float>((shifts & 12u) + 4u);
+    // The only earlier return is tile-uniform. All 64 lanes reach both barriers.
+    uint waveClamped = WaveActiveCountBits(clamped);
+    float expoY = expo.y;
     float oBt = lm2(expoY, g2133);
-    bool pack = P[2].w != 0u;
     if (WaveIsFirstLane())
-    {
-        InterlockedAdd(counters[1], waveAdd);
-        InterlockedAdd(counters[0], waveCount);
-    }
+        InterlockedAdd(clampedCount, waveClamped);
     GroupMemoryBarrierWithGroupSync();
     float oRt = lm2(expoY, g2134);
     float oGt = lm2(expoY, g2132);
     uint4 word;
-    uint slot;
+    uint slot = tables.Load(((ud[1].y >> 5) << 2) + (pack ? 56u : 52u));
     if (pack)
     {
         float cR = min(max(oRt, 0.0f), 65408.0f);
@@ -666,12 +671,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         uint e = (asuint(max(max(max(asfloat(0x37800000u), cR), cG), cB)) + 125845504u) & 0x7f800000u;
         float bias = asfloat(e);
         word = ((asuint(bias + cB) << 18) | ((e << 4) + 268435456u) | (asuint(bias + cG) << 9) | (asuint(bias + cR) & 511u)).xxxx;
-        slot = tables.Load(((ud[1].y >> 5) << 2) + 56u);
     }
     else
     {
         word = uint4(asuint(oRt), asuint(oGt), asuint(oBt), 0u);
-        slot = tables.Load(((ud[1].y >> 5) << 2) + 52u);
     }
     RWTexture2D<float4> target = ResourceDescriptorHeap[min(slot & 268435455u, 999999u)];
     target[pixel] = asfloat(word);
@@ -679,30 +682,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         return;
 
     // Lane 0: the tile's summary.
-    uint sum = counters[1];
+    uint hits = clampedCount;
     float t2256 = 0.0f;
-    if (sum != 0u)
+    if (hits != 0u)
     {
-        float frac = lm1(asfloat(0x3a001002u) * float(sum), 1.0f / mad(asfloat(0x3a001002u), float(counters[0]), -0.0f));
+        // For every n in 0..64, float(n * 2047) * asfloat(0x3a001002) rounds to n.
+        float frac = float(hits) * (1.0f / 64.0f);
         float h = saturate(asfloat(0x3f8e38e4u) * (asfloat(0xbdcccccdu) + saturate(lm2(asfloat(P[29].y), frac))));
         t2256 = exp2(asfloat(0x3e19999au) * log2(h));
     }
     uint ti = min(tile, 134217727u);
     float4 st = tileState[ti];
     float t2282 = 0.0f;
-    uint flags = tiles.Load(min(tile * 12u, tlim) + tsh + 8u) >> 24;
-    if ((flags & 3u) != 1u && pos391 && (flags & 7u) != 2u)
-        t2282 = saturate(lm2(asfloat(P[30].y), asfloat(0x3b808081u) * abs(float(asuint(st.x)) - g918)));
+    uint flags = historyMask;
+    if ((flags & 1u) != 0u)
+        t2282 = saturate(lm2(asfloat(P[30].y), asfloat(0x3b808081u) * abs(float(asuint(st.x)) - historyKey)));
     float hist = max(t2256, t2282);
+    float invA0 = 1.0f / A0;
+    bool posA0 = 0.0f < A0;
+    float nA3 = lm2(A3, invA0);
+    float nA2 = lm2(A2, invA0);
+    float nA4 = lm2(A4, invA0);
+    float g1621 = posA0 ? nA3 : A3;
+    float g1622 = posA0 ? nA2 : A2;
+    float g1624 = posA0 ? nA4 : A4;
     float oR2 = g1621, oG2 = g1624, oB2 = g1622;
-    if (!(0.0f >= g903))
+    if ((flags & 2u) != 0u)
     {
-        float tl = mad(LUM_B, g900, mad(LUM_R, g901, LUM_G * g902));
-        float iA = 1.0f / A0;
+        float3 rgb = nbr[0];
+        float tl = mad(LUM_B, rgb.z, mad(LUM_R, rgb.x, LUM_G * rgb.y));
         float lg = log2(1.0f - t2256);
-        float vA7 = lm2(A7, iA);
-        float vA6 = lm2(A6, iA);
-        float vA5 = lm2(A5, iA);
+        float vA7 = lm2(A7, invA0);
+        float vA6 = lm2(A6, invA0);
+        float vA5 = lm2(A5, invA0);
         float iw = 1.0f / mad(tl, lum, 1.0f);
         float ic = 1.0f / n1776;
         float mA4 = lm2(A4, ic);
@@ -711,13 +723,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         float sd4 = sqrt(abs(mad(-mA4, mA4, vA7)));
         float sd3 = sqrt(abs(mad(-mA3, mA3, vA6)));
         float sd2 = sqrt(abs(mad(-mA2, mA2, vA5)));
-        float w902 = lm2(iw, g902);
-        float w901 = lm2(iw, g901);
-        float w900 = lm2(iw, g900);
-        float k4 = max(min(w902, mad(A4, ic, -sd4)), min(max(w902, mad(A4, ic, -sd4)), mad(A4, ic, sd4)));
+        float w902 = lm2(iw, rgb.y);
+        float w901 = lm2(iw, rgb.x);
+        float w900 = lm2(iw, rgb.z);
+        float k4 = clamp(w902, mad(A4, ic, -sd4), mad(A4, ic, sd4));
         float bl = exp2(lm2(asfloat(P[8].x), lg));
-        float k3 = max(min(w901, mad(A3, ic, -sd3)), min(max(w901, mad(A3, ic, -sd3)), mad(A3, ic, sd3)));
-        float k2 = max(min(w900, mad(A2, ic, -sd2)), min(max(w900, mad(A2, ic, -sd2)), mad(A2, ic, sd2)));
+        float k3 = clamp(w901, mad(A3, ic, -sd3), mad(A3, ic, sd3));
+        float k2 = clamp(w900, mad(A2, ic, -sd2), mad(A2, ic, sd2));
         float b2381 = lm2(bl, t1940);
         float hG = mad(b2381, k4 - g1624, g1624);
         float hR = mad(b2381, k3 - g1621, g1621);

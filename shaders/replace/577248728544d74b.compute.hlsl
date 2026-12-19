@@ -12,7 +12,7 @@
 // - t0, t1 space2 raw table views (table 0 entries 1, 16), bias 2 bits each from bit 30 down;
 // - t2..t11 space2 typed table views, u0 space2 the target (table 1 entry 6); s0, s1 the immediate samplers.
 //
-// Changed from the translation (same arithmetic, same order, same reads). `precise` keeps DXC from
+// The original replacement retained the translation's arithmetic order. `precise` keeps DXC from
 // reassociating (it turned `(w + 1) - d` into `(1 - d) + w` and `t * (j * a)` into `(j * t) * a`). On NVIDIA
 // it costs nothing measurable: FMad is fused either way and fdiv rounds the same fast or not (checked on the
 // RTX 4080); its only effect there is that the host compiler leaves the multiplies and adds as written.
@@ -27,23 +27,20 @@
 //   lane, in place of the translation's LDS counter, store, barrier and atomic. Each host wave of 32 still
 //   holds 32 consecutive console lanes, so every quad (the derivative source of the SampleGrad calls) is the
 //   same four pixels.
-// - The 9-tap loop takes its offsets from a 2-bit-per-tap mask in place of the 54-dword constant table: the
-//   same values (+-1 and 0) in the same order.
-// - The first tap's sums start at 0 + sample where the console copies the sample: the sums differ only in the
-//   sign of a zero, which the normalization below maps to +0 either way.
+// - The 9-tap loop takes its signed offsets from two packed constants in the original order.
 // Where outputs may differ from the translation: the derivative reads (QuadReadLaneAt) of a quad whose lanes
 // do not all run them, as in the translation (a lane that left the 9-tap loop early or took the other path).
 // The values read from such a lane are whatever its register holds, in the translation too. Quads that
 // straddle the two console copies (one lane bit-clear, one bit-set) now run the reads with every lane live.
 //
-// Checked offline on an RTX 4080 against the runtime translation (W6 cache, both variants, and this tree's
-// translator): the same inputs
+// Original replacement checked offline on an RTX 4080 against the runtime translation
+// (W6 cache, both variants, and this tree's translator): the same inputs
 // (random textures with mips, constants, biases, both copies, sky, 4-tap, 9-tap and froxel fallbacks,
 // height-fog blend), 256x128 pixels, several seeds. Every pixel of a quad whose four lanes take the same path
 // is bit-identical; every pixel that differs (also on fully random data) is in a quad whose lanes take
 // different paths at the derivative reads.
 //
-// DXIL (dxc -dumpbin), translation (W6 cache 1,770 / this tree 1,655 instructions) -> this: 713 instructions,
+// Original DXIL (dxc -dumpbin), translation (W6 cache 1,770 / this tree 1,655 instructions) -> 713 instructions,
 // 100 -> 51 memory reads (texture 60 -> 27, raw 26 -> 15, cbuffer 14 -> 9), 1 -> 0 barriers, 60 -> 18 quad
 // reads, 88-96 -> 19 selects, 114 -> 38 blocks, peak live SSA values 41 -> 38, container 20,316 / 19,364 ->
 // 10,272 bytes.
@@ -103,15 +100,9 @@ float legacy_mul(float a, float r)
     return a == 0.0f ? 0.0f : p;
 }
 
-float3 legacy_mul3(float3 a, float r)
-{
-    return float3(legacy_mul(a.x, r), legacy_mul(a.y, r), legacy_mul(a.z, r));
-}
-
-// The 9 fallback taps (x, y) in {-1, 0, 1}: 2 bits a tap, value + 1. (-1,1) (1,1) (1,-1) (-1,-1) (-1,0) (0,1)
-// (1,0) (0,-1) (0,0).
-static const uint TAP_X = 0x16428u; // 0,2,2,0,0,1,2,1,1
-static const uint TAP_Y = 0x1190Au; // 2,2,0,0,1,2,1,0,1
+// Signed 2-bit fields, MSB first: (-1,1) (1,1) (1,-1) (-1,-1) (-1,0) (0,1) (1,0) (0,-1) (0,0).
+static const uint TAP_X = 0xd7c40000u;
+static const uint TAP_Y = 0x5f130000u;
 
 static const float K_GOLD   = asfloat(0x3f1e377au); // 0.618034
 static const float K_BELOW1 = asfloat(0x3f7fffffu); // 0.99999994
@@ -132,8 +123,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     const uint y = (gid.y << 3) + ((lane >> 3) & 7u);
     const uint bit = 1u << (y & 15u);
     const uint b128 = (sh & 3u) << 2;
-    const uint b129 = sh & 12u;
-    const uint b130 = (sh >> 2) & 12u;
     const uint b131 = (sh >> 4) & 12u;
 
     const uint2 maskSize = rawFrame.Load2(900u + b131);
@@ -147,18 +136,17 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     precise float Z0 = cbM[26].z * (1.0f / ((cbM[26].w + 1.0f) - d));
     const bool sky = 0.0f >= d;
 
-    bool run = true;
     if (isB)
     {
         const float2 c = asfloat(rawView.Load2(8u + b128));
         const float d2 = depthB.Load(int3(x, y, 0)).x;
         precise float z2 = c.x * (1.0f / ((c.y + 1.0f) - d2));
-        run = !(z2 > Z0);
+        // The rejected path has T = 1, I = 0 and zero luma. Leave the target untouched.
+        if (z2 > Z0)
+            return;
     }
 
-    float3 T = float3(1.0f, 1.0f, 1.0f); // transmittance
-    float3 I = float3(0.0f, 0.0f, 0.0f); // in-scatter, exposed
-    if (run)
+    float3 T, I; // transmittance and exposed in-scatter
     {
         // Jittered footprint of the 4-tap test.
         const float4 g = lowT.GatherAlpha(s0, float2(u, v));
@@ -169,8 +157,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         const float4 c79 = cbM[79];
         const float4 c80 = cbM[80];
         precise float fade = mad(c80.x - c79.y, saturate(mad(Z0, c80.y, c80.z)), c79.y - c79.x);
-        precise float gmax = max(max(max(mad(3.0f, g.x, 1.0f), mad(3.0f, g.y, 1.0f)), mad(3.0f, g.z, 1.0f)),
-            mad(3.0f, g.w, 1.0f));
+        // The positive affine map is monotone, including its rounding.
+        precise float gmax = mad(3.0f, max(max(g.x, g.y), max(g.z, g.w)), 1.0f);
         precise float j0 = frac(mad(K_GOLD, frame, n0));
         precise float j1 = frac(mad(K_GOLD, frame, n1));
         j0 = j0 >= 1.0f ? K_BELOW1 : j0;
@@ -198,7 +186,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             precise float bq = mad(rr, dy, rr * dy);
             precise float dz = mad(r16.w, nx, mad(ny, r28.x, r28.y));
             precise float a = mad(dy, dy, mad(dx, dx, dz * dz));
-            const bool aNz = (0.0f < a) || (0.0f > a);
+            const bool aNz = 0.0f < a; // sum of squares
             precise float disc = mad(bq, bq, (-4.0f * a) * q);
             const bool hit = (0.0f <= disc) && aNz;
             precise float sq = sqrt(disc);
@@ -231,7 +219,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         {
             const float s = lowZ.SampleGrad(s1, tp[i], tdx[i], tdy[i]).x;
             precise float diff = abs(s - Z);
-            precise float w = far ? (thr >= s ? diff : 0.0f) : diff;
+            precise float w = (!far || thr >= s) ? diff : 0.0f;
             precise float rel = w * (1.0f / max(K_EPS5, s));
             edge[i] = 0.25f > rel;
             anyEdge = anyEdge || edge[i];
@@ -258,8 +246,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             [loop]
             for (uint k = 0; k < 9u; ++k)
             {
-                const float ofx = float(int((TAP_X >> (k << 1)) & 3u) - 1);
-                const float ofy = float(int((TAP_Y >> (k << 1)) & 3u) - 1);
+                const float ofx = float(int(TAP_X << (k << 1)) >> 30);
+                const float ofy = float(int(TAP_Y << (k << 1)) >> 30);
                 precise float pu = mad(texel.x, ofx, u);
                 precise float pv = mad(texel.y, ofy, v);
                 const float2 gu = quad_grad(pu);
@@ -279,16 +267,21 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             }
         }
 
+        const float2 ex = asfloat(rawExpo.Load2(sh & 12u));
         if (0.0f < n)
         {
+            // n is 1..4. A positive finite scale and +0 addend preserve the
+            // legacy multiply's +0 for either sign of a zero sum.
             precise float rn = 1.0f / n;
-            T = legacy_mul3(sumT, rn);
-            I = legacy_mul3(sumI, rn);
+            precise float3 avgT = mad(sumT, rn, 0.0f);
+            precise float3 avgI = mad(sumI, rn, 0.0f);
+            T = avgT;
+            I = avgI;
         }
         else
         {
             // No tap kept (only the 9-tap path gets here): the froxel volumes at the depth's slice.
-            const float ik = asfloat(rawExpo.Load(4u + b129));
+            const uint b130 = (sh >> 2) & 12u;
             const float2 f592 = asfloat(rawFroxel.Load2(592u + b130));
             precise float w = 0.0f;
             if (!(f592.x == 0.0f))
@@ -299,12 +292,11 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             }
             const float3 vi = volI.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
             T = volT.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
-            I = float3(ik * vi.x, ik * vi.y, ik * vi.z);
+            I = ex.y * vi;
         }
 
         // Exposure: y * (x * I), in the bit-set pass (x * y) * I, as the host compiler evaluates the
         // translation's fast multiplies in each copy (measured on the RTX 4080; header).
-        const float2 ex = asfloat(rawExpo.Load2(b129));
         if (isB)
         {
             precise float e = ex.x * ex.y;
@@ -317,12 +309,13 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 
         // Height-fog blend for materials whose flags ask for it, where the table 0 entry 23 bit of this
         // pixel's mask texel is clear (bit-clear pass) or set (bit-set pass).
-        if (!sky)
+        const float4 c184 = cbM[184];
+        if (!sky && c184.x > 0.0f)
         {
-            const float4 c184 = cbM[184];
+            // Non-sky lanes still have Z == Z0.
             const float2 idf = gbufId.Load(int3(x, y, 0)).zw;
             const uint id = (uint(255.0f * idf.y) << 8) | uint(255.0f * idf.x);
-            if (65535u != id && c184.x > 0.0f)
+            if (65535u != id)
             {
                 const uint bi = (sh >> 26) & 12u;
                 const uint rec = matIndex.Load(min(id * 48u + 12u, 2147483584u - bi) + bi);
@@ -344,7 +337,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     if (((bits & bit) != 0u) == isB)
                     {
                         precise float span = max(K_EPS4, c184.w - c184.z);
-                        precise float f = mad(c184.y - 1.0f, saturate((Z0 - c184.z) * (1.0f / span)), 1.0f);
+                        precise float f = mad(c184.y - 1.0f, saturate((Z - c184.z) * (1.0f / span)), 1.0f);
                         precise float keep = mad(-f, c184.x, 1.0f);
                         precise float add = c184.x * f;
                         I = float3(keep * I.x, keep * I.y, keep * I.z);
