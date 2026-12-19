@@ -141,6 +141,9 @@ struct Layout {
     /// Placement alone cannot distinguish layouts replaced after a cut.
     placement: u64,
     heaps: Vec<ID3D12Heap>,
+    /// The heaps' registrations for spilled-VRAM recovery
+    /// (`crate::residency::reclaim_spilled`): cleared with the layout.
+    _reclaim: Vec<crate::residency::ReclaimHandle>,
     places: HashMap<usize, Place>,
     /// Object-view keys (index AND generation), never host pointers or COM
     /// references. The layout and its heaps can still drop immediately.
@@ -1278,6 +1281,7 @@ fn try_layout(
         }
     }
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut reclaim = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let (size, alignment) = heap_size(there);
@@ -1321,6 +1325,17 @@ fn try_layout(
             // SAFETY: single valid heap pageable and matching priority pointer.
             let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
         }
+        // Once WDDM moved it to the PC's memory (`pc_shared_mb`), the
+        // spilled-VRAM recovery re-asserts this HIGH priority when the card
+        // has room again (`crate::cardmem` `reclaim_tick`). Only where the
+        // heap is kept at HIGH: `LARP_RESIDENCY_ALIAS_POOL=0` keeps WDDM's
+        // default.
+        if alias_pool_high()
+            && let Some(handle) =
+                crate::residency::register_reclaimable_heap(&heap, crate::residency::Priority::Critical, desc.SizeInBytes)
+        {
+            reclaim.push(handle);
+        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -1353,7 +1368,7 @@ fn try_layout(
         .collect();
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect("layout IDs exhausted");
-    Ok(Layout { id, range, placement, heaps, places, released: HashSet::new() })
+    Ok(Layout { id, range, placement, heaps, _reclaim: reclaim, places, released: HashSet::new() })
 }
 
 /// Console page spans of a member: (page, first byte, end byte) in it.
@@ -2081,7 +2096,7 @@ mod reset_tests {
     fn layout(id: u64, placement: u64) -> Layout {
         let place = Place { heap: 0, offset: 0, desc: buffer_desc(PAGE as u64), tiles: None };
         Layout {
-            id, placement, range: (0, PAGE), heaps: Vec::new(),
+            id, placement, range: (0, PAGE), heaps: Vec::new(), _reclaim: Vec::new(),
             places: HashMap::from([(0, place)]), released: HashSet::new(),
         }
     }
