@@ -510,11 +510,12 @@ pub(crate) fn release_shader_name(name: &str) -> bool {
 // NVIDIA variant have distinct manifests. Refresh both pins when shipping
 // changed replacements. A mismatch disables automatic repairs.
 const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
-/// Packaged subfolders of shader-replace/. pr245/ and facing-walk/ hold
-/// opt-in DXIL builds of release shaders (LARP_PR245, LARP_FACING_WALK);
-/// raw/ the raw shadow programs (LARP_RAW_SHADOWS).
-pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "pr245", "facing-walk", "raw"];
-const VARIANT_DIRS: &[&str] = &["pr245", "facing-walk"];
+/// Packaged subfolders of shader-replace/: nvidia-od/, and raw/ for the raw
+/// shadow programs (LARP_RAW_SHADOWS).
+pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
+/// Opt-in variant builds of release shaders: none in this release (PR245 and
+/// the facing walk ship in the plain builds).
+const VARIANT_DIRS: &[&str] = &[];
 const PACK_SHA256: &str = "1ea71fef27460787c59a395b916424996d566b4ca5cd22f41f0f958625871abb";
 const PACK_OD_SHA256: &str = "1518bbdd7e70978fb724866666252bcb8319d73c6280adc91680917c3f11ee7a";
 
@@ -1388,31 +1389,6 @@ mod tests {
         assert!(check.detail.contains("including shader-replace/"));
         assert!(check.detail.contains("select the matching tequila.exe"));
         assert!(!missing.exists());
-    }
-
-    #[test]
-    fn variant_folders_hold_only_release_dxil() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("shader-replace");
-        fs::create_dir_all(&dir).unwrap();
-        for name in release_shaders() {
-            fs::write(dir.join(name), b"fixture").unwrap();
-        }
-        let dxil = release_shaders()
-            .iter()
-            .copied()
-            .find(|n| n.ends_with(".dxil"))
-            .unwrap();
-        for sub in VARIANT_DIRS {
-            fs::create_dir_all(dir.join(sub)).unwrap();
-            fs::write(dir.join(sub).join(dxil), b"variant").unwrap();
-        }
-        assert!(only_bundled_members(&dir));
-        fs::write(dir.join("pr245").join("0123456789abcdef.compute.dxil"), b"x").unwrap();
-        assert!(!only_bundled_members(&dir));
-        fs::remove_file(dir.join("pr245").join("0123456789abcdef.compute.dxil")).unwrap();
-        fs::write(dir.join("facing-walk").join(dxil.replace(".dxil", ".views")), b"x").unwrap();
-        assert!(!only_bundled_members(&dir));
     }
 
     #[test]

@@ -1049,12 +1049,12 @@ mod tests {
 
     #[test]
     fn shader_variant_folders_are_allowed() {
-        for sub in ["nvidia-od", "pr245", "facing-walk", "raw"] {
+        for sub in ["nvidia-od", "raw"] {
             let entry = format!("shader-replace/{sub}/0123456789abcdef.compute.dxil");
             assert!(allowed_release_entry(&entry).is_some(), "{entry}");
         }
         assert!(allowed_release_entry("shader-replace/other/0123456789abcdef.compute.dxil").is_none());
-        assert!(allowed_release_entry("shader-replace/pr245/x/0123456789abcdef.compute.dxil").is_none());
+        assert!(allowed_release_entry("shader-replace/raw/x/0123456789abcdef.compute.dxil").is_none());
     }
     #[test]
     fn latest_redirect_extracts_the_original_version_segment() {

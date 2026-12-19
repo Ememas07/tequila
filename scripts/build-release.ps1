@@ -267,7 +267,7 @@ $shadowVariant = 'nvidia-od/191ecaed66eea3b1.compute.dxil'
 # Opt-in variants (apps/larp/build.rs VARIANTS): a source naming the define is
 # also built with it set into <folder>/. The loader reads them only while the
 # matching LARP_* switch is on.
-$variantDirs = [ordered]@{ 'pr245' = 'LARP_PR245'; 'facing-walk' = 'LARP_FACING_WALK' }
+$variantDirs = [ordered]@{}
 # Raw shadow programs (apps/larp/build.rs raw_set): shaders/replace/raw/*.compute.hlsl
 # into raw/. The loader reads them only while LARP_RAW_SHADOWS is set.
 $rawSources = @(Get-ChildItem -LiteralPath (Join-Path $shaderSource 'raw') -File -Filter '*.compute.hlsl' -ErrorAction SilentlyContinue)
