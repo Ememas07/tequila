@@ -457,6 +457,16 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 let mut done = translate(&self.container, false, unpromoted, spill_cell);
+                // No replacement takes this translation's bindings (`replacement_abi`):
+                // an unbounded root CBV gives way to the unpromoted translation.
+                if !unpromoted
+                    && done.as_ref().is_ok_and(|t| {
+                        unbounded_cbv(promoted_cbv_bounds(), self.stage, &self.hash, "translation", &t.host)
+                    })
+                    && let Ok(lean) = translate(&self.container, false, true, spill_cell)
+                {
+                    done = Ok(lean);
+                }
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -584,7 +594,13 @@ impl Shader {
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, false, spill_cell);
+            let mut done = translate(&self.container, false, false, spill_cell);
+            if done.as_ref().is_ok_and(|t| {
+                unbounded_cbv(promoted_cbv_bounds(), self.stage, &self.hash, "unreplaced fallback", &t.host)
+            }) && let Ok(lean) = translate(&self.container, false, true, spill_cell)
+            {
+                done = Ok(lean);
+            }
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -682,7 +698,13 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, false, None);
+                let mut done = translate(&self.container, true, false, None);
+                if done.as_ref().is_ok_and(|t| {
+                    unbounded_cbv(promoted_cbv_bounds(), self.stage, &self.hash, "quad mask variant", &t.host)
+                }) && let Ok(lean) = translate(&self.container, true, true, None)
+                {
+                    done = Ok(lean);
+                }
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -878,7 +900,14 @@ pub fn shader_for_preparation(
     translated: Result<larp_shader::emit::HostShader, String>,
 ) -> Result<larp_shader::emit::HostShader, String> {
     let (mut host, without) = match translated {
-        Ok(host) => (host, false),
+        // As gameplay's [`Shader::translated`]: an unbounded root CBV runs unpromoted.
+        Ok(host) => {
+            let stage = crate::shader_replace::stage_name(host.stage).unwrap_or("");
+            let lean = unbounded_cbv(promoted_cbv_bounds(), stage, hash, "preparation", &host)
+                .then(|| crate::shader_cache::host_shader_unpromoted(container).ok())
+                .flatten();
+            (lean.unwrap_or(host), false)
+        }
         Err(e) => (untranslated(container, hash, None, None).ok_or(e)?.host, true),
     };
     if let Some(stage) = crate::shader_replace::stage_name(host.stage) {
@@ -938,6 +967,55 @@ fn translate(
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+/// `LARP_PROMOTED_CBV_BOUNDS` (default on; `0`/`off`/`false`/`no` turns it
+/// off): a program whose promoted root CBV (`LARP_PROMOTE_CBVS`) it reads where
+/// a root view has no bound runs its unpromoted translation instead
+/// ([`unbounded_cbv`]). Every other program keeps its root CBVs.
+pub(crate) const PROMOTED_CBV_BOUNDS_ENV: &str = "LARP_PROMOTED_CBV_BOUNDS";
+
+fn promoted_cbv_bounds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::perf_flags::flag_on_default_on(std::env::var(PROMOTED_CBV_BOUNDS_ENV).ok().as_deref()))
+}
+
+/// Programs that run their unpromoted translation for [`unbounded_cbv`].
+static UNBOUNDED_CBV_PROGRAMS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the promoted translation `host` reads one of its root CBVs where
+/// no binding bounds it (`HostShader::unbounded_promoted_cbv`: at an offset
+/// its code computes, or past the 64 KiB a CBV spans), with the bounds check
+/// on (`enabled`, [`PROMOTED_CBV_BOUNDS_ENV`]). Such a program runs its
+/// unpromoted translation, whose table path bounds the read by the view's
+/// room as the console bounds it by the view's size: through the root view
+/// the read returned the bytes after the host's copy of the view (the frame's
+/// other constants), and the textures of the objects it drew flickered.
+fn unbounded_cbv(enabled: bool, stage: &str, hash: &str, variant: &str, host: &larp_shader::emit::HostShader) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(u) = host.unbounded_promoted_cbv() else {
+        return false;
+    };
+    if UNBOUNDED_CBV_PROGRAMS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            "promoted root CBVs: a program that reads one at offsets its code computes runs unpromoted \
+             ({PROMOTED_CBV_BOUNDS_ENV}=0 keeps it promoted)"
+        );
+    }
+    tracing::debug!(
+        stage,
+        hash,
+        variant,
+        b_reg = u.b_reg,
+        table = u.slot,
+        entry = u.entry,
+        end = u.end,
+        computed = u.computed,
+        "shader: a promoted root CBV is read where no root view bounds it; its unpromoted translation is used"
+    );
+    true
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -2056,5 +2134,70 @@ mod quad_prewarm_tests {
         }
         assert_eq!(parse_quad_prewarm(Some("mesh")), QuadPrewarm::Mesh);
         assert_eq!(parse_quad_prewarm(Some("all")), QuadPrewarm::Mesh);
+    }
+}
+
+#[cfg(test)]
+mod unbounded_cbv_tests {
+    use super::*;
+
+    fn promoted(constant_reads: Vec<(u8, u32, u32, u32)>) -> larp_shader::emit::HostShader {
+        larp_shader::emit::HostShader {
+            stage: larp_shader::HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![128, 129],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads,
+            slot_views: Vec::new(),
+            // Entries 0 and 2 of the table in root parameter 1: dwords 0 and 16.
+            promoted_cbvs: vec![(128, 1, 0), (129, 1, 2)],
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
+        }
+    }
+
+    /// A promoted root CBV read at a computed offset (a material's constant
+    /// array indexed per layer) reads past the host's copy of the view with
+    /// nothing to stop it: the program runs unpromoted, unless the check is off.
+    #[test]
+    fn a_root_cbv_read_at_a_computed_offset_runs_unpromoted() {
+        let computed = promoted(vec![(1, 0, 64, 0), (1, 16, 32, 3)]);
+        assert!(unbounded_cbv(true, "pixel", "0123456789abcdef", "translation", &computed));
+        assert!(!unbounded_cbv(false, "pixel", "0123456789abcdef", "translation", &computed));
+        // Past the 64 KiB a CBV spans, at a fixed offset.
+        let far = promoted(vec![(1, 0, 0x1_0010, 0)]);
+        assert!(unbounded_cbv(true, "pixel", "0123456789abcdef", "translation", &far));
+    }
+
+    /// Fixed offsets inside the root view, and computed reads of views left in
+    /// their table, keep the promotion (and its constant-cache fast path).
+    #[test]
+    fn fixed_reads_keep_their_root_cbvs() {
+        let fixed = promoted(vec![(1, 0, 256, 0), (1, 16, 0x1_0000, 0), (1, 8, 16, 4), (2, 16, 16, 4)]);
+        assert!(!unbounded_cbv(true, "pixel", "0123456789abcdef", "translation", &fixed));
+        assert!(!unbounded_cbv(true, "pixel", "0123456789abcdef", "translation", &promoted(Vec::new())));
+    }
+
+    #[test]
+    fn the_bounds_switch_is_on_by_default() {
+        for on in [None, Some("1"), Some("on"), Some("")] {
+            assert!(crate::perf_flags::flag_on_default_on(on), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", "no"] {
+            assert!(!crate::perf_flags::flag_on_default_on(Some(off)), "{off}");
+        }
     }
 }
