@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! Frame pacing: the title sets a frame interval and waits for each frame
 //! to begin. Ours is a clock started by the first interval set, ticking
 //! once per interval; the token is the frame number. Each event kind
@@ -330,6 +331,21 @@ pub(crate) fn hold_to_vblanks(period: Option<Duration>) {
     }
 }
 
+fn parse_catch_up(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+fn catch_up() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_catch_up(std::env::var("LARP_FRAME_CATCH_UP").ok().as_deref());
+        if enabled {
+            tracing::info!("frame pacing: LARP_FRAME_CATCH_UP=1, short waits can take the latest missed tick");
+        }
+        enabled
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Clock {
     start: Instant,
@@ -339,6 +355,8 @@ struct Clock {
     earliest: Option<Instant>,
     /// Move `start` to a missed tick's deadline ([`flip_rebase`]).
     rebase: bool,
+    /// An opted-in short poll may consume a missed tick once.
+    catch_up: bool,
 }
 
 struct FrameWait {
@@ -372,7 +390,9 @@ impl Clock {
         if replay && limit >= self.interval {
             return FrameWait { tick: tick - u64::from(missed), deadline: now, timed_out: false, smooth: false };
         }
-        if next > timeout {
+        // A poll normally needs enough time for the next deadline, even
+        // when late. Catch-up skips the backlog without rebasing a poll.
+        if next > timeout && !(missed && self.catch_up) {
             return expired(tick, timeout);
         }
         let mut deadline = if missed { now } else { next };
@@ -470,7 +490,14 @@ impl FrameClock {
         let interval = held_to_vblanks(paced);
         // A new interval starts from now, after the last tick handed out.
         let first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
-        let clock = Clock { start: Instant::now(), interval, first, earliest: None, rebase: flip_rebase() };
+        let clock = Clock {
+            start: Instant::now(),
+            interval,
+            first,
+            earliest: None,
+            rebase: flip_rebase(),
+            catch_up: catch_up(),
+        };
         self.timer = Some([clock; LAST.len()]);
         crate::reflex::frame_limit(paced);
     }
@@ -603,6 +630,7 @@ pub(crate) extern "system" fn wait(
                 first: 0,
                 earliest: None,
                 rebase: flip_rebase(),
+                catch_up: catch_up(),
             }; LAST.len()]
         });
         let event = &mut clocks[index];
@@ -628,6 +656,7 @@ pub(crate) extern "system" fn wait(
     };
     let wait_us = blocked.as_micros() as u64;
     crate::framewaits::slept(wait_us);
+    crate::reflex::note_wait(crate::host::HITCH_FRAME_WAIT, wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
     let hr = if wait.timed_out {
         TIMEOUT
@@ -647,6 +676,8 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
+        crate::sharpen::trim_disabled();
+        crate::framewarp::WarpWork::trim_disabled();
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         mip_limits::frame();
@@ -788,6 +819,7 @@ mod tests {
             first: 40,
             earliest: None,
             rebase: false,
+            catch_up: false,
         }
     }
 
@@ -812,6 +844,30 @@ mod tests {
             flips.push(now);
         }
         flips.windows(2).map(|f| f[1] - f[0]).collect()
+    }
+
+    #[test]
+    fn catch_up_is_opt_in_and_polls_consume_only_the_latest_missed_tick() {
+        for value in [None, Some("0"), Some("on"), Some("true"), Some("2"), Some("1"), Some(" 1 ")] {
+            let enabled = parse_catch_up(value);
+            assert_eq!(enabled, matches!(value, Some("1" | " 1 ")));
+            for rebase in [true, false] {
+                let mut clock = Clock { catch_up: enabled, rebase, ..test_clock() };
+                let start = clock.start;
+                let late = start + Duration::from_millis(37);
+                let poll = clock.plan(late, 40, Duration::ZERO, true, false);
+                assert_eq!(poll.timed_out, !enabled);
+                assert_eq!((clock.start, clock.first, clock.earliest), (start, 40, None));
+                if enabled {
+                    assert_eq!((poll.tick, poll.deadline), (43, late));
+                    assert!(clock.plan(late, poll.tick, Duration::ZERO, false, false).timed_out);
+                }
+                let flip = clock.plan(late, 40, clock.interval, false, false);
+                assert!(!flip.timed_out);
+                assert_eq!((flip.tick, flip.deadline), (43, late));
+                assert_eq!(clock.start, if rebase { late } else { start });
+            }
+        }
     }
 
     #[test]

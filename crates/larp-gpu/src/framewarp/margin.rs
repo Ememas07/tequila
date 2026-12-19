@@ -1,3 +1,4 @@
+// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! Optional mirrored borders for Latewarp. Adapted from tomk134's vodka-fw
 //! patch 1d559c9a (GPL-3.0-or-later).
 //! https://github.com/tomk134/vodka-fw/tree/02792df2492a711c77b4903384f251dcb30741f6
@@ -466,6 +467,49 @@ fn target_slot<T>(slots: &[Option<Arc<T>>], matches: impl Fn(&T) -> bool) -> Opt
         })
 }
 
+fn trim_idle<T>(targets: &mut [Option<Arc<T>>]) -> bool {
+    let mut busy = false;
+    for entry in targets {
+        if let Some(target) = entry {
+            if Arc::strong_count(target) == 1 {
+                *entry = None;
+            } else {
+                busy = true;
+            }
+        }
+    }
+    busy
+}
+
+impl super::WarpWork {
+    /// Run on the submit thread at frame origin. A recorded WarpWork owns its
+    /// output through the fence. Keep busy margin sets visible to target_slot
+    /// across rapid toggles, retrying until the last list releases its hold.
+    pub(crate) fn trim_disabled() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TRIMMED: AtomicU64 = AtomicU64::new(0);
+        let generation = super::GENERATION.load(Ordering::Acquire);
+        if super::active() || TRIMMED.load(Ordering::Relaxed) == generation {
+            return;
+        }
+        let Some(engine) = super::ENGINE.get() else { return };
+        let output = {
+            // Avoid blocking on a warp. Retry at the next origin.
+            let Ok(mut engine) = engine.try_lock() else { return };
+            if super::active() || generation != super::GENERATION.load(Ordering::Acquire) {
+                return;
+            }
+            if !engine.margin.trim_idle_targets() {
+                TRIMMED.store(generation, Ordering::Relaxed);
+            }
+            engine.out_size = [0, 0];
+            engine.output.take()
+        };
+        drop(output);
+    }
+}
+
 impl Margin {
     fn disable(&mut self) {
         // No retry this session. Only in-flight guards need these now.
@@ -477,11 +521,12 @@ impl Margin {
     pub(super) fn before_resize(&mut self) {
         // Keep delayed guards visible to target_slot, so even across repeated
         // resizes at most two sets of textures and NGX handles can exist.
-        for entry in &mut self.targets {
-            if entry.as_ref().is_some_and(|t| Arc::strong_count(t) == 1) {
-                *entry = None;
-            }
-        }
+        self.trim_idle_targets();
+    }
+
+    /// Returns true while a recorded list still owns a target set.
+    pub(super) fn trim_idle_targets(&mut self) -> bool {
+        trim_idle(&mut self.targets)
     }
 
     /// Inputs enter and leave in READ, output in WRITE. None means no
@@ -570,6 +615,44 @@ impl Margin {
             self.disable();
         }
         Some((ok, hold))
+    }
+}
+
+#[cfg(test)]
+mod idle_target_tests {
+    use super::*;
+
+    #[test]
+    fn off_releases_idle_targets_and_retries_until_all_holds_retire() {
+        let first = Arc::new(1);
+        let second = first.clone();
+        let idle = Arc::new(2);
+        let weak = Arc::downgrade(&idle);
+        let mut targets = [Some(first.clone()), Some(idle)];
+
+        assert!(trim_idle(&mut targets));
+        assert!(weak.upgrade().is_none());
+        assert_eq!(target_slot(&targets, |&id| id == 1), Some(0));
+        assert_eq!(target_slot(&targets, |_| false), Some(1));
+        drop(first);
+        assert!(trim_idle(&mut targets));
+        drop(second);
+        assert!(!trim_idle(&mut targets));
+        assert!(targets.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn rapid_off_on_cannot_bypass_the_two_busy_slot_limit() {
+        let first = Arc::new(1);
+        let second = Arc::new(2);
+        let mut targets = [Some(first.clone()), Some(second.clone())];
+        assert!(trim_idle(&mut targets));
+        assert_eq!(target_slot(&targets, |_| false), None);
+        drop(second);
+        assert!(trim_idle(&mut targets));
+        assert_eq!(target_slot(&targets, |_| false), Some(1));
+        drop(first);
+        assert!(!trim_idle(&mut targets));
     }
 }
 
