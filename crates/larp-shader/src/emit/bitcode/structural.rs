@@ -1,3 +1,4 @@
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! Adapted from larp-more-better v0.6.1 (GPL-3.0-or-later) for Tequila DXIL.
 //! Conditional host shift-table loads and groupshared storage reduction.
 use super::{
@@ -13,6 +14,52 @@ fn enabled() -> bool {
 }
 
 impl Module {
+    /// A `dx.op.rayQuery_State*` call (`UNREAD_QUERY_STATE_DROP`).
+    pub(super) fn reads_query_state(&self, i: u32) -> bool {
+        matches!(&self.insts[i as usize].op,
+            Op::Call(f, _) if self.funcs[*f as usize].name.starts_with("dx.op.rayQuery_State"))
+    }
+
+    /// Whether two tests are the same one: one value, or an `and` of the same two values.
+    fn same_test(&self, a: V, b: V) -> bool {
+        match (a, b) {
+            _ if a == b => true,
+            (V::Inst(x), V::Inst(y)) => {
+                match (&self.insts[x as usize].op, &self.insts[y as usize].op) {
+                    (Op::Bin(Bin::And, p, q), Op::Bin(Bin::And, r, s)) => p == r && q == s,
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// `FIXED_LDS_STORES` (adapted from larp-more-better v0.7.0, GPL-3.0-or-later): the
+    /// constant `v` is wherever `guard` holds — a constant, a select on that same test of
+    /// such a value, or a sum of two — or `None`.
+    pub(crate) fn fixed_when(&self, guard: V, v: V) -> Option<u32> {
+        self.fixed_when_within(guard, v, 8)
+    }
+
+    fn fixed_when_within(&self, guard: V, v: V, depth: u32) -> Option<u32> {
+        if let Some((32, k)) = self.int_k(v) {
+            return u32::try_from(k).ok();
+        }
+        let (V::Inst(i), true) = (v, depth > 0) else {
+            return None;
+        };
+        match self.insts[i as usize].op {
+            Op::Select(when, held, _) if self.same_test(guard, when) => {
+                self.fixed_when_within(guard, held, depth - 1)
+            }
+            // (LDS addresses are i32: a sum that would wrap is not fixed)
+            Op::Bin(Bin::Add, a, b) => self
+                .fixed_when_within(guard, a, depth - 1)?
+                .checked_add(self.fixed_when_within(guard, b, depth - 1)?),
+            _ => None,
+        }
+    }
+
     fn is_t253_raw_load(&self, inst_idx: u32) -> bool {
         let call = |v: V, expected: &str| -> Option<&[V]> {
             let V::Inst(a) = v else { return None };

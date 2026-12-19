@@ -1,3 +1,4 @@
+//! Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! Clean-up of a finished module before it is written: the lowering emits
 //! one instruction after another as the console code names them, and
 //! nothing stands between it and the driver's compiler. Float algebra and
@@ -75,6 +76,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
+use super::pass::{PassConfig, Pipeline};
 use crate::emit::by_hash::tune_table::{D2DeschoistMode, LicmMode as TuneLicm, ShaderTuneVec};
 use crate::emit::shader::{
     CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT,
@@ -2188,29 +2190,53 @@ impl Module {
         profile: crate::emit::by_hash::OptProfile,
         branches: AmdBranches,
     ) {
+        let pc = PassConfig::resolve();
+        // Each pass runs by name under `LARP_VERIFY` / `LARP_PRINT_AFTER` /
+        // `LARP_OPT_BISECT` / `LARP_PASS_STATS` (`pass.rs`, LMB v0.6.3,
+        // GPL-3.0-or-later); with none set, exactly the passes as before.
+        let mut p = Pipeline::start(&pc.instrument, self);
+        self.optimise_configured(&mut p, &pc, passes, profile, branches);
+        p.finish();
+    }
+
+    /// The clean-up under the switches `pc` resolved, each pass through `p`.
+    fn optimise_configured(
+        &mut self,
+        p: &mut Pipeline<'_>,
+        pc: &PassConfig,
+        passes: u32,
+        profile: crate::emit::by_hash::OptProfile,
+        branches: AmdBranches,
+    ) {
         // `LARP_E3_FMAD_CONTRACT=0` withholds every explicit FMad contraction
         // for this run; the module's own setting is kept for later runs.
         let allow_fmad = self.allow_fmad_contract;
-        self.allow_fmad_contract &= fmad_contract_enabled();
-        let _cliff = CliffScope::enter(if passes & DEAD != 0 { self.w4_cliff_cap() } else { None });
-        self.optimise_passes(passes, profile, branches);
+        self.allow_fmad_contract &= pc.fmad_contract;
+        let _cliff = CliffScope::enter(if passes & DEAD != 0 {
+            self.w4_cliff_cap()
+        } else {
+            None
+        });
+        self.optimise_passes(p, pc, passes, profile, branches);
         self.allow_fmad_contract = allow_fmad;
     }
 
     fn optimise_passes(
         &mut self,
+        p: &mut Pipeline<'_>,
+        pc: &PassConfig,
         passes: u32,
         profile: crate::emit::by_hash::OptProfile,
         branches: AmdBranches,
     ) {
-        if passes & FOLD != 0
-            && mesh_fold_v2::mesh_guard_merge_enabled()
-            && !self.blocks.is_empty()
+        if passes & FOLD != 0 && mesh_fold_v2::mesh_guard_merge_enabled() && !self.blocks.is_empty()
         {
-            self.checked_rewrite(Self::merge_mesh_output_guards);
+            p.run(self, "merge_mesh_output_guards", |m| {
+                m.checked_rewrite(Self::merge_mesh_output_guards)
+            });
         }
         if passes & DEAD != 0 {
-            self.relax_class_products();
+            p.run(self, "relax_class_products", Self::relax_class_products);
         }
         let tune = crate::emit::by_hash::current_tune().unwrap_or_default();
         let desc = super::d2::deschoist_mode();
@@ -2220,67 +2246,108 @@ impl Module {
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
         // Wave 3 (LMB v0.6.3, GPL-3.0-or-later): guarded-demand select
         // simplification and the unified group/wave/divergent analysis.
-        let guarded_facts = guarded_facts::guarded_facts();
-        let uniform_analysis = super::uniform_analysis::uniform_analysis_on();
+        let guarded_facts = pc.guarded_facts;
+        let uniform_analysis = pc.uniform_analysis;
         let uniformity_cache = super::uniform_analysis::UniformityCache::default();
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..6 {
-                let mut changed = self.merge(passes, cfg);
+                let mut changed = p.run(self, "merge", |m| m.merge(passes, cfg));
                 if passes & WIDE != 0 && self.abi_wide() {
-                    changed |= self.fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock);
+                    changed |= p.run(self, "fuse_cbuffer_rows", |m| {
+                        m.fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock)
+                    });
                 }
-                if ped_search && self.fold_ped_search() {
+                if ped_search && p.run(self, "fold_ped_search", Self::fold_ped_search) {
                     ped_search = false;
                     changed = true;
                 }
                 if passes & FOLD != 0 {
-                    changed |= self.simplify_select_trees();
-                    changed |= self.narrow_guarded_selects();
+                    changed |= p.run(self, "simplify_select_trees", Self::simplify_select_trees);
+                    changed |= p.run(self, "narrow_guarded_selects", Self::narrow_guarded_selects);
                     if guarded_facts {
-                        changed |= self.simplify_guarded_uses();
+                        changed |=
+                            p.run(self, "simplify_guarded_uses", Self::simplify_guarded_uses);
                     }
-                    changed |= self.prune();
-                    if branches == AmdBranches::Classifier {
-                        changed |= self.branch_on_plain_conditions();
+                    changed |= p.run(self, "prune", Self::prune);
+                    if branches == AmdBranches::Plain {
+                        changed |= p.run(
+                            self,
+                            "branch_on_plain_conditions",
+                            Self::branch_on_plain_conditions,
+                        );
                     }
-                    let reached = if passes & DEAD != 0 {
-                        let effects = self.effects();
-                        Some(self.drop_dead_insts(&effects))
-                    } else {
-                        None
-                    };
-                    changed |= self.simplify_cfg(reached);
+                    if super::pass::fixed_lds_stores_enabled() {
+                        changed |=
+                            p.run(self, "gather_guarded_stores", Self::gather_guarded_stores);
+                    }
+                    let dead = passes & DEAD != 0;
+                    changed |= p.run(self, "simplify_cfg", |m| {
+                        let reached = if dead {
+                            let effects = m.effects();
+                            Some(m.drop_dead_insts(&effects))
+                        } else {
+                            None
+                        };
+                        m.simplify_cfg(reached)
+                    });
                 }
                 if passes & WIDE != 0 {
                     if cfg.wide_shifted_loads {
-                        changed |= self.reassociate_aligned_add_or();
+                        changed |= p.run(
+                            self,
+                            "reassociate_aligned_add_or",
+                            Self::reassociate_aligned_add_or,
+                        );
                     }
-                    changed |= self.coalesce_raw_loads(cfg.wide_shifted_loads);
+                    changed |= p.run(self, "coalesce_raw_loads", |m| {
+                        m.coalesce_raw_loads(cfg.wide_shifted_loads)
+                    });
                 }
                 if passes & REUSE != 0 {
                     if cfg.licm != LicmMode::None {
-                        changed |= self.hoist_loop_invariant(cfg.licm);
+                        changed |= p.run(self, "hoist_loop_invariant", |m| {
+                            m.hoist_loop_invariant(cfg.licm)
+                        });
                     }
                     if cfg.hoist_heap_handles {
-                        changed |= self.hoist_heap_handles();
+                        changed |= p.run(self, "hoist_heap_handles", Self::hoist_heap_handles);
                     }
                 }
                 if passes & FOLD != 0 {
-                    changed |= self.fold_uniform_wave_reads();
-                    if uniform_analysis {
-                        changed |= self.read_lane_elim();
-                        changed |= self.fold_analysed_wave_ops(
-                            &uniformity_cache,
-                            super::uniform_analysis::Scope::plain(),
-                        );
+                    if crate::emit::lower::made_on() {
+                        changed |= p.run(self, "fold_wave_scalar_tests", |m| {
+                            m.fold_wave_scalar_tests(&uniformity_cache)
+                        });
                     }
-                    changed |= self.collapse_invariant_wave_waterfalls();
+                    changed |= p.run(
+                        self,
+                        "fold_uniform_wave_reads",
+                        Self::fold_uniform_wave_reads,
+                    );
+                    if uniform_analysis {
+                        changed |= p.run(self, "read_lane_elim", Self::read_lane_elim);
+                        changed |= p.run(self, "fold_analysed_wave_ops", |m| {
+                            m.fold_analysed_wave_ops(
+                                &uniformity_cache,
+                                super::uniform_analysis::Scope::plain(),
+                            )
+                        });
+                    }
+                    changed |= p.run(
+                        self,
+                        "collapse_invariant_wave_waterfalls",
+                        Self::collapse_invariant_wave_waterfalls,
+                    );
                 }
                 if passes & (FOLD | WIDE) == (FOLD | WIDE) {
-                    changed |= self.rewrite_interval_scan_loops();
+                    changed |= p.run(
+                        self,
+                        "rewrite_interval_scan_loops",
+                        Self::rewrite_interval_scan_loops,
+                    );
                 }
                 if !changed {
                     break;
@@ -2288,161 +2355,249 @@ impl Module {
             }
         } else if passes & WIDE != 0 {
             if cfg.wide_shifted_loads {
-                self.reassociate_aligned_add_or();
+                p.run(
+                    self,
+                    "reassociate_aligned_add_or",
+                    Self::reassociate_aligned_add_or,
+                );
             }
             if self.abi_wide() {
-                self.fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock);
+                p.run(self, "fuse_cbuffer_rows", |m| {
+                    m.fuse_cbuffer_rows(cfg.cse == CseScope::AllCrossBlock)
+                });
             }
-            self.coalesce_raw_loads(cfg.wide_shifted_loads);
+            p.run(self, "coalesce_raw_loads", |m| {
+                m.coalesce_raw_loads(cfg.wide_shifted_loads)
+            });
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
             static EXEC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !self.pixel_stage
                 && *EXEC.get_or_init(|| crate::emit::lower::env_switch_on("LARP_EXEC_CLEANUP"))
-                && self.fold_exec_masks()
+                && p.run(self, "fold_exec_masks", Self::fold_exec_masks)
             {
-                self.prune();
-                self.merge_linear_blocks();
+                p.run(self, "prune", Self::prune);
+                p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
             }
-            if self.fuse_same_cond_diamonds() {
-                self.merge_linear_blocks();
-                self.merge(passes, cfg);
+            if p.run(
+                self,
+                "fuse_same_cond_diamonds",
+                Self::fuse_same_cond_diamonds,
+            ) {
+                p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
+                p.run(self, "merge", |m| m.merge(passes, cfg));
             }
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
-            self.drop_dead();
+            p.run(self, "drop_dead", Self::drop_dead);
             let mut guards_changed = false;
             for _ in 0..3 {
-                if !self.remove_guarded_selects() {
+                if !p.run(self, "remove_guarded_selects", Self::remove_guarded_selects) {
                     break;
                 }
                 guards_changed = true;
             }
+            // `LARP_F16_SSA` (opt-in, native 16-bit hosts; LMB v0.6.3's
+            // `split_f16x2_joins` position, GPL-3.0-or-later): packed `f16x2`
+            // loop and select registers split into per-lane SSA here, before
+            // the clamp, descriptor, legacy-multiply and loop-guard passes,
+            // instead of only at the `IDIOMS` step (`LARP_HALF_LANES`).
+            // Tequila's IR has no `half` type, so each lane is a zero-high
+            // `i32` word: an exact integer identity, every bit kept.
+            if pc.f16_ssa
+                && passes & FOLD != 0
+                && p.run(self, "split_f16x2_joins", |m| {
+                    m.checked_rewrite(Self::split_f16x2_joins)
+                })
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
+                guards_changed = true;
+            }
             if guards_changed {
-                self.merge(passes, cfg);
+                p.run(self, "merge", |m| m.merge(passes, cfg));
             }
         }
         // LMB v0.6.3 `u32_range` (`LARP_BITCODE_PASSES`): clamps a whole-function
         // bound proves inactive, including loop-carried address arithmetic.
         if passes & (INT_RANGE | FOLD) == (INT_RANGE | FOLD)
             && !self.blocks.is_empty()
-            && self.checked_rewrite(Self::strip_redundant_u32_clamps)
+            && p.run(self, "strip_redundant_u32_clamps", |m| {
+                m.checked_rewrite(Self::strip_redundant_u32_clamps)
+            })
         {
-            self.merge(passes, cfg);
+            p.run(self, "merge", |m| m.merge(passes, cfg));
         }
         if passes & FIXED != 0 && cfg.descriptors != DescMode::None && !self.blocks.is_empty() {
-            self.place_descriptors(cfg.descriptors);
+            p.run(self, "place_descriptors", |m| {
+                m.place_descriptors(cfg.descriptors)
+            });
         }
         if passes & REUSE != 0
             && desc != Some(D2DeschoistMode::Off)
             && !self.blocks.is_empty()
-            && super::reuse::descriptors(self)
+            && p.run(self, "reuse_descriptors", super::reuse::descriptors)
         {
             if passes & DEAD != 0 {
-                self.drop_dead();
+                p.run(self, "drop_dead", Self::drop_dead);
             }
         }
         if passes & (FIXED | FOLD | DEAD) == (FIXED | FOLD | DEAD) && !self.blocks.is_empty() {
-            self.fold_simple_diamonds();
+            p.run(self, "fold_simple_diamonds", Self::fold_simple_diamonds);
         }
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
-            self.retype_float_joins();
+            p.run(self, "retype_float_joins", Self::retype_float_joins);
             if !self.whole_quad.is_empty() {
-                self.fold_quad_derivatives();
+                p.run(self, "fold_quad_derivatives", Self::fold_quad_derivatives);
             }
         }
-        if self.fast_fp
-            && self.allow_fmad_contract
-            && passes & (FOLD | DEAD) == (FOLD | DEAD)
-        {
-            self.contract_non_strict_fmad();
+        if self.fast_fp && self.allow_fmad_contract && passes & (FOLD | DEAD) == (FOLD | DEAD) {
+            p.run(
+                self,
+                "contract_non_strict_fmad",
+                Self::contract_non_strict_fmad,
+            );
         }
         if self.fast_fp && passes & (FOLD | DEAD) == (FOLD | DEAD) {
-            if nextgen_codegen() && self.simplify_nextgen_idioms() {
-                self.drop_dead();
+            if nextgen_codegen()
+                && p.run(
+                    self,
+                    "simplify_nextgen_idioms",
+                    Self::simplify_nextgen_idioms,
+                )
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
             }
-            self.run_flm3_passes();
+            p.run(self, "run_flm3_passes", Self::run_flm3_passes);
             let mut lmul_changed = false;
             for _ in 0..3 {
-                if !self.simplify_legacy_muls() {
+                if !p.run(self, "simplify_legacy_muls", Self::simplify_legacy_muls) {
                     break;
                 }
                 lmul_changed = true;
-                self.drop_dead();
+                p.run(self, "drop_dead", Self::drop_dead);
             }
             if lmul_changed && passes & GUARDS != 0 && !self.blocks.is_empty() {
                 let mut extra_guards = false;
                 for _ in 0..2 {
-                    if !self.remove_guarded_selects() {
+                    if !p.run(self, "remove_guarded_selects", Self::remove_guarded_selects) {
                         break;
                     }
                     extra_guards = true;
                 }
                 if extra_guards {
-                    self.simplify_select_trees();
+                    p.run(self, "simplify_select_trees", Self::simplify_select_trees);
                 }
             }
-            if lmul_changed && guarded_facts && !self.blocks.is_empty() && self.simplify_guarded_uses() {
-                self.drop_dead();
+            if lmul_changed
+                && guarded_facts
+                && !self.blocks.is_empty()
+                && p.run(self, "simplify_guarded_uses", Self::simplify_guarded_uses)
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
             }
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
-            if !self.blocks.is_empty() && self.strip_bounded_loop_guards() {
-                self.prune();
-                self.merge_linear_blocks();
-                self.drop_dead();
+            if !self.blocks.is_empty()
+                && p.run(
+                    self,
+                    "strip_bounded_loop_guards",
+                    Self::strip_bounded_loop_guards,
+                )
+            {
+                p.run(self, "prune", Self::prune);
+                p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
+                p.run(self, "drop_dead", Self::drop_dead);
             }
-            if passes & IDIOMS != 0 && !self.blocks.is_empty() && self.run_half_lanes() {
-                self.drop_dead();
+            if passes & IDIOMS != 0
+                && !self.blocks.is_empty()
+                && p.run(self, "run_half_lanes", Self::run_half_lanes)
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
             }
-            self.fold_scaled_integer_guards();
-            self.merge_linear_blocks();
+            p.run(
+                self,
+                "fold_scaled_integer_guards",
+                Self::fold_scaled_integer_guards,
+            );
+            p.run(self, "merge_linear_blocks", Self::merge_linear_blocks);
+        }
+        // `LARP_E3_UNIFORM_VIEWID` (opt-in; LMB v0.6.3's late uniform round,
+        // GPL-3.0-or-later): the legacy-multiply, loop-guard and half-lane
+        // clean-ups above can leave new clamp bounds and wave-uniform reads,
+        // so the u32 clamp strip and read-lane elimination run once more,
+        // each as a checked rewrite.
+        if pc.uniform_viewid && passes & FOLD != 0 && !self.blocks.is_empty() {
+            let mut uniform_changed = false;
+            if passes & INT_RANGE != 0 {
+                uniform_changed |= p.run(self, "strip_redundant_u32_clamps", |m| {
+                    m.checked_rewrite(Self::strip_redundant_u32_clamps)
+                });
+            }
+            uniform_changed |= p.run(self, "read_lane_elim", |m| {
+                m.checked_rewrite(Self::read_lane_elim)
+            });
+            if uniform_changed {
+                p.run(self, "merge", |m| m.merge(passes, cfg));
+            }
         }
         if passes & REUSE != 0 && lanes::dedup_quad_lanes() {
-            self.dedup_lane_reads();
+            p.run(self, "dedup_lane_reads", Self::dedup_lane_reads);
         }
         if passes & WIDE != 0 {
             if Self::bindless_wide() && self.abi_wide() && passes & DEAD != 0 {
-                self.local_heap_values();
+                p.run(self, "local_heap_values", Self::local_heap_values);
             }
-            self.reassociate_aligned_add_or();
-            self.coalesce_raw_loads(cfg.wide_shifted_loads);
+            p.run(
+                self,
+                "reassociate_aligned_add_or",
+                Self::reassociate_aligned_add_or,
+            );
+            p.run(self, "coalesce_raw_loads", |m| {
+                m.coalesce_raw_loads(cfg.wide_shifted_loads)
+            });
         }
         if passes & LOADS != 0 {
-            self.coalesce_raw_reads();
+            p.run(self, "coalesce_raw_reads", Self::coalesce_raw_reads);
             static TEXTURES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if passes & DEAD != 0
                 && !self.blocks.is_empty()
-                && *TEXTURES.get_or_init(|| crate::emit::lower::env_switch_on("LARP_MATERIAL_READS"))
+                && *TEXTURES
+                    .get_or_init(|| crate::emit::lower::env_switch_on("LARP_MATERIAL_READS"))
             {
-                self.reuse_material_reads();
+                p.run(self, "reuse_material_reads", Self::reuse_material_reads);
             }
         }
         if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
             if passes & (INT_RANGE | REUSE) == (INT_RANGE | REUSE) {
-                self.share_view_shift_bounds();
+                p.run(
+                    self,
+                    "share_view_shift_bounds",
+                    Self::share_view_shift_bounds,
+                );
             }
             // Retyping and widening can expose matches after the first walk.
-            self.merge(passes & (REUSE | FIXED), cfg);
+            p.run(self, "merge", |m| m.merge(passes & (REUSE | FIXED), cfg));
         }
         if passes & (LOADS | REUSE) == (LOADS | REUSE)
             && !self.blocks.is_empty()
             // This separate coalescer has no configurable search distance.
             && tune.load_vec_span.is_none()
-            && self.try_reuse_raw_loads()
+            && p.run(self, "try_reuse_raw_loads", Self::try_reuse_raw_loads)
         {
             if passes & DEAD != 0 {
-                self.drop_dead();
+                p.run(self, "drop_dead", Self::drop_dead);
             }
         }
         if passes & (LOADS | WIDE) != 0
             && !self.blocks.is_empty()
-            && self.optimize_raw_loads_and_alignment(passes)
+            && p.run(self, "optimize_raw_loads_and_alignment", |m| {
+                m.optimize_raw_loads_and_alignment(passes)
+            })
         {
             if passes & DEAD != 0 {
-                self.drop_dead();
+                p.run(self, "drop_dead", Self::drop_dead);
             }
         }
         static CHANNELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -2451,34 +2606,34 @@ impl Module {
         if passes & (IDIOMS | DEAD) == (IDIOMS | DEAD) {
             let half = crate::emit::f16native::expand();
             if half || narrow {
-                self.trim_packed_inputs(narrow, half);
+                p.run(self, "trim_packed_inputs", |m| {
+                    m.trim_packed_inputs(narrow, half)
+                });
             }
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             static FORWARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if self.abi_wide()
-                && *FORWARD.get_or_init(|| crate::emit::lower::env_switch_on("LARP_FORWARD_RAW_LANES"))
-                && self.forward_raw_lanes()
+                && *FORWARD
+                    .get_or_init(|| crate::emit::lower::env_switch_on("LARP_FORWARD_RAW_LANES"))
+                && p.run(self, "forward_raw_lanes", Self::forward_raw_lanes)
             {
-                self.drop_dead();
+                p.run(self, "drop_dead", Self::drop_dead);
             }
             if !narrow {
-                self.narrow_raw_loads();
+                p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
             }
         }
+        self.finish_control_flow(p, passes, branches, narrow);
         if passes & DEAD != 0 {
-            self.drop_dead();
-            if narrow {
-                self.narrow_raw_loads();
-            }
-            self.dedup_barriers();
-            self.narrow_barrier_modes();
             if passes & REUSE != 0
                 && cfg.sink_remat != SinkRematMode::None
                 && !self.blocks.is_empty()
             {
-                self.sink_and_rematerialize(cfg.sink_remat);
-                self.drop_dead();
+                p.run(self, "sink_and_rematerialize", |m| {
+                    m.sink_and_rematerialize(cfg.sink_remat)
+                });
+                p.run(self, "drop_dead", Self::drop_dead);
             }
             if passes & REUSE != 0 && !self.blocks.is_empty() {
                 static OPTIONS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
@@ -2489,40 +2644,72 @@ impl Module {
                     )
                 });
                 if remat || schedule {
-                    self.relieve_pressure(remat, schedule);
+                    p.run(self, "relieve_pressure", |m| {
+                        m.relieve_pressure(remat, schedule)
+                    });
                 }
-                if self.sink_t253_shifts() > 0 {
-                    self.drop_dead();
+                if p.run(self, "sink_t253_shifts", Self::sink_t253_shifts) > 0 {
+                    p.run(self, "drop_dead", Self::drop_dead);
                 }
-                self.run_w4_sinking();
+                p.run(self, "run_w4_sinking", |m| m.run_w4_sinking(pc.demand_sink));
             }
             // Last, so that no pass after it finds a value moved from
             // where it merged or folded it.
             if passes & REUSE != 0 && self.gfx_reg() {
-                self.sink_stage_inputs();
+                p.run(self, "sink_stage_inputs", Self::sink_stage_inputs);
                 static INPUTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if *INPUTS.get_or_init(|| crate::emit::lower::env_switch_on("LARP_LOCAL_INPUTS")) {
-                    self.local_inputs();
+                    p.run(self, "local_inputs", Self::local_inputs);
                 }
             }
             if passes & IDIOMS != 0 && gfx10_idioms() && !load_retype_held() {
-                self.retype_bitcast_loads();
+                p.run(self, "retype_bitcast_loads", Self::retype_bitcast_loads);
             }
-            if passes & (IDIOMS | FOLD) != 0 && self.fold_exact_copies() {
-                self.drop_dead();
+            if passes & (IDIOMS | FOLD) != 0
+                && p.run(self, "fold_exact_copies", Self::fold_exact_copies)
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
             }
             if passes & REUSE != 0
                 && crate::emit::host_nvidia()
                 && (crate::emit::host_uses_wave32() || crate::emit::lower::in_lane_pairs())
             {
                 let rows = passes & LOADS != 0 && tune.load_vec_span.is_none();
-                self.reuse_late_values(rows);
-                self.try_late_reuse(LateReuse::Copies);
+                p.run(self, "reuse_late_values", |m| m.reuse_late_values(rows));
+                p.run(self, "try_late_reuse", |m| {
+                    m.try_late_reuse(LateReuse::Copies)
+                });
             }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
-            self.drop_unused_functions();
+            p.run(self, "drop_unused_functions", Self::drop_unused_functions);
+        }
+    }
+
+    // VODKA #3969. Merges and diamond fusion can expose another negation.
+    // Run before DCE so the now unused xor disappears with its operands.
+    fn finish_control_flow(
+        &mut self,
+        p: &mut Pipeline<'_>,
+        passes: u32,
+        branches: AmdBranches,
+        narrow: bool,
+    ) {
+        if branches == AmdBranches::Plain && passes & FOLD != 0 {
+            p.run(
+                self,
+                "branch_on_plain_conditions",
+                Self::branch_on_plain_conditions,
+            );
+        }
+        if passes & DEAD != 0 {
+            p.run(self, "drop_dead", Self::drop_dead);
+            if narrow {
+                p.run(self, "narrow_raw_loads", Self::narrow_raw_loads);
+            }
+            p.run(self, "dedup_barriers", Self::dedup_barriers);
+            p.run(self, "narrow_barrier_modes", Self::narrow_barrier_modes);
         }
     }
 
@@ -3247,6 +3434,17 @@ impl Module {
         Some((bits, *x as u64 & mask(bits)))
     }
 
+    /// Proves `v` finite (never `±Inf` nor `NaN`): [`Self::bounded`]'s magnitude bound
+    /// or [`Self::may_be_non_finite`]'s structural proof. Both are sound for reads (an
+    /// unbounded texture/buffer/LDS read proves nothing), so `x * x`, `FAbs`/`Exp`/`Frc`
+    /// and `FMad(x, x, c)` of a `NaN` read are never taken as non-negative and non-`NaN`
+    /// (the `NaN -> 9.22e18` firefly class). The `bounded()` side is adapted from NEAT
+    /// v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later.
+    // Coordinator hook: bitcode.rs can reuse this proof in is_nonneg_not_nan and min_positive_bound.
+    pub(crate) fn proven_finite(&self, v: V, depth: u32) -> bool {
+        self.bounded(v, depth).is_some() || !self.may_be_non_finite(v, depth)
+    }
+
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
@@ -3309,9 +3507,24 @@ impl Module {
                         (Some(x), Some(y)) => Some(x.max(y)),
                         _ => {
                             if ng {
+                                // FMin(nonneg_or_nan, finite k) is in [min(0, k), max(0, k)]:
+                                // IEEE minNum(NaN, k) == k and minNum(+Inf, k) == k, so FAbs /
+                                // Exp / Frc of ANY input (even a NaN or Inf read) clamped above
+                                // by k is bounded. FMax(nonpos_not_nan, finite k) likewise.
+                                // Adapted from NEAT v0.2.0
+                                // (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later.
                                 for &(cand, other_v) in &[(*a, *b), (*b, *a)] {
                                     if let Some(k) = self.float_k(other_v).filter(|k| k.is_finite()) {
-                                        let ok = (code == 36 && self.is_nonneg_not_nan(cand, depth))
+                                        let nonneg_or_nan = self.is_nonneg_not_nan(cand, depth)
+                                            || self.call_args(cand, "dx.op.unary.f32").is_some_and(
+                                                |uargs| {
+                                                    matches!(
+                                                        uargs.first().and_then(|&op| self.int_value(op)),
+                                                        Some(6 | 21 | 22)
+                                                    )
+                                                },
+                                            );
+                                        let ok = (code == 36 && nonneg_or_nan)
                                             || (code == 35 && self.is_nonpos_not_nan(cand, depth));
                                         if ok {
                                             return Some(k.abs().max(1e-30).log2().ceil());
@@ -3907,7 +4120,7 @@ impl Module {
         }
         let non_fin = |x: V| {
             if sound_muls {
-                self.may_be_non_finite(x, 4)
+                !self.proven_finite(x, 4)
             } else {
                 self.may_produce_non_finite(x, 4)
             }
@@ -4007,7 +4220,137 @@ impl Module {
         }
     }
 
-    fn is_first_active_lane_wave32(&self, lane: V) -> bool {
+    /// WAVE_SCALAR_TESTS on lowered branches. A comparison of scalars
+    /// agrees across the wave. For a masked comparison we also need a
+    /// witness that the mask is nonempty: a wave-wide branch directly
+    /// into this block on any(mask), with no other way in or lane kill.
+    // Coordinator hook: LMB's pre-lowering retry for split waves also needs made::find and structure_wide_tests.
+    fn fold_wave_scalar_tests(&mut self, cache: &super::uniform_analysis::UniformityCache) -> bool {
+        use super::uniform_analysis::Scope;
+        if self.pixel_stage || self.blocks.is_empty() || !super::pass::wave_scalar_tests_enabled() {
+            return false;
+        }
+        let cfg = super::reuse::Cfg::new(self);
+        if cfg.malformed || !cfg.reducible(self) {
+            return false;
+        }
+        let mut uniform = None;
+        let mut folds = Vec::new();
+        for &b in &cfg.order {
+            let Some(Term::CondBr(vote @ V::Inst(id), yes, no)) = self.blocks[b].term else {
+                continue;
+            };
+            if cfg.owner[id as usize] != b {
+                continue;
+            }
+            let any = |v| match self.call_args(v, "dx.op.waveAnyTrue")? {
+                &[op, flag] if self.int_k(op) == Some((32, 113)) => Some(flag),
+                _ => None,
+            };
+            let (flag, invert) = if let Some(flag) = any(vote) {
+                (flag, false)
+            } else if let Some(&[op, flag]) = self.call_args(vote, "dx.op.waveAllTrue")
+                && self.int_k(op) == Some((32, 114))
+            {
+                // all(!x) == !any(x). A plain all(scalar) also equals scalar.
+                self.bool_not(flag).map_or((flag, false), |x| (x, true))
+            } else {
+                continue;
+            };
+            let scalar = match self.op_of(flag) {
+                Some(Op::Cmp(..)) => flag,
+                Some(&Op::Bin(Bin::And, x, y)) if any(vote).is_some() || invert => {
+                    let &[pred] = cfg.preds[b].as_slice() else {
+                        continue;
+                    };
+                    let Some(Term::CondBr(prev @ V::Inst(i), taken, other)) =
+                        self.blocks[pred].term
+                    else {
+                        continue;
+                    };
+                    if taken != b
+                        || other == b
+                        || cfg.owner[i as usize] != pred
+                        || [pred, b].iter().any(|&q| {
+                            self.blocks[q]
+                                .body
+                                .iter()
+                                .any(|&j| self.call_args(V::Inst(j), "dx.op.discard").is_some())
+                        })
+                    {
+                        continue;
+                    }
+                    match any(prev) {
+                        Some(mask @ V::Inst(_)) if mask == x => y,
+                        Some(mask @ V::Inst(_)) if mask == y => x,
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            if matches!(self.op_of(scalar), Some(Op::Cmp(..)))
+                && uniform
+                    .get_or_insert_with(|| cache.get(self, Scope::plain()))
+                    .is_wave_at(scalar, b)
+            {
+                let (t, f) = if invert { (no, yes) } else { (yes, no) };
+                folds.push((b, Term::CondBr(scalar, t, f)));
+            }
+        }
+        for &(b, term) in &folds {
+            self.blocks[b].term = Some(term);
+        }
+        !folds.is_empty()
+    }
+
+    /// Each instruction's block, and how many discards precede it in that block:
+    /// two instructions with equal entries ran on the same active lanes.
+    fn wave_lane_epochs(&self) -> (Vec<usize>, Vec<u32>) {
+        let mut block_of = vec![usize::MAX; self.insts.len()];
+        let mut epoch_of = vec![0u32; self.insts.len()];
+        for (bi, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                block_of[p as usize] = bi;
+            }
+            let mut epoch = 0u32;
+            for &id in &blk.body {
+                block_of[id as usize] = bi;
+                epoch_of[id as usize] = epoch;
+                if self.call_args(V::Inst(id), "dx.op.discard").is_some() {
+                    epoch = epoch.wrapping_add(1);
+                }
+            }
+        }
+        (block_of, epoch_of)
+    }
+
+    /// Whether `ballot` ran in `cur_block` with no discard between it and `cur_inst`.
+    fn same_wave_lanes(
+        ballot: V,
+        cur_block: usize,
+        cur_inst: u32,
+        block_of: &[usize],
+        discard_epoch: &[u32],
+    ) -> bool {
+        let V::Inst(id) = ballot else {
+            return false;
+        };
+        block_of.get(id as usize) == Some(&cur_block)
+            && discard_epoch.get(id as usize).is_some()
+            && discard_epoch.get(id as usize) == discard_epoch.get(cur_inst as usize)
+    }
+
+    // Adapted from NEAT v0.2.0 (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later:
+    // `firstbitlow(ballot(true))` names the first active lane of the read only when the
+    // ballot ran on the same active lanes (same block, no discard in between).
+    fn is_first_active_lane_wave32(
+        &self,
+        lane: V,
+        cur_block: usize,
+        cur_inst: u32,
+        block_of: &[usize],
+        discard_epoch: &[u32],
+    ) -> bool {
         let mw = crate::emit::lower::host_max_wave();
         if mw == 0 || mw > 32 {
             return false;
@@ -4016,6 +4359,9 @@ impl Module {
             let Some(&Op::Extract(ballot, 0)) = self.op_of(v) else {
                 return false;
             };
+            if !Self::same_wave_lanes(ballot, cur_block, cur_inst, block_of, discard_epoch) {
+                return false;
+            }
             let Some(&[op, cond]) = self.call_args(ballot, "dx.op.waveActiveBallot") else {
                 return false;
             };
@@ -4047,7 +4393,15 @@ impl Module {
         false
     }
 
-    fn fold_idiom(&mut self, i: u32, uniform: &[bool], changed: &mut bool) -> Option<V> {
+    fn fold_idiom(
+        &mut self,
+        cur_block: usize,
+        i: u32,
+        uniform: &[bool],
+        block_of: &[usize],
+        discard_epoch: &[u32],
+        changed: &mut bool,
+    ) -> Option<V> {
         if let Some((opcode, width, offset, value)) = self.bitfield_extract(i) {
             let ty = self.int(32);
             let sig = self.func_ty(ty, vec![ty; 4]);
@@ -4085,7 +4439,7 @@ impl Module {
         if let Some(&[opcode, x, lane]) = self.call_args(v, "dx.op.waveReadLaneAt.i32")
             && self.int_value(opcode) == Some(117)
         {
-            if self.is_first_active_lane_wave32(lane) {
+            if self.is_first_active_lane_wave32(lane, cur_block, i, block_of, discard_epoch) {
                 if self.uniform_value(x, uniform) {
                     return Some(x);
                 }
@@ -4156,6 +4510,9 @@ impl Module {
                     };
                     if let Some(word) = ballot_word
                         && let Some(&Op::Extract(ballot, 0)) = self.op_of(word)
+                        // A ballot of another block (or before a discard) counted other
+                        // lanes than waveAnyTrue/waveAllTrue here would (NEAT v0.2.0).
+                        && Self::same_wave_lanes(ballot, cur_block, i, block_of, discard_epoch)
                         && let Some(&[op, cond]) = self.call_args(ballot, "dx.op.waveActiveBallot")
                         && self.int_value(op) == Some(116)
                     {
@@ -4193,15 +4550,23 @@ impl Module {
                     }
                 }
             }
+            // Constant waveAnyTrue / waveAllTrue. An all-helper pixel wave has no
+            // active lanes, so there `waveAnyTrue(true)` is false and
+            // `waveAllTrue(false)` is true: those two folds are compute-only.
+            // `waveAnyTrue(false) -> false` and `waveAllTrue(true) -> true` hold on
+            // empty active sets too. Adapted from NEAT v0.2.0
+            // (clemthohere/NEAT-Xbox-compatibility-layer), GPL-3.0-or-later.
             if let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAnyTrue")
                 && self.int_value(op) == Some(113)
                 && let Some((1, k)) = self.int_k(cond)
+                && (k == 0 || !self.pixel_stage)
             {
                 return Some(self.bool(k != 0));
             }
             if let Some(&[op, cond]) = self.call_args(v, "dx.op.waveAllTrue")
                 && self.int_value(op) == Some(114)
                 && let Some((1, k)) = self.int_k(cond)
+                && (k != 0 || !self.pixel_stage)
             {
                 return Some(self.bool(k != 0));
             }
@@ -4211,7 +4576,7 @@ impl Module {
                 if self.uniform_value(x, uniform) {
                     return Some(x);
                 }
-                if self.is_first_active_lane_wave32(lane) {
+                if self.is_first_active_lane_wave32(lane, cur_block, i, block_of, discard_epoch) {
                     let i32t = self.int(32);
                     let f32t = self.float();
                     let sig = self.func_ty(f32t, vec![i32t, f32t]);
@@ -6731,6 +7096,15 @@ impl Module {
             .then(|| self.memory_regions(&tree, &effects));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut uniform = (passes & IDIOMS != 0).then(|| vec![false; self.insts.len()]);
+        // Blocks and discard epochs for the wave idioms (the walk below takes
+        // each block's body out while it runs).
+        let (block_of, discard_epoch) = if passes & IDIOMS != 0
+            && self.func_ids.contains_key("dx.op.waveActiveBallot")
+        {
+            self.wave_lane_epochs()
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -6909,7 +7283,9 @@ impl Module {
                     continue;
                 }
                 if let Some(uniform) = &mut uniform {
-                    if let Some(v) = self.fold_idiom(i, uniform, &mut changed) {
+                    if let Some(v) =
+                        self.fold_idiom(b, i, uniform, &block_of, &discard_epoch, &mut changed)
+                    {
                         repl[i as usize] = Some(v);
                         changed = true;
                         continue;
@@ -8226,12 +8602,15 @@ impl Module {
                 work.push(i);
             }
         };
+        // UNREAD_QUERY_STATE_DROP (larp-more-better v0.7.0, GPL-3.0-or-later): a query state
+        // read is declared with effects but only reads the query; live only through its uses.
+        let unread_state = super::pass::unread_query_state_drop_enabled();
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(effects, i)
+                if (self.has_effect(effects, i) && !(unread_state && self.reads_query_state(i)))
                     || (retain_reads && matches!(self.insts[i as usize].op, Op::Load(..)))
                     || (retain_reads
                         && matches!(self.insts[i as usize].op, Op::Call(f, _)
@@ -8255,6 +8634,204 @@ impl Module {
             });
         }
         live
+    }
+
+    /// Match the checked ds_write emitted by Lower::ds. Only replace
+    /// the store's pointer, since other uses can run with the guard false.
+    fn fix_lds_store(&mut self, b: usize, test: V, arm: usize, join: usize) -> bool {
+        let Some(&Op::Bin(Bin::And, a, c)) = self.op_of(test) else {
+            return false;
+        };
+        let &[store] = self.blocks[arm].body.as_slice() else {
+            return false;
+        };
+        let Op::Store(ptr, value) = self.insts[store as usize].op else {
+            return false;
+        };
+        if !super::d2::is_lds_address(self, ptr) {
+            return false;
+        }
+        let Some(Op::Gep(ty, base @ V::Global(_), indices)) = self.op_of(ptr) else {
+            return false;
+        };
+        let TypeDef::Array(count, elem) = self.types[ty.0 as usize] else {
+            return false;
+        };
+        if self.int_bits(elem) != Some(32) {
+            return false;
+        }
+        let &[zero, clamped] = indices.as_slice() else {
+            return false;
+        };
+        let Some(&Op::Select(inside, index, fallback)) = self.op_of(clamped) else {
+            return false;
+        };
+        let guard = if a == inside {
+            c
+        } else if c == inside {
+            a
+        } else {
+            return false;
+        };
+        let Some(&Op::Cmp(pred::IULT, checked, limit)) = self.op_of(inside) else {
+            return false;
+        };
+        let Some(&Op::Bin(Bin::LShr, bytes, shift)) = self.op_of(index) else {
+            return false;
+        };
+        if checked != index
+            || self.int_k(shift) != Some((32, 2))
+            || self.int_k(zero) != Some((32, 0))
+            || self.int_k(fallback) != Some((32, 0))
+        {
+            return false;
+        }
+        let Some((32, limit)) = self.int_k(limit) else {
+            return false;
+        };
+        if limit > u64::from(count) {
+            return false;
+        }
+        let Some(address) = self.fixed_when(guard, bytes) else {
+            return false;
+        };
+        let dword = address / 4;
+        let base = *base;
+        let condition = if u64::from(dword) < limit {
+            let at = self.i32(dword);
+            let fixed = self.element(b, base, at);
+            self.insts[store as usize].op = Op::Store(fixed, value);
+            guard
+        } else {
+            // The normal prune/DCE round removes the out-of-bounds store.
+            self.bool(false)
+        };
+        self.blocks[b].term = Some(Term::CondBr(condition, arm, join));
+        true
+    }
+
+    /// `FIXED_LDS_STORES` (adapted from larp-more-better v0.7.0, GPL-3.0-or-later): in
+    /// `a: if t { arm: stores } join: pure math; if t { next_arm } ...` the first arm's
+    /// stores move to the front of `next_arm` and `a` falls through to `join`: one test and
+    /// one guarded region instead of two. Only when `join` neither reads nor writes memory,
+    /// `arm` holds only stores and their addresses (used nowhere else), and every block of the
+    /// pattern has the predecessors the pattern gives it and no phis.
+    pub(super) fn gather_guarded_stores(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n < 3 || !self.globals.iter().any(|g| g.space == 3) {
+            return false;
+        }
+        let reached = self.reached();
+        let effects = self.effects();
+        let mut preds = vec![0usize; n];
+        for b in (0..n).filter(|&b| reached[b]) {
+            for &s in successors(self.blocks[b].term).iter() {
+                preds[s] += 1;
+            }
+        }
+        let mut changed = false;
+        for a in (0..n).filter(|&a| reached[a]) {
+            let Some(Term::CondBr(test, arm, join)) = self.blocks[a].term else {
+                continue;
+            };
+            if arm != 0
+                && arm != join
+                && arm != a
+                && a != join
+                && preds[arm] == 1
+                && self.blocks[arm].phis.is_empty()
+                && matches!(self.blocks[arm].term, Some(Term::Br(to)) if to == join)
+                && self.fix_lds_store(a, test, arm, join)
+            {
+                changed = true;
+                continue;
+            }
+            let Some(Term::CondBr(again, next_arm, next_join)) = self.blocks[join].term else {
+                continue;
+            };
+            let apart = [a, arm, join, next_arm, next_join];
+            if (0..4).any(|i| apart[i + 1..].contains(&apart[i])) || arm == 0 || next_arm == 0 {
+                continue;
+            }
+            let alone =
+                |m: &Self, b: usize, from: usize| preds[b] == from && m.blocks[b].phis.is_empty();
+            if again != test
+                || !alone(self, arm, 1)
+                || !alone(self, join, 2)
+                || !alone(self, next_arm, 1)
+                || !matches!(self.blocks[arm].term, Some(Term::Br(to)) if to == join)
+                || !self.blocks[arm]
+                    .body
+                    .iter()
+                    .any(|&i| matches!(self.insts[i as usize].op, Op::Store(..)))
+                || !self.blocks[arm]
+                    .body
+                    .iter()
+                    .all(|&i| match self.insts[i as usize].op {
+                        Op::Store(ptr, _) => super::d2::is_lds_address(self, ptr),
+                        Op::Gep(..) => true,
+                        _ => false,
+                    })
+            {
+                continue;
+            }
+            let computes =
+                self.blocks[join]
+                    .body
+                    .iter()
+                    .all(|&i| match &self.insts[i as usize].op {
+                        Op::Bin(..)
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..)
+                        | Op::Gep(..) => true,
+                        Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
+                        _ => false,
+                    });
+            if !computes {
+                continue;
+            }
+            // (an address the arm makes must not be used outside it: `next_arm` does not
+            // dominate `join` or anything past `next_arm`)
+            let made_in_arm: HashSet<u32> = self.blocks[arm]
+                .body
+                .iter()
+                .copied()
+                .filter(|&i| matches!(self.insts[i as usize].op, Op::Gep(..)))
+                .collect();
+            if !made_in_arm.is_empty() {
+                let mut escapes = false;
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    if b == arm || !reached[b] {
+                        continue;
+                    }
+                    for &i in blk.phis.iter().chain(&blk.body) {
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            escapes |= matches!(v, V::Inst(x) if made_in_arm.contains(&x));
+                        });
+                    }
+                    if let Some(Term::CondBr(c, ..)) = blk.term {
+                        escapes |= matches!(c, V::Inst(x) if made_in_arm.contains(&x));
+                    }
+                }
+                if escapes
+                    || self.mds.iter().any(
+                        |md| matches!(md, MdDef::Value(_, V::Inst(id)) if made_in_arm.contains(id)),
+                    )
+                {
+                    continue;
+                }
+            }
+            let mut moved = std::mem::take(&mut self.blocks[arm].body);
+            moved.append(&mut self.blocks[next_arm].body);
+            self.blocks[next_arm].body = moved;
+            self.blocks[a].term = Some(Term::Br(join));
+            preds[arm] = 0;
+            preds[join] = 1;
+            changed = true;
+        }
+        changed
     }
 
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
@@ -13716,7 +14293,7 @@ pub(crate) fn sink_lca_enabled() -> bool {
 /// `LARP_E3_DEMAND_SINK`: `Some(true)` forces [`Module::demand_sink_exit_loads`]
 /// on (`1`), `Some(false)` off (`0`); unset, it runs on shaders above
 /// [`DEMAND_SINK_REGS`] registers and under a register cliff.
-fn demand_sink_setting() -> Option<bool> {
+pub(super) fn demand_sink_setting() -> Option<bool> {
     static SETTING: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let global = *SETTING.get_or_init(|| {
         let value = std::env::var("LARP_E3_DEMAND_SINK").ok();
@@ -13767,11 +14344,12 @@ fn w4_cliff_requested() -> bool {
 /// apart): the explicit `FMad` contractions, each still behind the strict
 /// cone, `LARP_SOUND_LEGACY_MULS` / finite-bloom / decal bounds and the
 /// shadow-relief exclusion.
+///
+/// Read through the `emit` switch ([`crate::emit::e3_fmad_contract_enabled`]):
+/// the same variable and default, and its thread override
+/// (`with_e3_fmad_contract`) now reaches the clean-up too.
 pub(crate) fn fmad_contract_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        bitcode_passes::switch_default_on(std::env::var("LARP_E3_FMAD_CONTRACT").ok().as_deref())
-    })
+    crate::emit::e3_fmad_contract_enabled()
 }
 
 /// `LARP_LICM_CBUF` (default `1`; `0`/`off` disables): `1` hoists
@@ -14315,13 +14893,15 @@ impl Module {
     }
 
     /// Outside a targeted cliff, retain the ordinary high-pressure threshold.
-    fn wants_demand_sink(&self) -> bool {
-        demand_sink_setting()
+    /// `setting` is [`demand_sink_setting`] as the run resolved it
+    /// ([`PassConfig::demand_sink`]).
+    fn wants_demand_sink(&self, setting: Option<bool>) -> bool {
+        setting
             .unwrap_or_else(|| self.register_peak().div_ceil(pressure::HALF_REG) > DEMAND_SINK_REGS)
     }
 
     /// Keep the ordinary Wave 4 policy outside a targeted cliff window.
-    fn run_w4_sinking(&mut self) {
+    fn run_w4_sinking(&mut self, demand_sink: Option<bool>) {
         if self.pixel_stage
             && self.cliff_host()
             && let Some(changed) = self.try_cliff_relief(&pressure::OptContext {
@@ -14340,7 +14920,7 @@ impl Module {
         if self.blocks.len() < 2 {
             return;
         }
-        if self.wants_demand_sink() && self.checked_rewrite(Self::demand_sink_exit_loads) {
+        if self.wants_demand_sink(demand_sink) && self.checked_rewrite(Self::demand_sink_exit_loads) {
             self.drop_dead();
         }
         if sink_lca_enabled() {
@@ -17135,6 +17715,18 @@ mod pr3145_tests {
         m.blocks[b].body.len()
     }
 
+    /// Gives the kit's `dx.op.binary.i32` its real `(opcode, a, b)`
+    /// signature, for a test whose passes emit that operation (a pass finds
+    /// the declaration by name) and that never calls the kit's two-operand
+    /// `pure`: the pipeline's verifier checks every call against its callee.
+    fn declare_real_binary(m: &mut Module) {
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        m.ptr(fty);
+        let f = m.func_ids["dx.op.binary.i32"];
+        m.funcs[f as usize].ty = fty;
+    }
+
     #[test]
     fn unread_results_without_effect_are_dropped() {
         let Kit {
@@ -18809,6 +19401,7 @@ mod pr3145_tests {
             reads: _,
             writes,
         } = kit();
+        declare_real_binary(&mut m);
         let i32t = m.int(32);
         let fty = m.func_ty(i32t, vec![i32t, i32t]);
         let load_input = m.function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
@@ -19078,6 +19671,7 @@ mod pr3145_tests {
             writes,
             ..
         } = kit();
+        declare_real_binary(&mut m);
         let i32t = m.int(32);
         let i8t = m.int(8);
         let f32t = m.float();
@@ -20872,5 +21466,480 @@ mod pr3145_tests {
             .collect();
         assert_eq!(rlfs.len(), 1, "uniform waveReadLaneFirst should fold, divergent must stay");
         assert_eq!(rlfs[0], rlf_div);
+    }
+}
+
+/// The driver's wiring of the resolved switches (`pass.rs`'s [`PassConfig`]):
+/// `LARP_F16_SSA` and `LARP_E3_UNIFORM_VIEWID` each add their passes, at
+/// LMB v0.6.3's places (GPL-3.0-or-later), only when on.
+#[cfg(test)]
+mod pass_config_tests {
+    use super::half_lanes::with_half_lanes;
+    use super::*;
+
+    const NARROW: &str = "dx.op.legacyF32ToF16";
+    const WIDEN: &str = "dx.op.legacyF16ToF32";
+
+    /// `p = phi [pack(narrow a, narrow b), L], [pack(narrow c, 0x3c00), R]`,
+    /// both halves widened after the merge and stored.
+    fn packed_diamond() -> Module {
+        let mut m = Module::default();
+        let (i32t, f32t, void) = (m.int(32), m.float(), m.void());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let narrow_ty = m.func_ty(i32t, vec![i32t, f32t]);
+        m.ptr(narrow_ty);
+        let widen_ty = m.func_ty(f32t, vec![i32t, i32t]);
+        m.ptr(widen_ty);
+        let narrow_fn = m.function(NARROW, narrow_ty, Some(Attr::ReadNone), false);
+        let widen_fn = m.function(WIDEN, widen_ty, Some(Attr::ReadNone), false);
+        let mem = m.global("mem", i32t, 3);
+        let out = m.global("out", i32t, 3);
+        let [entry, left, right, join] = std::array::from_fn(|_| m.new_block());
+        let flag = m.load(entry, mem);
+        let zero = m.i32(0);
+        let cond = m.cmp(entry, pred::NE, flag, zero);
+        m.terminate(entry, Term::CondBr(cond, left, right));
+        let half = |m: &mut Module, b: usize| {
+            let bits = m.load(b, mem);
+            let x = m.cast(b, Cast::Bitcast, bits, f32t);
+            let code = m.i32(130);
+            m.call(b, narrow_fn, vec![code, x])
+        };
+        let pack = |m: &mut Module, b: usize, lo: V, hi: V| {
+            let sixteen = m.i32(16);
+            let high = m.bin(b, Bin::Shl, hi, sixteen);
+            m.bin(b, Bin::Or, lo, high)
+        };
+        let (a, bb) = (half(&mut m, left), half(&mut m, left));
+        let l = pack(&mut m, left, a, bb);
+        m.terminate(left, Term::Br(join));
+        let c = half(&mut m, right);
+        let one = m.i32(0x3c00);
+        let r = pack(&mut m, right, c, one);
+        m.terminate(right, Term::Br(join));
+        let p = m.phi(join, i32t);
+        m.set_phi(p, vec![(l, left), (r, right)]);
+        let (mask, sixteen) = (m.i32(0xFFFF), m.i32(16));
+        let lo = m.bin(join, Bin::And, p, mask);
+        let hi = m.bin(join, Bin::LShr, p, sixteen);
+        for lane in [lo, hi] {
+            let code = m.i32(131);
+            let w = m.call(join, widen_fn, vec![code, lane]);
+            let bits = m.cast(join, Cast::Bitcast, w, i32t);
+            m.store(join, out, bits);
+        }
+        m.terminate(join, Term::Ret);
+        m
+    }
+
+    /// Runs the whole clean-up on `m` with `pc`; returns the pipeline's
+    /// count of runs of each named pass.
+    fn optimise_counting(m: &mut Module, pc: &PassConfig, names: &[&str]) -> Vec<u32> {
+        let mut p = Pipeline::start(&pc.instrument, m);
+        let profile = crate::emit::by_hash::current_opt_profile();
+        m.optimise_configured(&mut p, pc, ALL, profile, AmdBranches::Off);
+        names.iter().map(|n| p.runs(n)).collect()
+    }
+
+    /// Whether `m` still unpacks a 16-bit lane with `x >> 16`.
+    fn unpacks_a_high_lane(m: &Module) -> bool {
+        m.blocks.iter().flat_map(|b| &b.body).any(|&i| {
+            matches!(m.insts[i as usize].op, Op::Bin(Bin::LShr, _, k) if m.int_k(k) == Some((32, 16)))
+        })
+    }
+
+    #[test]
+    fn f16_ssa_splits_packed_joins_beside_the_guard_cleanup_only_when_on() {
+        with_half_lanes(false, || {
+            for on in [false, true] {
+                let mut m = packed_diamond();
+                let pc = PassConfig {
+                    f16_ssa: on,
+                    ..PassConfig::resolve()
+                };
+                let runs = optimise_counting(&mut m, &pc, &["split_f16x2_joins", "run_half_lanes"]);
+                assert_eq!(runs[0], u32::from(on), "f16_ssa={on}");
+                assert_eq!(m.verify(), Ok(()), "f16_ssa={on}");
+                assert_eq!(
+                    unpacks_a_high_lane(&m),
+                    !on,
+                    "f16_ssa={on}: the packed join is split exactly when on"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn uniform_viewid_adds_the_late_uniform_round_only_when_on() {
+        for on in [false, true] {
+            let mut m = packed_diamond();
+            let pc = PassConfig {
+                uniform_viewid: on,
+                uniform_analysis: false,
+                ..PassConfig::resolve()
+            };
+            let runs = optimise_counting(
+                &mut m,
+                &pc,
+                &["read_lane_elim", "strip_redundant_u32_clamps"],
+            );
+            assert_eq!(
+                runs[0],
+                u32::from(on),
+                "uniform_viewid={on}: read-lane elimination"
+            );
+            assert_eq!(
+                runs[1],
+                1 + u32::from(on),
+                "uniform_viewid={on}: clamp strip"
+            );
+            assert_eq!(m.verify(), Ok(()), "uniform_viewid={on}");
+        }
+    }
+
+    #[test]
+    fn fmad_contract_off_withholds_contraction_for_the_run_only() {
+        let mut m = packed_diamond();
+        m.set_allow_fmad_contract(true);
+        let pc = PassConfig {
+            fmad_contract: false,
+            ..PassConfig::resolve()
+        };
+        optimise_counting(&mut m, &pc, &[]);
+        assert!(
+            m.allow_fmad_contract,
+            "the module's own setting is kept for later runs"
+        );
+    }
+
+    #[test]
+    fn fmad_contract_reads_the_emit_switch() {
+        for on in [false, true] {
+            crate::emit::with_e3_fmad_contract(on, || {
+                assert_eq!(fmad_contract_enabled(), on);
+                assert_eq!(PassConfig::resolve().fmad_contract, on);
+            });
+        }
+    }
+
+    #[test]
+    fn uniform_viewid_reads_the_emit_switch() {
+        for on in [false, true] {
+            crate::emit::with_e3_uniform_viewid(on, || {
+                assert_eq!(PassConfig::resolve().uniform_viewid, on)
+            });
+        }
+    }
+}
+
+// Wave 12C: unit tests of the three NEAT v0.2.0 soundness fixes (cross-block ballots, pixel
+// helper waves, unbounded-read finiteness). Adapted from NEAT v0.2.0
+// (clemthohere/NEAT-Xbox-compatibility-layer, 16d6565 / 326e4a7), GPL-3.0-or-later.
+#[cfg(test)]
+mod neat_soundness_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn calls_in(m: &Module, b: usize, name: &str) -> usize {
+        m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| m.call_args(V::Inst(id), name).is_some())
+            .count()
+    }
+
+    fn with_wave32(f: impl FnOnce()) {
+        crate::with_translation_setting(&crate::emit::lower::TEST_HOST_WAVE32, Some(true), f)
+    }
+
+    #[test]
+    fn scalar_wave_branch_requires_uniform_comparison_and_a_nonempty_mask() {
+        use super::super::pass::with_wave_scalar_tests;
+        for (scalar, witnessed, pixel, enabled, inverted) in [
+            (true, true, false, true, false),
+            (true, true, false, true, true),
+            (false, true, false, true, false),
+            (true, false, false, true, false),
+            (true, true, true, true, false),
+            (true, true, false, false, false),
+        ] {
+            let mut s = Shader::new(false);
+            s.m.pixel_stage = pixel;
+            let entry = s.entry;
+            let [body, yes, no] = std::array::from_fn(|_| s.m.new_block());
+            let zero = s.m.i32(0);
+            let tid = s.op(
+                entry,
+                "flattenedThreadIdInGroup.i32",
+                Attr::ReadNone,
+                s.t.i32,
+                96,
+                &[],
+            );
+            let mask = s.m.cmp(entry, pred::NE, tid, zero);
+            let prev = s.op(entry, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[mask]);
+            let (t, f) = if witnessed { (body, no) } else { (no, body) };
+            s.m.terminate(entry, Term::CondBr(prev, t, f));
+            let gid = s.op(body, "groupId.i32", Attr::ReadNone, s.t.i32, 94, &[zero]);
+            let cmp =
+                s.m.cmp(body, pred::EQ, if scalar { gid } else { tid }, zero);
+            let active = s.m.bin(body, Bin::And, mask, cmp);
+            let vote = if inverted {
+                let one = s.m.bool(true);
+                let neg = s.m.bin(body, Bin::Xor, active, one);
+                s.op(body, "waveAllTrue", Attr::NoUnwind, s.t.i1, 114, &[neg])
+            } else {
+                s.op(body, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[active])
+            };
+            s.m.terminate(body, Term::CondBr(vote, yes, no));
+            s.m.terminate(yes, Term::Ret);
+            s.m.terminate(no, Term::Ret);
+            let changed =
+                with_wave_scalar_tests(enabled, || s.m.fold_wave_scalar_tests(&Default::default()));
+            let expect = scalar && witnessed && !pixel && enabled;
+            assert_eq!(changed, expect);
+            let Some(Term::CondBr(cond, t, f)) = s.m.term(body) else {
+                panic!()
+            };
+            assert_eq!(cond, if expect { cmp } else { vote });
+            assert_eq!(
+                (t, f),
+                if expect && inverted {
+                    (no, yes)
+                } else {
+                    (yes, no)
+                }
+            );
+            assert_eq!(s.m.verify(), Ok(()));
+        }
+    }
+
+    /// A ballot of the outer block counted the outer block's lanes: inside a narrower block,
+    /// `ballot != 0`, `ballot == 0` and `readLaneAt(x, firstbitlow(ballot(true)))` are not
+    /// `waveAnyTrue` / `waveAllTrue` / `waveReadLaneFirst` of that block's lanes. In the
+    /// ballot's own block they still fold (the control).
+    #[test]
+    fn wave32_ballot_idioms_fold_in_their_block_only() {
+        if !wave32_intrinsics() {
+            return;
+        }
+        with_wave32(|| {
+            let mut s = Shader::new(false);
+            let b0 = s.entry;
+            let b1 = s.m.new_block();
+            let b2 = s.m.new_block();
+            let ptr_x = s.m.global("xb_x", s.t.i32, 3);
+            let outs: Vec<V> = (0..4)
+                .map(|k| s.m.global(&format!("xb_o{k}"), s.t.i32, 3))
+                .collect();
+            let x = s.m.load(b0, ptr_x);
+            let zero = s.m.i32(0);
+            let one = s.m.i32(1);
+            let two = s.m.i32(2);
+            let cond = s.m.cmp(b0, pred::NE, x, zero);
+            let gate = s.m.cmp(b0, pred::SGT, x, one);
+            let k_true = s.m.bool(true);
+            let not_cond = s.m.bin(b0, Bin::Xor, cond, k_true);
+            let four = s.m.named_struct("dx.types.fouri32", vec![s.t.i32; 4]);
+            let bal_any = s.op(b0, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond]);
+            let bal_all = s.op(
+                b0,
+                "waveActiveBallot",
+                Attr::NoUnwind,
+                four,
+                116,
+                &[not_cond],
+            );
+            let bal_true = s.op(b0, "waveActiveBallot", Attr::NoUnwind, four, 116, &[k_true]);
+            let lo_any = s.m.extract(b0, bal_any, 0);
+            let lo_all = s.m.extract(b0, bal_all, 0);
+            let lo_true = s.m.extract(b0, bal_true, 0);
+            // Control: the same compare in the ballot's own block.
+            let here = s.m.cmp(b0, pred::NE, lo_any, zero);
+            let sel0 = s.m.select(b0, here, one, two);
+            s.m.store(b0, outs[0], sel0);
+            s.m.terminate(b0, Term::CondBr(gate, b1, b2));
+
+            let any_cmp = s.m.cmp(b1, pred::NE, lo_any, zero);
+            let sel1 = s.m.select(b1, any_cmp, one, two);
+            s.m.store(b1, outs[1], sel1);
+            let all_cmp = s.m.cmp(b1, pred::EQ, lo_all, zero);
+            let sel2 = s.m.select(b1, all_cmp, one, two);
+            s.m.store(b1, outs[2], sel2);
+            let first = s.op(b1, "unaryBits.i32", Attr::ReadNone, s.t.i32, 32, &[lo_true]);
+            let lane_val = s.op(
+                b1,
+                "waveReadLaneAt.i32",
+                Attr::NoUnwind,
+                s.t.i32,
+                117,
+                &[x, first],
+            );
+            s.m.store(b1, outs[3], lane_val);
+            s.m.terminate(b1, Term::Br(b2));
+            s.m.terminate(b2, Term::Ret);
+
+            s.m.optimise(ALL);
+
+            assert_eq!(
+                calls_in(&s.m, b1, "dx.op.waveAnyTrue"),
+                0,
+                "cross-block ballot != 0"
+            );
+            assert_eq!(
+                calls_in(&s.m, b1, "dx.op.waveAllTrue"),
+                0,
+                "cross-block ballot == 0"
+            );
+            assert_eq!(
+                calls_in(&s.m, b1, "dx.op.waveReadLaneFirst.i32"),
+                0,
+                "cross-block first lane"
+            );
+            assert_eq!(
+                calls_in(&s.m, b0, "dx.op.waveAnyTrue"),
+                1,
+                "same-block ballot != 0 folds"
+            );
+        });
+    }
+
+    /// A discard between the ballot and its compare changes the active lanes too.
+    #[test]
+    fn wave32_ballot_does_not_fold_across_a_discard() {
+        if !wave32_intrinsics() {
+            return;
+        }
+        with_wave32(|| {
+            let mut s = Shader::new(false);
+            s.m.set_pixel_stage();
+            let b0 = s.entry;
+            let ptr_x = s.m.global("xd_x", s.t.i32, 3);
+            let ptr_o = s.m.global("xd_o", s.t.i32, 3);
+            let x = s.m.load(b0, ptr_x);
+            let zero = s.m.i32(0);
+            let (one, two) = (s.m.i32(1), s.m.i32(2));
+            let cond = s.m.cmp(b0, pred::NE, x, zero);
+            let kill = s.m.cmp(b0, pred::SGT, x, one);
+            let four = s.m.named_struct("dx.types.fouri32", vec![s.t.i32; 4]);
+            let bal = s.op(b0, "waveActiveBallot", Attr::NoUnwind, four, 116, &[cond]);
+            let lo = s.m.extract(b0, bal, 0);
+            let void = s.m.void();
+            s.op(b0, "discard", Attr::NoUnwind, void, 82, &[kill]);
+            let c = s.m.cmp(b0, pred::NE, lo, zero);
+            let sel = s.m.select(b0, c, one, two);
+            s.m.store(b0, ptr_o, sel);
+            s.m.terminate(b0, Term::Ret);
+            s.m.optimise(ALL);
+            assert_eq!(
+                calls_in(&s.m, b0, "dx.op.waveAnyTrue"),
+                0,
+                "ballot before a discard"
+            );
+        });
+    }
+
+    /// An all-helper pixel wave has no active lane: there `waveAnyTrue(true)` is false and
+    /// `waveAllTrue(false)` is true, so those two stay calls on PS and fold on CS. The other
+    /// two constants hold on an empty active set and fold on both.
+    #[test]
+    fn constant_wave_any_all_true_respect_pixel_helper_waves() {
+        if !wave32_intrinsics() {
+            return;
+        }
+        for pixel in [false, true] {
+            let mut s = Shader::new(false);
+            if pixel {
+                s.m.set_pixel_stage();
+            }
+            let b = s.entry;
+            let k_true = s.m.bool(true);
+            let k_false = s.m.bool(false);
+            let (k1, k0) = (s.m.i32(1), s.m.i32(0));
+            let any_t = s.op(b, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[k_true]);
+            let any_f = s.op(b, "waveAnyTrue", Attr::NoUnwind, s.t.i1, 113, &[k_false]);
+            let all_t = s.op(b, "waveAllTrue", Attr::NoUnwind, s.t.i1, 114, &[k_true]);
+            let all_f = s.op(b, "waveAllTrue", Attr::NoUnwind, s.t.i1, 114, &[k_false]);
+            for (idx, val) in [any_t, any_f, all_t, all_f].into_iter().enumerate() {
+                let ptr = s.m.global(&format!("wv_{idx}"), s.t.i32, 3);
+                let sel = s.m.select(b, val, k1, k0);
+                s.m.store(b, ptr, sel);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(ALL);
+            let want = usize::from(pixel);
+            assert_eq!(
+                calls_in(&s.m, b, "dx.op.waveAnyTrue"),
+                want,
+                "pixel={pixel}: waveAnyTrue(true)"
+            );
+            assert_eq!(
+                calls_in(&s.m, b, "dx.op.waveAllTrue"),
+                want,
+                "pixel={pixel}: waveAllTrue(false)"
+            );
+        }
+    }
+
+    /// Unbounded reads (which may hold NaN or Inf) prove nothing: `x * x`, `FAbs(x)`,
+    /// `FMad(x, x, c)` of a read are not non-negative-and-non-NaN nor bounded below; the same
+    /// forms of a saturated value are. `FMin(FAbs/Exp/Frc(read), k)` is bounded by `k`
+    /// (IEEE minNum gives `k` for NaN and +Inf) when the next-gen bounds are on.
+    #[test]
+    fn unbounded_reads_are_not_proven_finite_and_minnum_bounds_them() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ptr = s.m.global("ub_x", s.t.f32, 3);
+        let x = s.m.load(b, ptr);
+        let eps = s.m.f32(1e-4f32.to_bits());
+        let k8 = s.m.f32(8.0f32.to_bits());
+        let x2 = s.m.bin(b, Bin::Mul, x, x);
+        let abs_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[x]);
+        let exp_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 21, &[x]);
+        let frc_x = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 22, &[x]);
+        let mad = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[x, x, eps]);
+        assert!(!s.m.proven_finite(x, 6));
+        assert!(!s.m.is_nonneg_not_nan(x2, 4));
+        assert!(!s.m.is_nonneg_not_nan(abs_x, 4));
+        assert!(!s.m.is_nonneg_not_nan(exp_x, 4));
+        assert_eq!(s.m.min_positive_bound(mad, 4), None);
+        let mut terms = Vec::new();
+        assert!(!s.m.collect_finite_square_terms(mad, &mut terms, 6, true));
+
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[x]);
+        let sat2 = s.m.bin(b, Bin::Mul, sat, sat);
+        let abs_sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 6, &[sat]);
+        let mad_sat = s.op(
+            b,
+            "tertiary.f32",
+            Attr::ReadNone,
+            s.t.f32,
+            46,
+            &[sat, sat, eps],
+        );
+        assert!(s.m.proven_finite(sat, 6));
+        assert!(s.m.is_nonneg_not_nan(sat2, 4));
+        assert!(s.m.is_nonneg_not_nan(abs_sat, 4));
+        assert!(s.m.min_positive_bound(mad_sat, 4).is_some());
+
+        for (what, inner) in [("FAbs", abs_x), ("Exp", exp_x), ("Frc", frc_x)] {
+            let min = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[inner, k8]);
+            let max = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[inner, k8]);
+            assert_eq!(
+                s.m.bounded(min, 6).is_some(),
+                nextgen_codegen(),
+                "FMin({what}(read), 8)"
+            );
+            assert_eq!(
+                s.m.bounded(max, 6),
+                None,
+                "FMax({what}(read), 8) may be +Inf"
+            );
+        }
+        // FMin of a read itself may still be -Inf.
+        let min_x = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 36, &[x, k8]);
+        assert_eq!(s.m.bounded(min_x, 6), None);
     }
 }
