@@ -1181,7 +1181,8 @@ impl Lanes {
         let clock = self.clock;
         let staged = self.staged;
         let staging = self.staging;
-        let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
+        // On equal service debt, admit urgent work before a background burst fills staging.
+        let key = |l: &Lane, seq: u64| (clock[l.class], std::cmp::Reverse(l.class), l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
         // A full worker probe must never transfer one request's wait to a
@@ -3369,6 +3370,21 @@ mod queue_tests {
     }
 
     #[test]
+    fn equal_service_prefers_urgent_reads_then_repays_background_work() {
+        let mut lanes = test_lanes(16 << 20);
+        for (id, priority) in [(1, -1), (2, 1), (3, 2)] {
+            lanes.lanes.insert(id, Lane::new(priority, 32));
+            push_read(&mut lanes, id, 1 << 20);
+            push_read(&mut lanes, id, 1 << 20);
+        }
+        for expected in [3, 2, 1] {
+            let job = lanes.start().unwrap();
+            assert_eq!(job.lane, expected);
+            lanes.finish(&job, Ok(()));
+        }
+    }
+
+    #[test]
     fn start_bounds_high_lane_wait_with_full_probe() {
         check_high_lane_wait(true);
     }
@@ -3417,11 +3433,13 @@ mod queue_tests {
         }
         lanes.submit(HIGH_B);
 
-        let mut normal = lanes.start().expect("normal wins the initial class tie");
+        // Start normal just ahead of high so this exercises repeated staging bypasses.
+        lanes.clock[2] = 1;
+        let mut normal = lanes.start().expect("normal has less service debt");
         assert_eq!(normal.lane, NORMAL);
         for _ in 0..=MAX_HOL_BYPASS {
             // Only B fits beside normal. Its 60 MiB output costs as much at high
-            // priority as 6 MiB at normal priority, restoring the class tie.
+            // priority as 6 MiB at normal priority, preserving the one-tick lead.
             let bypass = lanes.start();
             if let Some(b) = &bypass {
                 assert_eq!(b.lane, HIGH_B);

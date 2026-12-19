@@ -1770,6 +1770,17 @@ fn make_upload(want: Want) -> Option<Made> {
 }
 
 impl Queue {
+    // Uploads only append until taken as a whole. A competing take can
+    // replace the entire queue, so validate the last event by identity.
+    fn after_read(&self, read: &Option<(usize, Arc<Late>)>) -> &[Pending] {
+        if let Some((last, event)) = read
+            && self.uploads.get(*last).is_some_and(|p| Arc::ptr_eq(&p.late, event))
+        {
+            return &self.uploads[last + 1..];
+        }
+        &self.uploads
+    }
+
     // Under the registry lock, give both readers the same order, including
     // uploads the worker must wait for without reading.
     fn enqueue(&mut self, late: Arc<Late>, frame: u64, shards: &[Arc<Shard>]) {
@@ -5495,6 +5506,7 @@ pub(crate) fn take() -> Option<Drained> {
     if filled_on() {
         filled_watch();
     }
+    let mut read = None;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
         let mut idle = None;
         let taken = with_queue(|q| {
@@ -5504,12 +5516,13 @@ pub(crate) fn take() -> Option<Drained> {
                     q.last_cut = None;
                 }
             }
-            let unread: Vec<_> = q.uploads.iter()
+            let unread: Vec<_> = q.after_read(&read).iter()
                 .filter(|p| p.late.state().pending())
                 .map(|p| p.late.clone())
                 .collect();
             if !unread.is_empty() {
-                return Err(unread);
+                let last = q.uploads.len() - 1;
+                return Err((unread, (last, q.uploads[last].late.clone())));
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                 return Ok(None);
@@ -5525,10 +5538,13 @@ pub(crate) fn take() -> Option<Drained> {
         drop(idle); // COM release outside QUEUE, even on an empty submission.
         match taken {
             Ok(taken) => break taken?,
-            Err(unread) => {
+            Err((unread, through)) => {
                 for late in &unread {
                     read_late(late, true);
                 }
+                // Drain reads finish in Read or Dropped. Release can only
+                // turn Read into Dropped, never back into pending work.
+                read = Some(through);
             }
         }
     };
@@ -7211,6 +7227,22 @@ mod registry_tests {
                 assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
             }
         }
+    }
+
+    #[test]
+    fn drain_skips_only_the_completed_prefix_of_the_same_queue() {
+        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
+        let shape = Arc::new(make_shape(&key, 1, true).unwrap());
+        let event = || Late::new(Hosted::for_compaction_test(0), shape.clone(), 0x1000, ReadBy::Either);
+        let mut q = Queue::default();
+        let first = event();
+        q.uploads.push(Pending { late: first.clone(), frame: 0 });
+        let read = Some((0, first));
+        assert!(q.after_read(&read).is_empty());
+        q.uploads.push(Pending { late: event(), frame: 0 });
+        assert_eq!(q.after_read(&read).len(), 1);
+        q.uploads.remove(0);
+        assert_eq!(q.after_read(&read).len(), 1);
     }
 
     #[test]
