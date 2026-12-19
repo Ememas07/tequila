@@ -174,6 +174,7 @@ float shadow_alpha(float green)
     return f16tof32(result | ((bits >> 16u) & 0x8000u));
 }
 
+// SKIP_PROCEDURAL_PRIMITIVES leaves only non-opaque triangles when Proceed returns true.
 bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
                     inout RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq)
 {
@@ -197,13 +198,12 @@ bool shadow_commits(ShadowViews views, float3 origin, float3 direction,
     float3 p = direction * t + origin;
 
     // Keep the original -O3 DXIL addition order at the alpha cutoff.
-    // Loading both rows as float4 lets DXC reassociate the UV sums.
-    float2 uYZ = asfloat(transforms.Load2(row + 4u));
+    // Keep the translation terms separate to retain DXC's UV addition order.
+    float3 uXYZ = asfloat(transforms.Load3(row));
     float uW = asfloat(transforms.Load(row + 12u));
-    float uX = asfloat(transforms.Load(row));
     float3 vXYZ = asfloat(transforms.Load3(row + 16u));
     float vW = asfloat(transforms.Load(row + 28u));
-    float2 uv = float2(((uYZ.y * p.z + uYZ.x * p.y) + uW) + uX * p.x,
+    float2 uv = float2(((uXYZ.z * p.z + uXYZ.y * p.y) + uW) + uXYZ.x * p.x,
                        ((vXYZ.x * p.x + vXYZ.y * p.y) + vXYZ.z * p.z) + vW);
     uint textureIndex = min(instances.Load(instance + 48u) & 0x7ffffffu, 606782u);
     float green = heap_Texture2D_float4(NonUniformResourceIndex(textureIndex)).SampleLevel(_68, uv, 0.0f).y;
@@ -2513,8 +2513,7 @@ if (rq.Proceed())
                                                     break;
                                                 }
                                                 rq_count += 1u;
-                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                    shadow_commits(views, rq_origin, rq_direction, rq))
+                                                if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                 {
                                                     rq.CommitNonOpaqueTriangleHit();
                                                     break;
@@ -3531,8 +3530,7 @@ if (rq.Proceed())
                                                             break;
                                                         }
                                                         rq_count += 1u;
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                            shadow_commits(views, rq_origin, rq_direction, rq))
+                                                        if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
                                                             break;
@@ -6076,8 +6074,7 @@ if (rq.Proceed())
                                                                 break;
                                                             }
                                                             rq_count += 1u;
-                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                                shadow_commits(views, rq_origin, rq_direction, rq))
+                                                            if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                             {
                                                                 rq.CommitNonOpaqueTriangleHit();
                                                                 break;
@@ -7213,8 +7210,7 @@ if (rq.Proceed())
                                                                         break;
                                                                     }
                                                                     rq_count += 1u;
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                                        shadow_commits(views, rq_origin, rq_direction, rq))
+                                                                    if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
                                                                         break;
@@ -9997,8 +9993,7 @@ if (rq.Proceed())
                                                     break;
                                                 }
                                                 rq_count += 1u;
-                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                    shadow_commits(views, rq_origin, rq_direction, rq))
+                                                if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                 {
                                                     rq.CommitNonOpaqueTriangleHit();
                                                     break;
@@ -11014,8 +11009,7 @@ if (rq.Proceed())
                                                             break;
                                                         }
                                                         rq_count += 1u;
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                            shadow_commits(views, rq_origin, rq_direction, rq))
+                                                        if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
                                                             break;
@@ -13560,8 +13554,7 @@ if (rq.Proceed())
                                                                 break;
                                                             }
                                                             rq_count += 1u;
-                                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                                shadow_commits(views, rq_origin, rq_direction, rq))
+                                                            if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                             {
                                                                 rq.CommitNonOpaqueTriangleHit();
                                                                 break;
@@ -14697,8 +14690,7 @@ if (rq.Proceed())
                                                                         break;
                                                                     }
                                                                     rq_count += 1u;
-                                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                                        shadow_commits(views, rq_origin, rq_direction, rq))
+                                                                    if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                                     {
                                                                         rq.CommitNonOpaqueTriangleHit();
                                                                         break;
@@ -17457,8 +17449,7 @@ if (rq.Proceed())
                                                 break;
                                             }
                                             rq_count += 1u;
-                                            if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                shadow_commits(views, rq_origin, rq_direction, rq))
+                                            if (shadow_commits(views, rq_origin, rq_direction, rq))
                                             {
                                                 rq.CommitNonOpaqueTriangleHit();
                                                 break;
@@ -18487,8 +18478,7 @@ if (rq.Proceed())
                                                         break;
                                                     }
                                                     rq_count += 1u;
-                                                    if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                        shadow_commits(views, rq_origin, rq_direction, rq))
+                                                    if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                     {
                                                         rq.CommitNonOpaqueTriangleHit();
                                                         break;
@@ -21056,8 +21046,7 @@ if (rq.Proceed())
                                                             break;
                                                         }
                                                         rq_count += 1u;
-                                                        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                            shadow_commits(views, rq_origin, rq_direction, rq))
+                                                        if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                         {
                                                             rq.CommitNonOpaqueTriangleHit();
                                                             break;
@@ -22202,8 +22191,7 @@ if (rq.Proceed())
                                                                     break;
                                                                 }
                                                                 rq_count += 1u;
-                                                                if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) &&
-                                                                    shadow_commits(views, rq_origin, rq_direction, rq))
+                                                                if (shadow_commits(views, rq_origin, rq_direction, rq))
                                                                 {
                                                                     rq.CommitNonOpaqueTriangleHit();
                                                                     break;
