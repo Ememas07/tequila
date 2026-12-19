@@ -60,9 +60,17 @@ mod heaps;
 mod refill;
 mod sparse;
 pub mod cardmem;
+#[allow(dead_code)]
+pub(crate) mod cache_space;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+#[allow(dead_code)]
+pub(crate) mod pagetable;
+#[allow(dead_code)]
+pub(crate) mod raw_shadows;
+#[allow(dead_code)]
+pub(crate) mod tonemap;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]

@@ -101,10 +101,12 @@ pub fn sources() -> &'static [&'static str] {
         // A single-wave compute group with a divergent loop barrier can need
         // lane pairs even without an entry in the rules by hash.
         include_str!("emit/bitcode/pairs.rs"),
+        include_str!("emit/bitcode/pass.rs"),
         include_str!("emit/bitcode/reuse.rs"),
         include_str!("emit/bitcode/structural.rs"),
         include_str!("emit/bitcode/uniform_analysis.rs"),
         include_str!("emit/bitcode/uniformity.rs"),
+        include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/by_hash/rounded_point_samples.rs"),
         include_str!("emit/const_fold.rs"),
@@ -113,6 +115,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/exchanges.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
+        include_str!("emit/hdr_join.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),

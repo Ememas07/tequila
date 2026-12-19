@@ -473,6 +473,38 @@ pub(crate) fn desc_shape_fast() -> bool {
     env_bool_default_on(&ON, "LARP_DESC_SHAPE_FAST", "fast descriptor shape path")
 }
 
+/// LMB v0.7.0: precomputed bind plan in draw.rs (`LARP_BIND_PLAN`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn bind_plan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_BIND_PLAN", "precomputed bind plan in draw.rs")
+}
+
+/// LMB v0.7.0: 32-entry descriptor batch copy (`LARP_DESC_BATCH_32`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn desc_batch_32() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_DESC_BATCH_32", "32-entry descriptor batch copy")
+}
+
+/// LMB v0.7.0: per-list constant raw SRV cache (`LARP_CONST_RAW_SRV_CACHE`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn const_raw_srv_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_CONST_RAW_SRV_CACHE", "per-list constant raw SRV cache")
+}
+
+/// LMB v0.7.0: fast placed-words path in draw.rs (`LARP_PLACED_WORDS_FAST`, default ON).
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn placed_words_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_on(&ON, "LARP_PLACED_WORDS_FAST", "fast placed-words path in draw.rs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Explicit, explicit, flag_on, parallel_blas_on, resolve};

@@ -9,6 +9,8 @@ mod mods;
 mod pcsetup;
 mod process;
 mod runtimes;
+#[allow(dead_code)]
+mod saves;
 mod settings;
 mod support;
 mod updater;

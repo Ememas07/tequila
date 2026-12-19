@@ -118,6 +118,8 @@ pub(crate) mod const_fold;
 mod container;
 mod counted;
 mod f16native;
+#[allow(dead_code)]
+pub(crate) mod hdr_join;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;

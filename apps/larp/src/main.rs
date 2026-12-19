@@ -17,10 +17,14 @@ mod pieces;
 mod poolfix;
 mod poolfull;
 mod rain;
+#[allow(dead_code)]
+mod record_room;
 mod run;
 mod shader;
 mod subrender;
 mod thread_policy;
+#[allow(dead_code)]
+mod title_opt;
 mod translate;
 mod vehfree;
 mod vehlock;

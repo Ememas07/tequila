@@ -231,6 +231,7 @@ dependencies = [
  "larp-loader",
  "larp-modman",
  "larp-pe",
+ "larp-recomp",
  "larp-shader",
  "larp-tracy",
  "larp-ultrawide",
@@ -359,6 +360,13 @@ dependencies = [
  "blake3",
  "larp-core",
  "larp-tracy",
+ "tracing",
+]
+
+[[package]]
+name = "larp-recomp"
+version = "0.4.3"
+dependencies = [
  "tracing",
 ]
 
