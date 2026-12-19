@@ -729,9 +729,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float2 tileXY  = float2((float)((asuint(selectedProbe) << 3u) & 2040u), (float)((asuint(selectedProbe) >> 5u) & 134217720u));
 
         [loop]
-        for (uint pending = lobes; pending != 0u; pending &= pending - 1u)
+        for (uint pending = lobes; ; pending = 8u)
         {
-            // Consume the lowest requested lobe first, skipping disabled lobes.
             bool first = (pending & 4u) != 0u;
             float3 surfN = N;
             float  rSq   = 0.0f;
@@ -803,6 +802,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 RWTexture2D<float4> outSpec2Tex = uavTab1_416;
                 outSpec2Tex[pix] = float4(finite_radiance(specRGB), 0.0f);
             }
+            // Only a request for both lobes needs a second iteration.
+            if (pending != 12u)
+                break;
         }
     }
 }
