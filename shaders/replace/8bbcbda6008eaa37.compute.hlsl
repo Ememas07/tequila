@@ -170,16 +170,16 @@ static const uint g_code[70] =
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
     float v278, v401, v462, v629, v630, v631, v632, v633, v634, v635, v640;
-    float v642, v643, v644, v645, v646, v648, v650, v651, v652, v654, r_wind_w;
+    float v642, v643, v644, v645, v646, v647, v648, v649, v650, v651, v652, v654, r_wind_w;
     float v709, v710, v711, v902, v903, v951, v952, v1028;
     float v1098, v1168, v1239, v1284, v1285, v1286;
     float v1291, v1292, v1293, v1294, v1295, v1296, v1297, v1298, v1337, v1338, v1416, v1417, v1418, v1419;
     float v1420, v1421, v1422, v1423, v1424, v1425, v1426, v1427, v1428, v1429, v1647, v1648;
     float v1649, v1650, v1651, v1652, v1707, v1708, v1709, v1710;
-    float v2280, v2281, v2282, v2297, v2298, v2344, v2345, v2486, v2495;
+    float v2280, v2281, v2282, v2297, v2298, v2344, v2345, v2486, v2487, v2495, v2496;
     float v2561, v2579, v2583, v2588, v2590, v2596, v2598;
-    float v2741, v2742, v2743, v2808, v2809, v2810, v2888, v2889;
-    float v2890, v2891, v3036, v3098, v3160, v3223, v3268, v3269, v3270;
+    float v2741, v2742, v2743, v2770, v2771, v2772, v2808, v2809, v2810, v2888, v2889;
+    float v2890, v2891, v3036, v3098, v3160, v3223, v3234, v3235, v3236, v3268, v3269, v3270;
     float v3357, v3358, v3359, v3455, v3568, v3569, v3570, v3571, v3572, v3573, v3721, v3786;
     float v3787, v3788, v3789, v3790, v3791, r_wind_out;
     float v3796, v3798, v3799, v3800, v3801, v3802, v3803, v3804, v3805, v3806, v3807, v3808, v3809;
@@ -426,10 +426,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float v623 = v622 * v558.x;
         float v624 = v622 * v558.y;
         float v625 = v622 * v558.z;
-        // The shadow filter angle depends only on the ray and light directions.
-        float v1764 = mad(v476, -r_rs133_272.z, mad(v475, -r_rs133_272.x, v474 * -r_rs133_272.y));
-        float v1780 = cb128[178].y + -2.0f;
-        float v1782 = saturate(mad(-0.31830987f, mad(mad(v1764 * v1764, -0.698131f, -0.872664f), v1764, 1.5707964f), 1.0f));
         v627 = 0u;
         v629 = 0.0f;
         v630 = 0.0f;
@@ -446,9 +442,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         v644 = 1.0f;
         v645 = 1.0f;
         v646 = 1.0f;
-        // The next interval begins at this interval's end, even when no slice was written.
-        uint previous_slice = 0u;
+        v647 = 0.0f;
         v648 = 0.0f;
+        v649 = 0.0f;
         v650 = 1.0f;
         v651 = 1.0f;
         v652 = 1.0f;
@@ -470,9 +466,367 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float v1653 = v661 * v154;
             float v1654 = v661 * v155;
             float v1655 = v661 * v156;
-            // Finish PCF before loading the atmosphere volumes and evaluating cloud profiles.
+            float v662 = v1654 + v312;
+            float v663 = v1653 + v303;
+            float v664 = v1655 + v316;
+            float v665 = v662 - v290.w;
+            float v666 = v663 - v290.z;
+            float v667 = v308 + v664;
+            float v668 = 0.001f * v662;
+            float v669 = 0.001f * v663;
+            float v674 = mad(0.001f, v664, cb130[2].x);
+            float v675 = sqrt(mad(v667, v667, mad(v666, v666, v665 * v665)));
+            float v679 = sqrt(mad(v674, v674, mad(v669, v669, v668 * v668)));
+            float v682 = saturate(((v675 - v308) - cb128[62].x) * cb128[62].z);
+            if ((0.05f + cb130[2].x) >= v679)
+            {
+                float v686 = v679 - cb130[2].x;
+                float v687 = 1.0f / v679;
+                float v704 = cb130[2].x + max(min(v686, 0.05f), min(max(v686, 0.05f), cb130[5].x - cb130[2].x));
+                v709 = v704 * select(v674 == 0.0f, 0.0f, v674 * v687);
+                v710 = v704 * select(v669 == 0.0f, 0.0f, v669 * v687);
+                v711 = v704 * select(v668 == 0.0f, 0.0f, v668 * v687);
+            }
+            else
+            {
+                v709 = v674;
+                v710 = v669;
+                v711 = v668;
+            }
+            float v713 = sqrt(cb128[128].w * v661);
+            float4 v718 = t20.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v722 = t12.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float v726 = mad(cb128[73].z, v709, mad(cb128[73].x, v710, cb128[73].y * v711));
+            float4 v727 = t18.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v731 = t22.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float4 v735 = t19.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
+            float v739 = -v726;
+            float v740 = mad(v739, cb128[73].y, v711);
+            float v741 = mad(v739, cb128[73].x, v710);
+            float v742 = mad(v739, cb128[73].z, v709);
+            float v762 = max(select(0.0f < v726, 1.0f, 0.0f), saturate((1.0f - cb130[2].x) + sqrt(mad(v742, v742, mad(v741, v741, v740 * v740)))));
+            float v764 = saturate(cb130[14].x * v661);
+            float v766 = cb130[11].w * (cb130[11].z - v764);
+            float v772 = cb130[11].z * v764;
+            float v784 = select(cb130[11].z > v764, select(v772 == 0.0f, 0.0f, v772 * (1.0f / (v766 + v764))), mad((1.0f - cb130[11].z) * (-1.0f + v764), 1.0f / ((1.000001f - v764) - v766), 1.0f));
+            float v813 = (0.0001f * mad(cb130[11].y + -1.0f, saturate(v784), 1.0f)) * mad(cb130[12].y - cb130[12].x, saturate(mad(v675, cb130[14].y, cb130[14].z)), cb130[12].x);
+            float v814 = v813 * v727.x;
+            float v815 = v813 * v727.y;
+            float v816 = v813 * v727.z;
+            float v817 = v813 * v731.x;
+            float v818 = v813 * v731.y;
+            float v819 = v813 * v731.z;
+            float v820 = (cb128[162].z * mad(mad(v722.z, v620, v718.z * v563), v762, v735.z)) * v813;
+            float v822 = max(max(v814, v815), v816);
+            float v823 = (cb128[162].x * mad(mad(v722.x, v620, v718.x * v563), v762, v735.x)) * v813;
+            float v824 = (cb128[162].y * mad(mad(v722.y, v620, v718.y * v563), v762, v735.y)) * v813;
+            float v825 = cb128[72].x * v822;
+            float v859 = v661 * ray_len;
+            if (!((cb128[178].x > v682) && (0.0f < v682)))
+            {
+                v1284 = v818;
+                v1285 = v817;
+                v1286 = v819;
+                v1288_pos = false;
+                v1291 = 0.0f;
+                v1292 = 0.0f;
+                v1293 = 0.0f;
+                v1294 = v822;
+                v1295 = 0.0f;
+                v1296 = 0.0f;
+                v1297 = 0.0f;
+                v1298 = 0.0f;
+            }
+            else
+            {
+                float4 v835 = t2.SampleLevel(s2, float3(mad(cb128[63].x, v663, 0.5f), mad(cb128[63].x, v662, 0.5f), v682), 0.0f);
+                if (!((0.0f < v835.w) || ((0.0f < v835.z) || ((0.0f < v835.x) || (0.0f < v835.y)))))
+                {
+                    v1239 = 0.0f;
+                }
+                else
+                {
+                    float v861 = saturate(32.0f * v682);
+                    float v862 = v861 * v835.x;
+                    float v863 = v861 * v835.y;
+                    float v864 = v861 * v835.z;
+                    float v865 = v861 * v835.w;
+                    float v867 = saturate(mad(v859, cb128[164].x, cb128[164].y));
+                    bool v868 = 0.0f < v867;
+                    if (!v868)
+                    {
+                        v902 = 0.0f;
+                        v903 = 0.0f;
+                    }
+                    else
+                    {
+                        float4 v877 = t0.SampleLevel(s3, float3(mad(cb128[164].z, v663, cb128[126].x), mad(cb128[164].z, v662, cb128[126].y), mad(cb128[164].z, v664, cb128[126].z)), 0.0f);
+                        float v891 = mad(cb128[163].z, v864, mad(cb128[163].w, v865, mad(cb128[163].x, v862, cb128[163].y * v863)));
+                        float v895 = select(v891 == 0.0f, 0.0f, v891 * (1.0f / ((v862 + v863) + (v864 + v865)))) * v867;
+                        v902 = (-0.5f + v877.y) * v895;
+                        v903 = (-0.5f + v877.x) * v895;
+                    }
+                    float v905 = select(v868, v903, 0.0f);
+                    float v906 = v905 + v664;
+                    float v907 = select(v868, v902, 0.0f) + v662;
+                    float v908 = v905 + v663;
+                    float4 v929 = t0.SampleLevel(s4, float3(mad(cb128[150].y, v908, cb128[124].x), mad(cb128[150].y, v907, cb128[124].y), mad(cb128[150].y, v906, cb128[124].z)), 0.0f);
+                    float4 v932 = t0.SampleLevel(s4, float3(mad(cb128[150].x, v908, cb128[123].x), mad(cb128[150].x, v907, cb128[123].y), mad(cb128[150].x, v906, cb128[123].z)), 0.0f);
+                    if (!(v859 < abs(cb128[128].y)))
+                    {
+                        v951 = 0.5f;
+                        v952 = 0.5f;
+                    }
+                    else
+                    {
+                        float4 v946 = t0.SampleLevel(s4, float3(mad(cb128[150].z, v908, cb128[125].x), mad(cb128[150].z, v907, cb128[125].y), mad(cb128[150].z, v906, cb128[125].z)), 0.0f);
+                        v951 = v946.x;
+                        v952 = v946.y;
+                    }
+                    float v953 = mad(v932.x, 2.0f, -1.0f);
+                    float v954 = mad(v929.x, 2.0f, -1.0f);
+                    float v955 = mad(v951, 2.0f, -1.0f);
+                    float v956 = mad(v932.y, 2.0f, -1.0f);
+                    float v957 = mad(v929.y, 2.0f, -1.0f);
+                    float v958 = mad(v952, 2.0f, -1.0f);
+                    if (!(0.0f < v862))
+                    {
+                        v1028 = 0.0f;
+                    }
+                    else
+                    {
+                        float v995 = saturate(mad(v682, cb128[188].w, cb128[188].z));
+                        float v1010 = mad(mad(cb128[190].x, v956, cb128[189].x * v953), mad(cb128[187].x - cb128[186].x, v995, cb128[186].x), mad(cb128[190].y, v957, cb128[189].y * v954) * mad(cb128[187].y - cb128[186].y, v995, cb128[186].y));
+                        float v1016 = mad(cb128[190].w - cb128[189].w, v862, cb128[189].w) + mad(mad(cb128[190].z, v958, cb128[189].z * v955), mad(cb128[187].z - cb128[186].z, v995, cb128[186].z), v1010);
+                        float v1018 = max(0.0f, (mad(cb128[187].w - cb128[186].w, v995, cb128[186].w) * saturate(cb128[188].x * v862)) * v1016);
+                        v1028 = max(0.0f, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v862 - v1018), cb128[149].y, cb128[149].x)), cb128[149].z) * v1018);
+                    }
+                    if (!(0.0f < v863))
+                    {
+                        v1098 = v1028;
+                    }
+                    else
+                    {
+                        float v1065 = saturate(mad(v682, cb128[195].w, cb128[195].z));
+                        float v1080 = mad(mad(cb128[197].x, v956, cb128[196].x * v953), mad(cb128[194].x - cb128[193].x, v1065, cb128[193].x), mad(cb128[197].y, v957, cb128[196].y * v954) * mad(cb128[194].y - cb128[193].y, v1065, cb128[193].y));
+                        float v1086 = mad(cb128[197].w - cb128[196].w, v863, cb128[196].w) + mad(mad(cb128[197].z, v958, cb128[196].z * v955), mad(cb128[194].z - cb128[193].z, v1065, cb128[193].z), v1080);
+                        float v1088 = max(0.0f, (mad(cb128[194].w - cb128[193].w, v1065, cb128[193].w) * saturate(cb128[195].x * v863)) * v1086);
+                        v1098 = max(v1028, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v863 - v1088), cb128[149].y, cb128[149].x)), cb128[149].z) * v1088);
+                    }
+                    if (!(0.0f < v864))
+                    {
+                        v1168 = v1098;
+                    }
+                    else
+                    {
+                        float v1135 = saturate(mad(v682, cb128[202].w, cb128[202].z));
+                        float v1150 = mad(mad(cb128[204].x, v956, cb128[203].x * v953), mad(cb128[201].x - cb128[200].x, v1135, cb128[200].x), mad(cb128[204].y, v957, cb128[203].y * v954) * mad(cb128[201].y - cb128[200].y, v1135, cb128[200].y));
+                        float v1156 = mad(cb128[204].w - cb128[203].w, v864, cb128[203].w) + mad(mad(cb128[204].z, v958, cb128[203].z * v955), mad(cb128[201].z - cb128[200].z, v1135, cb128[200].z), v1150);
+                        float v1158 = max(0.0f, (mad(cb128[201].w - cb128[200].w, v1135, cb128[200].w) * saturate(cb128[202].x * v864)) * v1156);
+                        v1168 = max(v1098, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v864 - v1158), cb128[149].y, cb128[149].x)), cb128[149].z) * v1158);
+                    }
+                    if (!(0.0f < v865))
+                    {
+                        v1239 = v1168;
+                    }
+                    else
+                    {
+                        float v1205 = saturate(mad(v682, cb128[209].w, cb128[209].z));
+                        float v1221 = mad(mad(cb128[211].x, v956, cb128[210].x * v953), mad(cb128[208].x - cb128[207].x, v1205, cb128[207].x), mad(cb128[211].y, v957, cb128[210].y * v954) * mad(cb128[208].y - cb128[207].y, v1205, cb128[207].y));
+                        float v1226 = mad(cb128[211].w - cb128[210].w, v865, cb128[210].w) + mad(mad(cb128[211].z, v958, cb128[210].z * v955), mad(cb128[208].z - cb128[207].z, v1205, cb128[207].z), v1221);
+                        float v1228 = max(0.0f, (mad(cb128[208].w - cb128[207].w, v1205, cb128[207].w) * saturate(cb128[209].x * v865)) * v1226);
+                        v1239 = max(v1168, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v865 - v1228), cb128[149].y, cb128[149].x)), cb128[149].z) * v1228);
+                    }
+                }
+                float v1240 = saturate(v1239);
+                float v1257 = cb128[53].x * v1240;
+                float v1258 = cb128[53].y * v1240;
+                float v1259 = cb128[53].z * v1240;
+                float v1264 = max(max(v1257, v1258), v1259);
+                v1284 = mad(cb128[59].y, v1240, v818);
+                v1285 = mad(cb128[59].x, v1240, v817);
+                v1286 = mad(cb128[59].z, v1240, v819);
+                v1288_pos = (v1264 != 0.0f) && (dot(cb128[59].xyz, cb128[59].xyz) > 0.0f);
+                v1291 = v1259;
+                v1292 = v1258;
+                v1293 = v1257;
+                v1294 = v1264 + v822;
+                v1295 = cb128[41].z * v1264;
+                v1296 = cb128[41].x * v1264;
+                v1297 = cb128[41].y * v1264;
+                v1298 = v1240;
+            }
+            if (r_rs128_1756 > v664)
+            {
+                float v1314 = cb128[123].w * saturate(mad(v661, cb128[164].x, cb128[164].y));
+                if (0.0f < v1314)
+                {
+                    float4 v1329 = t0.SampleLevel(s3, float3(mad(cb128[165].z, v663, cb128[127].x), mad(cb128[165].z, v662, cb128[127].y), mad(cb128[165].z, v664, cb128[127].z)), 0.0f);
+                    v1337 = (-0.5f + v1329.x) * v1314;
+                    v1338 = (-0.5f + v1329.y) * v1314;
+                }
+                else
+                {
+                    v1337 = 0.0f;
+                    v1338 = 0.0f;
+                }
+                float v1341 = v1337 + v664;
+                float4 v1365 = t8.SampleLevel(s5, float2(mad(cb128[33].x, v1337 + v663, cb128[34].x), mad(v1338 + v662, -cb128[33].y, 1.0f - cb128[34].y)), 0.0f);
+                float v1372 = v1365.x - v1341;
+                float v1380 = select(v664 < (v1365.y - cb128[179].x), 0.0f, 1.0f);
+                float v1382 = saturate(select(v1372 == 0.0f, 0.0f, v1372 * r_inv_167w)) * v1365.z;
+                float v1383 = select(r_rs132_56 < v632, select((v1341 < v1365.y) && (0.0f < v1365.y), 1.0f, 0.0f), v649);
+                if (0.0f < v1382)
+                {
+                    float v1402 = cb128[51].x * v1382;
+                    float v1403 = cb128[51].y * v1382;
+                    float v1404 = cb128[51].z * v1382;
+                    float v1409 = max(max(v1402, v1403), v1404);
+                    v1416 = v1383;
+                    v1417 = mad(cb128[57].y, v1382, v1284);
+                    v1418 = mad(cb128[57].x, v1382, v1285);
+                    v1419 = mad(cb128[57].z, v1382, v1286);
+                    v1420 = v1404;
+                    v1421 = v1380;
+                    v1422 = v1403;
+                    v1423 = v1402;
+                    v1424 = cb128[45].y * v1409;
+                    v1425 = cb128[45].x * v1409;
+                    v1426 = v1409;
+                    v1427 = mad(cb128[39].z, v1409, v1295);
+                    v1428 = mad(cb128[39].x, v1409, v1296);
+                    v1429 = mad(cb128[39].y, v1409, v1297);
+                }
+                else
+                {
+                    v1416 = v1383;
+                    v1417 = v1284;
+                    v1418 = v1285;
+                    v1419 = v1286;
+                    v1420 = 0.0f;
+                    v1421 = v1380;
+                    v1422 = 0.0f;
+                    v1423 = 0.0f;
+                    v1424 = 0.0f;
+                    v1425 = 0.0f;
+                    v1426 = 0.0f;
+                    v1427 = v1295;
+                    v1428 = v1296;
+                    v1429 = v1297;
+                }
+            }
+            else
+            {
+                v1416 = v649;
+                v1417 = v1284;
+                v1418 = v1285;
+                v1419 = v1286;
+                v1420 = 0.0f;
+                v1421 = 1.0f;
+                v1422 = 0.0f;
+                v1423 = 0.0f;
+                v1424 = 0.0f;
+                v1425 = 0.0f;
+                v1426 = 0.0f;
+                v1427 = v1295;
+                v1428 = v1296;
+                v1429 = v1297;
+            }
+            float v1430 = v1426 + v1294;
+            float v1431 = mad(cb128[72].y, v1426, v825);
+            float v1437 = cb128[32].w * v1426;
+            float inv_ext = (0.0f < v1430) ? (1.0f / v1430) : 1.0f;
+            float v1443 = select(v1431 == 0.0f, 0.0f, inv_ext * v1431);
+            float v1452 = select(v1437 == 0.0f, 0.0f, inv_ext * v1437);
+            float v1456 = select(v1425 == 0.0f, 0.0f, inv_ext * v1425);
+            float v1460 = select(v1424 == 0.0f, 0.0f, inv_ext * v1424);
+            float v1464 = select(v1428 == 0.0f, 0.0f, inv_ext * v1428);
+            float v1468 = select(v1429 == 0.0f, 0.0f, inv_ext * v1429);
+            float v1472 = select(v1427 == 0.0f, 0.0f, inv_ext * v1427);
+            float v1474 = saturate(mad(cb128[31].x, v632, cb128[31].y));
+            if (1.0f > v1474)
+            {
+                if (!(((0.0f < v1460) || (0.0f > v1460)) && ((0.0f < v1456) || (0.0f > v1456))))
+                {
+                    v1647 = v1417;
+                    v1648 = v1418;
+                    v1649 = v1419;
+                    v1650 = v1420;
+                    v1651 = v1422;
+                    v1652 = v1423;
+                }
+                else
+                {
+                    float v1498 = cb128[30].z * v663;
+                    uint v1499 = asuint(cb128[31].z) * 3u;
+                    float v1500 = cb128[30].z * v662;
+                    float v1502 = cb128[30].w * v664;
+                    float v1509 = cb128[32].x * v1452;
+                    uint v1511 = ((v1499 << 2u) + 16u) >> 2u;
+                    uint v1516 = v1499 + 1u;
+                    float v1517 = cb128[31].w;
+                    float v1518 = v1517 + -1.0f;
+                    float v1520 = cb128[32].y * v1452;
+                    float v1527 = cb128[32].z * v1452;
+                    uint v1530 = ((v1516 << 2u) + 16u) >> 2u;
+                    uint v1535 = v1499 + 2u;
+                    uint v1549 = ((v1535 << 2u) + 16u) >> 2u;
+                    uint v1554 = v1499 + 3u;
+                    uint v1569 = ((v1554 << 2u) + 16u) >> 2u;
+                    uint v1574 = v1499 + 4u;
+                    uint v1588 = v1499 + 5u;
+                    uint v1590 = ((v1574 << 2u) + 16u) >> 2u;
+                    uint v1609 = ((v1588 << 2u) + 16u) >> 2u;
+                    float4 v1622 = t4.SampleLevel(s4, float3(mad(asfloat(g_code[min(v1511, 69u)]), v1452, mad(v1498, 4.0f, -(v1517 * v1509))), mad(asfloat(g_code[min(v1530, 69u)]), v1452, mad(v1500, 4.0f, -(v1517 * v1520))), mad(asfloat(g_code[min(v1549, 69u)]), v1452, mad(v1502, 4.0f, -(v1517 * v1527)))), 0.0f);
+                    float4 v1624 = t4.SampleLevel(s4, float3(mad(asfloat(g_code[min(v1569, 69u)]), v1452, mad(v1498, 4.0f, -(v1518 * v1509))), mad(asfloat(g_code[min(v1590, 69u)]), v1452, mad(v1500, 4.0f, -(v1518 * v1520))), mad(asfloat(g_code[min(v1609, 69u)]), v1452, mad(v1502, 4.0f, -(v1518 * v1527)))), 0.0f);
+                    float v1628 = mad(v1517, v1624.x - v1622.x, v1622.x - v1456);
+                    float v1632 = saturate(select(v1628 == 0.0f, 0.0f, v1628 * (1.0f / v1460)));
+                    float v1633 = v1632 * v1632;
+                    float v1634 = mad(-2.0f, v1632, 3.0f);
+                    float v1638 = mad(mad(-v1633, v1634, 1.0f), v1474, v1633 * v1634);
+                    v1647 = v1638 * v1417;
+                    v1648 = v1638 * v1418;
+                    v1649 = v1638 * v1419;
+                    v1650 = v1638 * v1420;
+                    v1651 = v1638 * v1422;
+                    v1652 = v1638 * v1423;
+                }
+            }
+            else
+            {
+                v1647 = v1417;
+                v1648 = v1418;
+                v1649 = v1419;
+                v1650 = v1420;
+                v1651 = v1422;
+                v1652 = v1423;
+            }
+            float v1680 = cb129[33].w + mad(cb129[33].z, v1655, mad(cb129[33].y, v1654, cb129[33].x * v1653));
+            float v1681 = cb129[34].w + mad(cb129[34].z, v1655, mad(cb129[34].y, v1654, cb129[34].x * v1653));
+            float v1682 = cb129[35].w + mad(cb129[35].z, v1655, mad(cb129[35].y, v1654, cb129[35].x * v1653));
+            float v1683 = mad(v1680, 2.0f, -1.0f);
+            float v1685 = mad(v1681, 2.0f, -1.0f);
+            if ((abs(v1685) > 1.0f) || (abs(v1683) > 1.0f))
+            {
+                v1707 = 1.0f;
+                v1708 = 0.0f;
+                v1709 = 0.0f;
+                v1710 = 0.0f;
+            }
+            else
+            {
+                float4 v1695 = t14.SampleLevel(s0, float2(v1680, v1681), 1.0f);
+                v1707 = saturate(10.0f * (-0.9f + max(abs(v1683), abs(v1685))));
+                v1708 = v1695.x;
+                v1709 = v1695.y;
+                v1710 = v1695.z;
+            }
+            float v1725 = cb128[68].y + exp2(-1.442695f * min(v1710, max(0.0f, mad(v1709, v1682, -v1708))));
+            float v1729 = saturate(v1725);
             float v1732 = saturate(mad(v632, cb128[185].z, cb128[185].w));
             uint v1733 = asuint(v1732);
+            float v1735 = saturate(1.0f - v1725) * v1707;
+            float v1736 = mad(cb128[68].z - v1729, v1707, v1729);
             if (asuint(cb129[3].w) == 0u)
             {
                 v2595 = 0x3f800000u;
@@ -490,6 +844,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     // on t1 (comparison sampler s7), blending two cascades; the two inner loops walk the filter's taps.
                     bool r_check_cascade_z = asuint(cb129[28].y) != 0u;
                     float v1762 = 0.5f - (cb129[23].z + cb129[23].z);
+                    float v1764 = mad(v476, -r_rs133_272.z, mad(v475, -r_rs133_272.x, v474 * -r_rs133_272.y));
+                    float v1780 = cb128[178].y + -2.0f;
+                    float v1782 = saturate(mad(-0.31830987f, mad(mad(v1764 * v1764, -0.698131f, -0.872664f), v1764, 1.5707964f), 1.0f));
                     float v1800 = mad(cb129[2].x, v1655, mad(cb129[1].x, v1654, cb129[0].x * v1653));
                     float v1801 = mad(cb129[2].y, v1655, mad(cb129[1].y, v1654, cb129[0].y * v1653));
                     float v1802 = mad(cb129[2].z, v1655, mad(cb129[1].z, v1654, cb129[0].z * v1653));
@@ -598,7 +955,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                         float v2255 = 0.5f + v2252;
                         float v2256 = 0.25f * v2253;
                         bool v2257 = (0.0f > v2143) || (1.0f < v2143);
-                        if ((abs(select(v2129, v2121, select(v2128, v2094, select(v2127, v2067, v2031)))) <= 0.5f) && !v2257)
+                        if ((abs(select(v2257, v2252, select(v2129, v2121, select(v2128, v2094, select(v2127, v2067, v2031))))) <= 0.5f) && !v2257)
                         {
                             float4 v2270 = t5.SampleLevel(s6, float2(v1948, v1949), 0.0f);
                             if (v2270.x < v1945)
@@ -662,6 +1019,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                 }
                                 float v2327 = t1.SampleCmpLevelZero(s7, float2(v2255, v2256), v2254);
                                 v2494 = asuint(v2327 + v2495);
+                                v2496 = v1945;
                             }
                             else
                             {
@@ -722,13 +1080,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                                         }
                                     }
                                     v2486 = v2479;
+                                    v2487 = v2477;
                                 }
                                 else
                                 {
                                     v2486 = v2287;
+                                    v2487 = v1945;
                                 }
                                 float v2488 = t1.SampleCmpLevelZero(s7, float2(v2255, v2256), v2254);
                                 v2494 = asuint(v2488 + v2486);
+                                v2495 = v2486;
+                                v2496 = v2487;
                             }
                             float v2498 = asfloat(v2494) * v1965;
                             v2587 = asuint(v2498 * v2280);
@@ -751,7 +1113,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     else
                     {
                         bool v2528 = (1.0f < v1945) || (0.0f > v1945);
-                        if ((abs(select(v1934, v1930f, select(v1933, v1899f, select(v1932, v1868f, v1824f)))) <= 0.5f) && !v2528)
+                        if ((abs(select(v2528, v1824f, select(v1934, v1930f, select(v1933, v1899f, select(v1932, v1868f, v1824f))))) <= 0.5f) && !v2528)
                         {
                             float4 v2542 = t16.SampleLevel(s6, float2(v1948, v1949), 0.0f);
                             if (v1945 <= v2542.y)
@@ -827,198 +1189,105 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 v2599 = v2591;
                 v2600 = v2592;
             }
-            float v662 = v1654 + v312;
-            float v663 = v1653 + v303;
-            float v664 = v1655 + v316;
-            float v665 = v662 - v290.w;
-            float v666 = v663 - v290.z;
-            float v667 = v308 + v664;
-            float v668 = 0.001f * v662;
-            float v669 = 0.001f * v663;
-            float v674 = mad(0.001f, v664, cb130[2].x);
-            float v675 = sqrt(mad(v667, v667, mad(v666, v666, v665 * v665)));
-            float v679 = sqrt(mad(v674, v674, mad(v669, v669, v668 * v668)));
-            float v682 = saturate(((v675 - v308) - cb128[62].x) * cb128[62].z);
-            if ((0.05f + cb130[2].x) >= v679)
+            bool v2602 = v664 == 0.0f;
+            float v2612 = r_rs130.z;
+            float v2621 = mad(r_rs129_1996.z, v1653, r_rs129_1996.x);
+            float v2622 = mad(r_rs129_1996.z, v1654, r_rs129_1996.y);
+            float4 v2623 = t9.SampleLevel(s0, float3(v2621, v2622, 0.0f), 0.0f);
+            float4 v2627 = t11.SampleLevel(s0, float3(v2621, v2622, 0.0f), 0.0f);
+            // Avoid sqrt(negative) -> NaN UV when the march sample lies below world Z = 0.
+            float4 v2639 = t21.SampleLevel(s0, sqrt(sqrt(max(0.0f, 0.000125f * v664))), 0.0f);
+            float v2655 = saturate(cb128[134].w * v664);
+            float v2666 = mad(v2612 * (0.88622755f * (v2623.y - v2627.y)), v2655, v2612 * (0.88622755f * v2627.y));
+            float v2671 = mad(v2612 * (0.88622755f * (v2623.x - v2627.x)), v2655, v2612 * (0.88622755f * v2627.x));
+            float v2676 = mad(v2612 * (0.88622755f * (v2623.z - v2627.z)), v2655, v2612 * (0.88622755f * v2627.z));
+            float v2683 = cb128[69].x * v2639.x;
+            float v2686 = cb128[69].y * v2639.y;
+            float v2687 = cb128[69].z * v2639.z;
+            float v2688 = mad(cb128[160].w, asfloat(v2600) - v1732, v1732);
+            float v2689 = mad(cb128[160].w, v2598 - v1732, v1732);
+            float v2691 = mad(cb128[160].w, asfloat(v2599) - v1732, v1732);
+            float v2692 = r_rs131_144.w * v2686;
+            float v2693 = r_rs131_144.w * v2683;
+            float v2696 = select(r_rs129_1024.x == 0.0f, 0.0f, r_rs129_1024.x * log2(mad(r_rs129_1024.y, v660, 1.0f)));
+            float v2697 = sqrt(mad(v2676, v2676, mad(v2671, v2671, v2666 * v2666)));
+            float v2698 = r_rs131_144.w * v2687;
+            if (1.0f > v2696)
             {
-                float v686 = v679 - cb130[2].x;
-                float v687 = 1.0f / v679;
-                float v704 = cb130[2].x + max(min(v686, 0.05f), min(max(v686, 0.05f), cb130[5].x - cb130[2].x));
-                v709 = v704 * select(v674 == 0.0f, 0.0f, v674 * v687);
-                v710 = v704 * select(v669 == 0.0f, 0.0f, v669 * v687);
-                v711 = v704 * select(v668 == 0.0f, 0.0f, v668 * v687);
+                float v2704 = r_rs130.x;
+                float v2716 = saturate(19.999996f * (-0.95f + v2696));
+                float4 v2717 = t17.SampleLevel(s0, float3(v130, v127, max(0.0f, v2696 - r_inv_rs129_1012)), 0.0f);
+                float v2724 = max(0.0f, 0.88622755f * v2717.z);
+                float v2725 = max(0.0f, 0.88622755f * v2717.y);
+                float v2726 = max(0.0f, 0.88622755f * v2717.x);
+                float v2727 = -v2704;
+                v2741 = mad(mad(v2727, v2725, v2666), v2716, v2704 * v2725);
+                v2742 = mad(mad(v2727, v2724, v2676), v2716, v2704 * v2724);
+                v2743 = mad(mad(v2727, v2726, v2671), v2716, v2704 * v2726);
             }
             else
             {
-                v709 = v674;
-                v710 = v669;
-                v711 = v668;
+                v2741 = v2666;
+                v2742 = v2676;
+                v2743 = v2671;
             }
-            float v713 = sqrt(cb128[128].w * v661);
-            float4 v718 = t20.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float4 v722 = t12.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float v726 = mad(cb128[73].z, v709, mad(cb128[73].x, v710, cb128[73].y * v711));
-            float4 v727 = t18.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float4 v731 = t22.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float4 v735 = t19.SampleLevel(s1, float3(v130, v127, v713), 0.0f);
-            float v739 = -v726;
-            float v740 = mad(v739, cb128[73].y, v711);
-            float v741 = mad(v739, cb128[73].x, v710);
-            float v742 = mad(v739, cb128[73].z, v709);
-            float v762 = max(select(0.0f < v726, 1.0f, 0.0f), saturate((1.0f - cb130[2].x) + sqrt(mad(v742, v742, mad(v741, v741, v740 * v740)))));
-            float v764 = saturate(cb130[14].x * v661);
-            float v766 = cb130[11].w * (cb130[11].z - v764);
-            float v772 = cb130[11].z * v764;
-            float v784 = select(cb130[11].z > v764, select(v772 == 0.0f, 0.0f, v772 * (1.0f / (v766 + v764))), mad((1.0f - cb130[11].z) * (-1.0f + v764), 1.0f / ((1.000001f - v764) - v766), 1.0f));
-            float v813 = (0.0001f * mad(cb130[11].y + -1.0f, saturate(v784), 1.0f)) * mad(cb130[12].y - cb130[12].x, saturate(mad(v675, cb130[14].y, cb130[14].z)), cb130[12].x);
-            float v814 = v813 * v727.x;
-            float v815 = v813 * v727.y;
-            float v816 = v813 * v727.z;
-            float v817 = v813 * v731.x;
-            float v818 = v813 * v731.y;
-            float v819 = v813 * v731.z;
-            float v820 = (cb128[162].z * mad(mad(v722.z, v620, v718.z * v563), v762, v735.z)) * v813;
-            float v822 = max(max(v814, v815), v816);
-            float v823 = (cb128[162].x * mad(mad(v722.x, v620, v718.x * v563), v762, v735.x)) * v813;
-            float v824 = (cb128[162].y * mad(mad(v722.y, v620, v718.y * v563), v762, v735.y)) * v813;
-            float v825 = cb128[72].x * v822;
-            float v859 = v661 * ray_len;
-            if (!((cb128[178].x > v682) && (0.0f < v682)))
-            {
-                v1284 = v818;
-                v1285 = v817;
-                v1286 = v819;
-                v1288_pos = false;
-                v1291 = 0.0f;
-                v1292 = 0.0f;
-                v1293 = 0.0f;
-                v1294 = v822;
-                v1295 = 0.0f;
-                v1296 = 0.0f;
-                v1297 = 0.0f;
-                v1298 = 0.0f;
-            }
-            else
-            {
-                float4 v835 = t2.SampleLevel(s2, float3(mad(cb128[63].x, v663, 0.5f), mad(cb128[63].x, v662, 0.5f), v682), 0.0f);
-                if (!((0.0f < v835.w) || ((0.0f < v835.z) || ((0.0f < v835.x) || (0.0f < v835.y)))))
-                {
-                    v1239 = 0.0f;
-                }
-                else
-                {
-                    float v861 = saturate(32.0f * v682);
-                    float v862 = v861 * v835.x;
-                    float v863 = v861 * v835.y;
-                    float v864 = v861 * v835.z;
-                    float v865 = v861 * v835.w;
-                    float v867 = saturate(mad(v859, cb128[164].x, cb128[164].y));
-                    bool v868 = 0.0f < v867;
-                    if (!v868)
-                    {
-                        v902 = 0.0f;
-                        v903 = 0.0f;
-                    }
-                    else
-                    {
-                        float4 v877 = t0.SampleLevel(s3, float3(mad(cb128[164].z, v663, cb128[126].x), mad(cb128[164].z, v662, cb128[126].y), mad(cb128[164].z, v664, cb128[126].z)), 0.0f);
-                        float v891 = mad(cb128[163].z, v864, mad(cb128[163].w, v865, mad(cb128[163].x, v862, cb128[163].y * v863)));
-                        float v895 = select(v891 == 0.0f, 0.0f, v891 * (1.0f / ((v862 + v863) + (v864 + v865)))) * v867;
-                        v902 = (-0.5f + v877.y) * v895;
-                        v903 = (-0.5f + v877.x) * v895;
-                    }
-                    float v905 = v903;
-                    float v906 = v905 + v664;
-                    float v907 = v902 + v662;
-                    float v908 = v905 + v663;
-                    float4 v929 = t0.SampleLevel(s4, float3(mad(cb128[150].y, v908, cb128[124].x), mad(cb128[150].y, v907, cb128[124].y), mad(cb128[150].y, v906, cb128[124].z)), 0.0f);
-                    float4 v932 = t0.SampleLevel(s4, float3(mad(cb128[150].x, v908, cb128[123].x), mad(cb128[150].x, v907, cb128[123].y), mad(cb128[150].x, v906, cb128[123].z)), 0.0f);
-                    if (!(v859 < abs(cb128[128].y)))
-                    {
-                        v951 = 0.5f;
-                        v952 = 0.5f;
-                    }
-                    else
-                    {
-                        float4 v946 = t0.SampleLevel(s4, float3(mad(cb128[150].z, v908, cb128[125].x), mad(cb128[150].z, v907, cb128[125].y), mad(cb128[150].z, v906, cb128[125].z)), 0.0f);
-                        v951 = v946.x;
-                        v952 = v946.y;
-                    }
-                    float v953 = mad(v932.x, 2.0f, -1.0f);
-                    float v954 = mad(v929.x, 2.0f, -1.0f);
-                    float v955 = mad(v951, 2.0f, -1.0f);
-                    float v956 = mad(v932.y, 2.0f, -1.0f);
-                    float v957 = mad(v929.y, 2.0f, -1.0f);
-                    float v958 = mad(v952, 2.0f, -1.0f);
-                    if (!(0.0f < v862))
-                    {
-                        v1028 = 0.0f;
-                    }
-                    else
-                    {
-                        float v995 = saturate(mad(v682, cb128[188].w, cb128[188].z));
-                        float v1010 = mad(mad(cb128[190].x, v956, cb128[189].x * v953), mad(cb128[187].x - cb128[186].x, v995, cb128[186].x), mad(cb128[190].y, v957, cb128[189].y * v954) * mad(cb128[187].y - cb128[186].y, v995, cb128[186].y));
-                        float v1016 = mad(cb128[190].w - cb128[189].w, v862, cb128[189].w) + mad(mad(cb128[190].z, v958, cb128[189].z * v955), mad(cb128[187].z - cb128[186].z, v995, cb128[186].z), v1010);
-                        float v1018 = max(0.0f, (mad(cb128[187].w - cb128[186].w, v995, cb128[186].w) * saturate(cb128[188].x * v862)) * v1016);
-                        v1028 = max(0.0f, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v862 - v1018), cb128[149].y, cb128[149].x)), cb128[149].z) * v1018);
-                    }
-                    if (!(0.0f < v863))
-                    {
-                        v1098 = v1028;
-                    }
-                    else
-                    {
-                        float v1065 = saturate(mad(v682, cb128[195].w, cb128[195].z));
-                        float v1080 = mad(mad(cb128[197].x, v956, cb128[196].x * v953), mad(cb128[194].x - cb128[193].x, v1065, cb128[193].x), mad(cb128[197].y, v957, cb128[196].y * v954) * mad(cb128[194].y - cb128[193].y, v1065, cb128[193].y));
-                        float v1086 = mad(cb128[197].w - cb128[196].w, v863, cb128[196].w) + mad(mad(cb128[197].z, v958, cb128[196].z * v955), mad(cb128[194].z - cb128[193].z, v1065, cb128[193].z), v1080);
-                        float v1088 = max(0.0f, (mad(cb128[194].w - cb128[193].w, v1065, cb128[193].w) * saturate(cb128[195].x * v863)) * v1086);
-                        v1098 = max(v1028, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v863 - v1088), cb128[149].y, cb128[149].x)), cb128[149].z) * v1088);
-                    }
-                    if (!(0.0f < v864))
-                    {
-                        v1168 = v1098;
-                    }
-                    else
-                    {
-                        float v1135 = saturate(mad(v682, cb128[202].w, cb128[202].z));
-                        float v1150 = mad(mad(cb128[204].x, v956, cb128[203].x * v953), mad(cb128[201].x - cb128[200].x, v1135, cb128[200].x), mad(cb128[204].y, v957, cb128[203].y * v954) * mad(cb128[201].y - cb128[200].y, v1135, cb128[200].y));
-                        float v1156 = mad(cb128[204].w - cb128[203].w, v864, cb128[203].w) + mad(mad(cb128[204].z, v958, cb128[203].z * v955), mad(cb128[201].z - cb128[200].z, v1135, cb128[200].z), v1150);
-                        float v1158 = max(0.0f, (mad(cb128[201].w - cb128[200].w, v1135, cb128[200].w) * saturate(cb128[202].x * v864)) * v1156);
-                        v1168 = max(v1098, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v864 - v1158), cb128[149].y, cb128[149].x)), cb128[149].z) * v1158);
-                    }
-                    if (!(0.0f < v865))
-                    {
-                        v1239 = v1168;
-                    }
-                    else
-                    {
-                        float v1205 = saturate(mad(v682, cb128[209].w, cb128[209].z));
-                        float v1221 = mad(mad(cb128[211].x, v956, cb128[210].x * v953), mad(cb128[208].x - cb128[207].x, v1205, cb128[207].x), mad(cb128[211].y, v957, cb128[210].y * v954) * mad(cb128[208].y - cb128[207].y, v1205, cb128[207].y));
-                        float v1226 = mad(cb128[211].w - cb128[210].w, v865, cb128[210].w) + mad(mad(cb128[211].z, v958, cb128[210].z * v955), mad(cb128[208].z - cb128[207].z, v1205, cb128[207].z), v1221);
-                        float v1228 = max(0.0f, (mad(cb128[208].w - cb128[207].w, v1205, cb128[207].w) * saturate(cb128[209].x * v865)) * v1226);
-                        v1239 = max(v1168, mad(cb128[149].w - cb128[149].z, saturate(mad(abs(v865 - v1228), cb128[149].y, cb128[149].x)), cb128[149].z) * v1228);
-                    }
-                }
-                float v1240 = saturate(v1239);
-                float v1257 = cb128[53].x * v1240;
-                float v1258 = cb128[53].y * v1240;
-                float v1259 = cb128[53].z * v1240;
-                float v1264 = max(max(v1257, v1258), v1259);
-                v1284 = mad(cb128[59].y, v1240, v818);
-                v1285 = mad(cb128[59].x, v1240, v817);
-                v1286 = mad(cb128[59].z, v1240, v819);
-                v1288_pos = (v1264 != 0.0f) && (dot(cb128[59].xyz, cb128[59].xyz) > 0.0f);
-                v1291 = v1259;
-                v1292 = v1258;
-                v1293 = v1257;
-                v1294 = v1264 + v822;
-                v1295 = cb128[41].z * v1264;
-                v1296 = cb128[41].x * v1264;
-                v1297 = cb128[41].y * v1264;
-                v1298 = v1240;
-            }
-            // March only positive density, before material and ambient lighting add live RGB values.
             bool v2744 = 0.0f < v1298;
+            float v2747 = cb128[161].z * v1421;
+            float v2748 = v2747 * v2743;
+            float v2749 = v2747 * v2741;
+            float v2750 = v2747 * v2742;
+            if (v2744)
+            {
+                float4 v2762 = t23.SampleLevel(s2, float3(mad(cb128[63].x, v663, 0.5f), mad(cb128[63].x, v662, 0.5f), v682), 0.0f);
+                v2770 = v2612 * v2762.z;
+                v2771 = v2612 * v2762.y;
+                v2772 = v2612 * v2762.x;
+            }
+            else
+            {
+                v2770 = 0.0f;
+                v2771 = 0.0f;
+                v2772 = 0.0f;
+            }
+            float v2783 = saturate(mad(cb128[148].z, max(max(v1652, v1651), v1650), -1.0f) * -2.0f) * v1443;
+            float v2787 = mad(-v2783, v2783, 1.0f);
+            float v2795 = 0.07957747f * select(v2787 == 0.0f, 0.0f, v2787 * hg_inv_pow15(mad(v567, v2783, mad(v2783, v2783, 1.0f))));
+            if (0.0f < v1464)
+            {
+                float4 v2800 = t7.SampleLevel(s0, float2(0.3125f * v1468, v613), 0.0f);
+                v2808 = v2800.z * v1464;
+                v2809 = v2800.y * v1464;
+                v2810 = v2800.x * v1464;
+            }
+            else
+            {
+                v2808 = 0.0f;
+                v2809 = 0.0f;
+                v2810 = 0.0f;
+            }
+            bool v2811 = 0.0f < v1472;
+            float v2813 = saturate(1.25f * v682);
+            float v2818 = select(v2811, mad(v623 * v1472, v2813, v2810), v2810);
+            float v2820 = select(v2811, mad(v624 * v1472, v2813, v2809), v2809);
+            float v2822 = select(v2811, mad(v625 * v1472, v2813, v2808), v2808);
+            float v2827 = saturate((v1736 + -0.5f) * 2.0f);
+            float v2828 = v1421 * v617;
+            float v2832 = v2827 * v2818;
+            float v2837 = v2827 * v2820;
+            float v2838 = v2827 * v2822;
+            float v2841 = (r_rs131_240 * ((v2691 * v1736) * v2683)) * (v2832 + v2795);
+            float v2842 = (r_rs131_240 * ((v2689 * v1736) * v2686)) * (v2837 + v2795);
+            float v2851 = r_rs131_144.x * ((v2828 * v2691) * v2697);
+            float v2852 = mad(0.5f, 1.0f - v1736, v1736);
+            float v2853 = r_rs131_144.y * ((v2828 * v2689) * v2697);
+            float v2854 = r_rs131_144.z * ((v2828 * v2688) * v2697);
+            float v2855 = (r_rs131_240 * ((v2688 * v1736) * v2687)) * (v2838 + v2795);
+            // Collapse v1729/v1735/v1736/v2688..2691/v820/823/824 before the light march to cut live VGPRs.
+            float v3289 = saturate(1.1111112f * ((-0.1f + v1729) + v1735));
+            float v3462 = saturate(1.3333334f * (-0.25f + v1736));
+            float v3473 = (v824 * v2689) * v3462;
+            float v3485 = (v823 * v2691) * v3462;
+            float v3488 = (v820 * v2688) * v3462;
             if (v2744)
             {
                 // Light march toward the light: max(4, 8 * saturate(1 - 0.0002 t) * sqrt(max transmittance)) steps
@@ -1041,9 +1310,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     float v2906 = mad(cb128[74].z, v2900, v664);
                     float v2908 = v308 + v2906;
                     float v2914 = saturate(((sqrt(mad(v2908, v2908, mad(v2904, v2904, v2903 * v2903))) - v308) - cb128[62].x) * cb128[62].z);
-                    float v3254 = v2888;
-                    float v3250 = v2889;
-                    float v3247 = v2890;
+                    bool lm_active = false;
                     if ((1.0f > v2914) && (0.0f < v2914))
                     {
                         float4 v2926 = t2.SampleLevel(s2, float3(mad(cb128[63].x, v2902, 0.5f), mad(cb128[63].x, v2901, 0.5f), v2914), 0.0f);
@@ -1111,279 +1378,58 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                             float v3224 = saturate(v3223);
                             if (0.0f < v3224)
                             {
-                                float v3234 = cb128[59].z * v3224;
-                                float v3235 = cb128[59].y * v3224;
-                                float v3236 = cb128[59].x * v3224;
-                                float v3238 = -1.442695f * (v2900 - v2891);
-                                v3247 = select(v2890 == 0.0f, 0.0f, exp2(v3238 * v3236) * v2890);
-                                v3250 = select(v2889 == 0.0f, 0.0f, exp2(v3238 * v3235) * v2889);
-                                v3254 = select(v2888 == 0.0f, 0.0f, exp2(v3238 * v3234) * v2888);
+                                v3234 = cb128[59].z * v3224;
+                                v3235 = cb128[59].y * v3224;
+                                v3236 = cb128[59].x * v3224;
+                                lm_active = true;
                             }
                         }
                     }
-                    uint v3260 = v2887 + 1u;
-                    if ((asint(v3260) >= asint(v2869)) || (0.0f == v3254) || (0.0f == v3250) || (0.0f == v3247))
+                    float v3254 = v2888;
+                    float v3250 = v2889;
+                    float v3247 = v2890;
+                    if (lm_active)
+                    {
+                        float v3238 = -1.442695f * (v2900 - v2891);
+                        v3247 = select(v2890 == 0.0f, 0.0f, exp2(v3238 * v3236) * v2890);
+                        v3250 = select(v2889 == 0.0f, 0.0f, exp2(v3238 * v3235) * v2889);
+                        v3254 = select(v2888 == 0.0f, 0.0f, exp2(v3238 * v3234) * v2888);
+                    }
+                    if ((0.0f == v3254) || ((0.0f == v3250) || (0.0f == v3247)))
                     {
                         v3268 = v3254;
                         v3269 = v3250;
                         v3270 = v3247;
                         break;
                     }
-                    if (v3260 >= 4096u)
+                    else
                     {
-                        return;
+                        uint v3260 = v2887 + 1u;
+                        if (asint(v3260) >= asint(v2869))
+                        {
+                            v3268 = v3254;
+                            v3269 = v3250;
+                            v3270 = v3247;
+                            break;
+                        }
+                        else
+                        {
+                            if (v3260 < 4096u)
+                            {
+                                v2887 = v3260;
+                                v2888 = v3254;
+                                v2889 = v3250;
+                                v2890 = v3247;
+                                v2891 = v2900;
+                                continue;
+                            }
+                            else
+                            {
+                                return;
+                            }
+                        }
                     }
-                    v2887 = v3260;
-                    v2888 = v3254;
-                    v2889 = v3250;
-                    v2890 = v3247;
-                    v2891 = v2900;
                 }
-            }
-            // A hit always ends the march, so every continuing step starts with no hit.
-            if (r_rs128_1756 > v664)
-            {
-                float v1314 = cb128[123].w * saturate(mad(v661, cb128[164].x, cb128[164].y));
-                if (0.0f < v1314)
-                {
-                    float4 v1329 = t0.SampleLevel(s3, float3(mad(cb128[165].z, v663, cb128[127].x), mad(cb128[165].z, v662, cb128[127].y), mad(cb128[165].z, v664, cb128[127].z)), 0.0f);
-                    v1337 = (-0.5f + v1329.x) * v1314;
-                    v1338 = (-0.5f + v1329.y) * v1314;
-                }
-                else
-                {
-                    v1337 = 0.0f;
-                    v1338 = 0.0f;
-                }
-                float v1341 = v1337 + v664;
-                float4 v1365 = t8.SampleLevel(s5, float2(mad(cb128[33].x, v1337 + v663, cb128[34].x), mad(v1338 + v662, -cb128[33].y, 1.0f - cb128[34].y)), 0.0f);
-                float v1372 = v1365.x - v1341;
-                float v1380 = select(v664 < (v1365.y - cb128[179].x), 0.0f, 1.0f);
-                float v1382 = saturate(select(v1372 == 0.0f, 0.0f, v1372 * r_inv_167w)) * v1365.z;
-                float v1383 = select(r_rs132_56 < v632, select((v1341 < v1365.y) && (0.0f < v1365.y), 1.0f, 0.0f), 0.0f);
-                if (0.0f < v1382)
-                {
-                    float v1402 = cb128[51].x * v1382;
-                    float v1403 = cb128[51].y * v1382;
-                    float v1404 = cb128[51].z * v1382;
-                    float v1409 = max(max(v1402, v1403), v1404);
-                    v1416 = v1383;
-                    v1417 = mad(cb128[57].y, v1382, v1284);
-                    v1418 = mad(cb128[57].x, v1382, v1285);
-                    v1419 = mad(cb128[57].z, v1382, v1286);
-                    v1420 = v1404;
-                    v1421 = v1380;
-                    v1422 = v1403;
-                    v1423 = v1402;
-                    v1424 = cb128[45].y * v1409;
-                    v1425 = cb128[45].x * v1409;
-                    v1426 = v1409;
-                    v1427 = mad(cb128[39].z, v1409, v1295);
-                    v1428 = mad(cb128[39].x, v1409, v1296);
-                    v1429 = mad(cb128[39].y, v1409, v1297);
-                }
-                else
-                {
-                    v1416 = v1383;
-                    v1417 = v1284;
-                    v1418 = v1285;
-                    v1419 = v1286;
-                    v1420 = 0.0f;
-                    v1421 = v1380;
-                    v1422 = 0.0f;
-                    v1423 = 0.0f;
-                    v1424 = 0.0f;
-                    v1425 = 0.0f;
-                    v1426 = 0.0f;
-                    v1427 = v1295;
-                    v1428 = v1296;
-                    v1429 = v1297;
-                }
-            }
-            else
-            {
-                v1416 = 0.0f;
-                v1417 = v1284;
-                v1418 = v1285;
-                v1419 = v1286;
-                v1420 = 0.0f;
-                v1421 = 1.0f;
-                v1422 = 0.0f;
-                v1423 = 0.0f;
-                v1424 = 0.0f;
-                v1425 = 0.0f;
-                v1426 = 0.0f;
-                v1427 = v1295;
-                v1428 = v1296;
-                v1429 = v1297;
-            }
-            float v1430 = v1426 + v1294;
-            float v1431 = mad(cb128[72].y, v1426, v825);
-            float v1437 = cb128[32].w * v1426;
-            float inv_ext = (0.0f < v1430) ? (1.0f / v1430) : 1.0f;
-            float v1443 = select(v1431 == 0.0f, 0.0f, inv_ext * v1431);
-            float v1452 = select(v1437 == 0.0f, 0.0f, inv_ext * v1437);
-            float v1456 = select(v1425 == 0.0f, 0.0f, inv_ext * v1425);
-            float v1460 = select(v1424 == 0.0f, 0.0f, inv_ext * v1424);
-            float v1464 = select(v1428 == 0.0f, 0.0f, inv_ext * v1428);
-            float v1468 = select(v1429 == 0.0f, 0.0f, inv_ext * v1429);
-            float v1472 = select(v1427 == 0.0f, 0.0f, inv_ext * v1427);
-            float v1474 = saturate(mad(cb128[31].x, v632, cb128[31].y));
-            if ((1.0f > v1474) && ((0.0f < v1460) || (0.0f > v1460)) && ((0.0f < v1456) || (0.0f > v1456)))
-            {
-                float v1498 = cb128[30].z * v663;
-                // Preserve 32-bit byte-address wrap when converting to dword indices.
-                uint v1499 = asuint(cb128[31].z) * 3u;
-                float v1500 = cb128[30].z * v662;
-                float v1502 = cb128[30].w * v664;
-                float v1509 = cb128[32].x * v1452;
-                uint v1511 = (v1499 + 4u) & 0x3fffffffu;
-                float v1517 = cb128[31].w;
-                float v1518 = v1517 + -1.0f;
-                float v1520 = cb128[32].y * v1452;
-                float v1527 = cb128[32].z * v1452;
-                uint v1530 = (v1499 + 5u) & 0x3fffffffu;
-                uint v1549 = (v1499 + 6u) & 0x3fffffffu;
-                float4 v1622 = t4.SampleLevel(s4, float3(mad(asfloat(g_code[min(v1511, 69u)]), v1452, mad(v1498, 4.0f, -(v1517 * v1509))), mad(asfloat(g_code[min(v1530, 69u)]), v1452, mad(v1500, 4.0f, -(v1517 * v1520))), mad(asfloat(g_code[min(v1549, 69u)]), v1452, mad(v1502, 4.0f, -(v1517 * v1527)))), 0.0f);
-                uint v1569 = (v1499 + 7u) & 0x3fffffffu;
-                uint v1590 = (v1499 + 8u) & 0x3fffffffu;
-                uint v1609 = (v1499 + 9u) & 0x3fffffffu;
-                float4 v1624 = t4.SampleLevel(s4, float3(mad(asfloat(g_code[min(v1569, 69u)]), v1452, mad(v1498, 4.0f, -(v1518 * v1509))), mad(asfloat(g_code[min(v1590, 69u)]), v1452, mad(v1500, 4.0f, -(v1518 * v1520))), mad(asfloat(g_code[min(v1609, 69u)]), v1452, mad(v1502, 4.0f, -(v1518 * v1527)))), 0.0f);
-                float v1628 = mad(v1517, v1624.x - v1622.x, v1622.x - v1456);
-                float v1632 = saturate(select(v1628 == 0.0f, 0.0f, v1628 * (1.0f / v1460)));
-                float v1633 = v1632 * v1632;
-                float v1634 = mad(-2.0f, v1632, 3.0f);
-                float v1638 = mad(mad(-v1633, v1634, 1.0f), v1474, v1633 * v1634);
-                v1647 = v1638 * v1417;
-                v1648 = v1638 * v1418;
-                v1649 = v1638 * v1419;
-                v1650 = v1638 * v1420;
-                v1651 = v1638 * v1422;
-                v1652 = v1638 * v1423;
-            }
-            else
-            {
-                v1647 = v1417;
-                v1648 = v1418;
-                v1649 = v1419;
-                v1650 = v1420;
-                v1651 = v1422;
-                v1652 = v1423;
-            }
-            float v1680 = cb129[33].w + mad(cb129[33].z, v1655, mad(cb129[33].y, v1654, cb129[33].x * v1653));
-            float v1681 = cb129[34].w + mad(cb129[34].z, v1655, mad(cb129[34].y, v1654, cb129[34].x * v1653));
-            float v1682 = cb129[35].w + mad(cb129[35].z, v1655, mad(cb129[35].y, v1654, cb129[35].x * v1653));
-            float v1683 = mad(v1680, 2.0f, -1.0f);
-            float v1685 = mad(v1681, 2.0f, -1.0f);
-            if ((abs(v1685) > 1.0f) || (abs(v1683) > 1.0f))
-            {
-                v1707 = 1.0f;
-                v1708 = 0.0f;
-                v1709 = 0.0f;
-                v1710 = 0.0f;
-            }
-            else
-            {
-                float4 v1695 = t14.SampleLevel(s0, float2(v1680, v1681), 1.0f);
-                v1707 = saturate(10.0f * (-0.9f + max(abs(v1683), abs(v1685))));
-                v1708 = v1695.x;
-                v1709 = v1695.y;
-                v1710 = v1695.z;
-            }
-            float v1725 = cb128[68].y + exp2(-1.442695f * min(v1710, max(0.0f, mad(v1709, v1682, -v1708))));
-            float v1729 = saturate(v1725);
-            float v1735 = saturate(1.0f - v1725) * v1707;
-            float v1736 = mad(cb128[68].z - v1729, v1707, v1729);
-            bool v2602 = v664 == 0.0f;
-            float v2612 = r_rs130.z;
-            float v2621 = mad(r_rs129_1996.z, v1653, r_rs129_1996.x);
-            float v2622 = mad(r_rs129_1996.z, v1654, r_rs129_1996.y);
-            float4 v2623 = t9.SampleLevel(s0, float3(v2621, v2622, 0.0f), 0.0f);
-            float4 v2627 = t11.SampleLevel(s0, float3(v2621, v2622, 0.0f), 0.0f);
-            // Avoid sqrt(negative) -> NaN UV when the march sample lies below world Z = 0.
-            float4 v2639 = t21.SampleLevel(s0, sqrt(sqrt(max(0.0f, 0.000125f * v664))), 0.0f);
-            float v2655 = saturate(cb128[134].w * v664);
-            float v2666 = mad(v2612 * (0.88622755f * (v2623.y - v2627.y)), v2655, v2612 * (0.88622755f * v2627.y));
-            float v2671 = mad(v2612 * (0.88622755f * (v2623.x - v2627.x)), v2655, v2612 * (0.88622755f * v2627.x));
-            float v2676 = mad(v2612 * (0.88622755f * (v2623.z - v2627.z)), v2655, v2612 * (0.88622755f * v2627.z));
-            float v2683 = cb128[69].x * v2639.x;
-            float v2686 = cb128[69].y * v2639.y;
-            float v2687 = cb128[69].z * v2639.z;
-            float v2688 = mad(cb128[160].w, asfloat(v2600) - v1732, v1732);
-            float v2689 = mad(cb128[160].w, v2598 - v1732, v1732);
-            float v2691 = mad(cb128[160].w, asfloat(v2599) - v1732, v1732);
-            float v2692 = r_rs131_144.w * v2686;
-            float v2693 = r_rs131_144.w * v2683;
-            float v2696 = select(r_rs129_1024.x == 0.0f, 0.0f, r_rs129_1024.x * log2(mad(r_rs129_1024.y, v660, 1.0f)));
-            float v2697 = sqrt(mad(v2676, v2676, mad(v2671, v2671, v2666 * v2666)));
-            float v2698 = r_rs131_144.w * v2687;
-            if (1.0f > v2696)
-            {
-                float v2704 = r_rs130.x;
-                float v2716 = saturate(19.999996f * (-0.95f + v2696));
-                float4 v2717 = t17.SampleLevel(s0, float3(v130, v127, max(0.0f, v2696 - r_inv_rs129_1012)), 0.0f);
-                float v2724 = max(0.0f, 0.88622755f * v2717.z);
-                float v2725 = max(0.0f, 0.88622755f * v2717.y);
-                float v2726 = max(0.0f, 0.88622755f * v2717.x);
-                float v2727 = -v2704;
-                v2741 = mad(mad(v2727, v2725, v2666), v2716, v2704 * v2725);
-                v2742 = mad(mad(v2727, v2724, v2676), v2716, v2704 * v2724);
-                v2743 = mad(mad(v2727, v2726, v2671), v2716, v2704 * v2726);
-            }
-            else
-            {
-                v2741 = v2666;
-                v2742 = v2676;
-                v2743 = v2671;
-            }
-            float v2747 = cb128[161].z * v1421;
-            float v2748 = v2747 * v2743;
-            float v2749 = v2747 * v2741;
-            float v2750 = v2747 * v2742;
-            float v2783 = saturate(mad(cb128[148].z, max(max(v1652, v1651), v1650), -1.0f) * -2.0f) * v1443;
-            float v2787 = mad(-v2783, v2783, 1.0f);
-            float v2795 = 0.07957747f * select(v2787 == 0.0f, 0.0f, v2787 * hg_inv_pow15(mad(v567, v2783, mad(v2783, v2783, 1.0f))));
-            if (0.0f < v1464)
-            {
-                float4 v2800 = t7.SampleLevel(s0, float2(0.3125f * v1468, v613), 0.0f);
-                v2808 = v2800.z * v1464;
-                v2809 = v2800.y * v1464;
-                v2810 = v2800.x * v1464;
-            }
-            else
-            {
-                v2808 = 0.0f;
-                v2809 = 0.0f;
-                v2810 = 0.0f;
-            }
-            bool v2811 = 0.0f < v1472;
-            float v2813 = saturate(1.25f * v682);
-            float v2818 = select(v2811, mad(v623 * v1472, v2813, v2810), v2810);
-            float v2820 = select(v2811, mad(v624 * v1472, v2813, v2809), v2809);
-            float v2822 = select(v2811, mad(v625 * v1472, v2813, v2808), v2808);
-            float v2827 = saturate((v1736 + -0.5f) * 2.0f);
-            float v2828 = v1421 * v617;
-            float v2832 = v2827 * v2818;
-            float v2837 = v2827 * v2820;
-            float v2838 = v2827 * v2822;
-            float v2841 = (r_rs131_240 * ((v2691 * v1736) * v2683)) * (v2832 + v2795);
-            float v2842 = (r_rs131_240 * ((v2689 * v1736) * v2686)) * (v2837 + v2795);
-            float v2851 = r_rs131_144.x * ((v2828 * v2691) * v2697);
-            float v2852 = mad(0.5f, 1.0f - v1736, v1736);
-            float v2853 = r_rs131_144.y * ((v2828 * v2689) * v2697);
-            float v2854 = r_rs131_144.z * ((v2828 * v2688) * v2697);
-            float v2855 = (r_rs131_240 * ((v2688 * v1736) * v2687)) * (v2838 + v2795);
-            float v3289 = saturate(1.1111112f * ((-0.1f + v1729) + v1735));
-            float v3462 = saturate(1.3333334f * (-0.25f + v1736));
-            float v3473 = (v824 * v2689) * v3462;
-            float v3485 = (v823 * v2691) * v3462;
-            float v3488 = (v820 * v2688) * v3462;
-            if (v2744)
-            {
-                float4 v2762 = t23.SampleLevel(s2, float3(mad(cb128[63].x, v663, 0.5f), mad(cb128[63].x, v662, 0.5f), v682), 0.0f);
-                float v2770 = v2612 * v2762.z;
-                float v2771 = v2612 * v2762.y;
-                float v2772 = v2612 * v2762.x;
                 float v3272 = -0.01f + v3270;
                 float v3273 = -0.01f + v3269;
                 float v3274 = -0.01f + v3268;
@@ -1486,20 +1532,42 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             v3618 = select(v646 == 0.0f, 0.0f, v3591 * v646);
             float v3619 = max(1.0e-12f, max(max(v3602, v3610), v3609));
             bool v3621 = v3515 == 0.0f;
+            float v3623 = saturate(select(v3621, 0.0f, v3515 * r_inv_65w));
             v3627 = select(v645 == 0.0f, 0.0f, v3590 * v645);
             v3628 = mad(v3619, v632, v635);
             v3629 = v3619 + v634;
             r_wind_next = r_wind_w + select(v1288_pos, v3619, 0.0f);
             v3636 = mad(v3615 * v3615, v632 - v640, v640);
+            if (1.0f > v3623)
+            {
+                float v3657 = (float)asuint(cb128[155].y);
+                float v3658 = (float)asuint(cb128[155].x);
+                float v3659 = (float)asuint(cb128[155].z);
+                float v3670 = select(cb128[154].w == 0.0f, 0.0f, cb128[154].w * log2(mad(cb128[154].z, v3515, 1.0f)));
+                float4 v3675 = t10.SampleLevel(s0, float3(v130, v127, v3670), 0.0f);
+                float v3681 = asfloat(v653);
+                uint v3688 = asuint((int)min(-1.0f + v3659, floor(v3659 * v3670)));
+                float4 v3690 = t13.Load(int4(asuint((int)min(-1.0f + v3658, floor(v3658 * v130))), asuint((int)min(-1.0f + v3657, floor(v3657 * v127))), v3688, 0u));
+                float v3709 = saturate(mad(-saturate(1.0f - v3681), v3623, v3675.x));
+                float v3716 = mad(cb128[153].z + -1.0f, v3709, 1.0f) * mad(saturate(cb128[154].y * (-1.0f + exp2(cb128[154].x * v3515))), mad(mad(v3623, cb128[153].y + -1.0f, 1.0f), cb128[153].x, -0.1f), 0.1f);
+                float v3717 = mad(0.1f, 1.0f - max(max(v3608, v3627), v3618), 1.0f) * (v3690.x - max(0.0f, mad(-1.0f + exp2(cb128[155].w * (cb128[156].z * ((float)asint(v3688)))), -cb128[157].x, v3515)));
+                v3720 = asuint(max(0.0f, v3681 - v3709));
+                v3721 = min(v3716, v3717);
+            }
+            else
+            {
+                v3720 = v653;
+                v3721 = v659;
+            }
+            float v3722 = max(0.1f, v3721);
             if (v153)
             {
                 // Froxel column of this 3x3 cell (68 slices, log-depth): the slices between the previous and this
                 // step's depth get the running scattering (u1) and transmittance (u0).
                 float r_froxel_scale = 68.0f * v290.x;
                 bool v3743 = r_froxel_scale == 0.0f;
+                uint v3747 = asuint((int)select(v3743, 0.0f, r_froxel_scale * log2(mad(saturate(select(v647 == 0.0f, 0.0f, v647 * r_inv_froxel_far)), v290.y, 1.0f))));
                 uint v3748 = asuint((int)select(v3743, 0.0f, r_froxel_scale * log2(mad(saturate(select(v3621, 0.0f, v3515 * r_inv_froxel_far)), v290.y, 1.0f))));
-                uint v3747 = previous_slice;
-                previous_slice = v3748;
                 if (asint(v3747) < asint(v3748))
                 {
                     // Hoist finite_rgb out of the inner froxel fill loop (same value across all slices).
@@ -1535,35 +1603,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             v3782 = v627 + 1u;
             v3773 = select(v3515 > v444.x, v633, max(v633, v3526));
-            bool v3778 = (0.0f < v1416) || ((v3515 > v423) || ((cb128[65].z >= v3618) && ((cb128[65].z >= v3627) && (cb128[65].z >= v3608))));
+            bool v3778 = ((0.0f < v1416) || (0.0f > v1416)) || ((v3515 > v423) || ((cb128[65].z >= v3618) && ((cb128[65].z >= v3627) && (cb128[65].z >= v3608))));
             if (!v3778)
             {
                 if (v3782 < 4096u)
                 {
-                    // Only a continuing ray needs the next step length and its two volume reads.
-                    float v3623 = saturate(select(v3621, 0.0f, v3515 * r_inv_65w));
-                    if (1.0f > v3623)
-                    {
-                        float v3657 = (float)asuint(cb128[155].y);
-                        float v3658 = (float)asuint(cb128[155].x);
-                        float v3659 = (float)asuint(cb128[155].z);
-                        float v3670 = select(cb128[154].w == 0.0f, 0.0f, cb128[154].w * log2(mad(cb128[154].z, v3515, 1.0f)));
-                        float4 v3675 = t10.SampleLevel(s0, float3(v130, v127, v3670), 0.0f);
-                        float v3681 = asfloat(v653);
-                        uint v3688 = asuint((int)min(-1.0f + v3659, floor(v3659 * v3670)));
-                        float4 v3690 = t13.Load(int4(asuint((int)min(-1.0f + v3658, floor(v3658 * v130))), asuint((int)min(-1.0f + v3657, floor(v3657 * v127))), v3688, 0u));
-                        float v3709 = saturate(mad(-saturate(1.0f - v3681), v3623, v3675.x));
-                        float v3716 = mad(cb128[153].z + -1.0f, v3709, 1.0f) * mad(saturate(cb128[154].y * (-1.0f + exp2(cb128[154].x * v3515))), mad(mad(v3623, cb128[153].y + -1.0f, 1.0f), cb128[153].x, -0.1f), 0.1f);
-                        float v3717 = mad(0.1f, 1.0f - max(max(v3608, v3627), v3618), 1.0f) * (v3690.x - max(0.0f, mad(-1.0f + exp2(cb128[155].w * (cb128[156].z * ((float)asint(v3688)))), -cb128[157].x, v3515)));
-                        v3720 = asuint(max(0.0f, v3681 - v3709));
-                        v3721 = min(v3716, v3717);
-                    }
-                    else
-                    {
-                        v3720 = v653;
-                        v3721 = v659;
-                    }
-                    float v3722 = max(0.1f, v3721);
                     v627 = v3782;
                     v629 = v3605;
                     v630 = v3614;
@@ -1580,7 +1624,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     v644 = v3608;
                     v645 = v3627;
                     v646 = v3618;
+                    v647 = v3515;
                     v648 = v3570;
+                    v649 = v1416;
                     v650 = v3571;
                     v651 = v3572;
                     v652 = v3573;
