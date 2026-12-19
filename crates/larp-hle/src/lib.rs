@@ -120,9 +120,13 @@ impl ImportResolver for HleResolver {
                 provenance: Provenance::Hle,
             };
         }
+        // `registry::lookup` above built the registry, which configured
+        // `LARP_CS_SPIN_FLOOR`. The floor only swaps the address of an import
+        // the host policy already allows, so a denied DLL stays denied and the
+        // import keeps host provenance.
         match self.host.resolve(dll, symbol) {
             Some(address) => Resolution::Found {
-                address,
+                address: modules::waits::spin_floor::enter_override(dll, symbol).unwrap_or(address),
                 provenance: Provenance::Host,
             },
             None => Resolution::Missing,
