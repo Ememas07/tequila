@@ -225,8 +225,10 @@ bool shadowCommits(inout ShadowQuery rq, ShadowView materials, ShadowView instan
     uint id = rq.CandidateInstanceID();
     uint instance = ((id >> 10u) & 8191u) * 68u + shadowShift(instances);
     ByteAddressBuffer data = heap_ByteAddressBuffer(instances >> 4u);
-    uint textureSlot = min(data.Load(instance + 48u) & 0x7ffffffu, 606782u);
-    uint transform = (data.Load(instance + 60u) >> 16u) + (id & 1023u);
+    // Both fields fit in the same 16-byte span of the 68-byte record.
+    uint2 fields = data.Load4(instance + 48u).xw;
+    uint textureSlot = min(fields.x & 0x7ffffffu, 606782u);
+    uint transform = (fields.y >> 16u) + (id & 1023u);
 
     // Fetch the current ray only here. No separate origin/direction pair
     // needs to survive traversal for the alpha test.
@@ -264,8 +266,8 @@ uint shadowCandidates(inout ShadowQuery rq, uint tableBase)
             break;
         }
         ++count;
-        if (rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE &&
-            shadowCommits(rq, materials, instances, transforms))
+        // ShadowQuery skips procedural primitives. Proceed only yields non-opaque triangles.
+        if (shadowCommits(rq, materials, instances, transforms))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
