@@ -67,7 +67,7 @@ void tiled_views(uint aBase, uint bBase)
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {
-    uint lx = idx & 7u, ly = (idx >> 3u) & 7u;                    // console thread
+    uint lx = idx & 7u, ly = idx >> 3u; // SV_GroupIndex is 0..63.
     if (idx == 0u) g_count = 0u;
     GroupMemoryBarrierWithGroupSync();
     tables = ud[1].xyz;
