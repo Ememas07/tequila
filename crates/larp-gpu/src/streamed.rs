@@ -102,8 +102,12 @@ fn untile_plans(
 // Avoid heap allocation for up to 16 placement chunks; larger batches spill.
 type PlacementChunks = SmallVec<[(usize, usize); 16]>;
 
-fn placement_chunks(chunks: &[(usize, usize)]) -> PlacementChunks {
-    let mut filtered = PlacementChunks::new();
+fn placement_chunks<'a>(chunks: &'a [(usize, usize)], filtered: &'a mut PlacementChunks) -> &'a [(usize, usize)] {
+    // Fully populated maps go directly to both mip passes without a spill or copy.
+    if chunks.iter().all(|&(title, size)| title != 0 && size != 0) {
+        return chunks;
+    }
+    filtered.clear();
     for &(title, size) in chunks {
         if title != 0 && size != 0 {
             filtered.push((title, size));
@@ -192,11 +196,12 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks = placement_chunks(chunks);
+    let mut filtered = PlacementChunks::new();
+    let chunks = placement_chunks(chunks, &mut filtered);
     // In window A, where the title's memory is.
-    let given = crate::mips::placed_pages(&chunks);
-    crate::mips::placed_arena_textures(&chunks);
-    for &(title, size) in &chunks {
+    let given = crate::mips::placed_pages(chunks);
+    crate::mips::placed_arena_textures(chunks);
+    for &(title, size) in chunks {
         let start = windows.bound(title);
         let Some(end) = start.checked_add(size) else { continue };
         crate::finals::make(Class::Streamed, start, end, title, "a placement");
@@ -359,7 +364,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::placement_chunks;
+    use super::{PlacementChunks, placement_chunks};
 
     #[test]
     fn untile_keeps_original_subresources_and_skips_short_or_small_mips() {
@@ -390,18 +395,31 @@ mod tests {
         let mut input = vec![(0, 4096); 64];
         input[5] = (1, 4096);
         input[50] = (3, 8192);
-        let chunks = placement_chunks(&input);
+        let mut filtered = PlacementChunks::new();
+        let chunks = placement_chunks(&input, &mut filtered);
 
-        assert_eq!(chunks.as_slice(), &[(1, 4096), (3, 8192)]);
-        assert!(!chunks.spilled());
+        assert_eq!(chunks, &[(1, 4096), (3, 8192)]);
+        assert!(!filtered.spilled());
     }
 
     #[test]
-    fn placement_chunks_spill_for_large_maps_without_losing_order() {
-        let input: Vec<_> = (1..=17).map(|title| (title, 4096)).collect();
-        let chunks = placement_chunks(&input);
+    fn mixed_large_maps_keep_valid_chunks_in_order_after_spilling() {
+        let expected: Vec<_> = (1..=33).map(|title| (title, 4096)).collect();
+        let mut input = expected.clone();
+        input.insert(16, (0, 4096));
+        input.push((34, 0));
+        let mut filtered = PlacementChunks::new();
+        assert_eq!(placement_chunks(&input, &mut filtered), expected.as_slice());
+        assert!(filtered.spilled());
+    }
 
-        assert!(chunks.spilled());
+    #[test]
+    fn placement_chunks_borrow_large_valid_maps() {
+        let input: Vec<_> = (1..=17).map(|title| (title, 4096)).collect();
+        let mut filtered = PlacementChunks::new();
+        let chunks = placement_chunks(&input, &mut filtered);
+
+        assert!(std::ptr::eq(chunks, input.as_slice()));
         assert_eq!(chunks.len(), input.len());
         assert_eq!(chunks.first(), Some(&(1, 4096)));
         assert_eq!(chunks.last(), Some(&(17, 4096)));
