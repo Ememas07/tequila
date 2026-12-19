@@ -5,6 +5,7 @@
 //!
 //! LARP_WAIT_SPIN_US opts into short non-alertable single-object polling.
 //! LARP_AUDIO_PACER_HIRES=0 restores native Sleep at the two audio sites.
+//! LARP_SHORT_SLEEP_HIRES=1 opts into high-resolution waitable timers for Sleep(1..=2).
 //! LARP_CS_SPIN_FLOOR enables bounded probes for low-spin title locks.
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 #![allow(non_snake_case)]
@@ -45,7 +46,9 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     let sleep = || {
-        if !audio_pacer_wait(place, ms) || !sleep_audio_pacer(ms) {
+        let use_hires = (audio_pacer_wait(place, ms) && audio_pacer_hires_enabled())
+            || (short_sleep_hires_enabled() && short_sleep_hires_wait(ms));
+        if !use_hires || !sleep_audio_pacer(ms) {
             // SAFETY: unchanged host wait, including unsupported timer hosts.
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
         }
@@ -65,6 +68,36 @@ fn audio_pacer_wait(place: usize, ms: u32) -> bool {
     matches!(place, 0x1e9_51bb | 0x43a_e2ad) && (1..=10).contains(&ms)
 }
 
+fn audio_pacer_hires_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_AUDIO_PACER_HIRES")
+            .ok()
+            .is_none_or(|s| s.trim() != "0")
+    })
+}
+
+fn parse_short_sleep_hires(raw: Option<&str>) -> bool {
+    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn short_sleep_hires_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = parse_short_sleep_hires(std::env::var("LARP_SHORT_SLEEP_HIRES").ok().as_deref());
+        if on {
+            tracing::info!("opt-in high-resolution waitable timer enabled for Sleep(1..=2)");
+        }
+        on
+    })
+}
+
+/// Optional high-resolution timer scope: only `Sleep(1)` and `Sleep(2)`.
+/// Never alters `Sleep(0)` or longer frame-pacing/idle sleeps.
+fn short_sleep_hires_wait(ms: u32) -> bool {
+    (1..=2).contains(&ms)
+}
+
 // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (PR #219).
 // Coordinator: GPU residency.rs owns PAGING_EVENT and needs the same TLS OwnedHandle lifetime.
 // The TLS owner closes its timer on thread exit, including early wait failures.
@@ -75,10 +108,7 @@ impl PacerTimer {
         use windows_sys::Win32::System::Threading::{
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
         };
-        let enabled = std::env::var("LARP_AUDIO_PACER_HIRES")
-            .ok()
-            .is_none_or(|s| s.trim() != "0");
-        if !enabled {
+        if !audio_pacer_hires_enabled() && !short_sleep_hires_enabled() {
             return None;
         }
         // SYNCHRONIZE | TIMER_MODIFY_STATE. The unnamed timer auto-resets.
@@ -421,10 +451,11 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
         return wait(timeout_ms);
     }
 
-    let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
+    let mut now = Instant::now();
+    let deadline = now + Duration::from_micros(u64::from(spin_us));
     let mut first_poll = true;
     loop {
-        if !first_poll && Instant::now() >= deadline {
+        if !first_poll && now >= deadline {
             break;
         }
         first_poll = false;
@@ -434,14 +465,14 @@ fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u3
             return result;
         }
 
-        let now = Instant::now();
+        now = Instant::now();
         if now >= deadline {
             break;
         }
 
         let next_poll = now + WAIT_POLL_INTERVAL;
         while {
-            let now = Instant::now();
+            now = Instant::now();
             now < next_poll && now < deadline
         } {
             spin_loop();
@@ -513,6 +544,21 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, ReleaseMutex, SetEvent,
     };
+
+    #[test]
+    fn short_sleep_hires_is_opt_in_and_scoped_to_one_and_two_ms() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("typo")] {
+            assert!(!parse_short_sleep_hires(off), "{off:?}");
+        }
+        for on in ["1", " true ", "ON", "yes"] {
+            assert!(parse_short_sleep_hires(Some(on)), "{on}");
+        }
+        assert!(short_sleep_hires_wait(1));
+        assert!(short_sleep_hires_wait(2));
+        for ms in [0, 3, 10, 13, 16, u32::MAX] {
+            assert!(!short_sleep_hires_wait(ms), "{ms}");
+        }
+    }
 
     #[test]
     fn thread_local_pacer_preserves_last_error_even_on_fallback() {

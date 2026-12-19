@@ -930,16 +930,25 @@ impl Scheduler {
     fn set_staging(&self, size: u64) {
         let mut lanes = self.lock();
         let previous = std::mem::replace(&mut lanes.staging, size);
-        if size > previous {
-            self.wake_staging(&mut lanes);
+        let wake = size > previous && self.take_staging_wake(&mut lanes);
+        drop(lanes);
+        self.notify_staging(wake);
+    }
+
+    fn take_staging_wake(&self, lanes: &mut Lanes) -> bool {
+        std::mem::take(&mut lanes.starved)
+    }
+
+    fn notify_staging(&self, wake: bool) {
+        if wake {
+            self.work.notify_all();
+            self.burst_work.notify_all();
         }
     }
 
     fn wake_staging(&self, lanes: &mut Lanes) {
-        if std::mem::take(&mut lanes.starved) {
-            self.work.notify_all();
-            self.burst_work.notify_all();
-        }
+        let wake = self.take_staging_wake(lanes);
+        self.notify_staging(wake);
     }
 
     fn wake_reads(&self, pushed: usize, helper: bool) {
@@ -1095,7 +1104,9 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
             let mut lanes = scheduler.lock();
             lanes.release_staging(&mut job);
-            scheduler.wake_staging(&mut lanes);
+            let wake = scheduler.take_staging_wake(&mut lanes);
+            drop(lanes);
+            scheduler.notify_staging(wake);
         }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
@@ -1306,6 +1317,10 @@ impl Lanes {
         let mut batch = lane.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
         tracing::trace!(commands = batch.commands.len(), "dstorage: submit");
         let before = lane.reads.len();
+        if !batch.commands.is_empty() {
+            // Avoid repeated VecDeque reallocations while holding both locks on cold bursts.
+            lane.reads.reserve(batch.commands.len());
+        }
         for command in batch.commands.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;

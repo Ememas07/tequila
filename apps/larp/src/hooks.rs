@@ -866,26 +866,28 @@ fn pager_windows() -> larp_hle::streamed::Windows {
     larp_hle::streamed::Windows { cpu: read(0), size: read(1), gpu: read(2) }
 }
 
-/// The physical chunks of a resource map as the title lays it out: counts
-/// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
-/// `{source, destination, size}` from +16, the physical ones after the
-/// virtual ones; (destination, size) of each.
+/// Invokes `f(destination, size)` for each physical chunk of a resource map
+/// without allocating: counts of virtual and physical chunks at +0 and +1,
+/// chunks of 24 bytes `{source, destination, size}` from +16, the physical
+/// ones after the virtual ones.
 ///
 /// # Safety
 /// `map` is a resource map the title passed to one of its functions, alive
 /// for the call.
-unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
+unsafe fn for_each_physical_chunk(map: *const u8, mut f: impl FnMut(usize, usize)) {
     // SAFETY: by the contract, the header and the chunks it counts.
     unsafe {
         let (virtuals, physicals) = (usize::from(map.read()), usize::from(map.add(1).read()));
-        (virtuals..virtuals + physicals)
-            .map(|i| {
-                let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
-            })
-            .collect()
+        for i in virtuals..virtuals + physicals {
+            let chunk = map.add(16 + 24 * i).cast::<u64>();
+            f(chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize);
+        }
     }
 }
+
+/// Stack capacity for `chunks_placed`; avoids heap allocation on the common
+/// streaming pager placement path during fast driving.
+const STACK_PHYSICAL_CHUNKS: usize = 32;
 
 /// In place of `xmem_pager_writeback_ranges_if_unaliased_q(map)`, with the
 /// layer's allocator in the pager's place (`larp_gpu::pager`): the map's
@@ -896,8 +898,30 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
 /// address or its loop's counter).
 extern "system" fn chunks_placed(map: *const u8) {
     // SAFETY: the map the title passed, alive for this call.
-    let chunks = unsafe { physical_chunks(map) };
-    larp_hle::streamed::placed(pager_windows(), &chunks);
+    let count = unsafe { usize::from(map.add(1).read()) };
+    if count == 0 {
+        larp_hle::streamed::placed(pager_windows(), &[]);
+        return;
+    }
+    if count <= STACK_PHYSICAL_CHUNKS {
+        let mut chunks = [(0usize, 0usize); STACK_PHYSICAL_CHUNKS];
+        let mut len = 0;
+        // SAFETY: as above; `len` stays within `count <= STACK_PHYSICAL_CHUNKS`.
+        unsafe {
+            for_each_physical_chunk(map, |dest, size| {
+                chunks[len] = (dest, size);
+                len += 1;
+            });
+        }
+        larp_hle::streamed::placed(pager_windows(), &chunks[..len]);
+    } else {
+        let mut chunks = Vec::with_capacity(count);
+        // SAFETY: as above.
+        unsafe {
+            for_each_physical_chunk(map, |dest, size| chunks.push((dest, size)));
+        }
+        larp_hle::streamed::placed(pager_windows(), &chunks);
+    }
 }
 
 /// In place of `xmem_stream_free_single_chunk_q(address, size,
@@ -929,12 +953,15 @@ extern "system" fn map_released(manager: usize, map: *const u8) -> u64 {
     let original: extern "system" fn(usize, *const u8) -> u64 =
         unsafe { std::mem::transmute(RELEASE_MAP.load(Ordering::Acquire)) };
     // SAFETY: the map the title passed, alive for this call.
-    let (whole, chunks) = unsafe { (map.add(2).cast::<u16>().read_unaligned() != 0, physical_chunks(map)) };
+    let whole = unsafe { map.add(2).cast::<u16>().read_unaligned() != 0 };
     let windows = pager_windows();
-    for (address, size) in chunks {
-        if address != 0 && (whole || size < 0x801) {
-            larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
-        }
+    // SAFETY: as above.
+    unsafe {
+        for_each_physical_chunk(map, |address, size| {
+            if address != 0 && (whole || size < 0x801) {
+                larp_hle::streamed::released(windows, address, size, larp_hle::streamed::Release::InMap);
+            }
+        });
     }
     original(manager, map)
 }
@@ -1790,22 +1817,49 @@ static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2]
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// One reader/writer lock per global block (retail has 62), each on its own
-/// cache line.
+/// One reader/writer lock per global block (retail has 62), paired with an
+/// even/odd rewrite sequence counter on the same cache line so already-written
+/// blocks take a shared-state load path with zero RMW cache-line bouncing across
+/// recording workers.
 #[repr(align(64))]
-struct BlockGate(std::sync::RwLock<()>);
+struct BlockGate {
+    lock: std::sync::RwLock<()>,
+    seq: AtomicU64,
+}
+
+/// Marks a stripe's rewrite sequence odd for the duration of an exclusive bind
+/// and publishes the next even generation on drop (including unwinds).
+struct SeqGuard<'a>(&'a AtomicU64, u64);
+
+impl<'a> SeqGuard<'a> {
+    #[inline]
+    fn enter(seq: &'a AtomicU64) -> Self {
+        // Only the exclusive writer mutates `seq`; `SeqCst` orders the odd
+        // marker before any non-atomic title write to `written` or the table.
+        let prev = seq.fetch_add(1, Ordering::SeqCst);
+        Self(seq, prev.wrapping_add(2))
+    }
+}
+
+impl Drop for SeqGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(self.1, Ordering::Release);
+    }
+}
 
 /// Per-block bind gate, adapted from VODKA v0.8.0, GPL-3.0-or-later.
 ///
-/// A bind whose block's byte is set takes only its block's read lock, so
-/// binds of different blocks on the recording workers never meet on one
-/// lock. A rewrite holds the outer `writer` (one rewrite at a time, and the
-/// only holder of the deferred lists' table locks, `larp_hle::thin_drain`)
-/// and its block's write lock: a bind of that block waits for the rewrite to
-/// finish instead of reading a half-written table (the one-frame A-pose of
-/// 0.4.0's sharded lock). A nested bind (a setter binding another block)
-/// takes that block's write lock without the writer, and never gives up a
-/// lock to go on unsynchronized.
+/// A bind whose block's byte is set takes a seqlock-validated fast path when no
+/// rewrite is active (falling back to the block's read lock if a rewrite is in
+/// progress), so binds of hot blocks across recording workers do not bounce the
+/// `SRWLock` cache line on every draw. A rewrite holds the outer `writer` (one
+/// rewrite at a time, and the only holder of the deferred lists' table locks,
+/// `larp_hle::thin_drain`) and its block's write lock: a bind of that block
+/// waits for the rewrite to finish instead of reading a half-written table (the
+/// one-frame A-pose of 0.4.0's sharded lock). A nested bind (a setter binding
+/// another block) takes that block's write lock without the writer, and never
+/// gives up a lock to go on unsynchronized.
 struct GlobalTableGate {
     // A setter can bind other blocks and acquire several thin-list table
     // locks in arbitrary order. Only one outer rewrite may do that at once.
@@ -1823,7 +1877,12 @@ impl GlobalTableGate {
     const fn new() -> Self {
         Self {
             writer: std::sync::Mutex::new(()),
-            blocks: [const { BlockGate(std::sync::RwLock::new(())) }; 64],
+            blocks: [const {
+                BlockGate {
+                    lock: std::sync::RwLock::new(()),
+                    seq: AtomicU64::new(0),
+                }
+            }; 64],
         }
     }
 
@@ -1839,18 +1898,30 @@ impl GlobalTableGate {
         bind: impl FnOnce() -> R,
     ) -> R {
         let stripe = stripe % self.blocks.len();
-        let gate = &self.blocks[stripe].0;
+        let gate = &self.blocks[stripe];
         let bit = 1u64 << stripe;
         let inside = GLOBAL_TABLE_INSIDE.get();
         if inside & bit != 0 {
             return bind();
         }
-        // A setter can set the byte before returning. Its write unlock
-        // publishes the table to this read lock. Never cache a
-        // positive result across calls: the same byte is reused every frame.
-        // Once set it stays set until the title drains recording, so the
-        // address-only bind itself needs neither lock.
-        let probe = gate.read().unwrap_or_else(|e| e.into_inner());
+        // Fast path: if no writer is active (`seq` even) and `written()` is set,
+        // confirm `seq` stayed unchanged after `written()` before running the
+        // address-only bind. This avoids `AcquireSRWLockShared` /
+        // `ReleaseSRWLockShared` RMW contention across recording workers while
+        // still falling back to `gate.lock.read()` whenever a rewrite sets
+        // `written()` mid-rewrite (before table entries are complete).
+        let s1 = gate.seq.load(Ordering::Acquire);
+        if s1 & 1 == 0 && written() {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if gate.seq.load(Ordering::Acquire) == s1 {
+                return bind();
+            }
+        }
+        // Slow probe: wait out any active writer under the block's read lock.
+        // Never cache a positive result across calls: the same byte is reused
+        // every frame. Once set it stays set until the title drains recording,
+        // so the address-only bind itself needs neither lock.
+        let probe = gate.lock.read().unwrap_or_else(|e| e.into_inner());
         let ready = written();
         drop(probe);
         if ready {
@@ -1873,12 +1944,22 @@ impl GlobalTableGate {
             return bind();
         }
         GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-        let exclusive = gate.write().unwrap_or_else(|e| e.into_inner());
+        let exclusive = gate.lock.write().unwrap_or_else(|e| e.into_inner());
+        let _seq = SeqGuard::enter(&gate.seq);
         let drained = writer.as_ref().map(|_| drain());
+        struct InsideGuard(u64);
+        impl Drop for InsideGuard {
+            #[inline]
+            fn drop(&mut self) {
+                GLOBAL_TABLE_INSIDE.set(self.0);
+            }
+        }
         GLOBAL_TABLE_INSIDE.set(inside | bit);
+        let _inside = InsideGuard(inside);
         let result = bind();
-        GLOBAL_TABLE_INSIDE.set(inside);
+        drop(_inside);
         drop(drained);
+        drop(_seq);
         drop(exclusive);
         drop(writer);
         result
@@ -4543,14 +4624,14 @@ mod wave6i_tests {
         let never_drain = || panic!("unexpected second drain");
         gate.bind(1, || false, || (), || {
             gate.bind(2, || false, never_drain, || {
-                assert!(gate.blocks[1].0.try_read().is_err());
-                assert!(gate.blocks[2].0.try_read().is_err());
+                assert!(gate.blocks[1].lock.try_read().is_err());
+                assert!(gate.blocks[2].lock.try_read().is_err());
                 gate.bind(1, || panic!("already held"), never_drain, || ());
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
                         gate.bind(3, || true, never_drain, || {
                             assert!(gate.writer.try_lock().is_err());
-                            assert!(gate.blocks[3].0.try_write().is_ok());
+                            assert!(gate.blocks[3].lock.try_write().is_ok());
                         })
                     });
                 });
@@ -4600,6 +4681,125 @@ mod wave6i_tests {
             finish.wait();
             assert_eq!(reader.join().unwrap(), 0xABC, "read the entry mid-rewrite");
         });
+    }
+
+    #[test]
+    fn global_table_fast_path_recovers_seq_on_panic_and_never_tears_under_churn() {
+        let gate = GlobalTableGate::new();
+        // Verify SeqGuard and InsideGuard restore state even if a rewrite panics.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            gate.bind(4, || false, || (), || panic!("synthetic rewrite panic"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(GLOBAL_TABLE_INSIDE.get(), 0);
+        assert_eq!(gate.blocks[4].seq.load(Ordering::Acquire) & 1, 0);
+        // After panic, `lock` is poisoned (not held) and readers on the fast
+        // path still skip the RwLock cleanly (`Poisoned`, never `WouldBlock`).
+        gate.bind(4, || true, || panic!("no drain"), || {
+            assert!(matches!(
+                gate.blocks[4].lock.try_write(),
+                Err(std::sync::TryLockError::Poisoned(_))
+            ));
+        });
+        // On a healthy rewritten stripe, the fast path leaves the lock free.
+        gate.bind(5, || false, || (), || ());
+        gate.bind(5, || true, || panic!("no drain"), || {
+            assert!(gate.blocks[5].lock.try_write().is_ok());
+        });
+
+        // Hammer concurrent resets and reads across 6 threads on one hot stripe.
+        // Between frames the barrier models the title's recording drain before
+        // clearing `written`; during each frame, 5 readers race the writer
+        // setting `written = true` mid-rewrite and then hammer the lock-free
+        // fast path after the writer publishes.
+        let barrier = Barrier::new(6);
+        let written = AtomicBool::new(false);
+        let entry = AtomicUsize::new(0);
+        let torn = AtomicUsize::new(0);
+        let gate_ref = &gate;
+        let barrier_ref = &barrier;
+        let written_ref = &written;
+        let entry_ref = &entry;
+        let torn_ref = &torn;
+        std::thread::scope(|scope| {
+            for worker in 0..6usize {
+                scope.spawn(move || {
+                    for frame in 1..=256usize {
+                        barrier_ref.wait();
+                        if worker == 0 {
+                            written_ref.store(false, Ordering::Release);
+                            entry_ref.store(0, Ordering::Relaxed);
+                        }
+                        barrier_ref.wait();
+                        if worker == 0 {
+                            gate_ref.bind(9, || written_ref.load(Ordering::Relaxed), || (), || {
+                                if !written_ref.load(Ordering::Relaxed) {
+                                    entry_ref.store(0, Ordering::Relaxed);
+                                    written_ref.store(true, Ordering::Release);
+                                    std::thread::yield_now();
+                                    entry_ref.store(frame, Ordering::Release);
+                                }
+                            });
+                        } else {
+                            let observed = gate_ref.bind(
+                                9,
+                                || written_ref.load(Ordering::Relaxed),
+                                || (),
+                                || {
+                                    if !written_ref.load(Ordering::Relaxed) {
+                                        entry_ref.store(0, Ordering::Relaxed);
+                                        written_ref.store(true, Ordering::Release);
+                                        std::thread::yield_now();
+                                        entry_ref.store(frame, Ordering::Release);
+                                    }
+                                    entry_ref.load(Ordering::Acquire)
+                                },
+                            );
+                            if observed != frame {
+                                torn_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        barrier_ref.wait();
+                        // Post-publish fast path: every reader must see `frame` without draining or locking.
+                        let observed = gate_ref.bind(
+                            9,
+                            || written_ref.load(Ordering::Relaxed),
+                            || panic!("unexpected drain on written block"),
+                            || entry_ref.load(Ordering::Acquire),
+                        );
+                        if observed != frame {
+                            torn_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(torn.load(Ordering::Relaxed), 0);
+        assert_eq!(gate.blocks[9].seq.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[test]
+    fn for_each_physical_chunk_skips_virtuals_and_matches_all_counts() {
+        for (virtuals, physicals) in [(0usize, 0usize), (2, 1), (3, STACK_PHYSICAL_CHUNKS), (1, STACK_PHYSICAL_CHUNKS + 1)] {
+            let total = virtuals + physicals;
+            let mut map = vec![0u8; 16 + 24 * total];
+            map[0] = virtuals as u8;
+            map[1] = physicals as u8;
+            for i in 0..total {
+                let off = 16 + 24 * i;
+                map[off + 8..off + 16].copy_from_slice(&(0x1000u64 + i as u64 * 0x100).to_le_bytes());
+                map[off + 16..off + 24].copy_from_slice(&(0x10u64 + i as u64).to_le_bytes());
+            }
+            let mut got = Vec::new();
+            // SAFETY: synthetic map owns all header and chunk bytes for the call.
+            unsafe {
+                for_each_physical_chunk(map.as_ptr(), |dest, size| got.push((dest, size)));
+            }
+            let expected: Vec<_> = (virtuals..total)
+                .map(|i| (0x1000 + i * 0x100, 0x10 + i))
+                .collect();
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
