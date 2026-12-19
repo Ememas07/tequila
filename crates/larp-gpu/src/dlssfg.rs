@@ -1858,6 +1858,66 @@ fn trim_copies<T>(pool: &Mutex<Vec<Arc<T>>>, retry: &AtomicBool, idle: impl FnOn
     drop(detached);
 }
 
+/// Idle copy pairs of the current shape kept beside the ones in use while
+/// frame generation runs and the card is short of memory: enough for a
+/// frame or two more in flight without making a pair at a present.
+const KEEP_IDLE_COPIES: usize = 3;
+
+/// Which idle slots of a running pool go (`slots`: idle, shape). Idle
+/// pairs of another shape than the ones in use go always (a resolution
+/// change or a scene that rolled the render size back: they are only ever
+/// replaced one by one otherwise); with `pressure`, idle pairs past
+/// [`KEEP_IDLE_COPIES`] go too, as [`clean_idle_inputs`] lets all go once
+/// generation stops. Pairs in use are never named.
+fn surplus_copies<K: PartialEq>(slots: &[(bool, K)], pressure: bool) -> smallvec::SmallVec<[usize; COPY_SLOTS]> {
+    let current = slots.iter().find(|(idle, _)| !idle).map(|(_, shape)| shape);
+    let mut kept = 0;
+    let mut surplus = smallvec::SmallVec::new();
+    for (index, (idle, shape)) in slots.iter().enumerate() {
+        if !idle {
+            continue;
+        }
+        if current.is_some_and(|c| c != shape) || (pressure && kept >= KEEP_IDLE_COPIES) {
+            surplus.push(index);
+        } else {
+            kept += 1;
+        }
+    }
+    surplus
+}
+
+/// While frame generation (or a shared reader) runs: lets the copy pool's
+/// surplus idle pairs go ([`surplus_copies`]), pressure from the card
+/// memory's recovery. Never waits for the pool; a slot taken under its lock
+/// is no longer idle, so nothing a list or present holds is released.
+fn trim_running_copies() {
+    let pressure = crate::cardmem::recovering();
+    let detached = {
+        let mut pool = match COPIES.try_lock() {
+            Ok(pool) => pool,
+            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        let slots: smallvec::SmallVec<[_; COPY_SLOTS]> =
+            pool.iter().map(|pair| (Arc::strong_count(pair) == 1, pair.made_for)).collect();
+        let surplus = surplus_copies(&slots, pressure);
+        if surplus.is_empty() {
+            return;
+        }
+        // From the back, so the indices left stay valid.
+        surplus.iter().rev().map(|&index| pool.swap_remove(index)).collect::<smallvec::SmallVec<[_; COPY_SLOTS]>>()
+    };
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::info!(
+            released = detached.len(),
+            pressure,
+            "frame generation: idle input copies of a stale size or past the working set released while running (said once)"
+        );
+    }
+    drop(detached);
+}
+
 fn clean_idle_inputs() {
     if generated_each() != 0 || shared_inputs() || wanted().1 != 0 {
         return;
@@ -2009,6 +2069,7 @@ pub(crate) fn present(
         clean_idle_inputs();
         return false;
     }
+    trim_running_copies();
     if target.0 == Generator::Dlss {
         return streamline_frame(host, swap_chain, shown, over, size, window, format, plain, target.1);
     }
@@ -2252,15 +2313,57 @@ static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
 static SL_UNTAGGED: AtomicU32 = AtomicU32::new(0);
 /// Presents held on by the tag-drop grace since the start.
 static SL_GRACE_HELD: AtomicU64 = AtomicU64::new(0);
+/// Tagged presents DLSS-G still stays off for after an untagged one switched
+/// it off ([`rearm_wait`]).
+static SL_REARM_WAIT: AtomicU32 = AtomicU32::new(0);
+/// Tagged presents kept off by [`SL_REARM_WAIT`] since the start.
+static SL_REARM_HELD: AtomicU64 = AtomicU64::new(0);
+/// When the last present reached Streamline, in microseconds since
+/// [`sl_clock_us`]'s start (0: none yet).
+static SL_LAST_US: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_SL_TAG_DROP_GRACE` (0..=8, default 2): consecutive transient
+/// `LARP_SL_TAG_DROP_GRACE` (0..=8, default 0): consecutive transient
 /// untagged presents (no inputs, no camera, a refused tag) DLSS-G is held on
-/// across, instead of `slDLSSGSetOptions(Off)` and On again (a stall and its
-/// history lost). Each held present arms a reset for the next tagged one, so
-/// nothing is interpolated across the gap. 0 switches off at the first.
-/// Ported from larp-more-better v0.6.3 (GPL-3.0-or-later, `slfg.rs`).
+/// across, instead of `slDLSSGSetOptions(Off)`. Opt-in only: a held present
+/// carries neither this frame's constants nor its depth and motion vector
+/// tags, so Streamline's DLSS-G present logs `Failed to find global tag
+/// 'kBufferTypeDepth'`/`'kBufferTypeMotionVectors'` and `Unable to find
+/// 'common' constants`, and skips the sync present (`dlfgPresent.cpp:1553`,
+/// a 0.4.3 support bundle's minigame and cutscene frames). VODKA v0.8.1
+/// (GPL-3.0-or-later) switches DLSS-G off at the first untagged present, as
+/// the default now does. Ported from larp-more-better v0.6.3
+/// (GPL-3.0-or-later, `slfg.rs`).
 fn parse_tag_drop_grace(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| n.min(8))
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(8))
+}
+
+/// Tagged presents DLSS-G waits after an untagged one switched it off, so a
+/// minigame, cutscene or interface phase whose frames come with and without
+/// depth and motion vectors in turn does not toggle `slDLSSGSetOptions`
+/// every present.
+const SL_REARM_AFTER_UNTAGGED: u32 = 2;
+
+/// A tagged present while [`SL_REARM_WAIT`] is `wait`: whether DLSS-G stays
+/// off for it, and the wait after it.
+const fn rearm_wait(wait: u32) -> (bool, u32) {
+    if wait == 0 { (false, 0) } else { (true, wait - 1) }
+}
+
+/// A frame interval past this resets DLSS-G's history: Streamline resets its
+/// own frame timer there (`dlfgPresent.cpp:1323`, "Frame rate over 100.00ms"),
+/// and frames generated across such a stall would blend two moments apart.
+const SL_STALL_US: u64 = 100_000;
+
+/// Microseconds since the first call (never 0 after it).
+fn sl_clock_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    (START.get_or_init(Instant::now).elapsed().as_micros() as u64).max(1)
+}
+
+/// Whether the present at `now_us` comes more than [`SL_STALL_US`] after the
+/// one at `previous_us` (0: none before it).
+const fn stalled(previous_us: u64, now_us: u64) -> bool {
+    previous_us != 0 && now_us.saturating_sub(previous_us) > SL_STALL_US
 }
 
 fn tag_drop_grace() -> u32 {
@@ -2362,6 +2465,8 @@ fn streamline_off() {
     invalidate_inputs(true);
     SL_WAS_ON.store(false, Relaxed);
     SL_UNTAGGED.store(0, Relaxed);
+    SL_REARM_WAIT.store(0, Relaxed);
+    SL_LAST_US.store(0, Relaxed);
     if let Some(p) = held(&SL_SIDE).as_mut() {
         p.cut();
     }
@@ -2447,6 +2552,8 @@ fn streamline_frame(
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = take_submitted();
     let frame = crate::reflex::presenting_frame();
+    let now_us = sl_clock_us();
+    let stall = stalled(SL_LAST_US.swap(now_us, Relaxed), now_us);
     let mut side = held(&SL_SIDE);
     // Reap even on a pause. No submission can intervene under SL_SIDE,
     // so the same completion is safe for list reuse below.
@@ -2463,11 +2570,13 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         false
     };
-    // A transient untagged present: held on within the grace
-    // (`LARP_SL_TAG_DROP_GRACE`), the next tagged one reset; else off.
+    // An untagged present: off, and the next tagged ones wait
+    // (`SL_REARM_AFTER_UNTAGGED`) before DLSS-G is on again. Held on only
+    // within an opted-in grace (`LARP_SL_TAG_DROP_GRACE`).
     let untagged = |counter: &AtomicU64, reason: &'static str| {
         let drop = decide_tag_drop(SL_WAS_ON.load(Relaxed), frame != 0, SL_UNTAGGED.load(Relaxed), tag_drop_grace());
         if !drop.hold_on {
+            SL_REARM_WAIT.store(SL_REARM_AFTER_UNTAGGED, Relaxed);
             return off(counter, reason);
         }
         SL_UNTAGGED.store(drop.next_streak, Relaxed);
@@ -2517,7 +2626,9 @@ fn streamline_frame(
     let mut constants = crate::streamline::Constants::default();
     constants.view_to_clip = single(&view.to_clip);
     constants.clip_to_view = single(&view.from_clip);
-    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset || focus_regained);
+    // After a stall, or while DLSS-G was off, nothing is interpolated from
+    // the frame before.
+    let reset = view.set_history(&mut constants, earlier.as_ref(), inputs.reset || focus_regained || stall);
     constants.jitter = inputs.jitter;
     // Streamline wants the vectors normalised (a screen's width is 1): the
     // upscaler's scale (to pixels of the vectors' texture) over that size,
@@ -2724,6 +2835,19 @@ fn streamline_frame(
     if warped_for_present.is_some() {
         *held(&SL_WARPED) = warped_for_present;
     }
+    // Tagged, but soon after an untagged present switched DLSS-G off: it stays
+    // off (the options are cached, so Streamline is not called again). No view
+    // is kept, so the first present it is on for again starts with a reset.
+    let (wait_off, wait_next) = rearm_wait(SL_REARM_WAIT.load(Relaxed));
+    if wait_off && !focus_regained {
+        SL_REARM_WAIT.store(wait_next, Relaxed);
+        SL_REARM_HELD.fetch_add(1, Relaxed);
+        SL_PRESENTS.store(0, Relaxed);
+        drop(side);
+        crate::streamline::dlssg(false, count);
+        return false;
+    }
+    SL_REARM_WAIT.store(0, Relaxed);
     static SKIP_PREVIOUS: AtomicBool = AtomicBool::new(false);
     let continuous = continuous_interval(&SKIP_PREVIOUS, reset);
     let rearm = |requested| {
@@ -2812,6 +2936,7 @@ fn streamline_frame(
                 hudless = has_hudless,
                 color_buffers_hdr = color_buffers_hdr(format),
                 grace_held = SL_GRACE_HELD.load(Relaxed),
+                rearm_held = SL_REARM_HELD.load(Relaxed),
                 "DLSS frame generation: running"
             );
         }
@@ -2917,6 +3042,8 @@ pub(crate) fn before_resize() {
     *held(&SL_WARPED) = None;
     SL_WAS_ON.store(false, Relaxed);
     SL_UNTAGGED.store(0, Relaxed);
+    SL_REARM_WAIT.store(0, Relaxed);
+    SL_LAST_US.store(0, Relaxed);
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         crate::streamline::resizing();
@@ -3653,11 +3780,84 @@ mod tests {
     #[test]
     fn sl_tag_drop_grace_parses_safely_with_a_conservative_default() {
         use super::parse_tag_drop_grace;
-        assert_eq!(parse_tag_drop_grace(None), 2);
+        // Off by default: a held present reaches Streamline without this
+        // frame's depth and motion vector tags.
+        assert_eq!(parse_tag_drop_grace(None), 0);
         assert_eq!(parse_tag_drop_grace(Some("0")), 0);
         assert_eq!(parse_tag_drop_grace(Some(" 2 ")), 2);
         assert_eq!(parse_tag_drop_grace(Some("99")), 8);
-        assert_eq!(parse_tag_drop_grace(Some("x")), 2);
+        assert_eq!(parse_tag_drop_grace(Some("x")), 0);
+    }
+
+    #[test]
+    fn missing_depth_or_vectors_switch_dlssg_off_by_default() {
+        use super::{TagDrop, decide_tag_drop, parse_tag_drop_grace};
+        let grace = parse_tag_drop_grace(None);
+        // DLSS-G on, a Reflex frame, but no tagged depth/MV: never held on, so
+        // Streamline's present never looks for tags that were not given.
+        for streak in [0, 1, 7] {
+            assert!(!decide_tag_drop(true, true, streak, grace).hold_on, "streak {streak}");
+        }
+        assert_eq!(decide_tag_drop(false, true, 0, grace), TagDrop { hold_on: false, next_streak: 1 });
+    }
+
+    #[test]
+    fn dlssg_rearms_only_after_tagged_presents_follow_an_untagged_one() {
+        use super::{SL_REARM_AFTER_UNTAGGED, rearm_wait};
+        // An untagged present arms the wait; each tagged one after it stays off
+        // until the wait has run out, then DLSS-G is on again.
+        let mut wait = SL_REARM_AFTER_UNTAGGED;
+        let mut held = 0;
+        while let (true, next) = rearm_wait(wait) {
+            held += 1;
+            wait = next;
+        }
+        assert_eq!(held, SL_REARM_AFTER_UNTAGGED);
+        assert_eq!(rearm_wait(0), (false, 0));
+        // Frames that come with and without inputs in turn never re-arm.
+        let mut toggles = 0;
+        let mut on = false;
+        let mut wait = 0;
+        for tagged in (0..60).map(|i| i % 2 == 0) {
+            let now_on = if tagged {
+                let (off, next) = rearm_wait(wait);
+                wait = next;
+                !off
+            } else {
+                wait = SL_REARM_AFTER_UNTAGGED;
+                false
+            };
+            toggles += u32::from(now_on != on);
+            on = now_on;
+        }
+        assert!(toggles <= 2, "{toggles} slDLSSGSetOptions toggles across alternating frames");
+    }
+
+    #[test]
+    fn running_pool_releases_only_idle_stale_or_surplus_copies() {
+        use super::{KEEP_IDLE_COPIES, surplus_copies};
+        // (idle, shape): two in use at shape 1, idle ones at shapes 1 and 0.
+        let pool = [(false, 1), (true, 0), (true, 1), (true, 1), (false, 1), (true, 1), (true, 1), (true, 0)];
+        // A stale shape goes even without pressure; the current one stays.
+        assert_eq!(surplus_copies(&pool, false).as_slice(), &[1, 7]);
+        // Under pressure only KEEP_IDLE_COPIES idle pairs of the current shape stay.
+        let under = surplus_copies(&pool, true);
+        assert_eq!(under.as_slice(), &[1, 6, 7]);
+        let kept_idle = pool.iter().enumerate().filter(|(i, (idle, _))| *idle && !under.contains(i)).count();
+        assert_eq!(kept_idle, KEEP_IDLE_COPIES);
+        // Pairs in use are never named, and with none in use no shape is stale.
+        assert!(surplus_copies(&[(false, 0), (false, 1)], true).is_empty());
+        assert!(surplus_copies(&[(true, 0), (true, 1)], false).is_empty());
+    }
+
+    #[test]
+    fn a_present_after_a_stall_resets_dlssg_history() {
+        use super::{SL_STALL_US, stalled};
+        assert!(!stalled(0, 5_000_000), "the first present has nothing to stall from");
+        assert!(!stalled(1_000, 1_000 + 16_667));
+        assert!(!stalled(1_000, 1_000 + SL_STALL_US));
+        assert!(stalled(1_000, 1_000 + SL_STALL_US + 1));
+        assert!(!stalled(5_000, 1_000), "a clock that went back is not a stall");
     }
 
     #[test]

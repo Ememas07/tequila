@@ -574,11 +574,15 @@ pub(crate) fn creation_failed() {
 }
 
 // The dispatch reset arrives after this frame's bindings. Keep them on
-// a camera cut, but discard every address before a target rebuild.
+// a camera cut, but discard every address before a target rebuild, and
+// let the guide targets go there: the title is about to make its own
+// targets again, and the card need not hold the old size's guides beside
+// them (lists that recorded a conversion keep their own references).
 pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     if keep_frame.is_none() {
         crate::rrhit::invalidate();
+        release_unused_targets();
     }
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
@@ -676,7 +680,41 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
+/// Consecutive dispatches whose guides fell back to DLSS SR.
+static FALLBACK_RUN: AtomicU64 = AtomicU64::new(0);
+/// Dispatches in a row without guides (a cutscene, a loading or menu
+/// screen, a minigame camera that draws no G-buffer pass) after which the
+/// converted guide targets go, some 1.5 s at 60 fps: on a scene change the
+/// card gets their memory back instead of holding the old scene's guides.
+/// They are made again at the first frame that has guides.
+const IDLE_GUIDES_AFTER: u64 = 90;
+
+/// Whether the fallback run that has just reached `run` dispatches lets the
+/// guide targets go: once a run.
+const fn idle_guides_due(run: u64) -> bool {
+    run == IDLE_GUIDES_AFTER
+}
+
+/// The guides for this dispatch, or `None` where it takes DLSS SR; a long
+/// run of the latter releases the guide targets ([`IDLE_GUIDES_AFTER`]).
 pub(crate) fn gather(
+    list: &HostList,
+    render: [u32; 2],
+    flags: u32,
+    color: Option<&ID3D12Resource>,
+    depth: DepthGuide,
+) -> Option<Guides> {
+    let guides = gather_guides(list, render, flags, color, depth);
+    if guides.is_some() {
+        FALLBACK_RUN.store(0, Relaxed);
+    } else if idle_guides_due(FALLBACK_RUN.fetch_add(1, Relaxed) + 1) && TARGETS_LIVE.load(Relaxed) {
+        tracing::info!(dispatches = IDLE_GUIDES_AFTER, "Ray Reconstruction: no guides for a while; guide targets released");
+        release_unused_targets();
+    }
+    guides
+}
+
+fn gather_guides(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
@@ -853,6 +891,32 @@ mod tests {
         assert!(vram_defers(false, RR_MIN_BUDGET - 1, true, false));
         assert!(!vram_defers(false, 0, true, true), "unknown budget never defers");
         assert!(!vram_defers(true, small, true, true), "LARP_RR_FORCE=1 overrides");
+    }
+
+    #[test]
+    fn idle_guides_go_once_a_fallback_run_and_after_a_scene_change_only() {
+        // Short fallbacks (a camera cut, a frame or two without the G-buffer)
+        // keep the targets; a sustained run lets them go exactly once.
+        let due: Vec<u64> = (1..=IDLE_GUIDES_AFTER * 3).filter(|&run| idle_guides_due(run)).collect();
+        assert_eq!(due, [IDLE_GUIDES_AFTER]);
+        assert!(!idle_guides_due(0));
+        assert!(IDLE_GUIDES_AFTER >= 30, "never on a transient drop");
+    }
+
+    #[test]
+    fn released_guide_targets_are_not_released_twice() {
+        // `release_unused_targets` only acts while targets may be live, and
+        // a title frame reset (`reset_guides(None)`) clears that state.
+        TARGETS_LIVE.store(true, Relaxed);
+        reset_guides(None);
+        assert!(!TARGETS_LIVE.load(Relaxed));
+        release_unused_targets();
+        assert!(!TARGETS_LIVE.load(Relaxed));
+        // A camera cut keeps them.
+        TARGETS_LIVE.store(true, Relaxed);
+        reset_guides(Some(7));
+        assert!(TARGETS_LIVE.load(Relaxed));
+        TARGETS_LIVE.store(false, Relaxed);
     }
 
     #[test]
