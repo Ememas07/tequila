@@ -14404,8 +14404,9 @@ impl Host {
         let copyback_inline = !own && crate::copyback::inline();
         let mut inline_tail: Option<(&HostList, usize)> = None;
         // Lists whose card budget this submission's run leaves as their
-        // close left it ([`HostList::card_budget_submitted`]).
-        let mut budget_primes: Vec<&HostList> = Vec::new();
+        // close left it ([`HostList::card_budget_submitted`]). Inline: a
+        // submission's runs rarely hold more, and this is on every one.
+        let mut budget_primes: smallvec::SmallVec<[&HostList; 16]> = smallvec::SmallVec::new();
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
