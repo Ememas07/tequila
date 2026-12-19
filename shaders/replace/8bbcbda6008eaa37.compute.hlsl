@@ -113,6 +113,18 @@ SamplerState s5 : register(s5, space0);
 SamplerState s6 : register(s6, space0);
 SamplerComparisonState s7 : register(s7, space0);
 
+// Bit-exact finiteness guards: leave all finite values (including large HDR) unchanged,
+// and convert NaN/+-Inf to 0.0f so non-finite intermediates cannot leak into fog/bloom/DLSS.
+float finite_f(float v)
+{
+    return (asuint(v) & 0x7fffffffu) < 0x7f800000u ? v : 0.0f;
+}
+
+float3 finite_rgb(float3 v)
+{
+    return select((asuint(v) & 0x7fffffffu) < 0x7f800000u, v, 0.0f);
+}
+
 uint table1_slot(uint entry)
 {
     return min(t_tables.Load(((ud[1].y >> 5u) + entry) << 2u), NULL_SLOT);
@@ -371,11 +383,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float v572 = v565 * v565;
         float v584 = 0.07957747f * (1.0f - v572);
         float v605 = ((0.119366206f * (1.0f - v510)) * (1.0f / (2.0f + v510))) * v532;
-        float v609 = select(v553 == 0.0f, 0.0f, v553 * (1.0f / exp2(1.5f * log2(mad(v567, v528, 1.0f + v537)))));
+        // Clamp Henyey-Greenstein phase denominators above 0 so -O3 reassociation near cos(theta)=1
+        // (looking into the sun) cannot produce log2(<=0) -> NaN/Inf.
+        float v609 = select(v553 == 0.0f, 0.0f, v553 * (1.0f / exp2(1.5f * log2(max(1.0e-6f, mad(v567, v528, 1.0f + v537))))));
         float v613 = saturate(1.9098593f * (-0.5235988f + select(!(-0.0f >= v519), v541, v539)));
-        float v616 = mad(select(v584 == 0.0f, 0.0f, v584 * (1.0f / exp2(1.5f * log2(mad(v567, v565, 1.0f + v572))))) * mad(v519 * v519, v544, 1.0f), 1.0f / mad(1.0f + (v572 + v572), 0.33333334f * v544, 1.0f), -v609);
-        float v617 = cb128[160].y * (0.07957747f * select(v511 == 0.0f, 0.0f, v511 * (1.0f / exp2(1.5f * log2(mad(cb128[160].x, v567, 1.0f + v506))))));
-        float v620 = select(v605 == 0.0f, 0.0f, v605 * (1.0f / exp2(1.5f * log2(mad(cb130[6].w, v567, 1.0f + v510)))));
+        float v616 = mad(select(v584 == 0.0f, 0.0f, v584 * (1.0f / exp2(1.5f * log2(max(1.0e-6f, mad(v567, v565, 1.0f + v572)))))) * mad(v519 * v519, v544, 1.0f), 1.0f / mad(1.0f + (v572 + v572), 0.33333334f * v544, 1.0f), -v609);
+        float v617 = cb128[160].y * (0.07957747f * select(v511 == 0.0f, 0.0f, v511 * (1.0f / exp2(1.5f * log2(max(1.0e-6f, mad(cb128[160].x, v567, 1.0f + v506)))))));
+        float v620 = select(v605 == 0.0f, 0.0f, v605 * (1.0f / exp2(1.5f * log2(max(1.0e-6f, mad(cb130[6].w, v567, 1.0f + v510))))));
         float v621 = mad(exp2(-0.96067333f - v545), v616, v609);
         float v622 = asfloat(select(v527, asuint(cb128[71].x), asuint(cb128[71].y)));
         float v623 = v622 * v558.x;
@@ -1409,7 +1423,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float4 v2627 = t11.SampleLevel(s0, float3(v2621, v2622, 0.0f), 0.0f);
             uint v2632 = (ud[2].x >> 4u) & 12u;
             float4 v2634 = rs131.Load<float4>(144u + v2632);
-            float4 v2639 = t21.SampleLevel(s0, exp2(0.25f * log2(0.000125f * v664)), 0.0f);
+            // Avoid log2(negative) -> NaN UV when the march sample lies below world Z = 0.
+            float4 v2639 = t21.SampleLevel(s0, exp2(0.25f * log2(max(0.0f, 0.000125f * v664))), 0.0f);
             float v2655 = saturate(cb128[134].w * v664);
             float v2666 = mad(v2612 * (0.88622755f * (v2623.y - v2627.y)), v2655, v2612 * (0.88622755f * v2627.y));
             float v2668 = rs131.Load<float>(240u + v2632);
@@ -1472,7 +1487,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             }
             float v2783 = saturate(mad(cb128[148].z, max(max(v1652, v1651), v1650), -1.0f) * select(isinf(-2.0f), 2.0f, -2.0f)) * v1443;
             float v2787 = mad(-v2783, v2783, 1.0f);
-            float v2795 = 0.07957747f * select(v2787 == 0.0f, 0.0f, v2787 * (1.0f / exp2(1.5f * log2(mad(v567, v2783, mad(v2783, v2783, 1.0f))))));
+            float v2795 = 0.07957747f * select(v2787 == 0.0f, 0.0f, v2787 * (1.0f / exp2(1.5f * log2(max(1.0e-6f, mad(v567, v2783, mad(v2783, v2783, 1.0f)))))));
             if (0.0f < v1464)
             {
                 float4 v2800 = t7.SampleLevel(s0, float2(0.3125f * v1468, v613), 0.0f);
@@ -1821,8 +1836,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     v3754 = v3747;
                     [loop] for (;;)
                     {
-                        u1[uint3(v83, v84, v3754)] = float4(v3605, v3614, v3611, 0.0f);
-                        u0[uint3(v83, v84, v3754)] = float4(v3608, v3627, v3618, 1.0f);
+                        u1[uint3(v83, v84, v3754)] = float4(finite_rgb(float3(v3605, v3614, v3611)), 0.0f);
+                        u0[uint3(v83, v84, v3754)] = float4(finite_rgb(float3(v3608, v3627, v3618)), 1.0f);
                         uint v3755 = 1u + v3754;
                         if (v3755 == v3748)
                         {
@@ -1936,8 +1951,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             v3843 = v3828;
             [loop] for (;;)
             {
-                u1[uint3(v83, v84, v3843)] = float4(v3786, v3787, v3788, 0.0f);
-                u0[uint3(v83, v84, v3843)] = float4(v3800, v3801, v3802, select(asint(v3843) > asint(v3840), 0.0f, 1.0f));
+                u1[uint3(v83, v84, v3843)] = float4(finite_rgb(float3(v3786, v3787, v3788)), 0.0f);
+                u0[uint3(v83, v84, v3843)] = float4(finite_rgb(float3(v3800, v3801, v3802)), select(asint(v3843) > asint(v3840), 0.0f, 1.0f));
                 uint v3846 = 1u + v3843;
                 if (68u == v3846)
                 {
@@ -2038,28 +2053,36 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     bool v3987 = 0.0f < v3951;
     float v3988 = 1.0f / v3795;
     bool v3989 = 0.0f < v3795;
-    float v3997 = select(v3987, select(v3952 == 0.0f, 0.0f, v3952 * (1.0f / v3951)), v3952);
+    // Guard mean scattering distance and projection denominator against denorm/zero division
+    // so u7 motion vectors and depth never become NaN/Inf.
+    float v3997 = finite_f(select(v3987, select(v3952 == 0.0f, 0.0f, v3952 * (1.0f / v3951)), v3952));
     float v4007 = select(v3987 || (0.0f > v3951), v3997, v3969);
     float v4033 = rs130.Load<float>(4u + ((ud[2].x >> 2u) & 12u));
     float v4043 = cb131[12].x + (mad(v4007, v154, v303) + select(v3989, select(v3794 == 0.0f, 0.0f, v3794 * v3988), 0.0f));
     float v4044 = cb131[12].y + (mad(v4007, v155, v312) + select(v3989, select(v3793 == 0.0f, 0.0f, v3793 * v3988), 0.0f));
     float v4045 = cb131[12].z + (mad(v4007, v156, v316) + select(v3989, select(v3792 == 0.0f, 0.0f, v3792 * v3988), 0.0f));
     float v4052 = max(0.05f, saturate(mad(v462, cb128[161].x, cb128[161].y)));
-    float v4056 = v4033 * v3948;
+    float v4056 = finite_f(v4033 * v3948);
     float v4064 = cb131[29].x + mad(cb131[28].x, v4045, mad(cb131[27].x, v4044, cb131[26].x * v4043));
     float v4065 = cb131[29].y + mad(cb131[28].y, v4045, mad(cb131[27].y, v4044, cb131[26].y * v4043));
-    float v4066 = v4033 * v3950;
-    float v4067 = v4033 * v3949;
-    float v4068 = 1.0f / (cb131[29].w + mad(cb131[28].w, v4045, mad(cb131[27].w, v4044, cb131[26].w * v4043)));
+    float v4066 = finite_f(v4033 * v3950);
+    float v4067 = finite_f(v4033 * v3949);
+    float v4068d = cb131[29].w + mad(cb131[28].w, v4045, mad(cb131[27].w, v4044, cb131[26].w * v4043));
+    float v4068 = v4068d != 0.0f ? (1.0f / v4068d) : 0.0f;
+    float3 u5_rgb = finite_rgb(float3(v3984, v3985, v3983));
     u8[uint2(v69, v68)] = float4(v4056, v4067, v4066, 0.0f);
-    u6[uint2(v69, v68)] = float4(v4033 * v3962, v4033 * v3966, v4033 * v3967, 0.0f);
-    u5[uint2(v69, v68)] = float4(v3984, v3985, v3983, 0.0f);
-    u4[uint2(v69, v68)] = float4(v4052 * v3961, v4052 * v3963, v4052 * v3964, 0.0f);
-    u7[uint2(v69, v68)] = float4(mad(0.5f, select(v4064 == 0.0f, 0.0f, v4064 * v4068), 0.5f - v130), mad(-0.5f, select(v4065 == 0.0f, 0.0f, v4065 * v4068), 0.5f - v127), v3997, v3951 * (1.0f / max(1.0f, v3809)));
+    u6[uint2(v69, v68)] = float4(finite_rgb(float3(v4033 * v3962, v4033 * v3966, v4033 * v3967)), 0.0f);
+    u5[uint2(v69, v68)] = float4(u5_rgb, 0.0f);
+    u4[uint2(v69, v68)] = float4(finite_rgb(float3(v4052 * v3961, v4052 * v3963, v4052 * v3964)), 0.0f);
+    u7[uint2(v69, v68)] = float4(
+        finite_rgb(float3(mad(0.5f, select(v4064 == 0.0f, 0.0f, v4064 * v4068), 0.5f - v130),
+                          mad(-0.5f, select(v4065 == 0.0f, 0.0f, v4065 * v4068), 0.5f - v127),
+                          v3997)),
+        finite_f(v3951 * (1.0f / max(1.0f, v3809))));
     float4 v4094 = u3[uint2(v69, v68)];
-    u3[uint2(v69, v68)] = float4(max(0.000001f, v3789), v4094.y, v4094.z, v4094.w);
+    u3[uint2(v69, v68)] = float4(max(0.000001f, finite_f(v3789)), v4094.y, v4094.z, v4094.w);
     float4 v4098 = u2[uint2(v69, v68)];
-    u2[uint2(v69, v68)] = float4(mad(v4098.x, max(max(v3984, v3985), v3983), mad(0.0721f, v4066, mad(0.2125f, v4056, 0.7154f * v4067))), v4098.y, v4098.z, v4098.w);
+    u2[uint2(v69, v68)] = float4(finite_f(mad(v4098.x, max(max(u5_rgb.x, u5_rgb.y), u5_rgb.z), mad(0.0721f, v4066, mad(0.2125f, v4056, 0.7154f * v4067)))), v4098.y, v4098.z, v4098.w);
     u9[uint2(v69, v68)] = float4(0.0f, 0.0f, 0.0f, 0.0f);
     return;
 }

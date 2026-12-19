@@ -2021,8 +2021,10 @@ void run_copy(bool inc, uint lx, uint ly)
                 P float cx[4], cy[4], cz[4], cr[4];
                 [unroll] for (uint c = 0u; c < 4u; c++) {
                     uint o = c << 4u;
-                    float3 scl = cbv_row(b1a0, 0x90u).xyz;
-                    float3 off = cbv_row(b1a0, 0xd0u).xyz;
+                    // Restore cascade stride (+ o) lost during the cbv_row refactor so cascades 1..3
+                    // use their own scale/offset rows rather than repeating cascade 0.
+                    float3 scl = cbv_row(b1a0, 0x90u + o).xyz;
+                    float3 off = cbv_row(b1a0, 0xd0u + o).xyz;
                     cx[c] = mad(scl.x, px, off.x);
                     cy[c] = mad(scl.y, py, off.y);
                     cz[c] = mad(scl.z, pz, off.z);
