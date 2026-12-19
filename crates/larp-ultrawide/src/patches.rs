@@ -6,6 +6,7 @@
 #![allow(unsafe_code)]
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock, atomic::AtomicU8};
 
 use crate::options::{DisableUpscaling, Options};
 use crate::sys::*;
@@ -1032,6 +1033,7 @@ pub fn restore_exe() {
 unsafe extern "system" {
     fn VirtualQuery(a: *const c_void, i: *mut Mbi, n: usize) -> usize;
     fn ReadProcessMemory(p: *mut c_void, a: *const c_void, b: *mut c_void, n: usize, read: *mut usize) -> i32;
+    fn FlushInstructionCache(p: *mut c_void, a: *const c_void, n: usize) -> i32;
 }
 /// Copies n bytes, or None if any page is unreadable. Unlike a plain read it cannot fault: the host
 /// (Dar***) maps and reprotects memory on other threads, so a page checked readable can be gone a moment later.
@@ -1044,7 +1046,12 @@ fn peek(addr: usize, n: usize) -> Option<Vec<u8>> {
 
 /// VODKA: whether the patcher's writes may still land, for a host that has to size memory from the outcome
 /// ([`settle`]). The patcher claims it before its first write; a host that settles first closes it.
-pub(crate) struct Gate(std::sync::atomic::AtomicU8);
+pub(crate) struct Gate {
+    state: AtomicU8,
+    // Unset for standalone callers. Once opted in, never fall back to polling,
+    // even when loading fails or the host takes the pending options.
+    deferred: OnceLock<Mutex<Option<Options>>>,
+}
 
 impl Gate {
     const OPEN: u8 = 0;
@@ -1053,13 +1060,82 @@ impl Gate {
     const CLOSED: u8 = 3;
 
     pub(crate) const fn new() -> Self {
-        Self(std::sync::atomic::AtomicU8::new(Self::OPEN))
+        Self { state: AtomicU8::new(Self::OPEN), deferred: OnceLock::new() }
+    }
+
+    pub(crate) fn defer(&self) {
+        self.deferred.get_or_init(|| Mutex::new(None));
+    }
+
+    pub(crate) fn start(&'static self, o: Options) -> bool {
+        if let Some(pending) = self.deferred.get() {
+            *pending.lock().unwrap() = Some(o);
+            return true;
+        }
+        std::thread::Builder::new()
+            .name("ultrawide-patcher".into())
+            .spawn(move || memory_patcher(o, self))
+            .is_ok()
+    }
+
+    pub(crate) fn apply_now(&self, base: usize) -> std::io::Result<()> {
+        let Some(o) = self.deferred.get().and_then(|pending| pending.lock().unwrap().take()) else {
+            return Ok(());
+        };
+        // The loader has finished. A mismatch is final, never a reason to
+        // scan another module or retry after the host starts installing hooks.
+        let read = |rva, n| peek(base.wrapping_add(rva), n);
+        if self.closed() || read(0, 2).as_deref() != Some(b"MZ") {
+            return Ok(());
+        }
+        let Some(id) = image_id(&read).filter(|id| id.1 >= GAME_MIN_SIZE) else {
+            return Ok(());
+        };
+        if !is_game_image(id, &read) || !version_ok(&o, id) {
+            return Ok(());
+        }
+        match PatchMemory::default().list(&o, base, &read) {
+            Ok(list) => self.write(base, &list)?,
+            Err(bad) if bad.is_empty() => eprintln!("uw: unreadable game image; no ultrawide patches"),
+            Err(bad) => eprintln!("uw: game code differs at {}; no ultrawide patches", offsets(&bad)),
+        }
+        Ok(())
+    }
+
+    fn write(&self, base: usize, list: &[Patch]) -> std::io::Result<()> {
+        if !self.begin() {
+            eprintln!("uw: the host went on without the patches; none made");
+            return Ok(());
+        }
+        tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
+        let result = list.iter().try_for_each(|(at, _, new)| {
+            let to = base.wrapping_add(*at) as *mut c_void;
+            let mut old = 0;
+            // Never copy into a page if Windows refused write access. Publish
+            // success only after the original protections have been restored.
+            unsafe {
+                if VirtualProtect(to, new.len(), 0x40, &mut old) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                std::ptr::copy_nonoverlapping(new.as_ptr(), to.cast::<u8>(), new.len());
+                if VirtualProtect(to, new.len(), old, &mut old) == 0
+                    || FlushInstructionCache(-1isize as *mut c_void, to, new.len()) == 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+        self.finish(result.is_ok());
+        result?;
+        eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
+        Ok(())
     }
 
     /// The patcher, before its first write: false once the gate is closed (write nothing).
     pub(crate) fn begin(&self) -> bool {
         use std::sync::atomic::Ordering;
-        self.0
+        self.state
             .compare_exchange(
                 Self::OPEN,
                 Self::WRITING,
@@ -1070,12 +1146,12 @@ impl Gate {
     }
 
     /// The patcher, after its last write.
-    pub(crate) fn finish(&self) {
-        self.0.store(Self::IN, std::sync::atomic::Ordering::Release);
+    fn finish(&self, success: bool) {
+        self.state.store(if success { Self::IN } else { Self::CLOSED }, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn closed(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Acquire) == Self::CLOSED
+        self.state.load(std::sync::atomic::Ordering::Acquire) == Self::CLOSED
     }
 
     /// The host: true when every patch of the list is in (waiting while they are being written); false, and the
@@ -1083,7 +1159,7 @@ impl Gate {
     pub(crate) fn settle(&self) -> bool {
         use std::sync::atomic::Ordering;
         loop {
-            match self.0.compare_exchange(
+            match self.state.compare_exchange(
                 Self::OPEN,
                 Self::CLOSED,
                 Ordering::AcqRel,
@@ -1100,17 +1176,60 @@ impl Gate {
 /// The gate of this process's patcher.
 pub(crate) static GATE: Gate = Gate::new();
 
-pub fn memory_patcher(o: Options) {
+/// Keep allocations across standalone polling attempts. The loader path
+/// builds the same byte-verified list in a single pass.
+#[derive(Default)]
+struct PatchMemory {
+    hud: Option<(usize, usize)>,
+    hud_tried: bool,
+    pages: Option<(usize, usize)>,
+    pages_tried: bool,
+}
+
+impl PatchMemory {
+    fn list(&mut self, o: &Options, base: usize, read: Read) -> Result<Vec<Patch>, Vec<usize>> {
+        if !self.hud_tried && hud_k(o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
+            self.hud_tried = true;
+            self.hud = alloc_near(base, read, HUD_MEM).map(|m| (base, m));
+            if self.hud.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
+        }
+        // Memory below the image gets a negative RVA, held wrapped: rel() and the wrapping adds here take it.
+        let hud_at = self.hud.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
+        // VODKA (`hosted`) grows the page pool itself.
+        if !self.pages_tried && !o.hosted && pool_px(o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
+            self.pages_tried = true;
+            self.pages = alloc_near(base, read, PAGES_MEM).map(|m| (base, m));
+            if self.pages.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
+        }
+        let pages_at = self.pages.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
+        // Native: disable_upscaling, or the game's render scale is 1.0 already.
+        let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(read).is_some_and(|p| p.is_empty());
+        let mut extra = memory_only(o, hud_at, pages_at);
+        extra.extend(lighting(o, native, tiles::create_device as *const () as u64));
+        let extra_bad = differing(&extra, read);
+        let mut list = patch_list(o, read)?;
+        if extra_bad.is_empty() {
+            list.extend(extra);
+        } else {
+            eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad));
+        }
+        if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
+            eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
+        }
+        Ok(list)
+    }
+}
+
+fn memory_patcher(o: Options, gate: &Gate) {
     let start = std::time::Instant::now();
     // VODKA: built into vodka.exe, whose own image is large enough to look like a candidate; skip it.
     let own = unsafe { crate::sys::GetModuleHandleW(std::ptr::null()) } as usize;
-    let (mut hud_mem, mut hud_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, stub page)
-    let (mut pages_mem, mut pages_tried): (Option<(usize, usize)>, bool) = (None, false); // (image base, page array)
+    let mut memory = PatchMemory::default();
     let mut seen: Vec<(usize, (u32, u32), bool)> = vec![]; // (base, id, patchable)
     let mut bad: Vec<usize> = vec![]; // differing offsets
     // 30 min: a fork may prepare thousands of pipelines before it maps the game (VIctory-xmem: 8 min)
     while start.elapsed() < std::time::Duration::from_secs(1800) {
-        if GATE.closed() {
+        if gate.closed() {
             eprintln!("uw: the host went on without the patches; none made");
             return;
         }
@@ -1131,51 +1250,15 @@ pub fn memory_patcher(o: Options) {
                     }
                 };
                 if !ok { addr = m.base + m.size.max(0x1000); continue }
-                if !hud_tried && hud_k(&o).is_some() && read(SETVP, 6) == Some(hex("56574883ec68")) {
-                    hud_tried = true;
-                    hud_mem = alloc_near(base, &read, HUD_MEM).map(|m| (base, m));
-                    if hud_mem.is_none() { eprintln!("uw: no memory near the game for the HUD scale"); }
-                }
-                // Memory below the image gets a negative RVA, held wrapped: rel() and the wrapping adds here take it.
-                let hud_at = hud_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // VODKA (`hosted`) grows the page pool itself.
-                if !pages_tried && !o.hosted && pool_px(&o).is_some() && read(0x1d488b1, 5) == Some(hex("be602c0000")) {
-                    pages_tried = true;
-                    pages_mem = alloc_near(base, &read, PAGES_MEM).map(|m| (base, m));
-                    if pages_mem.is_none() { eprintln!("uw: no memory near the game for the page pool"); }
-                }
-                let pages_at = pages_mem.filter(|h| h.0 == base).map(|h| h.1.wrapping_sub(base));
-                // native: disable_upscaling, or the game's render scale is 1.0 already (a fork's VICTORY_RENDER_SCALE=1)
-                let native = o.disable_upscaling != DisableUpscaling::Off || full_render_scale(&read).is_some_and(|p| p.is_empty());
-                let mut extra = memory_only(&o, hud_at, pages_at);
-                extra.extend(lighting(&o, native, tiles::create_device as *const () as u64));
-                let extra_bad = differing(&extra, &read);
-                let list = patch_list(&o, &read).map(|mut l| {
-                    if extra_bad.is_empty() { l.extend(extra) } else { eprintln!("uw: game code differs at {}; HUD scale, menu and page pool patches left out", offsets(&extra_bad)) }
-                    l
-                });
-                if let Err(b) = &list && !b.is_empty() { bad = b.clone() }
-                if let Ok(list) = list {
-                    if o.disable_upscaling == DisableUpscaling::Full && list.iter().any(|(at, _, _)| *at == 0x007e_9421 || *at == 0x028e_f69a) {
-                        eprintln!("uw: disable_upscaling = full: disabled active FSR_4K/upscaler patch in memory");
-                    }
-                    // VODKA: nothing between begin and finish but the writes (a host settling waits for finish).
-                    if !GATE.begin() {
-                        eprintln!("uw: the host went on without the patches; none made");
+                match memory.list(&o, base, &read) {
+                    Ok(list) => {
+                        if let Err(error) = gate.write(base, &list) {
+                            eprintln!("uw: failed to patch the game in memory: {error}");
+                        }
                         return;
                     }
-                    tiles::GAME.store(base, std::sync::atomic::Ordering::Relaxed);
-                    for (at, _, new) in &list {
-                        let (to, mut old) = (base.wrapping_add(*at), 0u32);
-                        unsafe {
-                            VirtualProtect(to as *mut c_void, new.len(), 0x40, &mut old);
-                            std::ptr::copy_nonoverlapping(new.as_ptr(), to as *mut u8, new.len());
-                            VirtualProtect(to as *mut c_void, new.len(), old, &mut old);
-                        }
-                    }
-                    GATE.finish();
-                    eprintln!("uw: patched the game in memory at {base:#x} ({} patches)", list.len());
-                    return;
+                    Err(offsets) if !offsets.is_empty() => bad = offsets,
+                    Err(_) => {}
                 }
             }
             addr = m.base + m.size.max(0x1000);
@@ -1194,6 +1277,96 @@ pub fn memory_patcher(o: Options) {
 mod tests {
     use super::Gate;
 
+    #[cfg(windows)]
+    #[test]
+    fn deferred_patcher_waits_for_the_loader_and_restores_code_protection() {
+        use super::{BUILDS, CAVE2, FOV_HOOK, Options, VirtualAlloc, VirtualProtect, peek};
+        use std::ffi::c_void;
+        unsafe extern "system" {
+            fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
+        }
+
+        // Reserve a sparse fixture. Only the header and two FOV pages need
+        // backing. Keep the header off the allocation base so no standalone
+        // scanner running in another test can discover this image.
+        let (stamp, size, _) = BUILDS[0];
+        let allocation = unsafe { VirtualAlloc(std::ptr::null_mut(), size as usize + 4096, 0x2000, 1) };
+        assert!(!allocation.is_null());
+        let base = allocation as usize + 4096;
+        for rva in [0, FOV_HOOK, CAVE2] {
+            let page = (base + (rva & !4095)) as *mut c_void;
+            assert_eq!(unsafe { VirtualAlloc(page, 4096, 0x1000, 4) }, page);
+        }
+        let header = unsafe { std::slice::from_raw_parts_mut(base as *mut u8, 4096) };
+        header[..2].copy_from_slice(b"MZ");
+        header[0x3c] = 0x80;
+        header[0x80..0x84].copy_from_slice(b"PE\0\0");
+        header[0x88..0x8c].copy_from_slice(&stamp.to_le_bytes());
+        header[0xd0..0xd4].copy_from_slice(&size.to_le_bytes());
+        static HOST: Gate = Gate::new();
+        HOST.defer();
+        assert!(HOST.start(Options { fov: Some(1.2), ..Default::default() }));
+        // Simulate the loader finishing .text and restoring PAGE_EXECUTE_READ.
+        unsafe { std::ptr::write_bytes((base + CAVE2) as *mut u8, 0xcc, 64) };
+        let mut old = 0;
+        for rva in [FOV_HOOK, CAVE2] {
+            assert_ne!(unsafe { VirtualProtect((base + rva) as *mut _, 64, 0x20, &mut old) }, 0);
+        }
+        assert_eq!(peek(base + FOV_HOOK, 8), Some(vec![0; 8]));
+        assert!(HOST.deferred.get().unwrap().lock().unwrap().is_some());
+        HOST.apply_now(base).unwrap();
+        assert!(HOST.settle());
+        assert_eq!(peek(base + FOV_HOOK, 1), Some(vec![0xe9]));
+        assert_eq!(peek(base + CAVE2, 1), Some(vec![0xc5]));
+        for rva in [FOV_HOOK, CAVE2] {
+            assert_ne!(unsafe { VirtualProtect((base + rva) as *mut _, 64, 0x20, &mut old) }, 0);
+            assert_eq!(old, 0x20);
+        }
+        assert!(HOST.deferred.get().unwrap().lock().unwrap().is_none());
+        assert!(HOST.settle()); // Later capacity and settings queries agree.
+        assert_ne!(unsafe { VirtualFree(allocation, 0, 0x8000) }, 0);
+    }
+
+    #[test]
+    fn no_options_rejected_image_and_early_settle_never_wait_for_a_worker() {
+        static EMPTY: Gate = Gate::new();
+        EMPTY.defer();
+        EMPTY.apply_now(0).unwrap();
+        assert!(!EMPTY.settle());
+
+        for early in [false, true] {
+            static REJECTED: Gate = Gate::new();
+            static EARLY: Gate = Gate::new();
+            let gate = if early { &EARLY } else { &REJECTED };
+            gate.defer();
+            assert!(gate.start(super::Options { res: Some((3440, 1440)), ..Default::default() }));
+            if early {
+                assert!(!gate.settle());
+            }
+            gate.apply_now(0).unwrap();
+            assert!(!gate.settle());
+            assert!(!gate.begin());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_write_closes_the_gate_without_copying() {
+        let gate = Gate::new();
+        assert!(gate.write(0, &[(0, vec![0], vec![1])]).is_err());
+        assert!(!gate.settle());
+        assert!(!gate.begin());
+    }
+
+    #[test]
+    fn standalone_patcher_can_settle_without_an_image_ready_signal() {
+        static STANDALONE: Gate = Gate::new();
+        assert!(STANDALONE.start(super::Options { res: Some((3440, 1440)), ..Default::default() }));
+        assert!(STANDALONE.deferred.get().is_none());
+        assert!(!STANDALONE.settle());
+        assert!(STANDALONE.closed());
+    }
+
     #[test]
     fn the_gate_answers_what_went_in_and_stops_late_patches() {
         // Settled before the patcher wrote: no patches, and none later.
@@ -1205,7 +1378,7 @@ mod tests {
         // Settled after every write: in.
         let g = Gate::new();
         assert!(g.begin());
-        g.finish();
+        g.finish(true);
         assert!(g.settle());
         assert!(!g.closed());
         // Settled mid-write: waits for the last write, then in.
@@ -1217,7 +1390,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert!(!host.is_finished());
-        g.finish();
+        g.finish(true);
         assert!(host.join().unwrap());
     }
 

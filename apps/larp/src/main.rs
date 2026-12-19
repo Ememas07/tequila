@@ -17,13 +17,12 @@ mod pieces;
 mod poolfix;
 mod poolfull;
 mod rain;
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))] // Pool constants and refusal counters used by the stub tests.
 mod record_room;
 mod run;
 mod shader;
 mod subrender;
 mod thread_policy;
-#[allow(dead_code)]
 mod title_opt;
 mod translate;
 mod vehfree;
@@ -364,6 +363,8 @@ fn main() -> Result<()> {
         } => {
             // Mods load before the title is mapped and started, as LarpCity's do.
             if execute {
+                // Also covers unlisted resolutions with the ultrawide toggle off.
+                larp_ultrawide::defer_until_image_ready();
                 mods::start_ultrawide(exe.parent());
                 mods::load_mods();
             }
