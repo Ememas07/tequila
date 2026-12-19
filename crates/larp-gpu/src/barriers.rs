@@ -2132,6 +2132,79 @@ pub(crate) fn list_start_dedup_enabled() -> bool {
 /// (`LARP_COALESCE_MIXED_BARRIERS`, [`Batch::merge`]) since the start.
 pub(crate) static MIXED_COALESCED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// `LARP_COALESCE_REPEAT_BARRIERS` (default on; `0`/`off`/`false`/`no`
+/// turns it off): a title barrier call that repeats texture barriers the
+/// list's pending batch already holds joins that batch (one host `Barrier`
+/// call where the overlap made two), the repeats left out
+/// ([`repeats_pending`]). Of `LARP_COPY_BATCH_BARRIERS` (exact repeats in
+/// one call, [`repeats_earlier`]), the half across calls; nothing narrowed,
+/// no layout change dropped.
+pub(crate) fn repeat_barriers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = runtime_switch_on(std::env::var("LARP_COALESCE_REPEAT_BARRIERS").ok().as_deref());
+        tracing::info!(on, "barriers: repeated texture barriers join the pending batch (LARP_COALESCE_REPEAT_BARRIERS)");
+        on
+    })
+}
+
+/// Texture barriers left out of a pending batch they repeat
+/// (`LARP_COALESCE_REPEAT_BARRIERS`, [`Batch::merge`]) since the start.
+static REPEATS_JOINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether sync scope `after` (a SyncAfter) may reach sync scope `before`
+/// (a later barrier's SyncBefore), which chains that barrier behind the
+/// first. Any aggregate (ALL, DRAW, ALL_SHADING, NON_PIXEL_SHADING) on
+/// either side counts as reaching: conservative.
+fn sync_may_chain(after: u32, before: u32) -> bool {
+    const AGGREGATES: u32 = SYNC_ALL | SYNC_DRAW | SYNC_ALL_SHADING | 0x2000;
+    after != SYNC_NONE && before != SYNC_NONE && ((after | before) & AGGREGATES != 0 || after & before != 0)
+}
+
+/// Whether texture barrier `b`, the incoming call's entries `ahead` before
+/// it, joining a pending batch whose textures are `pending` (behind its
+/// globals from `pending[prefix..]` where `globals`, [`record_ordered`])
+/// orders nothing the batch does not, so it may be left out:
+///
+/// - `b` changes no layout and is no ordering boundary (no flags, no
+///   UNDEFINED, no NO_ACCESS, no split);
+/// - every pending entry naming a range of `b`'s that overlaps is `b`'s
+///   barrier exactly (sync, access, layout, flags): no transition of the
+///   range is pending;
+/// - one of them, `a`, names `b`'s range exactly or the whole texture,
+///   in the same group as `b` would stand (behind the globals, where the
+///   batch has any);
+/// - no other barrier between `a` and `b` (pending behind `a`, or ahead of
+///   `b` in its call) has a SyncAfter that may chain `b` behind it
+///   ([`sync_may_chain`]).
+///
+/// No command runs between pending barriers and a joining call (the list
+/// records its pending batch before any). `b` then waits for the same work
+/// `a` waits for, makes the same accesses available to the same scope and
+/// keeps the layout: it repeats `a` at the same point, as an exact repeat
+/// within one call does ([`repeats_earlier`]).
+fn repeats_pending(pending: &[Texture], prefix: usize, globals: bool, ahead: &[Texture], b: &Texture) -> bool {
+    if b.layout[0] != b.layout[1] || b.ordering_boundary() {
+        return false;
+    }
+    let same = |a: &Texture| a.sync == b.sync && a.access == b.access && a.layout == b.layout && a.flags == b.flags;
+    let mut last = None;
+    for (at, a) in pending.iter().enumerate() {
+        if a.resource != b.resource || !subresources_overlap(a.sub, b.sub) {
+            continue;
+        }
+        if !same(a) {
+            return false;
+        }
+        let names = a.sub == b.sub || (a.sub[0] == ALL_SUBRESOURCES && a.sub[1] == 0);
+        if names && (!globals || at >= prefix) {
+            last = Some(at);
+        }
+    }
+    let Some(last) = last else { return false };
+    pending[last + 1..].iter().chain(ahead).all(|c| same(c) || !sync_may_chain(c.sync[1], b.sync[0]))
+}
+
 /// Title barrier calls joined to the pending batch by [`globals_subsumed`]
 /// (`LARP_LIST_START_DEDUP`), and legacy UAV barriers left out or joined to
 /// the enhanced batch, since the start.
@@ -2583,7 +2656,14 @@ impl Batch {
     /// wait ahead of a texture transition: a global joining a batch with
     /// textures is recorded behind them ([`Batch::prefix`]).
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
-        self.merge(globals, textures, list_start_dedup_enabled(), mixed_barriers_enabled())
+        self.merge(globals, textures, list_start_dedup_enabled(), mixed_barriers_enabled(), repeat_barriers_enabled())
+    }
+
+    /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` and mixed
+    /// coalescing off and `LARP_COALESCE_REPEAT_BARRIERS` given.
+    #[cfg(test)]
+    fn try_merge_repeats(&mut self, globals: &[Global], textures: &[Texture], repeats: bool) -> bool {
+        self.merge(globals, textures, false, false, repeats)
     }
 
     /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` given and mixed
@@ -2593,14 +2673,14 @@ impl Batch {
     /// transition: the pending globals are recorded where they stood).
     #[cfg(test)]
     pub(crate) fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], subsume: bool) -> bool {
-        self.merge(globals, textures, subsume, false)
+        self.merge(globals, textures, subsume, false, false)
     }
 
     /// [`Batch::try_merge`] with `LARP_LIST_START_DEDUP` off and
     /// `LARP_COALESCE_MIXED_BARRIERS` given.
     #[cfg(test)]
     fn try_merge_mixed(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
-        self.merge(globals, textures, false, mixed)
+        self.merge(globals, textures, false, mixed, false)
     }
 
     /// `subsume` (`LARP_LIST_START_DEDUP`) is tried first: a covered global
@@ -2608,7 +2688,10 @@ impl Batch {
     /// (`LARP_COALESCE_MIXED_BARRIERS`) then lets a remaining global follow
     /// a texture-only prefix as its own later group: T,G and T,G,T but never
     /// G,T,G (two distinct global groups), never across a hazard.
-    fn merge(&mut self, globals: &[Global], textures: &[Texture], subsume: bool, mixed: bool) -> bool {
+    /// `repeats` (`LARP_COALESCE_REPEAT_BARRIERS`) lets a call without
+    /// globals whose entries naming pending ranges all repeat the batch
+    /// ([`repeats_pending`]) join it, those entries left out.
+    fn merge(&mut self, globals: &[Global], textures: &[Texture], subsume: bool, mixed: bool, repeats: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
@@ -2629,13 +2712,35 @@ impl Batch {
                 LIST_START_DEDUPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 globals = &[];
             }
-            if ordering_boundary(&self.globals, &self.textures)
-                || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
-            {
+            if ordering_boundary(&self.globals, &self.textures) || ordering_boundary(globals, textures) {
                 return false;
+            }
+            let overlaps = |b: &Texture| {
+                self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+            };
+            if textures.iter().any(overlaps) {
+                // `LARP_COALESCE_REPEAT_BARRIERS`: joins only where every
+                // entry naming a pending range repeats the pending batch
+                // ([`repeats_pending`]); those entries are left out below.
+                if !repeats
+                    || !globals.is_empty()
+                    || !textures.iter().enumerate().filter(|(_, b)| overlaps(b)).all(|(at, b)| {
+                        repeats_pending(&self.textures, self.prefix, !self.globals.is_empty(), &textures[..at], b)
+                    })
+                {
+                    return false;
+                }
+                let pending = self.textures.len();
+                let mut left_out = 0u64;
+                for b in textures {
+                    if self.textures[..pending].iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub)) {
+                        left_out += 1;
+                    } else {
+                        self.textures.push(*b);
+                    }
+                }
+                REPEATS_JOINED.fetch_add(left_out, std::sync::atomic::Ordering::Relaxed);
+                return true;
             }
             if !self.textures.is_empty() && !globals.is_empty() {
                 // G,T,G needs two distinct global groups. Never deduplicate
@@ -3805,9 +3910,11 @@ pub(crate) mod stats {
         let ever = |a: &std::sync::atomic::AtomicU64| a.load(Relaxed);
         tracing::debug!(
             "  since the start: {} read-to-read barriers left out (LARP_DEEP_BARRIERS), {} repeated texture barriers \
-             collapsed (LARP_COPY_BATCH_BARRIERS), {} copies into depth twins left out (LARP_STORE_PROVENANCE)",
+             collapsed (LARP_COPY_BATCH_BARRIERS), {} repeating a pending batch left out \
+             (LARP_COALESCE_REPEAT_BARRIERS), {} copies into depth twins left out (LARP_STORE_PROVENANCE)",
             ever(&super::IDENTITY_READS_ELIDED),
             ever(&super::REPEATS_COLLAPSED),
+            ever(&super::REPEATS_JOINED),
             ever(&crate::resource::TWIN_COPIES_LEFT_OUT),
         );
     }
@@ -4685,6 +4792,110 @@ mod tests {
             resource: resource as *mut core::ffi::c_void,
             sub: WHOLE,
             flags: 0,
+        }
+    }
+
+    /// A same-layout shader-resource barrier of `resource`, pixel shading
+    /// to `after`.
+    fn read_barrier(resource: usize, after: u32) -> Texture {
+        Texture {
+            sync: [SYNC_PIXEL_SHADING, after],
+            access: [ACCESS_SHADER_RESOURCE; 2],
+            layout: [LAYOUT_SHADER_RESOURCE; 2],
+            resource: resource as *mut core::ffi::c_void,
+            sub: WHOLE,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn repeat_barriers_join_the_pending_batch_left_out() {
+        let a = read_barrier(1, SYNC_PIXEL_SHADING);
+        let mut off = Batch::new(&[], &[a]);
+        assert!(!off.try_merge_repeats(&[], &[a], false), "off: the overlap keeps two calls");
+        let mut batch = Batch::new(&[], &[a]);
+        assert!(batch.try_merge_repeats(&[], &[a], true));
+        assert_eq!(batch.textures.len(), 1);
+        // One subresource of a texture the batch holds whole.
+        let one = Texture { sub: [3, 0, 0, 0, 0, 0], ..a };
+        assert!(batch.try_merge_repeats(&[], &[one], true));
+        assert_eq!(batch.textures.len(), 1);
+        // Entries naming other textures join as before; the repeat does not.
+        let other = read_barrier(2, SYNC_COMPUTE_SHADING);
+        assert!(batch.try_merge_repeats(&[], &[other, a], true));
+        assert_eq!(batch.textures.len(), 2);
+        assert!(batch.textures[1].resource == other.resource);
+    }
+
+    #[test]
+    fn repeat_barriers_never_drop_transitions_scopes_or_boundaries() {
+        let a = read_barrier(1, SYNC_PIXEL_SHADING);
+        let refused = |pending: &[Texture], incoming: &[Texture], globals: &[Global]| {
+            let mut batch = Batch::new(&[], pending);
+            let before = batch.textures.len();
+            let joined = batch.try_merge_repeats(globals, incoming, true);
+            assert_eq!(batch.textures.len(), before, "a refused merge leaves the batch intact");
+            !joined
+        };
+        // A pending transition of the range.
+        let into = Texture { layout: [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE], ..a };
+        assert!(refused(&[into], &[a], &[]));
+        // The incoming entry changes the layout, even repeating exactly.
+        assert!(refused(&[into], &[into], &[]));
+        // A different scope or access on either side.
+        assert!(refused(&[a], &[Texture { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], ..a }], &[]));
+        assert!(refused(&[a], &[Texture { access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS], ..a }], &[]));
+        // Discards stay ordering boundaries.
+        assert!(refused(&[a], &[Texture { flags: BARRIER_FLAG_DISCARD, ..a }], &[]));
+        // Only a pending subresource named, the whole texture incoming.
+        assert!(refused(&[Texture { sub: [3, 0, 0, 0, 0, 0], ..a }], &[a], &[]));
+        // A call with globals keeps its own place.
+        assert!(refused(&[a], &[a], &[global(SYNC_PIXEL_SHADING, ACCESS_SHADER_RESOURCE)]));
+    }
+
+    #[test]
+    fn repeat_barriers_keep_chains_through_barriers_between() {
+        let a = read_barrier(1, SYNC_PIXEL_SHADING);
+        // A barrier between `a` and its repeat whose SyncAfter reaches the
+        // repeat's SyncBefore would chain the repeat behind it: kept.
+        for after in [SYNC_PIXEL_SHADING, SYNC_ALL, SYNC_DRAW, SYNC_ALL_SHADING] {
+            let chain = read_barrier(2, after);
+            let chain = Texture { sync: [SYNC_COMPUTE_SHADING, after], ..chain };
+            let mut batch = Batch::new(&[], &[a, chain]);
+            assert!(!batch.try_merge_repeats(&[], &[a], true), "{after:#x}");
+            // Ahead of the repeat in its own call as well.
+            let mut batch = Batch::new(&[], &[a]);
+            assert!(!batch.try_merge_repeats(&[], &[chain, a], true), "{after:#x}");
+        }
+        // A barrier between that reaches no stage the repeat waits for.
+        let apart = Texture { sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING], ..read_barrier(2, 0) };
+        let mut batch = Batch::new(&[], &[a, apart]);
+        assert!(batch.try_merge_repeats(&[], &[a], true));
+        assert_eq!(batch.textures.len(), 2);
+        // One of the repeat's own barrier on another texture chains nothing new.
+        let twin = read_barrier(3, SYNC_PIXEL_SHADING);
+        let mut batch = Batch::new(&[], &[a, twin]);
+        assert!(batch.try_merge_repeats(&[], &[a], true));
+        assert_eq!(batch.textures.len(), 2);
+        // A global group stands between a texture prefix and the repeat.
+        let mut batch = Batch::new(&[], &[a]);
+        batch.globals = vec![global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS)];
+        batch.prefix = 1;
+        assert!(!batch.try_merge_repeats(&[], &[a], true));
+        // Behind the globals, as the repeat would stand: joined.
+        batch.prefix = 0;
+        assert!(batch.try_merge_repeats(&[], &[a], true));
+        assert_eq!(batch.textures.len(), 1);
+    }
+
+    #[test]
+    fn sync_chaining_is_conservative_for_aggregates() {
+        assert!(sync_may_chain(SYNC_PIXEL_SHADING, SYNC_PIXEL_SHADING));
+        assert!(!sync_may_chain(SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING));
+        assert!(!sync_may_chain(SYNC_NONE, SYNC_ALL));
+        for aggregate in [SYNC_ALL, SYNC_DRAW, SYNC_ALL_SHADING, 0x2000] {
+            assert!(sync_may_chain(aggregate, SYNC_COPY));
+            assert!(sync_may_chain(SYNC_COPY, aggregate));
         }
     }
 
