@@ -6,6 +6,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import tequilaLogoUrl from './assets/tequila-logo.png'
 import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { initLiquidGlass } from './liquid-glass'
+import { LAUNCHER_LANGUAGES, getLanguagePreference, readLanguagePreference, setLanguage, watchDom } from './i18n'
 import { playSignatureSplash } from './splash'
 import {
   advancedEngineFields,
@@ -1988,6 +1989,15 @@ function renderAppearanceSection(): string {
             <p class="setting-desc">Auto grows the launcher with its window, so a maximized window on a big screen gets bigger text and controls.</p>
           </div>
           <div class="setting-control-cell">${renderUiScaleControl()}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="setting-label-row">
+              <span class="setting-label">Language</span>
+            </div>
+            <p class="setting-desc">Language of the launcher. The game keeps its own language setting.</p>
+          </div>
+          <div class="setting-control-cell">${renderLanguageControl()}</div>
         </div>
         <div class="setting-row">
           <div class="setting-info">
@@ -4610,7 +4620,9 @@ function wireEvents(): void {
 
   app.addEventListener('change', event => {
     const target = event.target as HTMLInputElement | HTMLSelectElement
-    if (target.dataset.path) {
+    if (target.dataset.language !== undefined) {
+      void setLanguage(target.value)
+    } else if (target.dataset.path) {
       void changePath(target.dataset.path as keyof Paths | 'mfgUnlocker', target.value.trim())
     } else if (target.dataset.modToggle) {
       const enabled = (target as HTMLInputElement).checked
@@ -4919,6 +4931,14 @@ async function applyUiScale(): Promise<void> {
   }
 }
 
+function renderLanguageControl(): string {
+  const current = getLanguagePreference()
+  return `<select id="launcher-language" class="select-native" data-language aria-label="Language">${LAUNCHER_LANGUAGES.map(
+    ([value, name]) =>
+      `<option value="${value}"${value === current ? ' selected' : ''}${value === 'auto' ? '' : ' data-no-i18n'}>${esc(name)}</option>`,
+  ).join('')}</select>`
+}
+
 function renderUiScaleControl(): string {
   const current = readUiScale()
   return `<div class="segmented" role="radiogroup" aria-label="Interface size">${UI_SCALE_CHOICES.map(
@@ -5048,6 +5068,8 @@ function mountShell(): void {
 }
 
 async function main(): Promise<void> {
+  watchDom()
+  await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
