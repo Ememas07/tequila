@@ -159,8 +159,10 @@ float3 decode_oct_snorm2(float2 e)
 float3 decode_oct24(float3 rgb)
 {
     uint3 n8 = uint3(255.0f * rgb);
-    uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
-    float2 e = mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f);
+    // The middle UNORM8 byte straddles the two 12-bit coordinates.
+    uint lo = n8.x | ((n8.y & 15u) << 8u);
+    uint hi = (n8.y >> 4u) | (n8.z << 4u);
+    float2 e = mad(0.000488400517f, float2(lo, hi), -1.0f);
     return decode_oct_snorm2(e);
 }
 
@@ -217,11 +219,11 @@ float3 ts_hemi_oct_to_world(float3 n, float2 g)
         mad(ts.z, n.z, mad(ts.x, s * n.x, ts.y * n.y)));
 }
 
-void unpack_1bit_coat(float v, out float coatW, out float coatF0)
+void unpack_1bit_coat(float v, out float coatW, out bool highCoatF0)
 {
     uint q1 = (uint)mad(1.99218738f, v, 0.00392156886f);
     coatW  = saturate(2.00787401f * mad(-0.501960814f, (float)q1, v));
-    coatF0 = (q1 != 0u) ? 0.0799999982f : 0.0399999991f;
+    highCoatF0 = q1 != 0u;
 }
 
 float decode_srgb5(uint c)
@@ -422,8 +424,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     float3 Ncoat = float3(0.0f, 0.0f, 1.0f);
     float3 Nwet  = float3(0.0f, 0.0f, 1.0f);
     float3 Ndiff = float3(0.0f, 0.0f, 1.0f);
-    // Eyes never have SSS. Reuse its three lanes for the iris tangent
-    // across reflection classification. Other tangents need one scalar.
+    // Eyes never have SSS. Share the RGB lanes with the iris tangent
+    // from material decode through reflection classification.
     float3 irisTangentOrSss = 0.0f;
     float tangentRotation = 0.0f;
     float3 baseColor = float3(0.0f, 0.0f, 0.0f);
@@ -437,15 +439,16 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     float wetEff = 0.0f;
     float auxInvY = 0.0f;
     float coatWEff = 0.0f;
-    float coatF0 = 0.0399999991f;
+    bool highCoatF0 = false;
     float anisoClamped = 0.0f;
     uint lobe0 = 0u;
     bool hasSecLobe = false;
 
     {
         float wetThresh = f16tof32(matBuf.Load(matBias + 504u) >> 16u);
+        // 0.503921568 lies strictly between consecutive half values, so
+        // the difference cannot be zero or small enough to overflow its reciprocal.
         float wetScale = 1.0f / (0.503921568f - wetThresh);
-        wetScale = select(isinf(wetScale), abs(wetScale), wetScale);
 
         float4 gb1 = gb1Tex.Load(int3(pix, 0));
 
@@ -509,8 +512,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint gbufType = gbMetaY & 7u;
         bool isType2 = (gbufType == 2u);
 
-        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
-        float  rough0  = 1.0f - gbNorm.x;
         float3 N       = decode_oct24(gbNorm.yzw);
         // Eyes and cars can blend before lobe selection. Otherwise a dry
         // pixel cannot select Nwet, even when type 2 picks clearcoat.
@@ -519,6 +520,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         {
             Nwet = decode_oct24(gb1.xyz);
         }
+        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
+        float  rough0  = 1.0f - gbNorm.x;
         auxInvY = 1.0f - gbAux.y;
 
         // Material unpacker (unified replacement for L848..L2659).
@@ -532,7 +535,6 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         float  coatW        = 0.0f;
         float  sssRough     = 0.0f;
         float  carRough     = 0.0f;
-        float3 sssRgb       = float3(0.0f, 0.0f, 0.0f);
 
         if ((matFlags & 128u) != 0u)
         {
@@ -684,11 +686,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 coatRough = (float)((u8 >> 4u) & 15u) * 0.0666666701f;
                 uint q = matId == 15u ? (uint)(255.0f * gbExt.y)
                                      : (uint)mad(1.99218738f, gbExt.y, 0.00392156886f);
-                coatF0 = q != 0u ? 0.0799999982f : 0.0399999991f;
+                highCoatF0 = q != 0u;
             }
             else
             {
-                unpack_1bit_coat(gbSpec.w, coatW, coatF0);
+                unpack_1bit_coat(gbSpec.w, coatW, highCoatF0);
                 coatRough = select(matId == 1u, gbExt.x, select(matId == 14u, gbExt.w, gbExt.y));
             }
 
@@ -720,7 +722,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             if ((matFlags & 12u) == 12u)
             {
                 uint p16 = (((uint)(255.0f * gbExt.w)) << 8u) + (uint)(255.0f * gbExt.z);
-                sssRgb   = decode_rgb555_srgb(p16);
+                irisTangentOrSss = decode_rgb555_srgb(p16);
                 // Carry the SSS desaturation predicate through the reflection test.
                 flags |= select(p16 > 32767u, 1u << 19u, 0u);
                 if ((matFlags & 32u) == 0u)
@@ -735,11 +737,11 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             }
             else if (matId == 20u)
             {
-                sssRgb = sqrt(gb0.xyz) * gbExt.w;
+                irisTangentOrSss = sqrt(gb0.xyz) * gbExt.w;
             }
             else if (matId == 7u)
             {
-                sssRgb   = gbExt.xyz;
+                irisTangentOrSss = gbExt.xyz;
                 sssRough = gbExt.w;
             }
         }
@@ -765,9 +767,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         // A signed conversion keeps these floats local to the lobe test.
         float ignLobe = eval_ign(float2(int2(pix)), (float)((frame1520 + 18u) & 63u));
 
-        bool wetPick = hasWet & ((ignLobe < saturate(5.0f * wetEff)) | hasBit10);
-        // IGN is nonnegative, and coatWEff is zero without bit 0.
-        bool coatPick = !hasBit10 & (ignLobe < saturate(coatWEff + coatWEff));
+        // IGN is in [0, 1), so clamping either threshold cannot change the comparison.
+        bool wetPick = hasWet & ((ignLobe < 5.0f * wetEff) | hasBit10);
+        bool coatPick = !hasBit10 & (ignLobe < coatWEff + coatWEff);
         bool primaryWet = select(isType2, coatPick & hasWet, wetPick);
         specN = select(primaryWet, Nwet, select(coatPick, Ncoat, Nbase));
 
@@ -776,7 +778,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         bool hasSss = false;
         if (hasBit3)
         {
-            float3 sssEff = sssRgb * auxInvY;
+            float3 sssEff = irisTangentOrSss * auxInvY;
             if (notUnderwater)
             {
                 sssEff *= (1.0f - wetEff);
@@ -973,8 +975,10 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             }
             if ((flags & 1u) != 0u)
             {
-                float f  = sqrt(coatF0);
-                float k  = (1.0f + f) / (1.0f - f);
+                // Both possible Fresnel factors are compile-time constants.
+                const float lo = sqrt(0.0399999991f);
+                const float hi = sqrt(0.0799999982f);
+                float k = select(highCoatF0, (1.0f + hi) / (1.0f - hi), (1.0f + lo) / (1.0f - lo));
                 float a  = 1.0f - k;
                 float b  = 1.0f + k;
                 float3 sc = sqrt(alb);
