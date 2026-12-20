@@ -1871,8 +1871,7 @@ pub(crate) struct CopyLocation {
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
-/// buffer filled at submission. Texture to buffer (read back) is not done
-/// yet.
+/// buffer filled at submission. Texture to buffer uses `read_back`.
 extern "system" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
@@ -2083,9 +2082,15 @@ fn read_back(
         return Err("a destination corner other than the footprint's");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
+    // SAFETY: the title passes a six-coordinate source box or null.
+    let region = unsafe { source_box.as_ref() }.copied();
+    if region.is_some_and(|[x, y, z, r, b, end]| x >= r || y >= b || z >= end) {
+        return Ok(());
+    }
+    let (footprint, size, rows) = dst.footprint.host_rows(region).ok_or("invalid read-back footprint or box")?;
+    // The direct GPU path binds the entire placed footprint. Keep its
+    // bounds and ownership checks independent of the smaller CPU write.
+    let bytes = dst.footprint.bytes().ok_or("an unknown format")?;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     // A buffer object of `crate::bufobj`'s class there leaves it: the texels
     // go to title memory.
@@ -2153,7 +2158,7 @@ fn read_back(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
+            "read back of {:?} sub {} into buffer {:?}+{:#x}: footprint {bytes} bytes box {region:?}",
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
@@ -2166,7 +2171,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, data, rows);
     Ok(())
 }
 

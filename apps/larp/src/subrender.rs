@@ -676,20 +676,17 @@ mod tests {
     }
 
     #[test]
-    fn mirror_weights_are_copied_once_for_the_current_split() {
+    fn mirror_weights_are_shared_only_within_the_current_split() {
         for role in [1, 4] {
             let mut src = std::array::from_fn::<u8, MIRROR_BYTES, _>(|i| i as u8);
             let original = src;
-            let mut pending = MirrorWeights::capture(role, 23, 9, &src);
+            let pending = MirrorWeights::capture(role, 23, 9, &src);
             src.fill(0);
-            let weights = MirrorWeights::take_for(&mut pending, 23).unwrap();
+            let weights = MirrorWeights::for_epoch(pending, 23).unwrap();
             assert_eq!(weights.id, 9);
             assert_eq!(weights.bytes, original);
-            assert!(MirrorWeights::take_for(&mut pending, 23).is_none());
-
-            // B skipped the mirror block last frame. Never reuse the old taps.
-            let mut skipped = Some(weights);
-            assert!(MirrorWeights::take_for(&mut skipped, 24).is_none());
+            assert!(MirrorWeights::for_epoch(pending, 24).is_none());
+            assert_eq!(MirrorWeights::for_epoch(pending, 23).unwrap().bytes, original);
         }
         let data = [0; MIRROR_BYTES];
         for role in [0, 2, 3] {
@@ -1776,7 +1773,9 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert!(inject_p11_split(list.addr(), base));
+        assert!(!inject_p11_split(list.addr(), base, false));
+        assert_eq!(list.ring(), ring);
+        assert!(inject_p11_split(list.addr(), base, true));
         assert_eq!(list.ring(), [ring[0], ring[1], P11_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(P11_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(P11_IN_FLIGHT.load(Ordering::Acquire), P11_PART_A | P11_PART_B);
@@ -1789,11 +1788,11 @@ mod tests {
         // P11 Part B still in flight: no reuse of `P11_B_PHASE` this frame.
         release_split_part(&P11_IN_FLIGHT, P11_PART_A);
         let next = FakeList::new(&ring);
-        assert!(!inject_p11_split(next.addr(), base));
+        assert!(!inject_p11_split(next.addr(), base, true));
         assert_eq!(next.ring(), ring);
 
         release_split_part(&P11_IN_FLIGHT, P11_PART_B);
-        assert!(inject_p11_split(next.addr(), base));
+        assert!(inject_p11_split(next.addr(), base, true));
         assert!(take_split_source(&P11_SRC_PHASE, at(&first)));
         P11_IN_FLIGHT.store(0, Ordering::Release);
     }
@@ -1983,6 +1982,43 @@ mod tests {
     }
 
     #[test]
+    fn p11_split_requires_explicit_opt_in() {
+        assert!(!parse_p11_split(None));
+        for value in ["", "0", "false", "off", "NO", "auto", "2"] {
+            assert!(!parse_p11_split(Some(value)));
+        }
+        for value in ["1", "true", " ON ", "Yes"] {
+            assert!(parse_p11_split(Some(value)));
+        }
+    }
+
+    #[test]
+    fn mirror_snapshot_reaches_b_and_c_in_either_order_after_the_handoff() {
+        let _guard = LIGHT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mode = ThreeWaySync::Past46;
+        for (producer, order) in [(1, [2, 3]), (4, [3, 2])] {
+            let epoch = light_sync_reset(true);
+            TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+            let bytes = [producer; MIRROR_BYTES];
+            record_mirror_weights(producer, 9, &bytes);
+            assert!(!part_c_mirrors_ready(mode));
+            light_signal_past_46();
+            assert!(!part_c_mirrors_ready(mode));
+            light_signal_part_a1_done();
+            assert!(part_c_mirrors_ready(mode));
+            for role in order {
+                TLS_LIGHT_ROLE.with(|c| c.set(role));
+                let weights = mirror_weights_for_worker().unwrap();
+                assert_eq!((weights.epoch, weights.id, weights.bytes), (epoch, 9, bytes));
+            }
+            TLS_LIGHT_EPOCH.with(|c| c.set(epoch.wrapping_add(1)));
+            assert!(!part_c_mirrors_ready(mode));
+            assert!(mirror_weights_for_worker().is_none());
+        }
+        TLS_LIGHT_ROLE.with(|c| c.set(0));
+    }
+
+    #[test]
     fn unsynchronized_part_c_is_never_injected() {
         for value in ["none", "0", "OFF"] {
             assert!(!allow_three_way(parse_three_way_sync(Some(value)), None));
@@ -2007,7 +2043,7 @@ mod tests {
             TLS_LIGHT_ROLE.with(|c| c.set(role));
             record_mirror_weights(role, 9, &[role; MIRROR_BYTES]);
             light_signal_past_46();
-            assert!(take_mirror_weights().is_none(), "only B may consume the weights");
+            assert!(mirror_weights_for_worker().is_none(), "only B and C consume the weights");
             release_split_part(&in_flight, mask & !LIGHT_PART_B);
 
             // Delay B until the next frame has tried to split and uploaded
@@ -2018,9 +2054,7 @@ mod tests {
             let b = std::thread::spawn(move || {
                 TLS_LIGHT_ROLE.with(|c| c.set(2));
                 TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
-                let first = take_mirror_weights().unwrap();
-                assert!(take_mirror_weights().is_none());
-                first
+                mirror_weights_for_worker().unwrap()
             });
             let weights = b.join().unwrap();
             assert_eq!(weights.id, 9);
@@ -2390,7 +2424,7 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         (false, false, false)
     };
     let p11_split = if base != 0 && p11_split_installed() {
-        inject_p11_split(list, base)
+        inject_p11_split(list, base, p11_split_enabled())
     } else {
         false
     };
@@ -3977,14 +4011,17 @@ fn rt_phase_boost_enabled() -> bool {
     })
 }
 
+// P11-B can start at A's entry, before A finishes its scene writes.
+fn parse_p11_split(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
 fn p11_split_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_P11_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
+    *ON.get_or_init(|| parse_p11_split(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4382,6 +4419,12 @@ fn light_wait_part_c(mode: ThreeWaySync, timeout: Option<std::time::Duration>) {
     light_wait(WAITER_C, PART_A1_DONE | part_c_markers(mode), timeout);
 }
 
+fn part_c_mirrors_ready(mode: ThreeWaySync) -> bool {
+    let need = PART_A1_DONE | PAST_46 | part_c_markers(mode);
+    LIGHT_MARKERS.load(Ordering::Acquire) & need == need
+        && SPLIT_EPOCH.load(Ordering::Acquire) == TLS_LIGHT_EPOCH.with(Cell::get)
+}
+
 fn light_wait_at_4e(role: u8) {
     if role == 2 {
         light_wait(WAITER_B, PART_A_DONE, None);
@@ -4612,8 +4655,8 @@ fn p11_wait_ready() {
 /// non-null `dep_sem`, `P11-A` keeps it and signals `P11_READY` immediately
 /// upon passing the semaphore wait (`lpt_exec_task` entry), while `P11-B`
 /// waits on `P11_READY` if `dep_sem` wasn't already signaled.
-fn inject_p11_split(list: usize, base: usize) -> bool {
-    if list == 0 || !p11_split_enabled() {
+fn inject_p11_split(list: usize, base: usize, enabled: bool) -> bool {
+    if list == 0 || !enabled {
         return false;
     }
     // SAFETY: called on the single Render thread at entry of `run_phases(list)`.
@@ -4830,12 +4873,6 @@ extern "C" fn on_light_at_3f(this_ptr: usize, out_rdi: *mut usize) -> usize {
             bind_cbv_1();
             bind_cbv_2();
             bind_gi_cbv();
-            // `#22`: Part C records the deferred mirror composite, whose CBVs
-            // were only bound on Part A's `gctx`; without them planar and
-            // interior mirrors resolve black under 3/4-way split lighting.
-            if role == 3 && gctx != 0 {
-                rebind_deferred_mirror_cbvs(base, gctx, None);
-            }
         }
         // Part A2 (`0x15b5120..0x15b59ea`) tests `dil` computed in Part A1
         // (`0x15b4dd8..0x15b4e09`) three times before `0x15b59ed: mov rdi, rbx`.
@@ -4991,7 +5028,24 @@ extern "C" fn on_light_at_63b4() -> usize {
         return LPT_BASE.load(Ordering::Relaxed) + 0x015B_6D84;
     }
     if role == 3 {
-        light_wait_part_c(lighting_3way_sync(), (tier == 4).then_some(std::time::Duration::from_secs(1)));
+        let mode = lighting_3way_sync();
+        light_wait_part_c(mode, (tier == 4).then_some(std::time::Duration::from_secs(1)));
+        // A/A2 owns the mirror globals until the handoff. A timeout or
+        // stale waiter must not read them while setup is still in progress.
+        if part_c_mirrors_ready(mode) {
+            let base = LPT_BASE.load(Ordering::Relaxed);
+            let exact = mirror_weights_for_worker();
+            // SAFETY: Part C's prolog installed this worker's TLS and gctx.
+            unsafe {
+                let gctx = *((read_tls_base() + 0x12A8) as *const usize);
+                if gctx != 0 {
+                    if let Some(weights) = exact {
+                        bind_mirror_weights(weights);
+                    }
+                    rebind_deferred_mirror_cbvs(base, gctx, exact.map(|w| w.id));
+                }
+            }
+        }
     }
     0
 }
@@ -5045,11 +5099,11 @@ impl MirrorWeights {
         Some(Self { epoch, id, bytes: data.try_into().ok()? })
     }
 
-    fn take_for(pending: &mut Option<Self>, epoch: u64) -> Option<Self> {
-        pending.take().filter(|w| w.epoch == epoch)
+    fn for_epoch(snapshot: Option<Self>, epoch: u64) -> Option<Self> {
+        snapshot.filter(|w| w.epoch == epoch)
     }
 
-    /// SAFETY: gctx is B's active context. The two functions must implement
+    /// SAFETY: gctx is the consuming worker's active context. The two functions must implement
     /// the title's upload and notification ABI checked at 0x25e851b..0x25e854a.
     unsafe fn bind(&self, gctx: usize, upload: UploadConstants, notify: NotifyConstants) {
         let slot = (self.id >> 2) as usize;
@@ -5067,7 +5121,7 @@ fn record_mirror_weights(role: u8, id: u32, data: &[u8]) {
 }
 
 /// Replaces `0x25e852e: call 0x4e3d460` (the mirror weights upload): a
-/// split part A / A2 keeps an exact copy of the 48 bytes for Part B.
+/// split part A / A2 keeps an exact copy of the 48 bytes for B and C.
 extern "system" fn light_mirror_weights(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: the original call and its stack source are checked before installation.
@@ -5081,20 +5135,21 @@ extern "system" fn light_mirror_weights(ctx: usize, id: u32, src: *const u8, len
     upload(ctx, id, src, len)
 }
 
-/// Part B only: waits for `PAST_46` (A / A2 is then past its mirror setup)
-/// and takes this split's weights, never an older split's.
-fn take_mirror_weights() -> Option<MirrorWeights> {
-    if TLS_LIGHT_ROLE.with(Cell::get) != 2 {
-        return None;
+/// B and C may arrive in either order. Each uploads the same snapshot
+/// into its own context after its producer wait.
+fn mirror_weights_for_worker() -> Option<MirrorWeights> {
+    match TLS_LIGHT_ROLE.with(Cell::get) {
+        2 => light_wait_past_46(),
+        3 => {} // on_light_at_63b4 already waited for Part C's producers.
+        _ => return None,
     }
-    light_wait_past_46();
     let epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-    MirrorWeights::take_for(&mut MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()), epoch)
+    MirrorWeights::for_epoch(*MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()), epoch)
 }
 
 fn bind_mirror_weights(weights: MirrorWeights) {
     let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: called on B's worker inside the mirror block with live TLS.
+    // SAFETY: called on B or C's worker with live TLS after the producer wait.
     unsafe {
         let gctx = *((read_tls_base() + 0x12A8) as *const usize);
         if gctx != 0 {
@@ -5113,7 +5168,7 @@ fn bind_mirror_weights(weights: MirrorWeights) {
 /// them. A CBV the exact copy already bound is not recomputed.
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     let part_b = TLS_LIGHT_ROLE.with(Cell::get) == 2;
-    let exact = take_mirror_weights();
+    let exact = mirror_weights_for_worker();
     if let Some(weights) = exact {
         bind_mirror_weights(weights);
     }

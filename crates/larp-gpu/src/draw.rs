@@ -2669,13 +2669,11 @@ impl PromotedStageCache {
         stage_ptr: usize,
         pso_raw: usize,
         compute: bool,
-        texture_writes_now: u64,
-        stage_moved_now: u64,
+        now: PromotedStageEpoch,
     ) -> bool {
         let tables = &pending.tables[..usize::from(pending.table_count)];
         if !pending.all_steady
-            || texture_writes_now != pending.epoch.texture_writes
-            || stage_moved_now != pending.epoch.stage_moved
+            || now != pending.epoch
             || !persistent_tables_unchanged(tables)
         {
             return false;
@@ -2786,6 +2784,26 @@ fn promoted_mirror_source(list: &HostList, address: u64, len: u64) -> PromotedSo
     promoted_source(address, len, list.defers_gpu_write(address, len), |from, to| {
         crate::host::late() && crate::host::flights_write(from, to)
     })
+}
+
+/// A fixed offset can be inside the 64 KiB root window but outside this
+/// draw's descriptor. The table metadata uses dwords, eight per entry.
+fn fixed_cbv_padding(reads: &[(u8, u32, u32, u32)], slot: u8, entry: u32, size: u32) -> Option<u64> {
+    let dword = entry.checked_mul(8)?;
+    let &(_, _, end, _) = reads.iter().find(|r| (r.0, r.1) == (slot, dword))?;
+    (end > size && end <= 0x1_0000).then(|| u64::from(end).next_multiple_of(256))
+}
+
+#[test]
+fn promoted_cbv_padding_follows_the_bound_view_and_fixed_read_end() {
+    let reads = [(1, 16, 16, 0), (2, 8, 256, 0), (2, 16, 260, 0), (2, 24, 65536, 0)];
+    assert_eq!(fixed_cbv_padding(&reads, 2, 2, 256), Some(512));
+    assert_eq!(fixed_cbv_padding(&reads, 2, 2, 260), None);
+    assert_eq!(fixed_cbv_padding(&reads, 2, 1, 16), Some(256));
+    assert_eq!(fixed_cbv_padding(&reads, 1, 2, 16), None);
+    assert_eq!(fixed_cbv_padding(&reads, 2, 3, 32), Some(65536));
+    assert_eq!(fixed_cbv_padding(&reads, 2, 4, 32), None);
+    assert_eq!(fixed_cbv_padding(&reads, 2, u32::MAX, 16), None);
 }
 
 #[test]
@@ -9082,7 +9100,9 @@ impl State {
                 } else {
                     for &(table_slot, entry, param) in &stage.promoted_cbvs {
                         let mut steady = true;
-                        let Ok(gpu) = self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady) else {
+                        let Ok(gpu) = self.promoted_cbv_gpu_tracked(
+                            list, compute, table_slot, entry, &t.host.constant_reads, &mut steady,
+                        ) else {
                             return false;
                         };
                         if let Some(pending) = &mut pending_cache {
@@ -9094,14 +9114,24 @@ impl State {
                 }
             }
             if let Some(pending) = &pending_cache {
+                // Resolving arguments can refresh buffers, write textures or
+                // publish new descriptors. Recheck the list and stage before
+                // certifying these addresses for either cache.
+                let (list_id, refresh_epoch) = list.refresh_key();
+                let now = PromotedStageEpoch {
+                    list_id,
+                    refresh_epoch,
+                    indirect_epoch: list.indirect_epoch(),
+                    stage_seq: crate::descriptor::stage::seq(),
+                    stage_moved: crate::descriptor::stage::moved(),
+                    published: crate::descriptor::stage::published(),
+                    texture_writes: list.texture_writes(),
+                    objects_emptied: self.seen.objects_emptied,
+                    live_serial: list_ctx.map_or(0, |_| self.live.serial()),
+                    heap_key: list_ctx.map_or(self.heaps[0], |c| c.2),
+                };
                 let steady = self.promoted_stage_cache.finish(
-                    pending,
-                    promoted_srv_shifts,
-                    stage_ptr,
-                    pso_raw,
-                    compute,
-                    list.texture_writes(),
-                    crate::descriptor::stage::moved(),
+                    pending, promoted_srv_shifts, stage_ptr, pso_raw, compute, now,
                 );
                 fast_bind &= steady;
                 if fast_bind {
@@ -11382,7 +11412,7 @@ impl State {
     #[cfg(test)]
     fn promoted_cbv_gpu(&mut self, list: &HostList, compute: bool, table_slot: u8, entry: u32) -> Result<u64, UploadUnavailable> {
         let mut steady = true;
-        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady)
+        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &[], &mut steady)
     }
 
     fn promoted_cbv_gpu_tracked(
@@ -11391,6 +11421,7 @@ impl State {
         compute: bool,
         table_slot: u8,
         entry: u32,
+        reads: &[(u8, u32, u32, u32)],
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
@@ -11405,6 +11436,21 @@ impl State {
             },
             None => return Ok(crate::shadow::zeros().unwrap_or(0)),
         };
+        // Check before direct binding or looking up (address, size). A
+        // different shader may have cached a shorter copy of the same view.
+        if address != 0 && size != 0 && let Some(need) = fixed_cbv_padding(reads, table_slot, entry, size) {
+            *steady_out = false;
+            let len = u64::from(size);
+            if let Some(shadow) = self.promoted_constant_shadow(list, address, len)? {
+                return list.card_srv_padded(shadow, address, len, need).ok_or(UploadUnavailable);
+            }
+            let (_, _, gpu, to) = list.scratch_view(need).ok_or(UploadUnavailable)?;
+            // SAFETY: the fill owns the prefix, the rest of this fresh
+            // allocation is mapped and reserved through the final read.
+            unsafe { std::ptr::write_bytes(to.add(size as usize), 0, (need - len) as usize) };
+            list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+            return Ok(gpu);
+        }
         self.promoted_constant_gpu(list, address, size, steady_out)
     }
 
@@ -12285,6 +12331,9 @@ impl State {
             && self.seen.named.test(n)
             && self.seen.ready(list, n, kind, q.texture).is_some()
         {
+            if uav {
+                *steady_out = false;
+            }
             let actual = host.slot_shape(q.index);
             let shift = host.slot_shift(q.index);
             self.staged_memo.insert(key, q.index, q.texture, actual, shift);
@@ -16921,6 +16970,15 @@ mod tests {
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
         assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), first);
+        // A different shader reading this same 16-byte descriptor through
+        // byte 260 cannot reuse the first shader's 256-byte scratch block.
+        let mut steady = true;
+        let padded = state.promoted_cbv_gpu_tracked(&list, false, 0, 0, &[(0, 0, 260, 0)], &mut steady).unwrap();
+        assert_ne!(padded, first);
+        assert_ne!(padded, 0);
+        assert_eq!(padded % 256, 0);
+        assert!(!steady);
+        assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
         // A loose window starting in the null page is declined. No memory
         // at this synthetic address is read or submitted.
         assert!(crate::shadow::find(0x10004, 16).is_none());
@@ -19058,7 +19116,7 @@ mod promoted_stage_cache_tests {
         let mut pending = PendingStage::new(epoch, tables, 1);
         pending.push(PromotedStageArg { value: srv_val, param: 1, kind: Arg::Srv }, true);
         pending.push(PromotedStageArg { value: cbv_val, param: 2, kind: Arg::Cbv }, true);
-        assert!(cache.finish(&pending, shifts, stage_ptr, pso_raw, compute, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.finish(&pending, shifts, stage_ptr, pso_raw, compute, epoch));
         snap
     }
 
@@ -19412,8 +19470,7 @@ mod promoted_stage_cache_tests {
             0x5000,
             0x9000,
             false,
-            epoch.texture_writes,
-            epoch.stage_moved,
+            epoch,
         );
         (value, false, inserted)
     }
@@ -19712,7 +19769,7 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
-    fn finish_refuses_changed_texture_writes_or_stage_moves() {
+    fn finish_refuses_epoch_changes_during_resolution() {
         let mut state = State::default();
         state.set_table_noted(false, 0, 0x2000, Some(0xAA));
         let epoch = make_epoch();
@@ -19721,9 +19778,18 @@ mod promoted_stage_cache_tests {
         tables[0] = snap;
         let pending = PendingStage::new(epoch, tables, 1);
         let cache = &mut state.promoted_stage_cache;
-        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes + 1, epoch.stage_moved));
-        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved + 1));
-        assert!(cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved));
+        for changed in [
+            PromotedStageEpoch { texture_writes: epoch.texture_writes + 1, ..epoch },
+            PromotedStageEpoch { stage_moved: epoch.stage_moved + 1, ..epoch },
+            PromotedStageEpoch { refresh_epoch: epoch.refresh_epoch + 1, ..epoch },
+            PromotedStageEpoch { indirect_epoch: epoch.indirect_epoch + 1, ..epoch },
+            PromotedStageEpoch { stage_seq: epoch.stage_seq + 1, ..epoch },
+            PromotedStageEpoch { published: epoch.published + 1, ..epoch },
+            PromotedStageEpoch { objects_emptied: epoch.objects_emptied + 1, ..epoch },
+        ] {
+            assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, changed), "{changed:?}");
+        }
+        assert!(cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch));
     }
 
     #[test]
@@ -19738,7 +19804,7 @@ mod promoted_stage_cache_tests {
         pending.push(arg, steady);
         let epoch = pending.epoch;
         assert!(!state.promoted_stage_cache.finish(
-            &pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved,
+            &pending, 0, 0x5000, 0x9000, false, epoch,
         ));
 
         let slot = state.table_srv_slot_cache.get_mut(&key).unwrap();
@@ -19917,7 +19983,7 @@ mod promoted_stage_cache_tests {
         let epoch = cache.epoch;
         let mut pending = PendingStage::new(epoch, [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES], 0);
         pending.push(PromotedStageArg { value: 0x3000, param: 2, kind: Arg::Cbv }, true);
-        assert!(cache.finish(&pending, 0, 0x7000, 0x9100, false, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.finish(&pending, 0, 0x7000, 0x9100, false, epoch));
         let hit = |state: &mut State, stage, pso| {
             state.promoted_stage_cache.lookup(stage, pso, false, &state.graphics, &state.table_slots[0]).is_some()
         };
