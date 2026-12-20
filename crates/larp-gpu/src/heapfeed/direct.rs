@@ -43,8 +43,19 @@
 //! could overwrite. A page alone still makes a ~210-byte copy hold up to
 //! 128 descriptors. Keep a mask of the touched cache lines with the page's
 //! newest submission. Older unfinished copies contribute their bits too:
-//! they may wait longer, but cannot be released early. Only a completed
-//! page can start a fresh mask.
+//! they may wait longer, but cannot be released early.
+//!
+//! Two generations a page (W3-O4). With one mask, the lines of every older
+//! copy into a page stayed held until the page's newest copy had run: a
+//! page the title touches each submission never let any of its lines go
+//! while the card was a frame behind. The page keeps the newest
+//! submission's lines (or the pending ones) apart from the union of all
+//! older unfinished ones, each with the newest submission that copied into
+//! it; a line is held while either generation holding it is unfinished.
+//! Every line a copy not yet run covers is in a generation numbered at
+//! least that copy's submission (or [`PENDING`]), so nothing is released
+//! before its copy has run, and the older union goes as soon as its own
+//! newest submission has finished.
 //! At 64 KiB, one ~210-byte queued copy held 2,048 neighbouring descriptors
 //! queued until its submission finished, and every announcement into that
 //! stripe meanwhile queued a copy of its own and re-armed it: a stripe the
@@ -142,11 +153,75 @@ enum Verdict {
     InFlight,
 }
 
+/// One generation of a page's `COPY` mark: the newest submission whose cut
+/// took a copy into `lines` (or [`PENDING`]).
+///
 /// Both fields are accessed together under FEED. Atomics allow sharing
 /// through MARKS, not independent publication of the mask and submission.
-struct CopyPage {
+struct CopyGen {
     submission: AtomicU64,
     lines: AtomicU64,
+}
+
+impl CopyGen {
+    fn new(submission: u64, lines: u64) -> CopyGen {
+        CopyGen { submission: AtomicU64::new(submission), lines: AtomicU64::new(lines) }
+    }
+
+    /// Whether a copy not yet run (or not yet cut) may write any of `lines`.
+    fn holds(&self, lines: u64, finished: u64) -> bool {
+        self.lines.load(Relaxed) & lines != 0 && self.submission.load(Relaxed) > finished
+    }
+}
+
+/// A page's `COPY` mark in two generations: `newest`, the lines of the
+/// newest submission's copies (or of copies still waiting for a cut), and
+/// `older`, the union of the lines of older copies not known finished.
+struct CopyPage {
+    newest: CopyGen,
+    older: CopyGen,
+}
+
+impl CopyPage {
+    /// Whether a copy not yet run may write any of `lines`.
+    fn holds(&self, lines: u64, finished: u64) -> bool {
+        self.newest.holds(lines, finished) || self.older.holds(lines, finished)
+    }
+
+    /// `lines` queued for a copy: pending until a cut takes it. A newest
+    /// generation already cut moves into the older one (each dropped once
+    /// its submission has finished).
+    fn queued(&self, lines: u64, finished: u64) {
+        let newest = self.newest.submission.load(Relaxed);
+        if newest == PENDING {
+            self.newest.lines.fetch_or(lines, Relaxed);
+            return;
+        }
+        let older = self.older.submission.load(Relaxed);
+        let (mut keep, mut number) = (0, 0);
+        if older > finished {
+            keep = self.older.lines.load(Relaxed);
+            number = older;
+        }
+        if newest > finished {
+            keep |= self.newest.lines.load(Relaxed);
+            number = number.max(newest);
+        }
+        self.older.lines.store(keep, Relaxed);
+        self.older.submission.store(number, Relaxed);
+        self.newest.lines.store(lines, Relaxed);
+        self.newest.submission.store(PENDING, Relaxed);
+    }
+
+    /// A cut by submission `number` took a copy into `lines`. The copy's
+    /// own lines join the newest generation (so they are held to `number`
+    /// even if their queued mark was already retired), and the newest
+    /// generation is numbered `number`: every copy in it so far was cut by
+    /// `number` or before.
+    fn sent(&self, lines: u64, number: u64) {
+        self.newest.lines.fetch_or(lines, Relaxed);
+        self.newest.submission.store(number, Relaxed);
+    }
 }
 
 struct Marks {
@@ -165,7 +240,7 @@ impl Marks {
     fn new(heap_len: usize) -> Marks {
         Marks {
             copy: (0..heap_len.div_ceil(PAGE))
-                .map(|_| CopyPage { submission: AtomicU64::new(PENDING), lines: AtomicU64::new(u64::MAX) })
+                .map(|_| CopyPage { newest: CopyGen::new(PENDING, u64::MAX), older: CopyGen::new(0, 0) })
                 .collect(),
             direct: (0..heap_len.div_ceil(SPAN)).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -177,7 +252,7 @@ impl Marks {
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
         for s in stripes_of(from, to, PAGE) {
             let Some(c) = self.copy.get(s) else { return Verdict::CopyPending };
-            if c.submission.load(Relaxed) > finished && c.lines.load(Relaxed) & lines(s, from, to) != 0 {
+            if c.holds(lines(s, from, to), finished) {
                 return Verdict::CopyPending;
             }
         }
@@ -204,9 +279,7 @@ impl Marks {
     fn queued(&self, from: usize, to: usize, finished: u64) {
         for s in stripes_of(from, to, PAGE) {
             if let Some(c) = self.copy.get(s) {
-                let prior = if c.submission.load(Relaxed) > finished { c.lines.load(Relaxed) } else { 0 };
-                c.lines.store(prior | lines(s, from, to), Relaxed);
-                c.submission.store(PENDING, Relaxed);
+                c.queued(lines(s, from, to), finished);
             }
         }
     }
@@ -217,9 +290,10 @@ impl Marks {
     /// is still protected by Held or re-marked by send under the same lock.
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
-            for s in stripes_of(at as usize, (at + len) as usize, PAGE) {
+            let (from, to) = (at as usize, (at + len) as usize);
+            for s in stripes_of(from, to, PAGE) {
                 if let Some(c) = self.copy.get(s) {
-                    c.submission.store(number, Relaxed);
+                    c.sent(lines(s, from, to), number);
                 }
             }
         }
@@ -324,8 +398,10 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
-/// mark (copy pending, submission in flight) and bytes; since the last line.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// mark (copy pending, submission in flight) and bytes; announcements queued
+/// because a cut submission was not yet handed to the card ([`post_cut`])
+/// and bytes; since the last line.
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
@@ -352,8 +428,8 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        COUNTS[6].fetch_add(1, Relaxed);
+        COUNTS[7].fetch_add((to - from) as u64, Relaxed);
         return false;
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
@@ -493,21 +569,24 @@ pub(super) fn wait_written(epoch: u64) {
 
 /// The meter's line (`heapfeed::line`), when in use.
 pub(super) fn line(frames: f64) {
-    let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if MARKS.get().is_none() {
         return;
     }
-    let all = c[0] + c[2] + c[4];
+    let all = c[0] + c[2] + c[4] + c[6];
     tracing::info!(
         "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
-         the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
+         the stripe seen by a submission in flight {:.1} ({:.3} MB), \
+         a cut submission not yet handed to the card {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
         c[3] as f64 / 1e6 / frames,
         c[4] as f64 / frames,
         c[5] as f64 / 1e6 / frames,
+        c[6] as f64 / frames,
+        c[7] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
 }
@@ -581,8 +660,10 @@ mod tests {
                     held.clear();
                     use std::sync::atomic::Ordering::Relaxed;
                     for (o, n) in old.copy.iter().zip(&new.copy) {
-                        assert_eq!(o.submission.load(Relaxed), n.submission.load(Relaxed));
-                        assert_eq!(o.lines.load(Relaxed), n.lines.load(Relaxed));
+                        for (o, n) in [(&o.newest, &n.newest), (&o.older, &n.older)] {
+                            assert_eq!(o.submission.load(Relaxed), n.submission.load(Relaxed));
+                            assert_eq!(o.lines.load(Relaxed), n.lines.load(Relaxed));
+                        }
                     }
                     for (o, n) in old.direct.iter().zip(&new.direct) {
                         assert_eq!(o.load(Relaxed), n.load(Relaxed));
@@ -636,7 +717,7 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_submissions_keep_all_unfinished_lines_until_the_page_retires() {
+    fn overlapping_submissions_hold_each_generation_until_it_finishes() {
         let m = Marks::new(3 * PAGE);
         m.sent([(0, (3 * PAGE) as u64)].into_iter(), 1);
         m.queued(PAGE - 1, 2 * PAGE + 1, 1);
@@ -650,6 +731,9 @@ mod tests {
         m.sent([(0, 32)].into_iter(), 3);
         assert_eq!(m.check(PAGE - 1, PAGE, 1, 3), Verdict::CopyPending);
         assert_eq!(m.check(0, 1, 2, 3), Verdict::CopyPending);
+        // The older generation's copy (cut by 2) has run once 2 finished,
+        // though the page's newest (3) has not: its line goes.
+        assert_eq!(m.check(PAGE - 1, PAGE, 2, 3), Verdict::InPlace);
         assert_eq!(m.check(PAGE, 3 * PAGE, 2, 3), Verdict::InPlace);
         m.queued(128, 192, 3);
         assert_eq!(m.check(0, 128, 3, 3), Verdict::InPlace);
@@ -844,6 +928,119 @@ mod tests {
         assert!(before[0] > 10_000 && queued(before) > 10_000, "both outcomes exercised before: {before:?}");
         assert!(queued(now) * 10 < queued(before) * 9, "queued: {now:?} now, {before:?} before");
         assert!(now[3] < before[3], "copies: {} now, {} before", now[3], before[3]);
+    }
+
+    /// The page mark before W3-O4: one mask with the newest submission.
+    struct OnePage {
+        submission: u64,
+        lines: u64,
+    }
+
+    impl OnePage {
+        fn queued(&mut self, lines: u64, finished: u64) {
+            let prior = if self.submission > finished { self.lines } else { 0 };
+            self.lines = prior | lines;
+            self.submission = PENDING;
+        }
+    }
+
+    /// W3-O4: a page the title writes into every submission, with the card
+    /// a few submissions behind and partial drains (the rest re-marked, as
+    /// `send`'s recovery does). Every candidate the two-generation marks
+    /// let through is checked line by line against a model of the copies
+    /// (no copy not yet run or not yet cut covers it); every candidate the
+    /// old single mask let through is let through now too, and more are.
+    #[test]
+    fn two_generations_never_release_a_line_before_its_copy_has_run() {
+        const PAGES: usize = 6;
+        const HEAP: usize = PAGES * PAGE;
+        let m = Marks::new(HEAP);
+        m.sent([(0, HEAP as u64)].into_iter(), 0);
+        let mut old: Vec<OnePage> = (0..PAGES).map(|_| OnePage { submission: 0, lines: u64::MAX }).collect();
+        // Per line, the newest submission whose cut took a copy over it.
+        let mut model = vec![0u64; HEAP / COPY_SPAN];
+        let mut pending: Vec<(usize, usize)> = Vec::new();
+        let (mut cut, mut finished) = (0u64, 0u64);
+        let (mut now_in_place, mut old_in_place, mut queued) = (0u32, 0u32, 0u32);
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let queue = |a: usize, b: usize, finished: u64, old: &mut Vec<OnePage>, model: &mut Vec<u64>| {
+            m.queued(a, b, finished);
+            for s in super::stripes_of(a, b, PAGE) {
+                old[s].queued(super::lines(s, a, b), finished);
+            }
+            model[a / COPY_SPAN..=(b - 1) / COPY_SPAN].fill(PENDING);
+        };
+        for step in 1..=200_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            if step.is_multiple_of(40) {
+                // A cut: a prefix of the pending copies taken, the rest
+                // re-marked for the next one.
+                cut += 1;
+                let take = if x.is_multiple_of(3) { pending.len() / 2 } else { pending.len() };
+                let rest = pending.split_off(take);
+                m.sent(pending.iter().map(|&(a, b)| (a as u64, (b - a) as u64)), cut);
+                for &(a, b) in &pending {
+                    for s in super::stripes_of(a, b, PAGE) {
+                        old[s].submission = cut;
+                    }
+                    model[a / COPY_SPAN..=(b - 1) / COPY_SPAN].fill(cut);
+                }
+                for &(a, b) in &rest {
+                    queue(a, b, finished, &mut old, &mut model);
+                }
+                pending = rest;
+                finished = finished.max(cut.saturating_sub(1 + (x >> 40) % 4));
+                continue;
+            }
+            let len = 32 * (1 + (x >> 8) as usize % 13);
+            let a = ((x >> 24) as usize % ((HEAP - len) / 32)) * 32;
+            let b = a + len;
+            // About one in four queued whatever the copy marks say (a
+            // submission in flight, the post-cut window).
+            let forced = (x >> 56) % 4 == 0;
+            let now = !forced && m.check(a, b, finished, cut) == Verdict::InPlace;
+            let was = !forced
+                && super::stripes_of(a, b, PAGE)
+                    .all(|s| !(old[s].submission > finished && old[s].lines & super::lines(s, a, b) != 0));
+            assert!(!was || now, "[{a:#x}, {b:#x}) was written in place before, queued now");
+            if now {
+                assert!(
+                    model[a / COPY_SPAN..=(b - 1) / COPY_SPAN].iter().all(|&c| c <= finished),
+                    "[{a:#x}, {b:#x}) written in place under a copy not yet run (cut {cut}, finished {finished})"
+                );
+                now_in_place += 1;
+                old_in_place += u32::from(was);
+            } else {
+                queue(a, b, finished, &mut old, &mut model);
+                pending.push((a, b));
+                queued += 1;
+            }
+        }
+        eprintln!("in place: {now_in_place} now, {old_in_place} with one mask; {queued} queued");
+        assert!(queued > 10_000 && now_in_place > 10_000, "both outcomes exercised");
+        assert!(old_in_place * 20 < now_in_place * 19, "{now_in_place} now, {old_in_place} with one mask");
+    }
+
+    /// A copy whose queued mark was already retired (its page's newest
+    /// generation finished before its cut) is still held by its own cut:
+    /// `sent` puts its lines back in the newest generation.
+    #[test]
+    fn a_sent_copy_holds_its_own_lines_even_if_its_queued_mark_retired() {
+        let m = Marks::new(PAGE);
+        m.sent([(0, PAGE as u64)].into_iter(), 1);
+        m.queued(0, 64, 1);
+        m.sent([(0, 64)].into_iter(), 2);
+        // A queue at finished 2 retires the line of 0..64.
+        m.queued(256, 320, 2);
+        assert_eq!(m.check(0, 64, 2, 2), Verdict::InPlace);
+        // A later cut (3) takes a copy into 0..64 again (from the scratch, say).
+        m.sent([(0, 64)].into_iter(), 3);
+        assert_eq!(m.check(0, 64, 2, 3), Verdict::CopyPending);
+        assert_eq!(m.check(256, 320, 2, 3), Verdict::CopyPending);
+        assert_eq!(m.check(64, 256, 2, 3), Verdict::InPlace);
+        assert_eq!(m.check(0, 320, 3, 3), Verdict::InPlace);
     }
 
     #[test]
