@@ -2822,7 +2822,13 @@ pub(crate) extern "system" fn copy(
         let starts = unsafe { std::slice::from_raw_parts(src_starts, count as usize) };
         let end = to + u64::from(count) * step;
         if to != 0 && starts.iter().all(|&s| s != 0 && (s >= end || s.saturating_add(step) <= to)) {
-            let sources = smallvec::SmallVec::<[u64; 64]>::from_slice(starts);
+            // Borrow the caller's immutable handle array unless the descriptor
+            // stores themselves could overwrite it. In that case snapshot it
+            // before the first store, just like the general range path.
+            let array = src_starts as u64;
+            let snapshot = (array < end && to < array.saturating_add(std::mem::size_of_val(starts) as u64))
+                .then(|| smallvec::SmallVec::<[u64; 64]>::from_slice(starts));
+            let sources = snapshot.as_deref().unwrap_or(starts);
             write_run(count, to, kind, step, || {
                 for (i, &from) in sources.iter().enumerate() {
                     copy_fast(to + i as u64 * step, from, step);
@@ -3216,6 +3222,26 @@ mod placed_view_tests {
             let starts = [base, handle(1), handle(2)];
             copy(std::ptr::null(), 1, &handle(1), &3, 3, starts.as_ptr(), std::ptr::null(), kind);
             assert_eq!([read(1), read(2), read(3)], [10; 3]);
+        }
+    }
+
+    #[test]
+    fn scattered_copy_preserves_aliased_handles_and_large_borrowed_gathers() {
+        let src: Vec<_> = (1..=129u64).map(|i| [i; 4]).collect();
+        let starts: Vec<_> = src.iter().rev().map(|s| s.as_ptr() as u64).collect();
+        let mut dst = vec![[0u64; 4]; src.len()];
+        let base = dst.as_mut_ptr() as u64;
+        let count = starts.len() as u32;
+        for aliased in [true, false] {
+            dst.fill([0; 4]);
+            let handles = if aliased {
+                dst.as_flattened_mut()[..starts.len()].copy_from_slice(&starts);
+                dst.as_mut_ptr().cast::<u64>().cast_const()
+            } else {
+                starts.as_ptr()
+            };
+            copy(std::ptr::null(), 1, &base, &count, count, handles, std::ptr::null(), VIEWS_KIND);
+            assert!(dst.iter().eq(src.iter().rev()));
         }
     }
 
