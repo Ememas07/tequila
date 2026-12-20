@@ -1305,6 +1305,9 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipelines currently retained for use, excluding discarded warmups and cold releases.
+pub(crate) use make::live_count as live_host_count;
+
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
