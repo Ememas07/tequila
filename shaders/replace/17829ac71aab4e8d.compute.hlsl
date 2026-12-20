@@ -64,7 +64,8 @@ RaytracingAccelerationStructure scene1 : register(t249, space1);
 // view from the heap. All offsets here are bounded by 0x7fffffc0 (including the
 // 16-bit base + 10-bit index scaled by 32), so adding the shift cannot wrap.
 ByteAddressBuffer view_shifts : register(t253, space1);
-uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); return off + s; }
+// Every caller passes the heap slot already capped at 999999.
+uint shifted(uint slot, uint off) { return off + view_shifts.Load(slot << 2u); }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -99,7 +100,7 @@ void comp_main()
     uint4 _73 = asuint(_52_m0[1u]);
     uint _84 = WaveGetLaneIndex(); // Group index < 32, so its upper bits are zero.
     uint _89 = _73.y;
-    uint _91 = (((_84 / 8u) % 4u) << 3u) + (_84 % 8u);
+    uint _91 = _84;
     uint _99 = tableOffset(_89 + 64u);
     uint _107 = min(asuint(asfloat(_39.Load<uint>((_99 >> 2u) * 4 + 0))), 999999u);
     uint _111 = _91 >> 2u;
@@ -110,7 +111,7 @@ void comp_main()
     uint _151 = _150.x;
     uint _153 = _150.z;
     uint _154 = _150.w;
-    if (asuint(asfloat(heap_srv_raw(_107).Load<uint>(shifted(_107, (min((_137 | 4u), 2147483584u) >> 2u) * 4 + 0)))) > _117)
+    if (asuint(asfloat(heap_srv_raw(_107).Load<uint>(shifted(_107, _137 | 4u)))) > _117)
     {
         uint _164 = min(asuint(asfloat(_39.Load<uint>((_99 >> 2u) * 4 + 0))), 999999u);
         uint _176 = tableOffset(_89 + 128u);
@@ -120,7 +121,7 @@ void comp_main()
         float _217 = screen_182.y;
         float _223 = screen_182.z;
         float _229 = screen_182.w;
-        float4 _232 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>(tableOffset(_147 + 1920u)))), 999999u))[min((asuint(asfloat(heap_srv_raw(_164).Load<uint>(shifted(_164, (min(_137, 2147483584u) >> 2u) * 4 + 0)))) + _117), 134217727u)].xxxx;
+        float4 _232 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>(tableOffset(_147 + 1920u)))), 999999u))[min((asuint(asfloat(heap_srv_raw(_164).Load<uint>(shifted(_164, _137)))) + _117), 134217727u)].xxxx;
         uint _234 = asuint(_232.x);
         uint _240 = ((_234 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
         uint _242 = (((_234 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));
