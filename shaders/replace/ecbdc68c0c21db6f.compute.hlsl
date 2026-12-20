@@ -120,12 +120,13 @@ uint cbv_byte(uint e) { return (e >> 31u) != 0u ? e << 4u : 0u; }
 
 // v_mul_legacy_f32: 0 times anything is +0.
 float legacy(float a, float b) { float p = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : p; }
-// v_min_f32 / v_max_f32 with -0 below +0.
-float min0(float a, float b) { uint o = asuint(a) | asuint(b); return select((o & 0x7FFFFFFFu) == 0u, asfloat(o), min(a, b)); }
+// v_min_f32 / v_max_f32 with -0 below +0. Only a zero pair containing -0
+// needs a correction. Two +0 inputs already give +0.
+float min0(float a, float b) { uint o = asuint(a) | asuint(b); return select(o == 0x80000000u, asfloat(o), min(a, b)); }
 float max0(float a, float b)
 {
     uint o = asuint(a) | asuint(b);
-    return select((o & 0x7FFFFFFFu) == 0u, asfloat(asuint(a) & asuint(b)), max(a, b));
+    return select(o == 0x80000000u, asfloat(asuint(a) & asuint(b)), max(a, b));
 }
 
 // A clip-space point through table +0x80's rows (0x1a8-0x2cc).
