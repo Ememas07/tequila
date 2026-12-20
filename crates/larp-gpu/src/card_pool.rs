@@ -29,6 +29,12 @@ const _: () = assert!(SLOTS == u64::BITS && MOST == 4 * SLOT);
 /// Free slots are reclaimed at most this often unless room is needed.
 const RECLAIM_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+struct Reservation {
+    heap: ID3D12Heap,
+    first: u32,
+    block: usize,
+}
+
 struct Block {
     heap: ID3D12Heap,
     used: u64,
@@ -83,6 +89,28 @@ fn placement(used: u64, n: u32) -> Option<u32> {
     Some(if exact != 0 { exact } else { starts }.trailing_zeros())
 }
 
+// Search backwards to preserve the last-block tie break. A fit with
+// exactly n free slots is unbeatable, even if earlier blocks also fit.
+fn fullest_fit(used: impl DoubleEndedIterator<Item = u64> + ExactSizeIterator, n: u32) -> Option<(usize, u32)> {
+    let mut best = None;
+    for (index, bits) in used.enumerate().rev() {
+        if bits == u64::MAX {
+            continue;
+        }
+        let occupied = bits.count_ones();
+        if best.is_some_and(|(score, _, _)| score >= occupied) {
+            continue;
+        }
+        if let Some(first) = placement(bits, n) {
+            if occupied == SLOTS - n {
+                return Some((index, first));
+            }
+            best = Some((occupied, index, first));
+        }
+    }
+    best.map(|(_, index, first)| (index, first))
+}
+
 impl Pool {
     /// Reclaims slots whose buffer only the pool still references.
     fn reclaim(&mut self) {
@@ -100,15 +128,7 @@ impl Pool {
 
     /// Fullest fitting block so sparse blocks drain and can be freed.
     fn room(&self, n: u32) -> Option<(usize, u32)> {
-        self.blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(b, block)| {
-                let first = placement(block.used, n)?;
-                Some((block.used.count_ones(), b, first))
-            })
-            .max_by_key(|&(used, _, _)| used)
-            .map(|(_, b, first)| (b, first))
+        fullest_fit(self.blocks.iter().map(|b| b.used), n)
     }
 
     /// Drops empty blocks beyond `keep_empty` and remaps `live` block indices.
@@ -148,7 +168,7 @@ impl Pool {
     /// cloned owning heap and the starting slot index so `CreatePlacedResource`
     /// can run outside `POOL` (#100). Reserved bits keep both concurrent callers
     /// and `trim_empty` away from the block until committed or rolled back.
-    fn reserve_existing(&mut self, n: u32) -> Option<(ID3D12Heap, u32)> {
+    fn reserve_existing(&mut self, n: u32) -> Option<Reservation> {
         let due = self.reclaimed.is_none_or(|t| t.elapsed() >= RECLAIM_EVERY);
         if due {
             self.reclaim();
@@ -163,13 +183,13 @@ impl Pool {
         self.try_reserve(n)
     }
 
-    fn try_reserve(&mut self, n: u32) -> Option<(ID3D12Heap, u32)> {
+    fn try_reserve(&mut self, n: u32) -> Option<Reservation> {
         let (block, first) = self.room(n)?;
         self.blocks[block].used |= mask(first, n);
-        Some((self.blocks[block].heap.clone(), first))
+        Some(Reservation { heap: self.blocks[block].heap.clone(), first, block })
     }
 
-    fn adopt_heap_and_reserve(&mut self, heap: ID3D12Heap, n: u32) -> ((ID3D12Heap, u32), Option<ID3D12Heap>) {
+    fn adopt_heap_and_reserve(&mut self, heap: ID3D12Heap, n: u32) -> (Reservation, Option<ID3D12Heap>) {
         // Already reclaimed on the miss. Check for a racing allocation
         // that added room while CreateHeap ran outside the lock.
         if let Some(existing) = self.try_reserve(n) {
@@ -188,23 +208,27 @@ impl Pool {
                 "small device-local buffers: added pool heap (LARP_CARD_POOL)"
             );
         }
-        ((reserved_heap, 0), None)
+        (Reservation { heap: reserved_heap, first: 0, block: self.blocks.len() - 1 }, None)
     }
 
-    fn find_block_by_raw(&self, heap_raw: usize) -> Option<usize> {
+    fn find_block_by_raw(&self, heap_raw: usize, hint: usize) -> Option<usize> {
+        // The reservation pins the heap, but trimming can shift its index.
+        if self.blocks.get(hint).is_some_and(|b| b.heap.as_raw() as usize == heap_raw) {
+            return Some(hint);
+        }
         self.blocks.iter().position(|b| b.heap.as_raw() as usize == heap_raw)
     }
 
-    fn commit_reservation(&mut self, heap_raw: usize, first: u32, n: u32, buffer: ID3D12Resource) -> ID3D12Resource {
-        if let Some(block) = self.find_block_by_raw(heap_raw) {
-            self.live.push((buffer.clone(), block, mask(first, n)));
+    fn commit_reservation(&mut self, slot: &Reservation, n: u32, buffer: ID3D12Resource) -> ID3D12Resource {
+        if let Some(block) = self.find_block_by_raw(slot.heap.as_raw() as usize, slot.block) {
+            self.live.push((buffer.clone(), block, mask(slot.first, n)));
         }
         buffer
     }
 
-    fn release_reservation(&mut self, heap_raw: usize, first: u32, n: u32) {
-        if let Some(block) = self.find_block_by_raw(heap_raw) {
-            self.blocks[block].used &= !mask(first, n);
+    fn release_reservation(&mut self, slot: &Reservation, n: u32) {
+        if let Some(block) = self.find_block_by_raw(slot.heap.as_raw() as usize, slot.block) {
+            self.blocks[block].used &= !mask(slot.first, n);
         }
     }
 }
@@ -269,7 +293,7 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
         guard.get_or_insert_with(Pool::default).reserve_existing(n)
     };
-    let (heap, first) = match reserved {
+    let reservation = match reserved {
         Some(slot) => slot,
         None => {
             // Create the new 4 MiB heap without holding `POOL` (#100).
@@ -285,7 +309,6 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
             slot
         }
     };
-    let heap_raw = heap.as_raw() as usize;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -302,8 +325,8 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     // slots exclusively reserved above while `POOL` is not held (#100).
     let made = unsafe {
         device.CreatePlacedResource(
-            &heap,
-            u64::from(first) * SLOT,
+            &reservation.heap,
+            u64::from(reservation.first) * SLOT,
             &desc,
             D3D12_RESOURCE_STATE_COMMON,
             None,
@@ -313,12 +336,12 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = guard.get_or_insert_with(Pool::default);
     match made.as_ref().ok().and(buffer) {
-        Some(buffer) => Some(pool.commit_reservation(heap_raw, first, n, buffer)),
+        Some(buffer) => Some(pool.commit_reservation(&reservation, n, buffer)),
         None => {
             if let Err(e) = made {
                 tracing::warn!(error = %e, size, "card_pool: CreatePlacedResource failed; falling back to committed");
             }
-            pool.release_reservation(heap_raw, first, n);
+            pool.release_reservation(&reservation, n);
             None
         }
     }
@@ -362,6 +385,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fullest_fit_preserves_last_tie_and_skips_fragmented_blocks() {
+        let masks = [0, !0b1111, !0b111100, !0b101, u64::MAX];
+        assert_eq!(fullest_fit(masks.into_iter(), 2), Some((2, 2)));
+        assert_eq!(fullest_fit(masks.into_iter(), 1), Some((3, 0)));
+        assert_eq!(fullest_fit(masks.into_iter(), 4), Some((2, 2)));
+        assert_eq!(fullest_fit([u64::MAX].into_iter(), 1), None);
     }
 
     #[test]
@@ -435,13 +467,16 @@ mod tests {
         pool.blocks.push(Block { heap: h1, used: 0 });
         // Reserve in block 1 while block 0 is empty, then trim block 0.
         pool.blocks[1].used |= mask(4, 2);
+        assert_eq!(pool.find_block_by_raw(h1_raw, 1), Some(1));
+        assert_eq!(pool.find_block_by_raw(h1_raw, 0), Some(1));
         let dropped = pool.trim_empty(0);
         assert_eq!(dropped.len(), 1);
         assert_eq!(pool.blocks.len(), 1);
-        assert_eq!(pool.find_block_by_raw(h1_raw), Some(0));
+        assert_eq!(pool.find_block_by_raw(h1_raw, 1), Some(0));
         assert_eq!(pool.blocks[0].used, mask(4, 2));
         // Rollback clears the reserved bits even after block index shifted 1 -> 0.
-        pool.release_reservation(h1_raw, 4, 2);
+        let reservation = Reservation { heap: pool.blocks[0].heap.clone(), first: 4, block: 1 };
+        pool.release_reservation(&reservation, 2);
         assert_eq!(pool.blocks[0].used, 0);
     }
 }
