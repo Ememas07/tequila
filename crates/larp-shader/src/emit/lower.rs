@@ -1741,7 +1741,7 @@ struct Lower<'a> {
     /// Uniform constant-index heap handles emitted once in the entry block.
     entry_handles: HashMap<(V, bool, (u32, u32)), V>,
     /// Per-block deduplication cache for heap handles across all descriptor sources.
-    block_handles: HashMap<(usize, V, bool, bool, (u32, u32)), V>,
+    block_handles: HashMap<(usize, super::bitcode::d2::HeapIndex, bool, bool, (u32, u32)), (V, usize)>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -13409,7 +13409,14 @@ impl<'a> Lower<'a> {
         per_lane: bool,
         props: (u32, u32),
     ) -> V {
-        if !per_lane && matches!(index, V::Const(_)) {
+        // Use the effective constant slot as the key. Several distinct
+        // out-of-range indices can denote the same null descriptor.
+        let limit = super::shader::heap_index_limit(sampler);
+        let index = match self.s.m.int_k(index) {
+            Some((32, k)) if limit != 0 && k > u64::from(limit) => self.s.m.i32(limit),
+            _ => index,
+        };
+        if !per_lane && self.s.m.int_k(index).is_some() {
             let key = (index, sampler, props);
             if let Some(&h) = self.entry_handles.get(&key) {
                 return h;
@@ -13418,12 +13425,16 @@ impl<'a> Lower<'a> {
             self.entry_handles.insert(key, h);
             return h;
         }
-        let key = (self.cur, index, sampler, per_lane, props);
-        if let Some(&h) = self.block_handles.get(&key) {
+        let key = (self.cur, self.s.m.heap_index_key(index), sampler, per_lane, props);
+        // Avoid extending a descriptor across a long run of unrelated
+        // arithmetic. Count from creation, not the most recent cache hit.
+        if let Some(&(h, made)) = self.block_handles.get(&key)
+            && self.s.m.inst_count().saturating_sub(made) <= 64
+        {
             return h;
         }
         let h = self.s.heap_handle(self.cur, index, sampler, per_lane, props);
-        self.block_handles.insert(key, h);
+        self.block_handles.insert(key, (h, self.s.m.inst_count()));
         h
     }
 
@@ -15442,9 +15453,7 @@ impl<'a> Lower<'a> {
         let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let i32t = self.s.t.i32;
-        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+        let slot = self.s.bounded_index(c, slot, super::shader::SLOT_STRIDES_COUNT - 1);
         let two = self.s.m.i32(2);
         let byte = self.s.m.bin(c, Bin::Shl, slot, two);
         let v = self.host_table_dword(super::shader::SLOT_STRIDES, byte);
@@ -15616,9 +15625,7 @@ impl<'a> Lower<'a> {
             let clamped = (k as u32).min(super::shader::SLOT_STRIDES_COUNT - 1);
             self.s.m.i32(clamped << 2)
         } else {
-            let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-            let i32t = self.s.t.i32;
-            let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            let slot = self.s.bounded_index(c, index, super::shader::SLOT_STRIDES_COUNT - 1);
             let two = self.s.m.i32(2);
             self.s.m.bin(c, Bin::Shl, slot, two)
         };
@@ -15873,7 +15880,6 @@ impl<'a> Lower<'a> {
         if sampler {
             return index;
         }
-        let i32t = self.s.t.i32;
         match root {
             RootType::Table => {
                 let byte = if let Some((_, idx)) = self.s.m.int_k(index) {
@@ -15886,14 +15892,7 @@ impl<'a> Lower<'a> {
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,
-                limit => match self.s.m.int_k(index) {
-                    Some((_, idx)) => self.s.m.i32((idx as u32).min(limit)),
-                    None => {
-                        // (`dx.op.binary` UMin, as `Shader::heap_handle` clamps)
-                        let end = self.s.m.i32(limit);
-                        self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, end])
-                    }
-                },
+                limit => self.s.bounded_index(c, index, limit),
             },
             _ => index,
         }
@@ -19828,7 +19827,7 @@ impl<'a> Lower<'a> {
         let offset = self.s.m.i32(dword * 4);
         let address = self.s.m.bin(self.cur, Bin::Add, base, offset);
         let index = self.heap_slot(RootType::Table, address, false);
-        args[0] = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        args[0] = self.cached_heap_handle(index, false, false, (2, 0x405));
         let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
         let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
         let id = self.s.m.extract(self.cur, result, 0);
@@ -23994,6 +23993,42 @@ mod lower_opt_tests {
             let n0 = l.s.m.inst_count();
             let _ = l.legacy_mul(inst, ge1, inf_cand);
             assert_eq!(l.s.m.inst_count() - n0, 1);
+        });
+    }
+
+    #[test]
+    fn heap_handles_share_only_nearby_identical_indices_and_annotations() {
+        with_test_lower(image_program(&[0xBF81_0000]), |mut l| {
+            let b = l.s.entry;
+            l.cur = b;
+            let last = l.s.m.i32(2047);
+            let past = l.s.m.i32(u32::MAX);
+            let sampler = l.cached_heap_handle(last, true, false, (14, 0));
+            assert_eq!(l.cached_heap_handle(past, true, false, (14, 0)), sampler);
+            assert_ne!(l.cached_heap_handle(past, true, false, (14 | 0x8000, 0)), sampler);
+
+            let ptr = l.s.m.global("word", l.s.t.i32, 3);
+            let word = l.s.m.load(b, ptr);
+            let mask = l.s.m.i32(31);
+            let props = (2, 0x409);
+            let a = l.s.m.bin(b, Bin::And, word, mask);
+            let handle = l.cached_heap_handle(a, false, true, props);
+            let again = l.s.m.bin(b, Bin::And, word, mask);
+            assert_eq!(l.cached_heap_handle(again, false, true, props), handle);
+            let shifted = l.s.m.bin(b, Bin::LShr, word, mask);
+            assert_ne!(l.cached_heap_handle(shifted, false, true, props), handle);
+            assert_ne!(l.cached_heap_handle(a, false, false, props), handle);
+            assert_ne!(l.cached_heap_handle(a, false, true, (2, 0x405)), handle);
+            let reload = l.s.m.load(b, ptr);
+            let different = l.s.m.bin(b, Bin::And, reload, mask);
+            assert_ne!(l.cached_heap_handle(different, false, true, props), handle);
+            l.cur = l.s.m.new_block();
+            assert_ne!(l.cached_heap_handle(a, false, true, props), handle);
+            l.cur = b;
+            for _ in 0..65 {
+                l.s.m.bin(b, Bin::Add, word, mask);
+            }
+            assert_ne!(l.cached_heap_handle(again, false, true, props), handle);
         });
     }
 

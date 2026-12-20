@@ -68,6 +68,9 @@ const BARRIER_ALL: u32 = BARRIER_SYNC | BARRIER_UAV | BARRIER_TGSM;
 const DXOP_COUNTBITS: u64 = 31;
 const DXOP_UMAX: u64 = 39;
 const DXOP_UMIN: u64 = 40;
+const DXOP_IMAD: u64 = 48;
+const DXOP_UMAD: u64 = 49;
+const DXOP_UBFE: u64 = 52;
 const DXOP_CBUFFER_LOAD_LEGACY: u64 = 59;
 const DXOP_GET_DIMENSIONS: u64 = 72;
 const DXOP_GROUP_ID: u64 = 94;
@@ -144,7 +147,138 @@ impl OptContext {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HeapIndex {
+    Exact(V),
+    Masked(V, u32),
+    Shifted(V, u32),
+}
+
 impl Module {
+    /// Separate descriptor sites can recreate the very same slot mask or
+    /// byte-to-slot shift. Match only a single operation on an identical
+    /// SSA input. Never look through the load producing that input.
+    pub(crate) fn heap_index_key(&self, index: V) -> HeapIndex {
+        if let Some(Inst { op: Op::Bin(op @ (Bin::And | Bin::LShr), src @ V::Inst(_), k), .. }) = inst_of(self, index)
+            && let Some((32, word)) = self.int_k(*k)
+            && (matches!(op, Bin::And) || word < 32)
+        {
+            return if matches!(op, Bin::And) {
+                HeapIndex::Masked(*src, word as u32)
+            } else {
+                HeapIndex::Shifted(*src, word as u32)
+            };
+        }
+        HeapIndex::Exact(index)
+    }
+
+    /// A short proof for addresses while the CFG (including phi inputs) is
+    /// still under construction. Only follow the integer operations used
+    /// for table offsets and shifted buffer addresses. Saturate the *bound*
+    /// on overflow, including for left shifts that would discard high bits.
+    pub(crate) fn address_max(&self, v: V, depth: u32) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        let Some(inst) = inst_of(self, v) else { return u32::MAX };
+        if depth == 0 || int_bits(self, inst.ty) != Some(32) {
+            return u32::MAX;
+        }
+        let upper = |x| self.address_max(x, depth - 1);
+        match &inst.op {
+            Op::Bin(Bin::And, a, b) => upper(*a).min(upper(*b)),
+            Op::Bin(Bin::Add, a, b) => upper(*a).saturating_add(upper(*b)),
+            Op::Bin(Bin::Mul, a, b) => upper(*a).saturating_mul(upper(*b)),
+            Op::Bin(op @ (Bin::LShr | Bin::Shl), a, b) => match self.int_k(*b) {
+                Some((32, k)) if k < 32 => match op {
+                    Bin::LShr => upper(*a) >> k,
+                    _ => upper(*a).saturating_mul(1 << k),
+                },
+                _ => u32::MAX,
+            },
+            Op::Select(_, a, b) => upper(*a).max(upper(*b)),
+            Op::Call(f, args) if dx_name(self, *f) == "binary.i32" && args.len() == 3 => {
+                match call_opcode(self, args) {
+                    Some(DXOP_UMIN) => upper(args[1]).min(upper(args[2])),
+                    Some(DXOP_UMAX) => upper(args[1]).max(upper(args[2])),
+                    _ => u32::MAX,
+                }
+            }
+            _ => u32::MAX,
+        }
+    }
+
+    /// Two nearby conditional samples can use the same per-lane texture.
+    /// The general descriptor hoist only considers uniform indices. Here
+    /// keep NonUniformResourceIndex and move only the four readnone ops
+    /// for an explicitly heap-bounded index. Never speculate a resource
+    /// read, a first-lane operation, or the computation of the source word.
+    pub(crate) fn share_texture_handles(&mut self, heap_limit: u32) -> bool {
+        if heap_limit == 0 || !self.func_ids.contains_key("dx.op.createHandleFromHeap") {
+            return false;
+        }
+        let cfg = Cfg::new(self);
+        if cfg.malformed {
+            return false;
+        }
+        let mut seen = BTreeMap::new();
+        let mut pairs = Vec::new();
+        for &b in &cfg.order {
+            for &i in &self.blocks[b].body {
+                let Some((key, chain)) = bounded_texture(self, i, heap_limit) else { continue };
+                if !chain.iter().all(|&j| cfg.owner[j as usize] == b) {
+                    continue;
+                }
+                let Some((prev, first)) = seen.remove(&key) else {
+                    seen.insert(key, (b, chain));
+                    continue;
+                };
+                let mut parent = prev;
+                while !cfg.dominates(parent, b) {
+                    parent = cfg.idom[parent];
+                }
+                // A short span only. Reject a loop back edge or a source
+                // that isn't already live at the common dominator.
+                let span = &cfg.order[cfg.rank[parent]..=cfg.rank[b]];
+                let tail = if parent == prev {
+                    self.blocks[prev].body.iter().rev().take_while(|&&j| j != first[0]).count()
+                } else {
+                    0
+                };
+                if span.len() > 6 || !cfg.available(key.0, parent)
+                    || tail + span.iter().skip(1).map(|&s| self.blocks[s].body.len()).sum::<usize>() > 64
+                    || span.iter().any(|s| self.whole_quad.contains(s))
+                    || span.iter().any(|&s| cfg.preds[s].iter().any(|&p| cfg.rank[p] >= cfg.rank[s]))
+                {
+                    continue;
+                }
+                pairs.push((parent, prev, first, chain));
+            }
+        }
+        !pairs.is_empty() && cfg.reducible(self) && pressure_neutral(self, |m| {
+            let mut repl = vec![None; m.insts.len()];
+            let mut moved = BTreeSet::new();
+            for (parent, prev, first, other) in pairs {
+                // Chains with shared intermediates need a different move.
+                if first.iter().chain(&other).any(|i| moved.contains(i)) {
+                    continue;
+                }
+                moved.extend(first);
+                moved.extend(other);
+                if parent != prev {
+                    m.blocks[prev].body.retain(|i| !first.contains(i));
+                    m.blocks[parent].body.extend(first);
+                }
+                for (a, b) in first.into_iter().zip(other) {
+                    if a != b {
+                        repl[b as usize] = Some(V::Inst(a));
+                    }
+                }
+            }
+            apply_rewrites(m, &repl, &[]);
+        })
+    }
+
     /// Runs [`pass_wavesplit`], [`pass_ldsrange`] and [`pass_barrier`] when
     /// `LARP_D2_OPT` is on. Replaced instructions leave the blocks; their
     /// dead operands are left to dead-code elimination. Run it after the
@@ -172,6 +306,32 @@ impl Module {
 // ---------------------------------------------------------------------------
 // D2-4. Adapted from larp-more-better v0.6.3, GPL-3.0-or-later.
 // ---------------------------------------------------------------------------
+
+/// Keyed by the source SSA word, mask, unsigned limit and exact annotation.
+fn bounded_texture(m: &Module, i: u32, heap_limit: u32) -> Option<((V, V, V, V), [u32; 4])> {
+    let call = |v, name: &str, opcode| {
+        let Op::Call(f, args) = &inst_of(m, v)?.op else { return None };
+        (dx_name(m, *f) == name && m.funcs[*f as usize].attr == Some(Attr::ReadNone)
+            && call_opcode(m, args) == Some(opcode)).then_some(args.as_slice())
+    };
+    let h = V::Inst(i);
+    let &[_, V::Inst(create), props] = call(h, "annotateHandle", DXOP_ANNOTATE_HANDLE)? else { return None };
+    if !matches!(handle_annotation(m, h)?, (1..=9, _)) {
+        return None;
+    }
+    let &[_, V::Inst(clamp), sampler, nu] = call(V::Inst(create), "createHandleFromHeap", DXOP_CREATE_HANDLE_HEAP)? else { return None };
+    if m.int_k(sampler) != Some((1, 0)) || m.int_k(nu) != Some((1, 1)) {
+        return None;
+    }
+    let &[_, V::Inst(and), limit] = call(V::Inst(clamp), "binary.i32", DXOP_UMIN)? else { return None };
+    let Op::Bin(Bin::And, src @ V::Inst(_), mask) = inst_of(m, V::Inst(and))?.op else { return None };
+    if !matches!(m.int_k(limit), Some((32, k)) if k <= u64::from(heap_limit))
+        || !matches!(m.int_k(mask), Some((32, _)))
+    {
+        return None;
+    }
+    Some(((src, mask, limit, props), [and, clamp, create, i]))
+}
 
 // Recheck the whole batch. A loop live-in estimate alone misses values kept
 // live through the preheader and overlapping ranges in nested loops.
@@ -1730,6 +1890,26 @@ fn compute_inst_range(
             if name == "unaryBits.i32" && args.len() == 2 && opcode == Some(DXOP_COUNTBITS) {
                 return URange::interval(bits, 0, 32);
             }
+            if name == "tertiary.i32" && bits == 32 && args.len() == 4 {
+                match opcode {
+                    // IMad and UMad have identical low bits. Only use an
+                    // interval if even the largest unsigned sum fits.
+                    Some(DXOP_IMAD | DXOP_UMAD) => {
+                        let (a, b, c) = (get(args[1]), get(args[2]), get(args[3]));
+                        let hi = u128::from(a.hi) * u128::from(b.hi) + u128::from(c.hi);
+                        if hi <= u128::from(mk) {
+                            return URange::interval(bits, a.lo * b.lo + c.lo, hi as u64);
+                        }
+                    }
+                    Some(DXOP_UBFE) => {
+                        if let Some((32, w)) = m.int_k(args[1]) {
+                            let width = w & 31;
+                            return URange::interval(bits, 0, (1 << width) - 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             full
         }
         _ => full,
@@ -2124,7 +2304,16 @@ pub(crate) fn pass_wavesplit(m: &mut Module, ctx: &OptContext) -> bool {
                             && integer(args[1]))
                     {
                         let x = resolve(&repl, args[1]);
-                        if unif.wave_at(m, x, b) && ty_of(m, x) == Some(m.insts[i as usize].ty) {
+                        // A lane reading itself is active by construction,
+                        // even under a divergent predicate. Restrict this
+                        // identity to group shaders (no pixel helpers).
+                        let own_lane = (ctx.is_compute || ctx.is_mesh)
+                            && opcode == Some(DXOP_WAVE_READ_LANE_AT)
+                            && matches!(inst_of(m, resolve(&repl, args[2])),
+                                Some(Inst { op: Op::Call(f, a), .. })
+                                    if dx_name(m, *f) == "waveGetLaneIndex" && a.len() == 1
+                                        && call_opcode(m, a) == Some(DXOP_WAVE_LANE_INDEX));
+                        if (own_lane || unif.wave_at(m, x, b)) && ty_of(m, x) == Some(m.insts[i as usize].ty) {
                             repl[i as usize] = Some(x);
                             changed = true;
                         }
@@ -2996,6 +3185,116 @@ mod tests {
         assert!(!in_body(outside, clamp));
         let store = *m.blocks[outside].body.last().unwrap();
         assert!(matches!(&m.insts[store as usize].op, Op::Call(_, args) if args[2] == tid));
+    }
+
+    #[test]
+    fn adjacent_texture_uses_share_only_bounded_matching_handles() {
+        use crate::emit::shader::Shader;
+
+        for (limit, props, changed) in [
+            (999_999, (2, 0x409), true),
+            (0, (2, 0x409), false),
+            (500, (2, 0x409), false),
+            (999_999, (2, 0x405), false),
+            (999_999, (0x1002, 0x409), false),
+        ] {
+            let mut s = Shader::new(true);
+            let b = s.entry;
+            let (left, right) = (s.m.new_block(), s.m.new_block());
+            let ptr = s.m.private_global("index", s.t.i32);
+            let word = s.m.load(b, ptr);
+            let zero = s.m.i32(0);
+            let cond = s.m.cmp(b, pred::NE, word, zero);
+            s.m.terminate(b, Term::CondBr(cond, left, right));
+            let mask = s.m.i32(0x07ff_ffff);
+            let out = s.m.private_global("out", s.t.f32);
+            let undef = s.m.undef(s.t.i32);
+            for (arm, annotation) in [(left, (2, 0x409)), (right, props)] {
+                let index = s.m.bin(arm, Bin::And, word, mask);
+                let slot = s.bounded_index(arm, index, 606_782);
+                let h = s.heap_handle(arm, slot, false, true, annotation);
+                let texel = s.op(arm, "textureLoad.f32", Attr::ReadOnly, s.t.res_ret, 66,
+                    &[h, zero, zero, zero, undef, zero, zero, undef]);
+                let x = s.m.extract(arm, texel, 0);
+                s.m.store(arm, out, x);
+                s.m.terminate(arm, Term::Ret);
+            }
+            let count = |m: &Module, block: usize, name: &str| {
+                m.blocks[block].body.iter().filter(|&&i|
+                    matches!(m.insts[i as usize].op, Op::Call(f, _) if dx_name(m, f) == name)
+                ).count()
+            };
+            let before = pressure::widening_peaks(&s.m).unwrap();
+            assert_eq!(s.m.share_texture_handles(limit), changed, "{limit} {props:?}");
+            assert!(s.m.ssa_check().is_ok());
+            assert!(pressure::widening_peaks(&s.m).unwrap().iter().zip(before).all(|(&a, b)| a <= b));
+            for op in ["binary.i32", "createHandleFromHeap", "annotateHandle"] {
+                assert_eq!(count(&s.m, b, op), usize::from(changed));
+                for arm in [left, right] {
+                    assert_eq!(count(&s.m, arm, op), usize::from(!changed));
+                }
+            }
+            assert_eq!(count(&s.m, b, "textureLoad.f32"), 0);
+            for arm in [left, right] {
+                assert_eq!(count(&s.m, arm, "textureLoad.f32"), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn ldsrange_proves_mad_and_field_bounds_but_keeps_overflow_and_unknown_width() {
+        for (opcode, a, bound, folds) in [
+            (48, Some(4), 255, true),
+            (49, Some(4), 255, true),
+            (49, Some(4), 254, false),
+            (49, Some(0x8000_0000), 255, false),
+            (52, Some(8), 255, true),
+            (52, Some(8), 254, false),
+            (52, None, 255, false),
+        ] {
+            let (mut m, b) = base_module();
+            let k = kit(&mut m, b);
+            let i32t = m.int(32);
+            let ty = m.func_ty(i32t, vec![i32t; 4]);
+            let ternary = m.function("dx.op.tertiary.i32", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t; 3]);
+            let binary = m.function("dx.op.binary.i32", ty, Some(Attr::ReadNone), false);
+            let tid = k.tid(&mut m, b);
+            let first = a.map_or(tid, |a| m.i32(a));
+            let (code, three) = (m.i32(opcode), m.i32(3));
+            let val = m.call(b, ternary, vec![code, first, tid, three]);
+            let (op, limit) = (m.i32(40), m.i32(bound));
+            let result = m.call(b, binary, vec![op, val, limit]);
+            k.store_out(&mut m, b, tid, result);
+            m.terminate(b, Term::Ret);
+            assert_eq!(pass_ldsrange(&mut m, &ctx([64, 1, 1])), folds, "{opcode} {a:?}");
+            let store = *m.blocks[b].body.last().unwrap();
+            assert!(matches!(&m.insts[store as usize].op, Op::Call(_, args)
+                if args[4] == if folds { val } else { result }));
+        }
+    }
+
+    #[test]
+    fn wavesplit_recognizes_a_lane_reading_itself_only() {
+        let (mut m, b) = base_module();
+        let k = kit(&mut m, b);
+        let i32t = m.int(32);
+        let ty = m.func_ty(i32t, vec![i32t]);
+        let get = m.function("dx.op.waveGetLaneIndex", ty, Some(Attr::ReadNone), false);
+        let ty = m.func_ty(i32t, vec![i32t; 3]);
+        let read = m.function("dx.op.waveReadLaneAt.i32", ty, Some(Attr::NoUnwind), false);
+        let (op111, op117, one) = (m.i32(111), m.i32(117), m.i32(1));
+        let lane = m.call(b, get, vec![op111]);
+        let neighbor = m.bin(b, Bin::Xor, lane, one);
+        let tid = k.tid(&mut m, b);
+        let own = m.call(b, read, vec![op117, tid, lane]);
+        let other = m.call(b, read, vec![op117, tid, neighbor]);
+        k.store_out(&mut m, b, own, other);
+        m.terminate(b, Term::Ret);
+        assert!(pass_wavesplit(&mut m, &ctx([64, 1, 1])));
+        let store = *m.blocks[b].body.last().unwrap();
+        assert!(matches!(&m.insts[store as usize].op, Op::Call(_, args)
+            if args[2] == tid && args[4] == other));
     }
 
     #[test]

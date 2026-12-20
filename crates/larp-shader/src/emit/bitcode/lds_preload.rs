@@ -1630,8 +1630,12 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
                     call_op(m, io, cx.annotate, 216, &[made, props])
                 }
                 SourceGroup::Heap { props, .. } => {
-                    let (sampler, nonuniform) = (m.bool(false), m.bool(len > 1));
                     let slot = lane_slot.expect("a heap batch");
+                    // The plan only accepts group-uniform slot expressions.
+                    // Different byte offsets in one slot don't make the
+                    // handle nonuniform, even in a full 32-lane batch.
+                    let sampler = m.bool(false);
+                    let nonuniform = m.bool(slots.iter().any(|&s| s != slots[0]));
                     let made = call_op(m, io, V::Func(p.decls.from_heap.expect("checked by plan")), 218, &[slot, sampler, nonuniform]);
                     call_op(m, io, cx.annotate, 216, &[made, props])
                 }
@@ -2206,6 +2210,18 @@ mod tests {
                 .count()
         };
         assert_eq!(raw_reads(&s.m, 2), 0);
+        let mut staged_handles = 0;
+        for block in &s.m.blocks {
+            for &i in &block.body {
+                if let Op::Call(f, args) = &s.m.insts[i as usize].op
+                    && func_name(&s.m, *f) == "dx.op.createHandleFromHeap"
+                {
+                    assert_eq!(s.m.int_k(args[3]), Some((1, 0)));
+                    staged_handles += 1;
+                }
+            }
+        }
+        assert_eq!(staged_handles, 2, "one original and one uniform preload handle");
         let barriers = s
             .m
             .insts

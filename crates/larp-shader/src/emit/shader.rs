@@ -409,6 +409,12 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Last usable slot, if the host imposes a view limit. Sampler heaps
+/// have an architectural ceiling of 2048 descriptors.
+pub(super) fn heap_index_limit(sampler: bool) -> u32 {
+    if sampler { 2047 } else { view_heap_limit() }
+}
+
 /// The end of the title's slots in the host's view heap, itself a null
 /// slot (0: none). The host's own regions lie past it,
 /// so an index a program computes into the heap (root type `ResourceHeap`)
@@ -620,6 +626,20 @@ impl Shader {
         g
     }
 
+    /// Unsigned, inclusive limit, including for addresses that wrapped below zero.
+    /// A sibling of an already bounded base can use the original sum only if
+    /// the *whole* sum fits. Clamping the base then adding is not equivalent.
+    pub(super) fn bounded_index(&mut self, block: usize, index: V, limit: u32) -> V {
+        if let Some((32, k)) = self.m.int_k(index) {
+            return self.m.i32((k as u32).min(limit));
+        }
+        if self.m.address_max(index, 5) <= limit {
+            return index;
+        }
+        let last = self.m.i32(limit);
+        self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[index, last])
+    }
+
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn op(
         &mut self,
@@ -652,9 +672,20 @@ impl Shader {
                 let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
-                    let last = self.m.i32(most);
-                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    if args.len() <= bounded_stack.len() {
+                    // The host metadata passes match and move the complete
+                    // clamped load (t252..t255), and the vectorizer budgets
+                    // its span in instructions. Leave these for late folding.
+                    let metadata = opcode == 139 && self.root_srvs.iter()
+                        .any(|&(slot, h)| slot >= SLOT_TABLES && h == args[0]);
+                    let v = if metadata {
+                        let last = self.m.i32(most);
+                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                    } else {
+                        self.bounded_index(block, args[at], most)
+                    };
+                    if v == args[at] {
+                        args
+                    } else if args.len() <= bounded_stack.len() {
                         bounded_stack[..args.len()].copy_from_slice(args);
                         bounded_stack[at] = v;
                         &bounded_stack[..args.len()]
@@ -991,33 +1022,10 @@ impl Shader {
             index
         };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = heap_index_limit(sampler);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
-            match self.m.int_value(index) {
-                Some(k) if (k as u32) <= limit => index,
-                Some(_) => self.m.i32(limit),
-                None => {
-                    let null = self.m.i32(limit);
-                    let i32t = self.t.i32;
-                    self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null])
-                }
-            }
-        } else if sampler {
-            // A sampler heap has at most 2,048 samplers on any host: an
-            // index past that (a number read from memory the host has not
-            // got yet) stays inside the largest heap there is.
-            // shortcut: not the bound heap's own count, which a title
-            // heap smaller than 2,048 would need.
-            match self.m.int_value(index) {
-                Some(k) if (k as u32) <= 2047 => index,
-                Some(_) => self.m.i32(2047),
-                None => {
-                    let last = self.m.i32(2047);
-                    let i32t = self.t.i32;
-                    self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
-                }
-            }
+        let index = if limit != 0 {
+            self.bounded_index(block, index, limit)
         } else {
             index
         };
@@ -1229,6 +1237,13 @@ impl Shader {
                 if self.m.run_d2_passes(&ctx) {
                     self.m.drop_dead();
                 }
+            }
+            if self.pixel && super::lower::host_nvidia() && super::host_uses_wave32()
+                && passes & super::bitcode::opt::REUSE != 0
+                && super::bitcode::d2::d2_opt()
+                && !super::lower::in_lane_pairs()
+            {
+                self.m.share_texture_handles(view_heap_limit());
             }
             static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
@@ -1971,9 +1986,7 @@ mod tests {
             let loaded = if use_fast {
                 s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             } else {
-                let last = s.m.i32(0x7fff_ffc0);
-                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
@@ -1987,12 +2000,40 @@ mod tests {
         if use_fast {
             s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         } else {
-            let last = s.m.i32(0x7fff_ffc0);
-            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
+    }
+
+    #[test]
+    fn bounded_indices_keep_the_exact_unsigned_limit_and_allow_safe_siblings() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ptr = s.m.global("offset", s.t.i32, 3);
+        let dynamic = s.m.load(b, ptr);
+        for limit in [2047, 0x07ff_ffff, 0x7fff_ffc0] {
+            for n in [0, limit - 1, limit, limit + 1, u32::MAX] {
+                let input = s.m.i32(n);
+                let result = s.bounded_index(b, input, limit);
+                assert_eq!(s.m.int_k(result), Some((32, u64::from(n.min(limit)))));
+            }
+            let before = s.m.inst_count();
+            let base = s.bounded_index(b, dynamic, limit - 12);
+            assert_eq!(s.m.inst_count(), before + 1);
+            for delta in [0, 4, 8, 12, 16, u32::MAX] {
+                let k = s.m.i32(delta);
+                let sibling = s.m.bin(b, Bin::Add, base, k);
+                let bounded = s.bounded_index(b, sibling, limit);
+                assert_eq!(bounded == sibling, delta <= 12);
+            }
+            // checked_shl alone would turn this upper bound into zero.
+            let high = s.m.i32(0x8000_0001);
+            let one = s.m.i32(1);
+            let masked = s.m.bin(b, Bin::And, dynamic, high);
+            let shifted = s.m.bin(b, Bin::Shl, masked, one);
+            assert_ne!(s.bounded_index(b, shifted, limit), shifted);
+        }
     }
 
     #[test]
@@ -2344,8 +2385,8 @@ mod unbounded_cbv_tests {
             s.m.write()
         };
 
-        assert_eq!(count_binary_i32(&make_const_shader(16, 5)), 1, "in-range constant sampler needs no UMin; rawBufferLoad keeps its clamp");
-        assert_eq!(count_binary_i32(&make_const_shader(0xFFFF_0000, 4096)), 1, "OOB constant sampler folds without UMin; rawBufferLoad keeps its clamp");
+        assert_eq!(count_binary_i32(&make_const_shader(16, 5)), 0);
+        assert_eq!(count_binary_i32(&make_const_shader(0xFFFF_0000, 4096)), 0);
         assert_eq!(count_binary_i32(&make_dyn_shader()), 2, "dynamic offset and sampler index keep UMin clamps");
     }
 }
