@@ -1087,8 +1087,8 @@ fn read_run_lines(mut reader: impl BufRead) -> (HashMap<Key, u32>, usize) {
 /// may name it has finished. The blobs on disk stay, so a pipeline let go
 /// and drawn again is made from its blob.
 ///
-/// `LARP_COLD_PSO_EVICT` (default on; `0`/`off`/`false`/`no`: nothing is
-/// let go, as 0.4.3) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw:
+/// `LARP_COLD_PSO_EVICT` (default off, nothing is let go, as 0.4.3;
+/// `1`/`on`: cold pipelines may be let go) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw:
 /// default [`COLD_AFTER_S`], [`TIGHT_COLD_AFTER_S`] on a card of at most
 /// [`TIGHT_CARD`]; at least [`LEAST_AFTER_S`]).
 pub(crate) mod cold {
@@ -1121,9 +1121,11 @@ pub(crate) mod cold {
         budget != 0 && budget <= TIGHT_CARD
     }
 
-    /// `LARP_COLD_PSO_EVICT` as `setting`: on unless `0`/`off`/`false`/`no`.
+    /// `LARP_COLD_PSO_EVICT` as `setting`: off unless set to anything but
+    /// `0`/`off`/`false`/`no` (off by default since 0.5 test5: night
+    /// pipelines let go were made again late, distant building lights popped in).
     pub(crate) fn enabled_from(setting: Option<&str>) -> bool {
-        !setting.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+        setting.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     }
 
     /// Whether cold pipelines may be let go at all (`LARP_COLD_PSO_EVICT`).
@@ -1132,7 +1134,7 @@ pub(crate) mod cold {
         *ON.get_or_init(|| {
             let on = enabled_from(std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref());
             if !on {
-                tracing::info!("pipelines: cold host pipelines are never let go (LARP_COLD_PSO_EVICT=0)");
+                tracing::info!("pipelines: cold host pipelines are never let go (LARP_COLD_PSO_EVICT off)");
             }
             on
         })
@@ -2049,8 +2051,8 @@ mod tests {
 
     #[test]
     fn the_cold_switches_read_their_settings() {
-        // LARP_COLD_PSO_EVICT: on unless turned off.
-        assert!(enabled_from(None));
+        // LARP_COLD_PSO_EVICT: off unless turned on.
+        assert!(!enabled_from(None));
         assert!(enabled_from(Some("1")));
         assert!(enabled_from(Some("on")));
         for off in ["0", "off", " FALSE ", "no"] {

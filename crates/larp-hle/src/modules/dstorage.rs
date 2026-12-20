@@ -341,9 +341,14 @@ fn default_on(flag: &OnceLock<bool>, name: &str) -> bool {
     *flag.get_or_init(|| enabled(std::env::var(name).ok().as_deref()))
 }
 
+/// Off by default since 0.5 test5: bulk reads at low priority left distant
+/// building lights late at speed. `LARP_DSTORAGE_LOW_IO_PRIO=1` turns it on.
 fn low_io_priority_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    !on_wine() && default_on(&ON, "LARP_DSTORAGE_LOW_IO_PRIO")
+    !on_wine()
+        && *ON.get_or_init(|| {
+            std::env::var("LARP_DSTORAGE_LOW_IO_PRIO").ok().is_some_and(|v| enabled(Some(&v)))
+        })
 }
 
 fn mip_normal_priority_enabled() -> bool {
