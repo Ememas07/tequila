@@ -2338,10 +2338,19 @@ struct LivePart {
     table: Vec<u64>,
     offsets: Vec<u32>,
     holds: Holds,
-    /// (row, build) reserved for a foreign first build. Only in list-scoped parts.
-    pending: Vec<(usize, u64)>,
+    /// Rows reserved for a foreign first build. Only in list-scoped parts.
+    pending: Vec<PendingRow>,
     #[cfg(feature = "diagnostics")]
     foreign_pending: Vec<u64>,
+}
+
+/// A row of a [`Live`] reserved for another recording's pending bottom level: the row, and
+/// that generation's build and allocation ([`row_stands`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingRow {
+    row: usize,
+    build: u64,
+    allocation: u64,
 }
 
 impl LivePart {
@@ -2375,7 +2384,7 @@ impl LivePart {
                         continue;
                     }
                     debug_assert!(part.scoped && g.list != list);
-                    part.pending.push((part.offsets.len(), g.build));
+                    part.pending.push(PendingRow { row: part.offsets.len(), build: g.build, allocation: g.allocation });
                     g
                 }
             };
@@ -2464,7 +2473,7 @@ fn assemble_parts(kept: &BTreeMap<u64, Arc<LiveChunk>>, fresh: Vec<(u64, LivePar
 impl LivePart {
     fn append_part(&mut self, part: LivePart) {
         let base = self.offsets.len();
-        self.pending.extend(part.pending.into_iter().map(|(row, build)| (base + row, build)));
+        self.pending.extend(part.pending.into_iter().map(|p| PendingRow { row: base + p.row, ..p }));
         self.table.extend_from_slice(&part.table);
         self.offsets.extend_from_slice(&part.offsets);
         #[cfg(feature = "diagnostics")]
@@ -2822,7 +2831,7 @@ struct Live {
     #[cfg(feature = "diagnostics")]
     foreign_pending: Vec<u64>,
     entries: u32,
-    pending: Vec<(usize, u64)>,
+    pending: Vec<PendingRow>,
     resolved: std::sync::Once,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
@@ -3073,19 +3082,22 @@ fn instance_table<T>(
 }
 
 /// An earlier list in the submission may have committed a first BLAS
-/// since recording. Retain exactly those rows. Replace an unresolved row
+/// since recording. Retain exactly those rows (`stands`: the row's name,
+/// card address as recorded, pool offset as recorded, and its reservation).
+/// Replace an unresolved row
 /// with a duplicate of its predecessor (zero at the beginning): this
 /// preserves the sort, row indices, offsets and the immutable hash index.
 /// A stale index hit still has to pass the full name comparison in INSTANCES.
 fn resolve_rows(
-    table: &[u64], offsets: &[u32], pending: &[(usize, u64)],
-    mut submitted: impl FnMut(u64, u64) -> bool,
+    table: &[u64], offsets: &[u32], pending: &[PendingRow],
+    mut stands: impl FnMut(u64, u64, u32, &PendingRow) -> bool,
     mut replace: impl FnMut(usize, [u64; 2], u32),
 ) -> usize {
     let mut unresolved = 0;
     let mut previous = None;
-    for &(row, build) in pending {
-        if submitted(table[2 * row], build) {
+    for p in pending {
+        let row = p.row;
+        if stands(table[2 * row], table[2 * row + 1], offsets[row], p) {
             continue;
         }
         let before = match previous {
@@ -3100,6 +3112,23 @@ fn resolve_rows(
         unresolved += 1;
     }
     unresolved
+}
+
+/// Whether `submitted`, the generation submitted at a pending row's name when the row's
+/// recording is submitted, stands for the row as recorded: the reserved build itself, or
+/// one of the same allocation (same buffer, card address, lease) whose bytes are those
+/// the row names (`same`: a bottom level at the row's card address with the copy of
+/// positions at the row's pool offset, so the range the recording holds).
+///
+/// With `LARP_SUBMIT_AHEAD` a top level is recorded before the earlier submission that
+/// builds a first bottom level has run, so the row reserves the newest pending writer,
+/// which can be another recording's later refit in place (submitted after the top level,
+/// or never). Requiring that exact build dropped the instance though the bottom level the
+/// earlier submission built stands at the same bytes; with the title's calls run on its
+/// thread the row saw that build as submitted at recording. A replacement (another
+/// allocation, even at a recycled address) never revives a row.
+fn row_stands<T>(submitted: &Generation<T>, row: &PendingRow, same: impl FnOnce(&T) -> bool) -> bool {
+    submitted.build == row.build || (submitted.allocation == row.allocation && same(&submitted.data))
 }
 
 /// Only the recording that owns this scoped snapshot can consume it.
@@ -3118,9 +3147,11 @@ fn defer_rows(list: &HostList, live: &Arc<Live>, table: usize, offsets: usize) {
         let once = if live.gpu.is_some() { &live.resolved } else { &local };
         once.call_once(|| {
             let guard = map_read();
-            let missed = resolve_rows(&live.table, &live.offsets, &live.pending, |name, build| {
+            let missed = resolve_rows(&live.table, &live.offsets, &live.pending, |name, gpu, offset, p| {
                 guard.as_ref().and_then(|m| m.get(&name)).and_then(|v| v.submitted.as_ref())
-                    .is_some_and(|g| g.build == build)
+                    .is_some_and(|g| row_stands(g, p, |s| {
+                        !s.top && s.gpu == gpu && s.range.as_ref().map_or(NONE, |r| r.at as u32) == offset
+                    }))
             }, |row, pair, offset| {
                 // SAFETY: these disjoint upload slices are held by the
                 // recording and every row is in bounds. No GPU reader yet.
@@ -12802,13 +12833,13 @@ mod cpu_overhaul_tests {
             names.extend([i * 256, i * 512]);
             offsets.push(i as u32 * 4);
         }
-        let pending = [(0, stale.build), (1, stale.build), (3, live.build), (4, stale.build),
-            (5, stale.build), (6, live.build)];
+        let row = |row, g: &Arc<super::Generation<i32>>| super::PendingRow { row, build: g.build, allocation: g.allocation };
+        let pending = [row(0, &stale), row(1, &stale), row(3, &live), row(4, &stale), row(5, &stale), row(6, &live)];
         let resolve = |v: &Versions<i32>| {
             let mut result = names.clone();
             let mut copies = offsets.clone();
             let missed = super::resolve_rows(&names, &offsets, &pending,
-                |_, build| v.submitted.as_ref().is_some_and(|g| g.build == build),
+                |_, _, _, p| v.submitted.as_ref().is_some_and(|g| super::row_stands(g, p, |_| false)),
                 |row, pair, offset| {
                     result[2 * row..2 * row + 2].copy_from_slice(&pair);
                     copies[row] = offset;
@@ -12826,6 +12857,28 @@ mod cpu_overhaul_tests {
         let replacement = v.record_on(3, true, 10);
         v.submit(&replacement, false).unwrap();
         assert_eq!(resolve(&v).2, 6, "a recycled address cannot revive a row");
+    }
+
+    /// Submit ahead: a top level recorded before an earlier submission's first
+    /// build ran reserves the newest pending writer, a later recording's refit in
+    /// place. The earlier build, submitted first, stands for the row when its
+    /// bytes are the row's; another allocation or other bytes never do.
+    #[test]
+    fn a_late_row_stands_on_the_earlier_build_of_its_allocation() {
+        let mut v = Versions::<(u64, u32)>::new();
+        let first = v.record_on((0x1000, 64), false, 1);
+        let refit = v.record_on((0x1000, 64), false, 2);
+        assert_eq!(first.allocation, refit.allocation, "a refit in place keeps the allocation");
+        let row = super::PendingRow { row: 0, build: refit.build, allocation: refit.allocation };
+        let same = |g: &super::Generation<(u64, u32)>| super::row_stands(g, &row, |d| *d == (0x1000, 64));
+        v.submit(&first, false).unwrap();
+        assert!(same(v.submitted.as_ref().unwrap()), "the earlier build at the same bytes");
+        assert!(!super::row_stands(v.submitted.as_ref().unwrap(), &row, |_| false), "other bytes");
+        v.submit(&refit, false).unwrap();
+        assert!(same(v.submitted.as_ref().unwrap()), "the reserved build itself");
+        let moved = v.record_on((0x1000, 64), true, 3);
+        v.submit(&moved, false).unwrap();
+        assert!(!same(v.submitted.as_ref().unwrap()), "a replacement at the same address");
     }
 
     #[test]
@@ -12853,7 +12906,8 @@ mod cpu_overhaul_tests {
             assert_eq!(part.holds.chunks.len(), 3);
             let expected = [(1, 512), (3, 2 << 22)].into_iter()
                 .filter(|(_, a)| map[a].list != id)
-                .map(|(row, a)| (row, map[&a].build)).collect::<Vec<_>>();
+                .map(|(row, a)| super::PendingRow { row, build: map[&a].build, allocation: map[&a].allocation })
+                .collect::<Vec<_>>();
             assert_eq!(part.pending, expected);
         }
     }

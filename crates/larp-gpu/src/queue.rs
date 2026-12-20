@@ -522,7 +522,10 @@ impl Ahead {
 
 /// `LARP_SUBMIT_AHEAD_WAIT=worker`: a title submission whose lists' calls are
 /// written down, closed on the title's thread ([`execute`]) and queued on
-/// `larp-submit-ahead` before their translation is done ([`run_written`]).
+/// `larp-submit-ahead` before their translation is done: waited for there
+/// at its turn, or ahead of it (`crate::submitahead`'s translate-ahead
+/// thread) while earlier calls are sent ([`WrittenDown::translate`]), then
+/// sent at its turn ([`Translated::run`]).
 pub(crate) struct WrittenDown {
     queue: usize,
     closed: crate::list::ThinClosed,
@@ -537,18 +540,40 @@ impl WrittenDown {
         self.closed.lists()
     }
 
-    pub(crate) fn run(self) {
-        run_written(self.queue as This, self.closed);
+    /// Waits for the translation of the submission's lists
+    /// ([`crate::list::ThinClosed::wait`], helping with it), on whichever
+    /// thread: nothing is sent, and the lists of ours made are held until
+    /// [`Translated::run`] detaches them, in line.
+    pub(crate) fn translate(self) -> Translated {
+        Translated { queue: self.queue, made: self.closed.wait() }
     }
 }
 
-/// On `larp-submit-ahead`, in line with the queue's other calls: waits for
-/// the translation of a submission's lists ([`crate::list::ThinClosed::wait`],
-/// helping with it) and then submits the lists of ours as [`execute`] does
-/// with submit ahead on, there and then: anything queued behind it (a
-/// signal) is run after it, so it is not queued again ([`Ahead::run`]).
-pub(crate) fn run_written(this: This, closed: crate::list::ThinClosed) {
-    let made = closed.wait();
+/// A [`WrittenDown`] submission whose translation is done ([`WrittenDown::translate`]),
+/// to be sent in line on `larp-submit-ahead` ([`Translated::run`]).
+pub(crate) struct Translated {
+    queue: usize,
+    made: crate::list::ThinMade,
+}
+
+// SAFETY: the lists of ours made and their recordings are handed to the one
+// thread that sends them; the queue stays live until `release`, which drains
+// `submitahead` first.
+unsafe impl Send for Translated {}
+
+impl Translated {
+    pub(crate) fn run(self) {
+        run_written(self.queue as This, &self.made);
+    }
+}
+
+/// On `larp-submit-ahead`, in line with the queue's other calls, once the
+/// translation of a submission's lists is done ([`WrittenDown::translate`]):
+/// submits the lists of ours as [`execute`] does with submit ahead on,
+/// there and then: anything queued behind it (a signal) is run after it, so
+/// it is not queued again ([`Ahead::run`]). `made` is kept by the caller
+/// until the lists are detached.
+fn run_written(this: This, made: &crate::list::ThinMade) {
     let lists = &made[..];
     if crate::host::host().is_none() {
         return;
