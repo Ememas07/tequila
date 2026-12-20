@@ -1427,6 +1427,7 @@ impl HostHeap {
         })
         .inspect_err(|e| tracing::warn!(error = %e, size, "host view heap: CPU shadow unavailable"))
         .ok()?;
+        crate::hostmem::descriptor_heap(&host.device, &heap);
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };

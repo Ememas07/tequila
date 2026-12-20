@@ -262,6 +262,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
+    crate::hostmem::query_heap(heap.as_ref()?, count);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 

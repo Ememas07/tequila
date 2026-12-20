@@ -1646,6 +1646,7 @@ impl GpuTimer {
         // SAFETY: valid device & query heap desc.
         unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
         let heap = heap?;
+        crate::hostmem::query_heap(&heap, qdesc.Count);
         let readback = host.read_back_buffer(crate::hostmem::Pool::FrameGen, 16)?;
         Some(Self { heap, readback, freq, pending: None })
     }
@@ -2492,6 +2493,7 @@ mod native {
                     .ok()?;
                 (heap, device.GetDescriptorHandleIncrementSize(kind) as usize)
             };
+            crate::hostmem::descriptor_heap(device, &heap);
             let bare = || texture(device, size, format, false, READ);
             let parallax = if layout.parallax {
                 let half = render.map(|n| n.div_ceil(2));
