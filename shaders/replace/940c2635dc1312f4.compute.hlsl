@@ -443,7 +443,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         for (;; ++state)
         {
             uint pass = state & 7u;
-            if (pass >= 4u && (risWeightSum != 0.0f || pass == 6u))
+            if ((pass >= 4u) & ((risWeightSum != 0.0f) | (pass == 6u)))
             {
                 break;
             }
@@ -907,14 +907,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             float mip1    = mip0 + 1.0f;
             float mipFrac = frac(mipF);
 
-            // Clamped coordinates are in [0.5, 7.5]. Moving the exact power-of-two
-            // scale to the reciprocal preserves the product at both mip levels.
-            float res0 = (float)(8u >> (uint)mip0);
-            float2 uv0 = mad(clamp(octUV * res0, 0.5f, res0 - 0.5f), 8.0f / res0, tileXY) * invAtlasSize;
+            // Scale both clamps into the 8-texel tile. Powers of two
+            // are exact throughout the unclamped interval. Outside it,
+            // even a flushed tiny product lands on the same endpoint.
+            float2 tileUV = octUV * 8.0f;
+            float inset0 = asfloat(0x3f000000u + ((uint)mip0 << 23u));
+            float2 uv0 = (clamp(tileUV, inset0, 8.0f - inset0) + tileXY) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
-            float res1 = res0 * 0.5f;
-            float2 uv1 = mad(clamp(octUV * res1, 0.5f, res1 - 0.5f), 8.0f / res1, tileXY) * invAtlasSize;
+            float inset1 = inset0 * 2.0f;
+            float2 uv1 = (clamp(tileUV, inset1, 8.0f - inset1) + tileXY) * invAtlasSize;
             float3 s1rgb = probeAtlasTex.SampleLevel(s0, uv1, mip1).xyz;
 
             float3 specRGB = lerp(s0rgb, s1rgb, mipFrac);
