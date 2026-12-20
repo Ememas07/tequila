@@ -5,7 +5,7 @@
 //!
 //! LARP_WAIT_SPIN_US opts into short non-alertable single-object polling.
 //! LARP_AUDIO_PACER_HIRES=0 restores native Sleep at the two audio sites.
-//! LARP_SHORT_SLEEP_HIRES=1 opts into high-resolution waitable timers for Sleep(1..=2).
+//! LARP_SHORT_SLEEP_HIRES=0 restores native non-audio sleeps and single-object timeouts of 1–2 ms.
 //! LARP_CS_SPIN_FLOOR enables bounded probes for low-spin title locks.
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later
 #![allow(non_snake_case)]
@@ -46,9 +46,12 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
     let sleep = || {
-        let use_hires = (audio_pacer_wait(place, ms) && audio_pacer_hires_enabled())
-            || (short_sleep_hires_wait(ms) && short_sleep_hires_enabled());
-        if !use_hires || !sleep_audio_pacer(ms) {
+        let use_hires = if audio_pacer_wait(place, ms) {
+            audio_pacer_hires_enabled()
+        } else {
+            short_sleep_hires_wait(ms) && short_sleep_hires_enabled()
+        };
+        if !use_hires || !sleep_precise(ms) {
             // SAFETY: unchanged host wait, including unsupported timer hosts.
             unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
         }
@@ -63,7 +66,7 @@ extern "system" fn sleep_from<const TIMED: bool>(ms: u32, caller: usize) {
 }
 
 /// Only these two return addresses call the title's Sleep import thunk from
-/// audio pacing code. Keep render polling, Sleep(0), and long waits native.
+/// audio pacing code. Their opt-out takes precedence over general short waits.
 fn audio_pacer_wait(place: usize, ms: u32) -> bool {
     matches!(place, 0x1e9_51bb | 0x43a_e2ad) && (1..=10).contains(&ms)
 }
@@ -78,7 +81,7 @@ fn audio_pacer_hires_enabled() -> bool {
 }
 
 fn parse_short_sleep_hires(raw: Option<&str>) -> bool {
-    raw.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    raw.is_none_or(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
 fn short_sleep_hires_enabled() -> bool {
@@ -86,13 +89,13 @@ fn short_sleep_hires_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let on = parse_short_sleep_hires(std::env::var("LARP_SHORT_SLEEP_HIRES").ok().as_deref());
         if on {
-            tracing::info!("opt-in high-resolution waitable timer enabled for Sleep(1..=2)");
+            tracing::info!("high-resolution timers enabled for 1–2 ms sleeps and non-alertable single-object timeouts");
         }
         on
     })
 }
 
-/// Optional high-resolution timer scope: only `Sleep(1)` and `Sleep(2)`.
+/// General high-resolution timer scope.
 /// Never alters `Sleep(0)` or longer frame-pacing/idle sleeps.
 fn short_sleep_hires_wait(ms: u32) -> bool {
     (1..=2).contains(&ms)
@@ -124,16 +127,13 @@ impl PacerTimer {
         (!timer.is_null()).then(|| Self(unsafe { OwnedHandle::from_raw_handle(timer) }))
     }
 
-    fn wait(&self, ms: u32) -> bool {
-        use windows_sys::Win32::System::Threading::{INFINITE, SetWaitableTimer};
+    fn arm(&self, ms: u32) -> bool {
+        use windows_sys::Win32::System::Threading::SetWaitableTimer;
         let due = -i64::from(ms) * 10_000;
         let timer = self.0.as_raw_handle();
         // SAFETY: the calling thread owns this handle. Negative due times
         // are relative, in 100 ns units. The wait never polls or spins.
-        unsafe {
-            SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0
-                && host_wait_for_single_object(timer, INFINITE) == 0
-        }
+        unsafe { SetWaitableTimer(timer, &due, 0, None, std::ptr::null(), 0) != 0 }
     }
 }
 
@@ -141,14 +141,50 @@ thread_local! {
     static PACER_TIMER: Option<PacerTimer> = PacerTimer::open();
 }
 
-fn sleep_audio_pacer(ms: u32) -> bool {
+fn sleep_precise(ms: u32) -> bool {
+    use windows_sys::Win32::System::Threading::INFINITE;
     // Timer creation and arming may change the thread's Win32 error.
     let saved = unsafe { windows_sys::Win32::Foundation::GetLastError() };
     let waited = PACER_TIMER
-        .try_with(|timer| timer.as_ref().is_some_and(|timer| timer.wait(ms)))
+        .try_with(|timer| timer.as_ref().is_some_and(|timer| {
+            // SAFETY: the thread owns the armed timer until the wait returns.
+            timer.arm(ms) && unsafe { host_wait_for_single_object(timer.0.as_raw_handle(), INFINITE) } == 0
+        }))
         .unwrap_or(false);
     unsafe { windows_sys::Win32::Foundation::SetLastError(saved) };
     waited
+}
+
+/// Wait for either the original object or the precise deadline. Index zero
+/// gives the object priority on ties and preserves WAIT_ABANDONED_0. Never
+/// probe first: an auto-reset signal must be consumed exactly once.
+fn precise_object_wait(handle: HANDLE, ms: u32) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError, WAIT_FAILED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CancelWaitableTimer, INFINITE, WaitForMultipleObjects};
+    let saved = unsafe { GetLastError() };
+    let mut error = saved;
+    let result = PACER_TIMER.try_with(|timer| {
+        let timer = timer.as_ref()?;
+        if !timer.arm(ms) {
+            return None;
+        }
+        let handles = [handle, timer.0.as_raw_handle()];
+        // SAFETY: the array and thread-owned timer live through this synchronous
+        // wait. The guest handle has the original single-object wait lifetime.
+        let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if status == WAIT_OBJECT_0 + 1 {
+            return Some(WAIT_TIMEOUT);
+        }
+        if status == WAIT_FAILED {
+            error = unsafe { GetLastError() };
+        }
+        // Avoid a redundant expiry after a signal. Rearming resets a timer
+        // that raced the cancellation and became signaled.
+        unsafe { CancelWaitableTimer(handles[1]) };
+        Some(status)
+    }).ok().flatten();
+    unsafe { SetLastError(error) };
+    result
 }
 
 #[cfg(test)]
@@ -511,21 +547,24 @@ fn wait_ex_with_spin(
     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
 }
 
+#[inline]
+fn object_wait(handle: HANDLE, ms: u32, alertable: i32) -> u32 {
+    if alertable == 0 && short_sleep_hires_wait(ms) && short_sleep_hires_enabled()
+        && let Some(status) = precise_object_wait(handle, ms)
+    {
+        return status;
+    }
+    unsafe { host_wait_for_single_object_ex(handle, ms, alertable) }
+}
+
 /// The title's WaitForSingleObject, with the optional poll-before-block path.
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
-        host_wait_for_single_object(handle, timeout)
-    })
+    wait_with_spin(timeout_ms, wait_spin_us(), |ms| object_wait(handle, ms, 0))
 }
 
 /// The title's WaitForSingleObjectEx; alertable waits are never polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
-    wait_ex_with_spin(
-        timeout_ms,
-        wait_spin_us(),
-        alertable,
-        |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
-    )
+    wait_ex_with_spin(timeout_ms, wait_spin_us(), alertable, |ms, alert| object_wait(handle, ms, alert))
 }
 
 pub(crate) fn module() -> HleModule {
@@ -533,15 +572,13 @@ pub(crate) fn module() -> HleModule {
     spin_floor::configure();
     // Resolve environment settings before guest threads compete on first Sleep.
     audio_pacer_hires_enabled();
-    short_sleep_hires_enabled();
+    let precise = short_sleep_hires_enabled();
     let mut export = hle_export!(Sleep);
     if workers::timing_enabled() {
         export.address = timed_Sleep as *const () as usize;
     }
     let mut exports = vec![export];
-    // Do not install wait hooks at all unless explicitly enabled. The default
-    // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if wait_spin_us() != 0 || precise {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }
@@ -562,8 +599,9 @@ mod tests {
     };
 
     #[test]
-    fn short_sleep_hires_is_opt_in_and_scoped_to_one_and_two_ms() {
-        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("typo")] {
+    fn short_sleep_hires_defaults_on_and_is_scoped_to_one_and_two_ms() {
+        assert!(parse_short_sleep_hires(None));
+        for off in [Some(""), Some("0"), Some("off"), Some("false"), Some("typo")] {
             assert!(!parse_short_sleep_hires(off), "{off:?}");
         }
         for on in ["1", " true ", "ON", "yes"] {
@@ -583,7 +621,7 @@ mod tests {
             for error in [123, 456] {
                 // SAFETY: read and write this test thread's own error slot.
                 unsafe { SetLastError(error) };
-                let _ = sleep_audio_pacer(1);
+                let _ = sleep_precise(1);
                 assert_eq!(unsafe { GetLastError() }, error);
             }
         })
@@ -592,9 +630,10 @@ mod tests {
     }
 
     #[test]
-    fn wait_hooks_are_opt_in_and_preserve_the_selected_sleep_entry() {
+    fn wait_hooks_follow_timer_and_spin_settings_and_preserve_the_selected_sleep_entry() {
         let module = module();
-        let enabled = parse_wait_spin_us(std::env::var("LARP_WAIT_SPIN_US").ok().as_deref()) != 0;
+        let enabled = parse_wait_spin_us(std::env::var("LARP_WAIT_SPIN_US").ok().as_deref()) != 0
+            || short_sleep_hires_enabled();
         for name in ["WaitForSingleObject", "WaitForSingleObjectEx"] {
             assert_eq!(module.exports.iter().any(|e| e.name == name), enabled);
         }
@@ -761,6 +800,35 @@ mod tests {
 
         assert_eq!(result, WAIT_TIMEOUT);
         assert_eq!(calls, [(17, 1)]);
+    }
+
+    #[test]
+    fn precise_wait_consumes_one_signal_and_rearms_for_timeout() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        let event = unsafe { CreateEventW(std::ptr::null(), 0, 1, std::ptr::null()) };
+        assert!(!event.is_null());
+        // SAFETY: CreateEventW transferred the non-null handle to this test.
+        let _owner = unsafe { OwnedHandle::from_raw_handle(event) };
+        unsafe { SetLastError(456) };
+        let acquired = precise_object_wait(event, 2);
+        assert_eq!(unsafe { GetLastError() }, 456);
+        if let Some(status) = acquired {
+            assert_eq!(status, WAIT_OBJECT_0);
+            assert_eq!(unsafe { host_wait_for_single_object(event, 0) }, WAIT_TIMEOUT);
+            assert_eq!(precise_object_wait(event, 1), Some(WAIT_TIMEOUT));
+            assert_ne!(unsafe { SetEvent(event) }, 0);
+        }
+        assert_eq!(WaitForSingleObjectEx(event, 1, 0), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(event, 2), WAIT_TIMEOUT);
+    }
+
+    #[test]
+    fn precise_wait_preserves_failure_error_after_cancellation() {
+        use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, GetLastError, WAIT_FAILED};
+        if let Some(result) = precise_object_wait(std::ptr::null_mut(), 1) {
+            assert_eq!(result, WAIT_FAILED);
+            assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
+        }
     }
 
     #[test]

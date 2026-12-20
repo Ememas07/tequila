@@ -210,6 +210,23 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     if !has_override_name(&symbol) || runtime::image_path(module as usize).is_some() {
         return None;
     }
+    // Only these process-lifetime host DLLs have stable handles. Cache the
+    // registry's actual bindings (including disabled hooks) so repeated
+    // dynamic wait lookups avoid querying and decoding a module path.
+    const WAIT_NAMES: [&str; 3] = ["Sleep", "WaitForSingleObject", "WaitForSingleObjectEx"];
+    if let Some(index) = WAIT_NAMES.iter().position(|&name| name == symbol) {
+        static SYNC: std::sync::LazyLock<[(usize, [Option<usize>; 3]); 2]> =
+            std::sync::LazyLock::new(|| {
+                [c"kernel32.dll", c"kernelbase.dll"].map(|dll| {
+                    let handle = host::get_module_handle_a(dll.as_ptr().cast());
+                    let bindings = WAIT_NAMES.map(|name| crate::registry::lookup(dll.to_str().unwrap(), name));
+                    (handle as usize, bindings)
+                })
+            });
+        if let Some((_, bindings)) = SYNC.iter().find(|(base, _)| *base == module as usize) {
+            return bindings[index].map(|address| address as *mut c_void);
+        }
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -755,6 +772,18 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::{parse_game_language, title_log_lines, write_locale_wide};
+
+    #[test]
+    fn kernelbase_wait_lookups_follow_the_same_registry_as_imports() {
+        let base = super::host::get_module_handle_a(c"kernelbase.dll".as_ptr().cast());
+        assert!(!base.is_null());
+        for name in [c"Sleep", c"WaitForSingleObject", c"WaitForSingleObjectEx"] {
+            let ptr = name.as_ptr().cast();
+            let expected = crate::registry::lookup("kernelbase.dll", name.to_str().unwrap())
+                .unwrap_or_else(|| super::host::get_proc_address(base, ptr) as usize);
+            assert_eq!(super::GetProcAddress(base, ptr) as usize, expected);
+        }
+    }
 
     #[test]
     fn dynamic_sync_lookups_match_import_overrides_or_native_addresses() {
