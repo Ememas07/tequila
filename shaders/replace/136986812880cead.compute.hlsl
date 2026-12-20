@@ -257,16 +257,17 @@ void light(Cbv e, Buffer<float4> colours, uint i, float3 q, inout float3 s)
     float u2 = mul_legacy(c2, 1.0f / mad(sv, m3.z, 1.0f));
     float wv = mad(m3.x, u2, mad(sv, m3.w, 1.0f));
     float u0 = mul_legacy(c0, 1.0f / wv);
-    // The three factors are exactly +0 or 1. Keep ordered comparisons
-    // so a NaN in any coordinate still gives a zero factor.
-    bool inside;
+    float fa, fb, fc;
     if (((fl >> 2u) & 1u) == 1u) {
-        inside = all(abs(float3(u0, sv, u2)) < 1.0f);
+        fa = abs(u0) < 1.0f ? 1.0f : 0.0f;
+        fb = abs(sv) < 1.0f ? 1.0f : 0.0f;
+        fc = abs(u2) < 1.0f ? 1.0f : 0.0f;
     } else {
         float rr = sqrt(mad(u0, u0, mad(u2, u2, sv * sv)));
-        inside = 1.0f > rr;
+        fa = 1.0f > rr ? 1.0f : 0.0f;
+        fb = fa; fc = fa;
     }
-    float f = inside ? asfloat(0x3b808081u) : 0.0f;
+    float f = asfloat(0x3b808081u) * fa * fb * fc;
     f = f * float(cbv_u(e, ((r + 0x5a7u) << 4u) | 12u) & 0xffu);
     float lx = mul_legacy(f, col.x), ly = mul_legacy(f, col.y), lz = mul_legacy(f, col.z);
     if ((fl & 3u) != 0u) {

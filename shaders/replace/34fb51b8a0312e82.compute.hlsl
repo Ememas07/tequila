@@ -319,11 +319,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint classBits = (classTable >> ((matFlags & 7u) * 2u)) & 0xc0u;
 
     // Carry the roughness byte, exclusion mask, GI flags and class in one word.
-    // Bit 4 selects the 16-bit table, bits 0..2 select the material.
-    // Only bit 0 of this byte is tested. Material 5 is always excluded,
-    // material 3 only with bit 4 clear.
-    uint exclusions = 0x00200028u >> (matFlags & 0x17u);
-    uint material = pack_u8(uint4(roughBits, exclusions, giFlags, classBits));
+    // Material 5 is always excluded, material 3 only with bit 4 clear.
+    uint exclusions = select((matFlags & 16u) != 0u, 0x20u, 0x28u);
+    uint material = pack_u8(uint4(roughBits, exclusions >> (matFlags & 7u), giFlags, classBits));
 
     // Linear depth is also an output. The rest of the camera basis is
     // needed only when a previous-frame tap matches.

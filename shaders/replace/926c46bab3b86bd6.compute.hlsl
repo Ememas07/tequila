@@ -165,9 +165,7 @@ uint raw_u(Raw r, uint off)
 {
     uint a = off + r.shift;
     ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
-    // As in raw_row, the sum is below off exactly on wrap. The light
-    // record offsets and raw view shifts are all dword aligned.
-    return b.Load(min(max(off, a), MAX_BYTE));
+    return b.Load((min(a < r.shift ? off : a, MAX_BYTE) >> 2u) << 2u);
 }
 float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
 
@@ -200,12 +198,6 @@ float3 raw_k3(Raw r, uint off)
 {
     ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
     return asfloat(b.Load3(off + r.shift));
-}
-
-float4 raw_k4(Raw r, uint off)
-{
-    ByteAddressBuffer b = ResourceDescriptorHeap[r.slot];
-    return asfloat(b.Load4(off + r.shift));
 }
 
 uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
@@ -522,12 +514,9 @@ Setup setup(uint lx, uint ly, uint3 gid, float2 uv, float2 wh, float2 invSize)
     float nz = noise.Load(int4(k.px & 63u, k.py & 63u, 1, 0)).x;  // 0x2a0
     P float vf = 1.0f - k.v;                                      // 0x2b4
     P float ndcy = mad(vf, 2.0f, -1.0f);                          // 0x2b8
-    // Depth and the first two camera rows are eight consecutive dwords.
-    float4 depthX = raw_k4(b40, 0x8u);
-    float4 xy = raw_k4(b40, 0x18u);
-    float2 depth = depthX.xy;
-    float3 cameraX = float3(depthX.zw, xy.x);
-    float3 cameraY = xy.yzw;
+    float2 depth = asfloat(raw_k2(b40, 0x8u));
+    float3 cameraX = raw_k3(b40, 0x10u);
+    float3 cameraY = raw_k3(b40, 0x1cu);
     float3 cameraZ = raw_k3(b40, 0x28u);
     P float k1 = depth.y + 1.0f;                         // 0x2c4
     P float frame = float((s41 & 63u) & 0xffu);                   // 0x2cc-0x2d8

@@ -91,11 +91,7 @@ impl Facts {
             Bin::Add => Self::new(common, a.saturating_add(b)),
             Bin::Sub => Self::new(common, u32::MAX),
             Bin::And => Self::new(self.zeros.max(rhs.zeros), a.min(b)),
-            Bin::Or | Bin::Xor => {
-                let or_bound = u32::MAX.checked_shr(a.leading_zeros()).unwrap_or(0)
-                    | u32::MAX.checked_shr(b.leading_zeros()).unwrap_or(0);
-                Self::new(common, a.saturating_add(b).min(or_bound))
-            }
+            Bin::Or | Bin::Xor => Self::new(common, a.saturating_add(b)),
             Bin::Mul => Self::new(self.zeros + rhs.zeros, a.saturating_mul(b)),
             Bin::Shl | Bin::LShr => match constant {
                 Some(k) if k < 32 && op == Bin::Shl => {
@@ -133,7 +129,6 @@ struct Load {
     id: u32,
     pos: usize,
     delta: u32,
-    width: u32,
 }
 
 impl Module {
@@ -274,13 +269,6 @@ impl Module {
                 .reduce(Facts::join)
                 .unwrap_or(Facts::UNKNOWN),
             Op::Select(_, a, b) => get(*a).join(get(*b)),
-            Op::Bin(Bin::AShr, a, b) => match self.raw_k(*b) {
-                Some(k) if k < 32 && get(*a).max <= i32::MAX as u32 => {
-                    let af = get(*a);
-                    Facts::new(af.zeros.saturating_sub(k), af.max >> k)
-                }
-                _ => Facts::UNKNOWN,
-            },
             Op::Bin(op, a, b) => get(*a).bin(*op, get(*b), self.raw_k(*b)),
             Op::Cast(Cast::ZExt, v) => match self.types[self.type_of(*v).0 as usize] {
                 TypeDef::Int(n) if n < 32 => Facts::new(0, (1 << n) - 1),
@@ -310,41 +298,10 @@ impl Module {
                         .bin(Bin::Mul, get(*b), None)
                         .bin(Bin::Add, get(*c), None)
                 }
-                ("dx.op.tertiary.i32", [code, w, off, x]) if self.raw_k(*code) == Some(52) => {
-                    let Some(w) = self.raw_k(*w).map(|w| w & 31) else {
-                        return Facts::UNKNOWN;
-                    };
-                    if w == 0 {
-                        return Facts::ZERO;
-                    }
-                    let field_max = (1u32 << w) - 1;
-                    if let Some(off) = self.raw_k(*off).map(|o| o & 31) {
-                        let eff = w.min(32 - off);
-                        let taken = (1u32 << eff) - 1;
-                        let xf = get(*x);
-                        let zeros = xf.zeros.saturating_sub(off);
-                        if zeros >= eff {
-                            Facts::ZERO
-                        } else {
-                            let shifted = xf.max >> off;
-                            let max = if shifted <= taken { shifted } else { taken };
-                            Facts::new(zeros, max)
-                        }
-                    } else {
-                        Facts::new(0, field_max)
-                    }
-                }
-                ("dx.op.unaryBits.i32", [code, _]) if self.raw_k(*code) == Some(31) => {
-                    Facts::new(0, 32)
-                }
-                ("dx.op.legacyF32ToF16", [code, _]) if self.raw_k(*code) == Some(130) => {
-                    Facts::new(0, 0xFFFF)
-                }
                 ("dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32", _) => {
                     Facts::new(0, 1023)
                 }
                 ("dx.op.waveGetLaneIndex", _) => Facts::new(0, 127),
-                ("dx.op.waveGetLaneCount", _) => Facts::new(0, 128),
                 _ => Facts::UNKNOWN,
             },
             _ => Facts::UNKNOWN,
@@ -563,11 +520,11 @@ impl Module {
         v
     }
 
-    // Up to four SSA terms (typically base, scaled index, view shift) and a displacement.
+    // Up to two SSA terms (typically base and view shift) and a displacement.
     // Keep any other expression opaque. The proof below uses the maximum of
     // the *whole sum*, not just the alignment of its unshifted base.
-    fn raw_address(&self, v: V, facts: &[Facts]) -> Option<([Option<V>; 4], u32)> {
-        let mut terms = [None; 4];
+    fn raw_address(&self, v: V, facts: &[Facts]) -> Option<([Option<V>; 2], u32)> {
+        let mut terms = [None; 2];
         let mut delta = 0u32;
         let mut pending = vec![v];
         let mut budget = 16;
@@ -664,7 +621,6 @@ impl Module {
         let effects = self.effects();
         let mut facts = None;
         let mut uses = None;
-        let mut plain_uses = None;
         let mut uniform = None;
         let mut runs = Vec::new();
         let mut guarded = Vec::new();
@@ -694,11 +650,7 @@ impl Module {
                     }
                     _ => continue,
                 }
-                let Some((f, handle, addr, width)) = (if tables {
-                    self.raw_scalar(id).map(|(f, h, a)| (f, h, a, 1))
-                } else {
-                    self.raw_plain(id)
-                }) else {
+                let Some((f, handle, addr)) = self.raw_scalar(id) else {
                     continue;
                 };
                 let Some(source) = self.raw_base(handle) else {
@@ -721,24 +673,14 @@ impl Module {
                     };
                     // DXIL scalar alignment already guarantees dword alignment
                     // on dynamic views. Reject contradictory constant offsets.
-                    if terms == [None; 4] && !delta.is_multiple_of(4) {
+                    if terms == [None, None] && !delta.is_multiple_of(4) {
                         continue;
                     }
                     (Base::Sum(terms), delta)
                 };
-                if tables {
-                    let uses = uses.get_or_insert_with(|| self.raw_uses());
-                    if !matches!(uses[id as usize], Uses::One(_) | Uses::Several) {
-                        continue;
-                    }
-                } else {
-                    let plain_uses = plain_uses.get_or_insert_with(|| self.lane_uses());
-                    let Some(lanes) = plain_uses[id as usize].as_ref() else {
-                        continue;
-                    };
-                    if lanes.is_empty() || lanes.iter().any(|&(_, lane)| lane >= width) {
-                        continue;
-                    }
+                let uses = uses.get_or_insert_with(|| self.raw_uses());
+                if !matches!(uses[id as usize], Uses::One(_) | Uses::Several) {
+                    continue;
                 }
                 let read_epoch = if wide && super::d2::is_raw_srv(self, handle) {
                     srv_epoch
@@ -748,12 +690,7 @@ impl Module {
                 groups
                     .entry((read_epoch, f, handle, base))
                     .or_default()
-                    .push(Load {
-                        id,
-                        pos,
-                        delta,
-                        width,
-                    });
+                    .push(Load { id, pos, delta });
             }
 
             let mut branch: Option<(u32, Vec<(u32, u32)>)> = None;
@@ -761,7 +698,7 @@ impl Module {
                 if loads.len() < 2 {
                     continue;
                 }
-                loads.sort_unstable_by_key(|l| (l.delta, std::cmp::Reverse(l.width), l.pos));
+                loads.sort_unstable_by_key(|l| (l.delta, l.pos));
                 loads.dedup_by_key(|l| l.delta);
                 let max = match base {
                     Base::Sum(terms) => terms
@@ -773,120 +710,64 @@ impl Module {
                     Base::Guest(_) => 0, // checked at run time below
                 };
                 let mut used = vec![false; loads.len()];
-                if tables {
-                    for width in [4, 3, 2] {
-                        if matches!(base, Base::Guest(_))
-                            && (width == 3
-                                || branch
-                                    .as_ref()
-                                    .is_some_and(|(_, words)| words.len() >= width))
+                for width in [4, 3, 2] {
+                    if matches!(base, Base::Guest(_))
+                        && (width == 3
+                            || branch
+                                .as_ref()
+                                .is_some_and(|(_, words)| words.len() >= width))
+                    {
+                        continue;
+                    }
+                    for (i, run) in loads.windows(width).enumerate() {
+                        if used[i..i + width].contains(&true)
+                            || !run
+                                .windows(2)
+                                .all(|p| p[0].delta.checked_add(4) == Some(p[1].delta))
+                            || max + u64::from(run[width - 1].delta) + 3 > u64::from(u32::MAX)
                         {
                             continue;
                         }
-                        for (i, run) in loads.windows(width).enumerate() {
-                            if used[i..i + width].contains(&true)
-                                || !run
-                                    .windows(2)
-                                    .all(|p| p[0].delta.checked_add(4) == Some(p[1].delta))
-                                || max + u64::from(run[width - 1].delta) + 3 > u64::from(u32::MAX)
-                            {
-                                continue;
-                            }
-                            let first = run.iter().min_by_key(|l| l.pos).unwrap();
-                            let span = run.iter().map(|l| l.pos).max().unwrap() - first.pos;
-                            if span > span_limit || span > MAX_SPAN {
-                                continue;
-                            }
-                            if matches!(base, Base::Guest(_)) {
-                                if first.id != run[0].id {
-                                    continue;
-                                }
-                                let members: Option<Vec<_>> = run
-                                    .iter()
-                                    .map(|l| {
-                                        let Uses::One(out) = uses.as_ref().unwrap()[l.id as usize]
-                                        else {
-                                            return None;
-                                        };
-                                        block.body[l.pos + 1..]
-                                            .contains(&out)
-                                            .then_some((l.id, out))
-                                    })
-                                    .collect();
-                                let Some(members) = members else { continue };
-                                branch = Some((first.id, members));
-                                break;
-                            }
-                            used[i..i + width].fill(true);
-                            runs.push((b, base, *first, run.to_vec()));
+                        let first = run.iter().min_by_key(|l| l.pos).unwrap();
+                        let span = run.iter().map(|l| l.pos).max().unwrap() - first.pos;
+                        if span > span_limit {
+                            continue;
                         }
-                    }
-                } else {
-                    for target_dwords in [4u32, 3, 2] {
-                        for i in 0..loads.len() {
-                            if used[i] {
+                        if span > MAX_SPAN {
+                            if tables || span > UNIFORM_SPAN {
                                 continue;
                             }
-                            let run_start = loads[i].delta;
-                            let Some(mut cur_end) = run_start.checked_add(4 * loads[i].width)
-                            else {
-                                continue;
-                            };
-                            if cur_end - run_start > 4 * target_dwords {
+                            let uni = uniform.get_or_insert_with(|| self.wave_uniformity());
+                            if !run.iter().all(|l| uni.at(V::Inst(l.id), b)) {
                                 continue;
                             }
-                            let mut indices = vec![i];
-                            for j in i + 1..loads.len() {
-                                if used[j] || loads[j].delta < cur_end {
-                                    continue;
-                                }
-                                if loads[j].delta > cur_end {
-                                    break;
-                                }
-                                let Some(next_end) = loads[j].delta.checked_add(4 * loads[j].width)
-                                else {
-                                    break;
-                                };
-                                if next_end - run_start > 4 * target_dwords {
-                                    break;
-                                }
-                                cur_end = next_end;
-                                indices.push(j);
-                                if cur_end - run_start == 4 * target_dwords {
-                                    break;
-                                }
-                            }
-                            if indices.len() < 2
-                                || cur_end - run_start != 4 * target_dwords
-                                || max + u64::from(cur_end - 1) > u64::from(u32::MAX)
-                            {
+                            let peaks = peaks.get_or_insert_with(|| block_register_peaks(self));
+                            if !long_span_fits(peaks.as_deref(), b, width) {
                                 continue;
                             }
-                            let run: Vec<Load> = indices.iter().map(|&idx| loads[idx]).collect();
-                            let first = run.iter().min_by_key(|l| l.pos).unwrap();
-                            let span = run.iter().map(|l| l.pos).max().unwrap() - first.pos;
-                            if span > span_limit {
-                                continue;
-                            }
-                            if span > MAX_SPAN {
-                                if span > UNIFORM_SPAN {
-                                    continue;
-                                }
-                                let uni = uniform.get_or_insert_with(|| self.wave_uniformity());
-                                if !run.iter().all(|l| uni.at(V::Inst(l.id), b)) {
-                                    continue;
-                                }
-                                let peaks =
-                                    peaks.get_or_insert_with(|| block_register_peaks(self));
-                                if !long_span_fits(peaks.as_deref(), b, target_dwords as usize) {
-                                    continue;
-                                }
-                            }
-                            for &idx in &indices {
-                                used[idx] = true;
-                            }
-                            runs.push((b, base, *first, run));
                         }
+                        if matches!(base, Base::Guest(_)) {
+                            if first.id != run[0].id {
+                                continue;
+                            }
+                            let members: Option<Vec<_>> = run
+                                .iter()
+                                .map(|l| {
+                                    let Uses::One(out) = uses.as_ref().unwrap()[l.id as usize]
+                                    else {
+                                        return None;
+                                    };
+                                    block.body[l.pos + 1..]
+                                        .contains(&out)
+                                        .then_some((l.id, out))
+                                })
+                                .collect();
+                            let Some(members) = members else { continue };
+                            branch = Some((first.id, members));
+                            break;
+                        }
+                        used[i..i + width].fill(true);
+                        runs.push((b, base, *first, run.to_vec()));
                     }
                 }
             }
@@ -933,16 +814,15 @@ impl Module {
         let mut lanes = vec![None; self.insts.len()];
         let mut before = BTreeMap::new();
         for &(b, base, anchor, ref run) in runs {
-            let total_dwords: u32 = run.iter().map(|l| l.width).sum();
-            let mask = self.i8(((1u32 << total_dwords) - 1) as u8);
+            let mask = self.i8((1 << run.len()) - 1);
             let diff = anchor.delta - run[0].delta;
-            let mut addr = self.raw_plain(anchor.id).unwrap().2;
+            let mut addr = self.raw_scalar(anchor.id).unwrap().2;
             if diff != 0 {
                 // The lowest address may be defined after the first load.
                 // Derive it from the dominating address, never a forward use.
                 addr = match base {
-                    Base::Sum([None, None, None, None]) => self.i32(run[0].delta),
-                    Base::Sum([None, None, None, Some(v)]) if run[0].delta == 0 => v,
+                    Base::Sum([None, None]) => self.i32(run[0].delta),
+                    Base::Sum([None, Some(v)]) if run[0].delta == 0 => v,
                     _ => {
                         let k = self.i32(diff);
                         let sub = self.bin(b, Bin::Sub, addr, k);
@@ -955,8 +835,8 @@ impl Module {
                 args[2] = addr;
                 args[4] = mask;
             }
-            for l in run {
-                lanes[l.id as usize] = Some((anchor.id, (l.delta - run[0].delta) / 4));
+            for (lane, l) in run.iter().enumerate() {
+                lanes[l.id as usize] = Some((anchor.id, lane as u32));
             }
         }
         for block in &mut self.blocks {
@@ -970,10 +850,10 @@ impl Module {
                 if let Some(&sub) = before.get(&id) {
                     body.push(sub);
                 }
-                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op
-                    && let Some((wide, base_lane)) = lanes[src as usize]
+                if let Op::Extract(V::Inst(src), 0) = self.insts[id as usize].op
+                    && let Some((wide, lane)) = lanes[src as usize]
                 {
-                    self.insts[id as usize].op = Op::Extract(V::Inst(wide), base_lane + lane);
+                    self.insts[id as usize].op = Op::Extract(V::Inst(wide), lane);
                 }
                 body.push(id);
             }
@@ -1076,7 +956,7 @@ struct ClampKey {
     epoch: u32,
     f: u32,
     handle: V,
-    terms: [Option<V>; 4],
+    terms: [Option<V>; 2],
     lb: V,
     bias: V,
 }
@@ -1333,7 +1213,7 @@ impl Module {
                 };
                 // A constant offset has a static bound: the unguarded pass's.
                 // Runs reach at most a page past their base.
-                if terms == [None; 4] || delta > 4096 {
+                if terms == [None, None] || delta > 4096 {
                     continue;
                 }
                 let uses = uses.get_or_insert_with(|| self.raw_uses());
@@ -1603,7 +1483,7 @@ struct WrapKey {
     epoch: u32,
     f: u32,
     handle: V,
-    terms: [Option<V>; 4],
+    terms: [Option<V>; 2],
 }
 
 /// One diamond: runs of reads covering consecutive dwords, at most four each.
@@ -1919,7 +1799,7 @@ impl Module {
                 };
                 // Constant offsets have a static bound (the unguarded pass's);
                 // runs reach at most a page past their base.
-                if terms == [None; 4] || delta > 4096 || !delta.is_multiple_of(4) {
+                if terms == [None, None] || delta > 4096 || !delta.is_multiple_of(4) {
                     continue;
                 }
                 let uses = uses.get_or_insert_with(|| self.lane_uses());
@@ -2169,7 +2049,7 @@ fn long_span_fits(peaks: Option<&[usize]>, b: usize, width: usize) -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Base {
-    Sum([Option<V>; 4]),
+    Sum([Option<V>; 2]),
     Packed(V),
     Guest(V),
 }
@@ -3526,74 +3406,5 @@ mod tests {
             }
         }
         assert!(checked > 10, "{checked}");
-    }
-
-    #[test]
-    fn ubfe_countbits_four_term_and_static_mixed_width_runs() {
-        let mut s = Shader::new(false);
-        let b = s.entry;
-        let i32t = s.t.i32;
-        let h = s.root_srv_handle(SLOT_MEMORY);
-        let tid = thread(&mut s);
-        let (k0, k2, k4, k8, k12, k16, k32) = (
-            s.m.i32(0),
-            s.m.i32(2),
-            s.m.i32(4),
-            s.m.i32(8),
-            s.m.i32(12),
-            s.m.i32(16),
-            s.m.i32(32),
-        );
-        let masked_tid = s.m.bin(b, Bin::And, tid, k12);
-        let or_bound = s.m.bin(b, Bin::Or, masked_tid, k4);
-        let ubfe0 = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k0, k4, tid]);
-        let ubfe_aligned = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k8, k2, or_bound]);
-        let ubfe_wrap = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k4, k0, tid]);
-        let cb = s.op(b, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[tid]);
-        let f16 = s.m.f32(1.0f32.to_bits());
-        let half = s.op(b, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f16]);
-        let wc = s.op(b, "waveGetLaneCount", Attr::ReadNone, i32t, 112, &[]);
-        let ashr_nonneg = s.m.bin(b, Bin::AShr, or_bound, k2);
-        let facts = s.m.raw_analysis(&s.m.reached());
-        assert_eq!(s.m.raw_facts(&facts, or_bound).max, 12);
-        assert_eq!(s.m.raw_facts(&facts, ubfe0).max, 0);
-        assert_eq!(s.m.raw_facts(&facts, ubfe_aligned).max, 3);
-        assert_eq!(s.m.raw_facts(&facts, ubfe_wrap).max, 15);
-        assert_eq!(s.m.raw_facts(&facts, cb).max, 32);
-        assert_eq!(s.m.raw_facts(&facts, half).max, 0xFFFF);
-        assert_eq!(s.m.raw_facts(&facts, wc).max, 128);
-        assert_eq!(s.m.raw_facts(&facts, ashr_nonneg).max, 3);
-
-        // 3-term bounded address + mixed-width Load2 + Load2 -> Load4, Load2 + Load1 -> Load3.
-        let t1 = s.m.bin(b, Bin::Shl, ubfe_wrap, k4);
-        let t2 = s.m.bin(b, Bin::Shl, cb, k4);
-        let t3 = s.m.bin(b, Bin::Shl, ashr_nonneg, k4);
-        let base12 = s.m.bin(b, Bin::Add, t1, t2);
-        let base123 = s.m.bin(b, Bin::Add, base12, t3);
-        let off8 = s.m.bin(b, Bin::Add, base123, k8);
-        let off16 = s.m.bin(b, Bin::Add, base123, k16);
-        let k24 = s.m.i32(24);
-        let off24 = s.m.bin(b, Bin::Add, base123, k24);
-        let off32 = s.m.bin(b, Bin::Add, base123, k32);
-        let _ = k0;
-        let l0 = raw(&mut s, h, base123, 3, false);
-        let e0 = s.m.extract(b, l0, 0);
-        let e1 = s.m.extract(b, l0, 1);
-        let l8 = raw(&mut s, h, off8, 3, false);
-        let e2 = s.m.extract(b, l8, 0);
-        let e3 = s.m.extract(b, l8, 1);
-        let l16 = raw(&mut s, h, off16, 3, false);
-        let f0 = s.m.extract(b, l16, 0);
-        let f1 = s.m.extract(b, l16, 1);
-        let l24 = raw(&mut s, h, off24, 1, false);
-        let f2 = s.m.extract(b, l24, 0);
-        let _keep = (e0, e1, e2, e3, f0, f1, f2, off32);
-        s.m.terminate(b, Term::Ret);
-        assert!(s.m.vectorize_raw_loads());
-        assert_eq!(loads(&s.m), [(15, 4), (7, 4)]);
-        assert!(matches!(s.m.raw_op(e2), Some(&Op::Extract(src, 2)) if src == l0));
-        assert!(matches!(s.m.raw_op(e3), Some(&Op::Extract(src, 3)) if src == l0));
-        assert!(matches!(s.m.raw_op(f2), Some(&Op::Extract(src, 2)) if src == l16));
-        assert_eq!(s.m.ssa_check(), Ok(()));
     }
 }

@@ -108,10 +108,8 @@ uint material_flags(uint id, uint f)
 {
     uint nonRT = (id == 13u) ? 3u : ((id == 2u || id == 30u) ? 2u : 1u);
     bool testSpec = f != 0u && id != 24u && (f & (4096u | 16912u)) == 0u;
-    // Eyes always gain clearcoat and cars always gain bit 4 at decode.
-    uint decodeBits = (f & 1024u) ? 1u : ((f & 8192u) ? 16u : 0u);
     // Replace bits 6, 8 and 9. Preserve the original foliage bit 7.
-    return decodeBits | (f & 0x7cbfu) | ((f & 1024u) ? 0u : 64u) | (nonRT << 8u)
+    return (f & 0x7cbfu) | ((f & 1024u) ? 0u : 64u) | (nonRT << 8u)
          | (testSpec ? TEST_SPEC : 0u);
 }
 
@@ -126,14 +124,14 @@ static const uint MAT_FLAGS[32] = {
     material_flags(28u, 262144u), material_flags(29u,   8224u), material_flags(30u,      0u), material_flags(31u,      0u)
 };
 
-uint srv_bias(uint biases, uint idx)
+uint srv_bias(uint idx)
 {
-    return ((biases >> (idx << 1u)) & 3u) << 2u;
+    return ((ud[1].w >> (idx << 1u)) & 3u) << 2u;
 }
 
-uint tsrv_bias(uint biases, uint idx)
+uint tsrv_bias(uint idx)
 {
-    return ((biases >> (30u - (idx << 1u))) & 3u) << 2u;
+    return ((ud[1].w >> (30u - (idx << 1u))) & 3u) << 2u;
 }
 
 uint raw_off_dyn(uint base_off, uint off)
@@ -356,6 +354,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         tileSkip = WaveReadLaneFirst(tile) != 0u;
     }
 
+    const uint camBias = srv_bias(0u);
+
     // The skip vote is uniform. A rejected tile needs only the clear path.
     float depth = 0.0f;
     [branch]
@@ -366,7 +366,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     const bool active = depth != 0.0f;
     if (!active)
     {
-        float2 vpWH = asfloat(camBuf.Load2(srv_bias(ud[1].w, 0u) + 68u));
+        float2 vpWH = asfloat(camBuf.Load2(camBias + 68u));
         uint2 clampedPix = uint2(min(float2(pix), vpWH - 1.0f));
         RWTexture2D<float4> outMatClass = uavTab1_64;
         RWTexture2D<float4> outGiFlags  = uavTab1_192;
@@ -410,10 +410,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     }
 
     // Values shared between material decode and reflection classification.
-    // Keep the packed biases in place of a long-lived camera offset.
-    const uint biases = ud[1].w;
-    const uint matBias = srv_bias(biases, 1u);
-    const uint envBias = srv_bias(biases, 2u);
+    const uint matBias = srv_bias(1u);
+    const uint envBias = srv_bias(2u);
     uint flags;
     const bool rtEnable = cb5504_d[31].w != 0u;
     const bool rtFilterMode = cb5504_d[43].z != 0u;
@@ -569,7 +567,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 float4 cb48 = asfloat(cb5568_d[3]);
                 if (eyeIdx != 2047u)
                 {
-                    uint eyeBase = tsrv_bias(biases, 0u);
+                    uint eyeBase = tsrv_bias(0u);
                     // The 32-byte stride leaves room for the 12-byte bias
                     // and second offset without wrapping. Keep the upper clamp.
                     uint eOff = eyeIdx * 32u;
@@ -605,7 +603,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                     float3 negRad = -radial;
                     irisTangentOrSss = safe_normalize(negRad - irisN * dot(negRad, irisN), eyeT);
                     float4 cb64 = asfloat(cb5568_d[4]);
-                    flags |= 4u;
+                    flags |= 5u;
                     rough0 = cb64.x;
                     aniso  = cb64.y;
                     Nbase  = blendedN;
@@ -618,6 +616,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 }
                 else
                 {
+                    flags |= 1u;
                     Nbase     = Neye;
                     Ndiff     = N;
                     baseColor = baseAlb.rrr;
@@ -626,7 +625,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
             else
             {
                 // Car / bit 13 path (matId 29).
-                float vpWidth = asfloat(camBuf.Load(srv_bias(biases, 0u) + 68u));
+                float vpWidth = asfloat(camBuf.Load(camBias + 68u));
                 uint pixIdx = (uint)mad(vpWidth, (float)pix.y, (float)pix.x);
                 uint pixBit = asuint(bitBuf[pixIdx >> 5u].x) & (1u << (pixIdx & 31u));
 
@@ -634,17 +633,18 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
                 float carLerp = 0.0f;
                 if (((gbMetaY & 3u) == 1u) & (aux16 != 65535u))
                 {
-                    uint b0Base = tsrv_bias(biases, 1u);
+                    uint b0Base = tsrv_bias(1u);
                     uint w0 = b0.Load(raw_off_dyn(b0Base, aux16 * 48u + 28u)) >> 16u;
-                    uint b1Base = tsrv_bias(biases, 2u);
+                    uint b1Base = tsrv_bias(2u);
                     // w0 is 16-bit and the SRV bias is at most 12 bytes.
                     uint w1 = b1.Load(b1Base + w0 * 416u + 356u);
-                    uint b2Base = tsrv_bias(biases, 3u);
+                    uint b2Base = tsrv_bias(3u);
                     carLerp = asfloat(b2.Load(raw_off_dyn(b2Base, w1 * 60u + 52u)));
                 }
 
                 carRough = lerp(rough0, gbExt.y, carLerp);
                 auxInvY  = 1.0f - gbSpec.w;
+                flags |= 16u;
 
                 if (pixBit != 0u)
                 {
@@ -834,7 +834,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         }
 
         float rMain = hasBit0 ? lerp(rBase, max(rBase, r1), coatWEff) : rBase;
-        rCoat = r1; // Only consumed for lobe 2, which requires coatPick and bit 0.
+        rCoat = hasBit0 ? r1 : 0.0f;
         rMainOrCar = (((flags >> 13u) & 1u) != 0u) ? carRough : rMain;
 
         float diffW = (float)(((uint)(127.0f * rMainOrCar)) | (flags & 128u)) * 0.00392156886f;
@@ -872,24 +872,21 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 
     // With RT disabled only a base anisotropic lobe uses the view ray.
     // The underwater test below is reachable only after a failed RT test.
-    bool bendCandidate = (lobe0 == 0u) && ((flags & 4u) != 0u);
+    bool bendCandidate = (lobe0 == 0u) & ((flags & 4u) != 0u);
     uint rtType = (flags >> 20u) & 7u;
-    // Test type 4 and the specular flag in one mask.
-    bool filterSpec = ((flags & 0x700010u) == 0x400010u) && (specRoughAdj > 0.0f);
-    bool bypass = (rtType == 3u) || filterSpec;
-    bool filtered = rtFilterMode && bypass;
-    bool rtFlag = select(rtEnable, (flags & 1024u) == 0u, true);
+    bool filtered = rtFilterMode & ((rtType == 3u) |
+        ((rtType == 4u) & ((flags & 16u) != 0u) & (specRoughAdj > 0.0f)));
+    bool rtFlag = !(rtEnable & ((flags & 1024u) != 0u));
     uint4 frameParams = cb5504_d[24];
     float3 ray = 0.0f;
     float3 cam48 = 0.0f;
     // Eyes reject RT but may still need underwater depth. Filtered
     // surfaces only need a ray for anisotropic bending.
-    bool testRT = select(rtEnable, !filtered, false);
+    bool testRT = rtEnable & !filtered;
     [branch]
-    if ((!rtFlag || testRT || bendCandidate) && ((flags & 128u) == 0u) && (lobe0 != 1u))
+    if ((!rtFlag | testRT | bendCandidate) & ((flags & 128u) == 0u) & (lobe0 != 1u))
     {
         // Keep the camera basis, ray and stochastic inputs out of the material paths.
-        const uint camBias = srv_bias(biases, 0u);
         float2 invWH = asfloat(camBuf.Load2(camBias + 76u));
         float2 pCenter = float2(pix) + 0.5f;
         float2 ndc = float2(

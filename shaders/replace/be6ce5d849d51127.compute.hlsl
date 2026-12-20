@@ -158,45 +158,13 @@ uint table1_word(uint entry) { return t_tables.Load(((ud[1].y + entry * 32u) >> 
 uint table1_slot(uint entry) { return min(table1_word(entry), NULL_SLOT); }
 // A constant view of table 1 read as raw bytes: with the top bit set, in the heap view at byte
 // e << 4; else at byte 0 of the raw view at slot e (shaders/replace/README.md).
-uint constant_slot(uint e)
+uint heap_cbv(uint entry, uint off)
 {
-    return min((e >> 31u) ? HEAP_VIEW_SLOT : e, NULL_SLOT);
-}
-
-// The first three words fit in one 32-byte stride even with the 12-byte
-// view bias. MAX_BYTE is stride-aligned, so either all three clamp or none do.
-void frame_words(uint index, out uint x, out uint y, out uint z)
-{
-    uint b = min(index * 32u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE);
-    uint3 row = t1.Load3(b);
-    if (b == MAX_BYTE) row = row.xxx;
-    x = row.x; y = row.y; z = row.z;
-}
-
-uint heap_cbv(uint e, uint off)
-{
-    uint b = (e >> 31u) ? min((e << 4u) + off, MAX_BYTE) : off;
-    return heap_raw(constant_slot(e)).Load(b & ~3u);
-}
-
-// These constant runs stay within a single 16-byte row. Both the placed
-// base and MAX_BYTE are row-aligned, so wrapping and clamping happen to
-// the whole run together. At the clamp every scalar read used the same word.
-void heap_row(uint e, uint off, out uint x, out uint y, out uint z, out uint w)
-{
-    uint base = (e >> 31u) ? (e << 4u) : 0u;
-    uint b = min(base + off, MAX_BYTE);
-    uint4 row = heap_raw(constant_slot(e)).Load4(b);
-    if (b == MAX_BYTE) row = row.xxxx;
-    x = row.x; y = row.y; z = row.z; w = row.w;
-}
-
-void heap_pair(uint e, uint off, out uint x, out uint y)
-{
-    uint base = (e >> 31u) ? (e << 4u) : 0u;
-    uint b = min(base + off, MAX_BYTE);
-    uint2 pair = heap_raw(constant_slot(e)).Load2(b);
-    x = pair.x; y = (b == MAX_BYTE) ? pair.x : pair.y;
+    uint e = table1_word(entry);
+    bool placed = (e >> 31u) != 0u;
+    uint slot = min(placed ? HEAP_VIEW_SLOT : e, NULL_SLOT);
+    uint b = placed ? min((e << 4u) + off, MAX_BYTE) : off;
+    return heap_raw(slot).Load(b & ~3u);
 }
 
 // Console-wave exchanges: [site][console wave].
@@ -213,8 +181,6 @@ float funkey(uint k) { return asfloat((k >> 31u) != 0u ? (k & 0x7fffffffu) : ~k)
 [WaveSize(32)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    const uint view7 = table1_word(7u);
-    uint4 rootWords;
     uint v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u, v4 = 0u, v5 = 0u, v6 = 0u, v7 = 0u, v8 = 0u, v9 = 0u, v10 = 0u, v11 = 0u, v12 = 0u, v13 = 0u, v14 = 0u, v15 = 0u, v16 = 0u, v17 = 0u, v18 = 0u, v19 = 0u, v20 = 0u, v21 = 0u, v22 = 0u, v23 = 0u, v24 = 0u, v25 = 0u, v26 = 0u, v27 = 0u, v28 = 0u, v29 = 0u, v30 = 0u, v31 = 0u, v32 = 0u, v33 = 0u, v34 = 0u, v35 = 0u, v36 = 0u, v37 = 0u, v38 = 0u, v39 = 0u, v40 = 0u, v41 = 0u, v42 = 0u, v43 = 0u, v44 = 0u, v45 = 0u, v46 = 0u, v47 = 0u, v48 = 0u, v49 = 0u, v50 = 0u, v51 = 0u, v52 = 0u, v53 = 0u, v54 = 0u, v55 = 0u, v56 = 0u, v57 = 0u, v58 = 0u, v59 = 0u, v60 = 0u, v61 = 0u, v62 = 0u, v63 = 0u, v64 = 0u, v65 = 0u, v66 = 0u, v67 = 0u, v68 = 0u, v69 = 0u, v70 = 0u, v71 = 0u;
     uint s0 = 0u, s1 = 0u, s2 = 0u, s3 = 0u, s4 = 0u, s5 = 0u, s6 = 0u, s7 = 0u, s8 = 0u, s9 = 0u, s10 = 0u, s11 = 0u, s12 = 0u, s13 = 0u, s14 = 0u, s15 = 0u, s16 = 0u, s17 = 0u, s18 = 0u, s19 = 0u, s20 = 0u, s21 = 0u, s22 = 0u, s23 = 0u, s24 = 0u, s25 = 0u, s26 = 0u, s27 = 0u, s28 = 0u, s29 = 0u, s30 = 0u, s31 = 0u, s32 = 0u, s33 = 0u, s34 = 0u, s35 = 0u, s36 = 0u, s37 = 0u, s38 = 0u, s39 = 0u, s40 = 0u, s41 = 0u, s42 = 0u, s43 = 0u, s44 = 0u, s45 = 0u, s46 = 0u, s47 = 0u, s48 = 0u, s49 = 0u, s50 = 0u, s51 = 0u, s52 = 0u, s53 = 0u, s54 = 0u, s55 = 0u, s56 = 0u, s57 = 0u, s58 = 0u, s59 = 0u, s60 = 0u, s61 = 0u, s62 = 0u, s63 = 0u, s64 = 0u, s65 = 0u, s66 = 0u, s67 = 0u, s68 = 0u, s69 = 0u, s70 = 0u, s71 = 0u, s72 = 0u, s73 = 0u, s74 = 0u, s75 = 0u, s76 = 0u, s77 = 0u, s78 = 0u, s79 = 0u, s80 = 0u, s81 = 0u, s82 = 0u, s83 = 0u, s84 = 0u, s85 = 0u, s86 = 0u, s87 = 0u, s88 = 0u, s89 = 0u, s90 = 0u, s91 = 0u, s92 = 0u, s93 = 0u, s94 = 0u, s95 = 0u, s96 = 0u, s97 = 0u, s98 = 0u, s99 = 0u, s100 = 0u, s101 = 0u, s102 = 0u, s103 = 0u, s104 = 0u, s105 = 0u;
     bool exec = false, k0 = false, k10 = false, k12 = false, k14 = false, k16 = false, k18 = false, k2 = false, k20 = false, k22 = false, k24 = false, k26 = false, k28 = false, k30 = false, k32 = false, k34 = false, k36 = false, k38 = false, k40 = false, k42 = false, k44 = false, k46 = false, k48 = false, k50 = false, k52 = false, k54 = false, k56 = false, k58 = false, k6 = false, k60 = false, k62 = false, k64 = false, k66 = false, k68 = false, k70 = false, k72 = false, k78 = false, k8 = false, k84 = false, q1 = false, q10 = false, q100 = false, q101 = false, q102 = false, q103 = false, q104 = false, q106 = false, q107 = false, q108 = false, q109 = false, q11 = false, q111 = false, q112 = false, q114 = false, q115 = false, q116 = false, q117 = false, q118 = false, q119 = false, q12 = false, q120 = false, q121 = false, q122 = false, q123 = false, q124 = false, q125 = false, q126 = false, q127 = false, q128 = false, q129 = false, q13 = false, q130 = false, q131 = false, q132 = false, q133 = false, q134 = false, q135 = false, q136 = false, q137 = false, q138 = false, q14 = false, q140 = false, q141 = false, q142 = false, q143 = false, q144 = false, q145 = false, q146 = false, q147 = false, q148 = false, q149 = false, q15 = false, q150 = false, q151 = false, q152 = false, q153 = false, q154 = false, q155 = false, q156 = false, q157 = false, q158 = false, q159 = false, q16 = false, q160 = false, q161 = false, q162 = false, q163 = false, q165 = false, q167 = false, q168 = false, q169 = false, q17 = false, q170 = false, q171 = false, q172 = false, q173 = false, q175 = false, q176 = false, q177 = false, q178 = false, q18 = false, q181 = false, q182 = false, q183 = false, q184 = false, q185 = false, q186 = false, q187 = false, q188 = false, q189 = false, q19 = false, q190 = false, q191 = false, q192 = false, q193 = false, q194 = false, q195 = false, q196 = false, q197 = false, q198 = false, q199 = false, q20 = false, q200 = false, q201 = false, q202 = false, q203 = false, q204 = false, q205 = false, q207 = false, q208 = false, q209 = false, q21 = false, q210 = false, q212 = false, q213 = false, q215 = false, q216 = false, q217 = false, q218 = false, q219 = false, q22 = false, q220 = false, q221 = false, q222 = false, q223 = false, q224 = false, q225 = false, q226 = false, q227 = false, q228 = false, q229 = false, q23 = false, q230 = false, q231 = false, q232 = false, q233 = false, q234 = false, q235 = false, q236 = false, q237 = false, q238 = false, q239 = false, q24 = false, q241 = false, q242 = false, q243 = false, q244 = false, q245 = false, q246 = false, q247 = false, q248 = false, q249 = false, q25 = false, q250 = false, q251 = false, q252 = false, q253 = false, q254 = false, q255 = false, q256 = false, q257 = false, q258 = false, q259 = false, q26 = false, q260 = false, q261 = false, q262 = false, q263 = false, q265 = false, q266 = false, q267 = false, q268 = false, q269 = false, q27 = false, q270 = false, q271 = false, q272 = false, q273 = false, q274 = false, q275 = false, q276 = false, q277 = false, q278 = false, q279 = false, q28 = false, q280 = false, q281 = false, q282 = false, q283 = false, q284 = false, q285 = false, q286 = false, q287 = false, q288 = false, q289 = false, q29 = false, q290 = false, q291 = false, q292 = false, q293 = false, q294 = false, q295 = false, q296 = false, q298 = false, q299 = false, q30 = false, q300 = false, q301 = false, q302 = false, q303 = false, q304 = false, q305 = false, q306 = false, q307 = false, q308 = false, q309 = false, q31 = false, q310 = false, q311 = false, q312 = false, q313 = false, q314 = false, q315 = false, q316 = false, q317 = false, q318 = false, q319 = false, q32 = false, q320 = false, q321 = false, q322 = false, q323 = false, q325 = false, q327 = false, q329 = false, q330 = false, q331 = false, q332 = false, q333 = false, q334 = false, q335 = false, q337 = false, q338 = false, q339 = false, q340 = false, q343 = false, q344 = false, q345 = false, q346 = false, q347 = false, q348 = false, q349 = false, q35 = false, q350 = false, q351 = false, q352 = false, q353 = false, q354 = false, q355 = false, q356 = false, q357 = false, q358 = false, q359 = false, q36 = false, q360 = false, q361 = false, q362 = false, q363 = false, q364 = false, q365 = false, q366 = false, q368 = false, q369 = false, q37 = false, q370 = false, q371 = false, q373 = false, q374 = false, q376 = false, q377 = false, q378 = false, q379 = false, q38 = false, q380 = false, q381 = false, q382 = false, q383 = false, q384 = false, q385 = false, q386 = false, q387 = false, q388 = false, q389 = false, q39 = false, q390 = false, q391 = false, q392 = false, q393 = false, q394 = false, q395 = false, q396 = false, q397 = false, q398 = false, q399 = false, q40 = false, q400 = false, q402 = false, q403 = false, q404 = false, q405 = false, q406 = false, q407 = false, q408 = false, q409 = false, q41 = false, q410 = false, q411 = false, q412 = false, q413 = false, q414 = false, q415 = false, q416 = false, q417 = false, q418 = false, q419 = false, q42 = false, q420 = false, q421 = false, q422 = false, q423 = false, q424 = false, q425 = false, q426 = false, q427 = false, q428 = false, q429 = false, q43 = false, q431 = false, q433 = false, q434 = false, q435 = false, q436 = false, q437 = false, q438 = false, q439 = false, q44 = false, q441 = false, q442 = false, q443 = false, q444 = false, q447 = false, q448 = false, q449 = false, q45 = false, q450 = false, q451 = false, q452 = false, q453 = false, q454 = false, q455 = false, q456 = false, q457 = false, q458 = false, q459 = false, q46 = false, q460 = false, q461 = false, q462 = false, q463 = false, q464 = false, q465 = false, q466 = false, q467 = false, q468 = false, q469 = false, q47 = false, q470 = false, q472 = false, q473 = false, q474 = false, q475 = false, q477 = false, q478 = false, q48 = false, q480 = false, q481 = false, q482 = false, q483 = false, q484 = false, q485 = false, q486 = false, q487 = false, q488 = false, q489 = false, q49 = false, q490 = false, q491 = false, q492 = false, q493 = false, q494 = false, q495 = false, q496 = false, q497 = false, q498 = false, q499 = false, q5 = false, q50 = false, q500 = false, q501 = false, q502 = false, q503 = false, q504 = false, q506 = false, q507 = false, q508 = false, q509 = false, q51 = false, q510 = false, q511 = false, q512 = false, q513 = false, q514 = false, q515 = false, q516 = false, q517 = false, q518 = false, q519 = false, q52 = false, q520 = false, q521 = false, q522 = false, q523 = false, q524 = false, q525 = false, q526 = false, q527 = false, q528 = false, q529 = false, q53 = false, q530 = false, q531 = false, q532 = false, q533 = false, q534 = false, q54 = false, q55 = false, q56 = false, q57 = false, q58 = false, q59 = false, q60 = false, q62 = false, q64 = false, q66 = false, q67 = false, q68 = false, q69 = false, q7 = false, q70 = false, q71 = false, q72 = false, q74 = false, q75 = false, q76 = false, q77 = false, q8 = false, q80 = false, q81 = false, q82 = false, q83 = false, q84 = false, q85 = false, q86 = false, q87 = false, q88 = false, q89 = false, q9 = false, q90 = false, q91 = false, q92 = false, q93 = false, q94 = false, q95 = false, q96 = false, q97 = false, q98 = false, q99 = false, scc = false, u_k18 = false, u_k28 = false, u_k32 = false, u_k40 = false, u_k56 = false, u_k58 = false, u_k64 = false, u_k66 = false, u_k68 = false, u_k70 = false, u_k72 = false, u_k78 = false, u_k8 = false, u_k84 = false, vcc = false;
@@ -250,7 +216,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     q1 = exec;
     if (q1) {
         // 00084 s_buffer_load_dword s7, s[8:11], null
-        s7 = heap_cbv(table1_word(6u), 0u);
+        s7 = heap_cbv(6u, 0u);
         // 000a0 s_bfe_u32 s7, s7, lit(0x00050000)
         s7 = ubfe(s7, 0x00050000u & 31u, (0x00050000u >> 16u) & 0x7fu);
         scc = s7 != 0u;
@@ -290,8 +256,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     exec = k22;
     // 00104 s_buffer_load_dwordx4 s[76:79], s[0:3], 0x000044
     q3 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-    rootWords = rs129.Load4(q3);
-    s76 = rootWords.x; s77 = rootWords.y; s78 = rootWords.z; s79 = rootWords.w;
+    s76 = rs129.Load(q3 + 0u);
+    s77 = rs129.Load(q3 + 4u);
+    s78 = rs129.Load(q3 + 8u);
+    s79 = rs129.Load(q3 + 12u);
     // 0010c s_buffer_load_dword s88, s[16:19], 0x0005f0
     q4 = 1520u + (((ud[2].x >> 4u) & 3u) << 2u);
     s88 = rs130.Load(q4 + 0u);
@@ -347,7 +315,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         v10 = asuint((asfloat(s78) * asfloat(v4)));   // 001d0
     }
     // 001d8 s_buffer_load_dwordx4 s[72:75], s[20:23], 0x000020
-    heap_row(view7, 32u, s72, s73, s74, s75);
+    s72 = heap_cbv(7u, 32u);
+    s73 = heap_cbv(7u, 36u);
+    s74 = heap_cbv(7u, 40u);
+    s75 = heap_cbv(7u, 44u);
     // 001e0 s_buffer_load_dwordx2 s[82:83], s[0:3], 0x000040
     s82 = cb128[4].x;
     s83 = cb128[4].y;
@@ -360,8 +331,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         v14 = asuint(r4.w);
     }
     // 001f4 s_buffer_load_dwordx8 s[40:47], s[20:23], null
-    heap_row(view7, 0u, s40, s41, s42, s43);
-    heap_row(view7, 16u, s44, s45, s46, s47);
+    s40 = heap_cbv(7u, 0u);
+    s41 = heap_cbv(7u, 4u);
+    s42 = heap_cbv(7u, 8u);
+    s43 = heap_cbv(7u, 12u);
+    s44 = heap_cbv(7u, 16u);
+    s45 = heap_cbv(7u, 20u);
+    s46 = heap_cbv(7u, 24u);
+    s47 = heap_cbv(7u, 28u);
     // 00200 s_buffer_load_dwordx16 s[8:23], s[0:3], null
     s8 = cb128[0].x;
     s9 = cb128[0].y;
@@ -851,14 +828,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
     // 00728 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000008
     q33 = 8u + (((ud[2].x >> 2u) & 3u) << 2u);
-    rootWords = rs129.Load4(q33);
-    s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
-    rootWords = rs129.Load4(q33 + 16u);
-    s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
+    s8 = rs129.Load(q33 + 0u);
+    s9 = rs129.Load(q33 + 4u);
+    s10 = rs129.Load(q33 + 8u);
+    s11 = rs129.Load(q33 + 12u);
+    s12 = rs129.Load(q33 + 16u);
+    s13 = rs129.Load(q33 + 20u);
+    s14 = rs129.Load(q33 + 24u);
+    s15 = rs129.Load(q33 + 28u);
     // 00730 s_buffer_load_dwordx4 s[48:51], s[0:3], 0x000028
     q34 = 40u + (((ud[2].x >> 2u) & 3u) << 2u);
-    rootWords = rs129.Load4(q34);
-    s48 = rootWords.x; s49 = rootWords.y; s50 = rootWords.z; s51 = rootWords.w;
+    s48 = rs129.Load(q34 + 0u);
+    s49 = rs129.Load(q34 + 4u);
+    s50 = rs129.Load(q34 + 8u);
+    s51 = rs129.Load(q34 + 12u);
     if (exec) {
         v32 = asuint((asfloat(s9) + asfloat(0x3f800000u)));   // 0073c
         v28 = asuint((asfloat(s11) * asfloat(v29)));   // 00744
@@ -1274,7 +1257,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         k22 = exec;
                         if (exec) {
                             // 00c6c buffer_load_dwordx3 v[58:60], v48, s[0:3], 0 idxen
-                            frame_words(v48, v58, v59, v60);
+                            v58 = t1.Load(min(v48 * 32u + 0u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                            v59 = t1.Load(min(v48 * 32u + 4u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                            v60 = t1.Load(min(v48 * 32u + 8u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             // 00c74 buffer_load_dwordx3 v[54:56], v48, s[0:3], 0 idxen offset:12
                             v54 = t1.Load(min(v48 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v55 = t1.Load(min(v48 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
@@ -1598,8 +1583,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             k64 = exec;
             // 010bc s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000110
             q61 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-            rootWords = rs128.Load4(q61);
-            s0 = rootWords.x; s1 = rootWords.y; s2 = rootWords.z; s3 = rootWords.w;
+            s0 = rs128.Load(q61 + 0u);
+            s1 = rs128.Load(q61 + 4u);
+            s2 = rs128.Load(q61 + 8u);
+            s3 = rs128.Load(q61 + 12u);
             if (exec) {
                 v8 = asuint((asfloat(s1) * asfloat(v25)));   // 010c8
                 v7 = asuint(mad(asfloat(v23), (-asfloat(s0)), (-asfloat(v8))));   // 010cc
@@ -1686,13 +1673,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 011dc s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                     q65 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                    rootWords.xy = rs131.Load2(q65);
-                    s16 = rootWords.x; s17 = rootWords.y;
+                    s16 = rs131.Load(q65 + 0u);
+                    s17 = rs131.Load(q65 + 4u);
                     // 011e4 s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                    heap_row(view7, 528u, s8, s9, s10, s11);
-                    heap_row(view7, 544u, s12, s13, s14, s15);
+                    s8 = heap_cbv(7u, 528u);
+                    s9 = heap_cbv(7u, 532u);
+                    s10 = heap_cbv(7u, 536u);
+                    s11 = heap_cbv(7u, 540u);
+                    s12 = heap_cbv(7u, 544u);
+                    s13 = heap_cbv(7u, 548u);
+                    s14 = heap_cbv(7u, 552u);
+                    s15 = heap_cbv(7u, 556u);
                     // 011ec s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                    heap_row(view7, 560u, s0, s1, s2, s3);
+                    s0 = heap_cbv(7u, 560u);
+                    s1 = heap_cbv(7u, 564u);
+                    s2 = heap_cbv(7u, 568u);
+                    s3 = heap_cbv(7u, 572u);
                     if (exec) {
                         v7 = asuint((asfloat(s8) * asfloat(v54)));   // 011f8
                         v11 = asuint((asfloat(s12) * asfloat(v54)));   // 011fc
@@ -1785,11 +1781,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v30 = asuint(((float)(s8 & 0xffu)));   // 01340
                 }
                 // 01344 s_buffer_load_dwordx2 s[68:69], s[0:3], 0x000088
-                heap_pair(view7, 136u, s68, s69);
+                s68 = heap_cbv(7u, 136u);
+                s69 = heap_cbv(7u, 140u);
                 // 0134c s_buffer_load_dwordx4 s[52:55], s[0:3], 0x000150
-                heap_row(view7, 336u, s52, s53, s54, s55);
+                s52 = heap_cbv(7u, 336u);
+                s53 = heap_cbv(7u, 340u);
+                s54 = heap_cbv(7u, 344u);
+                s55 = heap_cbv(7u, 348u);
                 // 01354 s_buffer_load_dword s0, s[0:3], 0x0001c4
-                s0 = heap_cbv(view7, 452u);
+                s0 = heap_cbv(7u, 452u);
                 if (exec) {
                     v51 = asuint((asfloat(0x3e800000u) * asfloat(s55)));   // 01360
                 }
@@ -1855,7 +1855,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v42 = 0u;   // 01444
                 }
                 // 0144c s_buffer_load_dword s8, s[8:11], 0x00003c
-                s8 = heap_cbv(view7, 60u);
+                s8 = heap_cbv(7u, 60u);
                 scc = s8 != 0u;   // 01458
                 q70 = scc;   // 0145c
                 if (q70) {
@@ -1878,18 +1878,48 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v15 = asuint((asfloat(v48) * asfloat(v15)));   // 0149c
                     }
                     // 014a4 s_buffer_load_dwordx8 s[28:35], s[44:47], 0x000050
-                    heap_row(view7, 80u, s28, s29, s30, s31);
-                    heap_row(view7, 96u, s32, s33, s34, s35);
+                    s28 = heap_cbv(7u, 80u);
+                    s29 = heap_cbv(7u, 84u);
+                    s30 = heap_cbv(7u, 88u);
+                    s31 = heap_cbv(7u, 92u);
+                    s32 = heap_cbv(7u, 96u);
+                    s33 = heap_cbv(7u, 100u);
+                    s34 = heap_cbv(7u, 104u);
+                    s35 = heap_cbv(7u, 108u);
                     // 014ac s_buffer_load_dwordx16 s[8:23], s[44:47], 0x000090
-                    heap_row(view7, 144u, s8, s9, s10, s11);
-                    heap_row(view7, 160u, s12, s13, s14, s15);
-                    heap_row(view7, 176u, s16, s17, s18, s19);
-                    heap_row(view7, 192u, s20, s21, s22, s23);
+                    s8 = heap_cbv(7u, 144u);
+                    s9 = heap_cbv(7u, 148u);
+                    s10 = heap_cbv(7u, 152u);
+                    s11 = heap_cbv(7u, 156u);
+                    s12 = heap_cbv(7u, 160u);
+                    s13 = heap_cbv(7u, 164u);
+                    s14 = heap_cbv(7u, 168u);
+                    s15 = heap_cbv(7u, 172u);
+                    s16 = heap_cbv(7u, 176u);
+                    s17 = heap_cbv(7u, 180u);
+                    s18 = heap_cbv(7u, 184u);
+                    s19 = heap_cbv(7u, 188u);
+                    s20 = heap_cbv(7u, 192u);
+                    s21 = heap_cbv(7u, 196u);
+                    s22 = heap_cbv(7u, 200u);
+                    s23 = heap_cbv(7u, 204u);
                     // 014b8 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x0000d0
-                    heap_row(view7, 208u, s16, s17, s18, s19);
-                    heap_row(view7, 224u, s20, s21, s22, s23);
-                    heap_row(view7, 240u, s24, s25, s26, s27);
-                    heap_row(view7, 256u, s28, s29, s30, s31);
+                    s16 = heap_cbv(7u, 208u);
+                    s17 = heap_cbv(7u, 212u);
+                    s18 = heap_cbv(7u, 216u);
+                    s19 = heap_cbv(7u, 220u);
+                    s20 = heap_cbv(7u, 224u);
+                    s21 = heap_cbv(7u, 228u);
+                    s22 = heap_cbv(7u, 232u);
+                    s23 = heap_cbv(7u, 236u);
+                    s24 = heap_cbv(7u, 240u);
+                    s25 = heap_cbv(7u, 244u);
+                    s26 = heap_cbv(7u, 248u);
+                    s27 = heap_cbv(7u, 252u);
+                    s28 = heap_cbv(7u, 256u);
+                    s29 = heap_cbv(7u, 260u);
+                    s30 = heap_cbv(7u, 264u);
+                    s31 = heap_cbv(7u, 268u);
                     if (exec) {
                         v15 = asuint(fmed3(asfloat(v15), asfloat(v40), asfloat(s90)));   // 014c0
                         v40 = asuint((asfloat(s75) * asfloat(v38)));   // 014c8
@@ -1964,15 +1994,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 015d4 s_mov_b64 exec, s[12:13]
                     exec = k12;
                     // 015d8 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                    heap_row(view7, 144u, s16, s17, s18, s19);
-                    heap_row(view7, 160u, s20, s21, s22, s23);
-                    heap_row(view7, 176u, s24, s25, s26, s27);
-                    heap_row(view7, 192u, s28, s29, s30, s31);
+                    s16 = heap_cbv(7u, 144u);
+                    s17 = heap_cbv(7u, 148u);
+                    s18 = heap_cbv(7u, 152u);
+                    s19 = heap_cbv(7u, 156u);
+                    s20 = heap_cbv(7u, 160u);
+                    s21 = heap_cbv(7u, 164u);
+                    s22 = heap_cbv(7u, 168u);
+                    s23 = heap_cbv(7u, 172u);
+                    s24 = heap_cbv(7u, 176u);
+                    s25 = heap_cbv(7u, 180u);
+                    s26 = heap_cbv(7u, 184u);
+                    s27 = heap_cbv(7u, 188u);
+                    s28 = heap_cbv(7u, 192u);
+                    s29 = heap_cbv(7u, 196u);
+                    s30 = heap_cbv(7u, 200u);
+                    s31 = heap_cbv(7u, 204u);
                     // 015e4 s_buffer_load_dwordx16 s[24:39], s[44:47], 0x0000d0
-                    heap_row(view7, 208u, s24, s25, s26, s27);
-                    heap_row(view7, 224u, s28, s29, s30, s31);
-                    heap_row(view7, 240u, s32, s33, s34, s35);
-                    heap_row(view7, 256u, s36, s37, s38, s39);
+                    s24 = heap_cbv(7u, 208u);
+                    s25 = heap_cbv(7u, 212u);
+                    s26 = heap_cbv(7u, 216u);
+                    s27 = heap_cbv(7u, 220u);
+                    s28 = heap_cbv(7u, 224u);
+                    s29 = heap_cbv(7u, 228u);
+                    s30 = heap_cbv(7u, 232u);
+                    s31 = heap_cbv(7u, 236u);
+                    s32 = heap_cbv(7u, 240u);
+                    s33 = heap_cbv(7u, 244u);
+                    s34 = heap_cbv(7u, 248u);
+                    s35 = heap_cbv(7u, 252u);
+                    s36 = heap_cbv(7u, 256u);
+                    s37 = heap_cbv(7u, 260u);
+                    s38 = heap_cbv(7u, 264u);
+                    s39 = heap_cbv(7u, 268u);
                     // 015ec s_and_b64 vcc, exec, s[84:85]
                     vcc = (exec && k84);
                     if (exec) {
@@ -1994,15 +2048,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 01638 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                    heap_row(view7, 144u, s16, s17, s18, s19);
-                    heap_row(view7, 160u, s20, s21, s22, s23);
-                    heap_row(view7, 176u, s24, s25, s26, s27);
-                    heap_row(view7, 192u, s28, s29, s30, s31);
+                    s16 = heap_cbv(7u, 144u);
+                    s17 = heap_cbv(7u, 148u);
+                    s18 = heap_cbv(7u, 152u);
+                    s19 = heap_cbv(7u, 156u);
+                    s20 = heap_cbv(7u, 160u);
+                    s21 = heap_cbv(7u, 164u);
+                    s22 = heap_cbv(7u, 168u);
+                    s23 = heap_cbv(7u, 172u);
+                    s24 = heap_cbv(7u, 176u);
+                    s25 = heap_cbv(7u, 180u);
+                    s26 = heap_cbv(7u, 184u);
+                    s27 = heap_cbv(7u, 188u);
+                    s28 = heap_cbv(7u, 192u);
+                    s29 = heap_cbv(7u, 196u);
+                    s30 = heap_cbv(7u, 200u);
+                    s31 = heap_cbv(7u, 204u);
                     // 01644 s_buffer_load_dwordx16 s[28:43], s[44:47], 0x0000d0
-                    heap_row(view7, 208u, s28, s29, s30, s31);
-                    heap_row(view7, 224u, s32, s33, s34, s35);
-                    heap_row(view7, 240u, s36, s37, s38, s39);
-                    heap_row(view7, 256u, s40, s41, s42, s43);
+                    s28 = heap_cbv(7u, 208u);
+                    s29 = heap_cbv(7u, 212u);
+                    s30 = heap_cbv(7u, 216u);
+                    s31 = heap_cbv(7u, 220u);
+                    s32 = heap_cbv(7u, 224u);
+                    s33 = heap_cbv(7u, 228u);
+                    s34 = heap_cbv(7u, 232u);
+                    s35 = heap_cbv(7u, 236u);
+                    s36 = heap_cbv(7u, 240u);
+                    s37 = heap_cbv(7u, 244u);
+                    s38 = heap_cbv(7u, 248u);
+                    s39 = heap_cbv(7u, 252u);
+                    s40 = heap_cbv(7u, 256u);
+                    s41 = heap_cbv(7u, 260u);
+                    s42 = heap_cbv(7u, 264u);
+                    s43 = heap_cbv(7u, 268u);
                     if (exec) {
                         v62 = (2u | v61);   // 0164c
                     }
@@ -2031,15 +2109,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 016a4 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                    heap_row(view7, 144u, s16, s17, s18, s19);
-                    heap_row(view7, 160u, s20, s21, s22, s23);
-                    heap_row(view7, 176u, s24, s25, s26, s27);
-                    heap_row(view7, 192u, s28, s29, s30, s31);
+                    s16 = heap_cbv(7u, 144u);
+                    s17 = heap_cbv(7u, 148u);
+                    s18 = heap_cbv(7u, 152u);
+                    s19 = heap_cbv(7u, 156u);
+                    s20 = heap_cbv(7u, 160u);
+                    s21 = heap_cbv(7u, 164u);
+                    s22 = heap_cbv(7u, 168u);
+                    s23 = heap_cbv(7u, 172u);
+                    s24 = heap_cbv(7u, 176u);
+                    s25 = heap_cbv(7u, 180u);
+                    s26 = heap_cbv(7u, 184u);
+                    s27 = heap_cbv(7u, 188u);
+                    s28 = heap_cbv(7u, 192u);
+                    s29 = heap_cbv(7u, 196u);
+                    s30 = heap_cbv(7u, 200u);
+                    s31 = heap_cbv(7u, 204u);
                     // 016ac s_buffer_load_dwordx16 s[32:47], s[44:47], 0x0000d0
-                    heap_row(view7, 208u, s32, s33, s34, s35);
-                    heap_row(view7, 224u, s36, s37, s38, s39);
-                    heap_row(view7, 240u, s40, s41, s42, s43);
-                    heap_row(view7, 256u, s44, s45, s46, s47);
+                    s32 = heap_cbv(7u, 208u);
+                    s33 = heap_cbv(7u, 212u);
+                    s34 = heap_cbv(7u, 216u);
+                    s35 = heap_cbv(7u, 220u);
+                    s36 = heap_cbv(7u, 224u);
+                    s37 = heap_cbv(7u, 228u);
+                    s38 = heap_cbv(7u, 232u);
+                    s39 = heap_cbv(7u, 236u);
+                    s40 = heap_cbv(7u, 240u);
+                    s41 = heap_cbv(7u, 244u);
+                    s42 = heap_cbv(7u, 248u);
+                    s43 = heap_cbv(7u, 252u);
+                    s44 = heap_cbv(7u, 256u);
+                    s45 = heap_cbv(7u, 260u);
+                    s46 = heap_cbv(7u, 264u);
+                    s47 = heap_cbv(7u, 268u);
                     if (exec) {
                         v64 = (4u | v63);   // 016b4
                     }
@@ -2087,12 +2189,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 0176c s_buffer_load_dwordx4 s[28:31], s[16:19], 0x000110
                     q78 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    rootWords = rs128.Load4(q78);
-                    s28 = rootWords.x; s29 = rootWords.y; s30 = rootWords.z; s31 = rootWords.w;
+                    s28 = rs128.Load(q78 + 0u);
+                    s29 = rs128.Load(q78 + 4u);
+                    s30 = rs128.Load(q78 + 8u);
+                    s31 = rs128.Load(q78 + 12u);
                     if (exec) {
                         // 01774 buffer_load_dword v44, v44, s[8:11], 0 idxen offset:8
                         q79 = (v44 << 4u) + 8u;
-                        v44 = heap_cbv(view7, q79 + 0u);
+                        v44 = heap_cbv(7u, q79 + 0u);
                     }
                     // 01780 s_buffer_load_dword s31, s[20:23], 0x000124
                     s31 = cb128[18].y;
@@ -2130,9 +2234,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // Select the column before reading the three cascade rows. The last
                         // matching mask wins, exactly as in the successive cndmask operations.
                         uint column = vcc ? 12u : (k12 ? 8u : (k10 ? 4u : 0u));
-                        v65 = heap_cbv(view7, 288u + column);
-                        v43 = heap_cbv(view7, 272u + column);
-                        v52 = heap_cbv(view7, 304u + column);
+                        v65 = heap_cbv(7u, 288u + column);
+                        v43 = heap_cbv(7u, 272u + column);
+                        v52 = heap_cbv(7u, 304u + column);
                     }
                     // 0186c v_cmp_eq_u32 s[16:17], 0, v64
                     k16 = exec && (0u == v64);
@@ -2184,7 +2288,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s30 = cb131[116].z;
                     s31 = cb131[116].w;
                     // 01910 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                    heap_row(table1_word(8u), 192u, s16, s17, s18, s19);
+                    s16 = heap_cbv(8u, 192u);
+                    s17 = heap_cbv(8u, 196u);
+                    s18 = heap_cbv(8u, 200u);
+                    s19 = heap_cbv(8u, 204u);
                     s14 = (s42 & 3u);   // 0191c
                     scc = s14 != 0u;
                     if (exec) {
@@ -2376,7 +2483,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v54 = asuint((asfloat(v55) + asfloat(v57)));   // 01bd8
                         }
                         // 01be0 s_buffer_load_dword s16, s[16:19], 0x00004c
-                        s16 = heap_cbv(view7, 76u);
+                        s16 = heap_cbv(7u, 76u);
                         if (exec) {
                             v48 = asuint(fmax_(asfloat(0u), asfloat(v48)));   // 01be8
                             v52 = asuint((asfloat(v54) + asfloat(v52)));   // 01bec
@@ -2395,10 +2502,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v54 = (8u & v31);   // 01c2c
                     }
                     // 01c34 s_buffer_load_dwordx4 s[24:27], s[16:19], 0x000070
-                    heap_row(view7, 112u, s24, s25, s26, s27);
+                    s24 = heap_cbv(7u, 112u);
+                    s25 = heap_cbv(7u, 116u);
+                    s26 = heap_cbv(7u, 120u);
+                    s27 = heap_cbv(7u, 124u);
                     // 01c3c s_buffer_load_dwordx8 s[16:23], s[20:23], 0x000050
-                    heap_row(view7, 80u, s16, s17, s18, s19);
-                    heap_row(view7, 96u, s20, s21, s22, s23);
+                    s16 = heap_cbv(7u, 80u);
+                    s17 = heap_cbv(7u, 84u);
+                    s18 = heap_cbv(7u, 88u);
+                    s19 = heap_cbv(7u, 92u);
+                    s20 = heap_cbv(7u, 96u);
+                    s21 = heap_cbv(7u, 100u);
+                    s22 = heap_cbv(7u, 104u);
+                    s23 = heap_cbv(7u, 108u);
                     if (exec) {
                         v48 = s24;   // 01c48
                         // 01c4c v_cndmask_b32 v45, v45, s21, s[10:11]
@@ -2444,8 +2560,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v46 = v45;   // 01cd4
                         }
                         // 01cdc s_buffer_load_dwordx8 s[12:19], s[12:15], 0x000050
-                        heap_row(view7, 80u, s12, s13, s14, s15);
-                        heap_row(view7, 96u, s16, s17, s18, s19);
+                        s12 = heap_cbv(7u, 80u);
+                        s13 = heap_cbv(7u, 84u);
+                        s14 = heap_cbv(7u, 88u);
+                        s15 = heap_cbv(7u, 92u);
+                        s16 = heap_cbv(7u, 96u);
+                        s17 = heap_cbv(7u, 100u);
+                        s18 = heap_cbv(7u, 104u);
+                        s19 = heap_cbv(7u, 108u);
                         if (exec) {
                             v7 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 01ce8
                             v7 = asuint(mad(asfloat(v45), asfloat(v7), asfloat(0x3f800000u)));   // 01cf0
@@ -3353,8 +3475,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 if (q104) {
                     // 02c64 s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                     q105 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    rootWords = rs128.Load4(q105);
-                    s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
+                    s8 = rs128.Load(q105 + 0u);
+                    s9 = rs128.Load(q105 + 4u);
+                    s10 = rs128.Load(q105 + 8u);
+                    s11 = rs128.Load(q105 + 12u);
                     if (exec) {
                         v41 = asuint((asfloat(s9) * asfloat(v25)));   // 02c70
                         v41 = asuint(mad(asfloat(s8), asfloat(v23), asfloat(v41)));   // 02c74
@@ -3411,8 +3535,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         if (q109) {
                             // 02d18 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                             q110 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                            rootWords.xy = rs130.Load2(q110);
-                            s2 = rootWords.x; s3 = rootWords.y;
+                            s2 = rs130.Load(q110 + 0u);
+                            s3 = rs130.Load(q110 + 4u);
                             if (exec) {
                                 v42 = (s3 + v5);   // 02d24
                                 v43 = (s2 + v36);   // 02d28
@@ -3657,8 +3781,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s20 = cb128[18].z;
                         // 03150 s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                         q113 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        rootWords = rs128.Load4(q113);
-                        s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
+                        s12 = rs128.Load(q113 + 0u);
+                        s13 = rs128.Load(q113 + 4u);
+                        s14 = rs128.Load(q113 + 8u);
+                        s15 = rs128.Load(q113 + 12u);
                         // 0315c v_cmp_eq_u32 s[8:9], 1, v36
                         k8 = exec && (1u == v36);
                         if (exec) {
@@ -4037,9 +4163,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s22 = cb128[34].z;
                         s23 = cb128[34].w;
                         // 03598 s_buffer_load_dwordx2 s[34:35], s[0:3], 0x000168
-                        heap_pair(table1_word(8u), 360u, s34, s35);
+                        s34 = heap_cbv(8u, 360u);
+                        s35 = heap_cbv(8u, 364u);
                         // 035a0 s_buffer_load_dwordx2 s[32:33], s[0:3], 0x000178
-                        heap_pair(table1_word(8u), 376u, s32, s33);
+                        s32 = heap_cbv(8u, 376u);
+                        s33 = heap_cbv(8u, 380u);
                         if (exec) {
                             v37 = asuint((asfloat(s9) * asfloat(v40)));   // 035ac
                             v42 = asuint((asfloat(s11) * asfloat(v40)));   // 035b0
@@ -4051,18 +4179,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v43 = asuint(mad(asfloat(s12), asfloat(v31), asfloat(v43)));   // 035c8
                         }
                         // 035cc s_buffer_load_dwordx2 s[8:9], s[0:3], 0x000188
-                        heap_pair(table1_word(8u), 392u, s8, s9);
+                        s8 = heap_cbv(8u, 392u);
+                        s9 = heap_cbv(8u, 396u);
                         // 035d4 s_buffer_load_dwordx2 s[12:13], s[24:27], 0x000044
                         q139 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                        rootWords.xy = rs129.Load2(q139);
-                        s12 = rootWords.x; s13 = rootWords.y;
+                        s12 = rs129.Load(q139 + 0u);
+                        s13 = rs129.Load(q139 + 4u);
                         if (exec) {
                             v37 = asuint(mad(asfloat(s17), asfloat(v34), asfloat(v37)));   // 035dc
                             v42 = asuint(mad(asfloat(s19), asfloat(v34), asfloat(v42)));   // 035e0
                             v43 = asuint(mad(asfloat(s16), asfloat(v34), asfloat(v43)));   // 035e4
                         }
                         // 035e8 s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000198
-                        heap_pair(table1_word(8u), 408u, s0, s1);
+                        s0 = heap_cbv(8u, 408u);
+                        s1 = heap_cbv(8u, 412u);
                         if (exec) {
                             v50 = asuint(mad(asfloat(s33), asfloat(v29), asfloat(v50)));   // 035f0
                             v37 = asuint((asfloat(s21) + asfloat(v37)));   // 035f4
@@ -6298,13 +6428,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 }
                 // 04de4 s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                 q166 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                rootWords.xy = rs131.Load2(q166);
-                s16 = rootWords.x; s17 = rootWords.y;
+                s16 = rs131.Load(q166 + 0u);
+                s17 = rs131.Load(q166 + 4u);
                 // 04dec s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                heap_row(view7, 528u, s8, s9, s10, s11);
-                heap_row(view7, 544u, s12, s13, s14, s15);
+                s8 = heap_cbv(7u, 528u);
+                s9 = heap_cbv(7u, 532u);
+                s10 = heap_cbv(7u, 536u);
+                s11 = heap_cbv(7u, 540u);
+                s12 = heap_cbv(7u, 544u);
+                s13 = heap_cbv(7u, 548u);
+                s14 = heap_cbv(7u, 552u);
+                s15 = heap_cbv(7u, 556u);
                 // 04df4 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                heap_row(view7, 560u, s0, s1, s2, s3);
+                s0 = heap_cbv(7u, 560u);
+                s1 = heap_cbv(7u, 564u);
+                s2 = heap_cbv(7u, 568u);
+                s3 = heap_cbv(7u, 572u);
                 if (exec) {
                     v7 = asuint((asfloat(s8) * asfloat(v54)));   // 04e00
                     v11 = asuint((asfloat(s12) * asfloat(v54)));   // 04e04
@@ -6397,11 +6536,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 v30 = asuint(((float)(s8 & 0xffu)));   // 04f48
             }
             // 04f4c s_buffer_load_dwordx2 s[66:67], s[0:3], 0x000088
-            heap_pair(view7, 136u, s66, s67);
+            s66 = heap_cbv(7u, 136u);
+            s67 = heap_cbv(7u, 140u);
             // 04f54 s_buffer_load_dwordx4 s[52:55], s[0:3], 0x000150
-            heap_row(view7, 336u, s52, s53, s54, s55);
+            s52 = heap_cbv(7u, 336u);
+            s53 = heap_cbv(7u, 340u);
+            s54 = heap_cbv(7u, 344u);
+            s55 = heap_cbv(7u, 348u);
             // 04f5c s_buffer_load_dword s0, s[0:3], 0x0001c4
-            s0 = heap_cbv(view7, 452u);
+            s0 = heap_cbv(7u, 452u);
             if (exec) {
                 v51 = asuint((asfloat(0x3e800000u) * asfloat(s55)));   // 04f68
             }
@@ -6467,7 +6610,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 v42 = 0u;   // 0504c
             }
             // 05054 s_buffer_load_dword s8, s[8:11], 0x00003c
-            s8 = heap_cbv(view7, 60u);
+            s8 = heap_cbv(7u, 60u);
             scc = s8 != 0u;   // 05060
             q171 = scc;   // 05064
             if (q171) {
@@ -6490,18 +6633,48 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v15 = asuint((asfloat(v48) * asfloat(v15)));   // 050a4
                 }
                 // 050ac s_buffer_load_dwordx8 s[28:35], s[44:47], 0x000050
-                heap_row(view7, 80u, s28, s29, s30, s31);
-                heap_row(view7, 96u, s32, s33, s34, s35);
+                s28 = heap_cbv(7u, 80u);
+                s29 = heap_cbv(7u, 84u);
+                s30 = heap_cbv(7u, 88u);
+                s31 = heap_cbv(7u, 92u);
+                s32 = heap_cbv(7u, 96u);
+                s33 = heap_cbv(7u, 100u);
+                s34 = heap_cbv(7u, 104u);
+                s35 = heap_cbv(7u, 108u);
                 // 050b4 s_buffer_load_dwordx16 s[8:23], s[44:47], 0x000090
-                heap_row(view7, 144u, s8, s9, s10, s11);
-                heap_row(view7, 160u, s12, s13, s14, s15);
-                heap_row(view7, 176u, s16, s17, s18, s19);
-                heap_row(view7, 192u, s20, s21, s22, s23);
+                s8 = heap_cbv(7u, 144u);
+                s9 = heap_cbv(7u, 148u);
+                s10 = heap_cbv(7u, 152u);
+                s11 = heap_cbv(7u, 156u);
+                s12 = heap_cbv(7u, 160u);
+                s13 = heap_cbv(7u, 164u);
+                s14 = heap_cbv(7u, 168u);
+                s15 = heap_cbv(7u, 172u);
+                s16 = heap_cbv(7u, 176u);
+                s17 = heap_cbv(7u, 180u);
+                s18 = heap_cbv(7u, 184u);
+                s19 = heap_cbv(7u, 188u);
+                s20 = heap_cbv(7u, 192u);
+                s21 = heap_cbv(7u, 196u);
+                s22 = heap_cbv(7u, 200u);
+                s23 = heap_cbv(7u, 204u);
                 // 050c0 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x0000d0
-                heap_row(view7, 208u, s16, s17, s18, s19);
-                heap_row(view7, 224u, s20, s21, s22, s23);
-                heap_row(view7, 240u, s24, s25, s26, s27);
-                heap_row(view7, 256u, s28, s29, s30, s31);
+                s16 = heap_cbv(7u, 208u);
+                s17 = heap_cbv(7u, 212u);
+                s18 = heap_cbv(7u, 216u);
+                s19 = heap_cbv(7u, 220u);
+                s20 = heap_cbv(7u, 224u);
+                s21 = heap_cbv(7u, 228u);
+                s22 = heap_cbv(7u, 232u);
+                s23 = heap_cbv(7u, 236u);
+                s24 = heap_cbv(7u, 240u);
+                s25 = heap_cbv(7u, 244u);
+                s26 = heap_cbv(7u, 248u);
+                s27 = heap_cbv(7u, 252u);
+                s28 = heap_cbv(7u, 256u);
+                s29 = heap_cbv(7u, 260u);
+                s30 = heap_cbv(7u, 264u);
+                s31 = heap_cbv(7u, 268u);
                 if (exec) {
                     v15 = asuint(fmed3(asfloat(v15), asfloat(v40), asfloat(s90)));   // 050c8
                     v40 = asuint((asfloat(s75) * asfloat(v38)));   // 050d0
@@ -6576,15 +6749,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 // 051dc s_mov_b64 exec, s[12:13]
                 exec = k12;
                 // 051e0 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                heap_row(view7, 144u, s16, s17, s18, s19);
-                heap_row(view7, 160u, s20, s21, s22, s23);
-                heap_row(view7, 176u, s24, s25, s26, s27);
-                heap_row(view7, 192u, s28, s29, s30, s31);
+                s16 = heap_cbv(7u, 144u);
+                s17 = heap_cbv(7u, 148u);
+                s18 = heap_cbv(7u, 152u);
+                s19 = heap_cbv(7u, 156u);
+                s20 = heap_cbv(7u, 160u);
+                s21 = heap_cbv(7u, 164u);
+                s22 = heap_cbv(7u, 168u);
+                s23 = heap_cbv(7u, 172u);
+                s24 = heap_cbv(7u, 176u);
+                s25 = heap_cbv(7u, 180u);
+                s26 = heap_cbv(7u, 184u);
+                s27 = heap_cbv(7u, 188u);
+                s28 = heap_cbv(7u, 192u);
+                s29 = heap_cbv(7u, 196u);
+                s30 = heap_cbv(7u, 200u);
+                s31 = heap_cbv(7u, 204u);
                 // 051ec s_buffer_load_dwordx16 s[24:39], s[44:47], 0x0000d0
-                heap_row(view7, 208u, s24, s25, s26, s27);
-                heap_row(view7, 224u, s28, s29, s30, s31);
-                heap_row(view7, 240u, s32, s33, s34, s35);
-                heap_row(view7, 256u, s36, s37, s38, s39);
+                s24 = heap_cbv(7u, 208u);
+                s25 = heap_cbv(7u, 212u);
+                s26 = heap_cbv(7u, 216u);
+                s27 = heap_cbv(7u, 220u);
+                s28 = heap_cbv(7u, 224u);
+                s29 = heap_cbv(7u, 228u);
+                s30 = heap_cbv(7u, 232u);
+                s31 = heap_cbv(7u, 236u);
+                s32 = heap_cbv(7u, 240u);
+                s33 = heap_cbv(7u, 244u);
+                s34 = heap_cbv(7u, 248u);
+                s35 = heap_cbv(7u, 252u);
+                s36 = heap_cbv(7u, 256u);
+                s37 = heap_cbv(7u, 260u);
+                s38 = heap_cbv(7u, 264u);
+                s39 = heap_cbv(7u, 268u);
                 // 051f4 s_and_b64 vcc, exec, s[70:71]
                 vcc = (exec && k70);
                 if (exec) {
@@ -6606,15 +6803,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                 }
                 // 05240 s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                heap_row(view7, 144u, s16, s17, s18, s19);
-                heap_row(view7, 160u, s20, s21, s22, s23);
-                heap_row(view7, 176u, s24, s25, s26, s27);
-                heap_row(view7, 192u, s28, s29, s30, s31);
+                s16 = heap_cbv(7u, 144u);
+                s17 = heap_cbv(7u, 148u);
+                s18 = heap_cbv(7u, 152u);
+                s19 = heap_cbv(7u, 156u);
+                s20 = heap_cbv(7u, 160u);
+                s21 = heap_cbv(7u, 164u);
+                s22 = heap_cbv(7u, 168u);
+                s23 = heap_cbv(7u, 172u);
+                s24 = heap_cbv(7u, 176u);
+                s25 = heap_cbv(7u, 180u);
+                s26 = heap_cbv(7u, 184u);
+                s27 = heap_cbv(7u, 188u);
+                s28 = heap_cbv(7u, 192u);
+                s29 = heap_cbv(7u, 196u);
+                s30 = heap_cbv(7u, 200u);
+                s31 = heap_cbv(7u, 204u);
                 // 0524c s_buffer_load_dwordx16 s[28:43], s[44:47], 0x0000d0
-                heap_row(view7, 208u, s28, s29, s30, s31);
-                heap_row(view7, 224u, s32, s33, s34, s35);
-                heap_row(view7, 240u, s36, s37, s38, s39);
-                heap_row(view7, 256u, s40, s41, s42, s43);
+                s28 = heap_cbv(7u, 208u);
+                s29 = heap_cbv(7u, 212u);
+                s30 = heap_cbv(7u, 216u);
+                s31 = heap_cbv(7u, 220u);
+                s32 = heap_cbv(7u, 224u);
+                s33 = heap_cbv(7u, 228u);
+                s34 = heap_cbv(7u, 232u);
+                s35 = heap_cbv(7u, 236u);
+                s36 = heap_cbv(7u, 240u);
+                s37 = heap_cbv(7u, 244u);
+                s38 = heap_cbv(7u, 248u);
+                s39 = heap_cbv(7u, 252u);
+                s40 = heap_cbv(7u, 256u);
+                s41 = heap_cbv(7u, 260u);
+                s42 = heap_cbv(7u, 264u);
+                s43 = heap_cbv(7u, 268u);
                 if (exec) {
                     v62 = (2u | v61);   // 05254
                 }
@@ -6643,15 +6864,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                 }
                 // 052ac s_buffer_load_dwordx16 s[16:31], s[44:47], 0x000090
-                heap_row(view7, 144u, s16, s17, s18, s19);
-                heap_row(view7, 160u, s20, s21, s22, s23);
-                heap_row(view7, 176u, s24, s25, s26, s27);
-                heap_row(view7, 192u, s28, s29, s30, s31);
+                s16 = heap_cbv(7u, 144u);
+                s17 = heap_cbv(7u, 148u);
+                s18 = heap_cbv(7u, 152u);
+                s19 = heap_cbv(7u, 156u);
+                s20 = heap_cbv(7u, 160u);
+                s21 = heap_cbv(7u, 164u);
+                s22 = heap_cbv(7u, 168u);
+                s23 = heap_cbv(7u, 172u);
+                s24 = heap_cbv(7u, 176u);
+                s25 = heap_cbv(7u, 180u);
+                s26 = heap_cbv(7u, 184u);
+                s27 = heap_cbv(7u, 188u);
+                s28 = heap_cbv(7u, 192u);
+                s29 = heap_cbv(7u, 196u);
+                s30 = heap_cbv(7u, 200u);
+                s31 = heap_cbv(7u, 204u);
                 // 052b4 s_buffer_load_dwordx16 s[32:47], s[44:47], 0x0000d0
-                heap_row(view7, 208u, s32, s33, s34, s35);
-                heap_row(view7, 224u, s36, s37, s38, s39);
-                heap_row(view7, 240u, s40, s41, s42, s43);
-                heap_row(view7, 256u, s44, s45, s46, s47);
+                s32 = heap_cbv(7u, 208u);
+                s33 = heap_cbv(7u, 212u);
+                s34 = heap_cbv(7u, 216u);
+                s35 = heap_cbv(7u, 220u);
+                s36 = heap_cbv(7u, 224u);
+                s37 = heap_cbv(7u, 228u);
+                s38 = heap_cbv(7u, 232u);
+                s39 = heap_cbv(7u, 236u);
+                s40 = heap_cbv(7u, 240u);
+                s41 = heap_cbv(7u, 244u);
+                s42 = heap_cbv(7u, 248u);
+                s43 = heap_cbv(7u, 252u);
+                s44 = heap_cbv(7u, 256u);
+                s45 = heap_cbv(7u, 260u);
+                s46 = heap_cbv(7u, 264u);
+                s47 = heap_cbv(7u, 268u);
                 if (exec) {
                     v64 = (4u | v63);   // 052bc
                 }
@@ -6699,12 +6944,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 }
                 // 05374 s_buffer_load_dwordx4 s[28:31], s[16:19], 0x000110
                 q179 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                rootWords = rs128.Load4(q179);
-                s28 = rootWords.x; s29 = rootWords.y; s30 = rootWords.z; s31 = rootWords.w;
+                s28 = rs128.Load(q179 + 0u);
+                s29 = rs128.Load(q179 + 4u);
+                s30 = rs128.Load(q179 + 8u);
+                s31 = rs128.Load(q179 + 12u);
                 if (exec) {
                     // 0537c buffer_load_dword v44, v44, s[8:11], 0 idxen offset:8
                     q180 = (v44 << 4u) + 8u;
-                    v44 = heap_cbv(view7, q180 + 0u);
+                    v44 = heap_cbv(7u, q180 + 0u);
                 }
                 // 05388 s_buffer_load_dword s31, s[20:23], 0x000124
                 s31 = cb128[18].y;
@@ -6742,9 +6989,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // Select the column before reading the three cascade rows. The last
                     // matching mask wins, exactly as in the successive cndmask operations.
                     uint column = vcc ? 12u : (k12 ? 8u : (k10 ? 4u : 0u));
-                    v65 = heap_cbv(view7, 288u + column);
-                    v43 = heap_cbv(view7, 272u + column);
-                    v52 = heap_cbv(view7, 304u + column);
+                    v65 = heap_cbv(7u, 288u + column);
+                    v43 = heap_cbv(7u, 272u + column);
+                    v52 = heap_cbv(7u, 304u + column);
                 }
                 // 05474 v_cmp_eq_u32 s[16:17], 0, v64
                 k16 = exec && (0u == v64);
@@ -6796,7 +7043,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 s30 = cb131[116].z;
                 s31 = cb131[116].w;
                 // 05518 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                heap_row(table1_word(8u), 192u, s16, s17, s18, s19);
+                s16 = heap_cbv(8u, 192u);
+                s17 = heap_cbv(8u, 196u);
+                s18 = heap_cbv(8u, 200u);
+                s19 = heap_cbv(8u, 204u);
                 s14 = (s42 & 3u);   // 05524
                 scc = s14 != 0u;
                 if (exec) {
@@ -6988,7 +7238,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v54 = asuint((asfloat(v55) + asfloat(v57)));   // 057e0
                     }
                     // 057e8 s_buffer_load_dword s16, s[16:19], 0x00004c
-                    s16 = heap_cbv(view7, 76u);
+                    s16 = heap_cbv(7u, 76u);
                     if (exec) {
                         v48 = asuint(fmax_(asfloat(0u), asfloat(v48)));   // 057f0
                         v52 = asuint((asfloat(v54) + asfloat(v52)));   // 057f4
@@ -7007,10 +7257,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v54 = (8u & v31);   // 05834
                 }
                 // 0583c s_buffer_load_dwordx4 s[24:27], s[16:19], 0x000070
-                heap_row(view7, 112u, s24, s25, s26, s27);
+                s24 = heap_cbv(7u, 112u);
+                s25 = heap_cbv(7u, 116u);
+                s26 = heap_cbv(7u, 120u);
+                s27 = heap_cbv(7u, 124u);
                 // 05844 s_buffer_load_dwordx8 s[16:23], s[20:23], 0x000050
-                heap_row(view7, 80u, s16, s17, s18, s19);
-                heap_row(view7, 96u, s20, s21, s22, s23);
+                s16 = heap_cbv(7u, 80u);
+                s17 = heap_cbv(7u, 84u);
+                s18 = heap_cbv(7u, 88u);
+                s19 = heap_cbv(7u, 92u);
+                s20 = heap_cbv(7u, 96u);
+                s21 = heap_cbv(7u, 100u);
+                s22 = heap_cbv(7u, 104u);
+                s23 = heap_cbv(7u, 108u);
                 if (exec) {
                     v48 = s24;   // 05850
                     // 05854 v_cndmask_b32 v45, v45, s21, s[10:11]
@@ -7056,8 +7315,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v46 = v45;   // 058dc
                     }
                     // 058e4 s_buffer_load_dwordx8 s[12:19], s[12:15], 0x000050
-                    heap_row(view7, 80u, s12, s13, s14, s15);
-                    heap_row(view7, 96u, s16, s17, s18, s19);
+                    s12 = heap_cbv(7u, 80u);
+                    s13 = heap_cbv(7u, 84u);
+                    s14 = heap_cbv(7u, 88u);
+                    s15 = heap_cbv(7u, 92u);
+                    s16 = heap_cbv(7u, 96u);
+                    s17 = heap_cbv(7u, 100u);
+                    s18 = heap_cbv(7u, 104u);
+                    s19 = heap_cbv(7u, 108u);
                     if (exec) {
                         v7 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 058f0
                         v7 = asuint(mad(asfloat(v45), asfloat(v7), asfloat(0x3f800000u)));   // 058f8
@@ -7961,8 +8226,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             if (q205) {
                 // 0686c s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                 q206 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                rootWords = rs128.Load4(q206);
-                s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
+                s8 = rs128.Load(q206 + 0u);
+                s9 = rs128.Load(q206 + 4u);
+                s10 = rs128.Load(q206 + 8u);
+                s11 = rs128.Load(q206 + 12u);
                 if (exec) {
                     v41 = asuint((asfloat(s9) * asfloat(v25)));   // 06878
                     v41 = asuint(mad(asfloat(s8), asfloat(v23), asfloat(v41)));   // 0687c
@@ -8019,8 +8286,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     if (q210) {
                         // 06920 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                         q211 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                        rootWords.xy = rs130.Load2(q211);
-                        s2 = rootWords.x; s3 = rootWords.y;
+                        s2 = rs130.Load(q211 + 0u);
+                        s3 = rs130.Load(q211 + 4u);
                         if (exec) {
                             v42 = (s3 + v5);   // 0692c
                             v43 = (s2 + v36);   // 06930
@@ -8265,8 +8532,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s20 = cb128[18].z;
                     // 06d58 s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                     q214 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    rootWords = rs128.Load4(q214);
-                    s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
+                    s12 = rs128.Load(q214 + 0u);
+                    s13 = rs128.Load(q214 + 4u);
+                    s14 = rs128.Load(q214 + 8u);
+                    s15 = rs128.Load(q214 + 12u);
                     // 06d64 v_cmp_eq_u32 s[8:9], 1, v36
                     k8 = exec && (1u == v36);
                     if (exec) {
@@ -8645,9 +8914,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s22 = cb128[34].z;
                     s23 = cb128[34].w;
                     // 071a0 s_buffer_load_dwordx2 s[34:35], s[0:3], 0x000168
-                    heap_pair(table1_word(8u), 360u, s34, s35);
+                    s34 = heap_cbv(8u, 360u);
+                    s35 = heap_cbv(8u, 364u);
                     // 071a8 s_buffer_load_dwordx2 s[32:33], s[0:3], 0x000178
-                    heap_pair(table1_word(8u), 376u, s32, s33);
+                    s32 = heap_cbv(8u, 376u);
+                    s33 = heap_cbv(8u, 380u);
                     if (exec) {
                         v37 = asuint((asfloat(s9) * asfloat(v40)));   // 071b4
                         v42 = asuint((asfloat(s11) * asfloat(v40)));   // 071b8
@@ -8659,18 +8930,20 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v43 = asuint(mad(asfloat(s12), asfloat(v31), asfloat(v43)));   // 071d0
                     }
                     // 071d4 s_buffer_load_dwordx2 s[8:9], s[0:3], 0x000188
-                    heap_pair(table1_word(8u), 392u, s8, s9);
+                    s8 = heap_cbv(8u, 392u);
+                    s9 = heap_cbv(8u, 396u);
                     // 071dc s_buffer_load_dwordx2 s[12:13], s[24:27], 0x000044
                     q240 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                    rootWords.xy = rs129.Load2(q240);
-                    s12 = rootWords.x; s13 = rootWords.y;
+                    s12 = rs129.Load(q240 + 0u);
+                    s13 = rs129.Load(q240 + 4u);
                     if (exec) {
                         v37 = asuint(mad(asfloat(s17), asfloat(v34), asfloat(v37)));   // 071e4
                         v42 = asuint(mad(asfloat(s19), asfloat(v34), asfloat(v42)));   // 071e8
                         v43 = asuint(mad(asfloat(s16), asfloat(v34), asfloat(v43)));   // 071ec
                     }
                     // 071f0 s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000198
-                    heap_pair(table1_word(8u), 408u, s0, s1);
+                    s0 = heap_cbv(8u, 408u);
+                    s1 = heap_cbv(8u, 412u);
                     if (exec) {
                         v50 = asuint(mad(asfloat(s33), asfloat(v29), asfloat(v50)));   // 071f8
                         v37 = asuint((asfloat(s21) + asfloat(v37)));   // 071fc
@@ -10909,7 +11182,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             v23 = 1u;   // 08a9c
         }
         // 08aa4 s_buffer_load_dword s0, s[0:3], 0x00018c
-        s0 = heap_cbv(view7, 396u);
+        s0 = heap_cbv(7u, 396u);
         scc = s0 == 0u;   // 08ab0
         q268 = !scc;   // 08ab4
         if (q268) {
@@ -11001,8 +11274,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             v27 = r4u.y;
         }
         // 08bec s_buffer_load_dwordx8 s[16:23], s[0:3], null
-        heap_row(view7, 0u, s16, s17, s18, s19);
-        heap_row(view7, 16u, s20, s21, s22, s23);
+        s16 = heap_cbv(7u, 0u);
+        s17 = heap_cbv(7u, 4u);
+        s18 = heap_cbv(7u, 8u);
+        s19 = heap_cbv(7u, 12u);
+        s20 = heap_cbv(7u, 16u);
+        s21 = heap_cbv(7u, 20u);
+        s22 = heap_cbv(7u, 24u);
+        s23 = heap_cbv(7u, 28u);
         // 08bf4 s_buffer_load_dwordx8 s[8:15], s[8:11], null
         s8 = cb128[0].x;
         s9 = cb128[0].y;
@@ -11420,10 +11699,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         }
         // 0904c s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000008
         q297 = 8u + (((ud[2].x >> 2u) & 3u) << 2u);
-        rootWords = rs129.Load4(q297);
-        s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
-        rootWords = rs129.Load4(q297 + 16u);
-        s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
+        s8 = rs129.Load(q297 + 0u);
+        s9 = rs129.Load(q297 + 4u);
+        s10 = rs129.Load(q297 + 8u);
+        s11 = rs129.Load(q297 + 12u);
+        s12 = rs129.Load(q297 + 16u);
+        s13 = rs129.Load(q297 + 20u);
+        s14 = rs129.Load(q297 + 24u);
+        s15 = rs129.Load(q297 + 28u);
         if (exec) {
             v48 = asuint(mad(asfloat(s48), asfloat(v18), asfloat(v48)));   // 09054
             v49 = asuint(mad(asfloat(s11), asfloat(v22), asfloat(s12)));   // 0905c
@@ -11818,7 +12101,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k22 = exec;
                             if (exec) {
                                 // 09540 buffer_load_dwordx3 v[54:56], v42, s[0:3], 0 idxen
-                                frame_words(v42, v54, v55, v56);
+                                v54 = t1.Load(min(v42 * 32u + 0u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                                v55 = t1.Load(min(v42 * 32u + 4u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                                v56 = t1.Load(min(v42 * 32u + 8u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 // 09548 buffer_load_dwordx3 v[50:52], v42, s[0:3], 0 idxen offset:12
                                 v50 = t1.Load(min(v42 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v51 = t1.Load(min(v42 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
@@ -12136,8 +12421,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 k66 = exec;
                 // 09978 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000110
                 q324 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                rootWords = rs128.Load4(q324);
-                s0 = rootWords.x; s1 = rootWords.y; s2 = rootWords.z; s3 = rootWords.w;
+                s0 = rs128.Load(q324 + 0u);
+                s1 = rs128.Load(q324 + 4u);
+                s2 = rs128.Load(q324 + 8u);
+                s3 = rs128.Load(q324 + 12u);
                 if (exec) {
                     v32 = asuint(lmul(asfloat(s1), asfloat(v25)));   // 09984
                     v32 = asuint(mad(asfloat(v24), (-asfloat(s0)), (-asfloat(v32))));   // 09988
@@ -12215,13 +12502,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                         // 09a74 s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                         q328 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                        rootWords.xy = rs131.Load2(q328);
-                        s16 = rootWords.x; s17 = rootWords.y;
+                        s16 = rs131.Load(q328 + 0u);
+                        s17 = rs131.Load(q328 + 4u);
                         // 09a7c s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                        heap_row(view7, 528u, s8, s9, s10, s11);
-                        heap_row(view7, 544u, s12, s13, s14, s15);
+                        s8 = heap_cbv(7u, 528u);
+                        s9 = heap_cbv(7u, 532u);
+                        s10 = heap_cbv(7u, 536u);
+                        s11 = heap_cbv(7u, 540u);
+                        s12 = heap_cbv(7u, 544u);
+                        s13 = heap_cbv(7u, 548u);
+                        s14 = heap_cbv(7u, 552u);
+                        s15 = heap_cbv(7u, 556u);
                         // 09a84 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                        heap_row(view7, 560u, s0, s1, s2, s3);
+                        s0 = heap_cbv(7u, 560u);
+                        s1 = heap_cbv(7u, 564u);
+                        s2 = heap_cbv(7u, 568u);
+                        s3 = heap_cbv(7u, 572u);
                         if (exec) {
                             v15 = asuint(lmul(asfloat(s8), asfloat(v45)));   // 09a90
                             v41 = asuint(lmul(asfloat(s12), asfloat(v45)));   // 09a94
@@ -12317,9 +12613,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v43 = asuint(((float)(s8 & 0xffu)));   // 09bdc
                     }
                     // 09be0 s_buffer_load_dwordx2 s[70:71], s[0:3], 0x000088
-                    heap_pair(view7, 136u, s70, s71);
+                    s70 = heap_cbv(7u, 136u);
+                    s71 = heap_cbv(7u, 140u);
                     // 09be8 s_buffer_load_dword s0, s[0:3], 0x0001c4
-                    s0 = heap_cbv(view7, 452u);
+                    s0 = heap_cbv(7u, 452u);
                     if (exec) {
                         v67 = asuint(lmul(asfloat(0x3f1e377au), asfloat(v43)));   // 09bf0
                     }
@@ -12379,7 +12676,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v36 = v38;   // 09cb0
                     }
                     // 09cb8 s_buffer_load_dword s8, s[8:11], 0x00003c
-                    s8 = heap_cbv(view7, 60u);
+                    s8 = heap_cbv(7u, 60u);
                     scc = s8 != 0u;   // 09cc4
                     q333 = scc;   // 09cc8
                     if (q333) {
@@ -12401,20 +12698,53 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v12 = asuint(lmul(asfloat(v12), asfloat(v40)));   // 09d0c
                         }
                         // 09d14 s_buffer_load_dwordx8 s[28:35], s[52:55], 0x000050
-                        heap_row(view7, 80u, s28, s29, s30, s31);
-                        heap_row(view7, 96u, s32, s33, s34, s35);
+                        s28 = heap_cbv(7u, 80u);
+                        s29 = heap_cbv(7u, 84u);
+                        s30 = heap_cbv(7u, 88u);
+                        s31 = heap_cbv(7u, 92u);
+                        s32 = heap_cbv(7u, 96u);
+                        s33 = heap_cbv(7u, 100u);
+                        s34 = heap_cbv(7u, 104u);
+                        s35 = heap_cbv(7u, 108u);
                         // 09d1c s_buffer_load_dwordx4 s[48:51], s[52:55], 0x000150
-                        heap_row(view7, 336u, s48, s49, s50, s51);
+                        s48 = heap_cbv(7u, 336u);
+                        s49 = heap_cbv(7u, 340u);
+                        s50 = heap_cbv(7u, 344u);
+                        s51 = heap_cbv(7u, 348u);
                         // 09d24 s_buffer_load_dwordx16 s[8:23], s[52:55], 0x000090
-                        heap_row(view7, 144u, s8, s9, s10, s11);
-                        heap_row(view7, 160u, s12, s13, s14, s15);
-                        heap_row(view7, 176u, s16, s17, s18, s19);
-                        heap_row(view7, 192u, s20, s21, s22, s23);
+                        s8 = heap_cbv(7u, 144u);
+                        s9 = heap_cbv(7u, 148u);
+                        s10 = heap_cbv(7u, 152u);
+                        s11 = heap_cbv(7u, 156u);
+                        s12 = heap_cbv(7u, 160u);
+                        s13 = heap_cbv(7u, 164u);
+                        s14 = heap_cbv(7u, 168u);
+                        s15 = heap_cbv(7u, 172u);
+                        s16 = heap_cbv(7u, 176u);
+                        s17 = heap_cbv(7u, 180u);
+                        s18 = heap_cbv(7u, 184u);
+                        s19 = heap_cbv(7u, 188u);
+                        s20 = heap_cbv(7u, 192u);
+                        s21 = heap_cbv(7u, 196u);
+                        s22 = heap_cbv(7u, 200u);
+                        s23 = heap_cbv(7u, 204u);
                         // 09d30 s_buffer_load_dwordx16 s[16:31], s[52:55], 0x0000d0
-                        heap_row(view7, 208u, s16, s17, s18, s19);
-                        heap_row(view7, 224u, s20, s21, s22, s23);
-                        heap_row(view7, 240u, s24, s25, s26, s27);
-                        heap_row(view7, 256u, s28, s29, s30, s31);
+                        s16 = heap_cbv(7u, 208u);
+                        s17 = heap_cbv(7u, 212u);
+                        s18 = heap_cbv(7u, 216u);
+                        s19 = heap_cbv(7u, 220u);
+                        s20 = heap_cbv(7u, 224u);
+                        s21 = heap_cbv(7u, 228u);
+                        s22 = heap_cbv(7u, 232u);
+                        s23 = heap_cbv(7u, 236u);
+                        s24 = heap_cbv(7u, 240u);
+                        s25 = heap_cbv(7u, 244u);
+                        s26 = heap_cbv(7u, 248u);
+                        s27 = heap_cbv(7u, 252u);
+                        s28 = heap_cbv(7u, 256u);
+                        s29 = heap_cbv(7u, 260u);
+                        s30 = heap_cbv(7u, 264u);
+                        s31 = heap_cbv(7u, 268u);
                         if (exec) {
                             v14 = asuint(fmed3(asfloat(v12), asfloat(v13), asfloat(s90)));   // 09d38
                         }
@@ -12486,15 +12816,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 09e48 s_mov_b64 exec, s[12:13]
                         exec = k12;
                         // 09e4c s_buffer_load_dwordx16 s[16:31], s[52:55], 0x000090
-                        heap_row(view7, 144u, s16, s17, s18, s19);
-                        heap_row(view7, 160u, s20, s21, s22, s23);
-                        heap_row(view7, 176u, s24, s25, s26, s27);
-                        heap_row(view7, 192u, s28, s29, s30, s31);
+                        s16 = heap_cbv(7u, 144u);
+                        s17 = heap_cbv(7u, 148u);
+                        s18 = heap_cbv(7u, 152u);
+                        s19 = heap_cbv(7u, 156u);
+                        s20 = heap_cbv(7u, 160u);
+                        s21 = heap_cbv(7u, 164u);
+                        s22 = heap_cbv(7u, 168u);
+                        s23 = heap_cbv(7u, 172u);
+                        s24 = heap_cbv(7u, 176u);
+                        s25 = heap_cbv(7u, 180u);
+                        s26 = heap_cbv(7u, 184u);
+                        s27 = heap_cbv(7u, 188u);
+                        s28 = heap_cbv(7u, 192u);
+                        s29 = heap_cbv(7u, 196u);
+                        s30 = heap_cbv(7u, 200u);
+                        s31 = heap_cbv(7u, 204u);
                         // 09e58 s_buffer_load_dwordx16 s[24:39], s[52:55], 0x0000d0
-                        heap_row(view7, 208u, s24, s25, s26, s27);
-                        heap_row(view7, 224u, s28, s29, s30, s31);
-                        heap_row(view7, 240u, s32, s33, s34, s35);
-                        heap_row(view7, 256u, s36, s37, s38, s39);
+                        s24 = heap_cbv(7u, 208u);
+                        s25 = heap_cbv(7u, 212u);
+                        s26 = heap_cbv(7u, 216u);
+                        s27 = heap_cbv(7u, 220u);
+                        s28 = heap_cbv(7u, 224u);
+                        s29 = heap_cbv(7u, 228u);
+                        s30 = heap_cbv(7u, 232u);
+                        s31 = heap_cbv(7u, 236u);
+                        s32 = heap_cbv(7u, 240u);
+                        s33 = heap_cbv(7u, 244u);
+                        s34 = heap_cbv(7u, 248u);
+                        s35 = heap_cbv(7u, 252u);
+                        s36 = heap_cbv(7u, 256u);
+                        s37 = heap_cbv(7u, 260u);
+                        s38 = heap_cbv(7u, 264u);
+                        s39 = heap_cbv(7u, 268u);
                         // 09e60 s_and_b64 vcc, exec, s[78:79]
                         vcc = (exec && k78);
                         if (exec) {
@@ -12516,15 +12870,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             }
                         }
                         // 09eac s_buffer_load_dwordx16 s[16:31], s[52:55], 0x000090
-                        heap_row(view7, 144u, s16, s17, s18, s19);
-                        heap_row(view7, 160u, s20, s21, s22, s23);
-                        heap_row(view7, 176u, s24, s25, s26, s27);
-                        heap_row(view7, 192u, s28, s29, s30, s31);
+                        s16 = heap_cbv(7u, 144u);
+                        s17 = heap_cbv(7u, 148u);
+                        s18 = heap_cbv(7u, 152u);
+                        s19 = heap_cbv(7u, 156u);
+                        s20 = heap_cbv(7u, 160u);
+                        s21 = heap_cbv(7u, 164u);
+                        s22 = heap_cbv(7u, 168u);
+                        s23 = heap_cbv(7u, 172u);
+                        s24 = heap_cbv(7u, 176u);
+                        s25 = heap_cbv(7u, 180u);
+                        s26 = heap_cbv(7u, 184u);
+                        s27 = heap_cbv(7u, 188u);
+                        s28 = heap_cbv(7u, 192u);
+                        s29 = heap_cbv(7u, 196u);
+                        s30 = heap_cbv(7u, 200u);
+                        s31 = heap_cbv(7u, 204u);
                         // 09eb8 s_buffer_load_dwordx16 s[28:43], s[52:55], 0x0000d0
-                        heap_row(view7, 208u, s28, s29, s30, s31);
-                        heap_row(view7, 224u, s32, s33, s34, s35);
-                        heap_row(view7, 240u, s36, s37, s38, s39);
-                        heap_row(view7, 256u, s40, s41, s42, s43);
+                        s28 = heap_cbv(7u, 208u);
+                        s29 = heap_cbv(7u, 212u);
+                        s30 = heap_cbv(7u, 216u);
+                        s31 = heap_cbv(7u, 220u);
+                        s32 = heap_cbv(7u, 224u);
+                        s33 = heap_cbv(7u, 228u);
+                        s34 = heap_cbv(7u, 232u);
+                        s35 = heap_cbv(7u, 236u);
+                        s36 = heap_cbv(7u, 240u);
+                        s37 = heap_cbv(7u, 244u);
+                        s38 = heap_cbv(7u, 248u);
+                        s39 = heap_cbv(7u, 252u);
+                        s40 = heap_cbv(7u, 256u);
+                        s41 = heap_cbv(7u, 260u);
+                        s42 = heap_cbv(7u, 264u);
+                        s43 = heap_cbv(7u, 268u);
                         if (exec) {
                             v58 = (2u | v40);   // 09ec0
                         }
@@ -12553,15 +12931,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             }
                         }
                         // 09f18 s_buffer_load_dwordx16 s[16:31], s[52:55], 0x000090
-                        heap_row(view7, 144u, s16, s17, s18, s19);
-                        heap_row(view7, 160u, s20, s21, s22, s23);
-                        heap_row(view7, 176u, s24, s25, s26, s27);
-                        heap_row(view7, 192u, s28, s29, s30, s31);
+                        s16 = heap_cbv(7u, 144u);
+                        s17 = heap_cbv(7u, 148u);
+                        s18 = heap_cbv(7u, 152u);
+                        s19 = heap_cbv(7u, 156u);
+                        s20 = heap_cbv(7u, 160u);
+                        s21 = heap_cbv(7u, 164u);
+                        s22 = heap_cbv(7u, 168u);
+                        s23 = heap_cbv(7u, 172u);
+                        s24 = heap_cbv(7u, 176u);
+                        s25 = heap_cbv(7u, 180u);
+                        s26 = heap_cbv(7u, 184u);
+                        s27 = heap_cbv(7u, 188u);
+                        s28 = heap_cbv(7u, 192u);
+                        s29 = heap_cbv(7u, 196u);
+                        s30 = heap_cbv(7u, 200u);
+                        s31 = heap_cbv(7u, 204u);
                         // 09f20 s_buffer_load_dwordx16 s[32:47], s[52:55], 0x0000d0
-                        heap_row(view7, 208u, s32, s33, s34, s35);
-                        heap_row(view7, 224u, s36, s37, s38, s39);
-                        heap_row(view7, 240u, s40, s41, s42, s43);
-                        heap_row(view7, 256u, s44, s45, s46, s47);
+                        s32 = heap_cbv(7u, 208u);
+                        s33 = heap_cbv(7u, 212u);
+                        s34 = heap_cbv(7u, 216u);
+                        s35 = heap_cbv(7u, 220u);
+                        s36 = heap_cbv(7u, 224u);
+                        s37 = heap_cbv(7u, 228u);
+                        s38 = heap_cbv(7u, 232u);
+                        s39 = heap_cbv(7u, 236u);
+                        s40 = heap_cbv(7u, 240u);
+                        s41 = heap_cbv(7u, 244u);
+                        s42 = heap_cbv(7u, 248u);
+                        s43 = heap_cbv(7u, 252u);
+                        s44 = heap_cbv(7u, 256u);
+                        s45 = heap_cbv(7u, 260u);
+                        s46 = heap_cbv(7u, 264u);
+                        s47 = heap_cbv(7u, 268u);
                         if (exec) {
                             v60 = (4u | v40);   // 09f28
                         }
@@ -12619,18 +13021,29 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                         // 09ffc s_buffer_load_dwordx4 s[32:35], s[20:23], 0x000110
                         q341 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        rootWords = rs128.Load4(q341);
-                        s32 = rootWords.x; s33 = rootWords.y; s34 = rootWords.z; s35 = rootWords.w;
+                        s32 = rs128.Load(q341 + 0u);
+                        s33 = rs128.Load(q341 + 4u);
+                        s34 = rs128.Load(q341 + 8u);
+                        s35 = rs128.Load(q341 + 12u);
                         if (exec) {
                             // 0a004 buffer_load_dword v40, v60, s[28:31], 0 idxen offset:8
                             q342 = (v60 << 4u) + 8u;
-                            v40 = heap_cbv(view7, q342 + 0u);
+                            v40 = heap_cbv(7u, q342 + 0u);
                         }
                         // 0a00c s_buffer_load_dwordx8 s[20:27], s[28:31], 0x000110
-                        heap_row(view7, 272u, s20, s21, s22, s23);
-                        heap_row(view7, 288u, s24, s25, s26, s27);
+                        s20 = heap_cbv(7u, 272u);
+                        s21 = heap_cbv(7u, 276u);
+                        s22 = heap_cbv(7u, 280u);
+                        s23 = heap_cbv(7u, 284u);
+                        s24 = heap_cbv(7u, 288u);
+                        s25 = heap_cbv(7u, 292u);
+                        s26 = heap_cbv(7u, 296u);
+                        s27 = heap_cbv(7u, 300u);
                         // 0a018 s_buffer_load_dwordx4 s[28:31], s[28:31], 0x000130
-                        heap_row(view7, 304u, s28, s29, s30, s31);
+                        s28 = heap_cbv(7u, 304u);
+                        s29 = heap_cbv(7u, 308u);
+                        s30 = heap_cbv(7u, 312u);
+                        s31 = heap_cbv(7u, 316u);
                         // 0a020 s_buffer_load_dword s8, s[16:19], 0x000124
                         s8 = cb128[18].y;
                         // 0a02c v_cmp_eq_u32 s[16:17], 0, v37
@@ -12725,7 +13138,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s30 = cb131[116].z;
                         s31 = cb131[116].w;
                         // 0a17c s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                        heap_row(table1_word(8u), 192u, s16, s17, s18, s19);
+                        s16 = heap_cbv(8u, 192u);
+                        s17 = heap_cbv(8u, 196u);
+                        s18 = heap_cbv(8u, 200u);
+                        s19 = heap_cbv(8u, 204u);
                         s14 = (s42 & 3u);   // 0a188
                         scc = s14 != 0u;
                         if (exec) {
@@ -12919,7 +13335,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v48 = asuint(lmul(asfloat(0xbfb8aa3bu), asfloat(v48)));   // 0a458
                             }
                             // 0a464 s_buffer_load_dword s16, s[16:19], 0x00004c
-                            s16 = heap_cbv(view7, 76u);
+                            s16 = heap_cbv(7u, 76u);
                             if (exec) {
                                 v45 = asuint(fmax_(asfloat(0u), asfloat(v45)));   // 0a46c
                                 v45 = asuint(lmul(asfloat(v48), asfloat(v45)));   // 0a470
@@ -12932,14 +13348,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 0a488 s_mov_b64 exec, s[14:15]
                         exec = k14;
                         // 0a494 s_buffer_load_dwordx8 s[16:23], s[52:55], 0x000050
-                        heap_row(view7, 80u, s16, s17, s18, s19);
-                        heap_row(view7, 96u, s20, s21, s22, s23);
+                        s16 = heap_cbv(7u, 80u);
+                        s17 = heap_cbv(7u, 84u);
+                        s18 = heap_cbv(7u, 88u);
+                        s19 = heap_cbv(7u, 92u);
+                        s20 = heap_cbv(7u, 96u);
+                        s21 = heap_cbv(7u, 100u);
+                        s22 = heap_cbv(7u, 104u);
+                        s23 = heap_cbv(7u, 108u);
                         if (exec) {
                             v45 = asuint(saturate(asfloat(v50)));   // 0a49c
                             v49 = (8u & v27);   // 0a4a4
                         }
                         // 0a4ac s_buffer_load_dwordx4 s[24:27], s[24:27], 0x000070
-                        heap_row(view7, 112u, s24, s25, s26, s27);
+                        s24 = heap_cbv(7u, 112u);
+                        s25 = heap_cbv(7u, 116u);
+                        s26 = heap_cbv(7u, 120u);
+                        s27 = heap_cbv(7u, 124u);
                         if (exec) {
                             v48 = asuint(mad(asfloat(s17), asfloat(v45), asfloat(s16)));   // 0a4b4
                             // 0a4bc v_cndmask_b32 v45, v46, s21, s[10:11]
@@ -12982,8 +13407,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         q350 = exec;
                         if (q350) {
                             // 0a53c s_buffer_load_dwordx8 s[12:19], s[52:55], 0x000050
-                            heap_row(view7, 80u, s12, s13, s14, s15);
-                            heap_row(view7, 96u, s16, s17, s18, s19);
+                            s12 = heap_cbv(7u, 80u);
+                            s13 = heap_cbv(7u, 84u);
+                            s14 = heap_cbv(7u, 88u);
+                            s15 = heap_cbv(7u, 92u);
+                            s16 = heap_cbv(7u, 96u);
+                            s17 = heap_cbv(7u, 100u);
+                            s18 = heap_cbv(7u, 104u);
+                            s19 = heap_cbv(7u, 108u);
                             if (exec) {
                                 v42 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 0a548
                                 v42 = asuint(mad(asfloat(v42), asfloat(v48), asfloat(0x3f800000u)));   // 0a550
@@ -13834,8 +14265,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     if (q366) {
                         // 0b410 s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                         q367 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        rootWords = rs128.Load4(q367);
-                        s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
+                        s8 = rs128.Load(q367 + 0u);
+                        s9 = rs128.Load(q367 + 4u);
+                        s10 = rs128.Load(q367 + 8u);
+                        s11 = rs128.Load(q367 + 12u);
                         if (exec) {
                             v13 = asuint(lmul(asfloat(s9), asfloat(v25)));   // 0b41c
                             v13 = asuint(mad(asfloat(s8), asfloat(v24), asfloat(v13)));   // 0b420
@@ -13892,8 +14325,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             if (q371) {
                                 // 0b4c4 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                                 q372 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                                rootWords.xy = rs130.Load2(q372);
-                                s2 = rootWords.x; s3 = rootWords.y;
+                                s2 = rs130.Load(q372 + 0u);
+                                s3 = rs130.Load(q372 + 4u);
                                 if (exec) {
                                     v34 = (s2 + v30);   // 0b4d0
                                     v35 = (s3 + v5);   // 0b4d4
@@ -14135,8 +14568,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             s20 = cb128[18].z;
                             // 0b8dc s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                             q375 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                            rootWords = rs128.Load4(q375);
-                            s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
+                            s12 = rs128.Load(q375 + 0u);
+                            s13 = rs128.Load(q375 + 4u);
+                            s14 = rs128.Load(q375 + 8u);
+                            s15 = rs128.Load(q375 + 12u);
                             // 0b8e8 v_cmp_eq_u32 s[8:9], 1, v14
                             k8 = exec && (1u == v14);
                             if (exec) {
@@ -14520,18 +14955,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             s22 = cb128[34].z;
                             s23 = cb128[34].w;
                             // 0bd2c s_buffer_load_dwordx2 s[36:37], s[24:27], 0x000168
-                            heap_pair(table1_word(8u), 360u, s36, s37);
+                            s36 = heap_cbv(8u, 360u);
+                            s37 = heap_cbv(8u, 364u);
                             // 0bd34 s_buffer_load_dwordx2 s[32:33], s[24:27], 0x000178
-                            heap_pair(table1_word(8u), 376u, s32, s33);
+                            s32 = heap_cbv(8u, 376u);
+                            s33 = heap_cbv(8u, 380u);
                             // 0bd3c s_buffer_load_dwordx2 s[34:35], s[24:27], 0x000188
-                            heap_pair(table1_word(8u), 392u, s34, s35);
+                            s34 = heap_cbv(8u, 392u);
+                            s35 = heap_cbv(8u, 396u);
                             if (exec) {
                                 v31 = asuint(lmul(asfloat(s11), asfloat(v22)));   // 0bd48
                                 v34 = asuint(lmul(asfloat(s9), asfloat(v22)));   // 0bd4c
                                 v38 = asuint(lmul(asfloat(s8), asfloat(v22)));   // 0bd50
                             }
                             // 0bd54 s_buffer_load_dwordx2 s[8:9], s[24:27], 0x000198
-                            heap_pair(table1_word(8u), 408u, s8, s9);
+                            s8 = heap_cbv(8u, 408u);
+                            s9 = heap_cbv(8u, 412u);
                             if (exec) {
                                 v40 = asuint(lmul(asfloat(s37), asfloat(v21)));   // 0bd5c
                                 v31 = asuint(mad(asfloat(s15), asfloat(v24), asfloat(v31)));   // 0bd60
@@ -14540,8 +14979,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             }
                             // 0bd6c s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000044
                             q401 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                            rootWords.xy = rs129.Load2(q401);
-                            s0 = rootWords.x; s1 = rootWords.y;
+                            s0 = rs129.Load(q401 + 0u);
+                            s1 = rs129.Load(q401 + 4u);
                             if (exec) {
                                 v22 = asuint(lmul(asfloat(s10), asfloat(v22)));   // 0bd74
                                 v31 = asuint(mad(asfloat(s19), asfloat(v25), asfloat(v31)));   // 0bd78
@@ -17108,13 +17547,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 0d8d4 s_buffer_load_dwordx2 s[16:17], s[16:19], 0x000244
                     q432 = 580u + (((ud[2].x >> 6u) & 3u) << 2u);
-                    rootWords.xy = rs131.Load2(q432);
-                    s16 = rootWords.x; s17 = rootWords.y;
+                    s16 = rs131.Load(q432 + 0u);
+                    s17 = rs131.Load(q432 + 4u);
                     // 0d8dc s_buffer_load_dwordx8 s[8:15], s[0:3], 0x000210
-                    heap_row(view7, 528u, s8, s9, s10, s11);
-                    heap_row(view7, 544u, s12, s13, s14, s15);
+                    s8 = heap_cbv(7u, 528u);
+                    s9 = heap_cbv(7u, 532u);
+                    s10 = heap_cbv(7u, 536u);
+                    s11 = heap_cbv(7u, 540u);
+                    s12 = heap_cbv(7u, 544u);
+                    s13 = heap_cbv(7u, 548u);
+                    s14 = heap_cbv(7u, 552u);
+                    s15 = heap_cbv(7u, 556u);
                     // 0d8e4 s_buffer_load_dwordx4 s[0:3], s[0:3], 0x000230
-                    heap_row(view7, 560u, s0, s1, s2, s3);
+                    s0 = heap_cbv(7u, 560u);
+                    s1 = heap_cbv(7u, 564u);
+                    s2 = heap_cbv(7u, 568u);
+                    s3 = heap_cbv(7u, 572u);
                     if (exec) {
                         v15 = asuint(lmul(asfloat(s8), asfloat(v47)));   // 0d8f0
                         v41 = asuint(lmul(asfloat(s12), asfloat(v47)));   // 0d8f4
@@ -17210,9 +17658,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v53 = asuint(((float)(s8 & 0xffu)));   // 0da3c
                 }
                 // 0da40 s_buffer_load_dwordx2 s[58:59], s[0:3], 0x000088
-                heap_pair(view7, 136u, s58, s59);
+                s58 = heap_cbv(7u, 136u);
+                s59 = heap_cbv(7u, 140u);
                 // 0da48 s_buffer_load_dword s2, s[0:3], 0x0001c4
-                s2 = heap_cbv(view7, 452u);
+                s2 = heap_cbv(7u, 452u);
                 // 0da54 v_cmp_lt_f32 s[0:1], 0, v46
                 k0 = exec && (asfloat(0u) < asfloat(v46));
                 if (exec) {
@@ -17270,7 +17719,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     v37 = v38;   // 0db14
                 }
                 // 0db1c s_buffer_load_dword s8, s[8:11], 0x00003c
-                s8 = heap_cbv(view7, 60u);
+                s8 = heap_cbv(7u, 60u);
                 scc = s8 != 0u;   // 0db28
                 q437 = scc;   // 0db2c
                 if (q437) {
@@ -17285,10 +17734,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v12 = asuint(lmul(asfloat(v12), asfloat(v40)));   // 0db58
                     }
                     // 0db60 s_buffer_load_dwordx8 s[12:19], s[52:55], 0x000050
-                    heap_row(view7, 80u, s12, s13, s14, s15);
-                    heap_row(view7, 96u, s16, s17, s18, s19);
+                    s12 = heap_cbv(7u, 80u);
+                    s13 = heap_cbv(7u, 84u);
+                    s14 = heap_cbv(7u, 88u);
+                    s15 = heap_cbv(7u, 92u);
+                    s16 = heap_cbv(7u, 96u);
+                    s17 = heap_cbv(7u, 100u);
+                    s18 = heap_cbv(7u, 104u);
+                    s19 = heap_cbv(7u, 108u);
                     // 0db68 s_buffer_load_dwordx4 s[48:51], s[52:55], 0x000150
-                    heap_row(view7, 336u, s48, s49, s50, s51);
+                    s48 = heap_cbv(7u, 336u);
+                    s49 = heap_cbv(7u, 340u);
+                    s50 = heap_cbv(7u, 344u);
+                    s51 = heap_cbv(7u, 348u);
                     if (exec) {
                         v12 = asuint(fmed3(asfloat(v12), asfloat(v13), asfloat(s90)));   // 0db70
                         v13 = asuint((fmin_(abs(asfloat(v40)), asfloat(s90)) * 0.5f));   // 0db78
@@ -17310,15 +17768,39 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         v52 = asuint(mad(asfloat(s18), (-asfloat(s50)), asfloat(v12)));   // 0dbbc
                     }
                     // 0dbc4 s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    heap_row(view7, 144u, s32, s33, s34, s35);
-                    heap_row(view7, 160u, s36, s37, s38, s39);
-                    heap_row(view7, 176u, s40, s41, s42, s43);
-                    heap_row(view7, 192u, s44, s45, s46, s47);
+                    s32 = heap_cbv(7u, 144u);
+                    s33 = heap_cbv(7u, 148u);
+                    s34 = heap_cbv(7u, 152u);
+                    s35 = heap_cbv(7u, 156u);
+                    s36 = heap_cbv(7u, 160u);
+                    s37 = heap_cbv(7u, 164u);
+                    s38 = heap_cbv(7u, 168u);
+                    s39 = heap_cbv(7u, 172u);
+                    s40 = heap_cbv(7u, 176u);
+                    s41 = heap_cbv(7u, 180u);
+                    s42 = heap_cbv(7u, 184u);
+                    s43 = heap_cbv(7u, 188u);
+                    s44 = heap_cbv(7u, 192u);
+                    s45 = heap_cbv(7u, 196u);
+                    s46 = heap_cbv(7u, 200u);
+                    s47 = heap_cbv(7u, 204u);
                     // 0dbcc s_buffer_load_dwordx16 s[16:31], s[52:55], 0x0000d0
-                    heap_row(view7, 208u, s16, s17, s18, s19);
-                    heap_row(view7, 224u, s20, s21, s22, s23);
-                    heap_row(view7, 240u, s24, s25, s26, s27);
-                    heap_row(view7, 256u, s28, s29, s30, s31);
+                    s16 = heap_cbv(7u, 208u);
+                    s17 = heap_cbv(7u, 212u);
+                    s18 = heap_cbv(7u, 216u);
+                    s19 = heap_cbv(7u, 220u);
+                    s20 = heap_cbv(7u, 224u);
+                    s21 = heap_cbv(7u, 228u);
+                    s22 = heap_cbv(7u, 232u);
+                    s23 = heap_cbv(7u, 236u);
+                    s24 = heap_cbv(7u, 240u);
+                    s25 = heap_cbv(7u, 244u);
+                    s26 = heap_cbv(7u, 248u);
+                    s27 = heap_cbv(7u, 252u);
+                    s28 = heap_cbv(7u, 256u);
+                    s29 = heap_cbv(7u, 260u);
+                    s30 = heap_cbv(7u, 264u);
+                    s31 = heap_cbv(7u, 268u);
                     if (exec) {
                         v34 = asuint(lmul(asfloat(0x3e800000u), asfloat(s51)));   // 0dbd4
                         v51 = asuint(mad(asfloat(s32), asfloat(v39), asfloat(s16)));   // 0dbe4
@@ -17379,10 +17861,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 0dcac s_mov_b64 exec, s[12:13]
                     exec = k12;
                     // 0dcb0 s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    heap_row(view7, 144u, s32, s33, s34, s35);
-                    heap_row(view7, 160u, s36, s37, s38, s39);
-                    heap_row(view7, 176u, s40, s41, s42, s43);
-                    heap_row(view7, 192u, s44, s45, s46, s47);
+                    s32 = heap_cbv(7u, 144u);
+                    s33 = heap_cbv(7u, 148u);
+                    s34 = heap_cbv(7u, 152u);
+                    s35 = heap_cbv(7u, 156u);
+                    s36 = heap_cbv(7u, 160u);
+                    s37 = heap_cbv(7u, 164u);
+                    s38 = heap_cbv(7u, 168u);
+                    s39 = heap_cbv(7u, 172u);
+                    s40 = heap_cbv(7u, 176u);
+                    s41 = heap_cbv(7u, 180u);
+                    s42 = heap_cbv(7u, 184u);
+                    s43 = heap_cbv(7u, 188u);
+                    s44 = heap_cbv(7u, 192u);
+                    s45 = heap_cbv(7u, 196u);
+                    s46 = heap_cbv(7u, 200u);
+                    s47 = heap_cbv(7u, 204u);
                     // 0dcb8 s_and_b64 vcc, exec, s[70:71]
                     vcc = (exec && k70);
                     if (exec) {
@@ -17404,10 +17898,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 0dd04 s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    heap_row(view7, 144u, s32, s33, s34, s35);
-                    heap_row(view7, 160u, s36, s37, s38, s39);
-                    heap_row(view7, 176u, s40, s41, s42, s43);
-                    heap_row(view7, 192u, s44, s45, s46, s47);
+                    s32 = heap_cbv(7u, 144u);
+                    s33 = heap_cbv(7u, 148u);
+                    s34 = heap_cbv(7u, 152u);
+                    s35 = heap_cbv(7u, 156u);
+                    s36 = heap_cbv(7u, 160u);
+                    s37 = heap_cbv(7u, 164u);
+                    s38 = heap_cbv(7u, 168u);
+                    s39 = heap_cbv(7u, 172u);
+                    s40 = heap_cbv(7u, 176u);
+                    s41 = heap_cbv(7u, 180u);
+                    s42 = heap_cbv(7u, 184u);
+                    s43 = heap_cbv(7u, 188u);
+                    s44 = heap_cbv(7u, 192u);
+                    s45 = heap_cbv(7u, 196u);
+                    s46 = heap_cbv(7u, 200u);
+                    s47 = heap_cbv(7u, 204u);
                     if (exec) {
                         v57 = (2u | v56);   // 0dd0c
                     }
@@ -17436,10 +17942,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                     }
                     // 0dd6c s_buffer_load_dwordx16 s[32:47], s[52:55], 0x000090
-                    heap_row(view7, 144u, s32, s33, s34, s35);
-                    heap_row(view7, 160u, s36, s37, s38, s39);
-                    heap_row(view7, 176u, s40, s41, s42, s43);
-                    heap_row(view7, 192u, s44, s45, s46, s47);
+                    s32 = heap_cbv(7u, 144u);
+                    s33 = heap_cbv(7u, 148u);
+                    s34 = heap_cbv(7u, 152u);
+                    s35 = heap_cbv(7u, 156u);
+                    s36 = heap_cbv(7u, 160u);
+                    s37 = heap_cbv(7u, 164u);
+                    s38 = heap_cbv(7u, 168u);
+                    s39 = heap_cbv(7u, 172u);
+                    s40 = heap_cbv(7u, 176u);
+                    s41 = heap_cbv(7u, 180u);
+                    s42 = heap_cbv(7u, 184u);
+                    s43 = heap_cbv(7u, 188u);
+                    s44 = heap_cbv(7u, 192u);
+                    s45 = heap_cbv(7u, 196u);
+                    s46 = heap_cbv(7u, 200u);
+                    s47 = heap_cbv(7u, 204u);
                     if (exec) {
                         v59 = s30;   // 0dd74
                         v62 = (4u | v61);   // 0dd78
@@ -17497,18 +18015,29 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     }
                     // 0de48 s_buffer_load_dwordx4 s[32:35], s[20:23], 0x000110
                     q445 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    rootWords = rs128.Load4(q445);
-                    s32 = rootWords.x; s33 = rootWords.y; s34 = rootWords.z; s35 = rootWords.w;
+                    s32 = rs128.Load(q445 + 0u);
+                    s33 = rs128.Load(q445 + 4u);
+                    s34 = rs128.Load(q445 + 8u);
+                    s35 = rs128.Load(q445 + 12u);
                     if (exec) {
                         // 0de50 buffer_load_dword v42, v61, s[28:31], 0 idxen offset:8
                         q446 = (v61 << 4u) + 8u;
-                        v42 = heap_cbv(view7, q446 + 0u);
+                        v42 = heap_cbv(7u, q446 + 0u);
                     }
                     // 0de58 s_buffer_load_dwordx8 s[20:27], s[28:31], 0x000110
-                    heap_row(view7, 272u, s20, s21, s22, s23);
-                    heap_row(view7, 288u, s24, s25, s26, s27);
+                    s20 = heap_cbv(7u, 272u);
+                    s21 = heap_cbv(7u, 276u);
+                    s22 = heap_cbv(7u, 280u);
+                    s23 = heap_cbv(7u, 284u);
+                    s24 = heap_cbv(7u, 288u);
+                    s25 = heap_cbv(7u, 292u);
+                    s26 = heap_cbv(7u, 296u);
+                    s27 = heap_cbv(7u, 300u);
                     // 0de64 s_buffer_load_dwordx4 s[28:31], s[28:31], 0x000130
-                    heap_row(view7, 304u, s28, s29, s30, s31);
+                    s28 = heap_cbv(7u, 304u);
+                    s29 = heap_cbv(7u, 308u);
+                    s30 = heap_cbv(7u, 312u);
+                    s31 = heap_cbv(7u, 316u);
                     // 0de6c s_buffer_load_dword s8, s[16:19], 0x000124
                     s8 = cb128[18].y;
                     // 0de78 v_cmp_eq_u32 s[16:17], 0, v52
@@ -17601,7 +18130,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     s30 = cb131[116].z;
                     s31 = cb131[116].w;
                     // 0dfc8 s_buffer_load_dwordx4 s[16:19], s[16:19], 0x0000c0
-                    heap_row(table1_word(8u), 192u, s16, s17, s18, s19);
+                    s16 = heap_cbv(8u, 192u);
+                    s17 = heap_cbv(8u, 196u);
+                    s18 = heap_cbv(8u, 200u);
+                    s19 = heap_cbv(8u, 204u);
                     s14 = (s42 & 3u);   // 0dfd4
                     scc = s14 != 0u;
                     if (exec) {
@@ -17795,7 +18327,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v49 = asuint(lmul(asfloat(0xbfb8aa3bu), asfloat(v49)));   // 0e2a4
                         }
                         // 0e2b0 s_buffer_load_dword s16, s[16:19], 0x00004c
-                        s16 = heap_cbv(view7, 76u);
+                        s16 = heap_cbv(7u, 76u);
                         if (exec) {
                             v47 = asuint(fmax_(asfloat(0u), asfloat(v47)));   // 0e2b8
                             v47 = asuint(lmul(asfloat(v49), asfloat(v47)));   // 0e2bc
@@ -17808,14 +18340,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 0e2d4 s_mov_b64 exec, s[14:15]
                     exec = k14;
                     // 0e2e0 s_buffer_load_dwordx8 s[16:23], s[52:55], 0x000050
-                    heap_row(view7, 80u, s16, s17, s18, s19);
-                    heap_row(view7, 96u, s20, s21, s22, s23);
+                    s16 = heap_cbv(7u, 80u);
+                    s17 = heap_cbv(7u, 84u);
+                    s18 = heap_cbv(7u, 88u);
+                    s19 = heap_cbv(7u, 92u);
+                    s20 = heap_cbv(7u, 96u);
+                    s21 = heap_cbv(7u, 100u);
+                    s22 = heap_cbv(7u, 104u);
+                    s23 = heap_cbv(7u, 108u);
                     if (exec) {
                         v47 = asuint(saturate(asfloat(v51)));   // 0e2e8
                         v50 = (8u & v27);   // 0e2f0
                     }
                     // 0e2f8 s_buffer_load_dwordx4 s[24:27], s[24:27], 0x000070
-                    heap_row(view7, 112u, s24, s25, s26, s27);
+                    s24 = heap_cbv(7u, 112u);
+                    s25 = heap_cbv(7u, 116u);
+                    s26 = heap_cbv(7u, 120u);
+                    s27 = heap_cbv(7u, 124u);
                     if (exec) {
                         // 0e300 v_cndmask_b32 v46, v46, s21, s[10:11]
                         v46 = k10 ? s21 : v46;
@@ -17858,8 +18399,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     q454 = exec;
                     if (q454) {
                         // 0e388 s_buffer_load_dwordx8 s[12:19], s[52:55], 0x000050
-                        heap_row(view7, 80u, s12, s13, s14, s15);
-                        heap_row(view7, 96u, s16, s17, s18, s19);
+                        s12 = heap_cbv(7u, 80u);
+                        s13 = heap_cbv(7u, 84u);
+                        s14 = heap_cbv(7u, 88u);
+                        s15 = heap_cbv(7u, 92u);
+                        s16 = heap_cbv(7u, 96u);
+                        s17 = heap_cbv(7u, 100u);
+                        s18 = heap_cbv(7u, 104u);
+                        s19 = heap_cbv(7u, 108u);
                         if (exec) {
                             v43 = asuint((asfloat(s14) + asfloat(0xbf800000u)));   // 0e394
                             v43 = asuint(mad(asfloat(v43), asfloat(v49), asfloat(0x3f800000u)));   // 0e39c
@@ -18694,8 +19241,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 if (q470) {
                     // 0f25c s_buffer_load_dwordx4 s[8:11], s[8:11], 0x000110
                     q471 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                    rootWords = rs128.Load4(q471);
-                    s8 = rootWords.x; s9 = rootWords.y; s10 = rootWords.z; s11 = rootWords.w;
+                    s8 = rs128.Load(q471 + 0u);
+                    s9 = rs128.Load(q471 + 4u);
+                    s10 = rs128.Load(q471 + 8u);
+                    s11 = rs128.Load(q471 + 12u);
                     if (exec) {
                         v13 = asuint(lmul(asfloat(s9), asfloat(v25)));   // 0f268
                         v13 = asuint(mad(asfloat(s8), asfloat(v24), asfloat(v13)));   // 0f26c
@@ -18752,8 +19301,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         if (q475) {
                             // 0f310 s_buffer_load_dwordx2 s[2:3], s[8:11], 0x0005fc
                             q476 = 1532u + (((ud[2].x >> 4u) & 3u) << 2u);
-                            rootWords.xy = rs130.Load2(q476);
-                            s2 = rootWords.x; s3 = rootWords.y;
+                            s2 = rs130.Load(q476 + 0u);
+                            s3 = rs130.Load(q476 + 4u);
                             if (exec) {
                                 v33 = (s2 + v30);   // 0f31c
                                 v34 = (s3 + v5);   // 0f320
@@ -18995,8 +19544,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s20 = cb128[18].z;
                         // 0f724 s_buffer_load_dwordx4 s[12:15], s[8:11], 0x000110
                         q479 = 272u + (((ud[2].x >> 0u) & 3u) << 2u);
-                        rootWords = rs128.Load4(q479);
-                        s12 = rootWords.x; s13 = rootWords.y; s14 = rootWords.z; s15 = rootWords.w;
+                        s12 = rs128.Load(q479 + 0u);
+                        s13 = rs128.Load(q479 + 4u);
+                        s14 = rs128.Load(q479 + 8u);
+                        s15 = rs128.Load(q479 + 12u);
                         // 0f730 v_cmp_eq_u32 s[8:9], 1, v5
                         k8 = exec && (1u == v5);
                         if (exec) {
@@ -19380,18 +19931,22 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         s22 = cb128[34].z;
                         s23 = cb128[34].w;
                         // 0fb74 s_buffer_load_dwordx2 s[36:37], s[24:27], 0x000168
-                        heap_pair(table1_word(8u), 360u, s36, s37);
+                        s36 = heap_cbv(8u, 360u);
+                        s37 = heap_cbv(8u, 364u);
                         // 0fb7c s_buffer_load_dwordx2 s[28:29], s[24:27], 0x000178
-                        heap_pair(table1_word(8u), 376u, s28, s29);
+                        s28 = heap_cbv(8u, 376u);
+                        s29 = heap_cbv(8u, 380u);
                         // 0fb84 s_buffer_load_dwordx2 s[30:31], s[24:27], 0x000188
-                        heap_pair(table1_word(8u), 392u, s30, s31);
+                        s30 = heap_cbv(8u, 392u);
+                        s31 = heap_cbv(8u, 396u);
                         if (exec) {
                             v25 = asuint(lmul(asfloat(s11), asfloat(v28)));   // 0fb90
                             v29 = asuint(lmul(asfloat(s9), asfloat(v28)));   // 0fb94
                             v33 = asuint(lmul(asfloat(s8), asfloat(v28)));   // 0fb98
                         }
                         // 0fb9c s_buffer_load_dwordx2 s[8:9], s[24:27], 0x000198
-                        heap_pair(table1_word(8u), 408u, s8, s9);
+                        s8 = heap_cbv(8u, 408u);
+                        s9 = heap_cbv(8u, 412u);
                         if (exec) {
                             v37 = asuint(lmul(asfloat(s37), asfloat(v21)));   // 0fba4
                             v25 = asuint(mad(asfloat(s15), asfloat(v22), asfloat(v25)));   // 0fba8
@@ -19400,8 +19955,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         }
                         // 0fbb4 s_buffer_load_dwordx2 s[0:1], s[0:3], 0x000044
                         q505 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-                        rootWords.xy = rs129.Load2(q505);
-                        s0 = rootWords.x; s1 = rootWords.y;
+                        s0 = rs129.Load(q505 + 0u);
+                        s1 = rs129.Load(q505 + 4u);
                         if (exec) {
                             v39 = asuint(lmul(asfloat(s10), asfloat(v28)));   // 0fbbc
                             v25 = asuint(mad(asfloat(s19), asfloat(v24), asfloat(v25)));   // 0fbc0
@@ -21856,8 +22411,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             scc = s26 != 0u;
             // 115b4 s_buffer_load_dwordx2 s[4:5], s[4:7], 0x000044
             q535 = 68u + (((ud[2].x >> 2u) & 3u) << 2u);
-            rootWords.xy = rs129.Load2(q535);
-            s4 = rootWords.x; s5 = rootWords.y;
+            s4 = rs129.Load(q535 + 0u);
+            s5 = rs129.Load(q535 + 4u);
             if (exec) {
                 v1 = ((uint)asfloat(s4));   // 115c0
                 v4 = ((uint)asfloat(s5));   // 115c4

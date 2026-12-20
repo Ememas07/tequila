@@ -64,7 +64,7 @@ float lm2(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
 float lm1(float a, float b) { return a == 0.0f ? 0.0f : a * b; }
 // lm2 with an FMad(a, b, -0) product (bitwise a * b), where DXC would otherwise move a
 // later constant factor into the product and reassociate it.
-float lm2x(float a, float b) { return select(a == 0.0f || b == 0.0f, 0.0f, mad(a, b, -0.0f)); }
+float lm2x(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : mad(a, b, -0.0f); }
 // sqrt above 1, the value itself otherwise (both computed, then selected).
 float sq1(float x) { float r = sqrt(x); return 1.0f < x ? r : x; }
 
@@ -96,9 +96,7 @@ void octa(float x, float y, float z, out float u, out float v)
     float m0 = mad(-a, s, 1.0f);
     float m1 = mad(s, -a, s);
     float m2 = 1.0f - m1;
-    // t is in [0, 1.001] including reciprocal rounding. Horner bounds
-    // give 0.38 < q < 0.65, so both a1 and a2 are strictly positive.
-    float m3 = s == 0.0f ? 0.0f : a * s;
+    float m3 = lm2(a, s);
     bool neg = 0.0f > z;
     uint w0 = asuint(neg ? m0 : m1);
     uint w1 = asuint(neg ? m2 : m3);
@@ -166,8 +164,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float wpz = lm2(depth, mad(m2.x, vx, mad(m2.y, vy, m2.z)));
 
     // This lane's octahedral direction.
-    float ox = mad(0.25f, float(tx), -0.875f);
-    float oy = mad(0.25f, float(ty), -0.875f);
+    float ox = mad(0.25f, 0.5f + float(tx), -1.0f);
+    float oy = mad(0.25f, 0.5f + float(ty), -1.0f);
     float ou = (ox + oy) * 0.5f;
     float ov = (ox - oy) * 0.5f;
     // These are exact eighths. |ou| + |ov| = max(|ox|, |oy|) <= 7/8.
@@ -197,10 +195,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float rdy = lm1(dy, rr);
     // sy and t189 are products of nonzero decoded normal components and frame factors.
     float t283 = lm1(rdx, sy);
-    // For every decoded normal, |z| > 0.002. The product in t186 (also
-    // t519 and t1134) is y*y/(1+|z|) <= 1-|z| before rounding, so the
-    // subtraction cannot round to zero. Keep the direction's zero test.
-    float t292 = lm1(rdx, t186);
+    float t292 = lm2(rdx, t186);
     float t296 = lm1(rdx, t189);
     float W = float(dims.x);
     float H = float(dims.y);
@@ -244,7 +239,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
                     float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
                     uint key = asuint(entryKey[min(idx, 134217727u)].x);
-                    uint aux = asuint(entryAux[min(idx, 134217727u)].x);
                     float hy1 = 0.5f + float((e.x >> 13) & 8191u);
                     float hx1 = 0.5f + float(e.x & 8191u);
                     float edepth = zbias + ey;
@@ -269,9 +263,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float t498 = mad(fz, ez, mad(fy, ew, t485));
                     float t502 = lm1(t491, t492);
                     float t507 = max(0.0f, t498);
-                    a395 = mad(t507, t491, a395);
-                    float w720 = t507 * t491; // finite nonnegative weights
-                    a393 = mad(float(aux), w720, a393);
                     if (((e.x >> 26) & 1u) != 0u && k == 0u)
                     {
                         float w529 = lm2(t502, t507);
@@ -294,7 +285,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float t519 = mad(t514, t505, -1.0f);
                     float t521 = mad(t511, ex, -esg);
                     float t522 = esg * t518;
-                    float t563 = lm1(dirX, t519);
+                    float t563 = lm2(t519, dirX);
                     float t566 = lm1(dirX, t518);
                     float t569 = lm1(dirX, ew);
                     float ux = mad(t505, dirZ, mad(t522, dirY, t563));
@@ -305,14 +296,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     uint ox1 = min(7u, uint(mad(ou1, 4.0f, 4.0f)));
                     uint oy1 = min(7u, uint(mad(ov1, 4.0f, 4.0f)));
                     uint2 et = uint2(((idx << 3) & 2040u) | ox1, ((idx >> 5) & 134217720u) | oy1);
+                    uint aux = asuint(entryAux[min(idx, 134217727u)].x);
+                    float3 c21 = asfloat(P[21].xyz);
                     float3 c22 = asfloat(P[22].xyz);
                     float pd = probeDist.Load(int3(et, 0)).x;
                     float3 pc = probeRgb.Load(int3(et, 0)).xyz;
                     float vY = mad(ndcY1, -2.0f, 1.0f);
                     float vX = mad(ndcX1, 2.0f, -1.0f);
+                    a395 = mad(t507, t491, a395);
                     float ewz = mad(c23.x, vX, mad(c23.y, vY, c23.z));
                     float ewy = mad(c22.x, vX, mad(c22.y, vY, c22.z));
-                    float3 c21 = asfloat(P[21].xyz);
                     float ewx = mad(c21.x, vX, mad(c21.y, vY, c21.z));
                     float hd = min(ownHit, pd);
                     float hx2 = mad(hd, dirY, mad(ewy, edepth, -wpy));
@@ -325,8 +318,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
                     float vis = saturate(lm2(fade, cosg - cut));
                     float w718 = vis == 0.0f ? 0.0f : t502 * vis;
+                    float w720 = t507 * t491; // finite nonnegative weights
                     float up = 0.0f < uz ? 1.0f : 0.0f;
                     float w724 = 0.0f < uz ? w718 : 0.0f;
+                    a393 = mad(float(aux), w720, a393);
                     a394 = mad(w718, up, a394);
                     a388 = mad(w724, pc.z, a388);
                     a389 = mad(w724, pc.y, a389);
@@ -484,7 +479,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float t1130 = ew * ra2;
                     float t1131 = ew * esg;
                     float t1134 = mad(t1130, t1131, -1.0f);
-                    float t1295 = lm1(dirX, t1134);
+                    float t1295 = lm2(t1134, dirX);
                     float t1298 = lm1(dirX, t1124);
                     float t1301 = lm1(dirX, ew);
                     float ux = mad(t1131, dirZ, mad(t1127, dirY, t1295));
@@ -505,20 +500,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     A1 = mad(t1145, up, A1);
                     float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
                     float t1457 = 0.0f;
-                    // Zero depth weight makes t1192 +0. Saturate maps NaN
-                    // to zero, so lm1(occ, +0) is +0 for every possible hit.
                     [branch]
-                    if ((0.0f < uz) & (t1145 != 0.0f))
+                    if (0.0f < uz)
                     {
                         float hd = min(ownHit, hitDist.Load(int3(((idx << 3) & 2040u) + uint(min(7.0f, u1)),
                                                                 ((idx >> 5) & 134217720u) + uint(min(7.0f, v1)), 0)).x);
                         float vX = mad(scale.x * hx1, 2.0f, -1.0f);
                         float vY = mad(scale.y * hy1, -2.0f, 1.0f);
                         float3 r0 = tileBasis[0];
-                        float epx = lm2(ey, mad(r0.x, vX, mad(r0.y, vY, r0.z)));
                         float3 r1 = tileBasis[1];
-                        float epy = lm2(ey, mad(r1.x, vX, mad(r1.y, vY, r1.z)));
                         float3 r2 = tileBasis[2];
+                        float epx = lm2(ey, mad(r0.x, vX, mad(r0.y, vY, r0.z)));
+                        float epy = lm2(ey, mad(r1.x, vX, mad(r1.y, vY, r1.z)));
                         float epz = lm2(ey, mad(r2.x, vX, mad(r2.y, vY, r2.z)));
                         float hx2 = mad(hd, dirY, epy - wpy);
                         float hy2 = mad(hd, dirX, epx - wpx);
@@ -529,7 +522,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         float gz = lm2(hz2, hr);
                         float cosg = mad(gz, dirZ, mad(gy, dirX, lm2(gx, dirY)));
                         float occ = saturate(asfloat(0x419ffffeu) * (asfloat(0xbf733333u) + cosg));
-                        t1457 = select(occ == 0.0f, 0.0f, occ * t1192);
+                        t1457 = lm1(occ, t1192);
                     }
                     float t1462 = lm2(t1457, iw);
                     float wu = 0.0f < uz ? t1145 : 0.0f;
@@ -584,11 +577,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             float n1776 = A1;
             float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
             [loop]
-            for (uint shift = 0u; shift < 18u; shift += 2u)
+            for (uint tap = 0u; tap < 9u; tap++)
             {
                 // Packed two-bit coordinates in the original column order.
-                uint qx = tx + ((0x2a540u >> shift) & 3u) - 1u;
-                uint qy = ty + ((0x24924u >> shift) & 3u) - 1u;
+                uint qx = tx + ((0x2a540u >> (2u * tap)) & 3u) - 1u;
+                uint qy = ty + ((0x24924u >> (2u * tap)) & 3u) - 1u;
                 if (qx < 8u && qy < 8u && (qx | qy) != 0u)
                 {
                     float3 c = nbr[qy * 8u + qx];
@@ -604,15 +597,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     nR2 = mad(pR, pR, nR2);
                 }
             }
-            // A1 starts at one and adds at most 4096 + 24 saturated
-            // weights. Even with nine taps both count reciprocals are nonzero.
             float ic = 1.0f / n1776;
-            float mG = lm1(nG, ic);
-            float mG2 = lm1(nG2, ic);
-            float mR = lm1(nR, ic);
-            float mR2 = lm1(nR2, ic);
-            float mB = lm1(nB, ic);
-            float mB2 = lm1(nB2, ic);
+            float mG = lm2(nG, ic);
+            float mG2 = lm2(nG2, ic);
+            float mR = lm2(nR, ic);
+            float mR2 = lm2(nR2, ic);
+            float mB = lm2(nB, ic);
+            float mB2 = lm2(nB2, ic);
             float sdG = sqrt(abs(mad(-mG, mG, mG2)));
             float sdR = sqrt(abs(mad(-mR, mR, mR2)));
             float sdB = sqrt(abs(mad(-mB, mB, mB2)));
@@ -724,9 +715,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         // Lane zero has exactly three taps besides the excluded origin.
         // A1 counts at most 4096 list entries plus 24 neighbours and the seed.
         float ic = 1.0f / (A1 + 3.0f);
-        float mA4 = lm1(A4, ic);
-        float mA3 = lm1(A3, ic);
-        float mA2 = lm1(A2, ic);
+        float mA4 = lm2(A4, ic);
+        float mA3 = lm2(A3, ic);
+        float mA2 = lm2(A2, ic);
         float sd4 = sqrt(abs(mad(-mA4, mA4, vA7)));
         float sd3 = sqrt(abs(mad(-mA3, mA3, vA6)));
         float sd2 = sqrt(abs(mad(-mA2, mA2, vA5)));

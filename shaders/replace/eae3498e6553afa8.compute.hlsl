@@ -22,7 +22,7 @@
 // rows: such a group's counts were never stored, the prefix sums over the groups took the
 // stale counts, and CS_WriteRasterClassificationResults (b8f3f7979d6bbc50) put that group's
 // tiles at the wrong list slots (16 x 16 blocks of shadow lost or doubled). Here, as in the
-// native fix, the counts are stored for every group with any live tile (g_counts[LIVE], marked by
+// native fix, the counts are stored for every group with any live tile (g_any_live, marked by
 // each wave that has one) and for no other.
 
 cbuffer UserData : register(b0, space0)
@@ -79,8 +79,8 @@ uint raw_off(uint base_off, uint off)
     return min((sum < base_off) ? off : sum, RAW_MAX_OFFSET);
 }
 
-static const uint LIVE = 25u;
-groupshared uint g_counts[26];
+groupshared uint g_counts[25];
+groupshared uint g_any_live;
 
 [WaveSize(32)]
 [numthreads(1024, 1, 1)]
@@ -105,9 +105,13 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     }
 
     // Parallel clear of the 25-bin groupshared histogram and of the group's live mark.
-    if (tid <= LIVE)
+    if (tid < 25u)
     {
         g_counts[tid] = 0u;
+    }
+    if (tid == 0u)
+    {
+        g_any_live = 0u;
     }
 
     uint dimBase;
@@ -155,10 +159,9 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     // The group is live if any of its tiles is (written after the barrier that orders the clear).
-    const bool leader = WaveIsFirstLane();
-    if (WaveActiveAnyTrue(valid) && leader)
+    if (WaveActiveAnyTrue(valid) && WaveIsFirstLane())
     {
-        g_counts[LIVE] = 1u;
+        g_any_live = 1u;
     }
 
     // Sparse wave-level ballot reduction: iterate ONLY over bins active in this 32-lane wave.
@@ -168,7 +171,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         uint bit = waveMask & (0u - waveMask);
         waveMask ^= bit;
         uint cnt = WaveActiveCountBits((mask & bit) != 0u);
-        if (leader)
+        if (WaveIsFirstLane())
         {
             InterlockedAdd(g_counts[firstbitlow(bit)], cnt);
         }
@@ -177,7 +180,7 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     // Coalesced 25-thread parallel write of the group's 25 bin counts, for a live group only.
-    if (tid < 25u && g_counts[LIVE] != 0u)
+    if (tid < 25u && g_any_live != 0u)
     {
         uint outBase;
         RWByteAddressBuffer outBuf = open_rw_raw(tab1, 64u, outBase);
