@@ -2669,13 +2669,11 @@ impl PromotedStageCache {
         stage_ptr: usize,
         pso_raw: usize,
         compute: bool,
-        texture_writes_now: u64,
-        stage_moved_now: u64,
+        now: PromotedStageEpoch,
     ) -> bool {
         let tables = &pending.tables[..usize::from(pending.table_count)];
         if !pending.all_steady
-            || texture_writes_now != pending.epoch.texture_writes
-            || stage_moved_now != pending.epoch.stage_moved
+            || now != pending.epoch
             || !persistent_tables_unchanged(tables)
         {
             return false;
@@ -9094,14 +9092,24 @@ impl State {
                 }
             }
             if let Some(pending) = &pending_cache {
+                // Resolving arguments can refresh buffers, write textures or
+                // publish new descriptors. Recheck the list and stage before
+                // certifying these addresses for either cache.
+                let (list_id, refresh_epoch) = list.refresh_key();
+                let now = PromotedStageEpoch {
+                    list_id,
+                    refresh_epoch,
+                    indirect_epoch: list.indirect_epoch(),
+                    stage_seq: crate::descriptor::stage::seq(),
+                    stage_moved: crate::descriptor::stage::moved(),
+                    published: crate::descriptor::stage::published(),
+                    texture_writes: list.texture_writes(),
+                    objects_emptied: self.seen.objects_emptied,
+                    live_serial: list_ctx.map_or(0, |_| self.live.serial()),
+                    heap_key: list_ctx.map_or(self.heaps[0], |c| c.2),
+                };
                 let steady = self.promoted_stage_cache.finish(
-                    pending,
-                    promoted_srv_shifts,
-                    stage_ptr,
-                    pso_raw,
-                    compute,
-                    list.texture_writes(),
-                    crate::descriptor::stage::moved(),
+                    pending, promoted_srv_shifts, stage_ptr, pso_raw, compute, now,
                 );
                 fast_bind &= steady;
                 if fast_bind {
@@ -12285,6 +12293,9 @@ impl State {
             && self.seen.named.test(n)
             && self.seen.ready(list, n, kind, q.texture).is_some()
         {
+            if uav {
+                *steady_out = false;
+            }
             let actual = host.slot_shape(q.index);
             let shift = host.slot_shift(q.index);
             self.staged_memo.insert(key, q.index, q.texture, actual, shift);
@@ -19058,7 +19069,7 @@ mod promoted_stage_cache_tests {
         let mut pending = PendingStage::new(epoch, tables, 1);
         pending.push(PromotedStageArg { value: srv_val, param: 1, kind: Arg::Srv }, true);
         pending.push(PromotedStageArg { value: cbv_val, param: 2, kind: Arg::Cbv }, true);
-        assert!(cache.finish(&pending, shifts, stage_ptr, pso_raw, compute, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.finish(&pending, shifts, stage_ptr, pso_raw, compute, epoch));
         snap
     }
 
@@ -19412,8 +19423,7 @@ mod promoted_stage_cache_tests {
             0x5000,
             0x9000,
             false,
-            epoch.texture_writes,
-            epoch.stage_moved,
+            epoch,
         );
         (value, false, inserted)
     }
@@ -19712,7 +19722,7 @@ mod promoted_stage_cache_tests {
     }
 
     #[test]
-    fn finish_refuses_changed_texture_writes_or_stage_moves() {
+    fn finish_refuses_epoch_changes_during_resolution() {
         let mut state = State::default();
         state.set_table_noted(false, 0, 0x2000, Some(0xAA));
         let epoch = make_epoch();
@@ -19721,9 +19731,18 @@ mod promoted_stage_cache_tests {
         tables[0] = snap;
         let pending = PendingStage::new(epoch, tables, 1);
         let cache = &mut state.promoted_stage_cache;
-        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes + 1, epoch.stage_moved));
-        assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved + 1));
-        assert!(cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved));
+        for changed in [
+            PromotedStageEpoch { texture_writes: epoch.texture_writes + 1, ..epoch },
+            PromotedStageEpoch { stage_moved: epoch.stage_moved + 1, ..epoch },
+            PromotedStageEpoch { refresh_epoch: epoch.refresh_epoch + 1, ..epoch },
+            PromotedStageEpoch { indirect_epoch: epoch.indirect_epoch + 1, ..epoch },
+            PromotedStageEpoch { stage_seq: epoch.stage_seq + 1, ..epoch },
+            PromotedStageEpoch { published: epoch.published + 1, ..epoch },
+            PromotedStageEpoch { objects_emptied: epoch.objects_emptied + 1, ..epoch },
+        ] {
+            assert!(!cache.finish(&pending, 0, 0x5000, 0x9000, false, changed), "{changed:?}");
+        }
+        assert!(cache.finish(&pending, 0, 0x5000, 0x9000, false, epoch));
     }
 
     #[test]
@@ -19738,7 +19757,7 @@ mod promoted_stage_cache_tests {
         pending.push(arg, steady);
         let epoch = pending.epoch;
         assert!(!state.promoted_stage_cache.finish(
-            &pending, 0, 0x5000, 0x9000, false, epoch.texture_writes, epoch.stage_moved,
+            &pending, 0, 0x5000, 0x9000, false, epoch,
         ));
 
         let slot = state.table_srv_slot_cache.get_mut(&key).unwrap();
@@ -19917,7 +19936,7 @@ mod promoted_stage_cache_tests {
         let epoch = cache.epoch;
         let mut pending = PendingStage::new(epoch, [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES], 0);
         pending.push(PromotedStageArg { value: 0x3000, param: 2, kind: Arg::Cbv }, true);
-        assert!(cache.finish(&pending, 0, 0x7000, 0x9100, false, epoch.texture_writes, epoch.stage_moved));
+        assert!(cache.finish(&pending, 0, 0x7000, 0x9100, false, epoch));
         let hit = |state: &mut State, stage, pso| {
             state.promoted_stage_cache.lookup(stage, pso, false, &state.graphics, &state.table_slots[0]).is_some()
         };
