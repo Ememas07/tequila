@@ -86,7 +86,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -411,15 +411,28 @@ fn push(work: Work) {
         line.blocked_producers -= 1;
         at = Instant::now();
     }
-    // Only the first push into a parked worker needs to notify the condvar;
-    // subsequent pushes in the same burst see `parked == false` and avoid
-    // redundant kernel wake calls.
+    // Publish offers in the same critical section as FIFO insertion.
+    // Another producer could otherwise promote B while A's producer was
+    // descheduled between push and offer. The translator drops OFFERED
+    // before claiming a slot and never acquires LINE under it.
+    let wake_translator = match &work {
+        Work::Written(slot) if translates_ahead() => {
+            let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+            let empty = offered.is_empty();
+            offered.push_back(slot.clone());
+            empty
+        }
+        _ => false,
+    };
     let wake = std::mem::replace(&mut line.parked, false);
     line.queue.push_back((work, at));
     line.pushed += 1;
     PUSHED.store(line.pushed, Release);
     let queued = line.queue.len();
     drop(line);
+    if wake_translator {
+        OFFER.notify_one();
+    }
     if wake {
         GIVEN.notify_one();
     }
@@ -445,12 +458,9 @@ pub(crate) fn push_written(written: crate::queue::WrittenDown, began: Instant) {
     add(CALLS, 1);
     add(LISTS, written.lists() as u64);
     let slot = std::sync::Arc::new(Prewait::new(written));
-    let ahead = translates_ahead().then(|| slot.clone());
+    // Start the translator outside LINE, even on the first submission.
+    translates_ahead();
     push(Work::Written(slot));
-    // After the push: the line's order is the order slots are offered in.
-    if let Some(slot) = ahead {
-        offer(slot);
-    }
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
@@ -460,6 +470,7 @@ pub(crate) fn push_written(written: crate::queue::WrittenDown, began: Instant) {
 /// [`waited`](Self::waited)), whichever comes to it first.
 struct Prewait<T, U> {
     stage: Mutex<Stage<T, U>>,
+    ready: AtomicBool,
     changed: Condvar,
 }
 
@@ -487,7 +498,7 @@ enum Turn<T, U> {
 
 impl<T, U> Prewait<T, U> {
     fn new(closed: T) -> Self {
-        Self { stage: Mutex::new(Stage::Closed(closed)), changed: Condvar::new() }
+        Self { stage: Mutex::new(Stage::Closed(closed)), ready: AtomicBool::new(false), changed: Condvar::new() }
     }
 
     fn stage(&self) -> std::sync::MutexGuard<'_, Stage<T, U>> {
@@ -517,8 +528,11 @@ impl<T, U> Prewait<T, U> {
 
     /// The translate-ahead thread: translated, for the worker.
     fn made(&self, made: U) {
-        *self.stage() = Stage::Made(made);
-        self.changed.notify_all();
+        let mut stage = self.stage();
+        *stage = Stage::Made(made);
+        self.ready.store(true, Release);
+        drop(stage);
+        self.changed.notify_one();
     }
 
     /// The worker, at the submission's turn.
@@ -536,8 +550,16 @@ impl<T, U> Prewait<T, U> {
                 }
                 Stage::Ahead => {
                     *stage = Stage::Ahead;
-                    began.get_or_insert_with(Instant::now);
-                    stage = self.changed.wait(stage).unwrap_or_else(|e| e.into_inner());
+                    if began.is_none() {
+                        began = Some(Instant::now());
+                        drop(stage);
+                        // A short tail often finishes before a kernel wake.
+                        // Always recheck Stage under its mutex before parking.
+                        spin_until(Duration::from_micros(20), || self.ready.load(Acquire));
+                        stage = self.stage();
+                    } else {
+                        stage = self.changed.wait(stage).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
                 Stage::Worker | Stage::Gone => unreachable!("a written submission is taken once, at its turn"),
             }
@@ -547,7 +569,7 @@ impl<T, U> Prewait<T, U> {
     /// The worker: done waiting for a translation it took itself.
     fn waited(&self) {
         *self.stage() = Stage::Gone;
-        self.changed.notify_all();
+        self.changed.notify_one();
     }
 }
 
@@ -580,11 +602,6 @@ type Slot = std::sync::Arc<Prewait<crate::queue::WrittenDown, crate::queue::Tran
 static OFFERED: Mutex<VecDeque<Slot>> = Mutex::new(VecDeque::new());
 /// Signalled when a submission is offered.
 static OFFER: Condvar = Condvar::new();
-
-fn offer(slot: Slot) {
-    OFFERED.lock().unwrap_or_else(|e| e.into_inner()).push_back(slot);
-    OFFER.notify_one();
-}
 
 /// `larp-submit-translate`: waits for the translation of each written
 /// submission offered, in order, unless the worker came to it first.
@@ -1043,6 +1060,23 @@ mod tests {
         }
         for v in ["0", "off", "false", "no", " Off "] {
             assert!(!default_on(Some(v)), "{v:?}: off");
+        }
+    }
+
+    #[test]
+    fn translation_finishing_during_the_spin_to_park_handoff_is_never_lost() {
+        for delay in [0, 32, 256, 4096] {
+            let slot = Prewait::<usize, usize>::new(delay);
+            assert_eq!(slot.claim(), Some(delay));
+            std::thread::scope(|s| {
+                let worker = s.spawn(|| slot.take());
+                for _ in 0..delay {
+                    std::hint::spin_loop();
+                }
+                slot.made(delay + 1);
+                assert!(matches!(worker.join().unwrap(), Turn::Made(n, _) if n == delay + 1));
+            });
+            assert_eq!(slot.claim(), None);
         }
     }
 
