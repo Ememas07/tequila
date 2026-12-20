@@ -18,5 +18,5 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila bui
 - **tomk134**: experimental Reflex Frame Warp support.
 - **Yol**, **Mj** & **Toxik**: in-game testing of the 0.4.3 T-pose fix.
 - **Devcloud**: tracking down the 0.4.3 ASI mod clash.
-- **0.5.0 testers on Fluxer**: stutter, crash and DLSS 5 reports on the test builds.
+- **Devcloud**, **saintsrfb**, **Dark**, **Wr250r**, **exotxmarzog** & **Aces**: testing the 0.5.0 builds (stutters, crashes, DLSS 5, Support Bundles).
 - **Community testers on Fluxer**: live testing, bug reports, and validation across 6–16 GB+ GPUs.

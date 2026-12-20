@@ -40,6 +40,9 @@ Built on v0.4.3. Not every fix below has been confirmed in game yet: if one is s
 - Some tiled cloud / sky rectangles can still appear: the same issue is open upstream in VODKA.
 - ASI mods turn off the job-system CPU hooks (as in 0.4.3), so a little more CPU use with mods.
 
+### Credits
+Thanks to **Devcloud**, **saintsrfb**, **Dark**, **Wr250r**, **exotxmarzog** & **Aces** for testing the 0.5.0 builds, to **skuza** (VODKA) for fixes adapted from VODKA v0.8.0/v0.8.1, to **larp-more-better** for its v0.7.0 fixes, and to every contributor in [ATTRIBUTION.md](ATTRIBUTION.md).
+
 ## v0.4.3 (2026-12-19) — T-pose fix, DLSS 5 back, black squares fix
 
 0.4.2 said the NPC A-pose was fixed and it was not fully. This fix was tested in game by players before release.
