@@ -128,7 +128,6 @@ pub(crate) fn lds_preload_on() -> bool {
 /// [`Module::preload_loop_uniform_lds`] when `LARP_LDS_PRELOAD` is on.
 /// `threads` is the host's thread-group size; `lds` and `lds_dwords` are the
 /// shader's shared-memory global and size, updated when the module changes.
-#[allow(dead_code)] // wired by the coordinator into `Shader::finish`
 pub(crate) fn run_lds_preload(
     m: &mut Module,
     threads: [u32; 3],
@@ -1683,7 +1682,6 @@ impl Module {
     /// thread-group size; `lds_slot_global` / `lds_dwords` are the shader's
     /// shared-memory global and size, which grow when this returns `true`.
     /// Returns `false`, with nothing changed, when it does not apply.
-    #[allow(dead_code)] // wired by the coordinator through `run_lds_preload`
     pub(crate) fn preload_loop_uniform_lds(
         &mut self,
         threads: [u32; 3],
@@ -2411,5 +2409,62 @@ mod tests {
         assert_eq!(expr_u32_max(&s.m, mul_ovf, &t, &mut mm), u64::from(u32::MAX));
         assert_eq!(expr_u32_max(&s.m, or, &t, &mut mm), 15);
         assert_eq!(expr_u32_max(&s.m, umax, &t, &mut mm), 12);
+    }
+
+    /// The bounds Wave 1 added stay sound at their edges: a `Ubfe` field
+    /// that runs past bit 31 keeps only the bits left above its offset, an
+    /// unknown width or offset bounds nothing more than its mask allows, a
+    /// `UMad` that may overflow bounds nothing, and an `IMad` keeps the
+    /// alignment of its product and addend (so a heap read the entry may not
+    /// prove safe is never staged on a guess).
+    #[test]
+    fn expr_bounds_stay_sound_at_field_and_overflow_edges() {
+        let mut s = Shader::new(false);
+        let i32t = s.t.i32;
+        let z0 = s.m.i32(0);
+        let ter = s.op(s.entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[z0, z0, z0]);
+        let Op::Call(ter_f, _) = s.m.insts[match ter { V::Inst(i) => i as usize, _ => unreachable!() }].op else { unreachable!() };
+        let mut t = ExprTable::new();
+        let c = |t: &mut ExprTable, s: &mut Shader, v: u32| t.intern(ExprDef::Const(s.m.i32(v)), 0);
+        let (c1, c4, c8, c16, c24, c48, c49, c52) = (
+            c(&mut t, &mut s, 1),
+            c(&mut t, &mut s, 4),
+            c(&mut t, &mut s, 8),
+            c(&mut t, &mut s, 16),
+            c(&mut t, &mut s, 24),
+            c(&mut t, &mut s, 48),
+            c(&mut t, &mut s, 49),
+            c(&mut t, &mut s, 52),
+        );
+        let ones = c(&mut t, &mut s, u32::MAX);
+        let big = c(&mut t, &mut s, 0x1_0000);
+        // an operand the analysis knows nothing of
+        let unknown = t.intern(ExprDef::Cast { ty: i32t, op: Cast::SExt as u8, v: ones }, 0);
+        let pure = |t: &mut ExprTable, args: Vec<ExprId>| t.intern(ExprDef::PureCall { func: ter_f, args }, 0);
+        // Ubfe(width 16, offset 24, x): 8 bits remain above the offset.
+        let past_top = pure(&mut t, vec![c52, c16, c24, ones]);
+        // Ubfe(width 16, unknown offset, x): at most the 16-bit mask.
+        let any_off = pure(&mut t, vec![c52, c16, unknown, ones]);
+        // Ubfe(unknown width, offset 4, x): anything.
+        let any_width = pure(&mut t, vec![c52, unknown, c4, ones]);
+        // Ubfe(width 32 = 0 mod 32): zero.
+        let k32 = c(&mut t, &mut s, 32);
+        let wrap_width = pure(&mut t, vec![c52, k32, c4, ones]);
+        // UMad(0x10000, 0x10000, 1) overflows 32 bits.
+        let umad_ovf = pure(&mut t, vec![c49, big, big, c1]);
+        // IMad(x * 16 + 8): 8-byte aligned; IMad(x * 4 + 1): unaligned.
+        let imad8 = pure(&mut t, vec![c48, unknown, c16, c8]);
+        let imad1 = pure(&mut t, vec![c48, c4, unknown, c1]);
+        let (mut am, mut mm) = (HashMap::new(), HashMap::new());
+        let full = u64::from(u32::MAX);
+        assert_eq!(expr_u32_max(&s.m, past_top, &t, &mut mm), 0xFF);
+        assert_eq!(expr_u32_max(&s.m, any_off, &t, &mut mm), 0xFFFF);
+        assert_eq!(expr_u32_max(&s.m, any_width, &t, &mut mm), full);
+        assert_eq!(expr_u32_max(&s.m, wrap_width, &t, &mut mm), 0);
+        assert_eq!(expr_u32_max(&s.m, umad_ovf, &t, &mut mm), full);
+        assert_eq!(expr_u32_max(&s.m, unknown, &t, &mut mm), full);
+        assert_eq!(expr_byte_align(&s.m, imad8, &t, &mut am), 8);
+        assert_eq!(expr_byte_align(&s.m, imad1, &t, &mut am), 1);
+        assert_eq!(expr_byte_align(&s.m, unknown, &t, &mut am), 1);
     }
 }
