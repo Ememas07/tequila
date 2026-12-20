@@ -467,6 +467,9 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     owner: AtomicU64,
+    /// Threads in a blocking wait, excluding budgeted effects and quads.
+    /// Lets a worker see a waiter that arrived before owner publication.
+    blocking: AtomicU32,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
     /// The host pipeline once made (`Some(None)`: it cannot be made). A
@@ -551,6 +554,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             owner: AtomicU64::new(0),
+            blocking: AtomicU32::new(0),
             preload_tier: AtomicU8::new(tier),
             made: Slot::new(),
             key,
@@ -580,6 +584,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             owner: AtomicU64::new(0),
+            blocking: AtomicU32::new(0),
             preload_tier: AtomicU8::new(TIER_NONE),
             made: Slot::new(),
             key: quad_key(&base.key),
@@ -879,7 +884,7 @@ impl Pending {
         !asked
     }
 
-    /// What the host driver compiles for it, one key per shader ([`Queue::pop_any`]):
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
     /// the shared container (never freed), and the low bit for a quad mask
     /// variant's pixel stage, which is a program of its own.
     fn stage_keys(&self) -> impl Iterator<Item = (usize, &AtomicU8)> + '_ {
@@ -1191,10 +1196,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             super::created::note_quad(&base.key);
         }
     }
-    match ask_again(first, workers(), p.queue_state.load(Ordering::Relaxed)) {
-        Ask::Start => start(p, REQUESTED),
-        Ask::Boost if p.made.get().is_none() => boost_maker(p),
-        Ask::Boost | Ask::Nothing => {}
+    if ask_again(first, workers(), p.queue_state.load(Ordering::Relaxed)) {
+        start(p, REQUESTED);
     }
     wait_until_ready(p, frame);
     let result = p.made.get();
@@ -1220,17 +1223,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     result?.as_ref()
 }
 
-/// What an ask for a pipeline not made yet does ([`ask_again`]).
-#[derive(Debug, PartialEq, Eq)]
-enum Ask {
-    /// [`start`] under the queue's lock.
-    Start,
-    /// Nothing: it waits for a worker among the asked-for already.
-    Nothing,
-    /// A worker makes it: lend that worker the asking thread's priority.
-    Boost,
-}
-
 /// Whether an ask takes the queue's lock ([`start`]). The `first` ask
 /// always does: a worker may be about to release the pipeline it makes
 /// with nothing asking ([`Pending::make`]), and the lock orders the two.
@@ -1239,13 +1231,8 @@ enum Ask {
 /// told the worker it is asked for, so it is kept. In the `making=6..19`
 /// spikes of a fight's first effects every draw with one of them took the
 /// lock the workers pop under, each frame, for nothing.
-fn ask_again(first: bool, workers: bool, state: u8) -> Ask {
-    match state {
-        _ if first || !workers => Ask::Start,
-        REQUESTED => Ask::Nothing,
-        MAKING => Ask::Boost,
-        _ => Ask::Start,
-    }
+fn ask_again(first: bool, workers: bool, state: u8) -> bool {
+    first || !workers || !matches!(state, REQUESTED | MAKING)
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
@@ -1383,27 +1370,25 @@ fn pipeline_wait_budget() -> Option<Duration> {
 }
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
-/// worker to finish `p`, never making it on the title's thread. The worker
-/// making it is given the waiter's priority meanwhile ([`boost_maker`]).
+/// worker to finish `p`. A bounded wait must not promote an entire compile
+/// that may outlive the wait by hundreds of milliseconds.
 fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
-    static SPENT: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
+    static SPENT: FrameBudget = FrameBudget::new();
     if p.made.get().is_some() {
         return;
     }
-    let left = SPENT.lock().unwrap_or_else(|e| e.into_inner()).take(frame, budget);
+    let left = SPENT.take(frame, budget);
     if left.is_zero() {
-        // The frame's budget is spent: the draw is left out, but the worker
-        // making it still runs at the waiter's priority.
-        boost_maker(p);
         return;
     }
     let started = Instant::now();
     until_made(p, left);
-    let waited = started.elapsed().min(left);
-    SPENT.lock().unwrap_or_else(|e| e.into_inner()).give_back(frame, left, waited);
-    VIKING_WAITED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+    let elapsed = started.elapsed();
+    SPENT.give_back(frame, left, elapsed);
+    let us = elapsed.as_micros() as u64;
+    VIKING_WAITED_US.fetch_add(us, Ordering::Relaxed);
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, us);
 }
 
 /// Optional quad variants use the base immediately unless waiting is requested.
@@ -1448,30 +1433,41 @@ fn quad_variant_wait_budget() -> Duration {
 /// of it and gives back what it did not use (as [`wait`]'s).
 #[derive(Debug)]
 struct FrameBudget {
-    frame: u64,
-    spent: Duration,
+    // While one thread has the entire remainder, subsequent draws can skip
+    // the accounting lock. Only take/give_back under the lock can grant time.
+    reserved: AtomicU64,
+    state: Mutex<(u64, Duration)>,
 }
 
 impl FrameBudget {
     const fn new() -> Self {
-        Self { frame: u64::MAX, spent: Duration::ZERO }
+        Self { reserved: AtomicU64::new(u64::MAX), state: Mutex::new((0, Duration::ZERO)) }
     }
 
-    /// Takes what is left of `budget` in `frame`.
-    fn take(&mut self, frame: u64, budget: Duration) -> Duration {
-        if self.frame != frame {
-            (self.frame, self.spent) = (frame, Duration::ZERO);
+    fn take(&self, frame: u64, budget: Duration) -> Duration {
+        if budget.is_zero() || self.reserved.load(Ordering::Acquire) == frame {
+            return Duration::ZERO;
         }
-        let left = budget.saturating_sub(self.spent);
-        self.spent += left;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // A recorder delayed after sampling frame::current must not reopen
+        // an older frame and grant a second budget to the current one.
+        if frame < state.0 {
+            return Duration::ZERO;
+        }
+        let left = if frame == state.0 { budget.saturating_sub(state.1) } else { budget };
+        *state = (frame, budget);
+        self.reserved.store(frame, Ordering::Release);
         left
     }
 
-    /// Gives back what was not waited of `left`, taken in `frame` (a frame
-    /// that began meanwhile has its own budget).
-    fn give_back(&mut self, frame: u64, left: Duration, waited: Duration) {
-        if self.frame == frame {
-            self.spent = self.spent.saturating_sub(left.saturating_sub(waited));
+    fn give_back(&self, frame: u64, left: Duration, elapsed: Duration) {
+        if elapsed >= left {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 == frame {
+            state.1 -= left - elapsed;
+            self.reserved.store(u64::MAX, Ordering::Release);
         }
     }
 }
@@ -1490,12 +1486,12 @@ static QUAD_WAITED_US: AtomicU64 = AtomicU64::new(0);
 /// made (a variant is asked for only by a draw of its base), until a
 /// worker has made the variant.
 fn wait_quad_bounded(p: &Arc<Pending>, frame: u64) {
-    static SPENT: Mutex<FrameBudget> = Mutex::new(FrameBudget::new());
+    static SPENT: FrameBudget = FrameBudget::new();
     if p.made.get().is_some() {
         return;
     }
     let left = if p.asked.load(Ordering::Relaxed) == frame {
-        SPENT.lock().unwrap_or_else(|e| e.into_inner()).take(frame, quad_variant_wait_budget())
+        SPENT.take(frame, quad_variant_wait_budget())
     } else {
         Duration::ZERO
     };
@@ -1503,13 +1499,14 @@ fn wait_quad_bounded(p: &Arc<Pending>, frame: u64) {
         let _zone = larp_tracy::zone!("pipeline: wait for a quad mask variant (bounded)");
         // Ahead of the asked-for ones (only while it is waited for: a draw
         // that falls back puts nothing in the queue again).
-        bump(p);
         let started = Instant::now();
-        until_made(p, left);
-        let waited = started.elapsed().min(left);
-        SPENT.lock().unwrap_or_else(|e| e.into_inner()).give_back(frame, left, waited);
-        QUAD_WAITED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-        crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+        bump(p);
+        until_made(p, left.saturating_sub(started.elapsed()));
+        let elapsed = started.elapsed();
+        SPENT.give_back(frame, left, elapsed);
+        let us = elapsed.as_micros() as u64;
+        QUAD_WAITED_US.fetch_add(us, Ordering::Relaxed);
+        crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, us);
     }
     if p.made.get().is_none() {
         let fallbacks = QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1732,7 +1729,25 @@ fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
 }
 
+struct BlockingWait<'a>(&'a Pending);
+
+impl<'a> BlockingWait<'a> {
+    fn enter(p: &'a Pending) -> Self {
+        // Paired with owner publication in PipelineOwnerGuard::begin.
+        // Either the worker sees the waiter or donation sees the owner.
+        p.blocking.fetch_add(1, Ordering::SeqCst);
+        Self(p)
+    }
+}
+
+impl Drop for BlockingWait<'_> {
+    fn drop(&mut self) {
+        self.0.blocking.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
+    let _blocking = BlockingWait::enter(p);
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut said = FIRST_WARNING;
@@ -1937,7 +1952,7 @@ fn bump(p: &Arc<Pending>) {
 ///   past the frame's wait ([`wait_lasting`]).
 ///
 /// Takes `p` from the queue for the calling thread to make, if it is queued
-/// and no worker has taken it ([`Queue::pop_any`] passes it over then); whether
+/// and no worker has taken it ([`Queue::pop`] passes it over then); whether
 /// it did.
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2057,6 +2072,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else {
         bump(p);
+        let _blocking = BlockingWait::enter(p);
+        boost_maker(p);
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
@@ -2093,10 +2110,9 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
-    if p.made.get().is_some() {
+    if left.is_zero() || p.made.get().is_some() {
         return;
     }
-    boost_maker(p);
     let started = Instant::now();
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
@@ -2983,6 +2999,8 @@ fn wait(p: &Pending, frame: u64) {
     if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
         make_here(p);
     } else {
+        let _blocking = BlockingWait::enter(p);
+        boost_maker(p);
         until_made(p, left);
     }
     let waited = started.elapsed().min(left);
@@ -3014,7 +3032,7 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
-/// How far into the graphics lane [`Queue::pop_any`] looks for a pipeline
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
 /// run to more than 64 in the world's load.
 const GRAPHICS_SCAN: usize = 256;
@@ -3261,12 +3279,7 @@ impl Queue {
         Some(p)
     }
 
-    #[cfg(test)]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
-        self.pop_any(worker).map(|(p, _)| p)
-    }
-
-    fn pop_any(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
@@ -3274,7 +3287,6 @@ impl Queue {
         // Compute pipelines ahead of graphics preloads (drawn -> rts=0 shadows
         // -> other graphics_no_depth -> async depth-tested geometry), using
         // lookahead to avoid compiling the same brand-new shader on two workers.
-        let is_requested = requested.is_some();
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
@@ -3285,7 +3297,7 @@ impl Queue {
             .or_else(|| Self::pop_from_graphics(&mut self.preload_other, &self.compiling))
             .or_else(|| Self::pop_from_graphics(&mut self.queued, &self.compiling))?;
         self.begin(worker, &p);
-        Some((p, is_requested))
+        Some(p)
     }
 
     /// The first queued graphics pipeline in `lane` none of whose shaders
@@ -3394,15 +3406,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
+        drop(queue);
         for work in Work::wake_targets(priority) {
             work.signal().notify_one();
         }
-    } else if priority == REQUESTED && p.queue_state.load(Ordering::Relaxed) == MAKING && p.made.get().is_none() {
-        // A background pop (or the idle hydration) beat this ask: it will
-        // not donate on its own, and a spent frame budget or a quad
-        // fallback may skip the wait entirely (LMB v0.6.3 `start`).
-        drop(queue);
-        boost_maker(p);
     }
 }
 
@@ -3544,16 +3551,13 @@ fn boost_pipeline_owner(p: &Pending) {
         Ok(v) if v.trim().eq_ignore_ascii_case("normal") => 0,
         _ => 1,
     });
-    donate_priority(p, slots, level);
+    // Only a full wait warrants donation. Reserve ABOVE_NORMAL for loading.
+    donate_priority(p, slots, if bulk_building() { level } else { BOOST_MAKER_LEVEL });
 }
 
-/// Wave 6H (LMB v0.6.3 `boost_maker`): lends the worker making `p`
-/// `THREAD_PRIORITY_NORMAL` while a title thread asks for it in play, where
-/// the workers run below normal ([`sync_worker_priority`]) and a gunfight's
-/// render threads would otherwise starve the one compile the frame waits
-/// for. Its job's end restores the worker (`PipelineOwnerGuard`'s drop).
-/// Nothing during a bulk build: the workers are at normal already there, and
-/// [`wait_for_worker`]'s donation ([`boost_pipeline_owner`]) keeps its level.
+/// Avoid priority inversion on long, blocking waits. Ordinary requests,
+/// budgeted effects and optional quads never touch the worker slot. Only
+/// the current owner can inherit priority, until its guard drops.
 fn boost_maker(p: &Pending) {
     boost_maker_with(p, PIPELINE_WORKER_SLOTS.get().map(|s| &s[..]), bulk_building());
 }
@@ -3572,7 +3576,7 @@ fn boost_maker_with(p: &Pending, slots: Option<&[WorkerSlot]>, bulk: bool) {
 const BOOST_MAKER_LEVEL: i32 = 0;
 
 fn donate_priority(p: &Pending, slots: &[WorkerSlot], level: i32) {
-    let Some((index, epoch)) = unpack_owner(p.owner.load(Ordering::Acquire)) else { return };
+    let Some((index, epoch)) = unpack_owner(p.owner.load(Ordering::SeqCst)) else { return };
     let Some(slot) = slots.get(index) else { return };
     slot.boost_if_epoch_with(epoch, false, |handle, _, _| {
         // SAFETY: the registration keeps the duplicate alive under the slot lock.
@@ -3586,30 +3590,31 @@ struct PipelineOwnerGuard<'a> {
     p: Arc<Pending>,
     slot: &'a WorkerSlot,
     token: u64,
-    requested: bool,
     bulk: bool,
     current_bulk: &'a mut Option<bool>,
 }
 
 impl<'a> PipelineOwnerGuard<'a> {
     fn begin(
-        p: Arc<Pending>, slot: &'a WorkerSlot, index: usize, requested: bool, bulk: bool,
+        p: Arc<Pending>, slot: &'a WorkerSlot, index: usize, bulk: bool,
         current_bulk: &'a mut Option<bool>,
     ) -> Self {
         let token = pack_owner(index, slot.begin_recording());
-        p.owner.store(token, Ordering::Release);
-        Self { p, slot, token, requested, bulk, current_bulk }
+        p.owner.store(token, Ordering::SeqCst);
+        Self { p, slot, token, bulk, current_bulk }
     }
 
     fn prepare(&mut self) {
         let current_bulk = &mut *self.current_bulk;
-        if *current_bulk != Some(self.bulk) || self.requested && !self.bulk {
-            self.slot.if_unboosted(|| {
-                sync_worker_priority(self.bulk, current_bulk);
-                if self.requested && !self.bulk {
-                    set_compile_priority(0);
-                }
-            });
+        // REQUESTED means queue order only. A first draw can fall back or
+        // return immediately without ever blocking on this worker.
+        if *current_bulk != Some(self.bulk) {
+            self.slot.if_unboosted(|| sync_worker_priority(self.bulk, current_bulk));
+        }
+        if !self.bulk && self.p.blocking.load(Ordering::SeqCst) != 0
+            && let Some((_, epoch)) = unpack_owner(self.token)
+        {
+            self.slot.boost_if_epoch_with(epoch, true, |_, _, _| set_compile_priority(BOOST_MAKER_LEVEL));
         }
     }
 }
@@ -3632,10 +3637,7 @@ impl Drop for PipelineOwnerGuard<'_> {
             *self.current_bulk = None;
         }
         let baseline = if self.bulk { 0 } else { -1 };
-        let restored = self.slot.ensure_normal_with(|_, _, _| set_compile_priority(baseline));
-        if !restored && self.requested && !self.bulk {
-            set_compile_priority(baseline);
-        }
+        self.slot.ensure_normal_with(|_, _, _| set_compile_priority(baseline));
     }
 }
 
@@ -3702,29 +3704,32 @@ fn next<'a>(
             continue;
         }
         let popped = match work {
-            Work::Any => queue.pop_any(worker),
-            Work::Requested => queue.pop_requested(worker).map(|p| (p, true)),
+            Work::Any => queue.pop(worker),
+            Work::Requested => queue.pop_requested(worker),
             Work::Parked => {
                 queue.done(worker);
                 None
             }
         };
-        if let Some((p, requested)) = popped {
+        if let Some(p) = popped {
             // Publish while still holding QUEUE. A failed claim can now
             // immediately donate priority, even before the first make call.
             let slot = &PIPELINE_WORKER_SLOTS.get().unwrap()[worker];
-            return Some(Job::Make(PipelineOwnerGuard::begin(p, slot, worker, requested, bulk, current_bulk)));
+            return Some(Job::Make(PipelineOwnerGuard::begin(p, slot, worker, bulk, current_bulk)));
         }
         // Wave 6H: with nothing to make in play, one worker loads released
         // pipelines from their blobs while nothing else is made or waited
         // for (`hydrate`), a few milliseconds apart.
         if let Some(pass) = hydration.as_deref_mut()
             && playing
+            && work != Work::Parked
             && !pass.exhausted()
         {
             if pass.delay().is_zero() {
                 if hydrate::idle() {
                     drop(queue);
+                    // This worker may have slept across the end of a bulk build.
+                    sync_worker_priority(false, current_bulk);
                     let ready = pass.prepare();
                     queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     if ready && !bulk_building() && hydrate::idle() && let Some(p) = pass.claim() {
@@ -4210,7 +4215,6 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
     if *current_bulk == Some(bulk) {
         return;
     }
-    *current_bulk = Some(bulk);
     // SAFETY: a plain call on our own thread.
     unsafe {
         use windows::Win32::System::Threading::{
@@ -4218,7 +4222,8 @@ pub(super) fn sync_worker_priority(bulk: bool, current_bulk: &mut Option<bool>) 
             THREAD_PRIORITY_NORMAL,
         };
         let prio = if bulk { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
-        let _ = SetThreadPriority(GetCurrentThread(), prio);
+        // Retry a rejected transition on the next job.
+        *current_bulk = SetThreadPriority(GetCurrentThread(), prio).is_ok().then_some(bulk);
     }
     crate::host::background_thread(!bulk);
 }
@@ -4523,6 +4528,8 @@ fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool) -> Option<s
                 job.prepare();
                 worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
                 cold_preloaded(&job.p, |p| matches!(p.made.get(), Some(Some(_))));
+                // End any priority donation before periodic cache maintenance.
+                drop(job);
                 // Check for memory pressure on workers every 128
                 // translations or 30 s, never on a draw thread.
                 super::maybe_shed_dxil();
@@ -5024,7 +5031,12 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        // The last finisher can be a title thread. Scanning every shader
+        // here turns a short in-world burst into synchronous maintenance.
+        // Gameplay already has the workers' time/count-based pressure pass.
+        if !in_play_now() {
+            super::shed_dxil();
+        }
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -5244,7 +5256,7 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn requested_jobs_run_normal_and_only_the_matching_owner_inherits_priority() {
+    fn gameplay_requests_stay_below_normal_until_a_blocking_wait_donates() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
             // SAFETY: querying this test thread synchronously.
@@ -5257,11 +5269,10 @@ mod tests {
             for requested in [false, true] {
                 let p = Arc::new(Pending::new(Vec::new(), None));
                 queue.push(&p, if requested { REQUESTED } else { QUEUED });
-                let (p, from_requested) = queue.pop_any(1).unwrap();
-                assert_eq!(requested, from_requested);
-                let mut guard = PipelineOwnerGuard::begin(p.clone(), &slots[1], 1, requested, false, &mut current);
+                let p = queue.pop(1).unwrap();
+                let mut guard = PipelineOwnerGuard::begin(p.clone(), &slots[1], 1, false, &mut current);
                 guard.prepare();
-                assert_eq!(priority(), if requested { 0 } else { -1 });
+                assert_eq!(priority(), -1);
                 assert!(!claim(&p));
                 std::thread::scope(|s| {
                     s.spawn(|| donate_priority(&p, &slots, 1)).join().unwrap();
@@ -5278,6 +5289,28 @@ mod tests {
     }
 
     #[test]
+    fn blocking_wait_before_worker_claim_donates_only_for_that_job() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            let slot = WorkerSlot::new();
+            let _registered = slot.register_current_thread();
+            let mut current = Some(false);
+            assert!(set_compile_priority(-1));
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            let waiting = BlockingWait::enter(&p);
+            let mut job = PipelineOwnerGuard::begin(p.clone(), &slot, 0, false, &mut current);
+            job.prepare();
+            // SAFETY: querying the calling thread.
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, BOOST_MAKER_LEVEL);
+            drop(waiting);
+            drop(job);
+            assert_eq!(p.blocking.load(Ordering::Acquire), 0);
+            // SAFETY: querying the calling thread.
+            assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, -1);
+        }).join().unwrap();
+    }
+
+    #[test]
     fn donation_before_bulk_prepare_does_not_leave_gameplay_at_normal_priority() {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
         std::thread::spawn(|| {
@@ -5286,7 +5319,7 @@ mod tests {
             let mut current = Some(false);
             assert!(set_compile_priority(-1));
             let p = Arc::new(Pending::new(Vec::new(), None));
-            let mut job = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, false, true, &mut current);
+            let mut job = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, true, &mut current);
             donate_priority(&p, &slots, 1);
             job.prepare();
             drop(job);
@@ -5311,8 +5344,8 @@ mod tests {
                 });
                 let (mut a, mut b) = (None, None);
                 for _ in 0..200 {
-                    let first = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, false, false, &mut a);
-                    let next = PipelineOwnerGuard::begin(p.clone(), &slots[1], 1, false, false, &mut b);
+                    let first = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, false, &mut a);
+                    let next = PipelineOwnerGuard::begin(p.clone(), &slots[1], 1, false, &mut b);
                     drop(first);
                     assert_eq!(p.owner.load(Ordering::Acquire), next.token);
                     drop(next);
@@ -5635,7 +5668,7 @@ mod tests {
     #[test]
     fn quad_variant_waits_share_one_budget_per_frame() {
         let budget = Duration::from_millis(4);
-        let mut b = FrameBudget::new();
+        let b = FrameBudget::new();
         // The first thread takes all that is left, the second none.
         let first = b.take(7, budget);
         assert_eq!(first, budget);
@@ -5648,6 +5681,14 @@ mod tests {
         assert_eq!(b.take(8, budget), budget);
         b.give_back(7, budget, Duration::ZERO);
         assert_eq!(b.take(8, budget), Duration::ZERO);
+        // Nor can a delayed take re-open an old frame.
+        assert_eq!(b.take(7, budget), Duration::ZERO);
+        assert_eq!(b.take(8, budget), Duration::ZERO);
+        // Late wakeups are charged in full to diagnostics, never refunded.
+        assert_eq!(b.take(9, budget), budget);
+        b.give_back(9, budget, Duration::from_millis(280));
+        let _held = b.state.lock().unwrap();
+        assert_eq!(b.take(9, budget), Duration::ZERO);
         // A zero budget never waits.
         assert_eq!(FrameBudget::new().take(1, Duration::ZERO), Duration::ZERO);
     }
@@ -6823,8 +6864,8 @@ mod wave6h_tests {
             let p = Arc::new(Pending::new(Vec::new(), None));
             let mut queue = Queue::new();
             queue.push(&p, QUEUED);
-            let (p, _) = queue.pop_any(1).unwrap();
-            let mut guard = PipelineOwnerGuard::begin(p.clone(), &slots[1], 1, false, false, &mut current);
+            let p = queue.pop(1).unwrap();
+            let mut guard = PipelineOwnerGuard::begin(p.clone(), &slots[1], 1, false, &mut current);
             guard.prepare();
             assert_eq!(priority(), -1);
             // During a bulk build nothing is lent (the workers run normal there).
@@ -6931,7 +6972,7 @@ mod wave6h_tests {
         assert_eq!(states[2].load(Ordering::Relaxed), MAKING);
         // Its next draw finds it not queued: a first ask's start queues it
         // and a worker makes it again from its blob into the same slot.
-        assert_eq!(ask_again(false, true, states[0].load(Ordering::Relaxed)), Ask::Start);
+        assert!(ask_again(false, true, states[0].load(Ordering::Relaxed)));
         states[0].store(MAKING, Ordering::Relaxed);
         assert!(slots[0].set(Some("pso 0 again".into())).is_ok());
         assert!(cold.made(keys[0], 0, now).is_none());
@@ -7083,17 +7124,17 @@ mod wave6h_tests {
     fn a_repeat_ask_takes_the_queue_lock_only_when_it_changes_something() {
         // The first ask always locks: it may race a worker's release.
         for state in [NOT_QUEUED, QUEUED, REQUESTED, MAKING] {
-            assert_eq!(ask_again(true, true, state), Ask::Start);
+            assert!(ask_again(true, true, state));
             // With no workers the asking thread claims it (`start`).
-            assert_eq!(ask_again(false, false, state), Ask::Start);
+            assert!(ask_again(false, false, state));
         }
         // Queued in the background, or let go as cold: put ahead.
-        assert_eq!(ask_again(false, true, NOT_QUEUED), Ask::Start);
-        assert_eq!(ask_again(false, true, QUEUED), Ask::Start);
+        assert!(ask_again(false, true, NOT_QUEUED));
+        assert!(ask_again(false, true, QUEUED));
         // Already asked for: nothing would change under the lock.
-        assert_eq!(ask_again(false, true, REQUESTED), Ask::Nothing);
-        // Being made: lend the maker priority, no lock.
-        assert_eq!(ask_again(false, true, MAKING), Ask::Boost);
+        assert!(!ask_again(false, true, REQUESTED));
+        // Being made: no queue or owner lock on repeat draws.
+        assert!(!ask_again(false, true, MAKING));
     }
 
     #[test]
