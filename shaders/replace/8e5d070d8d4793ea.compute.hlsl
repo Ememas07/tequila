@@ -584,6 +584,8 @@ void comp_main()
                 // That record fits below the raw clamp including bias and the last field.
                 // Keep the clamp for the separate 24-bit contribution test on path A.
                 uint materialSlot = table_lists.Load(rt_table_offset(_202 + 576u));
+                // Two 24-bit indices times 116 plus the raw shift (0..12) fit in uint.
+                // Only the 24 + 24 bit case needs the clamp. The 24 + 14 bit case fits below it.
                 uint materialShift = rt_view_shift(materialSlot);
                 uint materialIndex = min(materialSlot, 999999u);
                 uint _1133 = asuint(asfloat(uint4(_593, _593, _593, heap_ByteAddressBuffer(binIndex).Load<uint>(((min((binBase + 416u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
@@ -1038,7 +1040,7 @@ void comp_main()
                                                         }
                                                         uint _18720 = (_18716 + (16777215u & _18616)) * 116u;
                                                         uint _18734 = _18720 + materialShift;
-                                                        uint _18744 = asuint(asfloat(heap_ByteAddressBuffer(materialIndex).Load<uint>((min(((_18734 < materialShift) ? _18720 : _18734), 2147483584u) >> 2u) * 4 + 0)));
+                                                        uint _18744 = heap_ByteAddressBuffer(materialIndex).Load(min(_18734, 2147483584u));
                                                         uint _18745 = 4096u & _18744;
                                                         uint _18812;
                                                         uint _18813;
@@ -2684,7 +2686,7 @@ void comp_main()
                                                             uint _24256 = _24253 + (16777215u & _24153);
                                                             uint _24257 = _24256 * 116u;
                                                             uint _24271 = _24257 + materialShift;
-                                                            uint _24281 = asuint(asfloat(heap_ByteAddressBuffer(materialIndex).Load<uint>((min(((_24271 < materialShift) ? _24257 : _24271), 2147483584u) >> 2u) * 4 + 0)));
+                                                            uint _24281 = heap_ByteAddressBuffer(materialIndex).Load(min(_24271, 2147483584u));
                                                             bool _24283 = 0u == (4096u & _24281);
                                                             uint _24531;
                                                             uint _24532;
@@ -3384,7 +3386,7 @@ void comp_main()
                                                                         }
                                                                         uint _28584 = (_28582 + (16777215u & _28482)) * 116u;
                                                                         uint _28598 = _28584 + materialShift;
-                                                                        uint _28608 = asuint(asfloat(heap_ByteAddressBuffer(materialIndex).Load<uint>((min(((_28598 < materialShift) ? _28584 : _28598), 2147483584u) >> 2u) * 4 + 0)));
+                                                                        uint _28608 = heap_ByteAddressBuffer(materialIndex).Load(min(_28598, 2147483584u));
                                                                         bool _28610 = 0u == (4096u & _28608);
                                                                         uint _28671;
                                                                         uint _28672;
@@ -5028,7 +5030,7 @@ void comp_main()
                                                         }
                                                         uint _4004 = (_4001 + (16383u & asuint(asfloat(_3898)))) * 116u;
                                                         uint _4019 = _4004 + materialShift;
-                                                        uint _4029 = asuint(asfloat(heap_ByteAddressBuffer(materialIndex).Load<uint>((min(((_4019 < materialShift) ? _4004 : _4019), 2147483584u) >> 2u) * 4 + 0)));
+                                                        uint _4029 = heap_ByteAddressBuffer(materialIndex).Load(_4019);
                                                         uint _4030 = 512u & _4029;
                                                         bool _4031 = 0u == _4030;
                                                         uint _4871;
@@ -6599,7 +6601,7 @@ void comp_main()
                                                             uint _9370 = _9367 + (16383u & asuint(asfloat(_9265)));
                                                             uint _9371 = _9370 * 116u;
                                                             uint _9385 = _9371 + materialShift;
-                                                            uint _9395 = asuint(asfloat(heap_ByteAddressBuffer(materialIndex).Load<uint>((min(((_9385 < materialShift) ? _9371 : _9385), 2147483584u) >> 2u) * 4 + 0)));
+                                                            uint _9395 = heap_ByteAddressBuffer(materialIndex).Load(_9385);
                                                             uint _9396 = 512u & _9395;
                                                             bool _9397 = 0u == _9396;
                                                             uint _10403;
@@ -7224,7 +7226,7 @@ void comp_main()
                                                                         }
                                                                         uint _13501 = (_13499 + (16383u & asuint(asfloat(_13397)))) * 116u;
                                                                         uint _13515 = _13501 + materialShift;
-                                                                        uint _13525 = asuint(asfloat(heap_ByteAddressBuffer(materialIndex).Load<uint>((min(((_13515 < materialShift) ? _13501 : _13515), 2147483584u) >> 2u) * 4 + 0)));
+                                                                        uint _13525 = heap_ByteAddressBuffer(materialIndex).Load(_13515);
                                                                         uint _13526 = 512u & _13525;
                                                                         bool _13527 = 0u == _13526;
                                                                         uint _14390;
