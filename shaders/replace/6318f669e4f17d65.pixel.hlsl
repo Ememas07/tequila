@@ -61,7 +61,7 @@ bool all_finite_rgb(float3 v)
 // HDR color: non-finite pixel -> 0; finite values capped at 65504 (negative values kept).
 float3 finite_hdr(float3 v)
 {
-    return all_finite_rgb(v) ? min(v, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+    return select(all_finite_rgb(v), min(v, 65504.0f), 0.0f.xxx);
 }
 
 // Bloom: non-finite (including +Inf) or negative texel -> 0; finite values capped at 65504.
@@ -70,9 +70,7 @@ float3 finite_hdr(float3 v)
 float3 finite_bloom(float3 v)
 {
     uint3 b = asuint(v);
-    return max(max(b.x, b.y), b.z) < 0x7f800000u
-        ? min(v, 65504.0f)
-        : float3(0.0f, 0.0f, 0.0f);
+    return select(max(max(b.x, b.y), b.z) < 0x7f800000u, min(v, 65504.0f), 0.0f.xxx);
 }
 
 // Auto-exposure blurred scene average: zero NaN and clamp negatives/Inf without collapsing +Inf
@@ -105,29 +103,44 @@ float median(float x, float2 ends)
     return max(min(x, ends.x), min(max(x, ends.x), ends.y));
 }
 
-float3 gradient(float3 samples, float3 low, float3 mid, float3 high,
-                float3 weights, float blend, float2 ramps, float pos)
+float3 gradient_stop(float3 base, float weight, float sampleValue)
 {
-    low  = max(c[50].x, mad(weights.x, samples.x, low));
-    mid  = max(c[50].x, mad(weights.y, samples.y, mid));
-    high = max(c[50].x, mad(weights.z, samples.z, high));
+    return max(c[50].x, mad(weight, sampleValue, base));
+}
+
+// Finish one channel at a time so the two ramps and midpoint temporaries
+// do not have to stay live for all three channels together.
+float gradient_channel(float low, float mid, float high, float blend, float2 ramps, float pos)
+{
     mid = mad(blend, mad(high + low, 0.5f, -mid), mid);
-    float3 a = mad(mid - low, ramps.x, low);
-    float3 b = mad(high - mid, ramps.y, mid);
+    float a = mad(mid - low, ramps.x, low);
+    float b = mad(high - mid, ramps.y, mid);
     return mad(b - a, pos, a);
+}
+
+float3 gradient(float3 low, float3 mid, float3 high, float blend, float2 ramps, float pos)
+{
+    float3 result;
+    [unroll] for (uint i = 0; i < 3; ++i)
+        result[i] = gradient_channel(low[i], mid[i], high[i], blend, ramps, pos);
+    return result;
 }
 
 float3 spatial_gain(float2 uv, float3 rgb, float3 meterV, float3 meterH)
 {
     float2 vr = saturate(float2(c[41].w + saturate(c[44].y * uv.y),
         saturate(c[44].x * saturate(uv.y - c[42].w)) - c[43].w));
-    float3 v = gradient(meterV,
-        c[41].xyz, c[42].xyz, c[43].xyz, float3(c[44].zw, c[45].x), c[49].z, vr, uv.y);
+    float3 vLow = gradient_stop(c[41].xyz, c[44].z, meterV.x);
+    float3 vMid = gradient_stop(c[42].xyz, c[44].w, meterV.y);
+    float3 vHigh = gradient_stop(c[43].xyz, c[45].x, meterV.z);
+    float3 v = gradient(vLow, vMid, vHigh, c[49].z, vr, uv.y);
 
     float2 hr = saturate(float2(c[46].x + saturate(c[48].z * uv.x),
         saturate(c[48].y * saturate(uv.x - c[47].x)) - c[48].x));
-    float3 h = gradient(meterH,
-        c[45].yzw, c[46].yzw, c[47].yzw, float3(c[48].w, c[49].xy), c[49].w, hr, uv.x);
+    float3 hLow = gradient_stop(c[45].yzw, c[48].w, meterH.x);
+    float3 hMid = gradient_stop(c[46].yzw, c[49].x, meterH.y);
+    float3 hHigh = gradient_stop(c[47].yzw, c[49].y, meterH.z);
+    float3 h = gradient(hLow, hMid, hHigh, c[49].w, hr, uv.x);
     return rgb * (v * h);
 }
 
@@ -197,7 +210,7 @@ float exposure(float3 tc, float baseEV, float gain, float lum)
 
     float combined = mad(weights.x, adjust_ev(ev.x) - baseEV, baseEV);
     float outExp = exp2(mad(weights.y, adjust_ev(ev.y) - combined, combined));
-    return is_finite_f(outExp) ? outExp : (is_finite_f(tc.z) ? tc.z : 1.0f);
+    return asuint(outExp) < 0x7f800000u ? outExp : (is_finite_f(tc.z) ? tc.z : 1.0f);
 }
 
 float local_exposure(float3 tc, float lum)
@@ -220,7 +233,8 @@ float local_exposure(float3 tc, float lum)
     float delta = 2.47393107f + center;
     float detail = mad(c[60].w, total - center, -2.47393107f - total);
     float outLocal = exp2(mad(delta > 0.0f ? c[60].z : c[60].y, delta, detail));
-    return is_finite_f(outLocal) ? min(outLocal, 65504.0f) : 1.0f;
+    // exp2 has no negative finite results. Unsigned ordering rejects either sign of NaN.
+    return select(asuint(outLocal) < 0x7f800000u, min(outLocal, 65504.0f), 1.0f);
 }
 
 float3 film_curve(float3 color)
@@ -298,7 +312,11 @@ float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter
 
     float2 uv = mad(camera[4].xy * c[4].y, jitter, tc.xy);
     float3 glow = finite_bloom(bloom.Sample(s2, uv).rgb);
-    float3 x = finite_hdr(max(0.0f, mad(c[4].x, gain * glow, local * color) * tc.z));
+    float3 x = max(0.0f, mad(c[4].x, gain * glow, local * color) * tc.z);
+    // FMax with zero leaves +Inf as the only non-finite possibility.
+    // Signed ordering also accepts -0 without changing its bits.
+    int3 bits = asint(x);
+    x = select(max(max(bits.x, bits.y), bits.z) < 0x7f800000, min(x, 65504.0f), 0.0f.xxx);
     if (asuint(c[82].y) != 0u)
     {
         float3 normalized = guarded_mul(x, rcp(c[82].x).xxx);
@@ -363,10 +381,10 @@ float4 main(noperspective float4 pos : SV_Position,
     uint2 pixel = uint2(pos.xy) & 63u;
     float3 source = scene.Sample(s1, uv).rgb;
     float4 over = layer.SampleLevel(s2, uv, 0);
-    float dither = mad(noise.Load(int4(pixel, slice, 0)).x, 2.0f, -1.0f);
-
     float3 rgb = spatial_gain(uv, mad(1.0f - over.a, source, over.rgb), meterV, meterH);
 
+    // Keep the dither sample out of both spatial gradients.
+    float dither = mad(noise.Load(int4(pixel, slice, 0)).x, 2.0f, -1.0f);
     float4 radialTint = c[38];
     bool radial = asuint(radialTint.w) != 0u;
     float weight = radial ? radial_weight(uv) : 0.0f;
