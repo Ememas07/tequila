@@ -328,7 +328,6 @@ struct Region {
 
 #[derive(Default)]
 struct Holds {
-    count: AtomicUsize,
     first: OnceLock<Box<Region>>,
 }
 
@@ -356,22 +355,18 @@ impl Holds {
 
     fn register(&self, slot: u64) {
         let (word, mask) = self.bit(slot, true).unwrap();
-        if word.fetch_or(mask, Release) & mask == 0 {
-            self.count.fetch_add(1, Release);
-        }
+        word.fetch_or(mask, Release);
     }
 
     fn contains(&self, slot: u64) -> bool {
-        // The queue can still be empty before record clear. This count
-        // also covers detached batches pending return.
-        self.count.load(Acquire) != 0
-            && self.bit(slot, false).is_some_and(|(word, mask)| word.load(Acquire) & mask != 0)
+        // A missing first region is already a fast negative. Read the
+        // bitmap directly: it also covers holds before record clear and
+        // detached batches. No shared counter for all producers to update.
+        self.bit(slot, false).is_some_and(|(word, mask)| word.load(Acquire) & mask != 0)
     }
 
     fn release(&self, ready: impl IntoIterator<Item = u64>) {
-        let mut removed = 0;
         let mut pending: Option<(&AtomicU64, u64)> = None;
-        let clear = |word: &AtomicU64, mask: u64| (word.fetch_and(!mask, Release) & mask).count_ones() as usize;
         for slot in ready {
             if let Some((word, mask)) = self.bit(slot, false) {
                 if let Some((prev, bits)) = &mut pending {
@@ -379,20 +374,26 @@ impl Holds {
                         *bits |= mask;
                         continue;
                     }
-                    removed += clear(prev, *bits);
+                    prev.fetch_and(!*bits, Release);
                 }
                 pending = Some((word, mask));
             }
         }
         if let Some((word, bits)) = pending {
-            removed += clear(word, bits);
+            word.fetch_and(!bits, Release);
         }
-        // No slot can be reused until its push after this call.
-        self.count.fetch_sub(removed, Release);
+    }
+
+    #[cfg(test)]
+    fn count(&self) -> usize {
+        std::iter::successors(self.first.get(), |r| r.next.get())
+            .flat_map(|r| r.bits.iter())
+            .map(|word| word.load(Acquire).count_ones() as usize)
+            .sum()
     }
 }
 
-static WAITING: Holds = Holds { count: AtomicUsize::new(0), first: OnceLock::new() };
+static WAITING: Holds = Holds { first: OnceLock::new() };
 
 fn track_holds() -> bool {
     cfg!(feature = "diagnostics") || larp_shader::emit::host_is_amd()
@@ -747,7 +748,7 @@ mod tests {
             holds.register(i * 32);
         }
         holds.release([0, 32, 32, 63 * 32, 64 * 32, 65 * 32, 129 * 32, 130 * 32, 0]);
-        assert_eq!(holds.count.load(Acquire), 124);
+        assert_eq!(holds.count(), 124);
         for i in 0..130 {
             assert_eq!(holds.contains(i * 32), ![0, 1, 63, 64, 65, 129].contains(&i));
         }
@@ -932,7 +933,7 @@ mod tests {
         assert!(ready.iter().flatten().copied().eq(slots(2)));
         holds.release(ready.into_iter().flatten());
         holds.release(slots(1));
-        assert_eq!(holds.count.load(Acquire), 0);
+        assert_eq!(holds.count(), 0);
     }
 
     #[test]
@@ -951,7 +952,7 @@ mod tests {
             holds.release([slot]);
             assert!(slots[..=i].iter().all(|&s| !holds.contains(s)));
         }
-        assert_eq!(holds.count.load(Acquire), 0);
+        assert_eq!(holds.count(), 0);
     }
 
     fn ref_take_ready(

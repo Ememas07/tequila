@@ -466,12 +466,24 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     AHEAD_ACTIVE.store(!ahead.ranges.is_empty(), Ordering::Release);
 }
 
-fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
+fn page_requests(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1)
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
+    // Group suballocations before taking GUARDS. A successful wider
+    // singleton also covers every shorter one with the same start. Keep
+    // the shorter asks for a failed reset across a reservation boundary.
+    pieces.sort_unstable_by_key(|&(first, last)| (first, std::cmp::Reverse(last)));
+    if allow_singletons {
+        pieces.dedup();
+    }
+    pieces
+}
+
+fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(usize, usize)> {
+    let mut pieces = page_requests(ranges, allow_singletons);
     // Known views would fail the asking of every run they are in: left to
     // `writes`, which guards them.
     {
@@ -508,13 +520,6 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     }
     if pieces.is_empty() || (!allow_singletons && pieces.len() < 2) {
         return Vec::new();
-    }
-    pieces.sort_unstable();
-    // A submission asks singletons too. Keep one copy of each exact
-    // request, even if the kernel refuses it. Nested or adjacent ranges
-    // must remain separable on failure (e.g. across reservations).
-    if allow_singletons {
-        pieces.dedup();
     }
     let mut runs = Vec::new();
     let mut i = 0;
@@ -726,6 +731,11 @@ fn ask_run(pieces: &[(usize, usize)], last: usize, covered: &mut Vec<(usize, usi
         return;
     }
     let first = pieces[0].0;
+    // A successful left half can span nested ranges in the right half.
+    // Never reset the same pages again for an already covered run.
+    if covered.last().is_some_and(|&(a, b)| a <= first && b >= last) {
+        return;
+    }
     if ask_kernel(first, last) {
         covered.push((first, last));
         return;
@@ -3914,6 +3924,24 @@ mod watch_tests {
             vec![(first, 12, 11, u16::MAX), (first + 1, 14, 13, u16::MAX)]
         );
         journal_clear_range(first, last);
+    }
+
+    #[test]
+    fn page_requests_share_guard_lookups_and_keep_fallbacks() {
+        let ranges = [(3 * PAGE, 4 * PAGE), (1, PAGE), (2, PAGE - 1), (0, 2 * PAGE), (5, 5)];
+        let requests = page_requests(&ranges, true);
+        assert_eq!(requests, [(0, 2), (0, 1), (3, 4)]);
+        assert_eq!(page_requests(&ranges, false), [(0, 2), (0, 1), (0, 1), (3, 4)]);
+        for success in [true, false] {
+            let mut calls = Vec::new();
+            let mut covered = Vec::new();
+            ask_singletons(&requests, &mut covered, |a, b| {
+                calls.push((a, b));
+                success || b != 2
+            });
+            assert_eq!(calls.len(), if success { 2 } else { 3 });
+            assert_eq!(covered, [(0, if success { 2 } else { 1 }), (3, 4)]);
+        }
     }
 
     #[test]

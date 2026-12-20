@@ -279,7 +279,7 @@ struct Ahead {
 }
 // Only the worker and slow-fetch diagnostics touch this list. Ordinary
 // consumers refund the charge directly through the copy's one-shot bit.
-static AHEAD: Mutex<Vec<Ahead>> = Mutex::new(Vec::new());
+static AHEAD: Mutex<VecDeque<Ahead>> = Mutex::new(VecDeque::new());
 static IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // Many recording threads, one worker. A full channel drops the hint
@@ -394,6 +394,7 @@ fn worker(q: mpsc::Receiver<Hint>) {
     // SAFETY: current thread pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
     let mut frame = u64::MAX;
+    let mut last_pruned = 0;
     let (mut frame_bytes, mut frame_count) = (0u64, 0u64);
     let mut batch = Hints::with_capacity(2 * WORKER_BATCH);
     let mut retried = 0;
@@ -439,7 +440,7 @@ fn worker(q: mpsc::Receiver<Hint>) {
             retried += retry.len();
             batch.append(&mut retry);
             (frame, frame_bytes, frame_count) = (now_frame, 0, 0);
-            age(now_frame);
+            age(now_frame, &mut last_pruned);
         }
         let frame_room = remaining(byte_cap, frame_bytes);
         let idle_room = remaining(idle_cap, IDLE_BYTES.load(Relaxed));
@@ -480,7 +481,7 @@ fn worker(q: mpsc::Receiver<Hint>) {
             frame_count += 1;
             frame_bytes = frame_bytes.saturating_add(len);
             if copy.is_prefetched() {
-                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).push(Ahead {
+                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).push_back(Ahead {
                     copy: Arc::downgrade(&copy), frame: now_frame,
                 });
             }
@@ -493,22 +494,30 @@ fn worker(q: mpsc::Receiver<Hint>) {
     }
 }
 
-fn age(frame: u64) {
+// Only the worker appends, in frame order. Expire the due prefix each
+// frame, and only occasionally visit younger entries to drop stale Weak
+// handles. Consumption and final drop refund the idle budget immediately.
+fn expired(created: u64, frame: u64) -> bool {
+    frame.saturating_sub(created) > AGE_FRAMES
+}
+
+fn age(frame: u64, last_pruned: &mut u64) {
     let mut g = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
     if IDLE_BYTES.load(Relaxed) == 0 {
         g.clear();
+        *last_pruned = frame;
         return;
     }
-    g.retain(|a| {
-        let Some(copy) = a.copy.upgrade() else { return false };
-        if frame.saturating_sub(a.frame) <= AGE_FRAMES {
-            return copy.is_prefetched();
-        }
-        if copy.take_prefetch() {
+    while g.front().is_some_and(|a| expired(a.frame, frame)) {
+        let a = g.pop_front().unwrap();
+        if let Some(copy) = a.copy.upgrade() && copy.take_prefetch() {
             refund(copy.span().1, C::NeverAged);
         }
-        false
-    });
+    }
+    if frame.saturating_sub(*last_pruned) >= 16 {
+        g.retain(|a| a.copy.upgrade().is_some_and(|copy| copy.is_prefetched()));
+        *last_pruned = frame;
+    }
 }
 
 // Exactly one of consume, expiration and final drop owns the charge.
@@ -573,7 +582,7 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .any(|a| a.copy.as_ptr() as usize == id && a.copy.strong_count() > 0);
+                .any(|a| a.copy.as_ptr() as usize == id && a.copy.upgrade().is_some_and(|copy| copy.is_prefetched()));
             if alive {
                 add(C::OtherCopyAlive, 1);
             }
@@ -585,6 +594,17 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_only_removes_the_expired_prefix_including_frame_gaps() {
+        let mut ages = VecDeque::from([1, 1, 2, 5, 5, 20]);
+        for (frame, left) in [(301, 6), (302, 4), (306, 1), (320, 1), (321, 0)] {
+            while ages.front().is_some_and(|a| expired(*a, frame)) {
+                ages.pop_front();
+            }
+            assert_eq!(ages.len(), left);
+        }
+    }
 
     #[test]
     fn taken_reuse_bypasses_completed_hints_but_coalesces_pending_work() {

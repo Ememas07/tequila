@@ -22,6 +22,12 @@
 //! for the epoch, bumping it under the same lock, so it cannot miss an
 //! in-flight write.
 //!
+//! A full-object close may replace the same object's untaken snapshot.
+//! Both are ahead of exactly the same lists. If all earlier cuts and the
+//! previous copy have retired, remove that snapshot and reserve the newer
+//! write in place. Otherwise overwrite only its private staging slice.
+//! The take waits for those stores outside the global send lock.
+//!
 //! PCIe safety: the copy's mapping is write-combined card memory. It is only
 //! ever written (title memory is read beside it, never the card back, not
 //! even by diagnostics: [`check`] excludes direct objects from every
@@ -47,9 +53,17 @@ pub(super) struct Direct {
     marks: [AtomicU64; 2],
     /// Held while bytes are written in place (and by the check), so two
     /// closes write in turn. When both are held, take `OWNED_SENDS` first.
-    lock: Mutex<()>,
+    lock: Mutex<Staged>,
     #[cfg(feature = "diagnostics")]
     watched: std::sync::atomic::AtomicBool,
+}
+
+/// Valid only while COPY is PENDING, with both locks held. The queued
+/// OwnedSend owns the mapping and the arena cannot rewind before take.
+#[derive(Default)]
+struct Staged {
+    data: usize,
+    prior: u64,
 }
 
 impl Direct {
@@ -63,21 +77,20 @@ impl Direct {
         Direct {
             map: map as usize,
             marks: [AtomicU64::new(0), AtomicU64::new(0)],
-            lock: Mutex::new(()),
+            lock: Mutex::new(Staged::default()),
             #[cfg(feature = "diagnostics")]
             watched: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    /// A queued fallback takes this under OWNED_SENDS before reading.
-    /// A contended direct writer waits here with OWNED_SENDS released.
-    pub(super) fn lock(&self) -> MutexGuard<'_, ()> {
+    /// Contended writers and the drain wait only with OWNED_SENDS released.
+    fn lock(&self) -> MutexGuard<'_, Staged> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // Never wait for title reads while holding up unrelated sends or a cut.
     // A busy writer has not granted us a reservation or an epoch yet.
-    fn try_write(&self) -> Option<MutexGuard<'_, ()>> {
+    fn try_write(&self) -> Option<MutexGuard<'_, Staged>> {
         match self.lock.try_lock() {
             Ok(guard) => Some(guard),
             Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
@@ -106,19 +119,31 @@ impl Direct {
         }
         false
     }
+
+    // Only a whole-object replacement can cancel an untaken send. Even
+    // with all previous cuts retired, an earlier drain of this submission
+    // may already have taken a copy. Its mark must also have landed.
+    fn replace_now(&self, staged: &Staged, (finished, cut, post_cut): (u64, u64, bool)) -> bool {
+        if !self.pending() || post_cut || cut > finished
+            || !crate::heapfeed::direct_may_write(staged.prior, self.marks[1].load(Relaxed), finished, cut)
+        {
+            return false;
+        }
+        self.marks[0].store(staged.prior, Relaxed);
+        self.marks[1].store(cut + 1, Relaxed);
+        true
+    }
 }
 
 /// `LARP_OBJECT_DIRECT`: since the last line, closes written in place
 /// (count, bytes), and queued instead because the marks did not allow it
-/// (count, bytes).
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// (count, bytes), then earlier snapshots superseded before the take.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// An upload of `shadow` was queued (under `OWNED_SENDS`): pending until a
-/// take.
-pub(super) fn queued(shadow: &Shadow) {
-    if let Some(d) = &shadow.object_direct {
-        d.marks[0].store(PENDING, Relaxed);
-    }
+fn snapshot() -> (u64, u64, bool) {
+    let cut = crate::heapfeed::direct_cut();
+    let post_cut = crate::heapfeed::post_cut();
+    (crate::host::finished(), cut, post_cut)
 }
 
 /// Submission `number` took the queued uploads, `shadow`'s among them
@@ -129,6 +154,14 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
     }
 }
 
+/// Under OWNED_SENDS the take has already marked this object taken.
+/// The writer can finish independently, with no need for OWNED_SENDS.
+pub(super) fn wait_staged(shadow: &Shadow) {
+    if let Some(d) = &shadow.object_direct {
+        drop(d.lock());
+    }
+}
+
 /// A write reserved before the table publishes a new copy, or at close.
 /// A cut cannot pass the reservation until the mapped stores have drained.
 pub(super) struct Write<'a> {
@@ -136,7 +169,7 @@ pub(super) struct Write<'a> {
     object: &'a crate::bufobj::Object,
     direct: &'a Direct,
     why: crate::bufobj::Sent,
-    _writing: MutexGuard<'a, ()>,
+    _writing: MutexGuard<'a, Staged>,
     epoch: u64,
 }
 
@@ -146,28 +179,84 @@ pub(super) fn first(shadow: &Arc<Shadow>) -> Option<Write<'_>> {
     reserve(shadow, shadow.object_direct.as_deref()?, crate::bufobj::Sent::First).ok()
 }
 
-/// A refused close can cut staging space immediately under the same
-/// send lock. No other close or submission can slip between those steps.
-pub(super) fn close<'a>(
-    shadow: &'a Arc<Shadow>, direct: &'a Direct,
-) -> Result<Write<'a>, MutexGuard<'static, Sends>> {
-    let result = reserve(shadow, direct, crate::bufobj::Sent::Close);
-    if result.is_err() {
+/// With private allocation outside both locks, retry every guard after
+/// allocation. A take, a close or GPU progress may have intervened.
+pub(super) fn close(shadow: &Arc<Shadow>, direct: &Direct) {
+    let mut made = None;
+    loop {
+        let (mut sends, writing) = match reserve(shadow, direct, crate::bufobj::Sent::Close) {
+            Ok(write) => return write.finish(),
+            Err(held) => held,
+        };
+        let piece = if direct.pending() {
+            None
+        } else {
+            match sends.staging.cut_from(shadow.len, &mut made) {
+                Ok(piece) => Some(piece),
+                Err(want) => {
+                    drop(writing);
+                    drop(sends);
+                    drop(made.take());
+                    let Some(buffer) = want.make_for_close() else { return super::no_upload(shadow) };
+                    made = Some(buffer);
+                    continue;
+                }
+            }
+        };
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(shadow.len, Relaxed);
+        return stage(shadow, direct, sends, writing, piece, crate::bufobj::Sent::Close);
     }
-    result
+}
+
+/// The send lock was acquired before publishing this new copy. No other
+/// writer can have acquired the private lock yet.
+pub(super) fn stage_first(
+    shadow: &Arc<Shadow>, direct: &Direct, sends: MutexGuard<'static, Sends>, piece: crate::staging::Piece,
+) {
+    let writing = direct.try_write().expect("unpublished mapped copy");
+    stage(shadow, direct, sends, writing, Some(piece), crate::bufobj::Sent::First);
+}
+
+fn coalesced(len: u64) {
+    COUNTS[4].fetch_add(1, Relaxed);
+    COUNTS[5].fetch_add(len, Relaxed);
+}
+
+fn stage(
+    shadow: &Arc<Shadow>, direct: &Direct, mut sends: MutexGuard<'static, Sends>,
+    mut writing: MutexGuard<'_, Staged>, piece: Option<crate::staging::Piece>, why: crate::bufobj::Sent,
+) {
+    let len = shadow.len;
+    if let Some(crate::staging::Piece { buffer: upload, offset, data, arena }) = piece {
+        debug_assert!(!direct.pending());
+        sends.sends.push(super::OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+        *writing = Staged { data: data as usize, prior: direct.marks[0].swap(PENDING, Relaxed) };
+        super::OWNED_WAITING.store(true, std::sync::atomic::Ordering::Release);
+    } else {
+        debug_assert!(direct.pending());
+        coalesced(len);
+    }
+    drop(sends);
+    // SAFETY: the pending full-size slice is unique to this object. Its
+    // writer lock excludes replacement and the take waits on that lock
+    // before submitting or releasing the piece.
+    let into = unsafe { std::slice::from_raw_parts_mut(writing.data as *mut u8, len as usize) };
+    super::write_object(shadow.uploaded.as_deref().unwrap(), why, into);
+    // Drain WC stores before a different CPU can reuse or submit this slice.
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SFENCE only orders this processor's stores.
+    unsafe { std::arch::x86_64::_mm_sfence() };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 fn reserve<'a>(
     shadow: &'a Arc<Shadow>, direct: &'a Direct, why: crate::bufobj::Sent,
-) -> Result<Write<'a>, MutexGuard<'static, Sends>> {
+) -> Result<Write<'a>, (MutexGuard<'static, Sends>, MutexGuard<'a, Staged>)> {
     let object = shadow.uploaded.as_deref().expect("direct buffer object");
     loop {
-        let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        if direct.pending() {
-            return Err(sends);
-        }
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(writing) = direct.try_write() else {
             drop(sends);
             // Never wait for a writer while blocking a cut. Revalidate
@@ -175,14 +264,25 @@ fn reserve<'a>(
             drop(direct.lock());
             continue;
         };
-        if !direct.reserve_now(|| {
-            let cut = crate::heapfeed::direct_cut();
-            let post_cut = crate::heapfeed::post_cut();
-            (crate::host::finished(), cut, post_cut)
-        }) {
-            return Err(sends);
+        let mut cancelled = None;
+        if direct.pending() {
+            if !direct.replace_now(&writing, snapshot()) {
+                return Err((sends, writing));
+            }
+            // Exactly one pending send per mapped object. Preserve the
+            // order of every other send and drop the buffer unlocked.
+            let index = sends.sends.iter().rposition(|s| Arc::ptr_eq(&s.copy, shadow)).expect("pending upload");
+            let send = sends.sends.remove(index);
+            sends.staging.taken(send.arena, 0);
+            super::OWNED_WAITING.store(!sends.sends.is_empty(), std::sync::atomic::Ordering::Release);
+            coalesced(shadow.len);
+            cancelled = Some(send);
+        } else if !direct.reserve_now(snapshot) {
+            return Err((sends, writing));
         }
         let epoch = crate::heapfeed::direct_write_enter(1);
+        drop(sends);
+        drop(cancelled);
         return Ok(Write { shadow, object, direct, why, _writing: writing, epoch });
     }
 }
@@ -298,22 +398,66 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     check::line();
-    let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
+    let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let all = c[0] + c[2];
     tracing::info!(
         "buffer objects written in place at their closes (LARP_OBJECT_DIRECT) per frame: {:.1} ({:.2} MB); queued \
-         instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place",
+         instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place; \
+         superseded before submission {:.1} ({:.2} MB)",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
+        c[4] as f64 / frames,
+        c[5] as f64 / 1e6 / frames,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_needs_the_untaken_snapshot_and_all_prior_work_retired() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        let mut staged = direct.lock();
+        staged.prior = 9;
+        direct.marks[0].store(PENDING, Relaxed);
+        direct.marks[1].store(8, Relaxed);
+        for state in [(9, 9, true), (9, 10, false), (8, 8, false), (7, 8, false)] {
+            assert!(!direct.replace_now(&staged, state));
+            assert!(direct.pending());
+            assert_eq!(direct.marks[1].load(Relaxed), 8);
+        }
+        assert!(direct.replace_now(&staged, (9, 9, false)));
+        assert_eq!(direct.marks[0].load(Relaxed), 9);
+        assert_eq!(direct.marks[1].load(Relaxed), 10);
+        assert!(!direct.replace_now(&staged, (10, 10, false)));
+        assert!(!direct.reserve_now(|| (9, 10, false)));
+    }
+
+    #[test]
+    fn take_while_staging_blocks_replacement_even_after_writer_unlocks() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        let mut staged = direct.lock();
+        staged.prior = 4;
+        direct.marks[0].store(PENDING, Relaxed);
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| {
+                direct.marks[0].store(6, Relaxed);
+                assert!(direct.try_write().is_none());
+            });
+            drain.join().unwrap();
+        });
+        drop(staged);
+        let writer = direct.lock();
+        assert!(!direct.replace_now(&writer, (5, 5, false)));
+        assert!(!direct.reserve_now(|| (5, 5, false)));
+        assert!(direct.reserve_now(|| (6, 6, false)));
+    }
 
     /// On by default, off by name (`crate::bufobj::direct_wanted`, which
     /// gates every object's mapped copy and this module's line).
