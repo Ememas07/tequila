@@ -61,6 +61,9 @@
 //   value's, never a zero; min(31, x);
 // - 4 v_mul_legacy_f32 by 32 (0x114, 0x11c, 0xc74, 0xc7c) of a saturate, finite: only the sign of a zero
 //   differs, and the one reader is min(31, x) then the conversion to an integer, which gives 0 for either; 32 * x;
+// - A precise square already gives +0 for either signed zero. For NaNs the legacy zero test is false.
+// - The four squared lengths in each slice loop can only produce +0 when zero. The three max
+//   operations need no signed-zero tie fixes. NaNs still go through the same max calls in order.
 // - 6 v_max_f32 of 0 and x (0xb3c, 0xb60, 0xb78, 0x169c, 0x16c0, 0x16d8): +0 for +-0 and a NaN, x above 0, +0
 //   below; max_zero(x).
 //
@@ -423,8 +426,8 @@ void frag_main()
                 precise float _764 = mad(_744, _467, mad(_627, _443, _737)) + _445;
                 precise float _765 = (-0.0f) - ((_707 || _668) ? 0.0f : _715);
                 precise float _767 = mad(_744, _468, mad(_627, _444, _739)) + _469;
-                float _768 = rsqrt(mad(_354, _354, mad(_352, _352, _620 ? 0.0f : _619)));
-                float _773 = rsqrt(mad(_373, _373, mad(_371, _371, _623 ? 0.0f : _622)));
+                float _768 = rsqrt(mad(_354, _354, mad(_352, _352, _619)));
+                float _773 = rsqrt(mad(_373, _373, mad(_371, _371, _622)));
                 precise float _780 = mad(_703, _466, mad(_682, _442, _683)) + _397;
                 precise float _782 = mad(_703, _467, mad(_682, _443, _691)) + _445;
                 precise float _784 = mad(_756, _466, mad(_695, _394, _704)) + _397;
@@ -540,7 +543,7 @@ void frag_main()
                 float _967 = _965 ? asfloat(_963) : min(_929, _931);
                 float _972 = _965 ? asfloat(_930 & _932) : max(_929, _931);
                 uint _973 = asuint(_972);
-                float _974 = rsqrt(mad(_901, _901, mad(_872, _872, _877 ? 0.0f : _876)));
+                float _974 = rsqrt(mad(_901, _901, mad(_872, _872, _876)));
                 float _975 = mad(_857, _827, mad(_836, _812, (_904 || _851) ? 0.0f : _903));
                 uint _976 = asuint(_975);
                 float _977 = mad(_865, _827, mad(_907, _812, (_918 || _851) ? 0.0f : _917));
@@ -801,28 +804,22 @@ void frag_main()
                     float _1618 = mad(0.25f, _1573, _1617);
                     precise float _1619 = (-0.0f) - ((_1549 || _1544) ? 0.0f : _1577);
                     float _1620 = mad(0.25f, _1573, _1619);
-                    float _1622 = mad(_1611, _1611, mad(_1592, _1592, (_1581 == 0.0f) ? 0.0f : _1594));
-                    uint _1623 = asuint(_1622);
-                    float _1624 = mad(_1614, _1614, mad(_1598, _1598, (_1584 == 0.0f) ? 0.0f : _1599));
-                    uint _1625 = asuint(_1624);
-                    float _1626 = mad(_1618, _1618, mad(_1603, _1603, (_1586 == 0.0f) ? 0.0f : _1604));
-                    uint _1627 = asuint(_1626);
+                    float _1622 = mad(_1611, _1611, mad(_1592, _1592, _1594));
+                    float _1624 = mad(_1614, _1614, mad(_1598, _1598, _1599));
+                    float _1626 = mad(_1618, _1618, mad(_1603, _1603, _1604));
                     precise float _1628 = 0.25f * _1565;
                     _1630 = (_1565 == 0.0f) ? 0.0f : _1628;
                     _1631 = asuint(_1630);
-                    float _1632 = mad(_1620, _1620, mad(_1588, _1588, (_1590 == 0.0f) ? 0.0f : _1607));
-                    uint _1633 = asuint(_1632);
+                    float _1632 = mad(_1620, _1620, mad(_1588, _1588, _1607));
                     precise float _1634 = 0.25f * _1573;
                     _1636 = (_1573 == 0.0f) ? 0.0f : _1634;
                     _1637 = asuint(_1636);
-                    float _1644 = (((_1627 | _1625) & 2147483647u) == 0u) ? asfloat(_1627 & _1625) : max(_1626, _1624);
-                    uint _1646 = asuint(_1644);
-                    float _1652 = (((_1646 | _1623) & 2147483647u) == 0u) ? asfloat(_1646 & _1623) : max(_1644, _1622);
-                    uint _1653 = asuint(_1652);
+                    float _1644 = max(_1626, _1624);
+                    float _1652 = max(_1644, _1622);
                     precise float _1654 = 0.25f * _1569;
                     _1656 = (_1569 == 0.0f) ? 0.0f : _1654;
                     _1657 = asuint(_1656);
-                    _1665 = sqrt((((_1653 | _1633) & 2147483647u) == 0u) ? asfloat(_1653 & _1633) : max(_1652, _1632));
+                    _1665 = sqrt(max(_1652, _1632));
                     _1666 = asuint(_1665);
                     uint _1784;
                     uint _1785;
@@ -836,7 +833,7 @@ void frag_main()
                         precise float _1669 = _1383 - _1636;
                         precise float _1670 = _1667 * _1667;
                         bool _1671 = _1667 == 0.0f;
-                        float _1674 = mad(_1669, _1669, mad(_1668, _1668, _1671 ? 0.0f : _1670));
+                        float _1674 = mad(_1669, _1669, mad(_1668, _1668, _1670));
                         float _1675 = rsqrt(_1674);
                         float _1676 = sqrt(_1674);
                         precise float _1678 = _1675 * _1668;
@@ -859,7 +856,7 @@ void frag_main()
                         float _1724 = mad(_1723, _1719, mad(_1273, _1718, 1.0f));
                         precise float _1725 = 4.0f * _1719;
                         precise float _1729 = _1724 * _1724;
-                        precise float _1734 = sqrt(mad((_1719 == 0.0f) ? 0.0f : _1725, _1498, (_1724 == 0.0f) ? 0.0f : _1729)) - _1724;
+                        precise float _1734 = sqrt(mad((_1719 == 0.0f) ? 0.0f : _1725, _1498, _1729)) - _1724;
                         precise float _1735 = _1734 * _1510;
                         float _1739 = ((_1734 == 0.0f) || (_1510 == 0.0f)) ? 0.0f : _1735;
                         precise float _1742 = _1739 * _1739;
@@ -869,7 +866,7 @@ void frag_main()
                         precise float _1753 = 1.0f / mad(_1750, _1265, mad(_1739, _1290, 1.0f));
                         precise float _1754 = _1720 * _1753;
                         float _1758 = ((_1720 == 0.0f) || (_1753 == 0.0f)) ? 0.0f : _1754;
-                        precise float _1761 = (-0.0f) - sqrt(mad(_1758, _1758, mad(_1750, _1750, (_1739 == 0.0f) ? 0.0f : _1742)));
+                        precise float _1761 = (-0.0f) - sqrt(mad(_1758, _1758, mad(_1750, _1750, _1742)));
                         float _1763 = saturate(mad(_1327, _1761, _1327));
                         float _1765 = saturate(mad(_1257, _1761, _1257));
                         float _1767 = saturate(mad(_1359, _1761, _1359));
@@ -1230,8 +1227,8 @@ void frag_main()
                 precise float _2451 = mad(_2431, _2169, mad(_2315, _2146, _2424)) + _2148;
                 precise float _2452 = (-0.0f) - ((_2394 || _2355) ? 0.0f : _2402);
                 precise float _2454 = mad(_2431, _2170, mad(_2315, _2147, _2426)) + _2171;
-                float _2455 = rsqrt(mad(_2060, _2060, mad(_2058, _2058, _2308 ? 0.0f : _2307)));
-                float _2460 = rsqrt(mad(_2079, _2079, mad(_2077, _2077, _2311 ? 0.0f : _2310)));
+                float _2455 = rsqrt(mad(_2060, _2060, mad(_2058, _2058, _2307)));
+                float _2460 = rsqrt(mad(_2079, _2079, mad(_2077, _2077, _2310)));
                 precise float _2467 = mad(_2390, _2168, mad(_2369, _2145, _2370)) + _2102;
                 precise float _2469 = mad(_2390, _2169, mad(_2369, _2146, _2378)) + _2148;
                 precise float _2471 = mad(_2443, _2168, mad(_2382, _2099, _2391)) + _2102;
@@ -1347,7 +1344,7 @@ void frag_main()
                 float _2652 = _2650 ? asfloat(_2648) : min(_2614, _2616);
                 float _2657 = _2650 ? asfloat(_2615 & _2617) : max(_2614, _2616);
                 uint _2658 = asuint(_2657);
-                float _2659 = rsqrt(mad(_2586, _2586, mad(_2557, _2557, _2562 ? 0.0f : _2561)));
+                float _2659 = rsqrt(mad(_2586, _2586, mad(_2557, _2557, _2561)));
                 float _2660 = mad(_2542, _2512, mad(_2521, _2499, (_2589 || _2536) ? 0.0f : _2588));
                 uint _2661 = asuint(_2660);
                 float _2662 = mad(_2550, _2512, mad(_2592, _2499, (_2603 || _2536) ? 0.0f : _2602));
@@ -1608,28 +1605,22 @@ void frag_main()
                     float _3296 = mad(0.25f, _3252, _3295);
                     precise float _3297 = (-0.0f) - ((_3228 || _3223) ? 0.0f : _3256);
                     float _3298 = mad(0.25f, _3252, _3297);
-                    float _3300 = mad(_3289, _3289, mad(_3270, _3270, (_3260 == 0.0f) ? 0.0f : _3272));
-                    uint _3301 = asuint(_3300);
-                    float _3302 = mad(_3292, _3292, mad(_3276, _3276, (_3262 == 0.0f) ? 0.0f : _3277));
-                    uint _3303 = asuint(_3302);
-                    float _3304 = mad(_3296, _3296, mad(_3281, _3281, (_3264 == 0.0f) ? 0.0f : _3282));
-                    uint _3305 = asuint(_3304);
+                    float _3300 = mad(_3289, _3289, mad(_3270, _3270, _3272));
+                    float _3302 = mad(_3292, _3292, mad(_3276, _3276, _3277));
+                    float _3304 = mad(_3296, _3296, mad(_3281, _3281, _3282));
                     precise float _3306 = 0.25f * _3244;
                     _3308 = (_3244 == 0.0f) ? 0.0f : _3306;
                     _3309 = asuint(_3308);
-                    float _3310 = mad(_3298, _3298, mad(_3266, _3266, (_3268 == 0.0f) ? 0.0f : _3285));
-                    uint _3311 = asuint(_3310);
+                    float _3310 = mad(_3298, _3298, mad(_3266, _3266, _3285));
                     precise float _3312 = 0.25f * _3252;
                     _3314 = (_3252 == 0.0f) ? 0.0f : _3312;
                     _3315 = asuint(_3314);
-                    float _3322 = (((_3305 | _3303) & 2147483647u) == 0u) ? asfloat(_3305 & _3303) : max(_3304, _3302);
-                    uint _3324 = asuint(_3322);
-                    float _3330 = (((_3324 | _3301) & 2147483647u) == 0u) ? asfloat(_3324 & _3301) : max(_3322, _3300);
-                    uint _3331 = asuint(_3330);
+                    float _3322 = max(_3304, _3302);
+                    float _3330 = max(_3322, _3300);
                     precise float _3332 = 0.25f * _3248;
                     _3334 = (_3248 == 0.0f) ? 0.0f : _3332;
                     _3335 = asuint(_3334);
-                    _3343 = sqrt((((_3331 | _3311) & 2147483647u) == 0u) ? asfloat(_3331 & _3311) : max(_3330, _3310));
+                    _3343 = sqrt(max(_3330, _3310));
                     _3344 = asuint(_3343);
                     uint _3459;
                     uint _3460;
@@ -1643,7 +1634,7 @@ void frag_main()
                         precise float _3347 = _3068 - _3314;
                         precise float _3348 = _3345 * _3345;
                         bool _3349 = _3345 == 0.0f;
-                        float _3352 = mad(_3347, _3347, mad(_3346, _3346, _3349 ? 0.0f : _3348));
+                        float _3352 = mad(_3347, _3347, mad(_3346, _3346, _3348));
                         float _3353 = rsqrt(_3352);
                         float _3354 = sqrt(_3352);
                         precise float _3356 = _3353 * _3346;
@@ -1666,7 +1657,7 @@ void frag_main()
                         float _3402 = mad(_3401, _3397, mad(_2958, _3396, 1.0f));
                         precise float _3403 = 4.0f * _3397;
                         precise float _3406 = _3402 * _3402;
-                        precise float _3411 = sqrt(mad((_3397 == 0.0f) ? 0.0f : _3403, _3177, (_3402 == 0.0f) ? 0.0f : _3406)) - _3402;
+                        precise float _3411 = sqrt(mad((_3397 == 0.0f) ? 0.0f : _3403, _3177, _3406)) - _3402;
                         precise float _3412 = _3411 * _3189;
                         float _3416 = ((_3411 == 0.0f) || (_3189 == 0.0f)) ? 0.0f : _3412;
                         precise float _3419 = _3416 * _3416;
@@ -1676,7 +1667,7 @@ void frag_main()
                         precise float _3430 = 1.0f / mad(_3427, _2950, mad(_3416, _2975, 1.0f));
                         precise float _3431 = _3398 * _3430;
                         float _3435 = ((_3398 == 0.0f) || (_3430 == 0.0f)) ? 0.0f : _3431;
-                        precise float _3438 = (-0.0f) - sqrt(mad(_3435, _3435, mad(_3427, _3427, (_3416 == 0.0f) ? 0.0f : _3419)));
+                        precise float _3438 = (-0.0f) - sqrt(mad(_3435, _3435, mad(_3427, _3427, _3419)));
                         float _3440 = saturate(mad(_3012, _3438, _3012));
                         float _3442 = saturate(mad(_2942, _3438, _2942));
                         float _3444 = saturate(mad(_3044, _3438, _3044));
