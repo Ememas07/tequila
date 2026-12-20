@@ -165,6 +165,18 @@ uint xy_corners(ByteAddressBuffer records, uint2 window, uint base, float2 x, fl
          | (inside_xy(a, b, c, x.y, y.y) << 3u);
 }
 
+// Encode the five bands from highest to lowest as 0, 2, 1, 6, 4.
+// The low two bits give the class. Bit 2 distinguishes bands sharing a class.
+uint lower_band(float z, float h0, float h1)
+{
+    return select(z <= h0, select(z > h1, 6u, 4u), 1u);
+}
+
+uint height_band(float z, float h0, float h1, float h2, float h3)
+{
+    return select(z <= h2, select(z <= h3, lower_band(z, h0, h1), 2u), 0u);
+}
+
 [numthreads(32, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
@@ -249,55 +261,21 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             cls = none ? 0u : 2u;                               // 0xe88
             if (all)                                            // 0xe90
             {
-                // 0xe98-0xf0c: max z's band.
-                uint c = 0u, bm = 1u;
-                if (maxz <= H2)
-                {
-                    c = 2u; bm = 2u;
-                    if (maxz <= H3)
-                    {
-                        bool g1 = maxz > H1, g0 = maxz > H0;
-                        c = g0 ? 1u : (g1 ? 2u : 0u);
-                        bm = g0 ? 4u : (g1 ? 8u : 16u);
-                    }
-                }
-                // 0xf10-0xf54: min z's band (min z <= H2 here).
-                uint bn = 2u;
-                if (minz <= H3) bn = (minz <= H0) ? ((minz > H1) ? 8u : 16u) : 4u;
-                cls = (bm == bn) ? c : 2u;                      // 0xf58-0xf5c
+                // 0xe98-0xf5c. Keep the distinct ordered comparisons for NaNs.
+                uint low = select(maxz > H0, 1u, select(maxz > H1, 6u, 4u));
+                uint bm = select(maxz <= H2, select(maxz <= H3, low, 2u), 0u);
+                uint bn = select(minz <= H3, lower_band(minz, H0, H1), 2u);
+                cls = select(bm == bn, bm & 3u, 2u);
             }
         }
     }
     else
     {
-        // Mode c7 == 1 (0x308-0xa28, 0xd40-0xdd0). 0x308-0x394: max z's band.
-        uint c = 0u, bm = 1u;
-        if (maxz <= H2)
-        {
-            c = 2u; bm = 2u;
-            if (maxz <= H3)
-            {
-                c = 1u; bm = 4u;
-                if (maxz <= H0)
-                {
-                    bool g = maxz > H1;
-                    c = g ? 2u : 0u; bm = g ? 8u : 16u;
-                }
-            }
-        }
-        // 0x398-0x404: min z's band.
-        uint bn = 1u;
-        if (minz <= H2)
-        {
-            bn = 2u;
-            if (minz <= H3)
-            {
-                bn = 4u;
-                if (minz <= H0) bn = (minz > H1) ? 8u : 16u;
-            }
-        }
-        cls = c;
-        if (c == 2u || bm != bn)                                // 0x408-0x41c
+        // Mode c7 == 1 (0x308-0xa28, 0xd40-0xdd0).
+        uint bm = height_band(maxz, H0, H1, H2, H3);
+        uint bn = height_band(minz, H0, H1, H2, H3);
+        cls = bm & 3u;
+        if (cls == 2u || bm != bn)                              // 0x408-0x41c
         {
             float dz = maxz - minz;                     // 0x30c
             uint count = records.Load(rs);                      // 0x420
