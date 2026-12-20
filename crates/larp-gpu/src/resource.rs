@@ -168,8 +168,8 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     // Some callers consume the planes. Keep their owned result independent
-    // while sizing shares the immutable layout ([`shared_texture_layout`]).
-    shared_texture_layout(desc).map(|t| (*t).clone())
+    // while sizing borrows the immutable layout ([`with_texture_layout`]).
+    with_texture_layout(desc, |t| t.cloned())
 }
 
 /// The layout library's input for a texture description, `None` for what
@@ -266,11 +266,29 @@ fn cached_layout(shard: &RwLock<LayoutShard>, key: texture::TextureDesc) -> Opti
     made
 }
 
-/// A texture's console layout, shared ([`texture_layout`]).
-fn shared_texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture>> {
+/// Consecutive placement, sizing and mip queries often describe the same
+/// texture. Borrow one immutable layout per thread without hashing, locking
+/// the shard or changing the Arc count on hits. Never cache a resource.
+fn with_texture_layout<R>(desc: &ResourceDesc, read: impl Fn(Option<&texture::Texture>) -> R) -> R {
     static LAYOUTS: [RwLock<LayoutShard>; LAYOUT_SHARDS] = [const { RwLock::new(LayoutShard::new()) }; LAYOUT_SHARDS];
-    let key = layout_key(desc)?;
-    cached_layout(&LAYOUTS[layout_shard(key)], key)
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<LayoutEntry>> = const { std::cell::RefCell::new(None) };
+    }
+    let Some(key) = layout_key(desc) else {
+        return read(None);
+    };
+    let lookup = || cached_layout(&LAYOUTS[layout_shard(key)], key);
+    // Keep the fallback usable during TLS destruction and nested reads.
+    if let Ok(Some(result)) = LAST.try_with(|last| {
+        let mut last = last.try_borrow_mut().ok()?;
+        if last.as_ref().is_none_or(|(k, _)| *k != key) {
+            *last = Some((key, lookup()));
+        }
+        Some(read(last.as_ref()?.1.as_deref()))
+    }) {
+        return result;
+    }
+    read(lookup().as_deref())
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -278,9 +296,11 @@ fn shared_texture_layout(desc: &ResourceDesc) -> Option<Arc<texture::Texture>> {
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
-    if desc.dimension != BUFFER
-        && let Some(t) = shared_texture_layout(desc)
-    {
+    with_texture_layout(desc, |layout| footprint_for_layout(desc, layout))
+}
+
+fn footprint_for_layout(desc: &ResourceDesc, layout: Option<&texture::Texture>) -> Option<AllocationInfo> {
+    if let Some(t) = layout {
         // As the console: the layout's own alignment unless more is asked
         // (4 KiB for 4 KiB modes, where PC says 64 KiB).
         // The title keeps these sizes in its texture tables, and its streaming
@@ -2729,6 +2749,7 @@ impl Backing {
     }
 }
 
+#[inline]
 fn resource<'a>(this: This) -> &'a Resource {
     // SAFETY: called from resource methods only.
     unsafe { &*this.cast::<Resource>() }
@@ -3304,8 +3325,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
     if d.dimension == BUFFER {
         return None;
     }
-    let t = texture_layout(&d)?;
-    Some(t.planes.first()?.layout.clone())
+    with_texture_layout(&d, |t| Some(t?.planes.first()?.layout.clone()))
 }
 
 /// The description [`placed_host_texture`] makes the host texture of
@@ -3794,6 +3814,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// struct padding (after `dimension`, and at the end) where the title leaves
 /// uninitialized stack values, so two views of the same texture can differ
 /// only there.
+#[inline]
 pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
     let mut key = *desc;
     key[1] = 0;
@@ -3812,15 +3833,17 @@ pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    if first == 0 || d.dimension == BUFFER {
-        return placed_bytes(desc);
+    if d.dimension == BUFFER {
+        return None;
     }
-    let whole = placed_bytes(desc)?;
-    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
-        return Some(whole);
-    };
-    let bytes = t.planes[0].layout.bytes_from(first);
-    Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+    with_texture_layout(&d, |layout| {
+        let whole = footprint_for_layout(&d, layout)?.size;
+        let Some(t) = layout.filter(|t| first != 0 && t.planes.len() == 1) else {
+            return Some(whole);
+        };
+        let bytes = t.planes[0].layout.bytes_from(first);
+        Some(bytes.next_multiple_of(t.alignment.max(1)).min(whole))
+    })
 }
 
 /// The first mip a placed texture's view shows. Every view kind with
@@ -4424,6 +4447,38 @@ mod placed_mip_tests {
         [
             TEXTURE_3D, 0, 0, 0, width, 0, height, depth, 28, 1, 0, 0x109, 0, 0,
         ]
+    }
+
+    #[test]
+    fn nested_layout_queries_keep_the_outer_texture_and_check_the_full_key() {
+        let words = volume(64, 64, 32);
+        // SAFETY: the fixture is a full description in the title layout.
+        let desc = unsafe { words.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let other = ResourceDesc { width: 256, ..desc };
+        with_texture_layout(&desc, |outer| {
+            let layout = &outer.unwrap().planes[0].layout;
+            let inner = footprint(&other).unwrap();
+            assert!(inner.size > layout.size);
+            assert_eq!(layout.desc.width, 64);
+        });
+        assert!(footprint(&other).unwrap().size > footprint(&desc).unwrap().size);
+    }
+
+    #[test]
+    fn placement_reuses_layout_but_rechecks_alignment_and_mip_range() {
+        let mut key = volume(64, 64, 32);
+        let layout = placed_layout(&key).unwrap();
+        let whole = placed_bytes(&key).unwrap();
+        assert_eq!(placed_bytes_from(&key, 0), Some(whole));
+        for first in 1..6 {
+            assert_eq!(placed_bytes_from(&key, first), Some(layout.bytes_from(first).next_multiple_of(KIB_64).min(whole)));
+        }
+        key[2] = MIB_4 as u32;
+        assert_eq!(placed_bytes_from(&key, 0), Some(whole.next_multiple_of(MIB_4)));
+        key[2] += 1;
+        assert_eq!(placed_bytes_from(&key, 0), None);
+        key[0] = BUFFER;
+        assert_eq!(placed_bytes_from(&key, 1), None);
     }
 
     fn streamed(key: &[u32; 14], first: u32) -> D3D12_RESOURCE_DESC {
