@@ -2614,6 +2614,19 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     };
     ways::add(way);
     let Some(heap) = heap() else { return [0; 5] };
+    // Permanent records already encode the shape and address. Ring names
+    // can vary for the same view, so keep hashing their contents. Neither
+    // calculation needs the Mine lock. Hits still verify the complete view.
+    let key = crate::w4::placed_srv_cache().then(|| {
+        let payload = super::payload(i, generation);
+        if super::setnames::is_name(generation, payload) {
+            kept_key(view)
+        } else {
+            let mut h = KeyHasher::default();
+            h.write_u64(payload);
+            h.finish()
+        }
+    });
     with_mine(|m| {
         m.begin();
         if !within(&m.heap, range.0, range.1) {
@@ -2623,7 +2636,6 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         // `LARP_W4_PLACED_SRV_CACHE` (larp-more-better v0.6.3 w4,
         // GPL-3.0-or-later): a view of per-frame memory the thread created
         // again in its set, unmet by any change since, keeps its slot.
-        let key = crate::w4::placed_srv_cache().then(|| kept_key(view));
         if let Some(key) = key && let Some(kept) = m.kept(heap, view, key) {
             return carried_words(&r, &kept);
         }
@@ -2659,7 +2671,7 @@ struct Mine {
     /// `heap_told` reservations told.
     heap: Vec<(u64, u64)>,
     heap_told: u64,
-    /// Views of per-frame memory made in `set`, by [`kept_key`]
+    /// Views of per-frame memory made in `set`, by record or [`kept_key`]
     /// (`LARP_W4_PLACED_SRV_CACHE`, [`Mine::kept`]).
     kept: Option<Box<[KeptView]>>,
 }

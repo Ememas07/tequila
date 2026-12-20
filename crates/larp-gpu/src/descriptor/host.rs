@@ -2528,13 +2528,16 @@ fn consecutive_slots(slots: &[u32]) -> bool {
     slots.windows(2).all(|pair| pair[0].checked_add(1) == Some(pair[1]))
 }
 
+// Up to 1.5 KiB of source handles and sizes on the scattered path.
+const BUNDLE_RANGES: usize = 128;
+
 /// Fill one D3D12 gather. The stack limit applies to source ranges, not
 /// descriptors. Visit each consumed slot once for its shift and shape.
 #[inline]
 fn bundle_batch(
     slots: &[u32],
-    handles: &mut [D3D12_CPU_DESCRIPTOR_HANDLE; 64],
-    sizes: &mut [u32; 64],
+    handles: &mut [D3D12_CPU_DESCRIPTOR_HANDLE; BUNDLE_RANGES],
+    sizes: &mut [u32; BUNDLE_RANGES],
     at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
     mut metadata: impl FnMut(u32, u32),
 ) -> (usize, usize) {
@@ -3534,8 +3537,8 @@ impl HostHeap {
             }
             return;
         }
-        let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
-        let mut src_sizes = [1u32; 64];
+        let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BUNDLE_RANGES];
+        let mut src_sizes = [1u32; BUNDLE_RANGES];
         let mut done = 0;
         while done < from_slots.len() {
             let dst_base = first + done as u32;
@@ -3660,10 +3663,16 @@ impl HostHeap {
     /// own comes here, so it forgets the slot's null kind.
     #[inline]
     fn write_cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        if let Some(kind) = self.null_kind.get(index as usize) {
+        // The slot writer owns both markers. Most real-to-real updates
+        // already have both clear, so leave their cache lines shared.
+        if let Some(kind) = self.null_kind.get(index as usize)
+            && kind.load(std::sync::atomic::Ordering::Relaxed) != NULL_KIND_OTHER
+        {
             kind.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(kind) = self.slot_null_kind.get(index as usize) {
+        if let Some(kind) = self.slot_null_kind.get(index as usize)
+            && kind.load(std::sync::atomic::Ordering::Relaxed) != NULL_KIND_OTHER
+        {
             kind.store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
         }
         self.shadow.as_ref().map_or_else(|| self.cpu(index), |shadow| shadow.at(index))
@@ -9002,8 +9011,8 @@ mod fastmirror_tests {
     #[test]
     fn bundle_batches_preserve_sources_and_metadata_across_range_boundaries() {
         fn check(slots: &[u32], expected: &[(usize, usize)]) {
-            let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
-            let mut sizes = [0; 64];
+            let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); BUNDLE_RANGES];
+            let mut sizes = [0; BUNDLE_RANGES];
             let mut copies = Vec::new();
             let mut metadata = Vec::new();
             let mut batches = Vec::new();
@@ -9031,8 +9040,10 @@ mod fastmirror_tests {
         check(&(7..5007).collect::<Vec<_>>(), &[(5000, 1)]);
         check(&[9, 9, 10, 8, u32::MAX, 0, 1], &[(7, 5)]);
         let slots: Vec<_> = (0..64).map(|i| i * 2).chain(127..200).chain([5, 6, 8]).collect();
-        check(&slots, &[(137, 64), (3, 2)]);
-        check(&[1; 129], &[(64, 64), (64, 64), (1, 1)]);
+        check(&slots, &[(140, 66)]);
+        check(&[1; 129], &[(128, 128), (1, 1)]);
+        let slots: Vec<_> = (0..128).map(|i| i * 2).chain(255..328).chain([5, 6, 8]).collect();
+        check(&slots, &[(201, 128), (3, 2)]);
     }
 
     #[test]

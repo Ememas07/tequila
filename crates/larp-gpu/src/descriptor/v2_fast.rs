@@ -462,7 +462,9 @@ fn zero_run(bits: u64, n: u32) -> Option<u32> {
     if first > 64 - n {
         return None;
     }
-    if n == 1 || bits & bits.wrapping_add(1) == 0 {
+    // A freed batch can leave occupied slots above the first gap. Try
+    // that gap directly before searching for a later fit.
+    if n == 1 || bits & (low_bits(n) << first) == 0 {
         return Some(first);
     }
     // Bit i survives iff the run starting at i is free. Double the
