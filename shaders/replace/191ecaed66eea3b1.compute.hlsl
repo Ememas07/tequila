@@ -131,6 +131,13 @@ uint2 raw_at(uint e, uint sh, uint off)
 uint view_dword(uint2 w, uint k) { return heap_bab(w.x).Load((w.y + k) << 2u); }
 float view_float(uint2 w, uint k) { return asfloat(view_dword(w, k)); }
 
+// Each run starts at the original clamped word and uses the same dword
+// offsets. ByteAddressBuffer vector loads require only 4-byte alignment.
+uint2 view_words2(uint2 w) { return heap_bab(w.x).Load2(w.y << 2u); }
+float2 view_float2(uint2 w) { return asfloat(view_words2(w)); }
+float3 view_float3(uint2 w, uint k) { return asfloat(heap_bab(w.x).Load3((w.y + k) << 2u)); }
+float4 view_float4(uint2 w, uint k) { return asfloat(heap_bab(w.x).Load4((w.y + k) << 2u)); }
+
 uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
 // The tile list is R32_UINT; its coordinates and flags are packed bits.
 uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
@@ -367,20 +374,18 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     uint sh_1_80  = view_shift(e_1_80);
 
     // Light direction (table 1 +0x0 bytes 272..287) and cascade filter params (table 1 +0xe0 bytes 80..111).
-    uint2 w_c_1_0_272 = raw_const(e_1_0, sh_1_0, 272u);
-    float3 light_dir = float3(
-        view_float(w_c_1_0_272, 0u),
-        view_float(w_c_1_0_272, 1u),
-        view_float(w_c_1_0_272, 2u));
+    float3 light_dir = view_float3(raw_const(e_1_0, sh_1_0, 272u), 0u);
 
     uint2 w_c_1_e0_80 = cbv_at(e_1_e0, 80u);
-    float c_1_e0_80_0 = view_float(w_c_1_e0_80, 0u);
-    float c_1_e0_80_1 = view_float(w_c_1_e0_80, 1u);
-    float c_1_e0_80_2 = view_float(w_c_1_e0_80, 2u);
-    float c_1_e0_80_4 = view_float(w_c_1_e0_80, 4u);
-    float c_1_e0_80_5 = view_float(w_c_1_e0_80, 5u);
-    float c_1_e0_80_6 = view_float(w_c_1_e0_80, 6u);
-    float c_1_e0_80_7 = view_float(w_c_1_e0_80, 7u);
+    float3 data_c_1_e0_80_0 = view_float3(w_c_1_e0_80, 0u);
+    float4 data_c_1_e0_80_1 = view_float4(w_c_1_e0_80, 4u);
+    float c_1_e0_80_0 = data_c_1_e0_80_0.x;
+    float c_1_e0_80_1 = data_c_1_e0_80_0.y;
+    float c_1_e0_80_2 = data_c_1_e0_80_0.z;
+    float c_1_e0_80_4 = data_c_1_e0_80_1.x;
+    float c_1_e0_80_5 = data_c_1_e0_80_1.y;
+    float c_1_e0_80_6 = data_c_1_e0_80_1.z;
+    float c_1_e0_80_7 = data_c_1_e0_80_1.w;
 
     // ---- 0x00-0x110: Tile metadata ----
     uint tile_x, tile_y, tile_flags;
@@ -399,11 +404,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     // Target dimensions and pixel coordinates (0x00fc..0x013c).
-    uint2 w_target = raw_const(e_1_80, sh_1_80, 68u);
-    float target_w = view_float(w_target, 0u);
-    float target_h = view_float(w_target, 1u);
-    float inv_w    = view_float(w_target, 2u);
-    float inv_h    = view_float(w_target, 3u);
+    float4 data_target = view_float4(raw_const(e_1_80, sh_1_80, 68u), 0u);
+    float target_w = data_target.x;
+    float target_h = data_target.y;
+    float inv_w    = data_target.z;
+    float inv_h    = data_target.w;
 
     uint px = tile_x + (gi & 15u);
     uint py = tile_y + (gi >> 4u);
@@ -440,28 +445,32 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         bool tile_no_ao = ((tile_flags & 0x2004u) == 0u);
         bool tile_no_cloud = ((tile_flags & 0x8u) == 0u);
 
-        uint2 w_e0_32 = cbv_at(e_1_e0, 32u);
-        float s68 = view_float(w_e0_32, 0u);
-        float s69 = view_float(w_e0_32, 1u);
-        float s70 = view_float(w_e0_32, 2u);
-        float s71 = view_float(w_e0_32, 3u);
+        float4 data_e0_32 = view_float4(cbv_at(e_1_e0, 32u), 0u);
+        float s68 = data_e0_32.x;
+        float s69 = data_e0_32.y;
+        float s70 = data_e0_32.z;
+        float s71 = data_e0_32.w;
 
-        uint2 w_120_32 = cbv_at(e_1_120, 32u);
-        float s0_cam = view_float(w_120_32, 0u);
-        float s1_cam = view_float(w_120_32, 1u);
-        float s2_cam = view_float(w_120_32, 2u);
+        float3 data_120_32 = view_float3(cbv_at(e_1_120, 32u), 0u);
+        float s0_cam = data_120_32.x;
+        float s1_cam = data_120_32.y;
+        float s2_cam = data_120_32.z;
 
-        uint2 w_120_64 = cbv_at(e_1_120, 64u);
-        float jit_x = view_float(w_120_64, 0u);
-        float jit_y = view_float(w_120_64, 1u);
+        float2 data_120_64 = view_float2(cbv_at(e_1_120, 64u));
+        float jit_x = data_120_64.x;
+        float jit_y = data_120_64.y;
 
         uint2 w_120_0 = cbv_at(e_1_120, 0u);
-        float m16 = view_float(w_120_0, 0u), m17 = view_float(w_120_0, 1u), m18 = view_float(w_120_0, 2u), m19 = view_float(w_120_0, 3u);
-        float m20 = view_float(w_120_0, 4u), m21 = view_float(w_120_0, 5u), m22 = view_float(w_120_0, 6u), m23 = view_float(w_120_0, 7u);
+        float4 data_120_0_0 = view_float4(w_120_0, 0u);
+        float4 data_120_0_1 = view_float4(w_120_0, 4u);
+        float m16 = data_120_0_0.x, m17 = data_120_0_0.y, m18 = data_120_0_0.z, m19 = data_120_0_0.w;
+        float m20 = data_120_0_1.x, m21 = data_120_0_1.y, m22 = data_120_0_1.z, m23 = data_120_0_1.w;
 
         uint2 w_e0_0 = cbv_at(e_1_e0, 0u);
-        float l8 = view_float(w_e0_0, 0u),  l9 = view_float(w_e0_0, 1u),  l10 = view_float(w_e0_0, 2u);
-        float l12 = view_float(w_e0_0, 4u), l13 = view_float(w_e0_0, 5u), l14 = view_float(w_e0_0, 6u);
+        float3 data_e0_0_0 = view_float3(w_e0_0, 0u);
+        float3 data_e0_0_1 = view_float3(w_e0_0, 4u);
+        float l8 = data_e0_0_0.x,  l9 = data_e0_0_0.y,  l10 = data_e0_0_0.z;
+        float l12 = data_e0_0_1.x, l13 = data_e0_0_1.y, l14 = data_e0_0_1.z;
 
         float s88_slope = view_float(raw_const(e_0_140, sh_0_140, 308u), 0u);
 
@@ -520,12 +529,14 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float ndc_y1 = fmad(fneg(fmul(float(int(dy_step)), 2.0f)), inv_h, ndc_y0);
 
         uint2 w_1_80_8 = raw_const(e_1_80, sh_1_80, 8u);
-        float proj_a = view_float(w_1_80_8, 0u);
-        float proj_b = view_float(w_1_80_8, 1u);
-        float pm00 = view_float(w_1_80_8, 2u), pm01 = view_float(w_1_80_8, 3u), pm02 = view_float(w_1_80_8, 4u);
-        float pm10 = view_float(w_1_80_8, 5u), pm11 = view_float(w_1_80_8, 6u), pm12 = view_float(w_1_80_8, 7u);
-        uint2 w_1_80_40 = raw_const(e_1_80, sh_1_80, 40u);
-        float pm20 = view_float(w_1_80_40, 0u), pm21 = view_float(w_1_80_40, 1u), pm22 = view_float(w_1_80_40, 2u);
+        float4 data_1_80_8_0 = view_float4(w_1_80_8, 0u);
+        float4 data_1_80_8_1 = view_float4(w_1_80_8, 4u);
+        float proj_a = data_1_80_8_0.x;
+        float proj_b = data_1_80_8_0.y;
+        float pm00 = data_1_80_8_0.z, pm01 = data_1_80_8_0.w, pm02 = data_1_80_8_1.x;
+        float pm10 = data_1_80_8_1.y, pm11 = data_1_80_8_1.z, pm12 = data_1_80_8_1.w;
+        float3 data_1_80_40 = view_float3(raw_const(e_1_80, sh_1_80, 40u), 0u);
+        float pm20 = data_1_80_40.x, pm21 = data_1_80_40.y, pm22 = data_1_80_40.z;
 
         float depth_denom_base = fadd(proj_b, 1.0f);
         float lin_z = mul_legacy(proj_a, rcp_(fsub(depth_denom_base, depth_abs)));
@@ -649,10 +660,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                         if (frame_idx != 0x7ffu)
                         {
-                            uint2 w_f0 = raw_at(e_0_1e0, sh_0_1e0, frame_idx * STRIDE_0_1e0 + 0u);
-                            float3 f0 = float3(view_float(w_f0, 0u), view_float(w_f0, 1u), view_float(w_f0, 2u));
-                            uint2 w_f1 = raw_at(e_0_1e0, sh_0_1e0, frame_idx * STRIDE_0_1e0 + 12u);
-                            fn_base = float3(view_float(w_f1, 0u), view_float(w_f1, 1u), view_float(w_f1, 2u));
+                            float3 f0 = view_float3(raw_at(e_0_1e0, sh_0_1e0, frame_idx * STRIDE_0_1e0 + 0u), 0u);
+                            fn_base = view_float3(raw_at(e_0_1e0, sh_0_1e0, frame_idx * STRIDE_0_1e0 + 12u), 0u);
 
                             float d01 = fmad(f0.z, fn_base.z, fmad(f0.x, fn_base.x, mul_legacy(f0.y, fn_base.y)));
                             float tx = fmad(fn_base.x, fneg(d01), f0.x);
@@ -669,9 +678,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                             if (1.0f > gb740.z)
                             {
-                                uint2 w_840_56 = cbv_at(e_0_840, 56u);
-                                float det_amp = view_float(w_840_56, 0u);
-                                float det_freq = view_float(w_840_56, 1u);
+                                float2 data_840_56 = view_float2(cbv_at(e_0_840, 56u));
+                                float det_amp = data_840_56.x;
+                                float det_freq = data_840_56.y;
                                 float det_w = fsub(1.0f, gb740.z);
                                 float2 det_uv = float2(mul_legacy(det_freq, gb440.y), mul_legacy(det_freq, gb440.z));
                                 float2 det_s = tex(e_0_2c0).SampleLevel(samp_0, det_uv, 0.0f).xy;
@@ -699,10 +708,10 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         {
                             float uy = fmad(gb440.z, 2.0f, -1.0f);
                             float ux = fmad(gb440.y, 2.0f, -1.0f);
-                            uint2 w_840_80 = cbv_at(e_0_840, 80u);
-                            float p0 = view_float(w_840_80, 0u);
-                            float p1 = view_float(w_840_80, 1u);
-                            float p2 = view_float(w_840_80, 2u);
+                            float3 data_840_80 = view_float3(cbv_at(e_0_840, 80u), 0u);
+                            float p0 = data_840_80.x;
+                            float p1 = data_840_80.y;
+                            float p2 = data_840_80.z;
                             float p_r = view_float(cbv_at(e_0_840, 64u), 0u);
                             new_flags = mat_flags | 0x805u;
 
@@ -794,9 +803,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 bool flag_m78 = (((cb120_280 >> 1u) & 1u) == 1u);
                 uint flag_s89 = cb120_280 & 2u;
 
-                uint2 w_120_48 = cbv_at(e_1_120, 48u);
-                float3 cam_pos = float3(view_float(w_120_48, 0u), view_float(w_120_48, 1u), view_float(w_120_48, 2u));
-                float  s55_zbias = view_float(w_120_48, 3u);
+                float4 data_120_48 = view_float4(cbv_at(e_1_120, 48u), 0u);
+                float3 cam_pos = data_120_48.xyz;
+                float  s55_zbias = data_120_48.w;
 
                 float3 world_pos = float3(
                     fmad(z_eval, ray_x, cam_pos.x),
@@ -806,24 +815,26 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 // ---- Cloud / terrain macro shadow (0x1100..0x124c) ----
                 if (!tile_no_cloud)
                 {
-                    uint2 w_cl_p = raw_const(e_0_120, sh_0_120, 580u);
-                    float cl_p0 = view_float(w_cl_p, 0u);
-                    float cl_p1 = view_float(w_cl_p, 1u);
+                    float2 data_cl_p = view_float2(raw_const(e_0_120, sh_0_120, 580u));
+                    float cl_p0 = data_cl_p.x;
+                    float cl_p1 = data_cl_p.y;
                     uint2 w_cl_m0 = cbv_at(e_1_e0, 528u);
-                    uint2 w_cl_m1 = cbv_at(e_1_e0, 560u);
+                    float4 data_cl_m0_0 = view_float4(w_cl_m0, 0u);
+                    float4 data_cl_m0_1 = view_float4(w_cl_m0, 4u);
+                    float4 data_cl_m1 = view_float4(cbv_at(e_1_e0, 560u), 0u);
 
-                    float cl_u = fadd(view_float(w_cl_m0, 3u),
-                        fmad(view_float(w_cl_m0, 2u), world_pos.z,
-                        fmad(view_float(w_cl_m0, 1u), world_pos.y,
-                             mul_legacy(view_float(w_cl_m0, 0u), world_pos.x))));
-                    float cl_v = fadd(view_float(w_cl_m0, 7u),
-                        fmad(view_float(w_cl_m0, 6u), world_pos.z,
-                        fmad(view_float(w_cl_m0, 5u), world_pos.y,
-                             mul_legacy(view_float(w_cl_m0, 4u), world_pos.x))));
-                    float cl_z = fadd(view_float(w_cl_m1, 3u),
-                        fmad(view_float(w_cl_m1, 2u), world_pos.z,
-                        fmad(view_float(w_cl_m1, 1u), world_pos.y,
-                             mul_legacy(view_float(w_cl_m1, 0u), world_pos.x))));
+                    float cl_u = fadd(data_cl_m0_0.w,
+                        fmad(data_cl_m0_0.z, world_pos.z,
+                        fmad(data_cl_m0_0.y, world_pos.y,
+                             mul_legacy(data_cl_m0_0.x, world_pos.x))));
+                    float cl_v = fadd(data_cl_m0_1.w,
+                        fmad(data_cl_m0_1.z, world_pos.z,
+                        fmad(data_cl_m0_1.y, world_pos.y,
+                             mul_legacy(data_cl_m0_1.x, world_pos.x))));
+                    float cl_z = fadd(data_cl_m1.w,
+                        fmad(data_cl_m1.z, world_pos.z,
+                        fmad(data_cl_m1.y, world_pos.y,
+                             mul_legacy(data_cl_m1.x, world_pos.x))));
 
                     float au = abs(fmad(cl_u, 2.0f, -1.0f));
                     float av = abs(fmad(cl_v, 2.0f, -1.0f));
@@ -856,9 +867,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 float j_sin = sin_turns(turn);
                 float j_cos = cos_turns(turn);
 
-                uint2 w_e0_136 = cbv_at(e_1_e0, 136u);
-                bool use_cascade_fade = (view_dword(w_e0_136, 0u) != 0u);
-                float cascade_cnt_f = view_float(w_e0_136, 1u);
+                uint2 cascade_words = view_words2(cbv_at(e_1_e0, 136u));
+                bool use_cascade_fade = (cascade_words.x != 0u);
+                float cascade_cnt_f = asfloat(cascade_words.y);
                 bool use_z_metric = (view_dword(cbv_at(e_1_e0, 452u), 0u) != 0u);
 
                 uint ent_f0 = 0u, ent_f1 = 0u;
@@ -900,13 +911,21 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     float pcss_vscale = fmul(0.25f, p336_3);
 
                     uint2 w_sc = cbv_at(e_1_e0, 144u);
+                    float3 data_sc_0 = view_float3(w_sc, 0u);
+                    float3 data_sc_1 = view_float3(w_sc, 4u);
+                    float3 data_sc_2 = view_float3(w_sc, 8u);
+                    float3 data_sc_3 = view_float3(w_sc, 12u);
                     uint2 w_of = cbv_at(e_1_e0, 208u);
+                    float3 data_of_0 = view_float3(w_of, 0u);
+                    float3 data_of_1 = view_float3(w_of, 4u);
+                    float3 data_of_2 = view_float3(w_of, 8u);
+                    float3 data_of_3 = view_float3(w_of, 12u);
 
                     // Cascade 0..3 projected coords and containment metrics (0x1450..0x160c).
                     float3 c0_p = float3(
-                        fmad(view_float(w_sc, 0u), lpos.x, view_float(w_of, 0u)),
-                        fmad(view_float(w_sc, 1u), lpos.y, view_float(w_of, 1u)),
-                        fmad(view_float(w_sc, 2u), lpos.z, view_float(w_of, 2u)));
+                        fmad(data_sc_0.x, lpos.x, data_of_0.x),
+                        fmad(data_sc_0.y, lpos.y, data_of_0.y),
+                        fmad(data_sc_0.z, lpos.z, data_of_0.z));
                     float c0_m = cascade_z_edge(c0_p.z, pmax(abs(c0_p.x), abs(c0_p.y)), use_z_metric);
 
                     uint cas_mask = 8u;
@@ -924,25 +943,25 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     }
 
                     float3 c1_p = float3(
-                        fmad(view_float(w_sc, 4u), lpos.x, view_float(w_of, 4u)),
-                        fmad(view_float(w_sc, 5u), lpos.y, view_float(w_of, 5u)),
-                        fmad(view_float(w_sc, 6u), lpos.z, view_float(w_of, 6u)));
+                        fmad(data_sc_1.x, lpos.x, data_of_1.x),
+                        fmad(data_sc_1.y, lpos.y, data_of_1.y),
+                        fmad(data_sc_1.z, lpos.z, data_of_1.z));
                     float c1_m = cascade_z_edge(c1_p.z, pmax(abs(c1_p.x), abs(c1_p.y)), use_z_metric);
                     if (c1_m < c1_thr)
                         cas_mask |= 2u;
 
                     float3 c2_p = float3(
-                        fmad(view_float(w_sc, 8u),  lpos.x, view_float(w_of, 8u)),
-                        fmad(view_float(w_sc, 9u),  lpos.y, view_float(w_of, 9u)),
-                        fmad(view_float(w_sc, 10u), lpos.z, view_float(w_of, 10u)));
+                        fmad(data_sc_2.x,  lpos.x, data_of_2.x),
+                        fmad(data_sc_2.y,  lpos.y, data_of_2.y),
+                        fmad(data_sc_2.z, lpos.z, data_of_2.z));
                     float c2_m = cascade_z_edge(c2_p.z, pmax(abs(c2_p.x), abs(c2_p.y)), use_z_metric);
                     if (c2_m < c2_thr)
                         cas_mask |= 4u;
 
                     float3 c3_p = float3(
-                        fmad(view_float(w_sc, 12u), lpos.x, view_float(w_of, 12u)),
-                        fmad(view_float(w_sc, 13u), lpos.y, view_float(w_of, 13u)),
-                        fmad(view_float(w_sc, 14u), lpos.z, view_float(w_of, 14u)));
+                        fmad(data_sc_3.x, lpos.x, data_of_3.x),
+                        fmad(data_sc_3.y, lpos.y, data_of_3.y),
+                        fmad(data_sc_3.z, lpos.z, data_of_3.z));
                     float c3_m = cascade_z_edge(c3_p.z, pmax(abs(c3_p.x), abs(c3_p.y)), use_z_metric);
 
                     // Select active cascade and compute shadow-map UV/Z + depth bias (0x161c..0x17e8).
@@ -998,24 +1017,24 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                     // ---- Atmospheric / cloud-layer shadow attenuation (0x17dc..0x1b1c) ----
                     float soft_att = saturate(fmul(1.33333337f, fsub(1.0f, out_v8)));
-                    uint2 w_100_192 = cbv_at(e_1_100, 192u);
-                    float cam_ox = view_float(w_100_192, 0u);
-                    float cam_oy = view_float(w_100_192, 1u);
-                    float cam_oz = view_float(w_100_192, 2u);
+                    float3 data_100_192 = view_float3(cbv_at(e_1_100, 192u), 0u);
+                    float cam_ox = data_100_192.x;
+                    float cam_oy = data_100_192.y;
+                    float cam_oz = data_100_192.z;
                     uint  atm_flags = view_dword(cbv_at(e_0_860, 1852u), 0u);
-                    uint2 w_860_1856 = cbv_at(e_0_860, 1856u);
-                    float s28_a = view_float(w_860_1856, 0u);
-                    float s29_a = view_float(w_860_1856, 1u);
-                    float s30_a = view_float(w_860_1856, 2u);
-                    float s31_h = view_float(w_860_1856, 3u);
+                    float4 data_860_1856 = view_float4(cbv_at(e_0_860, 1856u), 0u);
+                    float s28_a = data_860_1856.x;
+                    float s29_a = data_860_1856.y;
+                    float s30_a = data_860_1856.z;
+                    float s31_h = data_860_1856.w;
 
                     float rel_z = fsub(world_pos.z, cam_oz);
                     if (((atm_flags & 3u) != 0u) && (s31_h > rel_z))
                     {
-                        uint2 w_860_1840 = cbv_at(e_0_860, 1840u);
-                        float s32_a = view_float(w_860_1840, 0u);
-                        float s33_a = view_float(w_860_1840, 1u);
-                        float s34_a = view_float(w_860_1840, 2u);
+                        float3 data_860_1840 = view_float3(cbv_at(e_0_860, 1840u), 0u);
+                        float s32_a = data_860_1840.x;
+                        float s33_a = data_860_1840.y;
+                        float s34_a = data_860_1840.z;
                         float3 col_a = float3(s32_a, s33_a, s34_a);
                         float3 col_b = float3(s28_a, s29_a, s30_a);
 
@@ -1024,10 +1043,12 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float dx_w = fsub(world_pos.x, cam_ox);
                             float dy_w = fsub(world_pos.y, cam_oy);
                             uint2 w_8a0 = cbv_at(e_0_8a0, 0u);
-                            float r16 = view_float(w_8a0, 0u), r17 = view_float(w_8a0, 1u);
-                            float r18 = view_float(w_8a0, 2u), r19 = view_float(w_8a0, 3u);
-                            float r20 = view_float(w_8a0, 4u), r21 = view_float(w_8a0, 5u);
-                            float r22 = view_float(w_8a0, 6u), r23 = view_float(w_8a0, 7u);
+                            float4 data_8a0_0 = view_float4(w_8a0, 0u);
+                            float4 data_8a0_1 = view_float4(w_8a0, 4u);
+                            float r16 = data_8a0_0.x, r17 = data_8a0_0.y;
+                            float r18 = data_8a0_0.z, r19 = data_8a0_0.w;
+                            float r20 = data_8a0_1.x, r21 = data_8a0_1.y;
+                            float r22 = data_8a0_1.z, r23 = data_8a0_1.w;
 
                             float bx_c = saturate(mul_legacy(abs(fsub(fmad(-0.5f, r22, dx_w), r20)), rcp_(mul_legacy(r22, 0.5f))));
                             float by_c = saturate(mul_legacy(abs(fsub(fmad(-0.5f, r23, dy_w), r21)), rcp_(mul_legacy(r23, 0.5f))));
@@ -1068,15 +1089,17 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         if ((atm_flags & 0x10u) != 0u)
                         {
                             uint2 w_860_1792 = cbv_at(e_0_860, 1792u);
-                            float lr = view_float(w_860_1792, 3u);
+                            float4 data_860_1792_0 = view_float4(w_860_1792, 0u);
+                            float3 data_860_1792_1 = view_float3(w_860_1792, 4u);
+                            float lr = data_860_1792_0.w;
                             col_a = float3(
-                                fmad(lr, fsub(view_float(w_860_1792, 0u), col_a.x), col_a.x),
-                                fmad(lr, fsub(view_float(w_860_1792, 1u), col_a.y), col_a.y),
-                                fmad(lr, fsub(view_float(w_860_1792, 2u), col_a.z), col_a.z));
+                                fmad(lr, fsub(data_860_1792_0.x, col_a.x), col_a.x),
+                                fmad(lr, fsub(data_860_1792_0.y, col_a.y), col_a.y),
+                                fmad(lr, fsub(data_860_1792_0.z, col_a.z), col_a.z));
                             col_b = float3(
-                                fmad(lr, fsub(view_float(w_860_1792, 4u), col_b.x), col_b.x),
-                                fmad(lr, fsub(view_float(w_860_1792, 5u), col_b.y), col_b.y),
-                                fmad(lr, fsub(view_float(w_860_1792, 6u), col_b.z), col_b.z));
+                                fmad(lr, fsub(data_860_1792_1.x, col_b.x), col_b.x),
+                                fmad(lr, fsub(data_860_1792_1.y, col_b.y), col_b.y),
+                                fmad(lr, fsub(data_860_1792_1.z, col_b.z), col_b.z));
                         }
                         float sum_c = fadd(fadd(vmax(col_b.y, col_a.y), vmax(col_b.x, col_a.x)), vmax(col_b.z, col_a.z));
                         float path_d = max_zero(mul_legacy(fsub(s31_h, rel_z), rcp_(pmax(0.0001f, fneg(s70)))));
@@ -1260,9 +1283,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         float ao_base = flag_m78 ? 0.0f : inv_fade;
                         if (flag_s89 == 0u)
                         {
-                            uint2 w_jit = raw_const(e_0_140, sh_0_140, 1532u);
-                            float jx_raw = fmul(0.333333343f, float(view_dword(w_jit, 0u) + px_u));
-                            float jy_raw = fmul(0.333333343f, float(view_dword(w_jit, 1u) + py_u));
+                            uint2 jitter_words = view_words2(raw_const(e_0_140, sh_0_140, 1532u));
+                            float jx_raw = fmul(0.333333343f, float(jitter_words.x + px_u));
+                            float jy_raw = fmul(0.333333343f, float(jitter_words.y + py_u));
                             float jx_f = fract_(jx_raw);
                             float jx_s = (jx_raw >= fneg(jx_raw)) ? jx_f : fneg(jx_f);
                             float jy_f = fract_(jy_raw);
@@ -1346,11 +1369,11 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         bool fade_zero = (0.0f == cs_fade);
                         bool cs_special = (st_lo1 || st_b3) && fade_zero;
 
-                        uint2 w_120_96 = cbv_at(e_1_120, 96u);
-                        float c96_0 = view_float(w_120_96, 0u);
-                        float c96_1 = view_float(w_120_96, 1u);
-                        float c96_2 = view_float(w_120_96, 2u);
-                        float c96_3 = view_float(w_120_96, 3u);
+                        float4 data_120_96 = view_float4(cbv_at(e_1_120, 96u), 0u);
+                        float c96_0 = data_120_96.x;
+                        float c96_1 = data_120_96.y;
+                        float c96_2 = data_120_96.z;
+                        float c96_3 = data_120_96.w;
                         bool step2x_m28 = (view_dword(cbv_at(e_1_120, 296u), 0u) != 0u);
 
                         float3 ray_orig = float3(
@@ -1371,20 +1394,21 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         {
                             cs_v21 = fmad(view_float(cbv_at(e_1_120, 116u), 0u), cs_fade, c96_1);
                             cs_v27 = fmad(view_float(cbv_at(e_1_120, 120u), 0u), cs_fade, c96_2);
-                            cs_v22 = fmad(view_float(w_120_240, 1u), cs_fade, view_float(w_120_240, 0u));
+                            float2 fade_params = view_float2(w_120_240);
+                            cs_v22 = fmad(fade_params.y, cs_fade, fade_params.x);
                             cs_v28 = fmad(view_float(cbv_at(e_1_120, 112u), 0u), cs_fade, c96_0);
                         }
 
                         if (!fade_zero)
                         {
-                            uint2 w_120_256 = cbv_at(e_1_120, 256u);
-                            float d0 = view_float(w_120_256, 0u);
-                            float d1 = view_float(w_120_256, 1u);
+                            float4 data_120_256 = view_float4(cbv_at(e_1_120, 256u), 0u);
+                            float d0 = data_120_256.x;
+                            float d1 = data_120_256.y;
                             float t_d = saturate(mul_legacy(fsub(lin_z, d0), rcp_(fsub(d1, d0))));
                             t_d = mul_legacy(mul_legacy(t_d, t_d), fadd(fmul(-2.0f, t_d), 3.0f));
                             cs_v27 = fmad(fsub(view_float(cbv_at(e_1_120, 272u), 0u), cs_v27), t_d, cs_v27);
-                            cs_v28 = fmad(fsub(view_float(w_120_256, 3u), cs_v28), t_d, cs_v28);
-                            cs_v22 = fmad(t_d, fsub(view_float(w_120_256, 2u), cs_v22), cs_v22);
+                            cs_v28 = fmad(fsub(data_120_256.w, cs_v28), t_d, cs_v28);
+                            cs_v22 = fmad(t_d, fsub(data_120_256.z, cs_v22), cs_v22);
                         }
 
                         float cs_v26_op = asfloat(0x3f666666u);
@@ -1443,40 +1467,44 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         bool  cs_b9 = (((cs_flags >> 9u) & 1u) == 1u);
 
                         uint2 w_vp = cbv_at(e_1_120, 496u);
-                        float clip_w = fadd(view_float(w_vp, 15u),
-                            fmad(view_float(w_vp, 11u), ray_end.z,
-                            fmad(view_float(w_vp, 7u),  ray_end.y,
-                                 mul_legacy(view_float(w_vp, 3u), ray_end.x))));
-                        float clip_y = fsub(fneg(view_float(w_vp, 13u)),
-                            fmad(view_float(w_vp, 9u),  ray_end.z,
-                            fmad(view_float(w_vp, 5u),  ray_end.y,
-                                 mul_legacy(view_float(w_vp, 1u), ray_end.x))));
-                        float clip_x = fadd(view_float(w_vp, 12u),
-                            fmad(view_float(w_vp, 8u),  ray_end.z,
-                            fmad(view_float(w_vp, 4u),  ray_end.y,
-                                 mul_legacy(view_float(w_vp, 0u), ray_end.x))));
-                        float clip_z = fadd(view_float(w_vp, 14u),
-                            fmad(view_float(w_vp, 10u), ray_end.z,
-                            fmad(view_float(w_vp, 6u),  ray_end.y,
-                                 mul_legacy(view_float(w_vp, 2u), ray_end.x))));
+                        float4 data_vp_0 = view_float4(w_vp, 0u);
+                        float4 data_vp_1 = view_float4(w_vp, 4u);
+                        float4 data_vp_2 = view_float4(w_vp, 8u);
+                        float4 data_vp_3 = view_float4(w_vp, 12u);
+                        float clip_w = fadd(data_vp_3.w,
+                            fmad(data_vp_2.w, ray_end.z,
+                            fmad(data_vp_1.w,  ray_end.y,
+                                 mul_legacy(data_vp_0.w, ray_end.x))));
+                        float clip_y = fsub(fneg(data_vp_3.y),
+                            fmad(data_vp_2.y,  ray_end.z,
+                            fmad(data_vp_1.y,  ray_end.y,
+                                 mul_legacy(data_vp_0.y, ray_end.x))));
+                        float clip_x = fadd(data_vp_3.x,
+                            fmad(data_vp_2.x,  ray_end.z,
+                            fmad(data_vp_1.x,  ray_end.y,
+                                 mul_legacy(data_vp_0.x, ray_end.x))));
+                        float clip_z = fadd(data_vp_3.z,
+                            fmad(data_vp_2.z, ray_end.z,
+                            fmad(data_vp_1.z,  ray_end.y,
+                                 mul_legacy(data_vp_0.z, ray_end.x))));
 
                         float inv_cw = rcp_(clip_w);
                         float end_u = mul_legacy(fmul(fadd(clip_x, clip_w), 0.5f), inv_cw);
                         float end_v = mul_legacy(fmul(fadd(clip_y, clip_w), 0.5f), inv_cw);
                         float end_z = mul_legacy(clip_z, inv_cw);
 
-                        uint2 w_z0 = cbv_at(e_1_100, 360u);
-                        uint2 w_z1 = cbv_at(e_1_100, 376u);
-                        uint2 w_z2 = cbv_at(e_1_100, 392u);
-                        uint2 w_z3 = cbv_at(e_1_100, 408u);
-                        float start_zw = fadd(view_float(w_z3, 1u),
-                            fmad(view_float(w_z2, 1u), ray_orig.z,
-                            fmad(view_float(w_z1, 1u), ray_orig.y,
-                                 mul_legacy(view_float(w_z0, 1u), ray_orig.x))));
-                        float start_zn = fadd(view_float(w_z3, 0u),
-                            fmad(view_float(w_z2, 0u), ray_orig.z,
-                            fmad(view_float(w_z1, 0u), ray_orig.y,
-                                 mul_legacy(view_float(w_z0, 0u), ray_orig.x))));
+                        float2 data_z0 = view_float2(cbv_at(e_1_100, 360u));
+                        float2 data_z1 = view_float2(cbv_at(e_1_100, 376u));
+                        float2 data_z2 = view_float2(cbv_at(e_1_100, 392u));
+                        float2 data_z3 = view_float2(cbv_at(e_1_100, 408u));
+                        float start_zw = fadd(data_z3.y,
+                            fmad(data_z2.y, ray_orig.z,
+                            fmad(data_z1.y, ray_orig.y,
+                                 mul_legacy(data_z0.y, ray_orig.x))));
+                        float start_zn = fadd(data_z3.x,
+                            fmad(data_z2.x, ray_orig.z,
+                            fmad(data_z1.x, ray_orig.y,
+                                 mul_legacy(data_z0.x, ray_orig.x))));
                         float inv_szw = rcp_(start_zw);
                         float start_z = mul_legacy(start_zn, inv_szw);
 
@@ -1639,9 +1667,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     // ---- 0x7d9c-0x7e68: Set tile flag bit 14 if any pixel in the wave had the PCSS mark (-1) ----
     if (WaveActiveAnyTrue(mark) && WaveIsFirstLane())
     {
-        uint2 wh = raw_const(e_1_80, sh_1_80, 0x44u);
-        uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;
-        uint ny = (uint(asfloat(view_dword(wh, 1u))) + 15u) >> 4u;
+        uint2 target_words = view_words2(raw_const(e_1_80, sh_1_80, 0x44u));
+        uint nx = (uint(asfloat(target_words.x)) + 15u) >> 4u;
+        uint ny = (uint(asfloat(target_words.y)) + 15u) >> 4u;
         uint i = (nx * (tile_y >> 4u) + (tile_x >> 4u)) + ((ny * nx) << 1u);
         mark_tile(e_0_780, i); // 0x7e44-0x7e68: atomic masked update of the packed R32_UINT word.
     }
