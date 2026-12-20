@@ -30,12 +30,13 @@
 //! passes and frames read ([`Pending::lasting`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::drivercache;
+use crate::host::FastMap;
 use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -1187,15 +1188,23 @@ impl Binding {
     }
 
     #[inline]
-    pub(super) fn ready(&self) -> Option<&HostPipeline> {
+    fn cached(&self) -> Option<&HostPipeline> {
         // SAFETY: resolve only publishes a borrow from our own Pending's
         // boxed slot when eviction is permanently disabled. The Arc keeps
         // that slot alive for the lifetime of this borrow. Racing first
         // binds publish the same immutable address.
-        match unsafe { self.cached.load(Ordering::Acquire).as_ref() } {
-            Some(host) => Some(host),
-            None => self.resolve(),
-        }
+        unsafe { self.cached.load(Ordering::Acquire).as_ref() }
+    }
+
+    #[inline]
+    pub(super) fn peek(&self) -> Option<&HostPipeline> {
+        // Never publish a peek: the first real bind must still record history.
+        self.cached().or_else(|| peek(&self.pending))
+    }
+
+    #[inline]
+    pub(super) fn ready(&self) -> Option<&HostPipeline> {
+        self.cached().or_else(|| self.resolve())
     }
 
     #[inline(never)]
@@ -1218,11 +1227,7 @@ fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 if !p.computes() {
-                    super::created::note_drawn(&p.key);
-                }
-                if let Some(base) = &p.base {
-                    // The next start makes the variant with its pipeline ([`listed`]).
-                    super::created::note_quad(&base.key);
+                    super::created::note_drawn(&p.key, p.base.as_ref().map(|base| base.key.as_str()));
                 }
             }
         }
@@ -1235,11 +1240,7 @@ fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         #[cfg(feature = "diagnostics")]
         let _ = p.evidence.requested_at.set(Instant::now());
         if !p.computes() {
-            super::created::note_drawn(&p.key);
-        }
-        if let Some(base) = &p.base {
-            // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+            super::created::note_drawn(&p.key, p.base.as_ref().map(|base| base.key.as_str()));
         }
     }
     if ask_again(first, workers(), p.queue_state.load(Ordering::Relaxed)) {
@@ -2177,12 +2178,20 @@ fn quad_key(key: &str) -> String {
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<FastMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let map = shared.get_or_insert_with(FastMap::default);
+    // A replay hit needs no owned key. Leave the duplicate Pending (and
+    // its shader references) to drop after the guard on the way out.
+    if let Some(existing) = map.get(&p.key) {
+        return existing.clone();
+    }
+    let pending = Arc::new(p);
+    map.insert(pending.key.clone(), pending.clone());
+    pending
 }
 
 fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
@@ -2839,7 +2848,7 @@ impl StallWatch {
 const STALLED_TAIL: usize = 4;
 
 fn stalled_jobs(
-    map: &HashMap<String, Arc<Pending>>,
+    map: &FastMap<String, Arc<Pending>>,
     startup: bool,
 ) -> Option<Vec<(&'static str, Arc<Pending>)>> {
     // A single job can stall a full startup listing (#1142) before it
@@ -5522,7 +5531,7 @@ mod tests {
 
     #[test]
     fn stalled_tail_finds_a_single_startup_job_in_a_large_map() {
-        let mut map = HashMap::with_capacity(100_000);
+        let mut map = FastMap::with_capacity_and_hasher(100_000, Default::default());
         let done = Arc::new(Pending::new(Vec::new(), None));
         for i in 0..8192 {
             map.insert(i.to_string(), done.clone());
@@ -6013,6 +6022,8 @@ mod tests {
         let p = Arc::new(Pending::new(vec![test_shader("compute", "aa019efc022798de")], None));
         assert!(p.made.set(None).is_ok());
         let binding = Binding::new(p.clone());
+        assert!(binding.peek().is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
         assert!(binding.ready().is_none());
         let first = p.asked.load(Ordering::Relaxed);
         assert_ne!(first, u64::MAX);

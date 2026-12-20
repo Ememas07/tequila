@@ -28,7 +28,7 @@
 //! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_drawn`]). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
@@ -274,29 +274,38 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     }
 }
 
-/// A draw asked for the quad mask variant of the pipeline with `key`.
-pub(crate) fn note_quad(key: &str) {
-    if super::blobs::dir().is_none() {
-        return;
-    }
-    let key = Key::of(key);
-    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.quads.insert(key) {
-        noted.fresh_quads.push(key);
+impl Hints {
+    fn record(&mut self, key: Key, quad_base: Option<Key>) {
+        if self.drawn.insert(key) {
+            self.fresh_drawn.push(key);
+        }
+        if let Some(base) = quad_base && self.quads.insert(base) {
+            self.fresh_quads.push(base);
+        }
     }
 }
 
-/// A draw actually bound the graphics pipeline with `key`, so future runs
-/// preload its host PSO into RAM during startup.
-pub(crate) fn note_drawn(key: &str) {
+/// Publish both preload hints for a variant under one lock. The drawn
+/// file uses the variant key, the quad file its base pipeline's key.
+pub(super) fn note_drawn(key: &str, quad_base: Option<&str>) {
     if super::blobs::dir().is_none() {
         return;
     }
     let key = Key::of(key);
-    let mut noted = HINTS.lock().unwrap_or_else(|e| e.into_inner());
-    if noted.drawn.insert(key) {
-        noted.fresh_drawn.push(key);
-    }
+    let base = quad_base.map(Key::of);
+    HINTS.lock().unwrap_or_else(|e| e.into_inner()).record(key, base);
+}
+
+#[test]
+fn quad_hint_is_independent_of_prior_draw_history() {
+    let mut hints = Hints::default();
+    let (base, variant) = (Key([1; 16]), Key([2; 16]));
+    hints.record(base, None);
+    hints.record(variant, None);
+    hints.record(variant, Some(base));
+    hints.record(variant, Some(base));
+    assert_eq!(hints.fresh_drawn, [base, variant]);
+    assert_eq!(hints.fresh_quads, [base]);
 }
 
 /// Whether anything waits for a save.

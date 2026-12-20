@@ -37,6 +37,7 @@ use std::sync::atomic::{
 };
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The kinds of allocator: direct lists, copy queue lists, and compute queue lists.
@@ -53,41 +54,71 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] = [
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
-    /// An exclusive native recording. Check busy allocators without
-    /// acquiring their lease-state locks.
+    /// Only the owning Taken starts recordings. Any thread can close one.
     recording: AtomicBool,
+    pins: Pins,
+    /// Single writer (the recording thread), read by the last pin.
+    lists: AtomicU32,
     /// Its resets since it was made ([`retire_after`]).
     resets: AtomicU32,
-    state: Mutex<State>,
+    state: Mutex<Checkout>,
 }
 
-// SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// SAFETY: one thread owns the checkout and starts recordings. Release
+// on close pairs with Acquire on reuse. The final pin alone can recycle
+// the allocator, after both the owner and every list have let go.
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
 
+/// One pin for the owning Taken (if any), plus one per live list.
+/// Only the owner adds pins, while still holding its own. This keeps the
+/// checkout lock off both the per-list claim and ordinary landing paths.
 #[derive(Default)]
-struct State {
-    /// Rebound on checkout, including when borrowing another worker's surplus.
-    home: Option<Weak<Pool>>,
-    /// Leases out: lists recorded from it since its reset whose recording
-    /// is not done with.
-    leases: u32,
-    /// Includes closed lists whose leases have already been returned.
-    lists_since_reset: u32,
-    /// In a thread's allocators for the frame ([`Taken`]): lists may still
-    /// be opened on it.
-    taken: bool,
-    /// The last frame a list was opened on it, for the counts.
-    frame: u64,
+struct Pins(AtomicUsize);
+
+impl Pins {
+    fn start(&self, taken: bool) {
+        debug_assert_eq!(self.0.load(Relaxed), 0);
+        self.0.store(1 + usize::from(taken), Relaxed);
+    }
+
+    fn add_list(&self) {
+        let prev = self.0.fetch_add(1, Relaxed);
+        debug_assert!(prev > 0);
+    }
+
+    fn release(&self) -> bool {
+        if self.0.fetch_sub(1, Release) != 1 {
+            return false;
+        }
+        std::sync::atomic::fence(Acquire);
+        true
+    }
 }
 
-impl State {
-    fn finish(&mut self) -> (Option<Weak<Pool>>, u32) {
-        debug_assert!(!self.taken && self.leases == 0);
-        (self.home.take(), std::mem::take(&mut self.lists_since_reset))
+#[derive(Default)]
+struct Checkout {
+    home: Option<Weak<Pool>>,
+    frame: Option<u64>,
+}
+
+impl Pooled {
+    fn begin_list(&self) -> bool {
+        // No competing opener: the allocator is in exactly one TLS stack.
+        if self.recording.load(Acquire) {
+            return false;
+        }
+        self.recording.store(true, Relaxed);
+        self.pins.add_list();
+        self.lists.store(self.lists.load(Relaxed).saturating_add(1), Relaxed);
+        true
+    }
+
+    fn recycle(self: Arc<Self>) {
+        let home = self.state.lock().unwrap_or_else(|e| e.into_inner()).home.take();
+        let lists = self.lists.load(Relaxed);
+        free(self, home, lists);
     }
 }
 
@@ -116,21 +147,13 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
             self.pooled.recording.store(false, Release);
         }
-        state.leases -= 1;
-        if state.leases == 0 && !state.taken {
-            let (home, lists) = state.finish();
-            drop(state);
-            free(self.pooled.clone(), home, lists);
+        if self.pooled.pins.release() {
+            self.pooled.clone().recycle();
         }
     }
-}
-
-fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
-    pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // GPL-3.0-or-later adaptation from larp-more-better v0.6.1, allocators.rs.
@@ -164,13 +187,13 @@ struct Idle<T> {
 }
 
 struct FreeList<'a, T> {
-    items: Mutex<Vec<Idle<T>>>,
+    items: Mutex<SmallVec<[Idle<T>; 1]>>,
     idle: &'a AtomicUsize,
 }
 
 impl<'a, T> FreeList<'a, T> {
-    const fn new(idle: &'a AtomicUsize) -> Self {
-        Self { items: Mutex::new(Vec::new()), idle }
+    fn new(idle: &'a AtomicUsize) -> Self {
+        Self { items: Mutex::new(SmallVec::new()), idle }
     }
 
     fn put(&self, item: T, cap: usize, lazy: bool, reset: impl FnOnce(&T)) {
@@ -229,11 +252,7 @@ impl<T> Drop for FreeList<'_, T> {
 
 type Pool = FreeList<'static, Arc<Pooled>>;
 static IDLE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-static FREE: [Pool; 3] = [
-    Pool::new(&IDLE[DIRECT]),
-    Pool::new(&IDLE[COPY]),
-    Pool::new(&IDLE[COMPUTE]),
-];
+static FREE: std::sync::LazyLock<[Pool; 3]> = std::sync::LazyLock::new(|| IDLE.each_ref().map(Pool::new));
 
 /// Defer driver work on callers that may be recording. The submit reaper
 /// already owns completed leases off the recording path (host/submit_workers.rs).
@@ -345,6 +364,47 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_pin_recycles_once_across_frame_and_landing_races() {
+        let pins = Pins::default();
+        pins.start(false);
+        assert!(pins.release());
+        pins.start(true);
+        let winners = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..260 {
+                pins.add_list();
+            }
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    for _ in 0..87 {
+                        if pins.release() {
+                            winners.fetch_add(1, Relaxed);
+                        }
+                    }
+                });
+            }
+            if pins.release() {
+                winners.fetch_add(1, Relaxed);
+            }
+        });
+        assert_eq!(winners.load(Relaxed), 1);
+        pins.start(true);
+        assert!(!pins.release());
+        assert!(pins.release());
+    }
+
+    #[test]
+    fn affine_slot_recycles_inline() {
+        let idle = AtomicUsize::new(0);
+        let pool = FreeList::new(&idle);
+        for i in 0..260 {
+            pool.put(i, 96, true, |_| unreachable!());
+            assert!(!pool.items.lock().unwrap().spilled());
+            assert_eq!(pool.take(|_| {}), Some(i));
+        }
+    }
 
     #[test]
     fn reset_once_outside_the_lock_and_only_on_demand_when_lazy() {
@@ -533,12 +593,8 @@ impl Taken {
     fn let_go(&mut self) {
         for kind in &mut self.by_kind {
             drain_preserving_capacity(kind, |pooled| {
-                let mut state = lock(&pooled);
-                state.taken = false;
-                if state.leases == 0 {
-                    let (home, lists) = state.finish();
-                    drop(state);
-                    free(pooled, home, lists);
+                if pooled.pins.release() {
+                    pooled.recycle();
                 }
             });
         }
@@ -574,15 +630,14 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
+            let found = taken.by_kind[kind].iter().rev().find(|p| p.begin_list()).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
                     if affine() {
                         taken.homes[kind].get_or_insert_with(|| Arc::new(Pool::new(&IDLE[kind])));
                     }
-                    let p = take(kind, true, taken.homes[kind].as_ref())?;
-                    claim(&p, frame);
+                    let p = take(kind, frame, true, taken.homes[kind].as_ref())?;
                     taken.by_kind[kind].push(p.clone());
                     Ok(p)
                 }
@@ -590,9 +645,7 @@ fn open_with<T>(
         })
         .unwrap_or_else(|_| {
             // The thread is ending: one allocator for this list alone.
-            let p = take(kind, false, None)?;
-            claim(&p, frame);
-            Ok(p)
+            take(kind, frame, false, None)
         })?;
     let lease = Lease { pooled, recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
@@ -600,24 +653,9 @@ fn open_with<T>(
     Ok((lease, made))
 }
 
-/// Claims `pooled` for a list to record on, if none is recording on it.
-fn claim(pooled: &Pooled, frame: u64) -> bool {
-    if pooled.recording.load(Relaxed) || pooled.recording.swap(true, Acquire) {
-        return false;
-    }
-    let mut state = lock(pooled);
-    state.leases += 1;
-    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
-    if state.frame != frame {
-        state.frame = frame;
-        COUNTS[USED].fetch_add(1, Relaxed);
-    }
-    true
-}
-
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
-fn take(kind: usize, taken: bool, home: Option<&Arc<Pool>>) -> windows::core::Result<Arc<Pooled>> {
+fn take(kind: usize, frame: u64, taken: bool, home: Option<&Arc<Pool>>) -> windows::core::Result<Arc<Pooled>> {
     let kept = match home {
         Some(pool) => pool.take_affine(&FREE[kind], reset),
         None if !affine() => FREE[kind].take(reset),
@@ -637,14 +675,23 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Pool>>) -> windows::core::Re
                 allocator,
                 kind,
                 recording: AtomicBool::new(false),
+                pins: Pins::default(),
+                lists: AtomicU32::new(0),
                 resets: AtomicU32::new(0),
                 state: Mutex::default(),
             })
         }
     };
-    let mut state = lock(&pooled);
+    debug_assert!(!pooled.recording.load(Relaxed));
+    pooled.recording.store(true, Relaxed);
+    pooled.pins.start(taken);
+    pooled.lists.store(1, Relaxed);
+    let mut state = pooled.state.lock().unwrap_or_else(|e| e.into_inner());
     state.home = home.map(Arc::downgrade);
-    state.taken = taken;
+    if state.frame != Some(frame) {
+        state.frame = Some(frame);
+        COUNTS[USED].fetch_add(1, Relaxed);
+    }
     drop(state);
     Ok(pooled)
 }

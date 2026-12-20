@@ -810,12 +810,14 @@ impl Plan {
     }
 
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
+    #[inline]
     pub(crate) fn biased(&self, slot: u8) -> bool {
         self.biased[usize::from(slot / 64)] & 1 << (slot % 64) != 0
     }
 }
 
 impl Stage {
+    #[inline]
     pub(crate) fn translated(&self) -> &Translated {
         if self.lean {
             self.shader.unpromoted_translated(self.quad)
@@ -1013,6 +1015,7 @@ fn layer_constants_visibility(
 #[allow(dead_code)]
 impl HostPipeline {
     /// The W11 twin, if this pipeline has one.
+    #[inline]
     pub(crate) fn twin(&self) -> Option<&super::dual::Twin> {
         self.uber.as_ref()
     }
