@@ -513,15 +513,32 @@ fn expr_byte_align(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap
                 _ => 1,
             }
         }
+        &ExprDef::Cast { op, v, .. } => {
+            if cast_from_code(op) == Some(Cast::ZExt) {
+                expr_byte_align(m, v, exprs, memo)
+            } else {
+                1
+            }
+        }
         &ExprDef::Select { t, f, .. } => expr_byte_align(m, t, exprs, memo).min(expr_byte_align(m, f, exprs, memo)),
         ExprDef::PureCall { func, args } => {
-            // `binary.i32` UMax / UMin of two aligned values is aligned.
+            // `binary.i32` UMax / UMin of two aligned values is aligned;
+            // `tertiary.i32` IMad / UMad preserves gcd alignment.
             if func_name(m, *func) == "dx.op.binary.i32"
                 && let [op, a, b] = args.as_slice()
                 && matches!(const_of(*op), Some(39 | 40))
             {
                 let (a, b) = (*a, *b);
                 expr_byte_align(m, a, exprs, memo).min(expr_byte_align(m, b, exprs, memo))
+            } else if func_name(m, *func) == "dx.op.tertiary.i32"
+                && let [op, a, b, c] = args.as_slice()
+                && matches!(const_of(*op), Some(48 | 49))
+            {
+                let (a, b, c) = (*a, *b, *c);
+                let prod = expr_byte_align(m, a, exprs, memo)
+                    .saturating_mul(expr_byte_align(m, b, exprs, memo))
+                    .min(16);
+                prod.min(expr_byte_align(m, c, exprs, memo))
             } else {
                 1
             }
@@ -557,20 +574,62 @@ fn expr_u32_max(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap<Ex
                     _ => full,
                 },
                 Some(Bin::Add) if ha + hb <= full => ha + hb,
+                Some(Bin::Mul) => ha.checked_mul(hb).filter(|&p| p <= full).unwrap_or(full),
+                Some(Bin::Or | Bin::Xor) => {
+                    let up = |x: u64| u64::from(u32::MAX.checked_shr((x as u32).leading_zeros()).unwrap_or(0));
+                    (up(ha) | up(hb)).min(full)
+                }
                 _ => full,
             }
         }
+        &ExprDef::Cast { op, v, .. } => match cast_from_code(op) {
+            Some(Cast::ZExt) => expr_u32_max(m, v, exprs, memo),
+            _ => full,
+        },
         &ExprDef::Select { t, f, .. } => expr_u32_max(m, t, exprs, memo).max(expr_u32_max(m, f, exprs, memo)),
         ExprDef::PureCall { func, args } => {
-            // `binary.i32` UMin: at most either operand.
-            if func_name(m, *func) == "dx.op.binary.i32"
-                && let [op, a, b] = args.as_slice()
-                && const_of(*op) == Some(40)
-            {
-                let (a, b) = (*a, *b);
-                expr_u32_max(m, a, exprs, memo).min(expr_u32_max(m, b, exprs, memo))
-            } else {
-                full
+            let name = func_name(m, *func);
+            match (name, args.as_slice()) {
+                // `binary.i32` UMin (40) / UMax (39).
+                ("dx.op.binary.i32", [op, a, b]) if const_of(*op) == Some(40) => {
+                    let (a, b) = (*a, *b);
+                    expr_u32_max(m, a, exprs, memo).min(expr_u32_max(m, b, exprs, memo))
+                }
+                ("dx.op.binary.i32", [op, a, b]) if const_of(*op) == Some(39) => {
+                    let (a, b) = (*a, *b);
+                    expr_u32_max(m, a, exprs, memo).max(expr_u32_max(m, b, exprs, memo))
+                }
+                // `tertiary.i32` UMad (49): a * b + c without overflow.
+                ("dx.op.tertiary.i32", [op, a, b, c]) if const_of(*op) == Some(49) => {
+                    let (a, b, c) = (*a, *b, *c);
+                    let (ha, hb, hc) = (
+                        expr_u32_max(m, a, exprs, memo),
+                        expr_u32_max(m, b, exprs, memo),
+                        expr_u32_max(m, c, exprs, memo),
+                    );
+                    ha.checked_mul(hb)
+                        .and_then(|p| p.checked_add(hc))
+                        .filter(|&v| v <= full)
+                        .unwrap_or(full)
+                }
+                // `tertiary.i32` Ubfe (52): width and offset taken mod 32.
+                ("dx.op.tertiary.i32", [op, w, off, x]) if const_of(*op) == Some(52) => {
+                    let (w, off, x) = (*w, *off, *x);
+                    match const_of(w).map(|v| (v & 31) as u32) {
+                        Some(0) => 0,
+                        Some(w) => {
+                            if let Some(o) = const_of(off).map(|v| (v & 31) as u32) {
+                                let eff = w.min(32 - o);
+                                let field_max = (1u64 << eff) - 1;
+                                (expr_u32_max(m, x, exprs, memo) >> o).min(field_max)
+                            } else {
+                                (1u64 << w) - 1
+                            }
+                        }
+                        None => full,
+                    }
+                }
+                _ => full,
             }
         }
         _ => full,
@@ -2305,5 +2364,52 @@ mod tests {
         let mut l = lds;
         assert!(!s.m.preload_loop_uniform_lds(BASE.threads, &mut l, &mut d));
         assert_eq!(snapshot(&s.m), before);
+    }
+
+    #[test]
+    fn expr_align_and_max_handle_umad_ubfe_mul_or_zext() {
+        let mut s = Shader::new(false);
+        let i32t = s.t.i32;
+        let i8t = s.m.int(8);
+        let z0 = s.m.i32(0);
+        let ter = s.op(s.entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[z0, z0, z0]);
+        let bin = s.op(s.entry, "binary.i32", Attr::ReadNone, i32t, 39, &[z0, z0]);
+        let Op::Call(ter_f, _) = s.m.insts[match ter { V::Inst(i) => i as usize, _ => unreachable!() }].op else { unreachable!() };
+        let Op::Call(bin_f, _) = s.m.insts[match bin { V::Inst(i) => i as usize, _ => unreachable!() }].op else { unreachable!() };
+        let mut t = ExprTable::new();
+        let c = |t: &mut ExprTable, s: &mut Shader, v: u32| t.intern(ExprDef::Const(s.m.i32(v)), 0);
+        let (c0, c2, c4, c8, c12, c16, c39, c49, c52) = (
+            c(&mut t, &mut s, 0),
+            c(&mut t, &mut s, 2),
+            c(&mut t, &mut s, 4),
+            c(&mut t, &mut s, 8),
+            c(&mut t, &mut s, 12),
+            c(&mut t, &mut s, 16),
+            c(&mut t, &mut s, 39),
+            c(&mut t, &mut s, 49),
+            c(&mut t, &mut s, 52),
+        );
+        let k_big = c(&mut t, &mut s, 0x8000_0000);
+        let u8_k = t.intern(ExprDef::Const(s.m.int_const(i8t, 12)), 0);
+        let zext = t.intern(ExprDef::Cast { ty: i32t, op: Cast::ZExt as u8, v: u8_k }, 0);
+        let ubfe = t.intern(ExprDef::PureCall { func: ter_f, args: vec![c52, c4, c2, c12] }, 0);
+        let ubfe0 = t.intern(ExprDef::PureCall { func: ter_f, args: vec![c52, c0, c2, c12] }, 0);
+        let umad = t.intern(ExprDef::PureCall { func: ter_f, args: vec![c49, c4, c8, c16] }, 0);
+        let mul = t.intern(ExprDef::Bin { op: Bin::Mul as u8, a: c8, b: c4 }, 0);
+        let mul_ovf = t.intern(ExprDef::Bin { op: Bin::Mul as u8, a: k_big, b: c4 }, 0);
+        let or = t.intern(ExprDef::Bin { op: Bin::Or as u8, a: c8, b: c4 }, 0);
+        let umax = t.intern(ExprDef::PureCall { func: bin_f, args: vec![c39, c8, c12] }, 0);
+        let mut am = HashMap::new();
+        let mut mm = HashMap::new();
+        assert_eq!(expr_byte_align(&s.m, zext, &t, &mut am), 4);
+        assert_eq!(expr_byte_align(&s.m, umad, &t, &mut am), 16);
+        assert_eq!(expr_u32_max(&s.m, zext, &t, &mut mm), 12);
+        assert_eq!(expr_u32_max(&s.m, ubfe, &t, &mut mm), 3);
+        assert_eq!(expr_u32_max(&s.m, ubfe0, &t, &mut mm), 0);
+        assert_eq!(expr_u32_max(&s.m, umad, &t, &mut mm), 48);
+        assert_eq!(expr_u32_max(&s.m, mul, &t, &mut mm), 32);
+        assert_eq!(expr_u32_max(&s.m, mul_ovf, &t, &mut mm), u64::from(u32::MAX));
+        assert_eq!(expr_u32_max(&s.m, or, &t, &mut mm), 15);
+        assert_eq!(expr_u32_max(&s.m, umax, &t, &mut mm), 12);
     }
 }
