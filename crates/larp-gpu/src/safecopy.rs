@@ -644,33 +644,44 @@ fn private_heap_span(at: usize) -> Option<(usize, usize)> {
     Some((base, base.checked_add(info.RegionSize)?))
 }
 
-/// Only for the run-long reservations described by `regions::graphics_heap`.
-/// XMem uses private MEM_WRITE_WATCH memory for non-placeholder heaps.
-/// These private allocations cannot be replaced by physical-page views,
-/// and the title has no protection-changing call. Never cache a mapped
-/// view or an arbitrary window, even one that is readable right now.
+// Only for the run-long reservations described by `regions::graphics_heap`.
+// XMem uses private MEM_WRITE_WATCH memory for non-placeholder heaps.
+// These private allocations cannot be replaced by physical-page views,
+// and the title has no protection-changing call. Never cache a mapped
+// view or an arbitrary window, even one that is readable right now.
 #[cfg(target_arch = "x86_64")]
-fn private_graphics_heap(at: usize, end: usize, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
-    if at >= end || !in_heap(at, end) {
-        return false;
-    }
-    thread_local! {
-        static RUNS: std::cell::Cell<[(usize, usize); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
-    }
-    RUNS.with(|cache| {
-        let mut runs = cache.get();
-        if runs.iter().any(|&(base, limit)| base <= at && end <= limit) {
-            return true;
+thread_local! {
+    static RUNS: std::cell::Cell<[(usize, usize); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn cached_limit(at: usize) -> Option<usize> {
+    RUNS.with(|cache| cache.get().into_iter().find(|&(base, limit)| base <= at && at < limit).map(|r| r.1))
+}
+
+// VirtualQuery stops at allocation boundaries. Walk adjacent private runs
+// under the same mapping hold, without ever reading a partially proven span.
+#[cfg(target_arch = "x86_64")]
+fn private_graphics_heap(mut at: usize, end: usize) -> bool {
+    while at < end {
+        if let Some(limit) = cached_limit(at) {
+            at = limit;
+            continue;
         }
         let Some((base, limit)) = private_heap_span(at) else { return false };
-        if at < base || end > limit {
+        if at < base || limit <= at {
             return false;
         }
-        runs.rotate_right(1);
-        runs[0] = (base, limit);
-        cache.set(runs);
-        true
-    })
+        RUNS.with(|cache| {
+            let mut runs = cache.get();
+            runs.rotate_right(1);
+            runs[0] = (base, limit);
+            cache.set(runs);
+        });
+        at = limit;
+    }
+    true
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -732,11 +743,17 @@ fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce
         };
         // A source that views the runtime mapped show whole, asked while
         // the mapping holds still: a step's or any other reader's.
-        let shown = crate::titleviews::shown(src as usize, len);
-        let taken = if shown {
+        let at = src as usize;
+        let end = at + len;
+        // A cached private run cannot contain a mapped view. Recheck the
+        // registration even on hits, and keep the mapping hold across the copy.
+        let cached = at < end && cached_limit(at).is_some_and(|limit| end <= limit);
+        let taken = if !cached && crate::titleviews::shown(at, len) {
             how::VIEWS
-        } else if private_graphics_heap(src as usize, src as usize + len, in_heap) {
+        } else if at < end && in_heap(at, end) && (cached || private_graphics_heap(at, end)) {
             how::PRIVATE
+        } else if cached && crate::titleviews::shown(at, len) {
+            how::VIEWS
         } else {
             // Known readable (0 = read-only by us, 4 = committed non-absent title view
             // memory open for writing; guaranteed never a thread stack guard page).
@@ -902,6 +919,20 @@ mod copy_tests {
 
     fn has_avx2() -> bool {
         std::arch::is_x86_feature_detected!("avx2")
+    }
+
+    #[test]
+    fn adjacent_private_runs_require_complete_coverage() {
+        RUNS.set([(100, 120), (120, 140), (140, 160), (161, 180)]);
+        assert_eq!(cached_limit(99), None);
+        assert_eq!(cached_limit(120), Some(140));
+        assert_eq!(cached_limit(160), None);
+        let before = PRIVATE_QUERIES.get();
+        assert!(private_graphics_heap(105, 160));
+        assert_eq!(PRIVATE_QUERIES.get(), before);
+        assert!(!private_graphics_heap(105, 170));
+        assert_eq!(PRIVATE_QUERIES.get(), before + 1);
+        RUNS.set([(0, 0); 4]);
     }
 
     #[test]

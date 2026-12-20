@@ -1441,7 +1441,8 @@ fn hot() -> Option<std::time::Duration> {
     })
 }
 
-static GUARDS: RwLock<Guards> = RwLock::new(Guards {
+static GUARDS: RwLock<Guards> = RwLock::new(EMPTY_GUARDS);
+const EMPTY_GUARDS: Guards = Guards {
     protected: PageBits::new(),
     clean: PageBits::new(),
     absent: PageBits::new(),
@@ -1453,7 +1454,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     views: PageBits::new(),
     guarded_at: BTreeMap::new(),
     hot: BTreeMap::new(),
-});
+};
 
 const BITS_WORDS: usize = 1 << 10;
 const BITS_PIECES: usize = 1 << 15;
@@ -2216,11 +2217,9 @@ pub(crate) fn views_mapped(at: usize, len: usize) {
 /// Not if the guards' lock is held (by this thread, or another): the
 /// caller reads through the kernel.
 ///
-/// 0 if it is; else why not: 1 the guards'
-/// lock is held, 2 some block is view memory the guards know but not
-/// read-only by us now (open for writing, absent, an alias), 3 some block
-/// is memory the guards do not keep (write-watched heaps, windows outside
-/// title memory, anything else).
+/// 0 for protected blocks, 1 for a busy lock, 2 for a known range
+/// containing absent blocks, 3 for unknown memory, 4 for known present
+/// blocks including writable views and aliases.
 pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if len == 0 {
         return 3;
@@ -2231,33 +2230,49 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return 1,
     };
-    if g.protected.all(first, last) {
-        return 0;
-    }
-    // Check if every block is known non-absent title memory (e.g. open for writing
-    // PAGE_READWRITE or covered view): safe for in-place VEH-guarded read (never
-    // a thread stack PAGE_GUARD). Returns 4 so safecopy can avoid ReadProcessMemory.
-    let mut all_known = true;
-    let mut any_absent = false;
-    for b in first..last {
-        if g.absent.contains(&b) {
-            any_absent = true;
-            continue;
+    g.read_reason(first, last)
+}
+
+impl Guards {
+    fn read_reason(&self, first: usize, last: usize) -> u8 {
+        if last == first + 1 {
+            return if self.protected.contains(&first) {
+                0
+            } else if self.absent.contains(&first) {
+                2
+            } else if self.views.contains(&first) || self.covered.contains(&first)
+                || self.alias.contains_key(&first) || self.alias_of.contains_key(&first)
+            {
+                4
+            } else {
+                3
+            };
         }
-        let known_present = g.protected.contains(&b)
-            || g.views.contains(&b)
-            || g.is_covered(b, b + 1)
-            || g.alias.contains_key(&b)
-            || g.alias_of.contains_key(&b);
-        if !known_present {
-            all_known = false;
-            break;
+        if self.protected.all(first, last) {
+            return 0;
         }
-    }
-    if all_known {
+        if last > PAGE_LIMIT {
+            return 3;
+        }
+        // Combine up to 64 blocks per word. Only the bits missing from all
+        // four maps need a tree lookup. Unknown still outranks absent.
+        let mut any_absent = false;
+        for (lo, hi) in PageBits::spans(first, last, LEAF_PAGES) {
+            let maps = [&self.absent, &self.views, &self.covered, &self.protected].map(|bits| bits.leaf(lo));
+            for (i, mask) in PageBits::words(lo, hi) {
+                let [absent, views, covered, protected] = maps.map(|leaf| leaf.map_or(0, |words| words[i]));
+                any_absent |= absent & mask != 0;
+                let mut missing = mask & !(absent | views | covered | protected);
+                while missing != 0 {
+                    let block = lo / LEAF_PAGES * LEAF_PAGES + i * 64 + missing.trailing_zeros() as usize;
+                    if !self.alias.contains_key(&block) && !self.alias_of.contains_key(&block) {
+                        return 3;
+                    }
+                    missing &= missing - 1;
+                }
+            }
+        }
         if any_absent { 2 } else { 4 }
-    } else {
-        3
     }
 }
 
@@ -3402,6 +3417,29 @@ mod watch_tests {
     use windows_sys::Win32::System::Memory::{
         CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
     };
+
+    #[test]
+    fn read_reasons_cover_mixed_words_aliases_and_holes() {
+        let mut g = EMPTY_GUARDS;
+        for edge in [64, LEAF_PAGES, DIR_PAGES] {
+            let (start, end) = (edge - 33, edge + 69);
+            g.views.insert_range(start, edge);
+            g.covered.insert_range(edge + 2, end);
+            g.alias.entry(edge).or_default().insert(start);
+            g.alias_of.entry(edge + 1).or_default().insert(start);
+            assert_eq!(g.read_reason(start, end), 4);
+            assert_eq!(g.read_reason(start - 1, end), 3);
+            g.absent.insert(edge - 1);
+            assert_eq!(g.read_reason(edge - 1, edge), 2);
+            assert_eq!(g.read_reason(edge, edge + 1), 4);
+            assert_eq!(g.read_reason(end, end + 1), 3);
+            assert_eq!(g.read_reason(start, end), 2);
+            assert_eq!(g.read_reason(start, end + 1), 3);
+            g.protected.insert_range(start, end);
+            assert_eq!(g.read_reason(start, end), 0);
+        }
+        assert_eq!(g.read_reason(PAGE_LIMIT - 1, PAGE_LIMIT + 1), 3);
+    }
 
     #[test]
     fn page_bits_sparse_addresses_and_boundaries() {
