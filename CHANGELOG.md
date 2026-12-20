@@ -1,23 +1,48 @@
 # Changelog — Tequila
 
-## v0.5.0 (2026-12-20) — Smoother, new Vice look, launcher in 14 languages
+## v0.5.0 (2026-12-20) — Smoother, lighter on the CPU, new Vice look, launcher in 14 languages
 
-Built on v0.4.3. Not every fix below has been confirmed in game yet: if one is still there for you, send a screenshot and a Support Bundle from the launcher.
+Built on v0.4.3, with VODKA v0.8.0/v0.8.1 and larp-more-better v0.7.0 work adapted in. Not every fix below has been confirmed in game yet: if one is still there for you, send a screenshot and a Support Bundle from the launcher.
 
-**Your shaders and pipelines will be rebuilt once:** the shader translator changed.
+**Your shaders and pipelines will be rebuilt once:** the shader translator and the shader cache identity changed.
 
-### Fixed
+### Fixed — smoothness and streaming
 - **Stutters (frame hitches), worst while the world streams in:** deferred command-list translation ("thin") is now off by default. In a warm-cache A/B it removed every `thin_wait` hitch (29.8 to 11.9 hitches per minute) with the same average FPS. `LARP_DEFER_LISTS=1` turns it back on.
 - **Distant building lights loading late in a plane or a fast car:** background streaming reads at normal I/O priority and night pipelines are kept in memory. `LARP_DSTORAGE_LOW_IO_PRIO=1` and `LARP_COLD_PSO_EVICT=1` bring the old behaviour back.
+- **Road textures loading late when driving fast:** urgent DirectStorage requests go first and redundant streaming work is skipped during bursts.
+- **Textures stuck half-loaded:** a streamed texture whose read failed or finished partly is read again and repaired, and in-flight streaming slots are no longer reused before DirectStorage is done with them.
+- **FPS drop when aiming with a scope or binoculars:** CPU fence waits no longer settle every frame in flight.
+- **Low physical RAM:** the driver shader cache is trimmed again every 30 s while RAM pressure lasts.
+
+### Fixed — visuals
 - **Black squares / blotches in the sky and with DLSS below Native:** the ray-tile sort shaders now wait for the whole group before their wave scan (larp-more-better v0.7.0). `LARP_F1_FAST_SCAN=0` restores the v0.4.3 behaviour.
 - **Flickering object textures on RTX 50 cards:** constants read at a computed offset are no longer promoted to root constants, which had no bounds check. `LARP_PROMOTED_CBV_BOUNDS=0` turns the guard off.
-- **Moving light on trees and grass at night:** distant street lamps are sampled as cube arrays again.
-- **Crash or 30 s hang while working out at the gym:** the dynamic descriptor heap no longer fragments, and DLSS Frame Generation never presents without its depth and motion inputs.
-- **FPS drop when aiming with a scope or binoculars:** CPU fence waits no longer settle every frame in flight.
-- **XeSS Frame Generation:** starts on NVIDIA and AMD, falls back to FSR FG when Intel's proxy fails, and presents without tearing (`LARP_XESS_ALLOW_TEARING=1` restores tearing).
-- **Opening the phone paused DLSS 5** for 300 frames on 16 GB cards.
-- **Road textures loading late when driving fast.**
+- **Moving light on trees and grass at night:** distant street lamps are sampled as cube arrays again, and the GI probe spacing no longer stays stuck at the Ultra value after switching to High. A Global Illumination change in F10 now applies at the next start.
+- **Reflections, sampler sharpness and the RT fallback:** filtering and sharpness fixes, and lamp and decal shader rules corrected.
+- **Ray tracing shaders** no longer read hit data of a ray that hit nothing (VODKA v0.8.0), and terrain texture indices are clamped.
+- **GPU barrier ordering:** some merged barriers could drop a wait the game asked for (possible flicker or corruption); they no longer do.
 - **Weather stuck on one cycle:** the weather fix (larp-more-better v0.7.0) is now on by default. `LARP_WEATHER_FIX=0` or the launcher toggle turns it off.
+
+### Fixed — stability and frame generation
+- **Crash or 30 s hang while working out at the gym:** the dynamic descriptor heap no longer fragments, and DLSS Frame Generation never presents without its depth and motion inputs.
+- **XeSS Frame Generation:** starts on NVIDIA and AMD, falls back to FSR FG when Intel's proxy fails, presents without tearing (`LARP_XESS_ALLOW_TEARING=1` restores tearing), and now gets correct XeLL frame markers and frame times, so it paces like DLSS FG.
+- **Opening the phone paused DLSS 5** for 300 frames on 16 GB cards.
+- **Overlay and mod windows** (Discord, Steam, etc.) are no longer taken for the game window (VODKA v0.8.0).
+- **Ultrawide:** the patch is applied before any hook runs, so it no longer races with image loading.
+- **GPU crashes** now write one DRED report to the log, so Support Bundles explain them.
+- **Map:** keyboard navigation works again.
+
+### Improved — CPU and performance
+- **Intel CPUs (and any CPU without SSE4a):** an instruction the game runs every frame (`insertq`) raised thousands of exceptions a second; it is now patched to native code where it first runs (VODKA v0.8.0 / larp-more-better v0.7.0). `LARP_PATCH_INSERTQ=0` turns it off.
+- **Thread placement:** spin loops calibrated for Intel 12th gen and later, Intel and Ryzen placement tuned, and on Ryzen with two CCDs (e.g. 9950X3D) frame threads stay on the V-Cache CCD.
+- **Reflex** pacing adapts to CPU load (`LARP_REFLEX_CPU_SLEEP=always/never` overrides it).
+- **Fewer CPU stalls:** the global table lock is now per block (VODKA v0.8.0), native command lists close on the recording worker, and idle join and audio work is skipped.
+- **Audio:** tiled reverb, parallel audio, faster SILK and XMA decoding, faster BC7 (VODKA v0.8.0 / larp-more-better v0.7.0).
+- **GPU:** about thirty replacement shaders tuned one by one, translator optimisations, cheaper DLSS input cleaning (one pass instead of two).
+
+### Improved — VRAM
+- **8 GB and 12 GB cards and long sessions:** VODKA v0.8.0/v0.8.1 memory changes, smaller ray tracing slabs on cards under 10 GB, idle Ray Reconstruction guides and frame generation copies released, idle texture memory and unused pipelines released (`LARP_VRAM_TRIM=0` turns it off).
+- **Launcher:** Auto ultrawide estimates VRAM at the native resolution, and F9 shows fractional VRAM.
 
 ### New look
 - **Vice theme:** night navy, violet and plum panels in the launcher and in game, with a neon frame-time graph in F9.
@@ -25,16 +50,17 @@ Built on v0.4.3. Not every fix below has been confirmed in game yet: if one is s
 - **Cleaner type and no outlines:** Unbounded display type for headings, tabs and big numbers; outlines and rims removed everywhere.
 - **New launcher background art.**
 
-### Improved
-- **Launcher languages:** a Language option in Appearance with 14 languages plus Auto (system language). In-game F9/F10 stays in English for now.
-- **Low physical RAM:** the driver shader cache is trimmed again every 30 s while RAM pressure lasts.
-- **VRAM on 8 GB and 12 GB cards and in long sessions:** VODKA v0.8.0/v0.8.1 memory changes, plus idle texture memory and unused pipelines released (`LARP_VRAM_TRIM=0` turns it off).
-- **Performance:** about thirty replacement shaders tuned one by one, translator optimisations, VODKA v0.8.0 CPU and audio work.
-- **Ryzen with two CCDs (e.g. 9950X3D):** frame threads stay on the V-Cache CCD.
-- **Launcher:** portable mode (`tequila-portable.txt` beside the launcher), safer DLL loading, F9 shows fractional VRAM.
-- **Shader cache:** profiles imported from VODKA no longer write Tequila's shaders into VODKA's own cache folder.
+### Launcher
+- **Languages:** a Language option in Appearance with 14 languages plus Auto (system language). In-game F9/F10 stays in English for now.
+- **Updates:** the version check survives GitHub rate limits, and downloads are verified.
+- **Portable mode** (`tequila-portable.txt` beside the launcher, VODKA portable markers recognised too), safer DLL loading, hardened PS5 Pro preset.
+- **Shader cache:** profiles imported from VODKA no longer write Tequila's shaders into VODKA's own cache folder, and the cache identity follows the effective settings (VODKA v0.8.1).
+
+### Controllers
 - **DualSense:** speaker peak limiter and live controller lighting.
-- **Opt-in, off by default:** raw sun and lamp shadows for Ray Reconstruction (`LARP_RAW_SHADOWS=1`), submit-ahead worker (`LARP_SUBMIT_AHEAD=1`), offline achievements.
+
+### Opt-in, off by default
+- Raw sun and lamp shadows for Ray Reconstruction (`LARP_RAW_SHADOWS=1`), submit-ahead worker (`LARP_SUBMIT_AHEAD=1`), RenoDX HDR hook (`LARP_RENODX=1`), offline achievements.
 
 ### Known issues
 - Some tiled cloud / sky rectangles can still appear: the same issue is open upstream in VODKA.

@@ -21,8 +21,9 @@
 - **New Vice look:** night navy/violet/plum launcher and in-game overlay, Unbounded display type, no outlines, neon F9 frame-time graph, new background art. F10 now works with the mouse.
 - **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
 - **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
-- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation on NVIDIA and AMD, DLSS 5 no longer paused by the phone.
-- **Memory & CPU:** VODKA v0.8.0/v0.8.1 memory, CPU and audio work, about thirty shaders tuned, V-Cache CCD pinning on dual-CCD Ryzen.
+- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation on NVIDIA and AMD with proper pacing, DLSS 5 no longer paused by the phone, overlay windows no longer taken for the game window.
+- **Lighter on the CPU:** Intel CPUs no longer take thousands of exceptions a second on a console instruction, per-block global table lock, Reflex pacing that follows CPU load, faster audio, V-Cache CCD pinning on dual-CCD Ryzen.
+- **Memory:** VODKA v0.8.0/v0.8.1 VRAM work, smaller RT slabs under 10 GB, idle DLSS/RR/FG buffers released, about thirty shaders tuned.
 
 Full release history: [CHANGELOG.md](CHANGELOG.md).
 
