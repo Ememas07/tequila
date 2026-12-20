@@ -1954,6 +1954,7 @@ struct PlaceholderSlot {
 struct PromotedTableSlot {
     slot: u32,
     bias: u32,
+    mip_stamp: u64,
     /// A texture write expires readiness, leaving the descriptor and any
     /// bundle that copied it intact. Other steady lifetimes are in the key.
     steady: Option<Steady>,
@@ -1962,7 +1963,7 @@ struct PromotedTableSlot {
 
 impl PromotedTableSlot {
     fn buffer(slot: u32, bias: u32) -> Self {
-        Self { slot, bias, steady: Some(Steady::Read), texture_writes: 0 }
+        Self { slot, bias, mip_stamp: 0, steady: Some(Steady::Read), texture_writes: 0 }
     }
 
     fn reuse(
@@ -12144,6 +12145,10 @@ impl State {
         (slot, bias)
     }
 
+    fn cached_table_view(&mut self, key: (usize, u32, u32, u8), mip_stamp: u64) -> Option<&mut PromotedTableSlot> {
+        self.table_srv_slot_cache.get_mut(&key).filter(|slot| slot.mip_stamp == mip_stamp)
+    }
+
     fn cached_placeholder(&self, key: (usize, u32, u32, u8), steady_out: &mut bool) -> Option<(u32, u32)> {
         let cached = self.placeholder_slots.get(&key)?;
         *steady_out = false;
@@ -12439,7 +12444,11 @@ impl State {
             return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out);
         };
         let slot_key = (heap_key, r.i, r.generation, if uav { base_shape } else { encoded_shape });
-        if let Some(cached) = self.table_srv_slot_cache.get_mut(&slot_key) {
+        // A mip exchange can change the texture without changing the
+        // record or moving any staged slot. Sample before making the view
+        // so a concurrent exchange forces a retry on the next bind.
+        let mip_stamp = stage::fallback_mip_stamp(&view);
+        if let Some(cached) = self.cached_table_view(slot_key, mip_stamp) {
             let binding = cached
                 .reuse(kind, already_readable, list.texture_writes(), || readable(list, kind, &view, None))
                 .ok()?;
@@ -12517,7 +12526,7 @@ impl State {
         let actual = host.slot_shape(slot);
         if actual == base_shape {
             let bias = if is_raw_view { u32::from(host.slot_shift(slot)) } else { 0 };
-            let binding = PromotedTableSlot { slot, bias, steady, texture_writes: list.texture_writes() };
+            let binding = PromotedTableSlot { slot, bias, mip_stamp, steady, texture_writes: list.texture_writes() };
             inc_promoted_table_srv(if is_raw_srv { 3 } else { 6 });
             return Some(self.bind_promoted_held(slot_key, binding, made, uav, steady_out));
         }
@@ -16869,6 +16878,34 @@ mod tests {
     }
 
     #[test]
+    fn fallback_mip_exchange_requires_a_new_descriptor_without_moving_staged_slots() {
+        use crate::descriptor::stage;
+        let handle = crate::mips::HANDLE | (1 << 24) | 8917;
+        let view = |address: u64| {
+            let mut desc = [0; 16];
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            View::Placed(false, [3; 14], desc)
+        };
+        let mut state = State::default();
+        let key = (7, 4, 1, 2);
+        let stamp = || stage::fallback_mip_stamp(&view(handle));
+        let other = stage::fallback_mip_stamp(&view(handle + 1));
+        state.prepare_table_srv_cache((12, 4), 2, 1);
+        let old = PromotedTableSlot { slot: 18, bias: 0, mip_stamp: stamp(), steady: None, texture_writes: 0 };
+        state.bind_promoted_held(key, old, HeldViewKind::Made, false, &mut true);
+        assert_eq!(state.cached_table_view(key, stamp()).unwrap().slot, 18);
+        stage::mips_changed(&[handle]);
+        state.prepare_table_srv_cache((12, 4), 2, 1);
+        assert!(state.cached_table_view(key, stamp()).is_none());
+        assert_eq!(stage::fallback_mip_stamp(&view(handle + 1)), other);
+        assert_eq!(stage::fallback_mip_stamp(&view(0x1000)), 0);
+        let new = PromotedTableSlot { slot: 19, mip_stamp: stamp(), ..old };
+        state.bind_promoted_held(key, new, HeldViewKind::Made, false, &mut true);
+        assert_eq!(state.cached_table_view(key, stamp()).unwrap().slot, 19);
+    }
+
+    #[test]
     fn promoted_texture_write_refreshes_only_texture_readiness_and_keeps_both_slots() {
         let mut state = State::default();
         let buffer = (7, 3, 1, 11);
@@ -16877,7 +16914,7 @@ mod tests {
         state.table_srv_slot_cache.insert(buffer, PromotedTableSlot::buffer(17, 4));
         state.table_srv_slot_cache.insert(
             texture,
-            PromotedTableSlot { slot: 18, bias: 0, steady: Some(Steady::Texture), texture_writes: 8 },
+            PromotedTableSlot { slot: 18, bias: 0, mip_stamp: 0, steady: Some(Steady::Texture), texture_writes: 8 },
         );
         let mut reads = 0;
         for writes in [8, 9, 9] {
@@ -16898,7 +16935,7 @@ mod tests {
 
     #[test]
     fn promoted_table_hits_repeat_unsteady_reads_and_writes_unless_staged() {
-        let mut slot = PromotedTableSlot { slot: 17, bias: 4, steady: None, texture_writes: 0 };
+        let mut slot = PromotedTableSlot { slot: 17, bias: 4, mip_stamp: 0, steady: None, texture_writes: 0 };
         let mut reads = 0;
         for _ in 0..2 {
             let binding = slot.reuse(ResourceType::Srv, false, 0, || {
@@ -19539,7 +19576,7 @@ mod promoted_stage_cache_tests {
         let slot = state.singles.take(HELD_KEY.0).unwrap();
         let (kind, resource) = HeldViewKind::resolve(&View::Shader(1, None), ready.then_some(slot), || slot);
         holds.push(resource);
-        let binding = PromotedTableSlot { slot, bias: 0, steady: Some(Steady::Texture), texture_writes: 5 };
+        let binding = PromotedTableSlot { slot, bias: 0, mip_stamp: 0, steady: Some(Steady::Texture), texture_writes: 5 };
         state.bind_promoted_held(HELD_KEY, binding, kind, false, steady)
     }
 
@@ -19712,7 +19749,7 @@ mod promoted_stage_cache_tests {
                 let slot = if published { 10 } else { 9 };
                 // Even a successful readability check cannot repair a slot
                 // that was already published with a stand-in.
-                let binding = PromotedTableSlot { slot, bias, steady: Some(Steady::Texture), texture_writes: 5 };
+                let binding = PromotedTableSlot { slot, bias, mip_stamp: 0, steady: Some(Steady::Texture), texture_writes: 5 };
                 assert_eq!(state.bind_promoted_held(key, binding, kind, false, steady), (slot, 0));
                 assert_eq!(*steady, published);
                 if published { REAL_SRV } else { NULL_SRV }
@@ -19734,7 +19771,7 @@ mod promoted_stage_cache_tests {
         let described = |state: &mut State, steady: &mut bool| {
             let (kind, ()) = HeldViewKind::resolve(&View::Shader(0, None), None, || ());
             assert_eq!(kind, HeldViewKind::DescribedNull);
-            let binding = PromotedTableSlot { slot: 9, bias: 0, steady: Some(Steady::Any), texture_writes: 5 };
+            let binding = PromotedTableSlot { slot: 9, bias: 0, mip_stamp: 0, steady: Some(Steady::Any), texture_writes: 5 };
             state.bind_promoted_held(key, binding, kind, false, steady);
             NULL_SRV
         };
