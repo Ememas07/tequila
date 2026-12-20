@@ -50,7 +50,7 @@
 //   infinite or NaN (y and x are integers below 2^32; 1 / h and 1 / w, h and w from 1 to 65536, are finite
 //   and above 0), and a zero product is +0 either way.
 // Bounds kept: a slot from a list, min 999999; the volume dwords' offsets, 44 k + 4 i for k up to n (a dword
-// of the buffer, unbounded in the listing), the wrap test and min 2147483584; the tile list's element,
+// of the buffer, unbounded in the listing), the equivalent pre-add clamp; the tile list's element,
 // 2 c + g (0x44, 0x48; c a constant the listing does not bound), min 134217727; the constant views'
 // offsets, min 2147483584 alone, as the translation has it.
 //
@@ -95,8 +95,8 @@ uint cbv_base(uint e) { return (e >> 31u) != 0u ? e << 4u : 0u; }
 // The dword at byte `off` of the title's view, through its raw view beginning `shift` bytes before it.
 uint shifted_load(ByteAddressBuffer v, uint shift, uint off)
 {
-    uint at = off + shift;
-    return v.Load(min(at < shift ? off : at, MAX_BYTE));
+    // shift <= 12. On overflow the original fallback off also exceeds MAX_BYTE.
+    return v.Load(min(off, MAX_BYTE - shift) + shift);
 }
 
 [numthreads(16, 16, 1)]
