@@ -309,7 +309,11 @@ const VERIFY_EQUAL: usize = 38;
 const VERIFY_DIFFERENT: usize = 39;
 #[cfg(feature = "diagnostics")]
 const VERIFY_SKIPPED: usize = 40;
-const N: usize = 41;
+#[cfg(feature = "diagnostics")]
+const STAGING_JOINED: usize = 41;
+#[cfg(feature = "diagnostics")]
+const STAGING_PADDING: usize = 42;
+const N: usize = 43;
 
 static EVER: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -440,7 +444,7 @@ pub(crate) struct Back {
     /// Holds the card buffer until the copy has run.
     shadow: Arc<Shadow>,
     buffer: ID3D12Resource,
-    /// Sorted, joined ranges copied, as offsets in the object.
+    /// Exact sorted, joined ranges to land, as offsets in the object.
     ranges: Vec<(usize, usize)>,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
@@ -532,17 +536,83 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
     out
 }
 
+/// Combine dense rows in the submission's private read-back buffer only.
+/// Both buffers cover the entire object, and the source dependency is
+/// buffer-wide. Charge each gap to the following row, at most one pitch
+/// alignment and at most 1/8 of that row. Never widen the first or last
+/// endpoint or alter Back::ranges (landing, hashes and write tracking).
+fn staging_spans(mut ranges: &[(usize, usize)]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    std::iter::from_fn(move || {
+        let (&(from, mut to), rest) = ranges.split_first()?;
+        ranges = rest;
+        while let Some((&(next, end), rest)) = ranges.split_first() {
+            let limit = ((end - next) / 8).min(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize);
+            if next - to > limit {
+                break;
+            }
+            to = end;
+            ranges = rest;
+        }
+        Some((from, to))
+    })
+}
+
 /// The caller established the copy-source dependency alongside the
-/// texture brackets. Keep the GPU intervals identical to CPU landing.
+/// texture brackets. The private buffer is leased until completion.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Back]) {
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
         for c in copies {
-            for &(from, to) in &c.ranges {
+            #[cfg(feature = "diagnostics")]
+            let mut staged = (0, 0);
+            for (from, to) in staging_spans(&c.ranges) {
                 list.CopyBufferRegion(&c.buffer, from as u64, c.source(), from as u64, (to - from) as u64);
+                #[cfg(feature = "diagnostics")]
+                {
+                    staged.0 += 1;
+                    staged.1 += (to - from) as u64;
+                }
             }
+            #[cfg(feature = "diagnostics")]
+            if staged.0 < c.ranges.len() {
+                add(STAGING_JOINED, (c.ranges.len() - staged.0) as u64);
+                add(STAGING_PADDING, staged.1 - c.bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn staging_groups_pitch_padding_but_lands_only_boxed_rows() {
+    let rows = [(8, 248), (264, 504), (520, 760), (792, 1032)];
+    let mut staged = [0u8; 1040];
+    let mut guest = [1u8; 1040];
+    let spans: Vec<_> = staging_spans(&rows).collect();
+    assert_eq!(spans, [(8, 760), (792, 1032)]);
+    for (from, to) in spans {
+        staged[from..to].fill(2);
+    }
+    for (from, to) in rows {
+        guest[from..to].copy_from_slice(&staged[from..to]);
+    }
+    for (i, byte) in guest.into_iter().enumerate() {
+        assert_eq!(byte, if rows.iter().any(|&(a, b)| (a..b).contains(&i)) { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn sparse_staging_keeps_gaps_and_bounds_extra_traffic() {
+    assert_eq!(staging_spans(&[]).count(), 0);
+    let sparse = [(0, 4), (5, 9), (266, 4362), (usize::MAX - 64, usize::MAX)];
+    assert!(staging_spans(&sparse).eq(sparse));
+    for size in [1, 8, 31, 128, 2048, 4096] {
+        for gap in [1, 4, 16, 255, 256, 257] {
+            let start = 1 + gap;
+            let ranges = [(0, 1), (start, start + size)];
+            let bytes: usize = staging_spans(&ranges).map(|(a, b)| b - a).sum();
+            assert_eq!(bytes, 1 + size + if gap <= 256 && gap * 8 <= size { gap } else { 0 });
         }
     }
 }
@@ -864,6 +934,10 @@ pub(super) fn report(frames: f64) {
         h.1 += rb.len as u64;
     }
     let landed = d[LANDED] + d[GONE] + d[NOT_MAPPED];
+    tracing::debug!(
+        "  readback staging per frame removed {:.2} CopyBufferRegion calls with {:.0} bytes of private padding",
+        per(STAGING_JOINED), per(STAGING_PADDING),
+    );
     tracing::debug!(
         "  copies back of readback objects (the GPU's from their creation, copied back behind the submissions that \
          write them; never refreshed or asked about): now {} in the coherent heap ({:.3} MB), {} in the write-combined \

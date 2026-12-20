@@ -868,7 +868,8 @@ mod tests {
             }
             let source = Arc::new(HostTexture::own(texture.unwrap(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32));
             source.stated(barriers::WHOLE, barriers::LAYOUT_COPY_DEST);
-            // Two owed destinations, one source transition and one buffer range.
+            // Two owed destinations, one source transition and two dense
+            // buffer ranges with a gap that must not land in guest memory.
             let targets = [(); 2].map(|_| {
                 let block = Block::make(256).unwrap();
                 let k = Arc::new(Kept {
@@ -900,9 +901,12 @@ mod tests {
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                 };
                 list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                list.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 4);
+                // Give the gap a nonzero value on the GPU so an accidental
+                // landing of the padded staging span is observable.
+                list.list.CopyBufferRegion(&shadow.buffer, 0, &upload, 0, 72);
             }
             shadow.gpu_writes(&list, start as u64, 4);
+            shadow.gpu_writes(&list, (start + 8) as u64, 64);
             barriers::wait(&list, barriers::Wait::CopyAfter);
             list.close();
             let number = 1 + u64::from(compute);
@@ -931,7 +935,10 @@ mod tests {
                 host.device.GetDeviceRemovedReason().unwrap();
             }
             list.land_readbacks_for_test();
-            assert_eq!(&guest[..5], &[byte, byte, byte, byte, 0]);
+            assert_eq!(&guest[..4], &[byte; 4]);
+            assert_eq!(&guest[4..8], &[0; 4]);
+            assert_eq!(&guest[8..72], &[byte; 64]);
+            assert_eq!(guest[72], 0);
             for k in targets {
                 // SAFETY: committed readback mapping still owned by k, GPU fence completed.
                 assert_eq!(unsafe { std::slice::from_raw_parts(k.data as *const u8, 256) }, &[byte; 256]);

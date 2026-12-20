@@ -401,8 +401,8 @@ pub(crate) fn behind<'a>(
     // A list with no keys cannot supply a source, even for an owed copy.
     let kept = buffers::written(texture_writers, &textures);
     // readbacks::copies groups all lists by live object generation and
-    // clips before joined(). The same intervals drive GPU copies and CPU
-    // landing, so neither side can overwrite a gap between writes.
+    // clips before joined(). Only the private staging buffer may receive
+    // padding between rows. Guest landing always uses the exact intervals.
     // Diagnostics may have a pending verification without a writer.
     let buffer_copies = if writers.is_empty() && !cfg!(feature = "diagnostics") {
         Vec::new()
