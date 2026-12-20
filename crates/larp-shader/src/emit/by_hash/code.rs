@@ -526,6 +526,29 @@ const _: () = {
         words: &mesh_counts_128(82, 84, 14) },
     Code { len: 3776, fnv: 0x1a8b_3395_2a60_4777, every_host: false, from: 0x0d44, to: 0x0d60,
         words: &mesh_bounds(82, 16, 31, 39) },
+    // Downtown Vice City TransformSkinD_NoDeform meshes (paired with 2af15279 / b3d05023):
+    // both counts are seven-bit fields plus 1 (always 1..=128), so the null export is dead.
+    // fd08d25a8c755b78 (s72=0x188+0x1a0, s74=0x194+0x1248, null mask s[2:3])
+    Code { len: 5312, fnv: 0x6c2e_8c1e_6b79_6062, every_host: false, from: 0x12a4, to: 0x130c,
+        words: &mesh_counts_128(72, 74, 2) },
+    Code { len: 5312, fnv: 0x6c2e_8c1e_6b79_6062, every_host: false, from: 0x137c, to: 0x1398,
+        words: &mesh_bounds(72, 10, 17, 18) },
+    // 18bbb989c875c8fb (s72=0x188+0x1a0, s74=0x194+0x1694, null mask s[2:3])
+    Code { len: 6400, fnv: 0x07ac_afcb_4c3f_5d18, every_host: false, from: 0x16f0, to: 0x1758,
+        words: &mesh_counts_128(72, 74, 2) },
+    Code { len: 6400, fnv: 0x07ac_afcb_4c3f_5d18, every_host: false, from: 0x17c8, to: 0x17e4,
+        words: &mesh_bounds(72, 10, 17, 18) },
+    // b68376181e9c8b2f (s78=0x1d0+0x1e8, s80=0x1dc+0x16dc, null mask s[2:3])
+    Code { len: 6528, fnv: 0xe2e9_6157_7632_74c1, every_host: false, from: 0x1738, to: 0x17a0,
+        words: &mesh_counts_128(78, 80, 2) },
+    Code { len: 6528, fnv: 0xe2e9_6157_7632_74c1, every_host: false, from: 0x1810, to: 0x182c,
+        words: &mesh_bounds(78, 24, 25, 29) },
+    // bad29c92addfa881 (MS_VS_Transform_0c91b99b, paired with 26319e68): s54/s55 scale the
+    // 7-bit+1 counts by instance count s0 (0x3d4..0x3f0), so use checked `mesh_counts`.
+    Code { len: 4416, fnv: 0xe857_bbed_be05_ccb1, every_host: false, from: 0x0f08, to: 0x0f70,
+        words: &mesh_counts(54, 55) },
+    Code { len: 4416, fnv: 0xe857_bbed_be05_ccb1, every_host: false, from: 0x0fe4, to: 0x1000,
+        words: &mesh_bounds(54, 1, 2, 3) },
 
     // The cascade switches otherwise need a wave vote for each case
     // across both halves. v44 is masked at 0x350, v34 at 0xb0b8 /
