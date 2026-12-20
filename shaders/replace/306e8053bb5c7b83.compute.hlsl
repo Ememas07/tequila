@@ -93,9 +93,10 @@ ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
 // Both byte offsets are dword aligned and below the translated 0x7fffffc0 clamp.
-uint tableByteOffset(uint address)
+// Offsets are multiples of 32. Share the base shift and retain uint wrap.
+uint tableByteOffset(uint address, uint offset = 0u)
 {
-    return (address >> 5u) << 2u; // at most 0x1ffffffc
+    return ((address >> 3u) + (offset >> 3u)) & 0x1ffffffcu;
 }
 
 uint loadViewShift(uint slot)
@@ -155,7 +156,7 @@ void comp_main()
     uint _75 = ((_68 & 4294967264u) + WaveGetLaneIndex()) % 32u;
     uint4 _80 = asuint(_46_m0[1u]);
     uint _81 = _80.y;
-    uint _106 = WaveReadLaneFirst(asuint(heap_Buffer_float4(min(table_lists.Load(tableByteOffset(_81 + 64u)), 999999u)).Load(min((gl_WorkGroupID.x + _63.x), 134217727u)).x));
+    uint _106 = WaveReadLaneFirst(asuint(heap_Buffer_float4(min(table_lists.Load(tableByteOffset(_81, 64u)), 999999u)).Load(min((gl_WorkGroupID.x + _63.x), 134217727u)).x));
     uint _113 = _80.x;
     uint _114 = _63.y;
     uint _115 = _63.z;
@@ -180,19 +181,19 @@ void comp_main()
     uint _18893;
     if (4294967295u != _146)
     {
-        uint _169 = table_lists.Load(tableByteOffset(_81 + 224u));
+        uint _169 = table_lists.Load(tableByteOffset(_81, 224u));
         uint _170 = min(_169, 999999u);
         uint _181 = loadViewShift(_169);
         uint _184 = (_146 << 7u) + _145;
         uint _185 = _146 * 12u;
         uint _187 = _185 + _181;
         uint _191 = min(((_187 < _181) ? _185 : _187), 2147483584u) >> 2u;
-        float3 _202 = asfloat(uint3(heap_ByteAddressBuffer(_170).Load<uint>(_191 * 4 + 0), heap_ByteAddressBuffer(_170).Load<uint>((_191 + 1u) * 4 + 0), heap_ByteAddressBuffer(_170).Load<uint>((_191 + 2u) * 4 + 0)));
+        float3 _202 = asfloat(heap_ByteAddressBuffer(_170).Load3(_191 * 4u));
         uint _204 = asuint(_202.x);
         float _205 = _202.y;
         uint _206 = asuint(_205);
         uint _209 = min(_184, 134217727u);
-        uint _212 = asuint(heap_Buffer_float4(min(table_lists.Load(tableByteOffset(_113 + 224u)), 999999u)).Load(_209).x);
+        uint _212 = asuint(heap_Buffer_float4(min(table_lists.Load(tableByteOffset(_113, 224u)), 999999u)).Load(_209).x);
         uint _18735;
         uint _18736;
         uint _18737;
@@ -230,7 +231,7 @@ void comp_main()
         }
         else
         {
-            uint _227 = table_lists.Load(tableByteOffset(_81 + 160u));
+            uint _227 = table_lists.Load(tableByteOffset(_81, 160u));
             uint _228 = min(_227, 999999u);
             uint _237 = loadViewShift(_227);
             uint _243 = _204 >> 26u;
@@ -314,9 +315,9 @@ void comp_main()
             }
             else
             {
-                float4 _504 = heap_Buffer_float4(min(table_lists.Load(tableByteOffset(_81 + 128u)), 999999u)).Load(_209);
+                float4 _504 = heap_Buffer_float4(min(table_lists.Load(tableByteOffset(_81, 128u)), 999999u)).Load(_209);
                 float _505 = _504.x;
-                uint _516 = table_lists.Load(tableByteOffset(_81 + 448u));
+                uint _516 = table_lists.Load(tableByteOffset(_81, 448u));
                 bool _519 = (_516 >> 31u) != 0u;
                 uint _524 = min((_519 ? 606783u : _516), 999999u);
                 uint _529 = min(((_519 ? (_516 << 4u) : 0u) + 272u), 2147483584u) >> 2u;
@@ -335,7 +336,7 @@ void comp_main()
             {
                 float _572 = _376 * _376;
                 bool _573 = _376 == 0.0f;
-                uint _583 = table_lists.Load(tableByteOffset(_81 + 448u));
+                uint _583 = table_lists.Load(tableByteOffset(_81, 448u));
                 bool _585 = (_583 >> 31u) != 0u;
                 uint _589 = min((_585 ? 606783u : _583), 999999u);
                 float _606 = rsqrt(mad(_361, _361, mad(_372, _372, _573 ? 0.0f : _572)));
@@ -361,7 +362,7 @@ void comp_main()
                 _637 = 0u;
                 _638 = 0u;
             }
-            uint probeViewSlot = table_lists.Load(tableByteOffset(_113 + 896u));
+            uint probeViewSlot = table_lists.Load(tableByteOffset(_113, 896u));
             uint _648 = probeViewSlot;
             uint _649 = min(_648, 999999u);
             uint _658 = loadViewShift(_648);
@@ -480,7 +481,7 @@ void comp_main()
                 bool _783 = 1.0f < _778;
                 bool _784 = 1.0f < _780;
                 bool _785 = 1.0f < _782;
-                uint traceConstantsSlot = table_lists.Load(tableByteOffset(_81 + 448u));
+                uint traceConstantsSlot = table_lists.Load(tableByteOffset(_81, 448u));
                 uint _815;
                 if (_783 ? false : (_784 ? false : (!_785)))
                 {
@@ -554,7 +555,7 @@ void comp_main()
                     _936 = _21649;
                 }
                 float _937 = _666 * _666;
-                uint _944 = tableByteOffset(_113 + 608u);
+                uint _944 = tableByteOffset(_113, 608u);
                 uint _953 = traceConstantsSlot;
                 bool _955 = (_953 >> 31u) != 0u;
                 uint _959 = min((_955 ? 606783u : _953), 999999u);
@@ -3293,7 +3294,7 @@ void comp_main()
                                             }
                                             if (4294967295u != _17753)
                                             {
-                                                heap_RWBuffer_float4(min(table_lists.Load(tableByteOffset(_81 + 288u)), 999999u))[min((((_17749 + (((_17707 * uint(float(_17622))) * _17707) * _17717)) + (_17717 * _17751)) + ((_17717 * _17753) * _17707)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
+                                                heap_RWBuffer_float4(min(table_lists.Load(tableByteOffset(_81, 288u)), 999999u))[min((((_17749 + (((_17707 * uint(float(_17622))) * _17707) * _17717)) + (_17717 * _17751)) + ((_17717 * _17753) * _17707)), 134217727u)] = 8.9683101716788292539118693330555e-44f.xxxx;
                                             }
                                         }
                                         uint _18044 = traceConstantsSlot;
@@ -3492,7 +3493,7 @@ void comp_main()
                                                     uint _18204 = asuint(asfloat(heap_ByteAddressBuffer(_18186).Load<uint>((min(((_18196 < _18195) ? 1032u : _18196), 2147483584u) >> 2u) * 4 + 0)));
                                                     uint _18205 = 1036u + _18195;
                                                     uint _18214 = asuint(asfloat(heap_ByteAddressBuffer(_18186).Load<uint>((min(((_18205 < _18195) ? 1036u : _18205), 2147483584u) >> 2u) * 4 + 0)));
-                                                    uint _18220 = tableByteOffset(_113 + 3776u);
+                                                    uint _18220 = tableByteOffset(_113, 3776u);
                                                     uint _18225 = traceConstantsSlot;
                                                     bool _18227 = (_18225 >> 31u) != 0u;
                                                     uint _18231 = min((_18227 ? 606783u : _18225), 999999u);
@@ -4030,12 +4031,12 @@ void comp_main()
         uint _18785 = _18778 - 1u;
         float _18811 = asfloat(_18741);
         float _18812 = 2047.0f * _18811;
-        uint _18837 = min(table_lists.Load(tableByteOffset(_81 + 352u)), 999999u);
+        uint _18837 = min(table_lists.Load(tableByteOffset(_81, 352u)), 999999u);
         uint _18875 = (_184 << 1u) + _184;
         heap_RWBuffer_float4(_18837)[min(_18875, 134217727u)] = asfloat((((_18736 << 27u) | ((0u != _18750) ? 32768u : 0u)) | (uint((_18811 == 0.0f) ? 0.0f : _18812) << 16u)) | (32767u & ((_18735 & 4294901760u) | ((((_18761 > 2139095040u) ? (((_18761 >> 13u) & 1023u) | 32256u) : ((_18761 < 947912704u) ? (_18784 + (((_18783 >> _18785) & 1u) & (uint((_18783 & ((1u << _18785) - 1u)) != 0u) | (_18784 & 1u)))) : ((_18761 == 2139095040u) ? 31744u : ((_18768 >= 31744u) ? 31744u : _18768)))) | ((_18744 >> 16u) & 32768u)) & 65535u)))).xxxx;
         heap_RWBuffer_float4(_18837)[min((1u + _18875), 134217727u)] = asfloat(((130048u & (_18747 << 10u)) | (_18740 << 17u)) | (1023u & _18739)).xxxx;
         heap_RWBuffer_float4(_18837)[min((2u + _18875), 134217727u)] = asfloat(((((((0u != _18748) ? 268435456u : 0u) | ((0u != _18745) ? 1073741824u : 0u)) | ((0u != _18749) ? 2147483648u : 0u)) | uint((_18753 == 0.0f) ? 0.0f : _18754)) | (268433408u & (_18743 << 11u))) | ((0u != _18742) ? 536870912u : 0u)).xxxx;
-        heap_RWBuffer_float4(min(table_lists.Load(tableByteOffset(_81 + 384u)), 999999u))[_209] = asfloat(_18738).xxxx;
+        heap_RWBuffer_float4(min(table_lists.Load(tableByteOffset(_81, 384u)), 999999u))[_209] = asfloat(_18738).xxxx;
         _18893 = _18737;
     }
     else
@@ -4045,9 +4046,9 @@ void comp_main()
     bool _18894 = 65535u != _18893;
     if (_18894)
     {
-        heap_RWBuffer_float4(min(table_lists.Load(tableByteOffset(_81 + 320u)), 999999u))[min(((_146 << 7u) + _145), 134217727u)] = asfloat(_18893).xxxx;
+        heap_RWBuffer_float4(min(table_lists.Load(tableByteOffset(_81, 320u)), 999999u))[min(((_146 << 7u) + _145), 134217727u)] = asfloat(_18893).xxxx;
     }
-    uint _18916 = tableByteOffset(_81 + 256u);
+    uint _18916 = tableByteOffset(_81, 256u);
     uint _18920;
     uint _18917 = 0u;
     uint _18919 = 1u;

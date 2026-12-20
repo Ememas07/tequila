@@ -31,7 +31,8 @@ static const uint NULL_VIEW_SLOT = 999999u;
 
 uint table_word(uint table_base, uint byte_off)
 {
-    return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
+    // All offsets are multiples of 32. Share the base shift and retain uint wrap.
+    return t_tables.Load(((table_base >> 3u) + (byte_off >> 3u)) & 0x1ffffffcu);
 }
 
 ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
