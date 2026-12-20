@@ -1,8 +1,13 @@
 # Changelog — Tequila
 
-## v0.5.1 (2026-12-20) — Update fix, real console presets, sharper cars
+## v0.5.1 (2026-12-20) — Update fix, fewer gunfight stutters, real console presets, sharper cars
+
+**No shader rebuild:** the shaders and the shader translator are the same as in 0.5.0, so your shader cache is kept.
 
 ### Fixed
+- **Stutters in gunfights and busy streets:** the per-frame GPU heap pass now runs on several CPU threads, repeated copies are skipped and streaming work is spread more evenly (by recompdev). In our gunfight test the worst frames went from about 280 ms to 45-55 ms, with less VRAM used.
+- **Black photos from the in-game phone:** the photo was read back with the wrong row layout. Photos you take and send now show the picture.
+- **PS5 Pro preset turned HDR off:** it now keeps your HDR, HDR calibration, gamma and display mode as they are.
 - **"Unsupported shader pack entry" when updating from 0.4.3:** the 0.4.3 updater refused the new `shader-replace/raw/` folder, so the whole update. The raw Ray Reconstruction shadow programs are now built into `tequila.exe`, and the updater skips a shader folder it does not know instead of failing.
 - **Series S did not lower anything, and Series X looked like PS5 Pro:** switching console only changed the game's device type and kept every graphics override. Each console now applies its own preset (your previous `settings.ini` is backed up; ↺ restores it):
   - **Series S:** the game's Series S graphics, DLSS Balanced, Ray Reconstruction off.
