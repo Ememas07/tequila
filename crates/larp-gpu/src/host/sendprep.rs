@@ -262,11 +262,8 @@ fn summary<'a>(
             }
         }
         s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));
-        for &(_, at, [row, rows, pitch]) in d.backs.iter() {
-            if row > 0 && rows > 0 {
-                let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                s.writes.push((0, at, at.saturating_add(span)));
-            }
+        for &(_, at, rows) in d.backs.iter() {
+            s.writes.push((0, at, at.saturating_add(rows.span())));
         }
     }
 }

@@ -7120,7 +7120,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, crate::resource::ReadbackRows)>,
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
@@ -10615,7 +10615,7 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
-    for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
+    for (buffer, at, rows) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -10623,8 +10623,8 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                for (src, dst) in rows.offsets() {
+                    std::ptr::copy_nonoverlapping(from.add(src), (*at as *mut u8).add(dst), rows.row);
                 }
                 buffer.Unmap(0, None);
             }
@@ -15128,13 +15128,7 @@ impl Host {
                     }
                 }
                 let deferred = list.deferred();
-                backs.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
-                    if row == 0 || rows == 0 {
-                        return None;
-                    }
-                    let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                    Some((at, at.saturating_add(span)))
-                }));
+                backs.extend(deferred.backs.iter().map(|&(_, at, rows)| (at, at.saturating_add(rows.span()))));
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
                 writes.extend(deferred.writes.iter().map(|&(at, what, bytes)| (at, what, bytes, mark)));
@@ -17328,12 +17322,9 @@ impl HostList {
             && touches(&self.deferred().gpu_writes, address, address.saturating_add(len))
     }
 
-    /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
-    /// to title memory at `dst`, pitched `pitch`. The buffer lives until
-    /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
-        self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    /// Land only the copied rows after execution. Keep the buffer until reset.
+    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, rows: crate::resource::ReadbackRows) {
+        self.deferred().backs.push((buffer, dst as usize, rows));
     }
 
     /// For `crate::copyback`: the textures the list moved into a write
