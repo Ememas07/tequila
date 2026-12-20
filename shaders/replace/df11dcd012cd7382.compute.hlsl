@@ -368,7 +368,11 @@ float flicker_edge(uint start, bool active, out float edge)
     }
 
     float inv = 1.0f / (high - low);
-    uint mask = 16;
+    // Each rejected neighbour rules out the 2x2 squares containing it.
+    // Bits 0..3 are top-left, bottom-left, top-right, bottom-right.
+    // Bit 4 records any accepted neighbour (the centre is implicit).
+    const uint squares[8] = { 1, 3, 2, 5, 10, 4, 12, 8 };
+    uint mask = 0;
     [unroll]
     for (uint i = 0; i < 8; ++i)
     {
@@ -376,13 +380,9 @@ float flicker_edge(uint start, bool active, out float edge)
         // Zero differences never exceed the threshold. Even 0 * infinity
         // gives NaN, which fails the ordered comparison just like legacy zero.
         precise float r = abs(samples[k] - samples[4]) * inv;
-        mask |= select(r > 0.75f, 0u, 1u << k);
+        mask |= select(r > 0.75f, squares[i], 16u);
     }
-    // In the 3x3 bit grid only bits 0, 1, 3 and 4 can start a 2x2
-    // square. A full ring also fills every square since bit 4 is set.
-    uint pairs = mask & (mask >> 1);
-    uint squares = pairs & (pairs >> 3) & 0x1bu;
-    edge = float((!active) & (mask != 16) & (squares == 0));
+    edge = float((!active) & (mask == 31));
     float mean = NINTH * sum;
     precise float sigma = sqrt(abs(mad(NINTH, square, -(mean * mean))));
     return saturate(3.0f * sigma) * edge;
@@ -483,8 +483,9 @@ float pack_rgb9e5(float3 rgb)
 void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 {
     // The console wave covers both Wave32s in this tile.
-    uint index = (WaveReadLaneFirst(tid) & 32u) | WaveGetLaneIndex();
-    uint wave = index >> 5;
+    uint first = WaveReadLaneFirst(tid);
+    uint index = (first & 32u) | WaveGetLaneIndex();
+    uint wave = first >> 5;
     uint2 lane = uint2(index & 7, index >> 3);
     int2 origin = int2(group.xy << 3);
     int2 pixel = origin + int2(lane);
