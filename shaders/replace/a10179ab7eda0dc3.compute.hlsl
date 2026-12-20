@@ -356,8 +356,9 @@ void march_views()
     uint3 a80Slots = table_lists.Load3(table_a() + (0x80u >> 3u));
     rA_80 = raw(a80Slots.x);
     sA_c0 = min(a80Slots.z, NULL_SLOT);
-    rA_120 = raw(table_lists.Load(table_a() + (0x120u >> 3u)));
-    rA_180 = raw(table_lists.Load(table_a() + (0x180u >> 3u)));
+    uint4 a120Slots = table_lists.Load4(table_a() + (0x120u >> 3u));
+    rA_120 = raw(a120Slots.x);
+    rA_180 = raw(a120Slots.w);
     uint4 aSlots1e0 = table_lists.Load4(table_a() + (0x1e0u >> 3u));
     rA_1e0 = raw(aSlots1e0.x);
     rA_200 = raw(aSlots1e0.y);
@@ -377,8 +378,9 @@ void march_views()
     uint2 aSlots2c0 = table_lists.Load2(table_a() + (0x2c0u >> 3u));
     sA_2c0 = min(aSlots2c0.x, NULL_SLOT);
     sA_2e0 = min(aSlots2c0.y, NULL_SLOT);
-    sA_3e0 = min(table_lists.Load(table_a() + (0x3e0u >> 3u)), NULL_SLOT);
-    sA_440 = min(table_lists.Load(table_a() + (0x440u >> 3u)), NULL_SLOT);
+    uint4 a3e0Slots = table_lists.Load4(table_a() + (0x3e0u >> 3u));
+    sA_3e0 = min(a3e0Slots.x, NULL_SLOT);
+    sA_440 = min(a3e0Slots.w, NULL_SLOT);
     uint3 a4a0Slots = table_lists.Load3(table_a() + (0x4a0u >> 3u));
     sA_4a0 = min(a4a0Slots.x, NULL_SLOT);
     sA_4e0 = min(a4a0Slots.z, NULL_SLOT);
