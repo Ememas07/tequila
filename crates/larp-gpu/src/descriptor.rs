@@ -2457,8 +2457,8 @@ pub(crate) fn read_records_handles_uninit(handles: &[u64], out: &mut [std::mem::
 /// Share one acquire fence across up to 32 independent snapshots. As in
 /// `read_striped`, each record is coherent, not necessarily from one instant
 /// across the table. Keep the load injectable for atomic writer-race tests.
-/// Every output is written: a slot with no record or met by a writer in the
-/// first pass is written in the second.
+/// Missing records are zeroed immediately. Only writer conflicts require
+/// the handle again during validation.
 #[inline]
 fn read_records_batch<T, O>(
     entries: &[T],
@@ -2470,30 +2470,32 @@ fn read_records_batch<T, O>(
     use std::sync::atomic::Ordering;
     const CHUNK: usize = 32;
     debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    let mut pending = [None; CHUNK];
     let fast = v2_fast::env_enabled();
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
-        for (slot, entry) in batch.iter_mut().zip(entries) {
+        for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
-            let counter = stripe_in(fast, handle);
-            *slot = (handle, counter, counter.load(Ordering::Acquire));
-        }
-        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
             if handle == 0 || handle > u64::MAX - 31 {
+                *slot = None;
                 *words = pack([0; 4]);
-            } else if before & STRIPE_WRITERS == 0 {
+                continue;
+            }
+            let counter = stripe_in(fast, handle);
+            let before = counter.load(Ordering::Acquire);
+            *slot = Some((counter, before));
+            if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
                 *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read(handle)) });
             }
         }
         // Pair with writing()'s release fence before validating every counter.
         std::sync::atomic::fence(Ordering::Acquire);
-        for (&(handle, counter, before), words) in batch.iter().zip(out) {
-            if (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
-                && handle != 0
-                && handle <= u64::MAX - 31
+        for ((&slot, entry), words) in batch.iter().zip(entries).zip(out) {
+            if let Some((counter, before)) = slot
+                && (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
             {
+                let handle = handle_of(entry);
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
                 *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read_on_stripe(counter, || read(handle))) });
