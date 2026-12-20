@@ -2762,7 +2762,7 @@ mod tests {
                 continue;
             };
             assert!(!matches!(q, pred::FALSE | pred::TRUE | pred::ONE), "{p} -> {q}");
-            assert_eq!(inverse_pred(q), Some(p));
+            assert_eq!(inverse_pred(q), (p != pred::ONE).then_some(p));
             if p < pred::EQ {
                 let vals = [f32::NAN, -1.0, -0.0, 0.0, 1.0];
                 for a in vals {
