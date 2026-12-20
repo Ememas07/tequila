@@ -32,7 +32,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
-use super::{OWNED_SENDS, Shadow};
+use super::{OWNED_SENDS, Sends, Shadow};
 
 /// A copy's mark while an upload of it waits for a take.
 const PENDING: u64 = u64::MAX;
@@ -53,8 +53,7 @@ pub(super) struct Direct {
 }
 
 impl Direct {
-    /// A stale pending observation can only select the ordinary staged
-    /// upload. A positive reservation still needs both locks and a new cut.
+    /// Pending cannot change while the caller holds OWNED_SENDS.
     #[inline]
     fn pending(&self) -> bool {
         self.marks[0].load(Relaxed) == PENDING
@@ -141,25 +140,38 @@ pub(super) struct Write<'a> {
     epoch: u64,
 }
 
-/// Decide under OWNED_SENDS so a cut cannot miss the shared write epoch.
-/// At first use the copy is still private, so its own lock is uncontended.
-/// None leaves the ordinary queued upload responsible for the bytes.
-pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Write<'_>> {
-    let direct = shadow.object_direct.as_deref()?;
-    let object = shadow.uploaded.as_deref()?;
+/// First use reserves before publication. Drop the guard on refusal:
+/// lookup must revalidate the table entry before it can stage the bytes.
+pub(super) fn first(shadow: &Arc<Shadow>) -> Option<Write<'_>> {
+    reserve(shadow, shadow.object_direct.as_deref()?, crate::bufobj::Sent::First).ok()
+}
+
+/// A refused close can cut staging space immediately under the same
+/// send lock. No other close or submission can slip between those steps.
+pub(super) fn close<'a>(
+    shadow: &'a Arc<Shadow>, direct: &'a Direct,
+) -> Result<Write<'a>, MutexGuard<'static, Sends>> {
+    let result = reserve(shadow, direct, crate::bufobj::Sent::Close);
+    if result.is_err() {
+        COUNTS[2].fetch_add(1, Relaxed);
+        COUNTS[3].fetch_add(shadow.len, Relaxed);
+    }
+    result
+}
+
+fn reserve<'a>(
+    shadow: &'a Arc<Shadow>, direct: &'a Direct, why: crate::bufobj::Sent,
+) -> Result<Write<'a>, MutexGuard<'static, Sends>> {
+    let object = shadow.uploaded.as_deref().expect("direct buffer object");
     loop {
-        // Repeated closes while a snapshot waits used to acquire the
-        // global send lock twice, once just to discover PENDING.
-        if matches!(why, crate::bufobj::Sent::Close) && direct.pending() {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(shadow.len, Relaxed);
-            return None;
-        }
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if direct.pending() {
+            return Err(sends);
+        }
         let Some(writing) = direct.try_write() else {
             drop(sends);
-            // Wait without either global lock. Never reacquire OWNED_SENDS
-            // holding the writer lock: queued snapshots take them in order.
+            // Never wait for a writer while blocking a cut. Revalidate
+            // both marks after reacquiring the locks in their usual order.
             drop(direct.lock());
             continue;
         };
@@ -168,16 +180,10 @@ pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Wr
             let post_cut = crate::heapfeed::post_cut();
             (crate::host::finished(), cut, post_cut)
         }) {
-            drop(writing);
-            drop(sends);
-            if matches!(why, crate::bufobj::Sent::Close) {
-                COUNTS[2].fetch_add(1, Relaxed);
-                COUNTS[3].fetch_add(shadow.len, Relaxed);
-            }
-            return None;
+            return Err(sends);
         }
         let epoch = crate::heapfeed::direct_write_enter(1);
-        return Some(Write { shadow, object, direct, why, _writing: writing, epoch });
+        return Ok(Write { shadow, object, direct, why, _writing: writing, epoch });
     }
 }
 
@@ -243,7 +249,12 @@ pub(crate) mod check {
     /// must never be read back over PCIe ([`super`]).
     pub(crate) fn sweep() {
         let picked: smallvec::SmallVec<[Arc<Shadow>; EACH]> = {
-            let copies = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+            // A registration may be pruning the list. Retry next sweep.
+            let copies = match COPIES.try_lock() {
+                Ok(copies) => copies,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
             if copies.is_empty() {
                 return;
             }
@@ -253,10 +264,13 @@ pub(crate) mod check {
         let finished = crate::host::finished();
         for copy in picked {
             let (Some(object), Some(d)) = (&copy.uploaded, &copy.object_direct) else { continue };
+            let Some(_writing) = d.try_write() else {
+                COUNTS[1].fetch_add(1, Relaxed);
+                continue;
+            };
             let pending = d.marks[0].load(Relaxed) > finished;
             // Under its lock, so a close writing in place meanwhile is
             // ordered against this look: the guards it decided by still hold.
-            let _writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
             if object.lock_open() || !object.in_class() || pending {
                 COUNTS[1].fetch_add(1, Relaxed);
                 continue;
@@ -271,7 +285,7 @@ pub(crate) mod check {
         if checked + passed > 0 {
             tracing::debug!(
                 "buffer objects' copies written in place (LARP_OBJECT_DIRECT): {checked} re-checked, \
-                 {passed} passed over (a lock open, left the class or an upload pending); never read back over PCIe"
+                 {passed} passed over (busy, a lock open, left the class or an upload pending); never read back over PCIe"
             );
         }
     }
@@ -367,6 +381,30 @@ mod tests {
             busy.wait();
             drop(first);
         });
+    }
+
+    #[test]
+    fn a_queued_copy_cannot_be_overtaken_when_the_writer_lock_opens() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        let gate = std::sync::Barrier::new(2);
+        let first = direct.lock();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                assert!(direct.try_write().is_none());
+                gate.wait();
+                let _guard = direct.lock();
+                assert!(!direct.reserve_now(|| unreachable!("a queued copy blocks the write")));
+                assert_eq!(direct.marks[1].load(Relaxed), 0);
+            });
+            gate.wait();
+            direct.marks[0].store(PENDING, Relaxed);
+            drop(first);
+        });
+        direct.marks[0].store(9, Relaxed);
+        let _guard = direct.lock();
+        assert!(!direct.reserve_now(|| (8, 9, false)));
+        assert!(direct.reserve_now(|| (9, 9, false)));
     }
 
     #[test]
