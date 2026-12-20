@@ -940,7 +940,9 @@ pub(crate) struct ReclaimHandle(Arc<ReclaimSlot>);
 
 impl Drop for ReclaimHandle {
     fn drop(&mut self) {
-        *self.0.pageable.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // Release the COM reference after unlocking the slot.
+        let pageable = self.0.pageable.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(pageable);
     }
 }
 
@@ -1144,7 +1146,7 @@ pub(crate) fn reclaim_spilled(
     // sort. Take COM references only for the bounded batch, never under
     // the registry lock.
     let mut candidates = {
-        let mut slots = RECLAIM_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(mut slots) = RECLAIM_SLOTS.try_lock() else { return ReclaimOutcome::default() };
         let mut out = Vec::with_capacity(slots.len());
         slots.retain(|weak| {
             let Some(slot) = weak.upgrade() else { return false };
@@ -1167,7 +1169,8 @@ pub(crate) fn reclaim_spilled(
         if !objects.is_empty() && reclaimed_bytes.saturating_add(slot.bytes) > max_bytes {
             continue;
         }
-        let guard = slot.pageable.lock().unwrap_or_else(|e| e.into_inner());
+        // A handle being retired is no longer a useful reclaim candidate.
+        let Ok(guard) = slot.pageable.try_lock() else { continue };
         let Some(pageable) = guard.as_ref() else { continue };
         if objects.iter().flatten().any(|p| p.as_raw() == pageable.as_raw()) {
             continue;

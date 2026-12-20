@@ -20,6 +20,7 @@
 mod cache_hardware;
 
 use std::borrow::Cow;
+#[cfg(feature = "diagnostics")]
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem::offset_of;
@@ -96,8 +97,10 @@ impl std::fmt::Debug for Shader {
     }
 }
 
-/// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+/// Shard by the first byte of the BLAKE3 digest. Keep the full digest for
+/// equality, including when two containers share the short display hash.
+type ShaderMap = crate::host::FastMap<[u8; 32], Arc<Shader>>;
+static SHADERS: [Mutex<Option<ShaderMap>>; 32] = [const { Mutex::new(None) }; 32];
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -228,13 +231,35 @@ fn shed_dxil_as(periodic: bool) -> bool {
     }
     // Before the snapshot: a translation stored meanwhile counts toward the next.
     HELD_SINCE_SHED.store(0, Ordering::Relaxed);
-    let snapshot: Vec<Arc<Shader>> = {
-        let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
-    };
     let mut count = 0u64;
     let mut freed = 0u64;
-    for s in &snapshot {
+    // Reuse one shard's scratch space. Never hold a table lock over disk I/O.
+    let mut snapshot = Vec::new();
+    for shard in &SHADERS {
+        {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(map) = guard.as_ref() else { continue };
+            snapshot.extend(map.values().cloned());
+        }
+        let (n, bytes) = shed_snapshot(&snapshot);
+        count += n;
+        freed += bytes;
+        snapshot.clear();
+    }
+    LAST_SHED_MS.store(epoch_ms(), Ordering::Relaxed);
+    let freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0));
+    if count > 0 && periodic {
+        tracing::debug!(count, freed_mb, "shader translations: shed DXIL blobs made during play (reloaded from shader cache on demand)");
+    } else if count > 0 {
+        tracing::info!(count, freed_mb, "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+    }
+    true
+}
+
+fn shed_snapshot(snapshot: &[Arc<Shader>]) -> (u64, u64) {
+    let mut count = 0;
+    let mut freed = 0;
+    for s in snapshot {
         for quad in [false, true] {
             if let Some(bytes) = s.shed_dxil_if_safe(quad) {
                 count += 1;
@@ -252,14 +277,7 @@ fn shed_dxil_as(periodic: bool) -> bool {
             }
         }
     }
-    LAST_SHED_MS.store(epoch_ms(), Ordering::Relaxed);
-    let freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0));
-    if count > 0 && periodic {
-        tracing::debug!(count, freed_mb, "shader translations: shed DXIL blobs made during play (reloaded from shader cache on demand)");
-    } else if count > 0 {
-        tracing::info!(count, freed_mb, "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
-    }
-    true
+    (count, freed)
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -268,8 +286,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// Replay has already hashed the full container when indexing the file.
 fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    match shaders.get_or_insert_with(HashMap::new).entry(*full.as_bytes()) {
+    let shard = &SHADERS[usize::from(full.as_bytes()[0]) % SHADERS.len()];
+    let mut shaders = shard.lock().unwrap_or_else(|e| e.into_inner());
+    match shaders.get_or_insert_with(ShaderMap::default).entry(*full.as_bytes()) {
         // On a hit the guard drops before the unused replay bytes are freed.
         Entry::Occupied(entry) => Arc::clone(entry.get()),
         Entry::Vacant(entry) => {

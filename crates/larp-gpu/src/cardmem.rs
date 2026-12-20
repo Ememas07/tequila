@@ -310,6 +310,19 @@ pub(crate) fn figures() -> Option<Figures> {
     l.figures
 }
 
+/// A slab sweep must not hold the placement lock across a driver query.
+/// Reuse a current sample, leaving admission accounting to the title.
+pub(crate) fn sweep_figures() -> Option<Figures> {
+    let frame = crate::frame::current();
+    if let Some(f) = sampled_figures(frame) {
+        return Some(f);
+    }
+    if let Ok(l) = LOOK.try_lock() && sample_current(l.frame, l.at, frame, Instant::now()) {
+        return l.figures;
+    }
+    fresh_figures()
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -790,7 +803,7 @@ fn check_wddm_spill_guard(card: Option<Figures>) {
 fn trim_spill_caches() {
     crate::card_pool::trim(SPILL_CARD_POOL_KEEP_EMPTY);
     crate::heaps::trim_idle_card_spare();
-    crate::ownedslab::sweep();
+    crate::ownedslab::sweep(None);
     let _ = crate::pipeline::sweep_cold_now();
     crate::mips::trim_idle_read_pool();
     crate::detile_gpu::trim_idle();
@@ -1701,10 +1714,14 @@ fn share_by_budget(budget: u64) -> bool {
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
+    tight_budget_with(figures)
+}
+
+pub(crate) fn tight_budget_with(sample: impl FnOnce() -> Option<Figures>) -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     match TIGHT.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => sample().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
     }
 }
 

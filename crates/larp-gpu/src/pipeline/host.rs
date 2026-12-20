@@ -762,18 +762,23 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
-        let mut slots: Vec<u8> = host
+        // Slots are u8. A fixed bitset deduplicates both sources and
+        // preserves ascending plan order without sorting a temporary Vec.
+        let mut slots = [0u64; 4];
+        for slot in host
             .user_data
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| u.slot)
             .chain(table_used.iter().map(|u| u.slot))
-            .collect();
-        slots.sort_unstable();
-        slots.dedup();
-        let tables = slots
-            .into_iter()
-            .map(|slot| {
+        {
+            slots[usize::from(slot / 64)] |= 1 << (slot % 64);
+        }
+        let mut tables = Vec::with_capacity(slots.iter().map(|bits| bits.count_ones() as usize).sum());
+        for (word, mut bits) in slots.into_iter().enumerate() {
+            while bits != 0 {
+                let slot = word as u8 * 64 + bits.trailing_zeros() as u8;
+                bits &= bits - 1;
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
                 let mut named = Vec::new();
                 for u in &used {
@@ -791,7 +796,7 @@ impl Plan {
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
-                TablePlan {
+                tables.push(TablePlan {
                     slot,
                     used,
                     named,
@@ -818,9 +823,9 @@ impl Plan {
                         .filter(|r| r.0 == slot)
                         .map(|&(_, dword, end, computed)| (dword, end, computed))
                         .collect(),
-                }
-            })
-            .collect();
+                });
+            }
+        }
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
