@@ -218,38 +218,29 @@ pub(crate) fn store_provenance() -> bool {
 /// `LARP_TWIN_LEDGER`): a copy of a depth texture into its twin, as the
 /// title takes it back into UNORDERED_ACCESS, is left out where the same
 /// list copied the pair and since took the texture only through layouts
-/// nothing writes it in. Unset, it follows [`store_provenance`] (default
-/// OFF), as it always did; `1` turns the ledger alone on (without the
-/// dispatch store provenance LMB found flickering) for standalone A/B of
-/// the depth-twin layer; `0` turns it off even with `LARP_STORE_PROVENANCE=1`.
+/// nothing writes it in. Default ON; `0`/`off`/`false`/`no` disables it
+/// unconditionally, and `1`/`on`/`true`/`yes` keeps it on. (Note:
+/// `barriers::ledger_enabled` still checks `LARP_TWIN_ASKED_GATE` until
+/// that guard is lifted.)
 #[inline]
 pub(crate) fn twin_ledger() -> bool {
     static CHOICE: OnceLock<Explicit> = OnceLock::new();
     let choice = *CHOICE.get_or_init(|| {
         let choice = explicit(std::env::var("LARP_TWIN_LEDGER").ok().as_deref());
-        let on = match choice {
-            Explicit::On => Some(true),
-            Explicit::Off => Some(false),
-            Explicit::Auto => None,
-        };
         tracing::info!(
+            on = twin_ledger_on(choice),
             ?choice,
-            ?on,
-            "perf: in-list depth-twin ledger (LARP_TWIN_LEDGER, default follows LARP_STORE_PROVENANCE, off; 1 enables alone)"
+            "perf: in-list depth-twin ledger (LARP_TWIN_LEDGER, default on; 0 disables)"
         );
         choice
     });
-    match choice {
-        Explicit::On => twin_ledger_on(choice, false),
-        Explicit::Off => twin_ledger_on(choice, false),
-        Explicit::Auto => twin_ledger_on(choice, store_provenance()),
-    }
+    twin_ledger_on(choice)
 }
 
-/// [`twin_ledger`]'s policy: the user's choice, else store provenance's.
+/// [`twin_ledger`]'s policy: on by default; explicit values win.
 #[inline]
-fn twin_ledger_on(choice: Explicit, provenance: bool) -> bool {
-    resolve(choice, provenance)
+fn twin_ledger_on(choice: Explicit) -> bool {
+    resolve(choice, true)
 }
 
 /// Wave 4: narrowed Enhanced Barriers sync/access scopes (default OFF, `1` enables, [`opt_in`]).
@@ -553,18 +544,15 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
-    fn twin_ledger_follows_store_provenance_unless_told() {
-        // Unset (or any other word): store provenance's choice, off by default.
+    fn twin_ledger_defaults_on_and_explicit_zero_disables() {
         for unset in [None, Some(""), Some("auto")] {
-            assert!(!twin_ledger_on(explicit(unset), false), "{unset:?}");
-            assert!(twin_ledger_on(explicit(unset), true), "{unset:?}");
+            assert!(twin_ledger_on(explicit(unset)), "{unset:?}");
         }
-        // `1` turns the ledger alone on; `0` turns it off even with provenance.
         for on in ["1", "on", "true", "yes"] {
-            assert!(twin_ledger_on(explicit(Some(on)), false), "{on:?}");
+            assert!(twin_ledger_on(explicit(Some(on))), "{on:?}");
         }
-        for off in ["0", "off", "false", "no"] {
-            assert!(!twin_ledger_on(explicit(Some(off)), true), "{off:?}");
+        for off in ["0", " 0 ", "off", "Off", "false", "no"] {
+            assert!(!twin_ledger_on(explicit(Some(off))), "{off:?}");
         }
     }
 

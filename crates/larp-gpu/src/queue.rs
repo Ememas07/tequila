@@ -914,6 +914,9 @@ fn drain_held(all: bool) {
     let mut at_value;
     loop {
         at_value = false;
+        if WAITING_LEN.load(Ordering::Acquire) == 0 {
+            break;
+        }
         // One graphics and four compute queues normally fit inline.
         // Keep the overflow path for titles creating additional queues.
         let queues = smallvec::SmallVec::<[usize; 8]>::from_slice(&lock(&WAITING));
@@ -1419,7 +1422,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         let call = FenceCall::Signal(queue, fence, value);
-        crate::submitahead::push_call(move || call.run());
+        crate::submitahead::push_fence(call);
         return S_OK;
     }
     signal_now(this, fence, value, None)
@@ -1457,7 +1460,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if !this.is_null() && crate::submitahead::busy() {
         let (queue, fence) = (this as usize, crate::fence::FenceRef::retain(fence));
         let call = FenceCall::Wait(queue, fence, value);
-        crate::submitahead::push_call(move || call.run());
+        crate::submitahead::push_fence(call);
         return S_OK;
     }
     wait_now(this, fence, value, None);
@@ -1975,8 +1978,8 @@ mod tests {
         let signal_call = FenceCall::Signal(q as usize, crate::fence::FenceRef::retain(signalled), 7);
         assert_eq!(release_com(gate), 1);
         if crate::submitahead::on() {
-            crate::submitahead::push_call(move || wait_call.run());
-            crate::submitahead::push_call(move || signal_call.run());
+            crate::submitahead::push_fence(wait_call);
+            crate::submitahead::push_fence(signal_call);
             crate::submitahead::drain(crate::submitahead::Drain::Other);
         } else {
             wait_call.run();
