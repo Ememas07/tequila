@@ -181,10 +181,10 @@ float3 rotateSlice(float3 v, float3 eye)
     return mad(v.z, rowZ, mad(v.y, rowY, v.x * rowX));
 }
 
-float3 bentNormal(uint2 pixel, float2 center, float2 invSize, uint frame, float scale, float bias, float z)
+float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bias, float z)
 {
     Search s;
-    s.center = center;
+    s.center = float2(pixel) + 0.5f;
     s.invSize = invSize;
     s.projection = 1.0f / float2(view[4].x, view[5].y);
     s.scale = scale;
@@ -276,9 +276,9 @@ float maxAbs(float4 v)
     return max(max(max(abs(v.x), abs(v.y)), abs(v.z)), abs(v.w));
 }
 
-float historyConfidence(uint2 xy, float2 center, float2 prevScale, float2 screen, float z, float invZ, float threshold, Filter f)
+float historyConfidence(uint2 xy, float2 prevScale, float2 screen, float z, float invZ, float threshold, Filter f)
 {
-    float2 prev = center + motion.Load(int3(xy, 0)).xy;
+    float2 prev = (float2(xy) + 0.5f) + motion.Load(int3(xy, 0)).xy;
     int2 ij = int2(prev);
     if (any(ij < 0) || !all(screen > float2(ij)))
         return 1;
@@ -310,9 +310,6 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint y = lane >> 2;
     uint2 pixel = group.xy * uint2(16, 8) + uint2(2 * x + (y & 1), y);
 
-    // Column-major storage gives each wave 32 distinct LDS banks.
-    uint i = x * 8 + y;
-
     uint shift = (ud[1].z & 3) << 2;
     float2 depthParams = asfloat(params.Load2(shift + 8));
     float scale = depthParams.x;
@@ -328,13 +325,13 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     if (active & all(tile[157].zw != 0))
         active = tileMask.Load(int3(coord >> 4, 0)).x == 0;
 
-    // Reuse the same rounded center in the search and history reprojection.
-    precise float2 center = float2(pixel) + 0.5f;
     precise float3 n = 0;
     [branch]
     if (active)
-        n = bentNormal(pixel, center, screen.zw, flags.y, scale, bias, z);
+        n = bentNormal(pixel, screen.zw, flags.y, scale, bias, z);
 
+    // Column-major storage gives each wave 32 distinct LDS banks.
+    uint i = x * 8 + y;
     normalX[i] = n.x;
     normalY[i] = n.y;
     normalZ[i] = n.z;
@@ -371,9 +368,8 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         uint adjacent = i + 8u - ((i & 1u) << 4);
         uint side = adjacent < 64u ? adjacent : i;
         addNeighbor(f, side, pairZ, threshold);
-        // Four lanes per row. Test lane directly so y dies before the searches.
-        addNeighbor(f, i + uint(lane < 7 * 4), pairZ, threshold);
-        addNeighbor(f, i - uint(lane >= 4), pairZ, threshold);
+        addNeighbor(f, i + uint(y < 7), pairZ, threshold);
+        addNeighbor(f, i - uint(y > 0), pairZ, threshold);
         if (f.weight > 0)
         {
             float inv = 1.0f / f.weight;
@@ -382,7 +378,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
             other = product3(len * mean, rsqrt(orderedDot(mean.yxz, mean.yxz)));
         }
         if (needHistory)
-            confidence = historyConfidence(pixel, center, sizes.zw, screen.xy, z, invZ, threshold, f);
+            confidence = historyConfidence(pixel, sizes.zw, screen.xy, z, invZ, threshold, f);
     }
     bentOut[pixel] = float4(mad(n, 0.5f, 0.5f), 0);
     bentOut[pair] = float4(mad(other, 0.5f, 0.5f), 0);
