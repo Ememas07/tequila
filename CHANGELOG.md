@@ -1,6 +1,6 @@
 # Changelog — Tequila
 
-## v0.5.0 (2026-12-20) — Smoother, lighter on the CPU, new Vice look, launcher in 14 languages
+## v0.5.0 (2026-12-20) — Smoother, lighter on the CPU, cleaner launcher, launcher in 14 languages
 
 Built on v0.4.3, with VODKA v0.8.0/v0.8.1 and larp-more-better v0.7.0 work adapted in. Not every fix below has been confirmed in game yet: if one is still there for you, send a screenshot and a Support Bundle from the launcher.
 
@@ -45,7 +45,7 @@ Built on v0.4.3, with VODKA v0.8.0/v0.8.1 and larp-more-better v0.7.0 work adapt
 - **Launcher:** Auto ultrawide estimates VRAM at the native resolution, and F9 shows fractional VRAM.
 
 ### New look
-- **Vice theme:** night navy, violet and plum panels in the launcher and in game, with a neon frame-time graph in F9.
+- **Cleaner launcher and overlay:** new panels in the launcher and in game, with a new frame-time graph in F9.
 - **F9 and F10 redesigned:** a quieter, minimal F9, pipeline bar and alerts; F10 in the same style, now usable with the mouse, plus an F9 opacity setting.
 - **Cleaner type and no outlines:** Unbounded display type for headings, tabs and big numbers; outlines and rims removed everywhere.
 - **New launcher background art.**

@@ -18,7 +18,7 @@
 ## What's New in v0.5.0
 
 - **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
-- **New Vice look:** night navy/violet/plum launcher and in-game overlay, Unbounded display type, no outlines, neon F9 frame-time graph, new background art. F10 now works with the mouse.
+- **Cleaner launcher:** new launcher and in-game overlay design, Unbounded display type, no outlines, new F9 frame-time graph, new background art. F10 now works with the mouse.
 - **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
 - **Share settings:** export your graphics and launch options to a file and import a friend's; PS5 Pro preset beside Series S / X.
 - **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
