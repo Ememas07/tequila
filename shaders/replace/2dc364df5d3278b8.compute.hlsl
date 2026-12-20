@@ -456,7 +456,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
             // Finish the four primary cells. Test at the latch so a hit does
             // not start another pass just to exit through the fallback path.
-            if ((pass == 5u) | ((pass >= 3u) & (risWeightSum != 0.0f)))
+            if (pass >= select(risWeightSum != 0.0f, 3u, 5u))
             {
                 break;
             }
@@ -682,11 +682,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         outSpec1Tex[pix] = 0.0f;
     }
 
-    uint3 selProbeRaw = 0u;
-    if (or(lobes != 0u, isEvenPix))
-    {
-        selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
-    }
+    // No half-resolution output or lobe remains for this pixel.
+    if (and(lobes == 0u, !isEvenPix))
+        return;
+
+    uint3 selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
 
     // Finish the half-resolution 6-5-5 probe depth-offset output before the lobe loop.
     // Probe coordinates, depth and camera Z coefficients die here.
@@ -704,7 +704,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         uint selU = asuint(selectedProbe);
         uint p16  = asuint(probeColorBuf[(selU > BUF_MAX_INDEX) ? BUF_MAX_INDEX : selU].x);
 
-        float c0 = saturate((float)(p16 & 63u) * 0.0158730168f);
+        // The largest product, 63 * float(1/63), rounds to exactly 1.
+        float c0 = (float)(p16 & 63u) * 0.0158730168f;
         c0 = saturate(mad(invRange, c0, dz) / invRange);
 
         // Truncating 31 * (v * float(1/31)) loses one only for 17, 21, 25, 29
@@ -735,7 +736,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         [loop]
         for (uint pending = lobes; ; pending = 8u)
         {
-            bool first = (pending & 4u) != 0u;
+            bool first = pending != 8u; // Only 4, 8 and 12 enter the loop.
             float3 surfN = N;
             float  rSq   = 0.0f;
             if (!first)
