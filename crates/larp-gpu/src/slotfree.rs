@@ -73,8 +73,8 @@
 
 use smallvec::SmallVec;
 use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment) at the least: the count assumed double
@@ -138,8 +138,8 @@ fn stamp_allowed(busy: bool, on_worker: impl FnOnce() -> bool) -> bool {
 /// some 2,800 a frame.
 const LIMIT: usize = 65_536;
 
-// A frame's frees share both gates. Detach whole batches under the
-// lock, leaving per-slot work to the caller. Bound growth per batch.
+// A frame's frees share both gates. The consumer detaches whole
+// batches before running any callbacks. Bound growth per batch.
 const BATCH: usize = 2048;
 
 struct Batch {
@@ -155,13 +155,11 @@ struct Queue {
     len: usize,
     // Number of stamped batches at the front.
     stamped: usize,
-    // One wake covers every completed batch until the worker detaches them.
-    scheduled: bool,
 }
 
 impl Queue {
     const fn new() -> Self {
-        Self { entries: VecDeque::new(), len: 0, stamped: 0, scheduled: false }
+        Self { entries: VecDeque::new(), len: 0, stamped: 0 }
     }
 
     fn push(&mut self, slot: u64, frame: u64) {
@@ -187,21 +185,7 @@ impl Queue {
         }
     }
 
-    fn completed(&self, finished: u64) -> bool {
-        self.stamped != 0 && self.entries[0].stamp <= finished
-    }
-
-    fn drain_ready(
-        &mut self,
-        frame: u64,
-        started: u64,
-        finished: u64,
-        can_stamp: bool,
-        wait: u64,
-    ) -> (Ready, u64, u64) {
-        if can_stamp {
-            self.stamp(frame, started, wait);
-        }
+    fn drain(&mut self, frame: u64, finished: u64) -> (Ready, u64, u64) {
         let mut ready = Ready::new();
         let mut early = 0;
         let mut waited_frames = 0;
@@ -228,12 +212,85 @@ impl Queue {
     }
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static RETURNER: OnceLock<bool> = OnceLock::new();
-static WAKE: Condvar = Condvar::new();
-/// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
-/// `QUEUE` when idle.
-static HAS_WAITING: AtomicBool = AtomicBool::new(false);
+// Submit and title threads publish to the same FIFO. Only the worker
+// normally touches the receiver and batch cursor. Keep a mutex for the
+// synchronous emergency path so it always takes the oldest slots first.
+enum Event {
+    Free { slot: u64, frame: u64 },
+    Stamp { frame: u64, started: u64, wait: u64 },
+}
+
+struct Returns {
+    tx: mpsc::Sender<Event>,
+    consumer: Mutex<(mpsc::Receiver<Event>, Queue)>,
+    // Includes events not yet batched, excludes detached callbacks.
+    waiting: AtomicUsize,
+    // Zero means no stamped front or an already requested wake.
+    fence: AtomicU64,
+    stamped_frame: AtomicU64,
+}
+
+impl Returns {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            consumer: Mutex::new((rx, Queue::new())),
+            waiting: AtomicUsize::new(0),
+            fence: AtomicU64::new(0),
+            stamped_frame: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    fn push(&self, slot: u64, frame: u64) -> usize {
+        // Count before publication: even a simultaneous drain can never
+        // refund an uncharged slot. Recheck after send for racing producers.
+        self.waiting.fetch_add(1, AcqRel);
+        self.tx.send(Event::Free { slot, frame }).unwrap();
+        self.waiting.load(Acquire)
+    }
+
+    fn stamp(&self, frame: u64, started: u64, wait: u64) {
+        self.tx.send(Event::Stamp { frame, started, wait }).unwrap();
+        self.stamped_frame.store(frame, Release);
+    }
+
+    fn due(&self, finished: impl FnOnce() -> u64) -> bool {
+        let fence = self.fence.load(Acquire);
+        fence != 0 && finished() >= fence
+            && self.fence.compare_exchange(fence, 0, AcqRel, Acquire).is_ok()
+    }
+
+    fn detach(&self, frame: u64, finished: impl FnOnce() -> u64) -> (Ready, u64, u64) {
+        let mut guard = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
+        let (rx, queue) = &mut *guard;
+        for event in rx.try_iter() {
+            match event {
+                Event::Free { slot, frame } => queue.push(slot, frame),
+                Event::Stamp { frame, started, wait } => queue.stamp(frame, started, wait),
+            }
+        }
+        // Publish the next fence before testing completion. A producer
+        // observing completion during this drain can schedule another pass.
+        let front = queue.entries.front().map_or(0, |b| b.stamp);
+        self.fence.store(front, Release);
+        let before = queue.len;
+        let out = queue.drain(frame, finished());
+        if before != queue.len {
+            self.waiting.fetch_sub(before - queue.len, AcqRel);
+            self.fence.store(queue.entries.front().map_or(0, |b| b.stamp), Release);
+        }
+        out
+    }
+}
+
+fn returns() -> &'static Returns {
+    static RETURNS: OnceLock<Returns> = OnceLock::new();
+    RETURNS.get_or_init(Returns::new)
+}
+
+// One pending notification suffices even if callbacks are still running.
+static RETURNER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
 
 /// `desc_view_pool_free` as it was (`apps/larp` `hooks`), as an address;
 /// 0 until the detour is placed.
@@ -256,7 +313,7 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// Adapted from lemonteaau's iceboerg00/larp-amd#209 via vodka-rdna
 /// 1d86ea3. A Radeon draw can still read the descriptor and its stride
 /// after the title has cleared the record. Keep a separate index because
-/// registration must precede that clear, before the slot enters QUEUE.
+/// registration must precede that clear, before the slot enters the FIFO.
 // At 32-byte strides the pool normally spans one or two 16 MiB
 // regions. Preserve the low five bits in the key so differently aligned
 // addresses never alias. Readers never wait for region initialization.
@@ -355,65 +412,38 @@ pub(crate) fn waits(slot: u64) -> bool {
 pub fn placed(push: usize) {
     if push != 0 {
         RETURNER.get_or_init(|| {
-            match std::thread::Builder::new().name("larp-slot-return".into()).spawn(return_worker) {
-                Ok(_) => true,
+            let (tx, rx) = mpsc::sync_channel(1);
+            let run = move || {
+                while rx.recv().is_ok() {
+                    drain();
+                }
+            };
+            match std::thread::Builder::new().name("larp-slot-return".into()).spawn(run) {
+                Ok(_) => Some(tx),
                 Err(error) => {
                     tracing::warn!(%error, "slot returns will run synchronously");
-                    false
+                    None
                 }
             }
         });
     }
-    PUSH.store(push, Relaxed);
+    PUSH.store(push, Release);
 }
 
-fn return_worker() {
-    loop {
-        let push;
-        let (ready, early, waited) = {
-            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            q = WAKE.wait_while(q, |queue| !queue.scheduled).unwrap_or_else(|e| e.into_inner());
-            q.scheduled = false;
-            push = PUSH.load(Relaxed);
-            if push == 0 {
-                continue;
-            }
-            q.detach(crate::frame::current(), crate::host::finished())
-        };
+fn schedule() {
+    if let Some(Some(worker)) = RETURNER.get()
+        && matches!(worker.try_send(()), Ok(()) | Err(mpsc::TrySendError::Full(())))
+    {
+        return;
+    }
+    drain();
+}
+
+fn drain() {
+    let push = PUSH.load(Acquire);
+    if push != 0 {
+        let (ready, early, waited) = returns().detach(crate::frame::current(), crate::host::finished);
         finish_send(push, ready, early, waited);
-    }
-}
-
-impl Queue {
-    fn schedule_or_detach(&mut self, frame: u64, finished: u64) -> Option<(Ready, u64, u64)> {
-        let worker = (RETURNER.get() == Some(&true)).then_some(&WAKE);
-        if self.schedule(finished, worker) {
-            return None;
-        }
-        Some(self.detach(frame, finished))
-    }
-
-    fn detach(&mut self, frame: u64, finished: u64) -> (Ready, u64, u64) {
-        let out = self.drain_ready(frame, 0, finished, false, 0);
-        if self.len == 0 {
-            HAS_WAITING.store(false, Release);
-        }
-        out
-    }
-
-    // Keep scheduled slots in the same FIFO (and counted against LIMIT).
-    // The predicate survives notifications during callbacks or startup.
-    fn schedule(&mut self, finished: u64, worker: Option<&Condvar>) -> bool {
-        if self.len > LIMIT {
-            return false;
-        }
-        if self.scheduled || !self.completed(finished) {
-            return true;
-        }
-        let Some(worker) = worker else { return false };
-        self.scheduled = true;
-        worker.notify_one();
-        true
     }
 }
 
@@ -442,58 +472,36 @@ pub fn defer(slot: u64) {
     if cfg!(feature = "diagnostics") {
         FRAME[DEFERRED].fetch_add(1, Relaxed);
     }
-    let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
-        let was_empty = q.len == 0;
-        q.push(slot, frame);
-        if was_empty {
-            HAS_WAITING.store(true, Release);
-        }
-        if cfg!(feature = "diagnostics") && q.len as u64 > MOST.load(Relaxed) {
-            MOST.store(q.len as u64, Relaxed);
-        }
-        // Frees never stamp. Skip swap-chain and submit state, and only
-        // read the fence for stamped batches or forced returns.
-        if push == 0 || ((q.scheduled || q.stamped == 0) && q.len <= LIMIT) {
-            return;
-        }
-        let finished = crate::host::finished();
-        let Some(out) = q.schedule_or_detach(frame, finished) else { return };
-        out
-    };
-    finish_send(push, ready, early, waited_frames);
+    let queue = returns();
+    let waiting = queue.push(slot, crate::frame::current());
+    if cfg!(feature = "diagnostics") && waiting as u64 > MOST.load(Relaxed) {
+        MOST.fetch_max(waiting as u64, Relaxed);
+    }
+    if waiting > LIMIT {
+        drain();
+    } else if queue.due(crate::host::finished) {
+        schedule();
+    }
 }
 
-/// Stamp eligible batches once a submission and schedule finished returns.
-/// Holds end outside the queue lock because callbacks can take registry locks.
+/// Only the submit thread can authorize a stamp. Capture the gates here:
+/// by the time the worker processes it several submissions may have run.
+/// Further frees in this frame cannot qualify for this frame's stamp.
 pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
-    if push == 0 || !HAS_WAITING.load(Acquire) {
+    if PUSH.load(Acquire) == 0 {
         return;
     }
-    let wait = wait_frames();
-    let (ready, early, waited_frames) = {
-        // A busy producer can only delay a stamp to a later submission.
-        let mut q = match QUEUE.try_lock() {
-            Ok(q) => q,
-            Err(TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(TryLockError::WouldBlock) => return,
-        };
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-            return;
-        }
-        let frame = crate::frame::current();
-        if may_stamp() {
-            q.stamp(frame, crate::host::started(), wait);
-        }
-        let finished = crate::host::finished();
-        let Some(out) = q.schedule_or_detach(frame, finished) else { return };
-        out
-    };
-    finish_send(push, ready, early, waited_frames);
+    let queue = returns();
+    if queue.waiting.load(Acquire) == 0 {
+        return;
+    }
+    let frame = crate::frame::current();
+    if frame != queue.stamped_frame.load(Acquire) && may_stamp() {
+        queue.stamp(frame, crate::host::started(), wait_frames());
+        schedule();
+    } else if queue.due(crate::host::finished) {
+        schedule();
+    }
 }
 
 fn finish_send(push: usize, ready: Ready, early: u64, waited_frames: u64) {
@@ -587,7 +595,7 @@ pub(crate) fn line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64);
-        let waiting = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).len;
+        let waiting = returns().waiting.load(Acquire);
         if c[DEFERRED] > 0.0 || waiting > 0 {
             tracing::debug!(
                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
@@ -631,6 +639,15 @@ mod tests {
     }
 
     impl Queue {
+        fn drain_ready(&mut self, frame: u64, started: u64, finished: u64, can_stamp: bool, wait: u64)
+            -> (Ready, u64, u64)
+        {
+            if can_stamp {
+                self.stamp(frame, started, wait);
+            }
+            self.drain(frame, finished)
+        }
+
         fn take_ready(&mut self, frame: u64, started: u64, finished: u64, can_stamp: bool, wait: u64)
             -> (Vec<u64>, u64, u64)
         {
@@ -644,41 +661,83 @@ mod tests {
 
     #[test]
     fn worker_wake_covers_multiple_batches_and_never_stamps_new_frees() {
-        let mut q = Queue::new();
+        let q = Returns::new();
         for slot in 1..=3_000 {
             q.push(slot, 1);
         }
-        let wake = Condvar::new();
-        assert!(q.schedule(100, Some(&wake)));
-        assert!(!q.scheduled);
+        assert!(!q.due(|| unreachable!()));
         q.stamp(1 + W, 100, W);
-        assert!(q.schedule(100, Some(&wake)));
-        assert!(!q.scheduled);
-        assert!(!q.schedule(101, None), "no worker requires synchronous fallback");
-        assert!(q.schedule(101, Some(&wake)));
-        assert!(q.scheduled);
+        assert!(q.detach(1 + W, || 100).0.is_empty());
+        assert!(!q.due(|| 100));
+        assert!(q.due(|| 101));
         q.push(3_001, 1 + W);
-        assert!(q.schedule(101, None), "a wake is already pending");
-        let (ready, early, waited) = q.take_ready(1 + W, 101, 101, false, W);
+        assert!(!q.due(|| 101), "a wake is already pending");
+        let (ready, early, waited) = q.detach(1 + W, || 101);
         assert_eq!((early, waited), (0, 3_000 * W));
-        assert!(ready.into_iter().eq(1..=3_000));
-        assert_eq!(q.len, 1);
-        assert_eq!(q.stamped, 0);
-        assert_eq!(q.entries[0].slots[0], 3_001);
+        assert!(ready.into_iter().flatten().eq(1..=3_000));
+        assert_eq!(q.waiting.load(Acquire), 1);
+        assert!(q.detach(10, || 200).0.is_empty());
     }
 
     #[test]
     fn pending_worker_does_not_disable_emergency_returns() {
-        let mut q = Queue::new();
-        q.scheduled = true;
+        let q = Returns::new();
         for slot in 0..=LIMIT as u64 {
             q.push(slot, 1);
         }
-        assert!(!q.schedule(0, None));
-        let (ready, early, _) = q.take_ready(1, 0, 0, false, W);
-        assert_eq!(ready, [0]);
+        let (ready, early, _) = q.detach(1, || 0);
+        assert!(ready.into_iter().flatten().eq([0]));
         assert_eq!(early, 1);
-        assert_eq!(q.len, LIMIT);
+        assert_eq!(q.waiting.load(Acquire), LIMIT);
+    }
+
+    #[test]
+    fn delayed_worker_obeys_each_stamp_in_fifo_order() {
+        let q = Returns::new();
+        q.push(1, 0);
+        q.push(2, 1);
+        q.stamp(W, 10, W);
+        q.push(3, W);
+        q.stamp(W + 1, 20, W);
+        // The worker slept through two stamp events. Neither the later
+        // frame nor its fence can change which frees the first one saw.
+        assert!(q.detach(20, || 10).0.is_empty());
+        assert!(q.detach(20, || 11).0.into_iter().flatten().eq([1]));
+        assert!(!q.due(|| 20));
+        assert!(q.due(|| 21));
+        assert!(q.detach(20, || 21).0.into_iter().flatten().eq([2]));
+        assert_eq!(q.waiting.load(Acquire), 1);
+        q.stamp(20, 21, W);
+        assert!(q.detach(20, || 21).0.is_empty());
+        assert!(q.detach(20, || 22).0.into_iter().flatten().eq([3]));
+    }
+
+    #[test]
+    fn producers_publish_while_consumer_is_busy_without_losing_or_reordering_frees() {
+        let q = Returns::new();
+        let held = q.consumer.lock().unwrap();
+        std::thread::scope(|scope| {
+            for producer in 0..6 {
+                let q = &q;
+                scope.spawn(move || {
+                    for sequence in 0..1000 {
+                        q.push(producer * 1000 + sequence, 10);
+                    }
+                });
+            }
+        });
+        q.stamp(10 + W, 99, W);
+        drop(held);
+        let (ready, early, waited) = q.detach(10 + W, || 100);
+        let mut next = [0; 6];
+        for slot in ready.into_iter().flatten() {
+            let index = (slot / 1000) as usize;
+            assert_eq!(slot % 1000, next[index]);
+            next[index] += 1;
+        }
+        assert_eq!(next, [1000; 6]);
+        assert_eq!((early, waited), (0, 6000 * W));
+        assert_eq!(q.waiting.load(Acquire), 0);
     }
 
     #[test]
@@ -1030,7 +1089,7 @@ mod tests {
     fn benchmark_slotfree_batch() {
         use std::time::Instant;
 
-        let queue = Mutex::new(Queue::new());
+        let queue = Returns::new();
         let holds = Holds::default();
         let mut samples = Vec::new();
         for frame in 1..=205 {
@@ -1038,10 +1097,11 @@ mod tests {
             for i in 0..1_500 {
                 let slot = ((frame % 8) * 1_500 + i) * 32;
                 holds.register(slot);
-                queue.lock().unwrap().push(slot, frame);
+                queue.push(slot, frame);
                 std::hint::black_box(holds.contains(slot));
             }
-            let ready = queue.lock().unwrap().drain_ready(frame, frame, frame, true, W).0;
+            queue.stamp(frame, frame, W);
+            let ready = queue.detach(frame, || frame).0;
             holds.release(ready.into_iter().flatten());
             if frame > 5 {
                 samples.push(start.elapsed());
