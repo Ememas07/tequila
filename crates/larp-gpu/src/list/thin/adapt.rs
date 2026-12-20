@@ -129,7 +129,8 @@ pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
 }
 
 fn verdict_with_draws(pairs: &[(Window, Window)]) -> (Verdict, Option<f64>) {
-    let mut ratios: Vec<f64> = Vec::with_capacity(pairs.len());
+    let mut ratios = smallvec::SmallVec::<[f64; PAIRS]>::new();
+    let mut wins = 0;
     let mut draw_sum = 0.0;
     for (on, off) in pairs {
         let (Some(a), Some(b)) = (on.score(), off.score()) else {
@@ -137,12 +138,13 @@ fn verdict_with_draws(pairs: &[(Window, Window)]) -> (Verdict, Option<f64>) {
         };
         let (da, db) = (on.draws(), off.draws());
         if (da - db).abs() <= LIKE_DRAWS * da.max(db) {
-            ratios.push(a / b);
+            let ratio = a / b;
+            wins += usize::from(ratio < 1.0 - MARGIN);
+            ratios.push(ratio);
             draw_sum += 0.5 * (da + db);
         }
     }
-    let wins = ratios.iter().filter(|&&r| r < 1.0 - MARGIN).count();
-    ratios.sort_by(f64::total_cmp);
+    ratios.sort_unstable_by(f64::total_cmp);
     let n = ratios.len();
     let ratio = if n == 0 { 1.0 } else if n % 2 == 1 { ratios[n / 2] } else { (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0 };
     // Most pairs, and at least half the trial's (a trial of few usable

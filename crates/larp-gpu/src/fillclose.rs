@@ -50,13 +50,13 @@ fn add(i: usize, n: u64) {
 type Fill = (usize, usize, usize);
 
 // Adapted from SnakeD's larpcity/larp #5409 (07309a08, GPL-3.0-or-later).
-// Constant buffers can leave padding up to the next 256-byte boundary.
-// Only bridge such padding within one 4 KiB page. Prove the entire span
-// readable, but never copy padding or reorder overlapping destinations.
+// Unrelated views and alignment padding can separate fills on the same
+// page. Bridge gaps only when both bordering bytes share a 4 KiB page:
+// the proof covers no extra pages. Never copy the gap or reorder writes.
 #[cfg(any(not(feature = "diagnostics"), test))]
 #[inline]
 fn separated(end: usize, next: usize) -> bool {
-    next > end && (next & 255 != 0 || next - end >= 256 || next & 4095 == 0)
+    next > end && (end - 1) >> 12 != next >> 12
 }
 
 #[cfg(any(not(feature = "diagnostics"), test))]
@@ -329,11 +329,33 @@ mod tests {
                 copied.push(fill);
                 true
             }, |fill| mapped.push(fill));
-            assert_eq!(checks, [(256, 544)]);
-            let n = if allow { 3 } else { 0 };
+            // Include the distant fourth view on this page, but the
+            // padding before 4096 must still terminate the run.
+            assert_eq!(checks, [(256, 3664)]);
+            let n = if allow { 4 } else { 0 };
             assert_eq!(copied, fills[..n]);
             assert_eq!(mapped, fills[n..]);
         }
+    }
+
+    #[test]
+    fn sparse_page_shares_one_proof_without_copying_holes() {
+        let fills = [(1, 4031, 17), (2, 1, 4), (3, 1883, 20), (4, 4097, 4)];
+        let mut checks = Vec::new();
+        let mut copied = Vec::new();
+        let mut mapped = Vec::new();
+        copy_fills(&fills, |at, n| {
+            checks.push((at, n));
+            Some(())
+        }, |fill| {
+            copied.push(fill);
+            true
+        }, |fill| mapped.push(fill));
+        assert_eq!(checks, [(1, 4047)]);
+        assert_eq!(copied, fills[..3]);
+        assert_eq!(mapped, fills[3..]);
+        assert!(super::separated(4096, 4097));
+        assert!(!super::separated(4096, 4096));
     }
 
     #[test]
@@ -347,8 +369,8 @@ mod tests {
 
         // Touching sources in reverse order, an overlap, a gap and a single
         // fill. Overlapping destinations make out-of-order retries observable.
-        let fills = [(0, 8, 4), (2, 4, 4), (4, 10, 6), (8, 20, 3), (10, 22, 4), (13, 37, 1)];
-        let src: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let fills = [(0, 8, 4), (2, 4, 4), (4, 10, 6), (8, 4100, 3), (10, 4102, 4), (13, 8193, 1)];
+        let src: [u8; 8194] = std::array::from_fn(|i| i as u8);
         let mut expected = [0; 16];
         for (dst, at, n) in fills {
             expected[dst..dst + n].copy_from_slice(&src[at..at + n]);
@@ -381,7 +403,7 @@ mod tests {
                         out.borrow_mut()[dst..dst + n].copy_from_slice(&src[at..at + n]);
                     },
                 );
-                assert_eq!(checks, [(4, 12), (20, 6)]);
+                assert_eq!(checks, [(4, 12), (4100, 6)]);
                 assert_eq!(out.into_inner(), expected);
                 assert!(!held.get());
                 if !allow {
