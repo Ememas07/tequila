@@ -801,7 +801,7 @@ mod sampler {
 
     const NO_POOL_DETAIL: u64 = 512 << 20;
 
-    // Same breakdown as nopool_hint_now, using this refresh's account and
+    // Same breakdown as the card memory summary, using this refresh's account and
     // PSO count so we don't acquire the allocator budget lock a second time.
     fn pool_hint(account: &hostmem::Account, used: u64, budget: u64, pipelines: u64) -> Option<NoPoolHint> {
         (used.saturating_sub(account.total(Place::Card)) >= NO_POOL_DETAIL)
@@ -865,7 +865,9 @@ mod sampler {
             } else if fallbacks > 0 {
                 let _ = write!(info.headline, ", {} fallback", counter(fallbacks));
             } else {
-                info.headline.push_str(" reclaimed");
+                // Live sampling refreshes priorities without evicting. The
+                // byte count covers the selected objects, not memory freed.
+                info.headline.push_str(" processed");
             }
         }
     }
@@ -875,7 +877,7 @@ mod sampler {
             return;
         }
         let pair = |a, b| format!("{} / {}", counter(a), counter(b));
-        rows.push(line("WDDM reclaim", size(bytes), Tone::Value));
+        rows.push(line("WDDM updates", size(bytes), Tone::Value));
         rows.push(line("cycles / objs", pair(cycles, objects), Tone::Dim));
         if fallbacks > 0 || failures > 0 {
             rows.push(line("fallback/fail", pair(fallbacks, failures), Tone::Fixed));
@@ -1090,11 +1092,12 @@ mod sampler {
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
             rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            let [_, _, making, waiting] = crate::pipeline::host_counts();
+            let ready = crate::pipeline::live_host_count();
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let target = crate::cardmem::figures().map(|f| f.target());
                 rows.extend(vram_rows(g[0][1], target, g[0][0]));
-                memory(&mut rows, g[0][0], g[0][1], made + loaded);
+                memory(&mut rows, g[0][0], g[0][1], ready);
                 if g[1][1] >= 1 << 29 {
                     let tone = if g[1][1] > g[1][0] { Tone::Fixed } else { Tone::Value };
                     rows.push(line("shared", format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])), tone));
@@ -1107,10 +1110,10 @@ mod sampler {
                     rows.push(line(label, value, tone));
                 }
             }
-            // Host pipelines made and loaded so far; and, while any is being
+            // Host pipelines retained for use; and, while any is being
             // made, those being made now and those queued behind them (the
             // queue's count holds both).
-            rows.push(line("pipelines (PSOs)", format!("{}", made + loaded), Tone::Value));
+            rows.push(line("pipelines (PSOs)", ready.to_string(), Tone::Value));
             if waiting > 0 {
                 rows.push(line("compiling", format!("{making} now, {} queued", waiting.saturating_sub(making)), Tone::Fixed));
             }
@@ -1262,9 +1265,10 @@ mod sampler {
                     )
                 });
 
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            let [_, _, making, waiting] = crate::pipeline::host_counts();
+            let ready = crate::pipeline::live_host_count();
             if mode == HudMode::Full {
-                let hint = vram.as_ref().and_then(|v| pool_hint(&account, v.used_bytes, v.budget_bytes, made + loaded));
+                let hint = vram.as_ref().and_then(|v| pool_hint(&account, v.used_bytes, v.budget_bytes, ready));
                 memory_notes(&mut limiter, hint.as_ref(), crate::residency::reclaim_counts());
             }
             let framewarp = (mode == HudMode::Full)
@@ -1306,7 +1310,7 @@ mod sampler {
                 ram_used_gb,
                 ram_free_gb,
                 vram,
-                pipelines_total: made + loaded,
+                pipelines_total: ready,
                 pipelines_making: making,
                 pipelines_queued: waiting.saturating_sub(making),
                 framewarp,
@@ -1391,6 +1395,13 @@ mod sampler {
             for row in rows {
                 assert!(row.spans[0].text.len() < row.spans[1].column as usize, "{row:?}");
             }
+        }
+
+        #[test]
+        fn priority_refresh_reports_work_without_claiming_bytes_freed() {
+            let mut limiter = None;
+            memory_notes(&mut limiter, None, [1, 2, 128 << 20, 0, 0]);
+            assert_eq!(limiter.unwrap().headline, "WDDM 1x 128 MB processed");
         }
 
         #[test]

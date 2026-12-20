@@ -832,6 +832,12 @@ fn vram_has_shared(vram: &VramInfo) -> bool {
     vram.shared_used_bytes >= (512 << 20)
 }
 
+// DXGI non-local usage includes upload and readback heaps. It cannot
+// distinguish normal shared allocations from evicted local resources.
+fn shared_over_budget(vram: &VramInfo) -> bool {
+    vram.shared_budget_bytes != 0 && vram.shared_used_bytes > vram.shared_budget_bytes
+}
+
 fn vram_block_h(vram: &VramInfo) -> f32 {
     // Title(15) + gap(6) + bar(6) + gap(9) + legend rows + shared row.
     let shared = if vram_has_shared(vram) { 16.0 } else { 0.0 };
@@ -1525,7 +1531,8 @@ fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, theme: &GlassThe
     if vram_has_shared(vram) {
         let cy = top + vram_rows(vram) as f32 * 15.0 * s + 8.0 * s;
         let value = draw_text!("{:.1} GB", gb(vram.shared_used_bytes));
-        label_value(c, r.x, r.right(), cy, s, "Spilled to system RAM", &value, p.fg_muted, p.warn);
+        let color = if shared_over_budget(vram) { p.warn } else { p.fg };
+        label_value(c, r.x, r.right(), cy, s, "Shared GPU memory", &value, p.fg_muted, color);
     }
 }
 
@@ -1997,6 +2004,23 @@ mod tests {
         let mut samples = [f32::NAN; GRAPH_SLOTS + 1];
         samples[..6].copy_from_slice(&[200.0, 49.0, 2.0, -1.0, 8.0, 5.0]);
         assert_eq!(graph_scale_and_median(&samples), (75.0, 8.0));
+    }
+
+    #[test]
+    fn shared_usage_does_not_imply_spill_or_change_local_accounting() {
+        let gib = 1u64 << 30;
+        let mut vram = VramInfo::from_live(
+            12 * gib, None, 13 * gib, 2 * gib, 16 * gib,
+            vec![(Pool::Textures, 8 * gib)], gib, 9 * gib,
+        );
+        assert_eq!(vram.no_pool_bytes, 3 * gib);
+        assert!(vram.no_pool_elevated());
+        assert!(vram_has_shared(&vram));
+        assert!(!shared_over_budget(&vram));
+        vram.shared_budget_bytes = 0;
+        assert!(!shared_over_budget(&vram));
+        vram.shared_budget_bytes = gib;
+        assert!(shared_over_budget(&vram));
     }
 
     #[test]

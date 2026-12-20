@@ -4857,7 +4857,7 @@ static EVICTED: AtomicU64 = AtomicU64::new(0);
 /// Host pipelines held now: kept for draws, preloaded, compute, hydrated,
 /// less those let go as cold. (`super::host_counts` counts every one made
 /// or loaded since the start, those released at once and let go among them.)
-fn live_count() -> u64 {
+pub(crate) fn live_count() -> u64 {
     let kept = KEPT_FOR_DRAWS.load(Ordering::Relaxed)
         + KEPT_PRELOADED.load(Ordering::Relaxed)
         + KEPT_COMPUTE.load(Ordering::Relaxed)
