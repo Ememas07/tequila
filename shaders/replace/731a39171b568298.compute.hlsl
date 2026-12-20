@@ -85,9 +85,11 @@ float2 sphericalUV(float2 uv)
     return float2(azimuth(v.x, v.y), polar * TURNS);
 }
 
-float2 noisePair(float2 uv, float4 a, float4 b)
+float2 noisePair(float2 uv, uint row)
 {
+    float4 a = layer[row];
     float2 first = noiseTap(mad(a.xy, uv, a.zw));
+    float4 b = layer[row + 1];
     float2 second = noiseTap(mad(b.xy, uv, b.zw));
     return (first - 1) + second;
 }
@@ -111,14 +113,9 @@ float distort(uint2 pixel, float4 size, float z, uint bias, float2 dx, float2 dy
     {
         float2 pos = sphericalUV(uv);
         // The first pair is a product, the next two accumulate with FMad.
-        offset = -0.0;
-        [loop]
-        for (uint i = 0; i < 3; ++i)
-        {
-            float2 scale = i == 0 ? a : (i == 1 ? b : c);
-            float2 pair = noisePair(pos, layer[3 * i + 2], layer[3 * i + 3]);
-            offset = mad(pair, scale, offset);
-        }
+        offset = mad(noisePair(pos, 2), a, -0.0);
+        offset = mad(noisePair(pos, 5), b, offset);
+        offset = mad(noisePair(pos, 8), c, offset);
     }
 
     float fade = ramp(magnitude - frame[182].x, frame[182].y - frame[182].x);
