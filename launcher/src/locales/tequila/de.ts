@@ -135,6 +135,7 @@ export default {
   "PS5 Pro Preset": "PS5-Pro-Preset",
   "PS5 Pro Preset applied (previous settings backed up to settings-old.ini)": "PS5-Pro-Preset angewendet (vorherige Einstellungen in settings-old.ini gesichert)",
   "Series S Preset applied (previous settings backed up to settings-old.ini)": "Series-S-Preset angewendet (vorherige Einstellungen in settings-old.ini gesichert)",
+  "Series X Preset applied (previous settings backed up to settings-old.ini)": "Series-X-Preset angewendet (vorherige Einstellungen in settings-old.ini gesichert)",
   "Path to tequila.exe": "Pfad zu tequila.exe",
   "Pause Menu": "Pausenmenü",
   "Performance Overlay": "Leistungs-Overlay",

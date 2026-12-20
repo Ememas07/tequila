@@ -29,9 +29,12 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("motion_blur", "off"),
     ("reflex", "on"),
     ("draw_scale", "100%"),
-    ("bvh_quality", "high"),
+    // 0.5.1: as VODKA and LMB ship it (ultra structures, ray-traced shadows of distant
+    // lights, long shadows below); the guarded options stay off (screen-space sun
+    // shadows 0, VRS, tree tessellation, unclamped volumetrics: larp-hle clamps them).
+    ("bvh_quality", "ultra"),
     ("rt_directional_shadows", "low"),
-    ("rt_lod_light_shadows", "off"),
+    ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     // Ultra GI produces white outdoor fog (see larp-hle's clamp_gi_ultra).
     ("global_illumination_quality", "high"),
@@ -66,7 +69,7 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("shadow_alpha_shadow_quality", "high"),
     ("shadow_alpha_tinted_shadows", "on"),
     ("shadow_grass_shadows", "high"),
-    ("shadow_long_shadows", "off"),
+    ("shadow_long_shadows", "on"),
     ("shadow_particle_shadows", "on"),
     ("tree_tessellation_enabled", "off"),
     ("vehicle_max_texture_quality", "ultra"),
@@ -382,9 +385,9 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
-/// Keys of the PS5 Pro preset the Series S preset leaves as the player set them:
+/// Keys of the PS5 Pro preset the console presets leave as the player set them:
 /// display, input and upscaler choices, not graphics quality.
-const SERIES_S_KEEPS: &[&str] = &[
+const CONSOLE_KEEPS: &[&str] = &[
     "hdr",
     "upscaler",
     "frame_generation",
@@ -396,29 +399,43 @@ const SERIES_S_KEEPS: &[&str] = &[
     "draw_scale",
 ];
 
-/// The Series S preset (Tequila 0.5.1, after larp-more-better's `series-s` profile,
-/// GPL-3.0-or-later): every graphics quality the PS5 Pro preset sets goes back to
-/// the title's own default, which the title picks for the console it runs as, so
-/// Series S really asks less of the GPU; DLSS Balanced and no Ray Reconstruction.
+/// What Series X keeps above the console on a PC: the finest textures of cars, people
+/// and decals (memory, not GPU time; Series X runs with the 6236 MiB texture pool).
+const SERIES_X_TEXTURES: &[(&str, &str)] = &[
+    ("texture_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "high"),
+    ("decal_quality", "high"),
+];
+
+/// The console presets (Tequila 0.5.1, after VODKA's console profiles and
+/// larp-more-better's `series-s` / `series-x`, GPL-3.0-or-later): every graphics
+/// quality the PS5 Pro preset sets goes back to the title's own default, which the
+/// title picks for the console it runs as, so the three choices differ.
+/// - Series S: DLSS Balanced, no Ray Reconstruction: really asks less of the GPU.
+/// - Series X: DLSS Quality and the finest textures of cars, people and decals.
+///
 /// Merged into the player's file (`save_with_backup`), so the ↺ button restores it.
-fn series_s_values() -> Values {
+fn console_values(console: &str) -> Values {
     let mut values: Values = PS5_PRO_PRESET
         .iter()
-        .filter(|(key, _)| !SERIES_S_KEEPS.contains(key))
+        .filter(|(key, _)| !CONSOLE_KEEPS.contains(key))
         .map(|&(key, _)| (key.into(), DEFAULT.into()))
         .collect();
-    values.insert("upscaler_mode".into(), "balanced".into());
-    values.insert("ray_reconstruction".into(), "off".into());
+    if console == "series-x" {
+        values.insert("upscaler_mode".into(), "quality".into());
+        values.extend(SERIES_X_TEXTURES.iter().map(|&(key, value)| (key.into(), value.into())));
+    } else {
+        values.insert("upscaler_mode".into(), "balanced".into());
+        values.insert("ray_reconstruction".into(), "off".into());
+    }
     values
 }
 
-/// The values the Series S preset writes, as `load` reads them back from an empty file.
-pub fn series_s_preset_values() -> Result<Values> {
-    Ok(parse(&rewrite("", &series_s_values())?))
-}
-
-pub fn apply_series_s_preset(data_dir: &Path) -> Result<Values> {
-    save_with_backup(data_dir, &series_s_values())
+pub fn apply_console_preset(data_dir: &Path, console: &str) -> Result<Values> {
+    ensure!(matches!(console, "series-s" | "series-x"), "Choose a console");
+    save_with_backup(data_dir, &console_values(console))
 }
 
 /// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
@@ -596,17 +613,24 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn series_s_preset_resets_quality_and_keeps_display_choices() {
-        let values = series_s_values();
+    fn console_presets_reset_quality_and_keep_display_choices() {
+        let values = console_values("series-s");
         assert_eq!(values["upscaler_mode"], "balanced");
         assert_eq!(values["ray_reconstruction"], "off");
         assert_eq!(values["vehicle_max_texture_quality"], DEFAULT);
         assert_eq!(values["bvh_quality"], DEFAULT);
-        for key in SERIES_S_KEEPS {
-            assert!(!values.contains_key(*key), "{key}");
+        let x = console_values("series-x");
+        assert_eq!(x["upscaler_mode"], "quality");
+        assert_eq!(x["ray_reconstruction"], DEFAULT);
+        assert_eq!(x["vehicle_max_texture_quality"], "ultra");
+        assert_eq!(x["bvh_quality"], DEFAULT);
+        for key in CONSOLE_KEEPS {
+            assert!(!values.contains_key(*key) && !x.contains_key(*key), "{key}");
         }
-        // Every key and value is one rewrite accepts.
+        // Every key and value is one rewrite accepts, and the three presets differ.
         rewrite("", &values).unwrap();
+        rewrite("", &x).unwrap();
+        assert_ne!(parse(&rewrite("", &x).unwrap()), parse(&rewrite("", &ps5_pro_values()).unwrap()));
         // Merged into a player's file: quality overrides go, other lines stay.
         let before = "hdr = on\r\nbvh_quality = ultra\r\nupscaler_mode = quality\r\n";
         let after = parse(&rewrite(before, &values).unwrap());
