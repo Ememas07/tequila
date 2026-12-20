@@ -1675,7 +1675,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                 });
             }
             if r.generation >> KIND_SHIFT == PLACED
-                && let Some(c) = carried(r)
+                && let Some((_, c)) = carried(r)
             {
                 return Some(Quick { index: c.index, texture: false, carried: true });
             }
@@ -1757,7 +1757,7 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 
 /// The slot record `r` carries, if it carries one whose set has it still.
 #[inline]
-fn carried(r: &Record) -> Option<Carried> {
+fn carried(r: &Record) -> Option<(&'static Heap, Carried)> {
     let [slot, lo, hi, position, check] = r.carried;
     if check == 0 || (lo | hi) == 0 || position == ENTRY || position == BYTES {
         return None;
@@ -1769,7 +1769,8 @@ fn carried(r: &Record) -> Option<Carried> {
     }
     let heap = heap()?;
     let index = heap.base.checked_add(slot)?;
-    (heap.owner.get(slot as usize)?.load(Acquire) == serial).then_some(Carried { index, slot, serial, position })
+    (heap.owner.get(slot as usize)?.load(Acquire) == serial)
+        .then_some((heap, Carried { index, slot, serial, position }))
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
@@ -1921,9 +1922,7 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
         PLACED => {
-            if let Some(c) = carried(r)
-                && let Some(taken) = take_carried(&c)
-            {
+            if let Some(taken) = take_carried(r) {
                 return Got::Staged(taken);
             }
             take_entry(r, true)
@@ -1943,7 +1942,7 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
             let kept = kept_answering(e, e.key.load(Acquire), r.generation, None)?;
             Some(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false })
         }
-        PLACED => match carried(r).and_then(|c| take_carried(&c)) {
+        PLACED => match take_carried(r) {
             Some(taken) => Some(taken),
             None => match take_entry(r, false) {
                 Got::Staged(taken) => Some(taken),
@@ -1963,8 +1962,8 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
 /// and the view there stay until the list ends ([`Live`]), so the view
 /// found by the slot ([`Heap::framed`], stored before the owner) is the
 /// set's.
-fn take_carried(c: &Carried) -> Option<Taken> {
-    let heap = heap()?;
+fn take_carried(r: &Record) -> Option<Taken> {
+    let (heap, c) = carried(r)?;
     let framed = heap.framed.get(c.slot as usize)?.load(Acquire).cast_const();
     (!framed.is_null() && live_ref(framed).slot == c.slot).then(|| Taken::framed(framed, Found::Carried, false))
 }
@@ -2352,16 +2351,21 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
+    let shard = shard(key);
     {
-        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
-            && !found.met.load(Acquire)
-        {
-            touch(&found.used, now());
-            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        let shared = shard.read().unwrap_or_else(|e| e.into_inner());
+        match shared.as_ref().and_then(|m| m.get(&key)) {
+            Some(found) if !found.met.load(Acquire) => {
+                touch(&found.used, now());
+                return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            }
+            // A lookup-only miss has nothing to publish or retire. Stale
+            // entries still go through the exclusive recheck below.
+            None if !make => return Got::Gone,
+            _ => {}
         }
     }
-    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
+    let mut shared = shard.write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -2626,8 +2630,8 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         // `LARP_W4_PLACED_SRV_CACHE` (larp-more-better v0.6.3 w4,
         // GPL-3.0-or-later): a view of per-frame memory the thread created
         // again in its set, unmet by any change since, keeps its slot.
-        let reuse = crate::w4::placed_srv_cache();
-        if reuse && let Some(kept) = m.kept(heap, view) {
+        let key = crate::w4::placed_srv_cache().then(|| kept_key(view));
+        if let Some(key) = key && let Some(kept) = m.kept(heap, view, key) {
             return carried_words(&r, &kept);
         }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
@@ -2636,8 +2640,8 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         count(N::Carried);
         #[cfg(feature = "diagnostics")]
         count(N::CarriedClass + memory_class(&m.heap, range));
-        if reuse {
-            m.keep(view, &framed, position);
+        if let Some(key) = key {
+            m.keep(key, &framed, position);
         }
         carried_words(
             &r,
@@ -2816,8 +2820,7 @@ impl Mine {
     /// its current set, if its slot is still the set's (no change met it,
     /// [`changed`]): its carried words.
     #[inline(never)]
-    fn kept(&self, heap: &Heap, view: &View) -> Option<Carried> {
-        let key = kept_key(view);
+    fn kept(&self, heap: &Heap, view: &View, key: u64) -> Option<Carried> {
         let serial = self.set.serial;
         let at = self.kept.as_deref()?.get((key >> 40) as usize % KEPT_VIEWS)?;
         if at.key != key || at.serial != serial {
@@ -2839,8 +2842,7 @@ impl Mine {
     /// Keeps `framed`, just made for `view` at `position` of the current
     /// set, for [`Mine::kept`].
     #[inline(never)]
-    fn keep(&mut self, view: &View, framed: &Arc<Framed>, position: u32) {
-        let key = kept_key(view);
+    fn keep(&mut self, key: u64, framed: &Arc<Framed>, position: u32) {
         let serial = self.set.serial;
         let kept = self.kept.get_or_insert_with(|| vec![KeptView::default(); KEPT_VIEWS].into_boxed_slice());
         kept[(key >> 40) as usize % KEPT_VIEWS] =

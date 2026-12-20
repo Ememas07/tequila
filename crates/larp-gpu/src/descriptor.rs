@@ -210,22 +210,26 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    with_host_range(heap, index, 1, |host| f(host, index));
+}
+
+fn with_host_range(heap: &Heap, index: u32, count: u32, f: impl FnOnce(&host::HostHeap)) {
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            f(host, index);
+            f(host);
         }
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.extend(index..index + count),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                f(host, index);
+                f(host);
             }
         }
     }
@@ -237,6 +241,40 @@ fn mirror(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| {
         let _ = host.mirror_by(index, handle, by);
     });
+}
+
+/// One registry walk and, before first bind, one pending lock per run.
+/// Keep per-slot lookup for a run crossing heap boundaries or with a
+/// different stride. Host publication still locks and re-reads each slot.
+fn mirror_copy(dst: u64, count: u32, step: u64) {
+    if count == 1 {
+        return mirror(dst, host::By::Write);
+    }
+    // SAFETY: the same immutable, run-long snapshots as shader_slot.
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    let end = dst + u64::from(count) * step;
+    let Some(&(start, stop, at)) = heaps.iter().find(|&&(a, b, _)| dst < b && a < end) else {
+        return;
+    };
+    if start <= dst && end <= stop {
+        // SAFETY: the title owns these slots throughout the copy (shader_slot).
+        let heap = unsafe { &*(at as *const Heap) };
+        if increment(heap.desc.kind).map(u64::from) == Some(step)
+            && let Some(first) = heap.index(dst)
+        {
+            with_host_range(heap, first, count, |host| {
+                for i in 0..count {
+                    host.mirror_by(first + i, dst + u64::from(i) * step, host::By::Write);
+                }
+            });
+            return;
+        }
+    }
+    for i in 0..count {
+        mirror(dst + u64::from(i) * step, host::By::Write);
+    }
 }
 
 /// Makes the host slot for the record at `handle` now, inside a
@@ -1871,8 +1909,12 @@ impl Drop for Writing {
 /// is done ([`Stripe`]). Holds no lock; nothing is to be waited for while
 /// a guard is held.
 pub(crate) fn writing(handle: u64) -> Writing {
+    writing_stripe(stripe(handle))
+}
+
+#[inline]
+fn writing_stripe(stripe: &'static std::sync::atomic::AtomicU64) -> Writing {
     use std::sync::atomic::{Ordering, fence};
-    let stripe = stripe(handle);
     stripe.fetch_add(1, Ordering::Relaxed);
     // The count is seen before any of the record's words.
     fence(Ordering::Release);
@@ -1916,9 +1958,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
 /// Keep the guest's aligned load width separate from the retry protocol.
 /// Tests can exercise the same protocol with concurrently updated Rust atomics.
 #[inline]
-fn read_striped<const N: usize>(handle: u64, mut read: impl FnMut() -> [u32; N]) -> [u32; N] {
+fn read_striped<const N: usize>(handle: u64, read: impl FnMut() -> [u32; N]) -> [u32; N] {
+    read_on_stripe(stripe(handle), read)
+}
+
+#[inline]
+fn read_on_stripe<const N: usize>(stripe: &std::sync::atomic::AtomicU64, mut read: impl FnMut() -> [u32; N]) -> [u32; N] {
     use std::sync::atomic::Ordering;
-    let stripe = stripe(handle);
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     let mut spins: u32 = 0;
@@ -2380,7 +2426,7 @@ fn read_records_batch<T, O>(
             {
                 // Reuse the single-record reader's spin, yield and park policy.
                 // SAFETY: same array conversion as above.
-                *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read_striped(handle, || read(handle))) });
+                *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read_on_stripe(counter, || read(handle))) });
             }
         }
     }
@@ -2602,38 +2648,49 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
     let Some(step) = increment(kind).map(u64::from) else { return };
-    let len = u64::from(count) * step;
-    if dst != 0 && src != 0 {
+    copy_run(count, dst, src, kind, step, v2_fast::env_enabled());
+}
+
+fn copy_run(count: u32, dst: u64, src: u64, kind: u32, step: u64, fast: bool) {
+    if count != 0 && dst != 0 && src != 0 {
         // Slot by slot, each write counted in its stripe ([`writing`]); from
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
-        let back = dst > src && dst < src + len;
-        // Before the first slot changes (`crate::list::thin`).
-        if kind == VIEWS_KIND {
-            crate::tablefill::will_write(dst, len);
-        }
-        let fast = v2_fast::env_enabled() && step <= 32;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            if fast {
-                if step == 32 {
-                    copy_record::<8>(dst + at, src + at);
+        let back = dst > src && dst < src + u64::from(count) * step;
+        write_run(count, dst, kind, step, || {
+            for k in 0..u64::from(count) {
+                let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
+                if fast && step <= 32 {
+                    copy_fast(dst + at, src + at, step);
                 } else {
-                    copy_record::<4>(dst + at, src + at);
+                    let _writing = writing_stripe(stripe_in(fast, dst + at));
+                    // SAFETY: both ranges are descriptor slots the title owns.
+                    unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
                 }
-                continue;
             }
-            let _writing = writing(dst + at);
-            // SAFETY: both ranges are descriptor slots the title owns.
-            unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
-        }
-        // Advance every persistent table overlapped by the copy.
-        if kind == VIEWS_KIND {
-            crate::tablefill::written(dst, len);
-        }
+        });
+    }
+}
+
+#[inline]
+fn write_run(count: u32, dst: u64, kind: u32, step: u64, write: impl FnOnce()) {
+    let len = u64::from(count) * step;
+    if kind == VIEWS_KIND {
+        crate::tablefill::will_write(dst, len);
+    }
+    write();
+    mirror_copy(dst, count, step);
+    if kind == VIEWS_KIND {
+        crate::tablefill::written(dst, len);
+    }
+}
+
+#[inline]
+fn copy_fast(dst: u64, src: u64, step: u64) {
+    if step == 32 {
+        copy_record::<8>(dst, src);
+    } else {
+        copy_record::<4>(dst, src);
     }
 }
 
@@ -2644,8 +2701,9 @@ fn copy_record<const N: usize>(dst: u64, src: u64) {
     }
     // Read the whole source before taking the destination guard, since
     // the two slots can hash to the same stripe.
-    let words = read_record::<N>(src);
-    let _writing = writing(dst);
+    // Only called on the fast path. Use the run's stripe set throughout.
+    let words = read_on_stripe(stripe_in(true, src), || read_words::<N>(src));
+    let _writing = writing_stripe(stripe_in(true, dst));
     // SAFETY: CopyDescriptorsSimple gave both slots with this format.
     unsafe { (dst as *mut [u32; N]).write_unaligned(words) };
 }
@@ -2664,12 +2722,13 @@ pub(crate) extern "system" fn copy(
     kind: u32,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title copies views");
-    let Some(step) = increment(kind) else {
+    let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
     // Each range as (start, count); a null size array means one descriptor
-    // per range.
-    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Vec<(u64, u32)> {
+    // per range. Snapshot both lists before changing any destination.
+    type Ranges = smallvec::SmallVec<[(u64, u32); 16]>;
+    let ranges = |n: u32, starts: *const u64, sizes: *const u32| -> Ranges {
         (0..n as usize)
             .map(|i| {
                 // SAFETY: the title passes `n` starts and sizes (or null sizes).
@@ -2685,20 +2744,68 @@ pub(crate) extern "system" fn copy(
     if dst_starts.is_null() || src_starts.is_null() {
         return;
     }
+    let fast = v2_fast::env_enabled();
+    // The common gather of single slots into one table has only one
+    // destination range even when none of the sources are adjacent.
+    if fast && step <= 32 && dst_ranges == 1 && src_sizes.is_null() {
+        // SAFETY: one destination and src_ranges source handles, as above.
+        let (to, count) = unsafe {
+            (*dst_starts, src_ranges.min(if dst_sizes.is_null() { 1 } else { *dst_sizes }))
+        };
+        if count == 0 {
+            return;
+        }
+        // SAFETY: count is bounded by src_ranges and src_starts is non-null.
+        let starts = unsafe { std::slice::from_raw_parts(src_starts, count as usize) };
+        let end = to + u64::from(count) * step;
+        if to != 0 && starts.iter().all(|&s| s != 0 && (s >= end || s.saturating_add(step) <= to)) {
+            let sources = smallvec::SmallVec::<[u64; 64]>::from_slice(starts);
+            write_run(count, to, kind, step, || {
+                for (i, &from) in sources.iter().enumerate() {
+                    copy_fast(to + i as u64 * step, from, step);
+                }
+            });
+            return;
+        }
+    }
     let src = ranges(src_ranges, src_starts, src_sizes);
-    let mut dst = ranges(dst_ranges, dst_starts, dst_sizes).into_iter();
-    let (mut to, mut room) = dst.next().unwrap_or((0, 0));
-    for (mut from, mut left) in src {
+    let dst = ranges(dst_ranges, dst_starts, dst_sizes);
+    copy_runs(&dst, &src, step, |n, to, from| copy_run(n, to, from, kind, step, fast));
+}
+
+/// Join contiguous source and destination pairs only when the combined
+/// ranges are disjoint. Overlapping pairs retain their original sequence
+/// of memmoves, including a source written by an earlier pair.
+fn copy_runs(dst: &[(u64, u32)], src: &[(u64, u32)], step: u64, mut emit: impl FnMut(u32, u64, u64)) {
+    let mut dst = dst.iter().copied().filter(|&(_, n)| n != 0);
+    let (mut to, mut room) = (0, 0);
+    let (mut start, mut source, mut count) = (0u64, 0u64, 0u32);
+    'ranges: for &(mut from, mut left) in src {
         while left > 0 {
-            while room == 0 {
-                let Some(next) = dst.next() else { return };
+            if room == 0 {
+                let Some(next) = dst.next() else { break 'ranges };
                 (to, room) = next;
             }
             let n = left.min(room);
-            copy_simple(std::ptr::null(), n, to, from, kind);
-            let bytes = u64::from(n) * u64::from(step);
+            let len = u64::from(count) * step;
+            if count != 0 && start != 0 && source != 0
+                && start + len == to && source + len == from
+                && let Some(total) = count.checked_add(n)
+                && start.abs_diff(source) >= u64::from(total) * step
+            {
+                count = total;
+            } else {
+                if count != 0 {
+                    emit(count, start, source);
+                }
+                (start, source, count) = (to, from, n);
+            }
+            let bytes = u64::from(n) * step;
             (to, from, room, left) = (to + bytes, from + bytes, room - n, left - n);
         }
+    }
+    if count != 0 {
+        emit(count, start, source);
     }
 }
 
@@ -3013,6 +3120,64 @@ mod placed_view_tests {
         desc[4] += 1; // A different first mip must still get its own shape.
         let (other, _) = shape_of(false, &resource, &desc);
         assert_ne!(shape_number(other).unwrap(), numbers[0]);
+    }
+
+    #[test]
+    fn copy_runs_join_only_disjoint_pairs_and_flush_on_short_destinations() {
+        let mut runs = Vec::new();
+        copy_runs(
+            &[(128, 0), (128, 2), (192, 3), (1024, 1)],
+            &[(512, 1), (544, 0), (544, 3), (640, 4)],
+            32,
+            |n, to, from| runs.push((n, to, from)),
+        );
+        assert_eq!(runs, [(5, 128, 512), (1, 1024, 672)]);
+        runs.clear();
+        copy_runs(&[(160, 3)], &[(128, 1), (160, 2)], 32, |n, to, from| runs.push((n, to, from)));
+        assert_eq!(runs, [(1, 160, 128), (2, 192, 160)]);
+    }
+
+    #[test]
+    fn gathered_single_slots_preserve_alias_order_and_truncate_to_room() {
+        for (kind, step) in [(VIEWS_KIND, 32u64), (SAMPLERS, 16)] {
+            let mut slots = [0u64; 40];
+            let base = slots.as_mut_ptr() as u64;
+            let handle = |i: u64| base + step * i;
+            for i in 0..10 {
+                slots[i * (step as usize / 8)] = i as u64 + 1;
+            }
+            let starts = [handle(9), handle(6), handle(7), handle(8)];
+            copy(std::ptr::null(), 1, &base, &3, 4, starts.as_ptr(), std::ptr::null(), kind);
+            let read = |i| read_record::<2>(handle(i))[0];
+            assert_eq!([read(0), read(1), read(2), read(3)], [10, 7, 8, 4]);
+            let starts = [base, handle(1), handle(2)];
+            copy(std::ptr::null(), 1, &handle(1), &3, 3, starts.as_ptr(), std::ptr::null(), kind);
+            assert_eq!([read(1), read(2), read(3)], [10; 3]);
+        }
+    }
+
+    #[test]
+    fn scattered_copy_snapshots_implicit_sizes_and_queues_every_visible_slot() {
+        let mut src = [[0u64; 4]; 24];
+        let mut dst = [[0u64; 4]; 24];
+        let starts: Vec<_> = src.iter_mut().enumerate().map(|(i, words)| {
+            *words = [i as u64 + 1; 4];
+            words.as_ptr() as u64
+        }).collect();
+        let base = dst.as_mut_ptr() as u64;
+        let mut heap = test_view_heap();
+        heap.start = base + 32;
+        heap.desc.count = 22;
+        let at = std::ptr::from_ref(&*heap) as usize;
+        shader_heaps_change(|ranges| ranges.push((heap.start, heap.end(), at)));
+        let null = std::ptr::null();
+        copy(null, 1, &base, &24, 24, starts.as_ptr(), std::ptr::null(), VIEWS_KIND);
+        assert_eq!(src, dst);
+        assert_eq!(*heap.pending.lock().unwrap(), (0..22).collect::<Vec<_>>());
+        heap.pending.lock().unwrap().clear();
+        copy(null, 1, &(base + 96), &8, 8, starts.as_ptr(), std::ptr::null(), VIEWS_KIND);
+        assert_eq!(dst[3..11], src[..8]);
+        assert_eq!(*heap.pending.lock().unwrap(), (2..10).collect::<Vec<_>>());
     }
 
     #[test]
