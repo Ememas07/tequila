@@ -65,9 +65,13 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "diagnostics")]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
+#[cfg(feature = "diagnostics")]
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -188,9 +192,11 @@ pub(crate) struct Kept {
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The frames the copies in the air were sent in, oldest first.
+    #[cfg(feature = "diagnostics")]
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
     /// none has run).
+    #[cfg(feature = "diagnostics")]
     ran_sent: AtomicU64,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
@@ -386,7 +392,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        #[cfg(feature = "diagnostics")]
         in_air: Mutex::default(),
+        #[cfg(feature = "diagnostics")]
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
@@ -529,11 +537,12 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
+pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], _frame: u64) {
     for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
-        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+        #[cfg(feature = "diagnostics")]
+        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(_frame);
     }
 }
 
@@ -549,15 +558,18 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     }
 }
 
-/// A copy sent in `frame` has run (its submission's lists have): counted,
-/// nothing else to do.
+#[cfg(feature = "diagnostics")]
 pub(super) fn ran(k: &Kept, frame: u64) {
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
-    let waited = crate::frame::current().saturating_sub(frame);
-    add(RAN, 1);
-    add(LATENCY_FRAMES, waited);
-    EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
+}
+
+pub(super) fn landed(count: u64, latency: super::Latency) {
+    add(RAN, count);
+    if latency.most != 0 {
+        add(LATENCY_FRAMES, latency.total);
+        EVER[LATENCY_MOST].fetch_max(latency.most, Relaxed);
+    }
 }
 
 // ----- An item's block -----
@@ -855,7 +867,11 @@ mod tests {
                 let block = Block::make(256).unwrap();
                 let k = Arc::new(Kept {
                     case: Case::ReadMap, buffer: block.buffer, data: block.data, size: block.size,
-                    footprint, in_air: Mutex::default(), ran_sent: AtomicU64::new(0),
+                    footprint,
+                    #[cfg(feature = "diagnostics")]
+                    in_air: Mutex::default(),
+                    #[cfg(feature = "diagnostics")]
+                    ran_sent: AtomicU64::new(0),
                     #[cfg(feature = "diagnostics")]
                     checked: AtomicU64::new(0),
                 });
@@ -913,6 +929,7 @@ mod tests {
             for k in targets {
                 // SAFETY: committed readback mapping still owned by k, GPU fence completed.
                 assert_eq!(unsafe { std::slice::from_raw_parts(k.data as *const u8, 256) }, &[byte; 256]);
+                #[cfg(feature = "diagnostics")]
                 assert!(k.in_air.lock().unwrap().is_empty());
                 forget(k.data);
             }

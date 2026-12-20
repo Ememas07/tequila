@@ -994,20 +994,30 @@ impl Shader {
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
-            let null = self.m.i32(limit);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            v
+            match self.m.int_value(index) {
+                Some(k) if (k as u32) <= limit => index,
+                Some(_) => self.m.i32(limit),
+                None => {
+                    let null = self.m.i32(limit);
+                    let i32t = self.t.i32;
+                    self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null])
+                }
+            }
         } else if sampler {
             // A sampler heap has at most 2,048 samplers on any host: an
             // index past that (a number read from memory the host has not
             // got yet) stays inside the largest heap there is.
             // shortcut: not the bound heap's own count, which a title
             // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            v
+            match self.m.int_value(index) {
+                Some(k) if (k as u32) <= 2047 => index,
+                Some(_) => self.m.i32(2047),
+                None => {
+                    let last = self.m.i32(2047);
+                    let i32t = self.t.i32;
+                    self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last])
+                }
+            }
         } else {
             index
         };
@@ -2245,5 +2255,97 @@ mod unbounded_cbv_tests {
         // The entry, not the dword: entry 24 is dword 192.
         assert_eq!(host(&[(128, 2, 24)], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(), None);
         assert_eq!(host(&[], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(), None);
+    }
+
+    #[test]
+    fn constant_bounds_and_heap_handle_clamps_are_folded() {
+        use super::{Attr, Shader};
+        use crate::emit::lower::int_image_load_tests::dxil_records;
+
+        let count_binary_i32 = |bc: &[u8]| {
+            let mut vst = std::collections::BTreeMap::<u64, String>::new();
+            let mut void_ty = u64::MAX;
+            let mut ty_c = 0u64;
+            let mut fn_ret = std::collections::BTreeMap::<u64, u64>::new();
+            let mut f_void = std::collections::BTreeMap::<u64, bool>::new();
+            let mut vid = 0u64;
+            dxil_records(bc, |blk, code, ops| match (blk, code) {
+                (17, 2) => {
+                    void_ty = ty_c;
+                    ty_c += 1;
+                }
+                (17, 1) | (17, 19) => {}
+                (17, 21) if ops.len() >= 2 => {
+                    fn_ret.insert(ty_c, ops[1]);
+                    ty_c += 1;
+                }
+                (17, _) => ty_c += 1,
+                (8, 7) => vid += 1,
+                (8, 8) => {
+                    if let Some(&r) = fn_ret.get(&ops[0]) {
+                        f_void.insert(vid, r == void_ty);
+                    }
+                    vid += 1;
+                }
+                (14, 1) => {
+                    vst.insert(ops[0], ops[1..].iter().map(|&c| c as u8 as char).collect());
+                }
+                (11, 2 | 3 | 4 | 6 | 7 | 8) => vid += 1,
+                _ => {}
+            });
+            let mut cur = vid;
+            let mut binary_calls = 0usize;
+            dxil_records(bc, |blk, code, ops| {
+                if blk != 12 || code == 1 || matches!(code, 10 | 11) {
+                    return;
+                }
+                if code == 34 {
+                    let fid = cur.wrapping_sub(ops[3]);
+                    if vst.get(&fid).map(String::as_str) == Some("dx.op.binary.i32") {
+                        binary_calls += 1;
+                    }
+                    if !f_void.get(&fid).copied().unwrap_or(false) {
+                        cur += 1;
+                    }
+                } else if code != 44 {
+                    cur += 1;
+                }
+            });
+            binary_calls
+        };
+
+        let make_const_shader = |off: u32, sampler_idx: u32| {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let off_v = s.m.i32(off);
+            let _ = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off_v, undef, mask, align]);
+            let s_idx = s.m.i32(sampler_idx);
+            let _ = s.heap_handle(b, s_idx, true, false, (14, 0));
+            s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+            s.m.write()
+        };
+
+        let make_dyn_shader = || {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let h = s.root_uav_handle(0);
+            let undef = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            let dyn_ptr = s.m.global("dyn_off", s.t.i32, 3);
+            let dyn_off = s.m.load(b, dyn_ptr);
+            let _ = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, dyn_off, undef, mask, align]);
+            let _ = s.heap_handle(b, dyn_off, true, false, (14, 0));
+            s.m.terminate(b, crate::emit::bitcode::Term::Ret);
+            s.m.write()
+        };
+
+        assert_eq!(count_binary_i32(&make_const_shader(16, 5)), 1, "in-range constant sampler needs no UMin; rawBufferLoad keeps its clamp");
+        assert_eq!(count_binary_i32(&make_const_shader(0xFFFF_0000, 4096)), 1, "OOB constant sampler folds without UMin; rawBufferLoad keeps its clamp");
+        assert_eq!(count_binary_i32(&make_dyn_shader()), 2, "dynamic offset and sampler index keep UMin clamps");
     }
 }

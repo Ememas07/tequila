@@ -274,7 +274,7 @@ PSOutput main(PSInput i)
     const float vy = vofs.y + i.view.y;
     const float vx = vofs.x + i.view.x;
 
-    const float blend = asfloat(ge_zero_bits(blend_ovr) ? asuint(blend_ovr) : mat_cb[11].x);
+    const float blend = asfloat(select(ge_zero_bits(blend_ovr), asuint(blend_ovr), mat_cb[11].x));
     const float bw = saturate(i.tan_u.w + blend);
 
     // Blend the mapped normal toward the vertex normal, renormalize.

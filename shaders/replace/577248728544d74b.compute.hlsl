@@ -197,7 +197,10 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 precise float inv = 1.0f / (a + a);
                 precise float t0 = legacy_mul(-bq - sq, inv);
                 precise float t1 = legacy_mul(sq - bq, inv);
-                if (!((0.0f > t0) && (0.0f > t1)))
+                // A negative t1 requires bq > sq and a positive inverse.
+                // Then -bq - sq is at least as negative as sq - bq, so t0
+                // is negative too. An unordered t1 still takes the min path.
+                if (!(0.0f > t1))
                     Z = min(min(twoC, t0), t1);
             }
         }
@@ -247,8 +250,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
         else
         {
+            // Merge the accumulated sums once, before testing both exit conditions.
             [loop]
-            for (uint shift = 0; shift < 18u; shift += 2u)
+            for (uint shift = 0; (shift < 18u) & (n != 4.0f); shift += 2u)
             {
                 const float ofx = float(int(TAP_X << shift) >> 30);
                 const float ofy = float(int(TAP_Y << shift) >> 30);
@@ -263,10 +267,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     sumI = lowI.SampleGrad(s1, float2(pu, pv), float2(gu.x, gv.x), float2(gu.y, gv.y)).xyz + sumI;
                     n = 1.0f + n;
                     sumT = lowT.SampleGrad(s1, float2(pu, pv), float2(gu.x, gv.x), float2(gu.y, gv.y)).xyz + sumT;
-                    if (n == 4.0f)
-                    {
-                        break;
-                    }
                 }
             }
         }

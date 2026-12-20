@@ -27,8 +27,8 @@
 //   - v25, the walk's t max that each commit shortens: CommittedRayT() on a hit, else its value at E.
 //   - v18, the hit kind (0xfe front, 0xff back, from the denominator's sign xor the instance's
 //     counter-clockwise bit, 0xdc0-0xde0): 0xfe where CommittedTriangleFrontFace() (whose front face holds
-//     the instance's winding), else 0xff, on a hit; its value at E on a miss (each ray enters with the
-//     previous ray's, 0 before the first). Read as `== 0xfe` (0xfe0): a front face does not count.
+//     the instance's winding), else 0xff, on a hit; irrelevant on a miss. Only a committed back
+//     face counts (0xfe0).
 //   - v33, the walk's node-test count (0 at E): 0. The console stops the bottom level past 0xfffe (0xedc), and
 //     the code after X counts a ray that committed nothing and whose count passed 0xfffe as it counts a
 //     back-face hit (0xfc4: v28 == 0 and v33 > 0xfffe; its t max at E enters the max). A host query has no
@@ -67,11 +67,9 @@ ByteAddressBuffer heap_ByteAddressBuffer(uint i) { ByteAddressBuffer r = Resourc
 RWByteAddressBuffer heap_RWByteAddressBuffer(uint i) { RWByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 
@@ -89,52 +87,41 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _59 = asuint(_42_m0[1u]);
-    uint _64 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _73 = _59.x;
     uint _81 = min((((_73 + 864u) >> 5u) << 2u), 2147483584u);
     uint _88 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
     uint _89 = min(_88, 999999u);
     uint _101 = asuint(asfloat(view_shifts.Load<uint>((min((min(_88, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _103 = ((gl_WorkGroupID.x + _59.z) << 5u) + (((_64 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    uint _103 = ((gl_WorkGroupID.x + _59.z) << 5u) + WaveGetLaneIndex();
     uint _108 = _103 * 512u;
     uint _109 = _108 + 20u;
     uint _111 = _109 + _101;
     uint _116 = min(((_111 < _101) ? _109 : _111), 2147483584u) >> 2u;
-    float2 _125 = asfloat(uint2(heap_ByteAddressBuffer(_89).Load<uint>(_116 * 4 + 0), heap_ByteAddressBuffer(_89).Load<uint>((_116 + 1u) * 4 + 0)));
+    float2 _125 = asfloat(heap_ByteAddressBuffer(_89).Load2(_116 * 4u));
     uint _127 = asuint(_125.x);
     uint _129 = asuint(_125.y);
-    uint _138 = _59.w;
-    uint4 _141 = asuint(_42_m0[2u]);
-    uint _142 = _141.x;
-    uint _143 = _141.y;
     uint _3475;
     uint _3476;
-    if ((1073741824u > _129) ? false : (!(1073741824u == (3221225472u & _129))))
+    if ((_129 & 0x80000000u) != 0u)
     {
         _3475 = 0u;
         _3476 = 0u;
     }
     else
     {
-        uint _148 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
-        uint _156 = asuint(asfloat(view_shifts.Load<uint>((min((min(_148, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint _157 = _108 + _156;
-        uint _160 = min(_148, 999999u);
-        uint _163 = min(((_157 < _156) ? _108 : _157), 2147483584u) >> 2u;
-        float4 _176 = asfloat(uint4(heap_ByteAddressBuffer(_160).Load<uint>(_163 * 4 + 0), heap_ByteAddressBuffer(_160).Load<uint>((_163 + 1u) * 4 + 0), heap_ByteAddressBuffer(_160).Load<uint>((_163 + 2u) * 4 + 0), heap_ByteAddressBuffer(_160).Load<uint>((_163 + 3u) * 4 + 0)));
+        uint _157 = _108 + _101;
+        uint _163 = min(((_157 < _101) ? _108 : _157), 2147483584u) >> 2u;
+        float4 _176 = asfloat(heap_ByteAddressBuffer(_89).Load4(_163 * 4u));
         float _177 = _176.x;
-        uint _178 = asuint(_177);
         float _179 = _176.y;
-        uint _180 = asuint(_179);
         float _181 = _176.z;
-        uint _182 = asuint(_181);
         uint _185 = _108 + 32u;
-        uint _186 = _185 + _156;
-        uint _190 = min(((_186 < _156) ? _185 : _186), 2147483584u) >> 2u;
-        float2 _197 = asfloat(uint2(heap_ByteAddressBuffer(_160).Load<uint>(_190 * 4 + 0), heap_ByteAddressBuffer(_160).Load<uint>((_190 + 1u) * 4 + 0)));
+        uint _186 = _185 + _101;
+        uint _190 = min(((_186 < _101) ? _185 : _186), 2147483584u) >> 2u;
+        float2 _197 = asfloat(heap_ByteAddressBuffer(_89).Load2(_190 * 4u));
         uint _199 = asuint(_197.x);
         uint _202 = _108 + 44u;
-        uint _204 = _202 + _156;
+        uint _204 = _202 + _101;
         float2 _215 = spvUnpackHalf2x16(_127 >> 16u);
         float _216 = _215.x;
         uint _223 = min((((_73 + 1312u) >> 5u) << 2u), 2147483584u);
@@ -148,10 +135,9 @@ void comp_main()
         float _233 = mad(_230, _228, 0.0f);
         float2 _237 = spvUnpackHalf2x16((asuint(_176.w) >> 16u) & 65535u);
         float _238 = _237.x;
-        uint _239 = asuint(_238);
         float2 _241 = spvUnpackHalf2x16(_199 >> 16u);
         float _242 = _241.x;
-        float2 _245 = spvUnpackHalf2x16(asuint(asfloat(heap_ByteAddressBuffer(_160).Load<uint>((min(((_204 < _156) ? _202 : _204), 2147483584u) >> 2u) * 4 + 0))) & 65535u);
+        float2 _245 = spvUnpackHalf2x16(asuint(asfloat(heap_ByteAddressBuffer(_89).Load<uint>((min(((_204 < _101) ? _202 : _204), 2147483584u) >> 2u) * 4 + 0))) & 65535u);
         float _246 = _245.x;
         float2 _247 = spvUnpackHalf2x16(_199);
         float _248 = _247.x;
@@ -176,80 +162,49 @@ void comp_main()
         float _276 = mad(_254, _233, _275);
         float _277 = (-0.0f) - ((_268 || _269) ? 0.0f : _267);
         float _278 = mad(_255, _232, _277);
-        uint _292;
-        uint _288;
-        uint _290;
-        uint _294;
-        uint _3453;
-        uint _3454;
-        uint _3455;
-        bool _3725;
-        uint _3743;
-        uint _3745;
-        uint _279 = 0u;
-        uint _281 = 0u;
+        // The record and the sample table descriptor are immutable across all eight rays.
+        uint _295 = _108 + 104u;
+        uint _310 = _295 + _101;
+        uint _316 = min(((_310 < _101) ? _295 : _310), 2147483584u) >> 2u;
+        uint2 _323 = heap_ByteAddressBuffer(_89).Load2(_316 * 4u);
+        float _687 = spvUnpackHalf2x16(_323.x).x;
+        // Clamp the ray start to +0 but keep NaN for the ordered interval test.
+        float site1_tmin = (_687 > 0.0f || isnan(_687)) ? _687 : 0.0f;
+        float site1_tmax = min(1.0f, _238);
+        // Keep +24 independently clamped: it need not be the second word of the +20 load.
+        uint _330 = _108 + 24u;
+        uint _332 = _330 + _101;
+        uint _344 = 3221225472u & heap_ByteAddressBuffer(_89).Load(min((_332 < _101) ? _330 : _332, 2147483584u) & ~3u);
+        bool _399 = 1073741824u == _344;
+        uint sampleBase = (_323.y & (1u << 22u)) ? 1669u : 0u;
+        Buffer<float4> samples = heap_Buffer_float4(min(table_lists.Load(_223), 999999u));
+        float frameScale = 0.0f;
+        if (_399)
+        {
+            uint _400 = _108 + 40u;
+            uint _415 = _400 + _101;
+            frameScale = spvUnpackHalf2x16(heap_ByteAddressBuffer(_89).Load(min((_415 < _101) ? _400 : _415, 2147483584u) & ~3u)).x;
+        }
         uint _283 = 0u;
         uint _285 = 0u;
-        uint _287 = 0u;
-        uint _289 = 0u;
-        uint _291 = 0u;
-        uint _293 = 0u;
-        uint _325;
-        uint _344;
-        uint _364;
-        float _374;
-        uint _375;
-        float _393;
-        uint _394;
-        float _397;
-        uint _398;
-        bool _399;
-        for (;;)
+        for (uint _281 = 0u; _281 < 8u; ++_281)
         {
-            uint _295 = _108 + 104u;
-            uint _301 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
-            uint _309 = asuint(asfloat(view_shifts.Load<uint>((min((min(_301, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-            uint _310 = _295 + _309;
-            uint _313 = min(_301, 999999u);
-            uint _316 = min(((_310 < _309) ? _295 : _310), 2147483584u) >> 2u;
-            float2 _323 = asfloat(uint2(heap_ByteAddressBuffer(_313).Load<uint>(_316 * 4 + 0), heap_ByteAddressBuffer(_313).Load<uint>((_316 + 1u) * 4 + 0)));
-            _325 = asuint(_323.x);
-            uint _330 = _108 + 24u;
-            uint _332 = _330 + _309;
-            _344 = 3221225472u & asuint(asfloat(heap_ByteAddressBuffer(_313).Load<uint>((min(((_332 < _309) ? _330 : _332), 2147483584u) >> 2u) * 4 + 0)));
-            bool _345 = 0u != ((asuint(_323.y) >> 22u) & 1u);
-            _364 = asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_223 >> 2u) * 4 + 0))), 999999u)).Load(min((((_345 ? 1664u : 0u) | (_281 << 14u)) | (_345 ? 5u : 0u)), 134217727u)).x);
+            uint _364 = asuint(samples.Load(sampleBase | (_281 << 14u)).x);
             float _372 = 0.5f + float((_364 >> 8u) & 255u);
-            _374 = 0.5f + float(_364 & 255u);
-            _375 = asuint(_374);
-            float _376 = 0.00390625f * _372;
-            float _381 = (-0.0f) - trunc((_372 == 0.0f) ? 0.0f : _376);
-            float _382 = mad(0.00390625f, _372, _381);
-            float _384 = _382 - round(_382);
-            float _386 = (_382 == 0.0f) ? _382 : _384;
+            float _374 = 0.5f + float(_364 & 255u);
+            // Odd multiples of 1/512 in (0,1): trunc is zero and wrapping cannot
+            // land at 0, +/-1/4 or +/-1/2. No cardinal-angle overrides apply.
+            float _382 = 0.00390625f * _372;
+            float _386 = _382 - round(_382);
             float _387 = _386 * 6.283185482025146484375f;
-            float _390 = abs(_386);
-            _393 = (_390 == 0.25f) ? 0.0f : cos(_387);
-            _394 = asuint(_393);
-            _397 = (_390 == 0.5f) ? 0.0f : sin(_387);
-            _398 = asuint(_397);
-            _399 = 1073741824u == _344;
-            uint _570;
-            uint _571;
-            uint _572;
-            uint _573;
-            uint _574;
-            uint _575;
+            float _393 = cos(_387);
+            float _397 = sin(_387);
+            float3 site1_origin, site1_direction;
             if (_399)
             {
-                uint _400 = _108 + 40u;
-                uint _406 = asuint(asfloat(table_lists.Load<uint>((_81 >> 2u) * 4 + 0)));
-                uint _414 = asuint(asfloat(view_shifts.Load<uint>((min((min(_406, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-                uint _415 = _400 + _414;
-                uint _418 = min(_406, 999999u);
                 float _426 = 0.00390625f * _374;
                 float _435 = 0.5f + float((_364 >> 16u) & 255u);
-                float _438 = mad(spvUnpackHalf2x16(asuint(asfloat(heap_ByteAddressBuffer(_418).Load<uint>((min(((_415 < _414) ? _400 : _415), 2147483584u) >> 2u) * 4 + 0)))).x, (_374 == 0.0f) ? 0.0f : _426, mad(-0.00390625f, _374, 1.0f));
+                float _438 = mad(frameScale, _426, mad(-0.00390625f, _374, 1.0f));
                 float _442 = (-0.0f) - _438;
                 float _444 = _438 * _231;
                 bool _445 = _438 == 0.0f;
@@ -298,49 +253,24 @@ void comp_main()
                 bool _552 = _546 == 0.0f;
                 float _555 = _546 * _256;
                 float _558 = _546 * _255;
-                _570 = asuint(mad(_465, _255, mad(_458, _274, (_445 || _269) ? 0.0f : _448)));
-                _571 = asuint(mad(_465, _254, mad(_458, _278, (_445 || _264) ? 0.0f : _444)));
-                _572 = asuint(mad(_465, _256, mad(_458, _276, (_445 || _259) ? 0.0f : _459)));
-                _573 = asuint(mad(mad(_550, _274, (_552 || _263) ? 0.0f : _558), _246, _181));
-                _574 = asuint(mad(mad(_550, _276, (_552 || _268) ? 0.0f : _555), _246, _179));
-                _575 = asuint(mad(mad(_550, _278, (_552 || _258) ? 0.0f : _551), _246, _177));
+                site1_direction.z = mad(_465, _255, mad(_458, _274, (_445 || _269) ? 0.0f : _448));
+                site1_direction.x = mad(_465, _254, mad(_458, _278, (_445 || _264) ? 0.0f : _444));
+                site1_direction.y = mad(_465, _256, mad(_458, _276, (_445 || _259) ? 0.0f : _459));
+                site1_origin.z = mad(mad(_550, _274, (_552 || _263) ? 0.0f : _558), _246, _181);
+                site1_origin.y = mad(mad(_550, _276, (_552 || _268) ? 0.0f : _555), _246, _179);
+                site1_origin.x = mad(mad(_550, _278, (_552 || _258) ? 0.0f : _551), _246, _177);
             }
             else
             {
-                _570 = _375;
-                _571 = _364;
-                _572 = _394;
-                _573 = _398;
-                _574 = _344;
-                _575 = _291;
+                site1_origin = float3(_177, _179, _181);
+                float z = mad(-0.0078125f, _374, 1.0f);
+                // z is an odd multiple of 1/256 strictly between -1 and 1.
+                // 1 - z*z is exactly representable and strictly positive.
+                float radial = sqrt(mad(-z, z, 1.0f));
+                site1_direction = float3(_393 == 0.0f ? 0.0f : _393 * radial,
+                                         _397 == 0.0f ? 0.0f : _397 * radial, z);
             }
-            bool _576 = !_399;
-            uint _581 = _576 ? asuint(mad(-0.0078125f, asfloat(_570), 1.0f)) : _570;
-            _292 = _576 ? _178 : _575;
-            float _582 = asfloat(_581);
-            float _583 = (-0.0f) - _582;
-            uint _586 = _576 ? asuint(mad(_583, _582, 1.0f)) : _571;
-            float _599 = asfloat(_572);
-            float _600 = asfloat(_576 ? asuint(sqrt(asfloat(_576 ? asuint(((_586 & 2147483647u) == 0u) ? 0.0f : max(0.0f, asfloat(_586))) : _571))) : _574);
-            float _601 = _599 * _600;
-            bool _603 = _600 == 0.0f;
-            uint _607 = _576 ? asuint(((_599 == 0.0f) || _603) ? 0.0f : _601) : _571;
-            float _608 = asfloat(_573);
-            float _609 = _608 * _600;
-            uint _614 = _576 ? asuint(((_608 == 0.0f) || _603) ? 0.0f : _609) : _572;
-            uint _615 = _576 ? _182 : _573;
-            uint _616 = _576 ? _180 : _574;
-            uint _632 = 1065353216u | _239;
-            uint _638 = asuint(((_632 & 2147483647u) == 0u) ? asfloat(_632) : min(1.0f, _238));
-            // site 1 (console E 0x3f8, X 0xfc0): structure view 0, flags RAY_FLAG_CULL_NON_OPAQUE, mask 0xd5,
-            // t min v26 (the record's +104 low half), t max v25 (_638); origin v24, v23, v22; direction v37, v36, v35.
-            float2 _686 = spvUnpackHalf2x16(_325 & 65535u);
-            float _687 = _686.x;
-            // Clamp the ray start to +0 but keep NaN for the ordered interval test.
-            float site1_tmin = (_687 > 0.0f || isnan(_687)) ? _687 : 0.0f;
-            float3 site1_origin = float3(asfloat(_292), asfloat(_616), asfloat(_615));
-            float3 site1_direction = float3(asfloat(_607), asfloat(_614), asfloat(_581));
-            float site1_tmax = asfloat(_638);
+            // site 1 (console E 0x3f8, X 0xfc0): structure view 0, flags RAY_FLAG_CULL_NON_OPAQUE, mask 0xd5.
             bool site1_hit = false;
             float site1_t = 0.0f;
             bool site1_front = false;
@@ -360,52 +290,26 @@ void comp_main()
                     site1_front = site1_q.CommittedTriangleFrontFace();
                 }
             }
-            // v28 (committed triangle), v25 (t), v18 (hit kind, its value at E on a miss), v33 (count: 0).
-            _288 = _287;
-            _290 = site1_hit ? (site1_front ? 254u : 255u) : _289;
-            _3453 = site1_hit ? asuint(site1_t) : _638;
-            _3454 = site1_hit ? 1u : 0u;
-            _3455 = 0u;
-            _294 = _293;
-            uint _282 = _281 + 1u;
-            bool _3469 = 254u == _290;
-            bool _3472 = (0u == _3454) ? ((65535u > _3455) || _3469) : _3469;
-            uint _286 = _3472 ? _285 : (1u + _285);
-            uint _284 = _3472 ? _283 : asuint((((_3453 | _283) & 2147483647u) == 0u) ? asfloat(_3453 & _283) : max(asfloat(_3453), asfloat(_283)));
-            uint _280 = _279 + 1u;
-            if ((_282 == 8u) || (_280 >= 4096u))
+            if (site1_hit && !site1_front)
             {
-                _3725 = false;
-                _3743 = _284;
-                _3745 = _286;
+                uint _3453 = asuint(site1_t);
+                _283 = asuint((((_3453 | _283) & 2147483647u) == 0u) ? asfloat(_3453 & _283) : max(asfloat(_3453), asfloat(_283)));
+                ++_285;
+            }
+            // Two non-counting rays make seven back faces impossible. Remaining
+            // queries have no side effects and the final store must write zero.
+            if (_281 > _285)
                 break;
-            }
-            else
-            {
-                _279 = _280;
-                _281 = _282;
-                _283 = _284;
-                _285 = _286;
-                _287 = _288;
-                _289 = _290;
-                _291 = _292;
-                _293 = _294;
-                continue;
-            }
         }
-        if (_3725)
-        {
-            return;
-        }
-        _3475 = _3743;
-        _3476 = _3745;
+        _3475 = _283;
+        _3476 = _285;
     }
     uint _3482 = (_103 * 8u) + 4u;
     uint _3487 = asuint(asfloat(table_lists.Load<uint>((min((((_59.y + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _3495 = asuint(asfloat(view_shifts.Load<uint>((min((min(_3487, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _3496 = _3482 + _3495;
     uint _3499 = min(_3487, 999999u);
-    heap_RWByteAddressBuffer(_3499).Store<uint>((min(((_3496 < _3495) ? _3482 : _3496), 2147483584u) >> 2u) * 4 + 0, (6.0f < float(_3476)) ? _3475 : 0u);
+    heap_RWByteAddressBuffer(_3499).Store<uint>((min(((_3496 < _3495) ? _3482 : _3496), 2147483584u) >> 2u) * 4 + 0, (_3476 > 6u) ? _3475 : 0u);
 }
 
 [WaveSize(32)]
@@ -413,6 +317,5 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

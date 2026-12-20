@@ -165,6 +165,16 @@ uint constant_slot(uint e)
     return min((e >> 31u) ? HEAP_VIEW_SLOT : e, NULL_SLOT);
 }
 
+// The first three words fit in one 32-byte stride even with the 12-byte
+// view bias. MAX_BYTE is stride-aligned, so either all three clamp or none do.
+void frame_words(uint index, out uint x, out uint y, out uint z)
+{
+    uint b = min(index * 32u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE);
+    uint3 row = t1.Load3(b);
+    if (b == MAX_BYTE) row = row.xxx;
+    x = row.x; y = row.y; z = row.z;
+}
+
 uint heap_cbv(uint e, uint off)
 {
     uint b = (e >> 31u) ? min((e << 4u) + off, MAX_BYTE) : off;
@@ -1355,9 +1365,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         k22 = exec;
                         if (exec) {
                             // 00c64 buffer_load_dwordx3 v[58:60], v54, s[0:3], 0 idxen
-                            v58 = t1.Load(min(v54 * 32u + 0u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
-                            v59 = t1.Load(min(v54 * 32u + 4u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
-                            v60 = t1.Load(min(v54 * 32u + 8u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                            frame_words(v54, v58, v59, v60);
                             // 00c6c buffer_load_dwordx3 v[50:52], v54, s[0:3], 0 idxen offset:12
                             v50 = t1.Load(min(v54 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v51 = t1.Load(min(v54 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
@@ -12345,9 +12353,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k22 = exec;
                             if (exec) {
                                 // 0b8a8 buffer_load_dwordx3 v[54:56], v42, s[0:3], 0 idxen
-                                v54 = t1.Load(min(v42 * 32u + 0u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
-                                v55 = t1.Load(min(v42 * 32u + 4u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
-                                v56 = t1.Load(min(v42 * 32u + 8u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                                frame_words(v42, v54, v55, v56);
                                 // 0b8b0 buffer_load_dwordx3 v[50:52], v42, s[0:3], 0 idxen offset:12
                                 v50 = t1.Load(min(v42 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v51 = t1.Load(min(v42 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
