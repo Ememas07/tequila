@@ -5559,6 +5559,7 @@ fn resolve_heap_slot(
     index: u32,
     handle: Option<u64>,
     mirrored: Mirrored,
+    watched: Option<crate::descriptor::host::WatchedBufferCopy>,
 ) -> ResolvedSlot<crate::shadow::Shadow> {
     let Mirrored::Resolved(view) = mirrored else {
         return ResolvedSlot::Held;
@@ -5567,7 +5568,9 @@ fn resolve_heap_slot(
         (Some(view), Some(handle)) => {
             // The copy the slot shows (`buffer_copy`), not the one
             // the view's range alone would find.
-            crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
+            watched
+                .or_else(|| crate::descriptor::host::buffer_copy_watched(view).ok().flatten())
+                .map(|(found, watch)| {
                 let copy = found.map(|(shadow, address, len)| {
                     #[cfg(feature = "diagnostics")]
                     if host.shows(index, &shadow.buffer) == Some(false) {
@@ -9612,9 +9615,10 @@ impl State {
                     let handle = heap_geom.and_then(|(start, step, end)| {
                         start.checked_add(u64::from(index).checked_mul(step)?).filter(|&h| h < end)
                     });
-                    let mirrored =
-                        handle.map_or(Mirrored::Resolved(None), |h| host.mirror_for_heap_pass(index, h));
-                    resolve_heap_slot(host, index, handle, mirrored)
+                    let (mirrored, watched) = handle.map_or((Mirrored::Resolved(None), None), |h| {
+                        host.mirror_for_heap_pass_watched(index, h)
+                    });
+                    resolve_heap_slot(host, index, handle, mirrored, watched)
                 },
             );
             if alive && let Some(why_gone) = crate::descriptor::host::device_removed() {
@@ -9651,7 +9655,9 @@ impl State {
                 let swept = (n >= named)
                     .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
                 let handle = heap.handle(index);
-                let mirrored = handle.map_or(Mirrored::Resolved(None), |handle| host.mirror_for_heap_pass(index, handle));
+                let (mirrored, watched) = handle.map_or((Mirrored::Resolved(None), None), |handle| {
+                    host.mirror_for_heap_pass_watched(index, handle)
+                });
                 picks.refresh(index, mirrored, fast, |_picks, view| {
                     let now = match (&view, handle) {
                         (Some(view), Some(handle)) => {
@@ -9673,7 +9679,9 @@ impl State {
                             }
                             // The copy the slot shows (`buffer_copy`), not the one
                             // the view's range alone would find.
-                            crate::descriptor::host::buffer_copy_watched(view).ok().flatten().map(|(found, watch)| {
+                            watched
+                                .or_else(|| crate::descriptor::host::buffer_copy_watched(view).ok().flatten())
+                                .map(|(found, watch)| {
                                 let copy = found.map(|(shadow, address, len)| {
                                     #[cfg(feature = "diagnostics")]
                                     if host.shows(index, &shadow.buffer) == Some(false) {

@@ -3692,6 +3692,7 @@ impl HostHeap {
 
     /// Report the hold under the same slot lock that judged the record.
     /// A second check after unlocking could race the return to the pool.
+    #[cfg(test)]
     pub(crate) fn mirror_for_heap_pass(&self, index: u32, handle: u64) -> Mirrored {
         self.make_from(index, handle, By::HeapPass, false, None)
     }
@@ -3702,7 +3703,6 @@ impl HostHeap {
     /// lookup. `None` in the second element means the caller should fall back
     /// to [`buffer_copy_watched`] (fast path hit, non-buffer, refused view, or
     /// read outside the buffer extent).
-    #[allow(dead_code)]
     pub(crate) fn mirror_for_heap_pass_watched(
         &self,
         index: u32,
