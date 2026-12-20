@@ -1387,6 +1387,107 @@ impl Module {
         self.resolve_md_values(&repl);
         true
     }
+
+    /// `xor i1 (cmp p x, y), true` whose compare has no other reader becomes
+    /// that compare with the inverse predicate, rewritten where the compare
+    /// stands: one instruction fewer, and no operand lives a step longer
+    /// (the `xor`'s readers read the compare, which dominates them). Exact
+    /// for every input: a float predicate's inverse swaps ordered and
+    /// unordered, so `!(x ogt y)` is `x ule y` with NaNs included.
+    pub(super) fn invert_negated_compares(&mut self) -> bool {
+        if self.blocks.is_empty() || !bitcode_passes_enabled() {
+            return false;
+        }
+        let reached = self.reached();
+        let mut uses = vec![0u32; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v {
+                        uses[u as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
+                uses[u as usize] += 1;
+            }
+        }
+        // A compare that metadata names keeps its meaning.
+        for md in &self.mds {
+            if let MdDef::Value(_, V::Inst(u)) = md {
+                uses[*u as usize] += 2;
+            }
+        }
+        let mut repl = vec![None; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                let Op::Bin(Bin::Xor, x, y) = inst.op else {
+                    continue;
+                };
+                if self.int_bits(inst.ty) != Some(1) {
+                    continue;
+                }
+                let c = match (self.int_k(x), self.int_k(y)) {
+                    (None, Some((1, 1))) => x,
+                    (Some((1, 1)), None) => y,
+                    _ => continue,
+                };
+                let V::Inst(ci) = c else { continue };
+                if uses[ci as usize] != 1 {
+                    continue;
+                }
+                let Op::Cmp(p, l, r) = self.insts[ci as usize].op else {
+                    continue;
+                };
+                let Some(q) = inverse_pred(p) else { continue };
+                repl[i as usize] = Some((ci, q, l, r));
+            }
+        }
+        if repl.iter().all(Option::is_none) {
+            return false;
+        }
+        let mut values = vec![None; self.insts.len()];
+        for (i, r) in repl.iter().enumerate() {
+            if let Some((ci, q, l, rhs)) = *r {
+                self.insts[ci as usize].op = Op::Cmp(q, l, rhs);
+                values[i] = Some(V::Inst(ci));
+            }
+        }
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| values[i as usize].is_none());
+        }
+        self.rewrite_values(&values);
+        self.resolve_md_values(&values);
+        true
+    }
+}
+
+/// The predicate true exactly where `p` is false, if it is one the emitter
+/// writes: never `FALSE`/`TRUE` (WARP drops its device on them) and never
+/// `ONE` (the AMD driver reads it as `UNE`), so `UEQ` keeps its `xor`.
+fn inverse_pred(p: u8) -> Option<u8> {
+    let q = match p {
+        pred::OEQ..=pred::UNE => 15 - p,
+        pred::EQ => pred::NE,
+        pred::NE => pred::EQ,
+        pred::IUGT => pred::IULE,
+        pred::IULE => pred::IUGT,
+        pred::IUGE => pred::IULT,
+        pred::IULT => pred::IUGE,
+        pred::SGT => pred::SLE,
+        pred::SLE => pred::SGT,
+        pred::SGE => pred::SLT,
+        pred::SLT => pred::SGE,
+        _ => return None,
+    };
+    (q != pred::ONE).then_some(q)
 }
 
 // ---------------------------------------------------------------------------
@@ -2649,5 +2750,133 @@ mod tests {
             assert!(c2 && matches!(s.m.op_of(shl_drop), Some(&Op::Bin(Bin::Shl, src, _)) if src == v));
         });
         assert_eq!(s.m.verify(), Ok(()));
+    }
+
+    #[test]
+    fn negated_single_use_compares_invert_in_place() {
+        // Every emitted predicate's inverse is its complement on all inputs,
+        // NaNs included, and is never FALSE/TRUE/ONE.
+        for p in (pred::OEQ..=pred::UNE).chain(pred::EQ..=pred::SLE) {
+            let Some(q) = inverse_pred(p) else {
+                assert!(p == pred::UEQ || p == pred::ONE, "{p}");
+                continue;
+            };
+            assert!(!matches!(q, pred::FALSE | pred::TRUE | pred::ONE), "{p} -> {q}");
+            assert_eq!(inverse_pred(q), Some(p));
+            if p < pred::EQ {
+                let vals = [f32::NAN, -1.0, -0.0, 0.0, 1.0];
+                for a in vals {
+                    for b in vals {
+                        assert_ne!(fcmp(p, a, b), fcmp(q, a, b), "{p} {a} {b}");
+                    }
+                }
+            } else {
+                for a in [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+                    for b in [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, u32::MAX] {
+                        assert_ne!(icmp(p, a, b), icmp(q, a, b), "{p} {a} {b}");
+                    }
+                }
+            }
+        }
+
+        let _on = on();
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let next = s.m.new_block();
+        let done = s.m.new_block();
+        let (i32t, f32t, i1t) = (s.t.i32, s.t.f32, s.t.i1);
+        let fp = s.m.global("f", f32t, 3);
+        let ip = s.m.global("i", i32t, 3);
+        let bp = s.m.global("b", i1t, 3);
+        let (fx, fy) = (s.m.load(b, fp), s.m.load(b, fp));
+        let (ix, iy) = (s.m.load(b, ip), s.m.load(b, ip));
+        let t = s.m.bool(true);
+        // Single use: inverted where it stands.
+        let ogt = s.m.cmp(b, pred::OGT, fx, fy);
+        let not_ogt = s.m.bin(b, Bin::Xor, ogt, t);
+        // `true` on the left, read by a branch.
+        let slt = s.m.cmp(b, pred::SLT, ix, iy);
+        let not_slt = s.m.bin(b, Bin::Xor, t, slt);
+        // Read twice: kept.
+        let ult = s.m.cmp(b, pred::IULT, ix, iy);
+        let not_ult = s.m.bin(b, Bin::Xor, ult, t);
+        // `UEQ`'s inverse is `ONE`, never emitted: kept.
+        let ueq = s.m.cmp(b, pred::UEQ, fx, fy);
+        let not_ueq = s.m.bin(b, Bin::Xor, ueq, t);
+        // Not a negation: kept.
+        let eq = s.m.cmp(b, pred::EQ, ix, iy);
+        let x_eq = s.m.bin(b, Bin::Xor, eq, ult);
+        for v in [not_ogt, not_ult, ult, not_ueq, x_eq] {
+            s.m.store(b, bp, v);
+        }
+        s.m.terminate(b, Term::CondBr(not_slt, next, done));
+        s.m.store(next, bp, not_ogt);
+        s.m.terminate(next, Term::Br(done));
+        s.m.terminate(done, Term::Ret);
+        with_bitcode_passes(false, || assert!(!s.m.invert_negated_compares()));
+        assert!(s.m.invert_negated_compares());
+        assert!(matches!(s.m.op_of(ogt), Some(&Op::Cmp(pred::ULE, a, c)) if (a, c) == (fx, fy)));
+        assert!(matches!(s.m.op_of(slt), Some(&Op::Cmp(pred::SGE, a, c)) if (a, c) == (ix, iy)));
+        assert!(matches!(s.m.op_of(ult), Some(&Op::Cmp(pred::IULT, ..))));
+        assert!(matches!(s.m.op_of(ueq), Some(&Op::Cmp(pred::UEQ, ..))));
+        assert!(matches!(s.m.op_of(eq), Some(&Op::Cmp(pred::EQ, ..))));
+        assert!(matches!(s.m.blocks[b].term, Some(Term::CondBr(c, _, _)) if c == slt));
+        let stored = |m: &Module, blk: usize| -> Vec<V> {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter_map(|&id| match m.insts[id as usize].op {
+                    Op::Store(_, v) => Some(v),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(stored(&s.m, b), [ogt, not_ult, ult, not_ueq, x_eq]);
+        assert_eq!(stored(&s.m, next), [ogt]);
+        for gone in [not_ogt, not_slt] {
+            let V::Inst(g) = gone else { unreachable!() };
+            assert!(!s.m.blocks.iter().any(|blk| blk.body.contains(&g)));
+        }
+        assert!(!s.m.invert_negated_compares());
+        assert_eq!(s.m.verify(), Ok(()));
+    }
+
+    fn fcmp(p: u8, a: f32, b: f32) -> bool {
+        let unordered = a.is_nan() || b.is_nan();
+        let (lt, eq, gt) = (a < b, a == b, a > b);
+        match p {
+            pred::OEQ => eq,
+            pred::OGT => gt,
+            pred::OGE => gt || eq,
+            pred::OLT => lt,
+            pred::OLE => lt || eq,
+            pred::ONE => lt || gt,
+            pred::ORD => !unordered,
+            pred::UNO => unordered,
+            pred::UEQ => unordered || eq,
+            pred::UGT => unordered || gt,
+            pred::UGE => unordered || gt || eq,
+            pred::ULT => unordered || lt,
+            pred::ULE => unordered || lt || eq,
+            pred::UNE => unordered || !eq,
+            _ => unreachable!(),
+        }
+    }
+
+    fn icmp(p: u8, a: u32, b: u32) -> bool {
+        let (sa, sb) = (a as i32, b as i32);
+        match p {
+            pred::EQ => a == b,
+            pred::NE => a != b,
+            pred::IUGT => a > b,
+            pred::IUGE => a >= b,
+            pred::IULT => a < b,
+            pred::IULE => a <= b,
+            pred::SGT => sa > sb,
+            pred::SGE => sa >= sb,
+            pred::SLT => sa < sb,
+            pred::SLE => sa <= sb,
+            _ => unreachable!(),
+        }
     }
 }
