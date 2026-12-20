@@ -586,16 +586,11 @@ impl AtomicSlotSet {
     fn collect_all(&self) -> Vec<u32> {
         let mut out = Vec::new();
         for (w, word) in self.bits.iter().enumerate() {
-            let mut bits = word.load(std::sync::atomic::Ordering::Acquire);
+            let bits = word.load(std::sync::atomic::Ordering::Acquire);
             if bits == 0 {
                 continue;
             }
-            let base = (w as u32) << 6;
-            while bits != 0 {
-                let b = bits.trailing_zeros();
-                bits &= bits - 1;
-                out.push(base + b);
-            }
+            append_slots(&mut out, w, bits);
         }
         out
     }
@@ -640,6 +635,22 @@ impl AtomicSlotSet {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.bits.iter().all(|w| w.load(std::sync::atomic::Ordering::Acquire) == 0)
+    }
+}
+
+/// A fully dirty word is common after a sequential table update. Reserve
+/// and write its 64 indices in one go. Keep sparse words proportional to
+/// the number of changed slots and never round up the final partial word.
+#[inline]
+fn append_slots(out: &mut Vec<u32>, word: usize, mut bits: u64) {
+    let base = (word as u32) << 6;
+    if bits == u64::MAX {
+        out.extend((0..64).map(|i| base + i));
+        return;
+    }
+    while bits != 0 {
+        out.push(base + bits.trailing_zeros());
+        bits &= bits - 1;
     }
 }
 
@@ -707,13 +718,8 @@ impl AtomicChangeSet {
                 let bit = sm.trailing_zeros() as usize;
                 sm &= sm - 1;
                 let word_idx = word_base + bit;
-                let mut bits = self.bits[word_idx].swap(0, Ordering::SeqCst);
-                let slot_base = (word_idx as u32) << 6;
-                while bits != 0 {
-                    let b = bits.trailing_zeros();
-                    bits &= bits - 1;
-                    out.push(slot_base + b);
-                }
+                let bits = self.bits[word_idx].swap(0, Ordering::SeqCst);
+                append_slots(&mut out, word_idx, bits);
             }
         }
         out
@@ -3455,15 +3461,21 @@ impl HostHeap {
             // SAFETY: the new dynamic run is disjoint from the source slots.
             // Both copies read only CPU descriptors, including chained copies.
             unsafe {
-                host.device.CopyDescriptors(
-                    1,
-                    &dst_start,
-                    Some(&dst_count),
-                    ranges as u32,
-                    src_handles.as_ptr(),
-                    Some(src_sizes.as_ptr()),
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
+                if ranges == 1 {
+                    host.device.CopyDescriptorsSimple(
+                        dst_count, dst_start, src_handles[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                } else {
+                    host.device.CopyDescriptors(
+                        1,
+                        &dst_start,
+                        Some(&dst_count),
+                        ranges as u32,
+                        src_handles.as_ptr(),
+                        Some(src_sizes.as_ptr()),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
                 host.device.CopyDescriptorsSimple(
                     dst_count, self.cpu(dst_base), dst_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
@@ -8134,6 +8146,18 @@ mod tests {
         assert_eq!(s.take(10), Some(60));
         assert_eq!(s.next, 70);
         assert_eq!(s.take(1), None);
+    }
+
+    #[test]
+    fn dense_changes_cross_summary_words_and_stop_at_the_partial_tail() {
+        let changed = AtomicChangeSet::new(4271);
+        let expected = (4028..4271).filter(|&i| i != 4227).collect::<Vec<_>>();
+        for &i in expected.iter().rev() {
+            changed.insert(i);
+            changed.insert(i);
+        }
+        assert_eq!(changed.drain(), expected);
+        assert!(changed.drain().is_empty());
     }
 
     #[test]

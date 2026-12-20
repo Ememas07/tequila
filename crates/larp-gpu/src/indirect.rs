@@ -987,13 +987,55 @@ pub(crate) fn bound_guarded(
     clamp_into_at(list, c, (&dst, at), budget, input).then_some((dst, at))
 }
 
+// One immutable lookup for both tables. Hash a prefix to choose a bucket,
+// but compare all 16 bytes before allowing either a split or an exemption.
+// Empty buckets terminate a probe, including for unknown programs.
+const BUCKETS: usize = 256;
+
+const fn bucket(hash: &[u8]) -> usize {
+    let prefix = u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    (prefix.wrapping_mul(0x9e37_79b9) >> 24) as usize
+}
+
+static BOUNDS: [(&str, Option<Bound>); BUCKETS] = {
+    assert!(OVER.len() + BOUNDED.len() < BUCKETS);
+    let mut table = [("", None); BUCKETS];
+    let mut i = 0;
+    while i < OVER.len() + BOUNDED.len() {
+        let entry = if i < OVER.len() {
+            (OVER[i], None)
+        } else {
+            let (hash, bound) = BOUNDED[i - OVER.len()];
+            (hash, Some(bound))
+        };
+        assert!(entry.0.len() == 16);
+        let mut at = bucket(entry.0.as_bytes());
+        while !table[at].0.is_empty() {
+            at = (at + 1) % BUCKETS;
+        }
+        table[at] = entry;
+        i += 1;
+    }
+    table
+};
+
 /// Whether an indirect dispatch of program `hash` is executed as the title
 /// made it, and why: every program but those of [`OVER`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search(&hash).is_ok() {
-        return None;
+    if hash.len() != 16 {
+        return Some(Bound::Unread);
     }
-    Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
+    let mut at = bucket(hash.as_bytes());
+    loop {
+        let (candidate, bound) = BOUNDS[at];
+        if candidate.is_empty() {
+            return Some(Bound::Unread);
+        }
+        if candidate == hash {
+            return bound;
+        }
+        at = (at + 1) % BUCKETS;
+    }
 }
 
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
@@ -1359,6 +1401,20 @@ mod tests {
         }
         for hash in ["9a33a94e28209a2f", "unknown"] {
             assert_eq!(active_parts(true, hash, Some([8, 4, 1]), |_| unreachable!()), SPLIT);
+        }
+    }
+
+    #[test]
+    fn indexed_bounds_match_both_tables_and_reject_prefix_collisions() {
+        for &(hash, bound) in BOUNDED {
+            assert_eq!(bounded(hash), Some(bound), "{hash}");
+        }
+        for hash in OVER.iter().copied().chain(BOUNDED.iter().map(|p| p.0)) {
+            let collision = format!("{}!", &hash[..15]);
+            assert_eq!(bounded(&collision), Some(Bound::Unread));
+        }
+        for hash in ["", "71883e40", "df3aef23e6df0b240", "DF3AEF23E6DF0B24"] {
+            assert_eq!(bounded(hash), Some(Bound::Unread));
         }
     }
 
