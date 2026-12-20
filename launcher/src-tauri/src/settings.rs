@@ -16,9 +16,8 @@ pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
 
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
-// Start from SDR. Leave gamma and HDR calibration at the title's defaults.
+// 0.5.1: the player's display settings stay as they are ([`DISPLAY_KEYS`]).
 const PS5_PRO_PRESET: &[(&str, &str)] = &[
-    ("hdr", "off"),
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
     ("ray_reconstruction", "on"),
@@ -341,19 +340,46 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     values
 }
 
+/// The screen's settings a preset never changes: HDR on or off and its
+/// calibration, gamma, and the display mode (Tequila 0.5.1).
+const DISPLAY_KEYS: &[&str] = &[
+    "hdr",
+    "hdr_peak_brightness",
+    "hdr_black_level",
+    "hdr_brightness",
+    "hdr_paper_white",
+    "gamma",
+    "display_mode",
+];
+
 fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
     let current = path(data_dir);
-    // A preset is a replacement. Merging could retain duplicate overrides,
-    // HDR calibration, or experimental effects from a different GPU.
-    let after = rewrite("", &ps5_pro_values_for(gpu))?;
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
     };
+    // A preset is a replacement. Merging could retain duplicate overrides or
+    // experimental effects from a different GPU. The screen's settings are the
+    // player's and are carried over.
+    let mut values = ps5_pro_values_for(gpu);
+    let kept = parse(&String::from_utf8_lossy(&before));
+    for key in DISPLAY_KEYS {
+        if let Some(value) = kept.get(*key).filter(|value| *value != DEFAULT && valid_display(key, value)) {
+            values.insert((*key).into(), value.clone());
+        }
+    }
+    let after = rewrite("", &values)?;
     atomic_write(&backup_path(data_dir), &before)?;
     atomic_write(&current, after.as_bytes())?;
     Ok(parse(&after))
+}
+
+fn valid_display(key: &str, value: &str) -> bool {
+    SETTINGS
+        .iter()
+        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
+        .is_some_and(|def| def.choices.iter().any(|choice| choice.text == value))
 }
 
 /// Keys a settings file may carry between PCs: every key the launcher
@@ -388,7 +414,6 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
 /// Keys of the PS5 Pro preset the console presets leave as the player set them:
 /// display, input and upscaler choices, not graphics quality.
 const CONSOLE_KEEPS: &[&str] = &[
-    "hdr",
     "upscaler",
     "frame_generation",
     "frame_generator",
@@ -647,7 +672,7 @@ mod tests {
     fn ps5_pro_preset_matches_title_choices_and_round_trips() {
         let changes = ps5_pro_values();
         assert_eq!(changes.len(), PS5_PRO_PRESET.len(), "duplicate preset key");
-        assert_eq!(changes["hdr"], "off");
+        assert!(!changes.contains_key("hdr"));
         assert_eq!(changes["global_illumination_quality"], "high");
         assert_eq!(changes["timecycle_quality"], "medium");
         assert_eq!(changes["volumetrics_quality"], "medium");
@@ -719,9 +744,15 @@ mod tests {
                 vram_bytes,
             });
             let values = apply_ps5_pro_preset_for(dir, gpu).unwrap();
-            assert_eq!(values, ps5_pro_values_for(gpu));
             assert_eq!(values, load(dir).unwrap());
-            assert_eq!(values["hdr"], "off");
+            // 0.5.1: the player's HDR and its calibration and gamma are kept.
+            assert_eq!(values["hdr"], "on");
+            for key in ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white", "gamma"] {
+                assert!(values.contains_key(key), "{key}");
+            }
+            let mut graphics = values.clone();
+            graphics.retain(|key, _| !DISPLAY_KEYS.contains(&key.as_str()));
+            assert_eq!(graphics, ps5_pro_values_for(gpu));
             assert_eq!(values["upscaler"], backend);
             assert_eq!(values["frame_generator"], backend);
             assert_eq!(values["ray_reconstruction"], rr);
@@ -737,8 +768,6 @@ mod tests {
             let text = read_optional(&path(dir)).unwrap();
             assert_eq!(text.lines().filter_map(entry).count(), values.len());
             for key in [
-                "hdr_",
-                "gamma",
                 "exposure",
                 "neural_rendering",
                 "graphics_quality_preset",
@@ -815,7 +844,9 @@ mod tests {
             vendor_id: VENDOR_NVIDIA,
             vram_bytes: 16 * 1024 * 1024 * 1024,
         });
-        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), ps5_pro_values());
+        let mut expected = ps5_pro_values();
+        expected.insert("hdr".into(), "on".into()); // the player's HDR is kept
+        assert_eq!(apply_ps5_pro_preset_for(dir, nv16).unwrap(), expected);
         assert!(has_settings_backup(dir).unwrap());
         assert_eq!(fs::read(&backup).unwrap(), original.as_bytes());
 
@@ -827,7 +858,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             picture.lines().count() + untested.lines().count(),
-            PS5_PRO_PRESET.len()
+            PS5_PRO_PRESET.len() + 1
         );
         for &(key, value) in PS5_PRO_PRESET {
             let def = SETTINGS.iter().find(|def| def.key == key).unwrap();
