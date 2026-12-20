@@ -122,15 +122,6 @@ float3 decode_oct(float2 e)
     return normalize(float3(xy, nz));
 }
 
-float2 encode_oct_unorm(float3 n)
-{
-    float invL1 = 1.0f / (abs(n.x) + abs(n.y) + abs(n.z));
-    float2 oct = n.xy * invL1;
-    float negZ = saturate(-n.z * invL1);
-    oct += select(oct >= 0.0f, negZ, -negZ);
-    return oct * 0.5f + 0.5f;
-}
-
 float3 unpack_655(uint word)
 {
     // Saturate each endpoint before lerp. Otherwise DXC can factor out the
@@ -140,10 +131,9 @@ float3 unpack_655(uint word)
                            (float)((word >> 11u) & 31u) * 0.0322580636f));
 }
 
-uint pack_rgb9e5(float3 rgb)
+uint pack_rgb9e5(float3 c)
 {
-    // All callers pass finite_radiance output (or zero).
-    float3 c = min(rgb, 65408.0f);
+    // Callers pass finite values already clamped to [0, 65408].
     float maxC = max(1.52587891e-05f, max(c.x, max(c.y, c.z)));
     uint e = (asuint(maxC) + 125845504u) & 2139095040u;
     float bias = asfloat(e);
@@ -155,12 +145,14 @@ uint pack_rgb9e5(float3 rgb)
 
 float3 tonemap_fwd(float3 c, float s)
 {
-    return c / max(mad(s, dot(c, LUMA_WEIGHTS), 1.0f), 1e-4f);
+    float invD = 1.0f / max(mad(s, dot(c, LUMA_WEIGHTS), 1.0f), 1e-4f);
+    return c * invD;
 }
 
 float3 tonemap_inv(float3 c, float s)
 {
-    return c / max(mad(-dot(c, LUMA_WEIGHTS), s, 1.0f), 1e-4f);
+    float invD = 1.0f / max(mad(-dot(c, LUMA_WEIGHTS), s, 1.0f), 1e-4f);
+    return c * invD;
 }
 
 // v when every channel is finite, else the fallback.
@@ -171,11 +163,16 @@ float3 finite_or(float3 v, float3 fallback)
 }
 
 // Radiance for an HDR target: a texel with any non-finite channel is written as 0, finite values are
-// clamped to [0, 65504] (bit-identical for in-range values).
-float3 finite_radiance(float3 c)
+// clamped to [0, upper] (bit-identical for in-range values).
+float3 finite_radiance_max(float3 c, float upper)
 {
     bool ok = all(isfinite(c));
-    return select(ok, min(max(c, 0.0f), 65504.0f), 0.0f);
+    return select(ok, min(max(c, 0.0f), upper), 0.0f);
+}
+
+float3 finite_radiance(float3 c)
+{
+    return finite_radiance_max(c, 65504.0f);
 }
 
 // cos(angle) between N and one previous-frame tap's 8:8 octahedral normal.
@@ -202,15 +199,14 @@ float3 weighted_gather_rgb(float4 w, float4 gR, float4 gG, float4 gB)
         dot(select(pos, gB, 0.0f), w));
 }
 
-// Reduce each channel before gathering the next. Only translucency needs
-// all twelve samples at once to construct its per-tap mask.
+// Issue all three channel gathers together so the texture unit can overlap them
+// instead of stalling on a scoreboard wait between each channel reduction.
 float3 gather_history(Texture2D<float4> tex, float2 uv, float4 w)
 {
-    bool4 pos = w > 0.0f;
-    float r = dot(select(pos, tex.GatherRed(s1, uv), 0.0f), w);
-    float g = dot(select(pos, tex.GatherGreen(s1, uv), 0.0f), w);
-    float b = dot(select(pos, tex.GatherBlue(s1, uv), 0.0f), w);
-    return float3(r, g, b);
+    float4 gR = tex.GatherRed(s1, uv);
+    float4 gG = tex.GatherGreen(s1, uv);
+    float4 gB = tex.GatherBlue(s1, uv);
+    return weighted_gather_rgb(w, gR, gG, gB);
 }
 
 float half_ao4(float2 uv, float2 halfSize, float linearZ)
@@ -218,8 +214,8 @@ float half_ao4(float2 uv, float2 halfSize, float linearZ)
     float4 gHalfZ = halfDepthAoTex.GatherGreen(s1, uv);
     float2 f = frac(mad(halfSize, uv, -0.5f));
     float2 omf = 1.0f - f;
-    float invSafeZ = 1.0f / max(0.00100000005f, linearZ);
-    bool4 pass = abs(gHalfZ - linearZ) * invSafeZ < 0.0500000007f;
+    float thresh = 0.0500000007f * max(0.00100000005f, linearZ);
+    bool4 pass = abs(gHalfZ - linearZ) < thresh;
     float4 hw = select(pass, float4(f.y * omf.x, f.x * f.y, f.x * omf.y, omf.x * omf.y), 0.0f);
 
     // All weights are nonnegative. Reuse the denominator for the empty test.
@@ -304,13 +300,17 @@ void main(uint3 dtid : SV_DispatchThreadID)
     float2 mv = mvTex.SampleLevel(s0, uv, 0.0f).xy;
     float2 mvScale = asfloat(camBuf.Load2(camBias + 76u));
 
-    // Decode 24-bit packed 12+12 octahedral normal.
+    // Pack 24-bit 12+12 octahedral normal and write uavTab1_576 via exact 12-bit seam flip;
+    // defer decode_oct(n24) until the normal-rejection branch actually needs N.
     uint3 n8 = uint3(255.0f * normRGB);
     uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
-    float2 octRaw = mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f);
-    float3 N = decode_oct(octRaw);
-    // Store the current normal here so N dies at the last bilateral tap.
-    uavTab1_576[pix] = float4(encode_oct_unorm(N), 0.0f, 0.0f);
+    {
+        uint u12 = n24 & 4095u;
+        uint v12 = (n24 >> 12u) & 4095u;
+        uint eu = select(((v12 - 1u) >= 4094u) & (u12 < 2048u), 4095u - u12, u12);
+        uint ev = select(((u12 - 1u) >= 4094u) & (v12 < 2048u), 4095u - v12, v12);
+        uavTab1_576[pix] = float4(float2(eu, ev) * (1.0f / 4095.0f), 0.0f, 0.0f);
+    }
 
     // Two bits per material (low three flag bits), low index first.
     // Bit 6 clear: 0,1,2,3,0,1,0,0. Bit 6 set: 3,1,2,3,3,1,3,3.
@@ -339,14 +339,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
     bool   didBlend = false;
     float3 prevComp = 0.0f;
     float  blendFactor = 0.0f;
-    float  specHistFactor = 1.0f;
     int    effHistCount = 1;
-    float viewAlign = 0.0f;
+    float  specBlend = 0.0f;
     float  prevExp = 0.0f;
 
     bool reprojInBounds = (enableReproj != 0u) &
-        (abs(mad(prevUV.x, 2.0f, -1.0f)) < 1.0f) &
-        (abs(mad(prevUV.y, -2.0f, 1.0f)) < 1.0f);
+        (prevUV.x > 0.0f) & (prevUV.x < 1.0f) &
+        (prevUV.y > 0.0f) & (prevUV.y < 1.0f);
 
     uint history = 0xc0c0c0c0u; // four invalid taps
     float4 gPrevDepth = 0.0f;
@@ -369,7 +368,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         // sets bit 6. Invalid taps also set bit 7, since only those must
         // be excluded from normal confidence. Clamp before packing so
         // arbitrary high metadata bits cannot alias a matching class.
-        uint4 classified = min(gPrevMeta ^ classBits, 64u);
+        uint4 classified = min(gPrevMeta ^ (material >> 24u), 64u);
         history = pack_u8(select(tapValid, classified, 192u));
     }
 
@@ -393,11 +392,13 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float4 r2 = asfloat(cbPrevVP_d[28]);
         float4 r3 = asfloat(cbPrevVP_d[29]);
 
-        float3 clipXYW = pos.x * r0.xyw + pos.y * r1.xyw + pos.z * r2.xyw + r3.xyw;
-        float2 clipNdc = clipXYW.xy / clipXYW.z;
-        float du = mad(-0.5f, clipNdc.x, prevUV.x - 0.5f);
-        float dv = prevUV.y - mad(clipNdc.y, -0.5f, 0.5f);
-        float uvDiff = sqrt(du * du + dv * dv);
+        float3 clipXYW = mad(pos.x, r0.xyw, r3.xyw);
+        clipXYW = mad(pos.y, r1.xyw, clipXYW);
+        clipXYW = mad(pos.z, r2.xyw, clipXYW);
+        float halfInvW = 0.5f / clipXYW.z;
+        float du = mad(-halfInvW, clipXYW.x, prevUV.x - 0.5f);
+        float dv = mad( halfInvW, clipXYW.y, prevUV.y - 0.5f);
+        float uvDiff = sqrt(mad(du, du, dv * dv));
         float normalRejParam = asfloat(cbMain_d[8].w);
 
         float accNormalConf = 0.0f;
@@ -407,6 +408,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
         {
             float4 gPrevNormX = prevNormTex.GatherRed(s0, gatherUV);
             float4 gPrevNormY = prevNormTex.GatherGreen(s0, gatherUV);
+
+            // Decode N while both normal gathers are in flight.
+            float3 N = decode_oct(mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f));
 
             // One tap at a time (the same per-tap expressions the float4 form had), so a tap's decoded
             // normal dies before the next is decoded.
@@ -437,9 +441,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
         float invSafeZ = 1.0f / max(9.99999975e-06f, linearZ);
         float4 dz = gPrevDepth - linearZ;
-        float4 relDz = min(abs(dz), abs(dz + depthBias)) * invSafeZ;
+        float4 minDz = min(abs(dz), abs(dz + depthBias));
 
-        float4 dzScaled = saturate(relDz * depthRejScale);
+        float4 dzScaled = saturate(minDz * (invSafeZ * depthRejScale));
         // Invalid taps already have bit 6 set.
         uint4 tapMeta = unpack_u8u32(history);
         float4 weight = select(tapMeta < 64u, 1.0f - dzScaled, 0.0f);
@@ -461,8 +465,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float histSum = dot(reprojW, tapHist);
             int histCount = (int)mad(histSum, 1.0f, 0.5f) + 1;
 
-            float4 depthPenalty = mad(saturate(64.0f * relDz), -0.5f * motionFactor, 1.0f);
-            float reprojConf = dot(reprojW, depthPenalty) * accNormalConf;
+            // sum(reprojW) == 1, so dot(w, mad(p, -0.5*m, 1)) == mad(-0.5*m, dot(w, p), 1).
+            float reprojConf = mad(-0.5f * motionFactor, dot(reprojW, saturate(minDz * (64.0f * invSafeZ))), 1.0f) * accNormalConf;
 
             float useRoughDisocc = asfloat(cbMain_d[13].w); // +208 .w
             float conf = reprojConf;
@@ -471,8 +475,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             if ((useRoughDisocc > 0.0f) & ((material & 0x180u) == 0u) &
                 (histCount > 1) & (reprojConf > 0.0f))
             {
-                float4 tapRough2 = (float4)((tapMeta >> 4u) & 3u) * 0.333333343f;
-                float rough3 = (float)((material >> 4u) & 7u) * 0.142857149f;
+                // Both roughness codes start at bit 4; scaling reciprocals by 2^-4 is exact.
+                float4 tapRough2 = (float4)(tapMeta & 0x30u) * (0.333333343f / 16.0f);
+                float rough3 = (float)(material & 0x70u) * (0.142857149f / 16.0f);
                 float prevRough2 = dot(reprojW, tapRough2);
                 float2 cbMain176 = asfloat(cbMain_d[11].zw); // +176 .zw
                 float invDenom = 1.0f / (cbMain176.x - cbMain176.y);
@@ -486,18 +491,19 @@ void main(uint3 dtid : SV_DispatchThreadID)
                 {
                     float3 cbMain512 = asfloat(cbMain_d[32].xyz);
                     float roughMod = mad(cbMain512.z, rough3 - 1.0f, 1.0f);
+                    float roughScale = (reprojConf * roughRamp) * roughMod;
                     float ao4 = half_ao4(uv, cbMain512.xy, linearZ);
-                    conf = (reprojConf * ao4) * roughRamp * roughMod;
+                    conf = roughScale * ao4;
                 }
             }
 
             float2 cbMain400 = asfloat(cbMain_d[25].xy);
             float rough4 = (float)(material & 15u) * 0.0666666701f;
-            bool  isMat1Or2 = ((material >> 30u) - 1u) < 2u;
+            bool  isMat1Or2 = (material - 0x40000000u) < 0x80000000u;
             float roughMod4 = select(isMat1Or2 & (cbMain400.x > 0.0f), mad(cbMain400.y, 1.0f - rough4, rough4), rough4);
 
             float specHistScale = asfloat(cbMain_d[30].z); // +480 .z
-            specHistFactor = specHistScale * roughMod4;
+            float specHistFactor = specHistScale * roughMod4;
             effHistCount = min((int)max(1.0f, 16.0f * conf * specHistFactor), histCount);
             int2 maxHist = asint(cbMain_d[8].yz);
             int clampedHist = min(select(isMat1Or2, maxHist.y, maxHist.x), effHistCount);
@@ -511,8 +517,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
             {
                 prevExp = asfloat(prevExpBuf.Load(srv_bias(biases, 2u)));
 
-                // Finish both view rays before the diffuse gathers.
-                if (((material & 0xc0000u) != 0u) & (blendFactor > 0.0f))
+                // Finish both view rays and fold specBlend before the diffuse gathers.
+                if ((material & 0xc0000u) != 0u)
                 {
                     float3 pr0 = asfloat(cbMain_d[21].xyz);
                     float3 pr1 = asfloat(cbMain_d[22].xyz);
@@ -528,9 +534,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     // of NaN.
                     float3 prevV   = prevRay * negMaxPrevDepth;
                     float  prevL2  = dot(prevV, prevV);
-                    float3 prevDir = (prevL2 > 1e-12f) ? prevV * rsqrt(prevL2) : float3(0.0f, 0.0f, 0.0f);
+                    float3 prevDir = select(prevL2 > 1e-12f, prevV * rsqrt(max(prevL2, 1e-12f)), 0.0f);
                     float3 curDir  = normalize(pos);
-                    viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+                    float  viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
+                    specBlend = (blendFactor * specHistFactor) * viewAlign;
                 }
 
                 float3 prevDiff = gather_history(prevDiffTex, gatherUV, reprojW) * prevExp;
@@ -551,30 +558,28 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 6. Store diffuse GI, signed linear depth and packed history metadata.
-    float3 diffFinal = finite_radiance(diffOut * expCur.y);
+    float3 diffScaled = diffOut * expCur.y;
     bool hasSpec = (material & 0x40000u) != 0u;
     bool hasTrans = (material & 0x80000u) != 0u;
     if (packFlag != 0u)
     {
         RWTexture2D<float4> outDiffP = uavTab1_736;
-        outDiffP[pix] = asfloat(pack_rgb9e5(diffFinal)).xxxx;
+        outDiffP[pix] = asfloat(pack_rgb9e5(finite_radiance_max(diffScaled, 65408.0f))).xxxx;
     }
     else
     {
         RWTexture2D<float4> outDiffU = uavTab1_704;
-        outDiffU[pix] = float4(diffFinal, 0.0f);
+        outDiffU[pix] = float4(finite_radiance(diffScaled), 0.0f);
     }
 
-    RWTexture2D<float4> outLinearDepth = uavTab1_512;
-    RWTexture2D<float4> outMeta        = uavTab1_544;
-    outLinearDepth[pix] = select(hasSpec, -linearZ, linearZ).xxxx;
+    uavTab1_512[pix] = select(hasSpec, -linearZ, linearZ).xxxx;
 
     // For 3-bit r, floor(7*r/16) gives the same 0,0,0,1,1,2,2,3
     // as truncating r * 0.428571463. Keep the result in bits 4..5.
     uint surfaceClassBits = material >> 24u;
     uint rough2Packed = (((material >> 4u) & 7u) * 7u) & 0x30u;
     uint metaWord = surfaceClassBits | rough2Packed | (uint)min(15, effHistCount);
-    outMeta[pix] = asfloat(metaWord).xxxx;
+    uavTab1_544[pix] = asfloat(metaWord).xxxx;
 
     // 7. Half-resolution 6-5-5 temporal accumulation (even pixels only).
     if (((pix.x | pix.y) & 1u) == 0u)
@@ -606,10 +611,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
     uint packSpecFlag = cbTonemap_d[42].x;
 
     float tonemapScale = 0.0f;
-    if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
+    if (hasSpec | (hasTrans & (specBlend != 0.0f)))
         tonemapScale = asfloat(cbTonemap_d[9].x) * expLutTex.Load(int3(0, 0, 0)).x;
-
-    float specBlend = (blendFactor * specHistFactor) * viewAlign;
 
     // 8. Specular GI temporal accumulation.
     if (hasSpec)
@@ -617,7 +620,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         float3 curSpec = finite_or(curSpecTex.Load(int3(pix, 0)).xyz * expCur.x, 0.0f);
         float3 tmSpec  = tonemap_fwd(curSpec, tonemapScale);
 
-        if (blendFactor > 0.0f)
+        if (specBlend != 0.0f)
         {
             float3 prevSpec = gather_history(prevSpecTex, gatherUV, reprojW) * prevExp;
             float3 tmPrevSpec = finite_or(tonemap_fwd(prevSpec, tonemapScale), tmSpec);
@@ -629,7 +632,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
         if (packSpecFlag != 0u)
         {
             RWTexture2D<float4> outSpec2P = uavTab1_608;
-            outSpec2P[pix] = asfloat(pack_rgb9e5(specFinal)).xxxx;
+            outSpec2P[pix] = asfloat(pack_rgb9e5(min(specFinal, 65408.0f))).xxxx;
         }
         else
         {
@@ -647,7 +650,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     {
         float3 transVal = finite_or(curTransTex.Load(int3(pix, 0)).xyz * expCur.x, 0.0f);
 
-        if (blendFactor > 0.0f)
+        if (specBlend != 0.0f)
         {
             float4 gTR = prevTransTex.GatherRed(s1, gatherUV);
             float4 gTG = prevTransTex.GatherGreen(s1, gatherUV);
@@ -656,11 +659,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
             float twSum = tw.x + tw.y + tw.z + tw.w;
             if (twSum > 0.0f)
             {
-                float3 prevTransRaw = weighted_gather_rgb(tw, gTR, gTG, gTB) / twSum;
-                if (any(prevTransRaw > 0.0f))
+                float3 prevTransWeighted = weighted_gather_rgb(tw, gTR, gTG, gTB);
+                if (any(prevTransWeighted > 0.0f))
                 {
+                    float prevTransScale = prevExp / twSum;
                     float3 tmTrans     = tonemap_fwd(transVal, tonemapScale);
-                    float3 tmPrevTrans = finite_or(tonemap_fwd(prevTransRaw * prevExp, tonemapScale), tmTrans);
+                    float3 tmPrevTrans = finite_or(tonemap_fwd(prevTransWeighted * prevTransScale, tonemapScale), tmTrans);
                     tmTrans = lerp(tmTrans, tmPrevTrans, specBlend);
                     transVal = tonemap_inv(tmTrans, tonemapScale);
                 }
@@ -672,9 +676,11 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
     if (packSpecFlag != 0u)
     {
+        uint outWord = 0u;
+        if (hasTrans)
+            outWord = pack_rgb9e5(min(transFinal, 65408.0f));
         RWTexture2D<float4> outSpecP = uavTab1_640;
-        // transFinal stays zero when absent, and RGB9E5 encodes black as zero.
-        outSpecP[pix] = asfloat(pack_rgb9e5(transFinal)).xxxx;
+        outSpecP[pix] = asfloat(outWord).xxxx;
     }
     else
     {
