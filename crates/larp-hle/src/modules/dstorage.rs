@@ -1547,13 +1547,22 @@ mod post_warmup {
 /// bounded scratch allowance. Larger bounce buffers still need admission
 /// control because Scratch's retention cap does not bound allocations.
 fn staging_bytes(request: &Request) -> u64 {
-    if request.options & MEMORY_SOURCE != 0
+    let source = if request.options & MEMORY_SOURCE != 0
         || (request.options & (ZLIB | BCPACK) == 0
             && request.source_size as usize <= scratch::RETAIN_CAP)
     {
         0
     } else {
         u64::from(request.source_size)
+    };
+    // unpacked_source holds the source while inflating into a second buffer.
+    // Even borrowed inputs can require a large private BCPack intermediate.
+    if request.options & ZLIB != 0 && request.options & BCPACK != 0
+        && request.intermediate_size as usize > scratch::RETAIN_CAP
+    {
+        source + u64::from(request.intermediate_size)
+    } else {
+        source
     }
 }
 
@@ -2426,11 +2435,18 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result.map_err(|(done, hr)| fail_with_read(request, hr, "reading the source", Some(done)))
 }
 
+/// Leave active reads, decoded Arcs and the writer's current batch alone.
+#[cold]
+fn release_caches() {
+    store::release_queued();
+    inflate_cache::release_decoded();
+}
+
 /// The range has already been checked against the file length. Report the
 /// actual prefix read on error, never the size of the allocated buffer.
 #[inline]
 fn read_exact_at(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), inflate_cache::release_decoded)
+    read_exact_with(out, offset, |buf, at| file.seek_read(buf, at), release_caches)
 }
 
 // Recovery and regression cases adapted from Elijah-J, vodka PR #2619.
@@ -2853,6 +2869,30 @@ mod queue_tests {
         assert_eq!(staging_bytes(&test_req(limit, 0)), 0);
         assert_eq!(staging_bytes(&test_req(limit + 1, 0)), u64::from(limit + 1));
         assert_eq!(staging_bytes(&test_req(limit, BCPACK)), u64::from(limit));
+    }
+
+    #[test]
+    fn oversized_two_stage_inflates_share_staging_even_for_borrowed_sources() {
+        let request = Request { intermediate_size: 12 << 20, ..test_req(1 << 20, ZLIB | 2) };
+        assert_eq!(staging_bytes(&request), 13 << 20);
+        assert_eq!(staging_bytes(&Request { options: ZLIB, ..request }), 1 << 20);
+        assert_eq!(staging_bytes(&Request { options: 2, ..request }), 1 << 20);
+        assert_eq!(staging_bytes(&Request { intermediate_size: 8 << 20, ..request }), 1 << 20);
+        let borrowed = Request { options: request.options | MEMORY_SOURCE, ..request };
+        let mut lanes = test_lanes(8 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        for req in [borrowed, request] {
+            lanes.lanes[&1].unsubmitted.lock().unwrap().push(Command::Read(QueuedRequest::new(req), None));
+        }
+        lanes.submit(1);
+        let first = lanes.start().unwrap();
+        assert_eq!(first.staging, 12 << 20);
+        assert!(lanes.start().is_none());
+        assert!(lanes.finish(&first, Err(E_OUTOFMEMORY)));
+        let next = lanes.start().unwrap();
+        assert_eq!(next.staging, 13 << 20);
+        lanes.finish(&next, Ok(()));
+        assert_eq!(lanes.staged, 0);
     }
 
     #[test]
@@ -4285,7 +4325,22 @@ mod scratch {
         }
 
         fn take(slot: Slot, len: usize) -> Result<Self, TryReserveError> {
-            Self::take_with(slot, len, Vec::try_reserve_exact)
+            Self::take_recovering(slot, len, Vec::try_reserve_exact, super::release_caches)
+        }
+
+        fn take_recovering(
+            slot: Slot,
+            len: usize,
+            mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+            release: impl FnOnce(),
+        ) -> Result<Self, TryReserveError> {
+            Self::take_with(slot, len, &mut reserve).or_else(|_| {
+                // The failed checkout has restored live accounting. Free idle
+                // buffers too, leaving any nested source or output intact.
+                POOL.with_borrow_mut(|pool| pool.idle = [Vec::new(), Vec::new()]);
+                release();
+                Self::take_with(slot, len, reserve)
+            })
         }
 
         fn take_with(
@@ -4385,6 +4440,32 @@ mod scratch {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn pressure_retries_once_and_preserves_live_source() {
+            for succeed in [true, false] {
+                let mut source = Scratch::read(16).unwrap();
+                source.fill(42);
+                let mut attempts = 0;
+                let mut releases = 0;
+                let result = Scratch::take_recovering(
+                    Slot::Intermediate,
+                    RETAIN_CAP + 1,
+                    |v, extra| {
+                        attempts += 1;
+                        v.try_reserve_exact(if succeed && attempts == 2 { extra } else { usize::MAX })
+                    },
+                    || releases += 1,
+                );
+                assert_eq!(result.is_ok(), succeed);
+                assert_eq!((attempts, releases), (2, 1));
+                assert_eq!(&*source, &[42; 16]);
+                drop(result);
+                POOL.with_borrow(|pool| assert_eq!(pool.live, 1));
+                drop(source);
+                POOL.with_borrow(|pool| assert_eq!(pool.live, 0));
+            }
+        }
 
         #[test]
         fn simultaneous_stages_expose_only_their_prefix_and_reuse_initialized_bytes() {
