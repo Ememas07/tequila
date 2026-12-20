@@ -84,7 +84,7 @@ float3 finite_blurred(float3 v)
 // operand (a reciprocal or logarithm) may be infinite.
 float guarded_mul(float x, float y)
 {
-    return x == 0.0f ? 0.0f : x * y;
+    return select(x == 0.0f, 0.0f, x * y);
 }
 
 float3 guarded_mul(float3 x, float3 y)
@@ -156,7 +156,7 @@ float radial_weight(float2 uv)
     float x = max(0.0f, radius(uv, c[37], c[39], c[40]));
     // Cap exponent so extreme radii cannot overflow exp2() to +Inf and poison rgb with NaN/Inf.
     bool inner = x < 1.0f;
-    float power = exp2(inner ? -10.0f * x : min(mad(10.0f, x, -20.0f), 120.0f));
+    float power = exp2(select(inner, -10.0f * x, min(mad(10.0f, x, -20.0f), 120.0f)));
     // Exactly at the boundary the outer contribution is zero.
     float outer = x > 1.0f ? power : 0.0f;
     float ramp = inner ? 1.0f - power : 0.998049974f + outer;
@@ -170,13 +170,19 @@ float compensation_at(float ev, float4 limits, float invRange)
     return median(compensation.SampleLevel(s1, u, 0).x, limits.zw);
 }
 
+// Keep sign(0) and sign(NaN) at zero without an integer subtract and conversion.
+float sign_f(float x)
+{
+    return select(x < 0.0f, -1.0f, select(x > 0.0f, 1.0f, 0.0f));
+}
+
 float adjust_ev(float ev)
 {
     // Order endpoints so NaN never selects the maximum EV when c[66].xy is reversed.
     float lo = min(c[66].x, c[66].y);
     float hi = max(c[66].x, c[66].y);
-    ev = is_finite_f(ev) ? clamp(ev, lo, hi) : (ev > 0.0f ? hi : lo);
-    float adjusted = mad(c[66].w * abs(ev), sign(ev), ev);
+    ev = select(is_finite_f(ev), clamp(ev, lo, hi), select(ev > 0.0f, hi, lo));
+    float adjusted = mad(c[66].w * abs(ev), sign_f(ev), ev);
     return clamp(c[66].z + adjusted, lo, hi);
 }
 
@@ -210,7 +216,7 @@ float exposure(float3 tc, float baseEV, float gain, float lum)
 
     float combined = mad(weights.x, adjust_ev(ev.x) - baseEV, baseEV);
     float outExp = exp2(mad(weights.y, adjust_ev(ev.y) - combined, combined));
-    return asuint(outExp) < 0x7f800000u ? outExp : (is_finite_f(tc.z) ? tc.z : 1.0f);
+    return select(asuint(outExp) < 0x7f800000u, outExp, select(is_finite_f(tc.z), tc.z, 1.0f));
 }
 
 float local_exposure(float3 tc, float lum)
@@ -226,7 +232,7 @@ float local_exposure(float3 tc, float lum)
     // out of [0.001, +Inf], also rejecting both signs of NaN and all negatives.
     const uint floorBits = asuint(0.001f);
     bool bad_grid = asuint(grid.y) - floorBits > 0x7f800000u - floorBits;
-    float local = bad_grid ? avg : guarded_mul(grid.x, rcp(grid.y));
+    float local = select(bad_grid, avg, guarded_mul(grid.x, rcp(grid.y)));
     float ev = log2(max(1.0e-6f, tc.z));
     float total = ev + logLum;
     float center = mad(c[61].x, avg - local, local + ev);
@@ -429,7 +435,7 @@ float4 main(noperspective float4 pos : SV_Position,
 
     bool shaped = asuint(display[0].w) != 0u;
     if (shaped)
-        dither = (1.0f - sqrt(max(0.0f, 1.0f - abs(dither)))) * sign(dither);
+        dither = (1.0f - sqrt(max(0.0f, 1.0f - abs(dither)))) * sign_f(dither);
     float4 result = float4(mad(c[24].rgb, dither, rgb), luma(rgb));
     return shaped ? result : saturate(result);
 }
