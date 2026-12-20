@@ -456,14 +456,6 @@ pub(crate) fn nopool_hint(account: &Account, own_used: u64, own_budget: u64, pip
     )
 }
 
-/// Convenience snapshot for `cardmem` summaries.
-#[allow(dead_code)]
-pub(crate) fn nopool_hint_now(own_used: u64, own_budget: u64) -> NoPoolHint {
-    let a = now();
-    let [made, loaded, ..] = crate::pipeline::host_counts();
-    nopool_hint(&a, own_used, own_budget, made + loaded)
-}
-
 impl NoPoolHint {
     /// Concise diagnostic text explaining what sits in `NoPool!`.
     pub(crate) fn format_summary(&self) -> String {
@@ -753,8 +745,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
-            let [made, loaded, ..] = crate::pipeline::host_counts();
-            let hint = nopool_hint(&a, own[1], own[0], made + loaded);
+            let hint = nopool_hint(&a, own[1], own[0], crate::pipeline::live_host_count());
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
                  use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \

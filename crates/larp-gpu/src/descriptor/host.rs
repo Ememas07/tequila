@@ -6913,6 +6913,7 @@ fn neutral_texture(host: &crate::host::Host) -> Option<&'static ID3D12Resource> 
                 &mut texture,
             ).ok()?;
             let texture = texture?;
+            crate::hostmem::nopool_committed(crate::hostmem::NoPoolKind::NeutralTexture, &texture);
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
                 ..Default::default()

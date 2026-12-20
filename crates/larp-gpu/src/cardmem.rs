@@ -1051,6 +1051,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // code among it), the runtime's, and what no account names.
     let named = a.total(crate::hostmem::Place::Card);
     let no_pool = f.used.saturating_sub(named);
+    let pipelines = crate::pipeline::live_host_count();
     let rt = crate::rt::memory();
     let (slab_live, slab_kept) = crate::ownedslab::stats();
     let [_, direct_kept, _, direct_live] = crate::directslab::stats();
@@ -1120,7 +1121,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
-        pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        pipelines,
         rt_slabs = mb(rt.slabs),
         rt_leased = mb(rt.leased),
         rt_slab_count = rt.slab_count,
@@ -1142,7 +1143,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // What owns `NoPool!`, for support logs: the tagged kinds
         // (`crate::hostmem` `tag_nopool`), the live pipelines and what no
         // tag names.
-        let hint = crate::hostmem::nopool_hint_now(f.used, f.system);
+        let hint = crate::hostmem::nopool_hint(&a, f.used, f.system, pipelines);
         tracing::info!(no_pool_mb = mb(no_pool), "card memory: in no pool{}", hint.format_summary());
     }
     if cold_pipelines_wanted_for(level, recovering(), f, named) {
