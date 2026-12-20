@@ -1946,23 +1946,31 @@ fn now() -> u64 {
     crate::frame::current() + 1
 }
 
+// Pressure can shorten the very next sweep, before another bind can
+// refresh an old stamp. Both card defaults are at least the pressed age.
+fn touch_window() -> u64 {
+    static WINDOW: OnceLock<u64> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        if crate::optimization("LARP_STAGE_FAST") {
+            configured_idle().unwrap_or(PRESSED_IDLE_FRAMES)
+        } else {
+            1
+        }
+    })
+}
+
 // LMB v0.6.3 (GPL-3.0-or-later), retaining monotonic publication when
 // workers from an older frame finish late.
 #[inline]
-fn stage_fast_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_STAGE_FAST"))
-}
-
-#[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    touch_at(used, now, stage_fast_on());
+    touch_at(used, now, touch_window);
 }
 
 #[inline]
-fn touch_at(used: &AtomicU64, now: u64, fast: bool) {
+fn touch_at(used: &AtomicU64, now: u64, window: impl FnOnce() -> u64) {
     let prev = used.load(Relaxed);
-    if now > prev && (prev == 0 || !fast || now - prev >= 8) {
+    // Repeated binds in a frame need only the timestamp, not a config read.
+    if now > prev && (prev == 0 || now - prev >= PRESSED_IDLE_FRAMES || now - prev >= window()) {
         used.fetch_max(now, Relaxed);
     }
 }
@@ -1970,16 +1978,35 @@ fn touch_at(used: &AtomicU64, now: u64, fast: bool) {
 #[test]
 fn stage_fast_coarsens_without_aging_newer_publications() {
     let used = AtomicU64::new(0);
-    touch_at(&used, 2, true);
-    touch_at(&used, 9, true);
+    touch_at(&used, 2, || unreachable!());
+    touch_at(&used, 2, || unreachable!());
+    touch_at(&used, 5, || PRESSED_IDLE_FRAMES);
     assert_eq!(used.load(Relaxed), 2);
-    touch_at(&used, 10, true);
-    touch_at(&used, 1, true);
-    assert_eq!(used.load(Relaxed), 10);
-    touch_at(&used, 11, false);
-    assert_eq!(used.load(Relaxed), 11);
+    touch_at(&used, 6, || unreachable!());
+    touch_at(&used, 1, || unreachable!());
+    assert_eq!(used.load(Relaxed), 6);
+    touch_at(&used, 7, || 1);
+    assert_eq!(used.load(Relaxed), 7);
 }
 
+#[test]
+fn fast_touches_keep_hot_views_through_pressure_transitions() {
+    let pressure = CardPressure { pressed: true, over: true };
+    for configured in [IDLE_FRAMES, TIGHT_IDLE_FRAMES, 2, 1] {
+        let idle = idle_now(None, configured, pressure);
+        for last in 1..=16 {
+            let entry = Entry::default();
+            entry.key.store(1, Release);
+            for now in 1..=last {
+                touch_at(&entry.used, now, || configured);
+            }
+            // The first pressed sweep can precede the next bind at any
+            // offset in the old window, including after five calm frames.
+            assert!(claim_idle(&entry, last + 1, idle).is_none());
+            assert!(claim_idle(&entry, last + idle + 1, idle).is_some());
+        }
+    }
+}
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
@@ -3058,11 +3085,15 @@ fn vram_aware() -> bool {
     *ON.get_or_init(|| striped_from(std::env::var("LARP_VIEW_IDLE_VRAM").ok().as_deref()))
 }
 
-/// The idle window asked for ([`idle_asked`], read once), else the default
-/// for the card ([`idle_default`]).
-fn idle_frames() -> u64 {
+/// The idle window asked for, shared by bind workers and the sweep.
+fn configured_idle() -> Option<u64> {
     static ASKED: OnceLock<Option<u64>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| idle_asked(std::env::var("LARP_VIEW_IDLE_FRAMES").ok().as_deref()));
+    *ASKED.get_or_init(|| idle_asked(std::env::var("LARP_VIEW_IDLE_FRAMES").ok().as_deref()))
+}
+
+/// The requested window or the default for this card.
+fn idle_frames() -> u64 {
+    let asked = configured_idle();
     if asked.is_some() || !vram_aware() {
         return idle_default(asked, false);
     }
