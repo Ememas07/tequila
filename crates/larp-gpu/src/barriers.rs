@@ -2345,7 +2345,7 @@ pub(crate) fn legacy_uav_wait(list: &HostList) -> bool {
     if !coalesce_list_barriers() {
         return false;
     }
-    list.bump_indirect_epoch();
+    bump_barrier_epoch(list);
     list.queue_barriers(&[UAV_GLOBAL], &[]);
     // Flushes the joined batch now. A UAV wait writes nothing: synced depth
     // twins stay synced, as at the title's other waits.
@@ -3076,7 +3076,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 // and keep this list from folding into a barrier prelude.
                 list.note_gpu_barrier_work();
             }
-            list.bump_indirect_epoch();
+            if before.is_some() {
+                // The ledger takes this call's epoch below.
+                list.bump_indirect_epoch();
+            } else {
+                // Names no depth texture with a twin, discards nothing,
+                // refuses nothing: no pair's contents move.
+                bump_barrier_epoch(list);
+            }
             // (Without the zeros, as the call stands.)
             if zero.is_empty() || !zero_discarded(list, read, zero) {
                 if (read.twins.is_empty() || queues) && coalesce_list_barriers() {
@@ -3518,6 +3525,36 @@ impl ListLedger {
         self.uses = 0;
         self.twins.clean.clear();
     }
+
+    /// The list moved its epoch `from` -> `to` for a call that recorded
+    /// barriers alone ([`bump_barrier_epoch`]): where the ledger was current
+    /// at `from` (same list, same uses), it stays current at `to`. A barrier
+    /// writes no texel, and every entry naming a depth texture with a twin,
+    /// discarding or refusing goes through [`TwinLedger::step`] instead, so
+    /// the proofs hold as they were. Any other bump in between (a copy, a
+    /// clear, a resolve, a storing dispatch or draw) leaves `from` stale and
+    /// [`ListLedger::begin`] drops every proof as before.
+    fn carry(&mut self, id: u64, from: u64, to: u64, uses: u64) {
+        if (self.id, self.epoch, self.uses) == (id, from, uses) {
+            self.epoch = to;
+        }
+    }
+}
+
+/// Advances `list`'s indirect epoch for a call that records barriers alone
+/// and names no depth texture with a twin (no copy, clear, discard, draw or
+/// dispatch rides on it), carrying the list's twin ledger over the bump
+/// ([`ListLedger::carry`]). Without it, every unrelated title barrier
+/// between the copy out of a twin and the next copy into it ended the
+/// ledger's proof: the ledger left out almost nothing (`LARP_TWIN_LEDGER`).
+fn bump_barrier_epoch(list: &HostList) {
+    let from = list.indirect_epoch();
+    list.bump_indirect_epoch();
+    if ledger_enabled() && list.has_twin_ledger() {
+        let to = list.indirect_epoch();
+        let (id, uses) = list.uses_key();
+        with_ledger(list, |l| l.carry(id, from, to, uses));
+    }
 }
 
 /// `f` on the ledger stored directly on `list` (zero global mutex contention
@@ -3656,7 +3693,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
-    list.bump_indirect_epoch();
+    bump_barrier_epoch(list);
     if coalesce_list_barriers() {
         list.queue_barriers(&[FULL], &[]);
     } else {
@@ -6605,6 +6642,86 @@ mod wave4_tests {
         list.clear();
         assert!(!list.twins.covers_pair(DEPTH, DEPTH + 1, WHOLE));
         assert_eq!((list.id, list.epoch, list.uses), (0, 0, 0));
+    }
+
+    /// The copy out of the twin in a call that moves the list's epoch
+    /// `7 -> 8`, as `title_groups` leaves the ledger behind it.
+    fn proved_at_eight() -> ListLedger {
+        let mut list = ListLedger::default();
+        list.begin(1, 7, 9);
+        list.epoch = 8;
+        one(&mut list.twins, UAV, SRV);
+        list
+    }
+
+    #[test]
+    fn barrier_only_calls_carry_the_proof_to_the_next_copy_in() {
+        let mut list = proved_at_eight();
+        // Unrelated title barriers, a pipeline sync, a legacy UAV wait.
+        for epoch in 8..12 {
+            list.carry(1, epoch, epoch + 1, 9);
+        }
+        list.begin(1, 12, 9);
+        assert_eq!(one(&mut list.twins, SRV, UAV), [true], "the copy into the twin is left out");
+        // The proof ends where shaders may write the twin.
+        list.epoch = 13;
+        list.carry(1, 13, 14, 9);
+        list.begin(1, 14, 9);
+        assert_eq!(one(&mut list.twins, SRV, UAV), [false]);
+    }
+
+    #[test]
+    fn any_writer_between_barrier_calls_still_ends_the_proof() {
+        // A copy, clear, resolve, storing dispatch or buffer-writing draw
+        // bumps the epoch without a carry: a later barrier's carry starts
+        // from a stale epoch and cannot revive the proof.
+        let mut list = proved_at_eight();
+        list.carry(1, 8, 9, 9);
+        list.carry(1, 10, 11, 9);
+        list.begin(1, 11, 9);
+        assert_eq!(one(&mut list.twins, SRV, UAV), [false]);
+        // A writer right ahead of the call naming the pair.
+        let mut list = proved_at_eight();
+        list.begin(1, 9, 9);
+        assert_eq!(one(&mut list.twins, SRV, UAV), [false]);
+    }
+
+    #[test]
+    fn a_carry_never_crosses_a_use_change_or_another_list() {
+        // A changed use (a writable depth target, a UAV bound) or another
+        // recording of the list (reset, new id) leaves the ledger stale.
+        for (id, uses) in [(1, 10), (2, 9), (2, 10)] {
+            let mut list = proved_at_eight();
+            list.carry(id, 8, 9, uses);
+            assert_eq!(list.epoch, 8, "id {id} uses {uses}: nothing carried");
+            list.begin(id, 9, uses);
+            assert_eq!(one(&mut list.twins, SRV, UAV), [false], "id {id} uses {uses}");
+        }
+        // A carry on a cleared ledger proves nothing.
+        let mut list = proved_at_eight();
+        list.clear();
+        list.carry(0, 0, 1, 0);
+        list.begin(0, 1, 0);
+        assert_eq!(one(&mut list.twins, SRV, UAV), [false]);
+    }
+
+    #[test]
+    fn carried_proofs_still_end_at_write_layouts_and_discards() {
+        // A barrier call naming the texture goes through the ledger's step,
+        // never a carry: a write-capable layout ends the proof on the spot.
+        let mut list = proved_at_eight();
+        list.carry(1, 8, 9, 9);
+        list.begin(1, 9, 9);
+        one(&mut list.twins, SRV, DSW);
+        one(&mut list.twins, DSW, SRV);
+        assert_eq!(one(&mut list.twins, SRV, UAV), [false]);
+        for scope in [TwinDiscard::Named, TwinDiscard::Every] {
+            let mut list = proved_at_eight();
+            list.carry(1, 8, 9, 9);
+            list.begin(1, 9, 9);
+            list.twins.discards(&[DEPTH], scope);
+            assert_eq!(one(&mut list.twins, SRV, UAV), [false], "{scope:?}");
+        }
     }
 
     #[test]
