@@ -316,39 +316,27 @@ fn journal_clear_range(first: usize, last: usize) {
 #[allow(dead_code)]
 enum WwGuard {
     One(std::sync::MutexGuard<'static, ()>),
-    Many(Vec<std::sync::MutexGuard<'static, ()>>),
+    Many(smallvec::SmallVec<[std::sync::MutexGuard<'static, ()>; 2]>),
 }
 
-fn ww_shard_indices(start: usize, end: usize) -> Vec<usize> {
-    if start >= end {
-        return vec![(start >> WW_STRIPE_SHIFT) & (WW_SHARDS - 1)];
-    }
+fn ww_shard_mask(start: usize, end: usize) -> u64 {
+    const { assert!(WW_SHARDS == u64::BITS as usize) };
     let first = start >> WW_STRIPE_SHIFT;
-    let last = (end - 1) >> WW_STRIPE_SHIFT;
-    if last - first + 1 >= WW_SHARDS {
-        return (0..WW_SHARDS).collect();
+    let last = if start < end { (end - 1) >> WW_STRIPE_SHIFT } else { first };
+    let count = last - first + 1;
+    if count >= WW_SHARDS {
+        return u64::MAX;
     }
-    let mut shards: Vec<usize> = (first..=last).map(|s| s & (WW_SHARDS - 1)).collect();
-    shards.sort_unstable();
-    shards.dedup();
-    shards
+    ((1u64 << count) - 1).rotate_left((first % WW_SHARDS) as u32)
 }
 
 fn lock_write_watch(start: usize, end: usize) -> WwGuard {
-    if start >= end {
-        let shard = (start >> WW_STRIPE_SHIFT) & (WW_SHARDS - 1);
-        return WwGuard::One(WRITE_WATCH_LOCKS[shard].lock().unwrap_or_else(|e| e.into_inner()));
+    let mask = ww_shard_mask(start, end);
+    let lock = |i: usize| WRITE_WATCH_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner());
+    if mask.is_power_of_two() {
+        return WwGuard::One(lock(mask.trailing_zeros() as usize));
     }
-    let first = start >> WW_STRIPE_SHIFT;
-    let last = (end - 1) >> WW_STRIPE_SHIFT;
-    if first == last {
-        let shard = first & (WW_SHARDS - 1);
-        return WwGuard::One(WRITE_WATCH_LOCKS[shard].lock().unwrap_or_else(|e| e.into_inner()));
-    }
-    let guards = ww_shard_indices(start, end)
-        .into_iter()
-        .map(|shard| WRITE_WATCH_LOCKS[shard].lock().unwrap_or_else(|e| e.into_inner()))
-        .collect();
+    let guards = block_stripe_indices(mask).map(lock).collect();
     WwGuard::Many(guards)
 }
 
@@ -466,7 +454,21 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     // `writes`, which guards them.
     {
         let before = pieces.len();
-        pieces.retain(|p| !known_view(p.0 * PAGE));
+        // Amortize the guard read lock across a bounded chunk. Never hold
+        // it into sorting, worker dispatch, or the kernel queries below.
+        let light = light_refresh();
+        let mut guards = None;
+        let mut left = 0;
+        pieces.retain(|&(block, _)| {
+            if left == 0 {
+                guards = None;
+                left = 32;
+            }
+            left -= 1;
+            !(light && PUBLISHED.all(block, block + 1)
+                || known_view_locked(guards.get_or_insert_with(guards_read), block))
+        });
+        drop(guards);
         for _ in pieces.len()..before {
             crate::vmcalls::spared();
         }
@@ -539,8 +541,8 @@ fn stripe_groups(pieces: &[(usize, usize)], runs: &[Run]) -> Vec<std::ops::Range
 
 fn ask_runs(pieces: &[(usize, usize)], runs: &[Run], allow_singletons: bool) -> Vec<(usize, usize)> {
     let mut covered = Vec::new();
-    for (range, _) in runs {
-        ask_run(&pieces[range.clone()], &mut covered);
+    for (range, last) in runs {
+        ask_run(&pieces[range.clone()], *last, &mut covered);
     }
     if allow_singletons && let (Some(first), Some(last)) = (runs.first(), runs.last()) {
         // No successful asking can reach the next disjoint stripe group.
@@ -680,19 +682,21 @@ pub(crate) fn wrote(at: usize, len: usize) {
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
-fn ask_run(pieces: &[(usize, usize)], covered: &mut Vec<(usize, usize)>) {
+fn ask_run(pieces: &[(usize, usize)], last: usize, covered: &mut Vec<(usize, usize)>) {
     if pieces.len() < 2 {
         return;
     }
     let first = pieces[0].0;
-    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if ask_kernel(first, last) {
         covered.push((first, last));
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
-    ask_run(a, covered);
-    ask_run(b, covered);
+    for half in [a, b] {
+        if half.len() >= 2 {
+            ask_run(half, half.iter().map(|p| p.1).max().unwrap(), covered);
+        }
+    }
 }
 
 /// Runs `GetWriteWatch(WRITE_WATCH_FLAG_RESET)` for page range `[first, last)`
@@ -1504,45 +1508,35 @@ fn light_refresh() -> bool {
     *ON.get_or_init(|| !matches!(std::env::var("LARP_LIGHT_REFRESH").as_deref(), Ok("0")))
 }
 
-struct PendingNote(Vec<usize>);
+// One bit per journal shard, including when several aliases hit the same
+// shard. Never allocate or sort while announcing an off-lock write.
+struct PendingNote(u64);
 
 impl PendingNote {
     fn acquire_for_blocks(written: &[usize], to_arm: &[usize]) -> Option<Self> {
-        if written.is_empty() && to_arm.is_empty() {
-            return None;
-        }
-        let shards: Vec<usize> = written
-            .iter()
-            .chain(to_arm.iter())
-            .map(|&b| journal_shard(b * BLOCK / PAGE))
-            .collect();
-        Self::from_shards(shards)
+        Self::from_shards(written.iter().chain(to_arm).map(|&b| journal_shard(b * BLOCK / PAGE)))
     }
 
     fn acquire_for_pages(pages: &[usize]) -> Option<Self> {
-        if pages.is_empty() {
-            return None;
-        }
-        let shards: Vec<usize> = pages.iter().map(|&p| journal_shard(p)).collect();
-        Self::from_shards(shards)
+        Self::from_shards(pages.iter().map(|&p| journal_shard(p)))
     }
 
-    fn from_shards(mut shards: Vec<usize>) -> Option<Self> {
-        if shards.is_empty() {
+    fn from_shards(shards: impl Iterator<Item = usize>) -> Option<Self> {
+        const { assert!(JOURNAL_SHARDS <= u64::BITS as usize) };
+        let mask = shards.fold(0u64, |mask, shard| mask | (1 << shard));
+        if mask == 0 {
             return None;
         }
-        shards.sort_unstable();
-        shards.dedup();
-        for &shard in &shards {
+        for shard in block_stripe_indices(mask) {
             PENDING_JOURNAL_NOTES[shard].fetch_add(1, Ordering::SeqCst);
         }
-        Some(Self(shards))
+        Some(Self(mask))
     }
 }
 
 impl Drop for PendingNote {
     fn drop(&mut self) {
-        for &shard in &self.0 {
+        for shard in block_stripe_indices(self.0) {
             PENDING_JOURNAL_NOTES[shard].fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -1650,7 +1644,10 @@ fn known_view(at: usize) -> bool {
     if light_refresh() && PUBLISHED.all(block, block + 1) {
         return true;
     }
-    let g = guards_read();
+    known_view_locked(&guards_read(), block)
+}
+
+fn known_view_locked(g: &Guards, block: usize) -> bool {
     g.is_covered(block, block + 1)
         || g.views.contains(&block)
         || g.protected.contains(&block)
@@ -3529,6 +3526,34 @@ mod watch_tests {
                 CloseHandle(self.mapping);
             }
         }
+    }
+
+    #[test]
+    fn watch_locks_match_sorted_unique_stripes_even_across_wraps() {
+        let width = 1usize << WW_STRIPE_SHIFT;
+        for first in 0..WW_SHARDS {
+            let start = (first + 1) * width - 1;
+            assert_eq!(ww_shard_mask(start, start), 1 << first);
+            for count in 1..=WW_SHARDS + 1 {
+                let end = (first + count) * width;
+                let mut expected: Vec<_> = (first..first + count).map(|i| i % WW_SHARDS).collect();
+                expected.sort_unstable();
+                expected.dedup();
+                assert!(block_stripe_indices(ww_shard_mask(start, end)).eq(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_note_tracks_duplicate_and_wrapped_shards_once() {
+        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let width = 1usize << JOURNAL_PAGE_STRIPE_SHIFT;
+        let pages = [0, 1, (JOURNAL_SHARDS - 1) * width, JOURNAL_SHARDS * width];
+        let note = PendingNote::acquire_for_pages(&pages).unwrap();
+        assert!(block_stripe_indices(note.0).eq([0, JOURNAL_SHARDS - 1]));
+        let blocks = PendingNote::acquire_for_blocks(&pages[..2], &pages[2..]).unwrap();
+        assert_eq!(blocks.0, note.0);
+        assert!(PendingNote::acquire_for_pages(&[]).is_none());
     }
 
     #[test]
