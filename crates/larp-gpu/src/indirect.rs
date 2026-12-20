@@ -515,13 +515,15 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
+    #[inline]
     fn address(self, len: u64) -> Option<u64> {
-        if self.base == 0 || self.offset.checked_add(len)? > self.width {
+        let end = self.offset.checked_add(len)?;
+        if self.base == 0 || end > self.width {
             return None;
         }
-        let at = self.base.checked_add(self.offset)?;
-        at.checked_add(len)?;
-        Some(at)
+        // The checked end also bounds the start, including empty records.
+        self.base.checked_add(end)?;
+        Some(self.base + self.offset)
     }
 }
 
@@ -534,6 +536,7 @@ pub(crate) struct Records {
 
 /// The GPU count may be written later. Validate the full maximum now,
 /// even when a counter will limit execution to fewer records.
+#[inline]
 pub(crate) fn records(
     spec: (u32, u32, u32),
     arguments: Buffer,

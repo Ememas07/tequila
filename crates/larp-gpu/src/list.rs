@@ -3116,8 +3116,7 @@ struct ChunkCounts {
 impl Drop for ChunkCounts {
     #[inline]
     fn drop(&mut self) {
-        count_draws(self.draws);
-        count_dispatches(self.dispatches);
+        count_commands(self.draws, self.dispatches);
     }
 }
 
@@ -3162,34 +3161,32 @@ fn my_list_counter_shard() -> &'static ListCounterShard {
 }
 
 #[inline]
-fn count_draws(n: u64) {
-    if n == 0 {
+fn count_commands(draws: u64, dispatches: u64) {
+    if draws | dispatches == 0 {
         return;
     }
-    my_list_counter_shard().draws.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-    if crate::cardzones::times() {
-        for _ in 0..n {
-            crate::framewaits::happened(crate::framewaits::Then::Draw);
+    let shard = my_list_counter_shard();
+    if draws != 0 {
+        shard.draws.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        if crate::cardzones::times() {
+            for _ in 0..draws {
+                crate::framewaits::happened(crate::framewaits::Then::Draw);
+            }
         }
+    }
+    if dispatches != 0 {
+        shard.dispatches.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 #[inline]
 fn count_draw() {
-    count_draws(1);
-}
-
-#[inline]
-fn count_dispatches(n: u64) {
-    if n == 0 {
-        return;
-    }
-    my_list_counter_shard().dispatches.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    count_commands(1, 0);
 }
 
 #[inline]
 fn count_dispatch() {
-    count_dispatches(1);
+    count_commands(0, 1);
 }
 
 /// A count in the argument resource shares its range, but has its own
