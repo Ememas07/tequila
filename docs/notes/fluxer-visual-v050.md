@@ -42,6 +42,10 @@ and GI upscaling. Look for `SR_UPSCALE is not retail 1` or a missed reset
 hook if a grid appears after changing GI. For columns, inspect the local
 shadow ballots in 002e93a6, 0e64f14f, 96ccb14e and dbdbf362. Compare the
 shadow mask before composition with the reflection and probe outputs.
+For light that crawls across the floor, check for `Screen Probes spacing
+differs from the GI tier's row` and retain the tier, row and live values.
+That warning indicates a sustained mismatch. Check the same spot after
+a fresh start with unchanged settings.
 
 `1ba5369` changed streaming priority and cold pipeline retention. The later
 probe, temporal GI, shadow-ray and by-hash changes are absent from the
@@ -65,6 +69,38 @@ Incompatible update flags or geometry signatures fall back to rebuild.
 The later heap-pass lookup and copy memo default cannot explain release
 footage. Keep promoted CBV bounds enabled.
 
+The second report describes the road cutting into the tire. Record a
+stationary side view on flat pavement, then coast forward with the same
+camera and brake to a stop. A persistent intersection in pre-upscale depth
+calls for checking wheel deformation, transforms and the road surface against
+a matched console frame. Alternating depth winners as the camera moves
+suggest a depth precision or coplanar geometry issue. Road color over
+intact tire depth calls for inspecting decal and material passes. A clean
+base frame with a doubled edge only during motion points to reconstruction
+or interpolation. A shadow-only error cannot account for missing tire depth.
+
+The graphics pipeline carries the rasterizer state including slope and
+constant bias into both conventional and mesh pipelines. Input assembly
+checks list refresh, descriptor buffer sequence and frame, then resolves
+dirty slots. Mesh lowering culls indices outside the written vertex range.
+No wheel-specific displacement override was found. Check the depth twin
+only if the capture shows an intervening UAV transition and the depth
+changes across the copy.
+
+### Confirmed binding defect, attribution pending
+
+The release checks computed offsets and the 64 KiB root CBV limit. A
+fixed read ending at byte 260 still passes that check for a 16-byte view.
+A cached 256-byte copy is too short, and an aligned direct view can expose
+the next object's constants. The draw now checks the shader's fixed read
+end against the actual descriptor before cache lookup. Such short views
+get a zero-padded snapshot, using a GPU copy for GPU-written data.
+Confirm a connection to any reported artifact by matching shader hash,
+table slot and entry to the affected draw, checking the bound size against
+the fixed read end, and comparing the same frame with the corrected binding.
+The check uses translated shader read metadata. Handwritten replacements
+without that metadata cannot be diagnosed this way.
+
 ## Character shadow grain
 
 Get full-resolution stills and a stationary burst in direct sun and under a
@@ -80,3 +116,6 @@ Grain confined to fading hair or clothing calls for checking the dithered
 material and quad-mask variant. The translator already applies rounded
 point sampling to listed atlas programs and retains fast-scan group
 barriers. VRAM capacity alone does not identify the selected shadow pass.
+Check the settings log for `rt_directional_shadows held at Low` and
+`rt_local_shadows held at the title's own`. Requested tiers can differ
+from those actually used. Keep the same effective tiers for RR comparisons.
