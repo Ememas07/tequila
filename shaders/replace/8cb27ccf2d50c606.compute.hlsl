@@ -98,7 +98,8 @@ void octa(float x, float y, float z, out float u, out float v)
     float m2 = 1.0f - m1;
     // t is in [0, 1.001] including reciprocal rounding. Horner bounds
     // give 0.38 < q < 0.65, so both a1 and a2 are strictly positive.
-    float m3 = s == 0.0f ? 0.0f : a * s;
+    // At either pole sqrt(1 - abs(z)) is +0, so a * s already returns +0.
+    float m3 = a * s;
     bool neg = 0.0f > z;
     uint w0 = asuint(neg ? m0 : m1);
     uint w1 = asuint(neg ? m2 : m3);
@@ -186,9 +187,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float rad = turn * asfloat(0x40c90fdbu);
     float rr = sq * t151;
     uint cb = asuint(cos(rad)) & 0x7fffffffu;
-    float dx = asfloat(0.0f > ou ? cb ^ 0x80000000u : cb);
+    // The exact eighths cancel to +0 on the diagonals.
+    float dx = asfloat(cb | (asuint(ou) & 0x80000000u));
     uint sb = asuint(sin(rad)) & 0x7fffffffu;
-    float dy = asfloat(0.0f > ov ? sb ^ 0x80000000u : sb);
+    float dy = asfloat(sb | (asuint(ov) & 0x80000000u));
     float cut = asfloat(P[7].x);
     int count = asint(P[31].y);
     float zbias = asfloat(P[16].w);
@@ -253,13 +255,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float t453 = W * mad(scale.x, -hx1, ndcX0);
                     float d460 = abs(ey - depth);
                     float d464 = abs(edepth - depth);
-                    float t460 = iz == 0.0f ? 0.0f : d460 * iz;
-                    float t464 = iz == 0.0f ? 0.0f : d464 * iz;
+                    // Scaling by the same positive reciprocal preserves the minimum.
+                    float m476 = select(iz == 0.0f, 0.0f, min(d460, d464) * iz);
                     float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
                     float t468 = mad(0.25f, mad(t453, t453, t448 * t448), 1.0f);
                     float ez = e2 * er;
                     float ex = e0 * er;
-                    float m476 = min(t460, t464);
                     float t485 = fx * ex;
                     float t491 = saturate(mad(m476, -4.0f, 1.0f));
                     float t492 = 1.0f / t468;
@@ -278,7 +279,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         a387 = mad(t502, t507, a387);
                         uint rgbe = asuint(entryRgbe[min(idx, 134217727u)].x);
                         float ex2 = rgbeScale(rgbe);
-                        float w547 = lm1(w529, ex2);
+                        // lm2 already supplies +0 and the RGBE scale is finite and positive.
+                        float w547 = w529 * ex2;
                         a385 = mad(w547, float(rgbe & 511u), a385);
                         a386 = mad(w547, float((rgbe >> 9) & 511u), a386);
                         a384 = mad(w547, float((rgbe >> 18) & 511u), a384);
