@@ -633,7 +633,7 @@ pub(crate) struct Stage {
     /// guard or a pipeline layout fallback.
     pub(crate) lean: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Arc<Plan>,
+    pub(crate) plan: StagePlan,
 }
 
 /// A stage's bundle of promoted table SRVs or UAVs: one root descriptor table
@@ -666,6 +666,29 @@ pub(crate) fn table_srv_range_flags(
         data_flag | D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
     } else {
         data_flag
+    }
+}
+
+/// Keep the selected translation and its binding plan together. Shedding
+/// clears only the DXIL bytes inside this translation, never its metadata.
+pub(crate) struct StagePlan {
+    translation: Arc<Translated>,
+    bindings: Arc<Plan>,
+}
+
+impl StagePlan {
+    pub(super) fn new(translation: Arc<Translated>) -> Self {
+        let bindings = Arc::clone(translation.plan.get_or_init(|| Arc::new(Plan::of(&translation))));
+        Self { translation, bindings }
+    }
+}
+
+impl std::ops::Deref for StagePlan {
+    type Target = Plan;
+
+    #[inline]
+    fn deref(&self) -> &Plan {
+        &self.bindings
     }
 }
 
@@ -819,16 +842,7 @@ impl Plan {
 impl Stage {
     #[inline]
     pub(crate) fn translated(&self) -> &Translated {
-        if self.lean {
-            self.shader.unpromoted_translated(self.quad)
-        } else if self.quad {
-            self.shader.quad_translated()
-        } else if self.fallback {
-            self.shader.unreplaced_translated()
-        } else {
-            self.shader.translated()
-        }
-        .expect("host pipelines are made from translated shaders")
+        &self.plan.translation
     }
 }
 
@@ -1183,15 +1197,15 @@ impl HostPipeline {
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Translated> {
+        fn translation(s: &Shader, quad: bool, fallback: bool, lean: bool) -> Option<&Arc<Translated>> {
             if lean {
-                s.unpromoted_translated(quad)
+                s.unpromoted_translated_shared(quad)
             } else if quad {
-                s.quad_translated()
-            } else if fallback && s.translated().is_some_and(|t| t.replaced) {
-                s.unreplaced_translated()
+                s.quad_translated_shared()
+            } else if fallback && s.translated_shared().is_some_and(|t| t.replaced) {
+                s.unreplaced_translated_shared()
             } else {
-                s.translated()
+                s.translated_shared()
             }
         }
         let mut can_fallback = false;
@@ -1306,7 +1320,7 @@ impl HostPipeline {
                 quad,
                 fallback: stage_fallback,
                 lean: stage_lean,
-                plan: translated.plan(),
+                plan: StagePlan::new(translated.clone()),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
