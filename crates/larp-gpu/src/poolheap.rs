@@ -34,9 +34,9 @@
 //! pages in address order. The restriction holds tile by tile: a heap tile
 //! holds only members that share a page with each other. A copy larger
 //! than the title's (a depth and stencil format of 8 bytes for the
-//! console's 5) takes tiles past its pages wherever every member there
-//! shares with it; what the host refuses to reserve (depth and stencil) is
-//! placed whole in the same heap, over the pages of its own. The mappings
+//! console's 5) gets private tiles past its pages. What the host refuses
+//! to reserve (depth and stencil) is placed whole in the same heap, over
+//! the pages of its own. The mappings
 //! go to the graphics queue ahead of the next submission's lists
 //! ([`send`]). A drive as a Series S: 389 MB for the 644 resources.
 //! (larpcity/larp#5693).
@@ -1177,8 +1177,14 @@ fn try_layout(
         let whole: Vec<bool> = ones.iter().map(|o| whole_in_tiles(&o.desc, tier)).collect();
         let sizes: Vec<(u64, u64)> = ones.iter().map(|o| (o.size, o.alignment)).collect();
         // Only pages a member covers whole may put it on another's tile.
-        let covered: Vec<Vec<bool>> =
-            ones.iter().zip(&pages_of).map(|(o, pages)| covered_pages(pages, &o.spans)).collect();
+        let covered: Vec<Vec<bool>> = ones
+            .iter()
+            .zip(&mut pages_of)
+            .map(|(o, distinct)| {
+                let end = o.address + o.bytes as usize;
+                covered_pages(distinct, &pages, o.address, end, o.size.div_ceil(PAGE as u64) as usize)
+            })
+            .collect();
         let budget: Vec<Vec<u32>> = if limit_overlap {
             (0..ones.len())
                 .map(|i| {
@@ -1411,17 +1417,47 @@ fn try_layout(
 /// Console page spans of a member: (page, first byte, end byte) in it.
 type Span = ([usize; 2], usize, usize);
 
-/// Which of a member's `pages` (in address order) it covers whole: only
-/// such a page's heap tile may hold another member too. Two members on
-/// disjoint bytes of one page share that page but no byte of it, and their
-/// opaque host layouts would overwrite each other's bytes on one host tile
-/// (adapted from larp-more-better v0.6.1 `1ba3715`, GPL-3.0-or-later).
-fn covered_pages(pages: &[[usize; 2]], spans: &[Span]) -> Vec<bool> {
-    pages.iter().map(|&page| spans.iter().any(|&(p, lo, hi)| p == page && lo == 0 && hi == PAGE)).collect()
+/// The sharing policy counts distinct physical pages, but tile indices
+/// follow virtual addresses. Restore holes and repeated mappings as private
+/// slots so neither can shift a later shared page onto an unrelated tile.
+/// Only the first occurrence can share, and only if that occurrence is full.
+/// The whole-page restriction is adapted from larp-more-better v0.6.1
+/// `1ba3715` (GPL-3.0-or-later).
+fn covered_pages(
+    distinct: &mut Vec<[usize; 2]>,
+    mapped: &[(usize, [usize; 2])],
+    address: usize,
+    end: usize,
+    tiles: usize,
+) -> Vec<bool> {
+    if distinct.is_empty() {
+        return Vec::new(); // Detached by the sharing policy.
+    }
+    let base = address & !(PAGE - 1);
+    let first = mapped.partition_point(|p| p.0 < base);
+    let mut slots = Vec::with_capacity(distinct.len().min(tiles));
+    let mut covered = Vec::with_capacity(slots.capacity());
+    let mut next = 0;
+    for &(at, page) in &mapped[first..] {
+        let index = (at - base) / PAGE;
+        if at >= end || index >= tiles || next == distinct.len() {
+            break;
+        }
+        if page != distinct[next] {
+            continue; // Repeated physical page.
+        }
+        next += 1;
+        slots.resize(index, [0; 2]);
+        covered.resize(index, false);
+        slots.push(page);
+        covered.push(at >= address && end - at >= PAGE);
+    }
+    *distinct = slots;
+    covered
 }
 
 /// What [`tile_layout`] lays out by: which members are placed `whole`, the
-/// title's pages under each (`pages_of`, in address order, each once) and
+/// title's pages under each (`pages_of`, indexed by virtual page offset) and
 /// which of them it covers whole (`covered`), which pairs may share memory
 /// (`shares`), and how many heap tiles each pair may share at most
 /// (`budget`, from the common console bytes when the overlap limit is on).
@@ -2415,10 +2451,12 @@ mod overlap_tests {
         let t = PAGE as u64;
         let p = [4, 9];
         let half = PAGE / 2;
-        let spans = [vec![(p, 0, half)], vec![(p, half, PAGE)]];
-        let pages_of = vec![vec![p], vec![p]];
+        let mut pages_of = vec![vec![p], vec![p]];
         let shares = vec![vec![false, true], vec![true, false]];
-        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&spans).map(|(pages, its)| covered_pages(pages, its)).collect();
+        let covered = vec![
+            covered_pages(&mut pages_of[0], &[(0, p)], 0, half, 1),
+            covered_pages(&mut pages_of[1], &[(0, p)], half, PAGE, 1),
+        ];
         assert_eq!(covered, [[false], [false]]);
         let unbounded = vec![vec![u32::MAX; 2]; 2];
         let sizes = [(t, t), (t, t)];
@@ -2427,8 +2465,7 @@ mod overlap_tests {
         assert_ne!(maps[0], maps[1], "disjoint bytes of one page got one host tile");
         assert_eq!(top, 2);
         // Whole pages over both: one tile, as before.
-        let full = [vec![(p, 0, PAGE)], vec![(p, 0, PAGE)]];
-        let covered: Vec<Vec<bool>> = pages_of.iter().zip(&full).map(|(pages, its)| covered_pages(pages, its)).collect();
+        let covered: Vec<_> = pages_of.iter_mut().map(|pages| covered_pages(pages, &[(0, p)], 0, PAGE, 1)).collect();
         let rules = Tiles { whole: &[false, false], pages_of: &pages_of, covered: &covered, shares: &shares, budget: &unbounded };
         let (_, maps, top) = tile_layout(&sizes, &rules);
         assert_eq!((maps[0].as_deref(), maps[1].as_deref(), top), (Some(&[0][..]), Some(&[0][..]), 1));
@@ -2438,6 +2475,51 @@ mod overlap_tests {
         let (_, maps, top) = tile_layout(&sizes, &rules);
         assert_ne!(maps[0], maps[1]);
         assert_eq!(top, 2);
+    }
+
+    #[test]
+    fn holes_and_repeated_mappings_never_shift_a_shared_tile() {
+        use super::{Tiles, covered_pages, tile_layout};
+        let (a, b) = ([3, 0], [3, 1]);
+        let t = PAGE as u64;
+        for repeat in [false, true] {
+            let mut mapped = vec![(PAGE, a), (3 * PAGE, b)];
+            if repeat {
+                mapped.insert(1, (2 * PAGE, a));
+            }
+            let mut pages_of = [vec![a, b], vec![b]];
+            let covered = [
+                covered_pages(&mut pages_of[0], &mapped, PAGE, 4 * PAGE, 3),
+                vec![true],
+            ];
+            assert_eq!(covered[0], [true, false, true]);
+            for whole in [[false, false], [true, false]] {
+                let rules = Tiles {
+                    whole: &whole,
+                    pages_of: &pages_of,
+                    covered: &covered,
+                    shares: &[vec![false, true], vec![true, false]],
+                    budget: &[vec![0, 1], vec![1, 0]],
+                };
+                let (_, maps, top) = tile_layout(&[(3 * t, t), (t, t)], &rules);
+                assert_eq!(top, 3);
+                assert_eq!(maps[1].as_deref(), Some(&[2][..]));
+            }
+            // A smaller host copy cannot borrow the later page at all.
+            let mut short = vec![a, b];
+            assert_eq!(covered_pages(&mut short, &mapped, PAGE, 4 * PAGE, 2), [true]);
+            assert_eq!(short, [a]);
+        }
+    }
+
+    #[test]
+    fn repeated_full_page_cannot_make_a_partial_first_mapping_shareable() {
+        use super::covered_pages;
+        let page = [4, 9];
+        let mapped = [(0, page), (PAGE, page)];
+        let mut distinct = vec![page];
+        assert_eq!(covered_pages(&mut distinct, &mapped, PAGE / 2, 2 * PAGE, 2), [false]);
+        assert!(covered_pages(&mut Vec::new(), &mapped, 0, 2 * PAGE, 2).is_empty());
     }
 
     /// A whole member (depth, a low-tier volume) joins another's tile only
