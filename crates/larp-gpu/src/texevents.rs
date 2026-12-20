@@ -198,7 +198,12 @@ pub(crate) struct Shape {
     /// The host texture's description (the title's from `base` on).
     desc: [u32; 14],
     footprints: OnceLock<Option<Footprints>>,
+    /// Single-subresource queries with zero base offset, shared by all
+    /// mip handles of this exact description and first level.
+    mip_footprints: OnceLock<Box<[OnceLock<MipFootprint>]>>,
 }
+
+pub(crate) type MipFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
 
 /// The uploaded subresources as the host lays them out for a copy (offsets
 /// from the upload memory's start), and their bytes.
@@ -224,6 +229,24 @@ impl Shape {
     /// textures (`host`, [`Hosted`]'s).
     fn footprints(&self, host: &D3D12_RESOURCE_DESC) -> Option<&Footprints> {
         self.footprints.get_or_init(|| footprints(host, self.held - self.base, self.base)).as_ref()
+    }
+
+    /// Unlike the packed event layout, each mip needs its exact individual
+    /// byte count, including the unpadded last row. Never wait for a driver
+    /// call by a detile thread while holding the mip registry's write lock.
+    pub(crate) fn mip_footprint(&self, sub: u32, query: impl FnOnce() -> Option<MipFootprint>) -> Option<MipFootprint> {
+        // SHAPES lives for the run. Bound the table even for large arrays.
+        let cells = self.mip_footprints.get_or_init(|| {
+            let count = self.levels.saturating_mul(self.layout.slices.max(1)).min(64);
+            (0..count).map(|_| OnceLock::new()).collect()
+        });
+        let Some(cell) = cells.get(sub as usize) else { return query() };
+        if let Some(part) = cell.get() {
+            return Some(*part);
+        }
+        let part = query()?;
+        let _ = cell.set(part);
+        Some(part)
     }
 
     /// Whether the levels it shows, at `start`, meet `[from, to)`.
@@ -452,6 +475,7 @@ fn make_shape(key: &[u32; 14], first: u32, handle: bool) -> Option<Shape> {
         len,
         desc: crate::resource::placed_desc_from(key, base, mips),
         footprints: OnceLock::new(),
+        mip_footprints: OnceLock::new(),
         layout,
     })
 }
@@ -1455,8 +1479,9 @@ enum ReadBy {
 enum Bytes {
     /// Not read yet.
     Waiting,
-    /// One thread is reading them.
-    Reading,
+    /// One reader owns this event. Record its upload reservation before
+    /// detiling so a concurrent release can restore the worker's budget.
+    Reading(u64),
     /// Released while reading. The reader still owns its turn until it exits.
     Cancelled,
     /// In upload memory (the buffer and the offset in it; none: they could
@@ -1469,7 +1494,37 @@ enum Bytes {
 
 impl Bytes {
     fn pending(&self) -> bool {
-        matches!(self, Self::Waiting | Self::Reading | Self::Cancelled)
+        matches!(self, Self::Waiting | Self::Reading(_) | Self::Cancelled)
+    }
+
+    // Called under QUEUE, as is cancellation. A release can win while a
+    // driver allocation was running outside the queue lock.
+    fn reserve(&mut self, queued: &mut u64, bytes: u64) -> bool {
+        let Self::Reading(reserved) = self else { return false };
+        debug_assert_eq!(*reserved, 0);
+        *reserved = bytes;
+        *queued += bytes;
+        true
+    }
+
+    fn cancel(&mut self, retired: &mut Vec<ID3D12Resource>) -> Option<u64> {
+        let bytes = match self {
+            Self::Dropped | Self::Cancelled => return None,
+            Self::Read(upload, bytes) => {
+                if let Some((buffer, _)) = upload.take() {
+                    retired.push(buffer);
+                }
+                *bytes
+            }
+            Self::Waiting => 0,
+            Self::Reading(bytes) => {
+                let reserved = *bytes;
+                *self = Self::Cancelled;
+                return Some(reserved);
+            }
+        };
+        *self = Self::Dropped;
+        Some(bytes)
     }
 }
 
@@ -1491,7 +1546,7 @@ impl Late {
             // A drain-only event holds the worker's place even before its
             // read starts. The drain always reaches it before later uploads.
             let wait_for_drain = !by_drain && matches!(self.read_by, ReadBy::DrainOnly);
-            while matches!(*state, Bytes::Reading | Bytes::Cancelled)
+            while matches!(*state, Bytes::Reading(_) | Bytes::Cancelled)
                 || (wait_for_drain && matches!(*state, Bytes::Waiting))
             {
                 state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -1499,7 +1554,7 @@ impl Late {
             if !matches!(*state, Bytes::Waiting) {
                 return;
             }
-            *state = Bytes::Reading;
+            *state = Bytes::Reading(0);
         }
 
         // Keep Reading visible through all metadata updates. A panic on
@@ -1542,7 +1597,7 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
     if late.hosted.texture(if by_drain { Maker::Drain } else { Maker::Thread }).is_none() {
-        if matches!(*late.state(), Bytes::Reading) {
+        if matches!(*late.state(), Bytes::Reading(_)) {
             add(REFUSED, 1);
             let gone = with_registry(|r| {
                 let its = r.entries.get(&late.address).is_some_and(|e| Arc::ptr_eq(&e.hosted, &late.hosted));
@@ -1563,18 +1618,16 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
         upload_then(
             f.total,
             |q| by_drain || q.bytes == 0 || q.bytes + f.total <= bound,
-            |q, cut| {
-                if !by_drain {
-                    q.bytes += f.total;
-                }
-                cut
-            },
+            |q, cut| (cut, late.state().reserve(&mut q.bytes, if by_drain { 0 } else { f.total })),
         )
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(f), Some(((buffer, offset, at), reserved))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
         return if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting };
     };
+    if !reserved {
+        return Bytes::Dropped;
+    }
     let mut hash = None;
     let reader = if by_drain { Reader::Drain } else { Reader::Thread };
     let (detiled, _missing) = with_runs(late.address, late.shape.size, &late.shape.runs, reader, |tiled| {
@@ -1584,7 +1637,7 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !matches!(*late.state(), Bytes::Reading) {
+    if !matches!(*late.state(), Bytes::Reading(_)) {
         // Released while it was read: the bytes may be anything.
         add(READ_RELEASED, 1);
         return Bytes::Dropped;
@@ -4035,6 +4088,9 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
+    // A final upload-buffer release can enter the driver. Hold the
+    // cancelled buffers until both registry and queue are unlocked.
+    let mut retired = Vec::new();
     with_registry(|r| {
         let gone: Vec<u64> = r.entries.range(start..end).map(|(a, _)| *a).collect();
         for a in &gone {
@@ -4059,17 +4115,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                *state = match *state {
-                    Bytes::Dropped | Bytes::Cancelled => continue,
-                    Bytes::Read(_, bytes) => {
-                        freed += bytes;
-                        Bytes::Dropped
-                    }
-                    Bytes::Waiting => Bytes::Dropped,
-                    Bytes::Reading => Bytes::Cancelled,
-                };
-                drop(state);
+                let Some(bytes) = p.late.state().cancel(&mut retired) else { continue };
+                freed += bytes;
                 p.late.settled.notify_all();
                 add(DROPPED, 1);
             }
@@ -5517,7 +5564,9 @@ pub(crate) fn take() -> Option<Drained> {
                 }
             }
             let unread: Vec<_> = q.after_read(&read).iter()
-                .filter(|p| p.late.state().pending())
+                // Never block unrelated uploads behind an event mutex.
+                // Recheck a busy event in read_late after unlocking QUEUE.
+                .filter(|p| p.late.state.try_lock().map_or(true, |state| state.pending()))
                 .map(|p| p.late.clone())
                 .collect();
             if !unread.is_empty() {
@@ -7193,6 +7242,30 @@ mod registry_tests {
     use super::*;
 
     #[test]
+    fn cancelled_detiles_refund_once_and_keep_their_fifo_turn() {
+        let mut queued = 123;
+        let mut retired = Vec::new();
+        let mut state = Bytes::Reading(0);
+        assert!(state.reserve(&mut queued, ARENA));
+        assert_eq!(queued, 123 + ARENA);
+        queued -= state.cancel(&mut retired).unwrap();
+        assert_eq!(queued, 123);
+        assert!(state.pending());
+        assert!(state.cancel(&mut retired).is_none());
+        assert!(!state.reserve(&mut queued, ARENA));
+        assert_eq!(queued, 123);
+
+        let mut early = Bytes::Reading(0);
+        assert_eq!(early.cancel(&mut retired), Some(0));
+        assert!(!early.reserve(&mut queued, ARENA));
+        let mut ready = Bytes::Read(None, 456);
+        assert_eq!(ready.cancel(&mut retired), Some(456));
+        assert!(!ready.pending());
+        assert!(ready.cancel(&mut retired).is_none());
+        assert!(retired.is_empty());
+    }
+
+    #[test]
     fn texture_reader_sizing_and_routing() {
         assert_eq!(texture_threads(12, None), 2);
         // <=16 logical threads keep two readers (`mips::pool_workers`).
@@ -7341,7 +7414,7 @@ mod registry_tests {
                     started.recv_timeout(LIMIT).unwrap();
                 }
                 assert_eq!(result.recv_timeout(Duration::from_millis(50)), Err(RecvTimeoutError::Timeout));
-                assert!(matches!(*first.state(), Bytes::Reading));
+                assert!(matches!(*first.state(), Bytes::Reading(0)));
                 assert_eq!(hosted.read_for_copy(first.address, &first.shape, 0), NEVER_READ);
                 Bytes::Read(None, 0)
             });
@@ -8038,6 +8111,23 @@ mod overlap_scan_tests {
 
     fn shape_len() -> u64 {
         make_shape(&KEY, 0, true).unwrap().len
+    }
+
+    #[test]
+    fn mip_footprints_cache_only_successful_queries_per_shape_and_subresource() {
+        let mut key = KEY;
+        key[7] = 0x20001; // two levels
+        let shape = make_shape(&key, 0, true).unwrap();
+        let part = |n| Some((Default::default(), 4, 12, n));
+        assert!(shape.mip_footprint(0, || None).is_none());
+        assert_eq!(shape.mip_footprint(0, || part(780)).unwrap().3, 780);
+        assert_eq!(shape.mip_footprint(1, || part(518)).unwrap().3, 518);
+        for (sub, bytes) in [(0, 780), (1, 518)] {
+            let (f, rows, row_bytes, total) = shape.mip_footprint(sub, || panic!("already queried")).unwrap();
+            assert_eq!((f.Offset, rows, row_bytes, total), (0, 4, 12, bytes));
+        }
+        let other = make_shape(&KEY, 0, true).unwrap();
+        assert_eq!(other.mip_footprint(0, || part(1024)).unwrap().3, 1024);
     }
 
     fn registry_at(addresses: &[u64]) -> Registry {
