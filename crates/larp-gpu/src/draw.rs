@@ -2788,6 +2788,26 @@ fn promoted_mirror_source(list: &HostList, address: u64, len: u64) -> PromotedSo
     })
 }
 
+/// A fixed offset can be inside the 64 KiB root window but outside this
+/// draw's descriptor. The table metadata uses dwords, eight per entry.
+fn fixed_cbv_padding(reads: &[(u8, u32, u32, u32)], slot: u8, entry: u32, size: u32) -> Option<u64> {
+    let dword = entry.checked_mul(8)?;
+    let &(_, _, end, _) = reads.iter().find(|r| (r.0, r.1) == (slot, dword))?;
+    (end > size && end <= 0x1_0000).then(|| u64::from(end).next_multiple_of(256))
+}
+
+#[test]
+fn promoted_cbv_padding_follows_the_bound_view_and_fixed_read_end() {
+    let reads = [(1, 16, 16, 0), (2, 8, 256, 0), (2, 16, 260, 0), (2, 24, 65536, 0)];
+    assert_eq!(fixed_cbv_padding(&reads, 2, 2, 256), Some(512));
+    assert_eq!(fixed_cbv_padding(&reads, 2, 2, 260), None);
+    assert_eq!(fixed_cbv_padding(&reads, 2, 1, 16), Some(256));
+    assert_eq!(fixed_cbv_padding(&reads, 1, 2, 16), None);
+    assert_eq!(fixed_cbv_padding(&reads, 2, 3, 32), Some(65536));
+    assert_eq!(fixed_cbv_padding(&reads, 2, 4, 32), None);
+    assert_eq!(fixed_cbv_padding(&reads, 2, u32::MAX, 16), None);
+}
+
 #[test]
 fn descriptor_tails_are_disjoint_and_heap_local() {
     let mut slots = SingleSlots { heap: 7, remaining: 20..28 };
@@ -9082,7 +9102,9 @@ impl State {
                 } else {
                     for &(table_slot, entry, param) in &stage.promoted_cbvs {
                         let mut steady = true;
-                        let Ok(gpu) = self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady) else {
+                        let Ok(gpu) = self.promoted_cbv_gpu_tracked(
+                            list, compute, table_slot, entry, &t.host.constant_reads, &mut steady,
+                        ) else {
                             return false;
                         };
                         if let Some(pending) = &mut pending_cache {
@@ -11382,7 +11404,7 @@ impl State {
     #[cfg(test)]
     fn promoted_cbv_gpu(&mut self, list: &HostList, compute: bool, table_slot: u8, entry: u32) -> Result<u64, UploadUnavailable> {
         let mut steady = true;
-        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &mut steady)
+        self.promoted_cbv_gpu_tracked(list, compute, table_slot, entry, &[], &mut steady)
     }
 
     fn promoted_cbv_gpu_tracked(
@@ -11391,6 +11413,7 @@ impl State {
         compute: bool,
         table_slot: u8,
         entry: u32,
+        reads: &[(u8, u32, u32, u32)],
         steady_out: &mut bool,
     ) -> Result<u64, UploadUnavailable> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
@@ -11405,6 +11428,21 @@ impl State {
             },
             None => return Ok(crate::shadow::zeros().unwrap_or(0)),
         };
+        // Check before direct binding or looking up (address, size). A
+        // different shader may have cached a shorter copy of the same view.
+        if address != 0 && size != 0 && let Some(need) = fixed_cbv_padding(reads, table_slot, entry, size) {
+            *steady_out = false;
+            let len = u64::from(size);
+            if let Some(shadow) = self.promoted_constant_shadow(list, address, len)? {
+                return list.card_srv_padded(shadow, address, len, need).ok_or(UploadUnavailable);
+            }
+            let (_, _, gpu, to) = list.scratch_view(need).ok_or(UploadUnavailable)?;
+            // SAFETY: the fill owns the prefix, the rest of this fresh
+            // allocation is mapped and reserved through the final read.
+            unsafe { std::ptr::write_bytes(to.add(size as usize), 0, (need - len) as usize) };
+            list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
+            return Ok(gpu);
+        }
         self.promoted_constant_gpu(list, address, size, steady_out)
     }
 
@@ -16921,6 +16959,15 @@ mod tests {
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
         assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), first);
+        // A different shader reading this same 16-byte descriptor through
+        // byte 260 cannot reuse the first shader's 256-byte scratch block.
+        let mut steady = true;
+        let padded = state.promoted_cbv_gpu_tracked(&list, false, 0, 0, &[(0, 0, 260, 0)], &mut steady).unwrap();
+        assert_ne!(padded, first);
+        assert_ne!(padded, 0);
+        assert_eq!(padded % 256, 0);
+        assert!(!steady);
+        assert_eq!(state.cbv_gpu_cache.get(&(address, 16)), Some(&first));
         // A loose window starting in the null page is declined. No memory
         // at this synthetic address is read or submitted.
         assert!(crate::shadow::find(0x10004, 16).is_none());
