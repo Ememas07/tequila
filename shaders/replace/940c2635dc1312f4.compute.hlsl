@@ -116,8 +116,9 @@ uint tsrv_bias(uint idx, uint packed)
 
 uint raw_off(uint base_off, uint off)
 {
-    // A wrapped sum is smaller than either addend.
-    return min(max(off, base_off + off), RAW_MAX_OFFSET);
+    // Bias is 0..12. Clamp the wrapped record offset before adding it,
+    // so even an overflowing biased address lands on RAW_MAX_OFFSET.
+    return min(off, RAW_MAX_OFFSET - base_off) + base_off;
 }
 
 float3 decode_oct24(float3 rgb)
@@ -251,7 +252,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     const uint groupId = gid.x + ud[1].z;
 
     // 1. Load main CBV, full-res viewport dimensions, and resolve tile list 1 pixel coordinate.
-    const uint camBias = srv_bias(0u, ud[1].w);
+    const uint viewBias = ud[1].w;
+    const uint camBias = srv_bias(0u, viewBias);
     const float4 cam68 = asfloat(camBuf.Load4(camBias + 68u));
 
     uint4 cbMain496 = cbMain_d[31];
@@ -402,8 +404,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         uint   bnZBits = asuint(((float)((noiseWord >> 16u) & 255u) + 0.5f) * 0.00390625f);
 
         // Load GI grid dimensions.
-        const uint giBias = srv_bias(1u, ud[1].w);
-        const uint probeBase = tsrv_bias(0u, ud[1].w);
+        const uint giBias = srv_bias(1u, viewBias);
+        const uint probeBase = tsrv_bias(0u, viewBias);
         uint3  gridMeta = WaveReadLaneFirst(giBuf.Load3(giBias + 1796u)); // gridW, gridH, cellSize
         const uint  gridW = gridMeta.x;
         const uint  gridH = gridMeta.y;
@@ -443,7 +445,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         for (;; ++state)
         {
             uint pass = state & 7u;
-            if ((pass >= 4u) & ((risWeightSum != 0.0f) | (pass == 6u)))
+            // Recheck after each fallback so a hit on pass 4 skips pass 5.
+            if (pass >= select(risWeightSum != 0.0f, 4u, 6u))
             {
                 break;
             }
@@ -562,7 +565,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 bentVec = safe_normalize(bnAvg, 0.0f) * bnLenAvg;
     float  bentLen = length(bentVec);
 
-    const uint viewBias = ud[1].w;
     float3 shDir   = N;
     float  aoFinal = bentLen;
     float  coneCos = -1.0f;
@@ -735,13 +737,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // A 16-bit tile origin plus at most 15 fits exactly even doubled. Form
     // (2*p)*0.5 + 0.5 before multiplying by the viewport reciprocal, so the
     // pixel center is exact and the scale multiply retains its original order.
-    const CamBasis tail = load_cam(camBias, cam68);
+    // Reload just the nine ray coefficients at new offsets so only
+    // their common byte bias has to survive both probe loops.
+    float4 ray16 = asfloat(camBuf.Load4(camBias + 16u));
+    float4 ray32 = asfloat(camBuf.Load4(camBias + 32u));
+    float3 camZ = float3(ray32.zw, asfloat(camBuf.Load(camBias + 48u)));
     float2 tailUV = saturate(mad(float2(pix * 2u), 0.5f, 0.5f) * asfloat(cbMain_d[1].zw));
-    uint2 tailPix = uint2(tail.cam68.xy * tailUV);
+    uint2 tailPix = uint2(cam68.xy * tailUV);
     float2 tailNdc = float2(
-        mad(tail.cam68.z + tail.cam68.z, (float)tailPix.x + 0.5f, -1.0f),
-        mad(-(tail.cam68.w + tail.cam68.w), (float)tailPix.y + 0.5f, 1.0f));
-    float3 tailRay = reconstruct_ray(tailNdc, tail.cam8.zw, tail.cam24, tail.cam40);
+        mad(cam68.z + cam68.z, (float)tailPix.x + 0.5f, -1.0f),
+        mad(-(cam68.w + cam68.w), (float)tailPix.y + 0.5f, 1.0f));
+    float3 tailRay = reconstruct_ray(tailNdc, ray16.xy, float4(ray16.zw, ray32.xy), camZ);
     float3 tailPos = tailRay * linearZ;
     float3 worldPos = tailPos - asfloat(cbCam_d[12].xyz);
 
@@ -950,8 +956,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // 12. Half-resolution 6-5-5 probe depth-offset output (even pixels only).
     if (isEvenPix)
     {
-        float2 invSize = tail.cam68.zw;
-        float3 camZ = tail.cam40;
+        float2 invSize = cam68.zw;
         float2 pNdc = float2(
             mad(invSize.x + invSize.x, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
             mad(-(invSize.y + invSize.y), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
