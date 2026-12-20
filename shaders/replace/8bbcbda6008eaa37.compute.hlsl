@@ -206,8 +206,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float2 v32 = rs132.Load<float2>(68u + v25);
     float r_rs132_56 = rs132.Load<float>(56u + v25);
     uint2 v40 = rs128.Load2(900u + b_rs128);
-    float4 v44 = rs132.Load<float4>(16u + v25);
-    float2 v49yz = rs132.Load<float2>(32u + v25);
+    // Pack the depth coefficients and the first two direction rows into two reads.
+    float4 depthAndX = rs132.Load<float4>(8u + v25);
+    float4 xAndY = rs132.Load<float4>(24u + v25);
+    float4 v44 = float4(depthAndX.zw, xAndY.xy);
+    float2 v49yz = xAndY.zw;
     float3 r_rs130 = rs130.Load<float3>(b_rs130);
     float4 v61 = t27.Load(min(((asuint(cb128[151].x) * asuint(cb128[151].y)) << 1u) + (gid.x + ud[1].w), 0x7ffffffu));
     uint v63 = asuint(v61.x);
@@ -256,7 +259,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         float v260 = min(min(min(v253.x, v253.y), v253.z), v253.w);
         if (0.0f < v260)
         {
-            float2 v267 = rs132.Load<float2>(8u + v25);
+            float2 v267 = depthAndX.xy;
             v278 = max(0.0f, select(v267.x == 0.0f, 0.0f, v267.x * (1.0f / ((v267.y + 1.0f) - v260))));
         }
         else
