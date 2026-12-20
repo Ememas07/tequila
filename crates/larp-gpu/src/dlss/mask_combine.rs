@@ -272,6 +272,7 @@ fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
             })
         }
         .ok()?;
+        crate::hostmem::descriptor_heap(device, &made);
         heaps.0.push(made);
     }
     Some(heaps.0[NEXT_HEAP.fetch_add(1, Ordering::Relaxed) % HEAPS].clone())

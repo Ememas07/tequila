@@ -414,6 +414,7 @@ fn view_heap(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<I
             ..Default::default()
         })
     }
+    .inspect(|heap| crate::hostmem::descriptor_heap(device, heap))
 }
 
 /// The heap and slot this conversion writes its views to: a slot of the

@@ -471,6 +471,7 @@ fn chunk() -> Option<Chunk> {
     }
     count(C_CHUNKS, 1);
     crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
+    crate::hostmem::query_heap(heap.as_ref()?, CHUNK);
     crate::host::name(back.as_ref()?, || "host occlusion query results".into());
     Some(Chunk { heap: heap?, back: back?, data: data.cast() })
 }
