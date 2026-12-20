@@ -141,7 +141,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (li < 8u)
         maskWord = tileMask.Load(int3(mx0, my0, 0)).x;
     maskWord = WaveReadLaneAt(maskWord, li & 7u);
-    const bool isB = (maskWord & (1u << (y & 15u))) != 0u;
+    const uint bit = 1u << (y & 15u);
+    const bool isB = (maskWord & bit) != 0u;
     precise float Z0 = cbM[26].z * (1.0f / ((cbM[26].w + 1.0f) - d));
     const bool sky = 0.0f >= d;
 
@@ -239,6 +240,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             edgeMask |= pass ? (1u << i) : 0u;
         }
 
+        // Both tap paths use the same exposure, including the froxel fallback.
+        const float2 ex = asfloat(rawExpo.Load2(sh & 12u));
+        precise float exposure = ex.x * ex.y;
         if (edgeMask != 0u)
         {
             float3 sumT = float3(0.0f, 0.0f, 0.0f);
@@ -279,9 +283,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 sumI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz + sumI;
                 sumT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz + sumT;
             }
-            const float2 ex = asfloat(rawExpo.Load2(sh & 12u));
             const float rn = rcp_1_to_4(countbits(edgeMask));
-            precise float re = rn * (ex.x * ex.y);
+            precise float re = rn * exposure;
             precise float3 avgT = mad(sumT, rn, 0.0f);
             precise float3 avgI = mad(sumI, re, 0.0f);
             T = avgT;
@@ -311,11 +314,10 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 }
             }
 
-            const float2 ex = asfloat(rawExpo.Load2(sh & 12u));
             if (count != 0u)
             {
                 const float rn = rcp_1_to_4(count);
-                precise float re = rn * (ex.x * ex.y);
+                precise float re = rn * exposure;
                 precise float3 avgT = mad(sumT, rn, 0.0f);
                 precise float3 avgI = mad(sumI, re, 0.0f);
                 T = avgT;
@@ -335,7 +337,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 }
                 const float3 vi = volI.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
                 T = volT.SampleLevel(s1, float3(u, v, w), 0.0f).xyz;
-                precise float ef = (ex.x * ex.y) * ex.y;
+                precise float ef = exposure * ex.y;
                 I = float3(ef * vi.x, ef * vi.y, ef * vi.z);
             }
         }
@@ -358,21 +360,18 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 const uint flags = matFlags.Load(((rec >> 16) << 5) + 4u + ((sh >> 28) & 12u));
                 if ((flags & 0x8004u) == 4u)
                 {
-                    const uint2 ms = rawFrame.Load2(900u + b131);
-                    const uint mx = min(ms.x - 1u, x);
-                    const uint my = min(ms.y - 1u, y >> 4);
-                    const uint bit = 1u << (y & 15u);
+                    // Same clamped mask coordinates and row bit as the tile test.
                     const uint slot = min(tables.Load(((ud[1].x >> 5) << 2) + 92u), NULL_SLOT);
                     uint bits;
                     if (isB)
                     {
                         Texture2D<uint4> m = ResourceDescriptorHeap[slot];
-                        bits = m.Load(int3(mx, my, 0)).x;
+                        bits = m.Load(int3(mx0, my0, 0)).x;
                     }
                     else
                     {
                         Texture2D<float4> m = ResourceDescriptorHeap[slot];
-                        bits = asuint(m.Load(int3(mx, my, 0)).x);
+                        bits = asuint(m.Load(int3(mx0, my0, 0)).x);
                     }
                     if (((bits & bit) != 0u) == isB)
                     {
