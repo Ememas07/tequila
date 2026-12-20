@@ -929,13 +929,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
                     float4 c = rwtex(s_gb_160)[xy];
                     uint m = uint(mul_legacy(asfloat(0x437f0000u), c.w));
                     col = float4(to_linear(c.x), to_linear(c.y), to_linear(c.z), c.w);
-                    uint m5 = m & 31u, m28 = m & 28u;
-                    uint f16_ = 0u;
-                    if (!(m28 == 0u || m28 == 4u || m28 == 8u || (m & 15u) == 12u)) {
-                        f16_ = 0x2000u;
-                        if (m5 != 29u) f16_ = (m5 - 21u < 2u && 7u < m5 - 13u) ? 0x400u : 0u;
-                    }
-                    blend_ok = f16_ == 0u;
+                    // Only material codes 21, 22 and 29 set a nonzero blend exclusion flag.
+                    uint m5 = m & 31u;
+                    blend_ok = (m5 - 21u >= 2u) && (m5 != 29u);
 
                     // 0x1a10-0x1c24: the pixel's own values for the loop.
                     float nl = rsqrt(mad(nrm.z, nrm.z, mad(nrm.x, nrm.x, nrm.y * nrm.y)));   // v35

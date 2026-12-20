@@ -179,7 +179,7 @@ bool candidate_commits(float _3595, uint _3656, uint _3759, uint _3838, float3 r
     }
     else
     {
-        // The alpha test at the world hit position origin + t · direction.
+        // The alpha test at the world hit position origin + t Â· direction.
         float _3800 = _927 * _3595;
         float _3801 = _3800 + _1100;
         float _3802 = _939 * _3595;
@@ -348,9 +348,12 @@ void comp_main()
                 _476 = _329;
             }
             uint _496 = min(asuint(asfloat(_39.Load<uint>((_97 >> 2u) * 4 + 0))), 999999u);
-            uint2 depth_496 = heap_srv_raw(_496).Load2(shifted(_496, 8u));
-            uint3 rowX_496 = heap_srv_raw(_496).Load3(shifted(_496, 16u));
-            uint3 rowY_496 = heap_srv_raw(_496).Load3(shifted(_496, 28u));
+            // Depth and three camera rows occupy bytes 8..51 before the dword shift.
+            uint4 camera8 = heap_srv_raw(_496).Load4(shifted(_496, 8u));
+            uint4 camera24 = heap_srv_raw(_496).Load4(shifted(_496, 24u));
+            uint2 depth_496 = camera8.xy;
+            uint3 rowX_496 = uint3(camera8.zw, camera24.x);
+            uint3 rowY_496 = camera24.yzw;
             uint3 rowZ_496 = heap_srv_raw(_496).Load3(shifted(_496, 40u));
             float _567 = asfloat(_474) * (-2.0f);
             float _569 = _567 + 1.0f;
@@ -1025,9 +1028,12 @@ void comp_main()
                         if (differentShadows)
                         {
                             uint _7876 = min(asuint(asfloat(_39.Load<uint>((cameraOffset >> 2u) * 4 + 0))), 999999u);
-                            uint2 depth_7876 = heap_srv_raw(_7876).Load2(shifted(_7876, 8u));
-                            uint3 rowX_7876 = heap_srv_raw(_7876).Load3(shifted(_7876, 16u));
-                            uint3 rowY_7876 = heap_srv_raw(_7876).Load3(shifted(_7876, 28u));
+                            // Depth and three camera rows occupy bytes 8..51 before the dword shift.
+                            uint4 camera8 = heap_srv_raw(_7876).Load4(shifted(_7876, 8u));
+                            uint4 camera24 = heap_srv_raw(_7876).Load4(shifted(_7876, 24u));
+                            uint2 depth_7876 = camera8.xy;
+                            uint3 rowX_7876 = uint3(camera8.zw, camera24.x);
+                            uint3 rowY_7876 = camera24.yzw;
                             uint3 rowZ_7876 = heap_srv_raw(_7876).Load3(shifted(_7876, 40u));
                             uint _7930 = 1u ^ ((_7806 & 1u) | _7803);
                             uint _7931 = 1u ^ ((_7805 & 1u) | _7804);
@@ -1754,8 +1760,9 @@ void comp_main()
                                 float _15364 = mad(_15363, _15249, 1.0f);
                                 float _15366 = _15252 + _15252;
                                 uint _15372 = min(asuint(asfloat(_39.Load<uint>((cameraOffset >> 2u) * 4 + 0))), 999999u);
-                                uint2 depth_15372 = heap_srv_raw(_15372).Load2(shifted(_15372, 8u));
-                                float _15378 = asfloat(heap_srv_raw(_15372).Load<uint>(shifted(_15372, (min(4u, 2147483584u) >> 2u) * 4 + 0)));
+                                uint3 camera4 = heap_srv_raw(_15372).Load3(shifted(_15372, 4u));
+                                uint2 depth_15372 = camera4.yz;
+                                float _15378 = asfloat(camera4.x);
                                 float _15382 = asfloat(depth_15372.x);
                                 uint _15392 = asuint(asfloat(_39.Load<uint>((settingsOffset >> 2u) * 4 + 0)));
                                 uint4 _15396 = asuint(table_cbv(_15392, 0u));
@@ -1782,8 +1789,9 @@ void comp_main()
                                 bool _15454 = _15438 == 0.0f;
                                 bool _15455 = _15432 == 0.0f;
                                 float _15457 = (_15454 || _15455) ? 0.0f : _15453;
-                                float _15469 = asfloat(heap_srv_raw(_15287).Load<uint>(shifted(_15287, (min(276u, 2147483584u) >> 2u) * 4 + 0)));
-                                float _15475 = asfloat(heap_srv_raw(_15287).Load<uint>(shifted(_15287, (min(280u, 2147483584u) >> 2u) * 4 + 0)));
+                                float2 pair276 = asfloat(heap_srv_raw(_15287).Load2(shifted(_15287, 276u)));
+                                float _15469 = pair276.x;
+                                float _15475 = pair276.y;
                                 float _15476 = mad(_15008, _15429, mad(_15012, _15364, _15016));
                                 float _15477 = _15438 * _15441;
                                 bool _15478 = _15441 == 0.0f;
