@@ -185,6 +185,18 @@ fn with_back_state(back: &mut Recorded, f: impl FnOnce(&crate::host::HostList, &
     crate::copystat::recorded(started);
 }
 
+/// Only for methods overridden by both thin front vtables. These are
+/// called on the inline list or the translator's back, never on a front.
+/// External callers still need the handoff in `with_state`.
+#[inline]
+fn with_inline_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    debug_assert!(!thin::is_front(this));
+    if !this.is_null() {
+        // SAFETY: only the exclusive recorder invokes these methods.
+        with_back_state(unsafe { recording(this) }, f);
+    }
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
@@ -2535,7 +2547,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_state(this, |_, state| state.set_pipeline(pipeline));
+    with_inline_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2615,7 +2627,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state};
+    use super::{This, with_inline_state as with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2786,11 +2798,11 @@ mod state {
         depth: *const u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: targets");
-        // A copy of the handles, on the stack up to the eight targets a
-        // list sets at most.
+        // Only contiguous ranges need expansion. An explicit array is
+        // consumed synchronously by the recorder.
         let mut fixed = [0u64; 8];
         let more: Vec<u64>;
-        let handles: &[u64] = if one_range != 0 && !handles.is_null() {
+        let handles: &[u64] = if one_range != 0 && !handles.is_null() && count > 1 {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
             match fixed.get_mut(..count as usize) {
@@ -2806,21 +2818,11 @@ mod state {
                 }
             }
         } else {
-            let given = items(handles, count);
-            match fixed.get_mut(..given.len()) {
-                Some(fixed) => {
-                    fixed.copy_from_slice(given);
-                    fixed
-                }
-                None => {
-                    more = given.to_vec();
-                    &more
-                }
-            }
+            items(handles, count)
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3109,7 +3111,7 @@ extern "system" fn execute_indirect(
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
     count_draw();
     execute_indirect_with(
-        |step| with_state(this, |list, s| step(list, s)),
+        |step| with_inline_state(this, |list, s| step(list, s)),
         signature,
         max,
         arguments,
@@ -3522,6 +3524,21 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 /// Of lists whose calls are written down ([`thin`]).
 static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
+
+#[test]
+fn inline_state_methods_never_run_on_a_thin_front() {
+    for newer in [false, true] {
+        let inline = list_table(newer);
+        let front = thin::table(newer);
+        for slot in (12..=14).chain(20..=25).chain([32]).chain(35..=48).chain([50, 59, 68, 78, 98, 127]) {
+            let i = if newer { newer_slot(slot) } else { slot };
+            assert_ne!(inline[i], front[i], "slot {slot}, newer={newer}");
+        }
+        if newer {
+            assert_ne!(inline[142], front[142]);
+        }
+    }
+}
 
 mod thin;
 pub use thin::{set_stream_topology, update_dstorage_pressure};
