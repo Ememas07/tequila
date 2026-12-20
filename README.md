@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.4.0** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and rock-solid stability across 8 GB to 16 GB+ GPUs and modern multi-core CPUs.
+**Tequila v0.5.0** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and rock-solid stability across 8 GB to 16 GB+ GPUs and modern multi-core CPUs.
 
 > **License & Upstream Attribution (GPL-3.0-or-later)**  
 > Tequila is free and open-source software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)), built on **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** with selected fixes adapted from **larp-more-better (LMB)** and community contributors (see [ATTRIBUTION.md](ATTRIBUTION.md)).  
@@ -15,13 +15,14 @@
 
 ---
 
-## What's New in v0.4.0
+## What's New in v0.5.0
 
-- **Redesigned Launcher & Overlays:** centered 16:9 (`1280×720`) launcher with a unified dark layout, sliding segmented controls, Fluxer & Buy Me a Coffee shortcuts, a skippable 2 s signature startup intro, new Tequila F9 performance HUD + pipeline progress card, and smoother F10 menu rendering (including automatic DLSS Frame Generation pause while F10 is open).
-- **Visual & Shadow Fixes:** fixed disappearing car windows/taillights, eliminated perforated glass flicker under DLSS SR/RR, fixed horizon rectangle artifacts and black sky squares, restored live pre-DLSS texture sharpness (`mip_bias`), fixed TAA2 tile flicker, added pre-UI hudless output for FSR FG, and guarded broken `[untested]` shadow/VRS/foliage toggles.
-- **Smoothness & Multi-CPU Scaling:** restored Tequila 0.2 smoothness defaults (`HybridAuto` P/E-core scheduling, spin-then-yield locks, tuned thin workers), automatic 8-worker recording on 16+ thread CPUs (5 workers on 6-core CPUs), lock-free shadow radix table, faster per-submission prep, and fixed Reflex / FSR FG / XeFG frame-cap & VSync pacing.
-- **8–12 GB VRAM & Multi-GPU Support:** restored `100%` default draw distance, fixed `< 15 GiB` mip eviction stalls, added bounded OOM commit give-back and tighter 8–10 GB pool caps, refreshed the **PS5 Pro preset** (with `< 14 GiB` medium texture streaming), and gated NVIDIA-only paths cleanly for AMD Radeon and Intel Arc GPUs.
-- **Stability Guards:** added freed child-entity, record-set truncation, RT Ultra, and WDDM paging-stall watchdog protections.
+- **Smoother:** fewer frame hitches (deferred list translation off by default), distant building lights and road textures stream in on time, and the driver shader cache is trimmed while RAM is tight.
+- **New Vice look:** night navy/violet/plum launcher and in-game overlay, Unbounded display type, no outlines, neon F9 frame-time graph, new background art. F10 now works with the mouse.
+- **Launcher in 14 languages:** pick one in Appearance → Language, or leave it on Auto.
+- **Visual fixes:** black squares in the sky and with DLSS below Native, flickering textures on RTX 50, moving light on foliage at night, weather stuck on one cycle.
+- **Stability & frame generation:** gym crash/hang fixed, scope/binocular FPS drop fixed, XeSS Frame Generation on NVIDIA and AMD, DLSS 5 no longer paused by the phone.
+- **Memory & CPU:** VODKA v0.8.0/v0.8.1 memory, CPU and audio work, about thirty shaders tuned, V-Cache CCD pinning on dual-CCD Ryzen.
 
 Full release history: [CHANGELOG.md](CHANGELOG.md).
 
@@ -53,7 +54,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.4.0"
+$env:TEQUILA_BUILD_ID = "0.5.0"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```

@@ -1,12 +1,14 @@
 # Changelog — Tequila
 
-## v0.5.0 (test build, not released)
+## v0.5.0 (2026-12-20) — Smoother, new Vice look, launcher in 14 languages
 
-Built on v0.4.3. Nothing here is confirmed in game yet: every fix below needs a tester who had the bug.
+Built on v0.4.3. Not every fix below has been confirmed in game yet: if one is still there for you, send a screenshot and a Support Bundle from the launcher.
 
 **Your shaders and pipelines will be rebuilt once:** the shader translator changed.
 
-### Fixed (needs in-game confirmation)
+### Fixed
+- **Stutters (frame hitches), worst while the world streams in:** deferred command-list translation ("thin") is now off by default. In a warm-cache A/B it removed every `thin_wait` hitch (29.8 to 11.9 hitches per minute) with the same average FPS. `LARP_DEFER_LISTS=1` turns it back on.
+- **Distant building lights loading late in a plane or a fast car:** background streaming reads at normal I/O priority and night pipelines are kept in memory. `LARP_DSTORAGE_LOW_IO_PRIO=1` and `LARP_COLD_PSO_EVICT=1` bring the old behaviour back.
 - **Black squares / blotches in the sky and with DLSS below Native:** the ray-tile sort shaders now wait for the whole group before their wave scan (larp-more-better v0.7.0). `LARP_F1_FAST_SCAN=0` restores the v0.4.3 behaviour.
 - **Flickering object textures on RTX 50 cards:** constants read at a computed offset are no longer promoted to root constants, which had no bounds check. `LARP_PROMOTED_CBV_BOUNDS=0` turns the guard off.
 - **Moving light on trees and grass at night:** distant street lamps are sampled as cube arrays again.
@@ -17,14 +19,26 @@ Built on v0.4.3. Nothing here is confirmed in game yet: every fix below needs a 
 - **Road textures loading late when driving fast.**
 - **Weather stuck on one cycle:** the weather fix (larp-more-better v0.7.0) is now on by default. `LARP_WEATHER_FIX=0` or the launcher toggle turns it off.
 
+### New look
+- **Vice theme:** night navy, violet and plum panels in the launcher and in game, with a neon frame-time graph in F9.
+- **F9 and F10 redesigned:** a quieter, minimal F9, pipeline bar and alerts; F10 in the same style, now usable with the mouse, plus an F9 opacity setting.
+- **Cleaner type and no outlines:** Unbounded display type for headings, tabs and big numbers; outlines and rims removed everywhere.
+- **New launcher background art.**
+
 ### Improved
-- **VRAM on 8 GB and 12 GB cards and in long sessions:** VODKA v0.8.0/v0.8.1 memory changes, plus idle texture memory and unused pipelines released at dusk and night (`LARP_VRAM_TRIM=0`, `LARP_COLD_PSO_EVICT=0` turn them off).
+- **Launcher languages:** a Language option in Appearance with 14 languages plus Auto (system language). In-game F9/F10 stays in English for now.
+- **Low physical RAM:** the driver shader cache is trimmed again every 30 s while RAM pressure lasts.
+- **VRAM on 8 GB and 12 GB cards and in long sessions:** VODKA v0.8.0/v0.8.1 memory changes, plus idle texture memory and unused pipelines released (`LARP_VRAM_TRIM=0` turns it off).
 - **Performance:** about thirty replacement shaders tuned one by one, translator optimisations, VODKA v0.8.0 CPU and audio work.
 - **Ryzen with two CCDs (e.g. 9950X3D):** frame threads stay on the V-Cache CCD.
 - **Launcher:** portable mode (`tequila-portable.txt` beside the launcher), safer DLL loading, F9 shows fractional VRAM.
 - **Shader cache:** profiles imported from VODKA no longer write Tequila's shaders into VODKA's own cache folder.
 - **DualSense:** speaker peak limiter and live controller lighting.
 - **Opt-in, off by default:** raw sun and lamp shadows for Ray Reconstruction (`LARP_RAW_SHADOWS=1`), submit-ahead worker (`LARP_SUBMIT_AHEAD=1`), offline achievements.
+
+### Known issues
+- Some tiled cloud / sky rectangles can still appear: the same issue is open upstream in VODKA.
+- ASI mods turn off the job-system CPU hooks (as in 0.4.3), so a little more CPU use with mods.
 
 ## v0.4.3 (2026-12-19) — T-pose fix, DLSS 5 back, black squares fix
 

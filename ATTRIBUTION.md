@@ -1,11 +1,11 @@
 # Third-Party & Upstream Attribution
 
 Tequila is free and open-source software distributed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
-In addition to Tequila's own development (**recompdev**, **Xmarc**), v0.4.0 builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
+In addition to Tequila's own development (**recompdev**, **Xmarc**), Tequila builds upon and adapts code and fixes from the following upstream open-source projects and community contributors:
 
 ## Upstream Projects
-- **VODKA** (`skuza-oss/vodka`, up to v0.7.7, GPL-3.0-or-later): base runtime, D3D12 translation layer, shader translator, launcher foundation, 8–10 GB VRAM pool and copy-slab fixes, non-blocking logging, and frame-limit defaults.
-- **larp-more-better (LMB)** (up to v0.6.3 & v0.7.0 lock-free shadow radix, GPL-3.0-or-later): stability and crash guards (`crashguard`, `recguard`, `rtultra`, WDDM paging-stall watchdog), visual safety clamps, native ray-tile sorting fixes, whole-refresh VSync, and lock-free 64 KiB shadow radix page table.
+- **VODKA** (`skuza-oss/vodka`, up to v0.8.1, GPL-3.0-or-later): base runtime, D3D12 translation layer, shader translator, launcher foundation and its translation system, v0.8.0/v0.8.1 memory, CPU and audio work, 8–10 GB VRAM pool and copy-slab fixes, non-blocking logging, and frame-limit defaults.
+- **larp-more-better (LMB)** (up to v0.7.0, GPL-3.0-or-later): stability and crash guards (`crashguard`, `recguard`, `rtultra`, WDDM paging-stall watchdog), visual safety clamps, native ray-tile sorting fixes, whole-refresh VSync, lock-free 64 KiB shadow radix page table, the ray-tile sort group wait and the weather fix.
 - **Whiskey** (`nerofrizzy`, GPL-3.0-or-later): core v0.4.0 performance, streaming, shader, and submission optimization work, subrender worker expansion, and paired shadow improvements.
 
 ## Libraries & Community Contributions
@@ -18,4 +18,5 @@ In addition to Tequila's own development (**recompdev**, **Xmarc**), v0.4.0 buil
 - **tomk134**: experimental Reflex Frame Warp support.
 - **Yol**, **Mj** & **Toxik**: in-game testing of the 0.4.3 T-pose fix.
 - **Devcloud**: tracking down the 0.4.3 ASI mod clash.
+- **0.5.0 testers on Fluxer**: stutter, crash and DLSS 5 reports on the test builds.
 - **Community testers on Fluxer**: live testing, bug reports, and validation across 6–16 GB+ GPUs.
