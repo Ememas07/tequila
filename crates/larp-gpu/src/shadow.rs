@@ -311,6 +311,9 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// where no carded copy changed and none holds unmerged sent ranges.
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
+// Sent-only sweeps cannot remove anything until the relay advances
+// beyond the watermark already pruned. A new dirty range always wins.
+static CARD_PRUNE_AT: AtomicU64 = AtomicU64::new(0);
 
 type CleanSpans = crate::host::FastMap<(usize, usize), (bool, u64, u64)>;
 const CLEAN_LIMIT: usize = 8192;
@@ -701,11 +704,19 @@ fn card_sweep_pending(any_dirty: &AtomicBool, active_sent: &AtomicUsize) -> bool
 /// hint: lets a submission with nothing else for the card skip the work
 /// it does only ahead of such a sweep ([`crate::host`]'s `card_before`).
 pub(crate) fn card_dirty_pending() -> bool {
-    card_sweep_pending(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT)
+    CARD_ANY_DIRTY.load(Ordering::Acquire)
+        || (CARD_ACTIVE_SENT.load(Ordering::Acquire) != 0
+            && RELAY_FETCHED.load(Ordering::Acquire) >= CARD_PRUNE_AT.load(Ordering::Acquire))
+}
+
+fn next_prune(fetched: u64, sent_as: u64, added: bool) -> u64 {
+    // New sends are appended *after* pruning. Without the relay their
+    // stamp is zero and the very next sweep must still remove them.
+    if added && sent_as <= fetched { fetched } else { fetched.saturating_add(1) }
 }
 
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    if !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
+    if !card_dirty_pending() || !card_sweep_due(&CARD_ANY_DIRTY, &CARD_ACTIVE_SENT) {
         return Vec::new();
     }
     let mut out = Vec::new();
@@ -735,6 +746,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         }
         true
     });
+    CARD_PRUNE_AT.store(next_prune(fetched, sent_as, !out.is_empty()), Ordering::Release);
     drop(carded);
     // Sorting no longer needs the registry or either per-card lock.
     for (_, ranges) in &mut out {
@@ -2371,6 +2383,7 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let started = std::time::Instant::now();
     let sampled = std::cell::Cell::new(None);
     let card = crate::cardmem::figures();
     let pressure = crate::cardmem::pressure_level();
@@ -2393,7 +2406,18 @@ pub(crate) fn let_go_idle() {
         },
         retire_idle,
     );
+    let windows = started.elapsed();
+    let mirrors = std::time::Instant::now();
     let_go_idle_carded(sampled.get(), card, pressure);
+    let mirrors = mirrors.elapsed();
+    if (windows + mirrors).as_millis() >= 5 {
+        tracing::info!(
+            windows_us = windows.as_micros() as u64,
+            mirrors_us = mirrors.as_micros() as u64,
+            pressure,
+            "slow shadow idle sweep"
+        );
+    }
 }
 
 /// The frames a window or carded copy goes unasked before it is let go
@@ -2525,7 +2549,7 @@ fn card_evictable_state(
     has_pending: bool,
     has_dirty: bool,
     has_sent: bool,
-    unreferenced: bool,
+    unreferenced: impl FnOnce() -> bool,
     idle: bool,
 ) -> bool {
     !window
@@ -2538,12 +2562,14 @@ fn card_evictable_state(
         && !has_pending
         && !has_dirty
         && !has_sent
-        && unreferenced
         && idle
+        && unreferenced()
 }
 
 fn card_evictable(s: &Shadow, idle: CardIdle) -> bool {
     let Some(card) = &s.card else { return false };
+    // Test the cheap hints first. Probing a D3D resource's references
+    // takes a COM AddRef/Release pair, even for a mirror used this frame.
     card_evictable_state(
         s.window,
         s.owned,
@@ -2555,9 +2581,43 @@ fn card_evictable(s: &Shadow, idle: CardIdle) -> bool {
         s.writes_pending(),
         card.has_dirty.load(Ordering::Acquire),
         card.has_sent.load(Ordering::Acquire),
-        unreferenced(s),
+        || unreferenced(s),
         crate::host::long_ago(s.used.load(Ordering::Relaxed), idle.ms, idle.frames),
     )
+}
+
+// The submit thread sweeps once a second. A level-load cohort may all
+// cross the 30 s threshold on the same tick. Spread just this optional
+// reclaim over successive ticks, without throttling pressure relief.
+const CALM_PROBES: usize = 256;
+const CALM_CANDIDATES: usize = 32;
+
+fn card_candidates<T, R>(
+    cards: &[std::sync::Weak<T>], next: &AtomicUsize, idle: CardIdle,
+    mut eligible: impl FnMut(&Arc<T>) -> Option<R>,
+) -> Vec<(R, std::sync::Weak<T>)> {
+    if cards.is_empty() {
+        return Vec::new();
+    }
+    let calm = idle.frames == CARD_CALM_ROOMY_IDLE_FRAMES;
+    let start = if calm { next.load(Ordering::Relaxed) % cards.len() } else { 0 };
+    let probes = if calm { cards.len().min(CALM_PROBES) } else { cards.len() };
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for weak in cards[start..].iter().chain(&cards[..start]).take(probes) {
+        cursor += 1;
+        // Only BUFFERS and possibly the radix mirror may hold the copy.
+        if weak.strong_count() <= 2 && let Some(copy) = weak.upgrade()
+            && let Some(key) = eligible(&copy)
+        {
+            out.push((key, weak.clone()));
+            if calm && out.len() == CALM_CANDIDATES {
+                break;
+            }
+        }
+    }
+    next.store(cursor % cards.len(), Ordering::Relaxed);
+    out
 }
 
 /// Reclaims idle, unreferenced, non-pending carded mirrored title buffers
@@ -2566,24 +2626,26 @@ fn let_go_idle_carded(available: Option<u64>, card: Option<crate::cardmem::Figur
     let Some(card_idle) = carded_idle_ms(crate::host::ram_idle_ms(available), card, pressure) else {
         return;
     };
-    let candidates: Vec<(u64, u64, std::sync::Weak<Shadow>)> = {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let candidates = {
         let Ok(carded) = CARDED.try_lock() else { return };
-        carded
-            .iter()
-            .filter_map(|weak| {
-                let s = weak.upgrade()?;
-                card_evictable(&s, card_idle).then_some((s.start, s.id, weak.clone()))
-            })
-            .collect()
+        card_candidates(&carded, &NEXT, card_idle, |s| {
+            card_evictable(s, card_idle).then_some((s.start, s.id))
+        })
     };
     if candidates.is_empty() {
         return;
     }
     let gone: Vec<Arc<Shadow>> = {
-        let mut map = buffers_mut();
+        let mut map = if card_idle.frames == CARD_CALM_ROOMY_IDLE_FRAMES {
+            let Ok(map) = BUFFERS.try_write() else { return };
+            buffers_locked(map)
+        } else {
+            buffers_mut()
+        };
         let radix_on = shadow_radix_enabled();
         let mut gone = Vec::new();
-        for (start, id, weak) in candidates {
+        for ((start, id), weak) in candidates {
             let target = weak.as_ptr();
             let evict_key = {
                 let BuffersMut { map: map_guard, mirror, .. } = &mut map;
@@ -4718,6 +4780,10 @@ fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
 
 fn buffers_mut() -> BuffersMut {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
+    buffers_locked(map)
+}
+
+fn buffers_locked(map: std::sync::RwLockWriteGuard<'static, Buffers>) -> BuffersMut {
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
     OPENED.fetch_add(1, Ordering::Release);
@@ -5550,15 +5616,28 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    let started = std::time::Instant::now();
     crate::copyslab::warm();
     crate::directslab::reclaim();
+    let slabs = started.elapsed();
     crate::card_pool::trim(2);
+    let pools = started.elapsed();
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => sends.staging.trim(finished, now),
-        Err(_) => return,
+        Err(_) => Vec::new(),
     };
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
+    }
+    drop(released);
+    let elapsed = started.elapsed();
+    if elapsed.as_millis() >= 5 {
+        tracing::info!(
+            slabs_us = slabs.as_micros() as u64,
+            card_pool_us = (pools - slabs).as_micros() as u64,
+            uploads_us = (elapsed - pools).as_micros() as u64,
+            "slow shadow upload trim"
+        );
     }
 }
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
@@ -5621,21 +5700,17 @@ fn first_upload_contention_defers_the_wait_until_after_map_unlock() {
 /// The bytes of title memory under the copy `shadow` (a taken buffer's, a
 /// buffer object's), now, into upload memory that goes to the copy on the
 /// card ahead of the next submission's lists ([`owned_sends`];
-/// `Host::small_send`). The piece is cut, the bytes read and the upload
-/// queued in one section of [`OWNED_SENDS`]: a later upload holds later
-/// bytes, whichever threads make them. Upload memory is made with the lock
-/// let go (`crate::staging`): the submitting thread waits for this lock.
+/// `Host::small_send`). Mapped objects serialize reads under their own
+/// writer lock (including staged fallbacks). For all other copies the
+/// piece is cut, read and queued in one section of [`OWNED_SENDS`]. In
+/// either case a later upload holds later bytes. Allocate outside the locks.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    let mut held = None;
     if matches!(why, Upload::Written) && let Some(direct) = &shadow.object_direct {
-        match objdirect::close(shadow, direct) {
-            Ok(write) => return write.finish(),
-            Err(sends) => held = Some(sends),
-        }
+        return objdirect::close(shadow, direct);
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
-        let mut sends = held.take().unwrap_or_else(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
@@ -5706,6 +5781,10 @@ fn owned_upload_held(
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
+    if let Some(direct) = &shadow.object_direct {
+        debug_assert!(matches!(why, Upload::First));
+        return objdirect::stage_first(shadow, direct, sends, piece);
+    }
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
@@ -5716,9 +5795,6 @@ fn owned_upload_held(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // A post-cut fallback can race a reserved first write. Wait for
-            // its stores to drain before taking a later snapshot.
-            let _writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
             write_object(object, why, into);
         }
         None => {
@@ -5743,7 +5819,6 @@ fn owned_upload_held(
         }
     }
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5763,12 +5838,27 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     OWNED_WAITING.store(false, Ordering::Release);
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
-        s.staging.taken(send.arena, number);
+        if number != 0 {
+            s.staging.taken(send.arena, number);
+        }
         objdirect::taken(&send.copy, number);
     }
     drop(s);
-    // Submission zero is a drain without GPU submission (allocation tests).
-    if number == 0 || !sends.iter().any(|send| send.copy.direct_slab.is_some()) {
+    // A nonzero submission holds the arenas behind its fence until
+    // after these waits. Test drains have no fence, so release last.
+    let mut has_packed = false;
+    for send in &sends {
+        objdirect::wait_staged(&send.copy);
+        has_packed |= send.copy.direct_slab.is_some();
+    }
+    if number == 0 {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        for send in &sends {
+            s.staging.taken(send.arena, 0);
+        }
+        return sends;
+    }
+    if !has_packed {
         return sends;
     }
     // Host::small_send assumes destination zero. Keep all uploads of each
@@ -7495,6 +7585,34 @@ mod idle_sweep_tests {
     use super::*;
 
     #[test]
+    fn sent_only_sweeps_wait_for_progress_unless_just_appended_a_retired_stamp() {
+        assert_eq!(next_prune(7, 9, true), 8);
+        assert_eq!(next_prune(7, 9, false), 8);
+        assert_eq!(next_prune(7, 7, true), 7);
+        assert_eq!(next_prune(0, 0, true), 0);
+        assert_eq!(next_prune(0, 0, false), 1);
+        assert_eq!(next_prune(u64::MAX, 0, false), u64::MAX);
+    }
+
+    #[test]
+    fn calm_batches_rotate_and_pressure_checks_the_whole_registry() {
+        let live: Vec<_> = (0..CALM_PROBES * 3).map(Arc::new).collect();
+        let cards: Vec<_> = live.iter().map(Arc::downgrade).collect();
+        let next = AtomicUsize::new(0);
+        let calm = CardIdle { ms: CARD_CALM_ROOMY_IDLE_MS, frames: CARD_CALM_ROOMY_IDLE_FRAMES };
+        for i in 0..cards.len() / CALM_CANDIDATES {
+            let batch = card_candidates(&cards, &next, calm, |v| Some(**v));
+            assert_eq!(batch.len(), CALM_CANDIDATES);
+            assert_eq!(batch[0].0, i * CALM_CANDIDATES);
+        }
+        let mut checked = 0;
+        let empty = card_candidates(&cards, &next, calm, |_| { checked += 1; None::<()> });
+        assert!(empty.is_empty());
+        assert_eq!(checked, CALM_PROBES);
+        assert_eq!(card_candidates(&cards, &next, CardIdle::ms(500), |_| Some(())).len(), cards.len());
+    }
+
+    #[test]
     fn empty_sweep_still_refreshes_the_ram_gate_without_a_lock() {
         let loose = RwLock::new(BTreeMap::<_, Arc<()>>::new());
         let mut sampled = false;
@@ -7649,14 +7767,18 @@ mod idle_sweep_tests {
         }
 
         // Eviction predicate rejects every non-mirror or in-flight/referenced state.
-        assert!(card_evictable_state(false, false, false, false, false, false, true, false, false, false, true, true));
+        assert!(card_evictable_state(false, false, false, false, false, false, true, false, false, false, || true, true));
+        assert!(!card_evictable_state(
+            false, false, false, false, false, false, true, false, false, false,
+            || panic!("queried references of an active mirror"), false,
+        ));
         for bit in 0..12 {
             let mut flags = [false, false, false, false, false, false, true, false, false, false, true, true];
             flags[bit] = !flags[bit];
             assert!(
                 !card_evictable_state(
                     flags[0], flags[1], flags[2], flags[3], flags[4], flags[5],
-                    flags[6], flags[7], flags[8], flags[9], flags[10], flags[11],
+                    flags[6], flags[7], flags[8], flags[9], || flags[10], flags[11],
                 ),
                 "flipping flag {bit} must prevent eviction"
             );
