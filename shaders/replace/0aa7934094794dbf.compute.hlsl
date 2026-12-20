@@ -99,19 +99,20 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint table = entry.x * 8;
     uint start = program[table + 8 + id / width];
     uint streamRounds = program[table + start];
-    uint pc = start + 1;
+    uint pc = table + start + 1;
     uint workBase = entry.y * 8;
     for (uint round = 0; round < header.w; ++round) {
         AllMemoryBarrierWithGroupSync();
         if (round >= streamRounds) continue;
-        uint operations = program[table + pc++];
+        uint operations = program[pc++];
         for (uint i = 0; i < operations; ++i) {
+            // The table base is eight-word aligned, so align the absolute PC directly.
             pc = (pc + 7) & ~7u;
             // Each expression begins with an 8-bit opcode, a 16-bit
             // destination and a 16-bit length, followed by operand indices.
-            uint a = program[table + pc];
-            uint b = program[table + pc + 1];
-            uint c = program[table + pc + 2];
+            uint a = program[pc];
+            uint b = program[pc + 1];
+            uint c = program[pc + 2];
             uint opcode = a & 255;
             uint dest = (a >> 8) | ((b & 255) << 8);
             uint count = (b >> 8) | ((c & 255) << 8);
@@ -120,7 +121,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
             bool valid = opcode - 2u <= 12u;
             uint arity = uint(valid) + uint(binary);
             if ((lane < count) & valid) {
-                uint cursor = table + pc + 2 + arity * lane;
+                uint cursor = pc + 2 + arity * lane;
                 uint low = program[cursor];
                 uint high = program[cursor + 1];
                 uint first = (low >> 8) | ((high & 255) << 8);

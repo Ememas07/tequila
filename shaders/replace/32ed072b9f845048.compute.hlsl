@@ -34,6 +34,8 @@
 //   v4 to t. v14 counts iterations from 0 (0x180, 0x894); the code after X takes
 //   a count past 0xfffe as a hit.
 
+// Table offsets (uint >> 5) << 2 and shift offsets (slot <= 0x1fffff) << 2
+// are already aligned and below the translated 0x7fffffc0 byte limit.
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 cbuffer _36_38 : register(b0, space0)
@@ -65,7 +67,8 @@ uint spvPackHalf2x16(float2 value)
 
 float2 spvUnpackHalf2x16(uint value)
 {
-    return f16tof32(uint2(value & 0xffff, value >> 16));
+    // f16tof32 consumes only the low 16 bits of each component.
+    return f16tof32(uint2(value, value >> 16));
 }
 
 void comp_main()
@@ -77,12 +80,12 @@ void comp_main()
     uint lane = WaveGetLaneIndex();
     uint _67 = (group << 5u) + lane;
     uint _264;
-    if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min(((_64 >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u)).Load(group).x) & (1u << lane)))
+    if (0u != (asuint(heap_Buffer_float4(min(asuint(asfloat(table_lists.Load<uint>(((_64 >> 5u) << 2u)))), 999999u)).Load(group).x) & (1u << lane)))
     {
-        uint _108 = min((((_51.x + 160u) >> 5u) << 2u), 2147483584u);
-        uint _113 = asuint(asfloat(table_lists.Load<uint>((_108 >> 2u) * 4 + 0)));
+        uint _108 = ((_51.x + 160u) >> 5u) << 2u;
+        uint _113 = asuint(asfloat(table_lists.Load<uint>(_108)));
         uint _114 = min(_113, 999999u);
-        uint _125 = asuint(asfloat(view_shifts.Load<uint>((min((min(_113, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+        uint _125 = asuint(asfloat(view_shifts.Load<uint>(min(_113, 2097151u) << 2u)));
         uint _126 = _67 * 512u;
         uint _128 = _126 + _125;
         uint _132 = min(((_128 < _125) ? _126 : _128), 2147483584u) >> 2u;
@@ -137,8 +140,8 @@ void comp_main()
         _264 = 2139095039u;
     }
     uint _265 = _67 * 8u;
-    uint _271 = asuint(asfloat(table_lists.Load<uint>((min((((_64 + 64u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint _279 = asuint(asfloat(view_shifts.Load<uint>((min((min(_271, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
+    uint _271 = asuint(asfloat(table_lists.Load<uint>((((_64 + 64u) >> 5u) << 2u))));
+    uint _279 = asuint(asfloat(view_shifts.Load<uint>(min(_271, 2097151u) << 2u)));
     uint _280 = _265 + _279;
     uint _283 = min(_271, 999999u);
     heap_RWByteAddressBuffer(_283).Store<uint>((min(((_280 < _279) ? _265 : _280), 2147483584u) >> 2u) * 4 + 0, _264);
