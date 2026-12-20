@@ -53,6 +53,13 @@ pub(super) struct Direct {
 }
 
 impl Direct {
+    /// A stale pending observation can only select the ordinary staged
+    /// upload. A positive reservation still needs both locks and a new cut.
+    #[inline]
+    fn pending(&self) -> bool {
+        self.marks[0].load(Relaxed) == PENDING
+    }
+
     pub(super) fn new(map: *mut u8) -> Direct {
         Direct {
             map: map as usize,
@@ -141,6 +148,13 @@ pub(super) fn begin(shadow: &Arc<Shadow>, why: crate::bufobj::Sent) -> Option<Wr
     let direct = shadow.object_direct.as_deref()?;
     let object = shadow.uploaded.as_deref()?;
     loop {
+        // Repeated closes while a snapshot waits used to acquire the
+        // global send lock twice, once just to discover PENDING.
+        if matches!(why, crate::bufobj::Sent::Close) && direct.pending() {
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(shadow.len, Relaxed);
+            return None;
+        }
         let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(writing) = direct.try_write() else {
             drop(sends);
@@ -299,6 +313,21 @@ mod tests {
         if asked.is_none() {
             assert!(crate::bufobj::direct_wanted(), "unset: on");
         }
+    }
+
+    #[test]
+    fn pending_hint_never_grants_a_write_after_a_take() {
+        let mut byte = 0u8;
+        let direct = Direct::new(&raw mut byte);
+        assert!(!direct.pending());
+        direct.marks[0].store(PENDING, Relaxed);
+        assert!(direct.pending());
+        direct.marks[0].store(17, Relaxed);
+        assert!(!direct.pending());
+        let _writer = direct.try_write().unwrap();
+        assert!(!direct.reserve_now(|| (16, 17, false)));
+        assert!(!direct.reserve_now(|| (17, 17, true)));
+        assert!(direct.reserve_now(|| (17, 17, false)));
     }
 
     #[test]

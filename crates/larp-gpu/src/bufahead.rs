@@ -10,7 +10,7 @@
 //! `LARP_BUFFER_AHEAD_FRAME_N`) and by idle budget (`LARP_BUFFER_AHEAD_IDLE_MB`).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -162,11 +162,12 @@ impl NotedTable {
     }
 
     /// Returns `(inserted, shard_cleared)`.
-    fn note(&self, address: u64, end: u64, now: Instant, rehand_ms: u128) -> (bool, bool) {
+    fn note(&self, address: u64, end: u64, now: Instant, missing: bool) -> (bool, bool) {
         let mut noted = self.shard(address).lock().unwrap_or_else(|e| e.into_inner());
         if let Some(n) = noted.get(&address)
             && n.end == end
-            && now.saturating_duration_since(n.first).as_millis() < rehand_ms
+            && (!missing || n.state == State::Queued)
+            && now.saturating_duration_since(n.first) < Duration::from_millis(REHAND_MS)
         {
             return (false, false);
         }
@@ -193,6 +194,12 @@ impl NotedTable {
     }
 
     fn covering(&self, address: u64) -> Option<(u64, u64, Instant, State)> {
+        // An exact start cannot be beaten by another shard.
+        if let Some(n) = self.shard(address).lock().unwrap_or_else(|e| e.into_inner()).get(&address)
+            && n.end > address
+        {
+            return Some((address, n.end, n.first, n.state));
+        }
         let mut best: Option<(u64, u64, Instant, State)> = None;
         for shard in &self.0 {
             let candidate = shard
@@ -263,10 +270,11 @@ static RECENT: RecentFilter = RecentFilter::new();
 
 struct Ahead {
     copy: Weak<Shadow>,
-    bytes: u64,
     frame: u64,
 }
-static AHEAD: Mutex<Option<HashMap<usize, Ahead>>> = Mutex::new(None);
+// Only the worker and slow-fetch diagnostics touch this list. Ordinary
+// consumers refund the charge directly through the copy's one-shot bit.
+static AHEAD: Mutex<Vec<Ahead>> = Mutex::new(Vec::new());
 static IDLE_BYTES: AtomicU64 = AtomicU64::new(0);
 
 static QUEUE: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
@@ -278,7 +286,8 @@ thread_local! {
 }
 
 #[inline]
-pub(crate) fn creating() {
+pub(crate) fn creating(len: u64) {
+    IDLE_BYTES.fetch_add(len.next_multiple_of(1 << 16), Relaxed);
     CREATED.set(true);
 }
 
@@ -300,6 +309,16 @@ impl Drop for Drawing {
 
 #[inline(never)]
 pub(crate) fn written(address: u64, len: u64) {
+    hand(address, len, false);
+}
+
+/// The table just proved this taken buffer still needs a copy. A completed
+/// hint for a prior allocation at the same address must not suppress it.
+pub(crate) fn taken_missing(address: u64, len: u64) {
+    hand(address, len, true);
+}
+
+fn hand(address: u64, len: u64, missing: bool) {
     if !on() || address == 0 || len == 0 {
         return;
     }
@@ -308,10 +327,10 @@ pub(crate) fn written(address: u64, len: u64) {
     };
     let now = Instant::now();
     let (slot, recent_word) = RECENT.packed(address, end, now);
-    if RECENT.seen(slot, recent_word) {
+    if !missing && RECENT.seen(slot, recent_word) {
         return;
     }
-    let (inserted, cleared) = NOTED.note(address, end, now, u128::from(REHAND_MS));
+    let (inserted, cleared) = NOTED.note(address, end, now, missing && mode() == 2);
     if cleared {
         add(C::NotedCleared, 1);
     }
@@ -327,7 +346,9 @@ pub(crate) fn written(address: u64, len: u64) {
     start_worker();
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() >= MOST_QUEUED {
+        drop(q);
         add(C::QueueDrops, 1);
+        set_state(address, State::Skipped);
         return;
     }
     let was_empty = q.is_empty();
@@ -362,38 +383,75 @@ fn remaining(limit_mb: u64, used: u64) -> u64 {
     limit_mb.saturating_mul(1 << 20).saturating_sub(used)
 }
 
+type Hints = VecDeque<(u64, u64)>;
+
+// Fresh hints take precedence. Carry at most one batch across one frame
+// boundary so a saturated burst cannot build up seconds of stale work.
+fn refill(batch: &mut Hints, q: &mut Hints, retry: &mut Hints, next_frame: bool) {
+    batch.extend(q.drain(..q.len().min(WORKER_BATCH)));
+    if next_frame {
+        batch.extend(retry.drain(..retry.len().min(WORKER_BATCH - batch.len())));
+    }
+}
+
 fn worker() {
     // THREAD_PRIORITY_BELOW_NORMAL: stay below recording threads.
     // SAFETY: current thread pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
     let mut frame = u64::MAX;
     let (mut frame_bytes, mut frame_count) = (0u64, 0u64);
-    let mut batch = VecDeque::with_capacity(WORKER_BATCH);
+    let mut batch = Hints::with_capacity(2 * WORKER_BATCH);
+    let mut retried = 0;
+    let mut retry = Hints::with_capacity(WORKER_BATCH);
+    let mut retry_since = Instant::now();
+    let count_cap = frame_n();
+    let byte_cap = frame_mb();
+    let idle_cap = idle_mb();
     loop {
-        let (address, len) = if let Some(item) = batch.pop_front() {
-            item
-        } else {
+        if batch.is_empty() {
             let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some(first) = q.pop_front() {
-                    let extra = q.len().min(WORKER_BATCH - 1);
-                    batch.extend(q.drain(..extra));
-                    break first;
+            while q.is_empty() && (retry.is_empty() || crate::frame::current() == frame) {
+                if retry.is_empty() {
+                    q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+                } else if retry_since.elapsed() >= Duration::from_millis(50) {
+                    break;
+                } else {
+                    q = WAKE.wait_timeout(q, Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
                 }
-                q = WAKE
-                    .wait_timeout(q, Duration::from_millis(500))
-                    .map(|r| r.0)
-                    .unwrap_or_else(|e| e.into_inner().0);
             }
-        };
+            let next = crate::frame::current() != frame;
+            let pending = retry.len();
+            refill(&mut batch, &mut q, &mut retry, next);
+            retried = pending - retry.len();
+            drop(q);
+            if next || batch.is_empty() {
+                for (address, _) in retry.drain(..) {
+                    add(C::SkipFrame, 1);
+                    set_state(address, State::Skipped);
+                }
+            }
+        }
+        let Some((address, len)) = batch.pop_front() else { continue };
+        let is_retry = batch.len() < retried;
+        retried -= usize::from(is_retry);
         let now_frame = crate::frame::current();
         if now_frame != frame {
+            // A boundary can also fall in the middle of a detached batch.
+            retried += retry.len();
+            batch.append(&mut retry);
             (frame, frame_bytes, frame_count) = (now_frame, 0, 0);
             age(now_frame);
         }
-        let frame_room = remaining(frame_mb(), frame_bytes);
-        let idle_room = remaining(idle_mb(), IDLE_BYTES.load(Relaxed));
-        if len > frame_room || frame_count >= frame_n() {
+        let frame_room = remaining(byte_cap, frame_bytes);
+        let idle_room = remaining(idle_cap, IDLE_BYTES.load(Relaxed));
+        if len > frame_room || frame_count >= count_cap {
+            if !is_retry && count_cap != 0 && len <= remaining(byte_cap, 0) && retry.len() < WORKER_BATCH {
+                if retry.is_empty() {
+                    retry_since = Instant::now();
+                }
+                retry.push_back((address, len));
+                continue;
+            }
             add(C::SkipFrame, 1);
             set_state(address, State::Skipped);
             continue;
@@ -422,21 +480,11 @@ fn worker() {
             MADE_LONGEST.fetch_max(ns, Relaxed);
             frame_count += 1;
             frame_bytes = frame_bytes.saturating_add(len);
-            let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
-            let old = ahead.get_or_insert_with(HashMap::new).insert(
-                id,
-                Ahead {
-                    copy: Arc::downgrade(&copy),
-                    bytes: len,
-                    frame: now_frame,
-                },
-            );
-            if let Some(old) = old {
-                IDLE_BYTES.fetch_sub(old.bytes, Relaxed);
+            if copy.is_prefetched() {
+                AHEAD.lock().unwrap_or_else(|e| e.into_inner()).push(Ahead {
+                    copy: Arc::downgrade(&copy), frame: now_frame,
+                });
             }
-            IDLE_BYTES.fetch_add(len, Relaxed);
-            copy.mark_prefetched();
-            drop(ahead);
             set_state(address, State::Made(id));
         } else {
             add(C::FoundMade, 1);
@@ -448,29 +496,35 @@ fn worker() {
 
 fn age(frame: u64) {
     let mut g = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = g.as_mut() else { return };
-    map.retain(|_, a| {
-        let gone = a.copy.strong_count() == 0;
-        let old = frame.saturating_sub(a.frame) > AGE_FRAMES;
-        if gone || old {
-            add(if gone { C::NeverLetGo } else { C::NeverAged }, 1);
-            IDLE_BYTES.fetch_sub(a.bytes.min(IDLE_BYTES.load(Relaxed)), Relaxed);
-            return false;
+    if IDLE_BYTES.load(Relaxed) == 0 {
+        g.clear();
+        return;
+    }
+    g.retain(|a| {
+        let Some(copy) = a.copy.upgrade() else { return false };
+        if frame.saturating_sub(a.frame) <= AGE_FRAMES {
+            return copy.is_prefetched();
         }
-        true
+        if copy.take_prefetch() {
+            refund(copy.span().1, C::NeverAged);
+        }
+        false
     });
 }
 
-/// A draw or regular lookup consumed a prefetched copy.
+// Exactly one of consume, expiration and final drop owns the charge.
 #[inline]
-pub(crate) fn used(copy: usize) {
-    if copy != 0 && IDLE_BYTES.load(Relaxed) != 0 {
-        let mut g = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(a) = g.as_mut().and_then(|m| m.remove(&copy)) {
-            add(C::Used, 1);
-            IDLE_BYTES.fetch_sub(a.bytes, Relaxed);
-        }
-    }
+fn refund(len: u64, reason: C) {
+    IDLE_BYTES.fetch_sub(len.next_multiple_of(1 << 16), Relaxed);
+    add(reason, 1);
+}
+
+pub(crate) fn used(len: u64) {
+    refund(len, C::Used);
+}
+
+pub(crate) fn discarded(len: u64) {
+    refund(len, C::NeverLetGo);
 }
 
 #[inline]
@@ -481,7 +535,6 @@ pub(crate) fn fetch_begin() -> Option<Instant> {
 pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: usize) {
     let Some(began) = began else { return };
     let ns = began.elapsed().as_nanos() as u64;
-    used(copy);
     if ns < 1_000_000 {
         return;
     }
@@ -520,9 +573,8 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
             let alive = AHEAD
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .and_then(|m| m.get(&id))
-                .is_some_and(|a| a.copy.strong_count() > 0);
+                .iter()
+                .any(|a| a.copy.as_ptr() as usize == id && a.copy.strong_count() > 0);
             if alive {
                 add(C::OtherCopyAlive, 1);
             }
@@ -534,6 +586,44 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taken_reuse_bypasses_completed_hints_but_coalesces_pending_work() {
+        let notes = NotedTable::new();
+        let t = Instant::now();
+        for state in [State::Made(1), State::Found(2), State::Skipped, State::NoCopy] {
+            let _ = notes.note(32, 64, t, true);
+            assert!(!notes.note(32, 64, t, true).0);
+            notes.set_state(32, state);
+            assert!(!notes.note(32, 64, t, false).0);
+            assert!(notes.note(32, 64, t, true).0);
+        }
+        assert!(notes.note(32, 64, t + Duration::from_millis(REHAND_MS), true).0);
+        assert!(notes.note(32, 96, t, true).0);
+    }
+
+    #[test]
+    fn refill_preserves_fifo_and_prioritizes_new_hints_over_carry() {
+        let mut batch = Hints::new();
+        let mut q: Hints = (0..WORKER_BATCH as u64 + 3).map(|i| (i, 16)).collect();
+        let mut retry: Hints = (100..100 + WORKER_BATCH as u64).map(|i| (i, 32)).collect();
+        refill(&mut batch, &mut q, &mut retry, false);
+        assert_eq!(batch.len(), WORKER_BATCH);
+        assert_eq!(retry.len(), WORKER_BATCH);
+        assert!(batch.drain(..).eq((0..WORKER_BATCH as u64).map(|i| (i, 16))));
+        refill(&mut batch, &mut q, &mut retry, true);
+        assert_eq!(batch.len(), WORKER_BATCH);
+        assert!(q.is_empty());
+        assert_eq!(retry.len(), 3);
+        assert_eq!(batch[0], (WORKER_BATCH as u64, 16));
+        assert_eq!(batch[3], (100, 32));
+        batch.clear();
+        refill(&mut batch, &mut q, &mut retry, false);
+        assert!(batch.is_empty());
+        refill(&mut batch, &mut q, &mut retry, true);
+        assert_eq!(batch.len(), 3);
+        assert!(retry.is_empty());
+    }
 
     #[test]
     fn misses_never_create_loose_windows() {
@@ -579,23 +669,23 @@ mod tests {
         let (slot_a, word_a) = recent.packed(0x10_0000, 0x10_0100, t0);
         let (slot_b, word_b) = recent.packed(0x10_0000, 0x10_0200, t0);
         assert!(!recent.seen(slot_a, word_a));
-        assert_eq!(noted.note(0x10_0000, 0x10_0100, t0, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.note(0x10_0000, 0x10_0100, t0, false), (true, false));
         recent.remember(slot_a, word_a);
         assert!(recent.seen(slot_a, word_a));
         // Different length at the same start address is not suppressed.
         assert!(!recent.seen(slot_b, word_b));
-        assert_eq!(noted.note(0x10_0000, 0x10_0200, t0, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.note(0x10_0000, 0x10_0200, t0, false), (true, false));
         // Within REHAND_MS after the 1-second recent bucket rolls over, NOTED still deduplicates.
         let t1 = t0 + Duration::from_millis(1_100);
         let (slot_a1, word_a1) = recent.packed(0x10_0000, 0x10_0100, t1);
         assert!(!recent.seen(slot_a1, word_a1));
-        assert_eq!(noted.note(0x10_0000, 0x10_0200, t1, u128::from(REHAND_MS)), (false, false));
+        assert_eq!(noted.note(0x10_0000, 0x10_0200, t1, false), (false, false));
         // Past REHAND_MS, the range is handed again.
         let t2 = t0 + Duration::from_millis(REHAND_MS + 100);
-        assert_eq!(noted.note(0x10_0000, 0x10_0200, t2, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.note(0x10_0000, 0x10_0200, t2, false), (true, false));
         // Sharded covering lookup returns the closest range covering `address`.
-        assert_eq!(noted.note(0x20_0000, 0x20_4000, t2, u128::from(REHAND_MS)), (true, false));
-        assert_eq!(noted.note(0x20_1000, 0x20_2000, t2, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.note(0x20_0000, 0x20_4000, t2, false), (true, false));
+        assert_eq!(noted.note(0x20_1000, 0x20_2000, t2, false), (true, false));
         assert_eq!(noted.covering(0x20_1800).map(|(s, e, _, _)| (s, e)), Some((0x20_1000, 0x20_2000)));
         assert_eq!(noted.covering(0x20_3000).map(|(s, e, _, _)| (s, e)), Some((0x20_0000, 0x20_4000)));
         noted.set_state(0x20_1000, State::Made(7));
@@ -611,17 +701,17 @@ mod tests {
             .map(|i| i << 4)
             .find(|&addr| NotedTable::shard_ix(addr) != target_shard)
             .expect("peer address in a different shard");
-        assert_eq!(noted.note(peer, peer + 16, now, u128::from(REHAND_MS)), (true, false));
+        assert_eq!(noted.note(peer, peer + 16, now, false), (true, false));
         let mut same_shard = (1u64..)
             .map(|i| i << 4)
             .filter(|&addr| NotedTable::shard_ix(addr) == target_shard);
         for _ in 0..SHARD_MOST_NOTED {
             let addr = same_shard.next().unwrap();
-            let (inserted, cleared) = noted.note(addr, addr + 16, now, u128::from(REHAND_MS));
+            let (inserted, cleared) = noted.note(addr, addr + 16, now, false);
             assert!(inserted && !cleared);
         }
         let overflow_addr = same_shard.next().unwrap();
-        let (inserted, cleared) = noted.note(overflow_addr, overflow_addr + 16, now, u128::from(REHAND_MS));
+        let (inserted, cleared) = noted.note(overflow_addr, overflow_addr + 16, now, false);
         assert!(inserted && cleared);
         assert_eq!(noted.covering(peer + 4).map(|(s, e, _, _)| (s, e)), Some((peer, peer + 16)));
     }
@@ -647,7 +737,7 @@ mod tests {
                             if recent.seen(slot, word) {
                                 continue;
                             }
-                            let (did_insert, cleared) = noted.note(addr, end, now, u128::from(REHAND_MS));
+                            let (did_insert, cleared) = noted.note(addr, end, now, false);
                             assert!(!cleared);
                             recent.remember(slot, word);
                             if did_insert {

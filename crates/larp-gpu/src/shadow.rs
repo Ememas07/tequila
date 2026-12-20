@@ -2187,6 +2187,9 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if *self.prefetched.get_mut() {
+            crate::bufahead::discarded(self.len);
+        }
         if let Some(slab) = self.copy_slab.take() {
             crate::copyslab::give_back(slab);
         }
@@ -2846,8 +2849,20 @@ impl Shadow {
         self.base_offset() + (address - self.start)
     }
 
-    pub(crate) fn mark_prefetched(&self) {
-        self.prefetched.store(true, Ordering::Release);
+    pub(crate) fn is_prefetched(&self) -> bool {
+        self.prefetched.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn take_prefetch(&self) -> bool {
+        claim_prefetch(&self.prefetched)
+    }
+
+    #[inline]
+    fn consume_prefetch(&self) {
+        if self.take_prefetch() {
+            crate::bufahead::used(self.len);
+        }
     }
 
     fn base_offset(&self) -> u64 {
@@ -4874,6 +4889,9 @@ enum RadixOutcome {
 #[inline]
 fn shadow_from_radix(address: u64, end: u64) -> RadixOutcome {
     let epoch = RADIX.epoch();
+    if epoch & 1 != 0 {
+        return RadixOutcome::SlowPath;
+    }
     let outcome = RADIX_TLS.with_borrow_mut(|tls| RADIX.lookup_with_tls(tls, epoch, address, end));
     let radix::FastLookup::Hit { copy, has_object } = outcome else {
         return match outcome {
@@ -5123,40 +5141,18 @@ pub(crate) fn kept_report(frames: f64) {
 /// end)`, if one does. Checks `kept.is_empty()` before loading `OPENED` so
 /// threads without fed-heap entries never touch the shared generation line.
 #[inline]
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        if kept.is_empty() {
+fn kept<R>(address: u64, end: u64, f: impl FnOnce(&Kept) -> R) -> Option<R> {
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        // keep() retains only one generation. Retire it on this probe so
+        // radix hits and misses need no second trip through TLS.
+        if kept.first()?.opened != OPENED.load(Ordering::Acquire) {
+            kept.clear();
             return None;
         }
-        let opened = OPENED.load(Ordering::Acquire);
         kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+            .find(|k| k.from <= address && address < k.until && end <= k.end)
+            .map(f)
     })
-}
-
-/// Same as [`kept`], returning the full valid span `(from, until, end)` alongside the copy.
-#[inline]
-fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
-    KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        if kept.is_empty() {
-            return None;
-        }
-        let opened = OPENED.load(Ordering::Acquire);
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
-    })
-}
-
-#[inline]
-fn clear_stale_kept() {
-    let stale = KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.first().is_some_and(|k| k.opened != OPENED.load(Ordering::Acquire))
-    });
-    if stale {
-        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| kept.clear());
-    }
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
@@ -5430,7 +5426,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
                 // Start with the small taken buffers. Large initial uploads
                 // are best left to their first real consumer.
                 if len <= crate::directslab::MAX_SLICE {
-                    crate::bufahead::written(start, len);
+                    crate::bufahead::taken_missing(start, len);
                 }
                 return Some(false);
             }
@@ -5898,7 +5894,7 @@ pub(crate) fn try_find_with_span(
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    if let Some(hit) = kept_with_span(address, end) {
+    if let Some(hit) = kept(address, end, |k| (Arc::clone(&k.copy), k.from, k.until, k.end)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(hit));
@@ -5907,19 +5903,50 @@ pub(crate) fn try_find_with_span(
     // Unless an established non-object holder proves a wider span, this
     // result is valid only for the exact ask.
     let mut span = (address, address.saturating_add(1), end);
-    if shadow_radix_enabled() && matches!(shadow_from_radix(address, end), RadixOutcome::Miss) {
-        clear_stale_kept();
-        return Ok(missed_after_radix(address, end, len).map(|s| (s, span.0, span.1, span.2)));
+    if shadow_radix_enabled() {
+        match shadow_from_radix(address, end) {
+            // Uploaded objects never grant a wider memo span. For plain
+            // mirrors keep the table walk that proves nested-range bounds.
+            RadixOutcome::Hit(copy) if copy.uploaded.is_some() => {
+                finish_shared_hit(&copy);
+                return Ok(Some((copy, span.0, span.1, span.2)));
+            }
+            RadixOutcome::Miss => {
+                return Ok(missed_after_radix(address, end, len).map(|s| (s, span.0, span.1, span.2)));
+            }
+            _ => {}
+        }
     }
     Ok(lookup(address, len, end, Some(&mut span))?.map(|s| (s, span.0, span.1, span.2)))
 }
 
+// Avoid writing the cache line on every ordinary hit. Only the first
+// consumer or the aging worker may refund a speculative allocation.
+#[inline]
+fn claim_prefetch(pending: &AtomicBool) -> bool {
+    pending.load(Ordering::Acquire) && pending.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(test)]
+#[test]
+fn six_readers_and_expiration_claim_one_prefetch_charge() {
+    let pending = AtomicBool::new(false);
+    assert!(!claim_prefetch(&pending));
+    pending.store(true, Ordering::Release);
+    let gate = std::sync::Barrier::new(7);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..7).map(|_| scope.spawn(|| {
+            gate.wait();
+            usize::from(claim_prefetch(&pending))
+        })).collect();
+        assert_eq!(workers.into_iter().map(|w| w.join().unwrap()).sum::<usize>(), 1);
+    });
+    assert!(!claim_prefetch(&pending));
+}
+
 #[inline]
 fn finish_shared_hit(copy: &Arc<Shadow>) {
-    clear_stale_kept();
-    if copy.prefetched.load(Ordering::Acquire) && copy.prefetched.swap(false, Ordering::AcqRel) {
-        crate::bufahead::used(Arc::as_ptr(copy) as usize);
-    }
+    copy.consume_prefetch();
     // As [`lookup`]: an in-class buffer object's uploaded copy is not
     // counted as a small copy.
     if copy.uploaded.is_none() {
@@ -5950,7 +5977,7 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
     }
     // The fed heap, asked about by the thread before, the table as it was
     // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    if let Some(copy) = kept(address, end, |k| std::rc::Rc::clone(&k.copy)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(Found::Kept(copy)));
@@ -5966,7 +5993,6 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
                 return Ok(Some(Found::Shared(copy)));
             }
             RadixOutcome::Miss => {
-                clear_stale_kept();
                 return Ok(missed_after_radix(address, end, len).map(Found::Shared));
             }
             RadixOutcome::SlowPath => {}
@@ -6429,15 +6455,9 @@ pub(crate) mod first_upload_tests;
 fn lookup(
     address: u64, len: u64, end: u64, span: Option<&mut (u64, u64, u64)>,
 ) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
-    // keep() maintains a single table generation per thread. Drop stale
-    // references outside the map, without scanning the entire cache again.
-    clear_stale_kept();
     let copy = lookup_inner(address, len, end, None, span)?;
-    if let Some(copy) = &copy
-        && copy.prefetched.load(Ordering::Acquire)
-        && copy.prefetched.swap(false, Ordering::AcqRel)
-    {
-        crate::bufahead::used(Arc::as_ptr(copy) as usize);
+    if let Some(copy) = &copy {
+        copy.consume_prefetch();
     }
     Ok(copy)
 }
@@ -6660,10 +6680,15 @@ fn lookup_inner(
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            // A reader can win as soon as the table opens. Publish the
+            // charge here, before either the table or radix can answer.
+            if budget.is_some() {
+                crate::bufahead::creating(copy.len);
+                copy.prefetched.store(true, Ordering::Release);
+            }
             entry.shadow = Some(copy.clone());
             map.radix_shadow(key);
             drop(map);
-            crate::bufahead::creating();
             match (direct, sends) {
                 (Some(write), _) => write.finish(),
                 (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy, Upload::First),
