@@ -177,7 +177,8 @@ float shadow_edge(float3 p, bool has_z_edge)
     {
         return mxy;
     }
-    float ez = v_mul_lit(max_zero((-0.4000000059604644775390625f) + abs((-0.5f) + p.z)), 5.000000476837158203125f);
+    // max_zero returns +0 or a positive value. The positive scale preserves +0.
+    float ez = 5.000000476837158203125f * max_zero((-0.4000000059604644775390625f) + abs((-0.5f) + p.z));
     return max(ez, mxy);
 }
 
@@ -540,8 +541,9 @@ void comp_main()
     uint _1193 = uint(int(asfloat(cbv_load1(cbv_t0_3232, 1200u, 0u))));
     uint _1232 = _1193 & 1073741823u;
     float _1249 = heap_tex2d(tl_t1_128_192.z).Load(int3(uint2(uint(v_mul_legacy(_1145.x, _518)), uint(v_mul_legacy(_1145.y, _501))), 0u)).x;
+    // Integer conversion can only produce +0 for zero, so a positive scale needs no zero fixup.
     float _1250 = float(int(_75[(_1232 > 73u) ? 73u : _1232]));
-    float _1260 = frac(v_mul_lit(_1250, 0.25f) + heap_tex2darr(table_slot(_157, 2400u)).Load(int4(uint3(63u & _468, 63u & _455, 0u), 0u)).x);
+    float _1260 = frac((0.25f * _1250) + heap_tex2darr(table_slot(_157, 2400u)).Load(int4(uint3(63u & _468, 63u & _455, 0u), 0u)).x);
     float _1262 = (_1260 >= 1.0f) ? 0.999999940395355224609375f : _1260;
 
     uint _1283;
@@ -693,9 +695,8 @@ void comp_main()
         float inv_802 = 1.0f / _802;
         float inv_1312 = 1.0f / _1312;
         float inv_k130 = 1.0f / asfloat(cbv_load1(cbv_t0_3232, 2208u, 2u));
-        float k_6944_h = asfloat(cbv_load1(cbv_t0_3232, 2256u, 2u));
-        float k_6945_h = asfloat(cbv_load1(cbv_t0_3232, 2256u, 3u));
-        float k_7083_h = (k_6944_h == (-1.0f)) ? 0.0f : (1.0f / (1.0f - k_6945_h));
+        float2 k_6944_6945 = asfloat(cbv_load2(cbv_t0_3232, 2256u, 2u));
+        float k_7083_h = (k_6944_6945.x == (-1.0f)) ? 0.0f : (1.0f / (1.0f - k_6944_6945.y));
         CbvRef cbv_t1_608;
         { uint e = tl_t1_608_640.x; bool h = (e >> 31u) != 0u; cbv_t1_608.buf = heap_bab(min(h ? 606783u : e, 999999u)); cbv_t1_608.base = h ? (e << 4u) : 0u; }
         // p_1703, p_1744, p_1908 computed at use to minimize live VGPRs across the loop.
@@ -1159,7 +1160,8 @@ void comp_main()
                 {
                     float _3318 = 1.0f / _3312;
                     float2 _3342 = asfloat(cbv_load2(cbv_t0_3232, 480u, 2u));
-                    float _3358 = asfloat(cbv_load1(cbv_t0_3232, 496u, 3u));
+                    uint2 detail_params = cbv_load2(cbv_t0_3232, 496u, 2u);
+                    float _3358 = asfloat(detail_params.y);
                     float3 _3371 = asfloat(cbv_load3(cbv_t0_3232, 512u, 0u));
                     float _3378 = v_mul_legacy(_3342.x, _1679);
                     float _3382 = v_mul_legacy(_3342.x, _1678);
@@ -1174,7 +1176,7 @@ void comp_main()
                     float _3481 = (-0.0f) - v_mul_legacy(_3358, _3402);
                     float _3493 = (-0.0f) - v_mul_legacy(_3358, _3415);
                     float _3504 = (-0.0f) - v_mul_legacy(_3358, _3425);
-                    uint lut_base = cbv_load1(cbv_t0_3232, 496u, 2u) * 3u;
+                    uint lut_base = detail_params.x * 3u;
                     float lut0 = asfloat(_75[min((lut_base + 4u) & 1073741823u, 73u)]);
                     float lut1 = asfloat(_75[min((lut_base + 5u) & 1073741823u, 73u)]);
                     float lut2 = asfloat(_75[min((lut_base + 6u) & 1073741823u, 73u)]);
@@ -1259,24 +1261,24 @@ void comp_main()
 
                 if (1.0f < _4142)
                 {
-                    float _4554 = _1668 + _1649;
                     float _4558 = 1.0f / _4142;
                     float _4561 = _737 + mad(_1649, _577, 0.0f - _737);
                     float _4563 = _738 + mad(_1649, _578, 0.0f - _738);
                     float _4582 = _739 + mad(_1649, _579, 0.0f - _739);
-                    float _4564 = _737 + mad(_4554, _577, 0.0f - _737);
-                    float _4565 = _738 + mad(_4554, _578, 0.0f - _738);
-                    float _4583 = _739 + mad(_4554, _579, 0.0f - _739);
-                    float _4588 = v_mul_legacy(_1262, _4558);
                     float3 q0 = float3(
                         mad(r2.x, _4582, mad(r1.x, _4563, v_mul_legacy(r0.x, _4561))),
                         mad(r2.y, _4582, mad(r1.y, _4563, v_mul_legacy(r0.y, _4561))),
                         mad(r2.z, _4582, mad(r1.z, _4563, v_mul_legacy(r0.z, _4561))));
+                    float _4554 = _1668 + _1649;
+                    float _4564 = _737 + mad(_4554, _577, 0.0f - _737);
+                    float _4565 = _738 + mad(_4554, _578, 0.0f - _738);
+                    float _4583 = _739 + mad(_4554, _579, 0.0f - _739);
                     float3 q1 = float3(
                         mad(r2.x, _4583, mad(r1.x, _4565, v_mul_legacy(r0.x, _4564))),
                         mad(r2.y, _4583, mad(r1.y, _4565, v_mul_legacy(r0.y, _4564))),
                         mad(r2.z, _4583, mad(r1.z, _4565, v_mul_legacy(r0.z, _4564))));
                     float3 dq = q1 - q0;
+                    float _4588 = v_mul_legacy(_1262, _4558);
                     float _4629 = ((-1.0f) + _1262) + _4142;
                     float _4638 = v_mul_legacy(_4629, _4558);
                     float3 qs = mad(_4588, dq, q0);
@@ -1286,13 +1288,22 @@ void comp_main()
                     float3 ps;
                     float es;
                     pick_shadow_cascade(sc, qs, k_4118, k88_one, k_4116, cid_s, ps, es);
-                    uint cid_e;
-                    float3 pe;
-                    pick_shadow_cascade_noedge(sc, qe, k_4118, k88_one, k_4116, cid_e, pe);
-
                     float _5303 = ps.z;
                     if ((!(1.0f < _5303)) && (!(0.0f > _5303)) && (abs(es) <= 0.5f))
                     {
+                        // The 4096 guarded iterations test next_f = 2..4097 exactly.
+                        // A larger bound (including +Inf) always times out before any store.
+                        float _5408 = (-1.0f) + _4142;
+                        if (_5408 > 4097.0f)
+                        {
+                            _9038 = false;
+                            break;
+                        }
+                        // Only a valid start needs the end cascade.
+                        uint cid_e;
+                        float3 pe;
+                        pick_shadow_cascade_noedge(sc, qe, k_4118, k88_one, k_4116, cid_e, pe);
+
                         float3 _5393 = 1.0f.xxx;
                         if (heap_tex2d(table_slot(_157, 1600u)).SampleLevel(samp5, float2(_4504, _4508), 0.0f).x < _4500)
                         {
@@ -1304,97 +1315,56 @@ void comp_main()
                         float _5328 = (0.5f + float(int(cid_e))) + pe.y;
                         float _5331 = 0.5f + pe.x;
                         float _5334 = v_mul_lit(_5328, 0.25f);
-                        float _5408 = (-1.0f) + _4142;
-                        float _5419 = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(_5020, _5035), _5303);
-                        float _5914;
-                        if (cid_s == cid_e)
+                        float shadow_sum = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(_5020, _5035), _5303);
+                        if (1.0f < _5408)
                         {
-                            float _5470 = _5419;
-                            if (1.0f < _5408)
+                            // Bounded above by 4097, so the reciprocal is normal and nonzero.
+                            float inv_5408 = 1.0f / _5408;
+                            float step_f = 1.0f;
+                            if (cid_s == cid_e)
                             {
-                                // Hoist loop-invariant reciprocal and coordinate deltas out of shadow loop 1.
-                                float inv_5408 = 1.0f / _5408;
-                                bool inv_5408_z = inv_5408 == 0.0f;
                                 float du = _5331 - _5020;
                                 float dv_raw = _5328 - _5016;
                                 float dv = v_mul_lit(dv_raw, 0.25f);
                                 float dz = pe.z - _5303;
-                                float step_f = 1.0f;
-                                uint iter = 0u;
-                                bool timed_out = false;
                                 for (;;)
                                 {
-                                    float t = inv_5408_z ? 0.0f : (step_f * inv_5408);
+                                    float t = step_f * inv_5408;
                                     float next_f = 1.0f + step_f;
-                                    _5470 = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(mad(t, du, _5020), mad(dv, t, _5035)), mad(t, dz, _5303)) + _5470;
+                                    shadow_sum = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(mad(t, du, _5020), mad(dv, t, _5035)), mad(t, dz, _5303)) + shadow_sum;
                                     if (next_f >= _5408)
                                     {
                                         break;
                                     }
-                                    iter += 1u;
-                                    if (iter < 4096u)
-                                    {
-                                        step_f = next_f;
-                                        continue;
-                                    }
-                                    timed_out = true;
-                                    break;
-                                }
-                                if (timed_out)
-                                {
-                                    _9038 = false;
-                                    break;
+                                    step_f = next_f;
                                 }
                             }
-                            _5914 = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(_5331, _5334), pe.z) + _5470;
-                        }
-                        else
-                        {
-                            float _5895 = _5419;
-                            if (1.0f < _5408)
+                            else
                             {
-                                // Hoist loop-invariant reciprocal and step vector out of shadow loop 2.
-                                float inv_5408 = 1.0f / _5408;
-                                bool inv_5408_z = inv_5408 == 0.0f;
                                 float span_t = v_mul_legacy(_4629 - _1262, _4558);
                                 float3 step_q = float3(
                                     v_mul_legacy(dq.x, span_t),
                                     v_mul_legacy(dq.y, span_t),
                                     v_mul_legacy(dq.z, span_t));
-                                float step_f = 1.0f;
-                                uint iter = 0u;
-                                bool timed_out = false;
                                 for (;;)
                                 {
-                                    float t = inv_5408_z ? 0.0f : (step_f * inv_5408);
+                                    float t = step_f * inv_5408;
                                     float3 qi = mad(t, step_q, qs);
                                     uint ci;
                                     float3 pi;
                                     pick_shadow_cascade_noedge(sc, qi, k_4118, k88_one, k_4116, ci, pi);
                                     float next_f = 1.0f + step_f;
                                     float v_raw = (0.5f + float(int(ci))) + pi.y;
-                                    _5895 = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(0.5f + pi.x, v_mul_lit(v_raw, 0.25f)), pi.z) + _5895;
+                                    shadow_sum = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(0.5f + pi.x, v_mul_lit(v_raw, 0.25f)), pi.z) + shadow_sum;
                                     if (next_f >= _5408)
                                     {
                                         break;
                                     }
-                                    iter += 1u;
-                                    if (iter < 4096u)
-                                    {
-                                        step_f = next_f;
-                                        continue;
-                                    }
-                                    timed_out = true;
-                                    break;
-                                }
-                                if (timed_out)
-                                {
-                                    _9038 = false;
-                                    break;
+                                    step_f = next_f;
                                 }
                             }
-                            _5914 = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(_5331, _5334), pe.z) + _5895;
                         }
+                        float _5914 = t_shadow_cmp.SampleCmpLevelZero(samp6, float2(_5331, _5334), pe.z) + shadow_sum;
                         float _5921 = v_mul_legacy(_5914, _4558);
                         _6081 = float3(
                             v_mul_legacy(_5921, _5393.x),
@@ -1615,12 +1585,12 @@ void comp_main()
             float _7070 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.y, _6902.y, k_6959.y)), _7041);
             float _7074 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.z, _6902.z, k_6959.z)), _7041);
             float _7117 = 1.0f;
-            if (k_6944_h != (-1.0f))
+            if (k_6944_6945.x != (-1.0f))
             {
                 float2 k_6941_xy = asfloat(cbv_load2(cbv_t0_3232, 2256u, 0u));
                 float _7075 = _1678 - k_6941_xy.y;
                 float _7076 = _1679 - k_6941_xy.x;
-                float _7091 = saturate(v_mul_legacy(mad(k_6944_h, sqrt(mad(_7076, _7076, _7075 * _7075)), (-0.0f) - k_6945_h), k_7083_h));
+                float _7091 = saturate(v_mul_legacy(mad(k_6944_6945.x, sqrt(mad(_7076, _7076, _7075 * _7075)), (-0.0f) - k_6944_6945.y), k_7083_h));
                 _7117 = mad(_7091 * _7091, mad(-2.0f, _7091, 3.0f), 9.9999997473787516355514526367188e-05f);
             }
             float _7122 = v_mul_legacy(_7070, _7117);
