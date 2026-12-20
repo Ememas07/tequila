@@ -263,6 +263,15 @@ fn current_store() -> Option<&'static Store> {
     STORE.get()
 }
 
+/// Discard only optional copies still waiting for disk. The writer's
+/// current batch and destinations in progress retain their reservations.
+pub(super) fn release_queued() {
+    let Some(store) = current_store() else { return };
+    let discarded = std::mem::take(&mut *store.queue.lock().unwrap_or_else(|e| e.into_inner()));
+    store.dropped.fetch_add(discarded.len() as u64, Relaxed);
+    drop(discarded);
+}
+
 fn store_zlib_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
@@ -1454,6 +1463,28 @@ mod tests {
         assert_eq!(files.data.metadata().unwrap().len(), HEADER);
         assert_eq!(files.index.metadata().unwrap().len(), HEADER);
         assert_eq!(std::fs::read(&data).unwrap(), std::fs::read(&index).unwrap());
+    }
+
+    #[test]
+    fn pressure_discards_waiting_copies_without_disabling_writes() {
+        static LOCAL: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
+        let store = &*LOCAL;
+        let file = fake_file("textures.rpf");
+        let wanted = |offset| Wanted { key: fake_key(&file, offset, 4), file: &file };
+        wanted(0).put(store.keep(&[1; 4]).unwrap());
+        let active = store.queue.lock().unwrap().pop_front().unwrap();
+        wanted(4).put(store.keep(&[2; 4]).unwrap());
+        LOCAL_STORE.set(Some(store));
+        release_queued();
+        release_queued();
+        LOCAL_STORE.set(None);
+        assert_eq!(store.dropped.load(Relaxed), 1);
+        assert_eq!(store.pending.load(Relaxed), 4);
+        assert_eq!(active.bytes.data, [1; 4]);
+        drop(active);
+        wanted(8).put(store.keep(&[3; 4]).unwrap());
+        assert_eq!(store.queue.lock().unwrap().pop_front().unwrap().bytes.data, [3; 4]);
+        assert_eq!(store.pending.load(Relaxed), 0);
     }
 
     #[test]
