@@ -44,11 +44,9 @@ SamplerState _74 : register(s0, space0);
 SamplerState _75 : register(s1, space0);
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 groupshared uint _92[640];
@@ -73,8 +71,9 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _103 = asuint(_71_m0[1u]);
-    uint _108 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _113 = (_108 & 4294967264u) + WaveGetLaneIndex();
+    // A 32-thread group has no high group-index bits. WaveSize(32) also
+    // makes the population of the lower-lane mask exactly the lane index.
+    uint _113 = WaveGetLaneIndex();
     uint _114 = _113 % 8u;
     uint _117 = (_113 / 8u) % 4u;
     uint _118 = _103.y;
@@ -4327,8 +4326,8 @@ void comp_main()
             _15568 = (asuint(table_cbv(asuint(asfloat(_54.Load<uint>((min((((_119 + 5824u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 13u)).y != 0u) ? 4294967295u : 0u;
         }
         uint _15573 = min((((_119 + 3520u) >> 5u) << 2u), 2147483584u);
-        uint4 _15575 = WaveActiveBallot(4294967295u == _15568);
-        uint _15579 = uint(countbits(_15575.x) != 0u);
+        bool _15575 = WaveActiveAnyTrue(4294967295u == _15568);
+        uint _15579 = uint(_15575);
         bool _15581 = _15579 != 0u;
         uint _15587 = min(asuint(asfloat(_54.Load<uint>((_260 >> 2u) * 4 + 0))), 999999u);
         bool _15594 = ((_15535 >> 21u) & 1u) != 0u;
@@ -7169,8 +7168,8 @@ void comp_main()
         bool _22319 = _22297 == _22298;
         float _22320 = float(_92[_22271]);
         float _22322 = WaveActiveMin(asfloat((((-1000.0f) < _15517) || ((-1000.0f) > _15517)) ? asuint(((_15524 == 0.0f) || (_22299 == 0.0f)) ? 0.0f : _22308) : 1176256512u));
-        uint4 _22328 = WaveActiveBallot(_22285 != _22286);
-        bool _22333 = uint(countbits(_22328.x) != 0u) != 0u;
+        bool _22328 = WaveActiveAnyTrue(_22285 != _22286);
+        bool _22333 = _22328;
         uint _22334 = ((10000.0f < _22322) || (10000.0f > _22322)) ? asuint(_22322) : 0u;
         float _22350 = 1.0f / float((1u > _22297) ? 1u : _22297);
         float _22351 = asfloat(_15581 ? asuint((((1094713344u | _22334) & 2147483647u) == 0u) ? asfloat(1094713344u & _22334) : max(12.0f, asfloat(_22334))) : _22334);
@@ -7229,7 +7228,7 @@ void comp_main()
                 bool _22448 = _22317 ? (_22319 ? false : _22436) : _22436;
                 uint4 _22449 = WaveActiveBallot(_22448);
                 uint _22450 = _22449.x;
-                bool _22453 = !(firstbitlow(_22450) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                bool _22453 = !(firstbitlow(_22450) == WaveGetLaneIndex());
                 uint _22469;
                 if (_22317 ? (_22319 || _22453) : _22453)
                 {
@@ -7253,7 +7252,7 @@ void comp_main()
                 uint4 _22470 = _22449; // larp#3958: reuse pre-branch ballot
                 uint _22471 = _22470.x;
                 uint _22473 = WaveReadLaneAt(_22469, firstbitlow(_22471));
-                uint _22482 = _22473 + countbits(_22471 & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                uint _22482 = _22473 + countbits(_22471 & ((1u << WaveGetLaneIndex()) - 1u));
                 bool _22483 = _22391 > _22482;
                 bool _22484 = !_22483;
                 uint _24220;
@@ -7276,7 +7275,7 @@ void comp_main()
                         bool _22516 = _15594 && (_22317 ? (_22319 ? false : _22513) : _22513);
                         uint4 _22517 = WaveActiveBallot(_22516);
                         uint _22518 = _22517.x;
-                        bool _22521 = !(firstbitlow(_22518) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)));
+                        bool _22521 = !(firstbitlow(_22518) == WaveGetLaneIndex());
                         uint _22535;
                         if (_22317 ? (_22319 || _22521) : _22521)
                         {
@@ -7302,7 +7301,7 @@ void comp_main()
                         {
                             uint _22547 = min(asuint(asfloat(_54.Load<uint>((min((((_118 + 416u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u);
                             uint _22553 = min(asuint(asfloat(_54.Load<uint>((_260 >> 2u) * 4 + 0))), 999999u);
-                            uint _22571 = min(((WaveReadLaneFirst(_22535) + countbits(_22536.x & ((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))) * 12u), 2147483584u) >> 2u;
+                            uint _22571 = min(((WaveReadLaneFirst(_22535) + countbits(_22536.x & ((1u << WaveGetLaneIndex()) - 1u))) * 12u), 2147483584u) >> 2u;
                             heap_uav_raw(_22547).Store<uint>(shifted(_22547, _22571 * 4 + 0), (_22433 | _22434) | _22431);
                             heap_uav_raw(_22547).Store<uint>(shifted(_22547, (_22571 + 1u) * 4 + 0), _22432);
                             heap_uav_raw(_22547).Store<uint>(shifted(_22547, (_22571 + 2u) * 4 + 0), 0u);
@@ -7473,6 +7472,5 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
