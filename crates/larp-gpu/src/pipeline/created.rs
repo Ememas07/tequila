@@ -1157,7 +1157,7 @@ fn read_run_lines(mut reader: impl BufRead) -> (HashMap<Key, u32>, usize) {
 /// default [`COLD_AFTER_S`], [`TIGHT_COLD_AFTER_S`] on a card of at most
 /// [`TIGHT_CARD`]; at least [`LEAST_AFTER_S`]).
 pub(crate) mod cold {
-    use std::collections::HashMap;
+    use crate::host::FastMap;
     use std::sync::OnceLock;
 
     use super::Key;
@@ -1223,13 +1223,14 @@ pub(crate) mod cold {
     /// The tracked pipelines by key (module comment): the handle and its
     /// last draw.
     pub(crate) struct Cold<H> {
-        entries: HashMap<Key, (H, u64)>,
+        entries: FastMap<Key, (H, u64)>,
+        candidates: Vec<(u64, Key)>,
         swept_us: Option<u64>,
     }
 
     impl<H> Default for Cold<H> {
         fn default() -> Self {
-            Self { entries: HashMap::new(), swept_us: None }
+            Self { entries: FastMap::default(), candidates: Vec::new(), swept_us: None }
         }
     }
 
@@ -1261,18 +1262,25 @@ pub(crate) mod cold {
                 return 0;
             }
             self.swept_us = Some(now_us);
-            let mut cold: Vec<(u64, Key)> = self
-                .entries
-                .iter()
-                .filter(|(_, (_, last))| now_us.saturating_sub(*last) > after_us)
-                .map(|(&key, &(_, last))| (last, key))
-                .collect();
+            // Keep at most two batches of scratch even if an entire scene
+            // goes cold together. Reuse it on subsequent pressure ticks.
+            let cold = &mut self.candidates;
+            cold.clear();
+            for (&key, &(_, last)) in &self.entries {
+                if now_us.saturating_sub(last) > after_us {
+                    cold.push((last, key));
+                    if cold.len() == 2 * SWEEP_MOST {
+                        cold.select_nth_unstable_by_key(SWEEP_MOST, |&(last_us, _)| last_us);
+                        cold.truncate(SWEEP_MOST);
+                    }
+                }
+            }
             // The oldest first: only their last draws order them.
             if cold.len() > SWEEP_MOST {
                 cold.select_nth_unstable_by_key(SWEEP_MOST, |&(last_us, _)| last_us);
                 cold.truncate(SWEEP_MOST);
             }
-            for &(_, key) in &cold {
+            for &(_, key) in cold.iter() {
                 if let Some((handle, _)) = self.entries.remove(&key) {
                     retire(handle);
                 }

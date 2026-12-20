@@ -492,6 +492,10 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
     (class < POOL_CLASSES).then_some((class, cap))
 }
 
+// Bound the time spent detaching small blocks under the upload pool lock.
+const TRIM_BLOCKS: usize = 256;
+type TrimBatch = smallvec::SmallVec<[(usize, usize); TRIM_BLOCKS]>;
+
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
@@ -528,23 +532,22 @@ impl Pool {
 
     // Detach large classes first. Only blocks returned by their last owner
     // are in the free lists. Keep smaller blocks ready for the next burst.
-    fn trim_idle(&mut self, now: u64) -> Vec<(usize, Vec<usize>)> {
-        let mut removed = Vec::new();
+    fn trim_idle(&mut self, now: u64) -> TrimBatch {
+        let mut removed = TrimBatch::new();
         if self.bytes <= POOL_WARM_BYTES || now.saturating_sub(*self.idle_since.get_or_insert(now)) < POOL_IDLE_MS {
             return removed;
         }
         for (class, free) in self.free.iter_mut().enumerate().rev() {
-            if self.bytes <= POOL_WARM_BYTES {
+            if self.bytes <= POOL_WARM_BYTES || removed.len() == TRIM_BLOCKS {
                 break;
             }
             if free.is_empty() {
                 continue;
             }
             let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
-            let count = (self.bytes - POOL_WARM_BYTES).div_ceil(cap).min(free.len());
-            let blocks = if count == free.len() { std::mem::take(free) } else { free.split_off(free.len() - count) };
+            let count = (self.bytes - POOL_WARM_BYTES).div_ceil(cap).min(free.len()).min(TRIM_BLOCKS - removed.len());
+            removed.extend(free.drain(free.len() - count..).map(|at| (cap, at)));
             self.bytes -= count * cap;
-            removed.push((cap, blocks));
         }
         removed
     }
@@ -552,13 +555,20 @@ impl Pool {
 
 /// Called on the heap release worker. Deallocate outside the pool lock.
 pub(crate) fn trim_idle_read_pool() {
-    let removed = POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_idle(crate::host::now_ms());
-    for (cap, blocks) in removed {
-        let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-        for at in blocks {
+    let now = crate::host::now_ms();
+    loop {
+        let Ok(mut pool) = POOL.try_lock() else { return };
+        let removed = pool.trim_idle(now);
+        drop(pool);
+        let full = removed.len() == TRIM_BLOCKS;
+        for (cap, at) in removed {
+            let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
             // SAFETY: for_read allocated this class with this layout. Detaching
             // the returned block under the lock transfers sole ownership here.
             unsafe { std::alloc::dealloc(at as *mut u8, layout) };
+        }
+        if !full {
+            return;
         }
     }
 }
@@ -6781,6 +6791,25 @@ mod read_pool_tests {
     }
 
     #[test]
+    fn idle_sweep_chunks_small_blocks_and_stops_on_reuse() {
+        let mut pool = Pool::new();
+        let (class, cap) = class_of(4096).unwrap();
+        let warm = super::POOL_WARM_BYTES / cap;
+        let batch = super::TRIM_BLOCKS;
+        for at in 1..=warm + batch + 1 {
+            assert!(pool.give(class, cap, at));
+        }
+        assert!(pool.trim_idle(0).is_empty());
+        assert_eq!(pool.trim_idle(super::POOL_IDLE_MS).len(), batch);
+        assert_eq!(pool.bytes, (warm + 1) * cap);
+        assert_eq!(pool.take(class, cap), Some(warm + 1));
+        assert!(pool.give(class, cap, warm + 1));
+        assert!(pool.trim_idle(super::POOL_IDLE_MS).is_empty());
+        assert_eq!(pool.trim_idle(2 * super::POOL_IDLE_MS).as_slice(), [(cap, warm + 1)]);
+        assert_eq!(pool.bytes, super::POOL_WARM_BYTES);
+    }
+
+    #[test]
     fn idle_sweep_releases_largest_classes_first_and_restarts_on_activity() {
         let mut pool = Pool::new();
         let (small, cap) = class_of(8 << 20).unwrap();
@@ -6796,7 +6825,7 @@ mod read_pool_tests {
         assert!(pool.give(small, cap, 4));
         assert!(pool.trim_idle(20_100).is_empty());
         assert!(pool.trim_idle(30_099).is_empty());
-        assert_eq!(pool.trim_idle(30_100), [(big, vec![5])]);
+        assert_eq!(pool.trim_idle(30_100).as_slice(), [(big, 5)]);
         assert_eq!(pool.bytes, 32 << 20);
         assert!(pool.bytes <= crate::mips::POOL_WARM_BYTES);
         assert!(pool.trim_idle(u64::MAX).is_empty());
@@ -6807,7 +6836,7 @@ mod read_pool_tests {
         assert_eq!(pool.bytes, 0);
         assert!(pool.give(large, big, 6));
         assert!(pool.trim_idle(40_000).is_empty());
-        assert_eq!(pool.trim_idle(50_000), [(big, vec![6])]);
+        assert_eq!(pool.trim_idle(50_000).as_slice(), [(big, 6)]);
         assert_eq!(pool.bytes, 0);
     }
 

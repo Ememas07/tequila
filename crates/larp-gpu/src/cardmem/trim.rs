@@ -179,7 +179,9 @@ fn since_start_ms() -> u64 {
 }
 
 /// The live sources.
-struct Live;
+struct Live {
+    current: Option<super::Figures>,
+}
 
 impl Sources for Live {
     fn now_ms(&self) -> u64 {
@@ -201,7 +203,7 @@ impl Sources for Live {
     }
 
     fn sweep(&mut self) {
-        crate::ownedslab::sweep();
+        crate::ownedslab::sweep(self.current);
     }
 }
 
@@ -211,13 +213,18 @@ struct Said {
     releases: u64,
 }
 
-/// The last figures the layer looked at (no new DXGI query, no reset of the
-/// frame's placement accounting), or fresh ones when `fresh`.
-fn figures_readonly(fresh: bool) -> Option<super::Figures> {
-    if fresh {
-        return super::fresh_figures();
+/// Read the last sample without resetting frame placement accounting.
+/// If placement owns LOOK, query independently so a periodic cold pass
+/// still gets figures even during a refusal burst.
+fn figures_readonly(fresh: bool) -> (Option<super::Figures>, Live) {
+    if !fresh && let Ok(look) = super::LOOK.try_lock() {
+        let current = look.figures.filter(|_| {
+            super::sample_current(look.frame, look.at, crate::frame::current(), Instant::now())
+        });
+        return (look.figures, Live { current });
     }
-    super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).figures
+    let current = super::fresh_figures();
+    (current, Live { current })
 }
 
 // An explicit wake requests a fresh sample. Repeated commit refusals must
@@ -239,9 +246,9 @@ fn cold_mips_due(f: super::Figures, tier: Tier, dedicated: impl FnOnce() -> u64)
 }
 
 fn live_tick(at_once: bool, periodic: bool, tiered: bool, state: &mut State, said: &mut Said) {
-    let figures = figures_readonly(at_once);
+    let (figures, mut live) = figures_readonly(at_once);
     let load = figures.map(|f| Load { used: f.used, budget: f.budget });
-    let tick = step(state, load, &mut Live, tiered);
+    let tick = step(state, load, &mut live, tiered);
     let tier = tick.tier.unwrap_or(Tier::Calm);
     // Commit refusals can wake this thread repeatedly within one frame.
     // Only the regular worker tick does preventive cache maintenance.

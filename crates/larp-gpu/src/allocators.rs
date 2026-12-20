@@ -133,7 +133,8 @@ impl Drop for Pooled {
 /// What a list holds of the allocator it was opened on, until its recording
 /// is done with: dropped, it gives the allocator back.
 pub(crate) struct Lease {
-    pooled: Arc<Pooled>,
+    // Always present until Drop moves the lease's reference into the pool.
+    pooled: Option<Arc<Pooled>>,
     /// The list is recording (opened and not closed yet).
     recording: AtomicBool,
 }
@@ -142,18 +143,19 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            self.pooled.recording.store(false, Release);
+            self.pooled.as_ref().unwrap().recording.store(false, Release);
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        let pooled = self.pooled.take().unwrap();
         if *self.recording.get_mut() {
-            self.pooled.recording.store(false, Release);
+            pooled.recording.store(false, Release);
         }
-        if self.pooled.pins.release() {
-            self.pooled.clone().recycle();
+        if pooled.pins.release() {
+            pooled.recycle();
         }
     }
 }
@@ -763,9 +765,9 @@ fn open_with<T>(
             // The thread is ending: one allocator for this list alone.
             take(kind, frame, false, None)
         })?;
-    let lease = Lease { pooled, recording: AtomicBool::new(true) };
+    let lease = Lease { pooled: Some(pooled), recording: AtomicBool::new(true) };
     COUNTS[LISTS].fetch_add(1, Relaxed);
-    let made = with(&lease.pooled.allocator)?;
+    let made = with(&lease.pooled.as_ref().unwrap().allocator)?;
     Ok((lease, made))
 }
 

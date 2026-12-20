@@ -569,7 +569,10 @@ impl<H: Clone> Slabs<H> {
     fn collect_dirty(&self, dirty: &mut Vec<Arc<Slab<H>>>, gone: &mut Deferred<H>) {
         let older = self.older.iter().filter(|(_, slack)| slack.load(Relaxed) != 0).filter_map(|(w, _)| w.upgrade());
         for slab in self.now.iter().cloned().chain(older) {
-            if lock(&slab.free).dirty.bytes > 0 {
+            // Zeroing is opportunistic. A busy free list stays charged
+            // and will be revisited by the next placement or submission.
+            let dirty_now = slab.free.try_lock().is_ok_and(|free| free.dirty.bytes > 0);
+            if dirty_now {
                 dirty.push(slab);
             } else {
                 gone.push(slab);
@@ -741,6 +744,11 @@ fn bins_enabled() -> bool {
     })
 }
 
+fn active_card_slabs(bins: bool) -> impl Iterator<Item = &'static Mutex<Slabs<ID3D12Heap>>> {
+    let count = if bins { CLASSES } else { 0 };
+    [&SLABS.0, &UPLOADED.0].into_iter().chain(&OWNED_BINS[..count]).chain(&UPLOADED_BINS[..count])
+}
+
 /// `LARP_COPY_SLAB_BUDGET=1`: a new card heap only where the card's memory
 /// allows its growth (VODKA v0.7.7 `f6426ea`).
 fn budget_gate_enabled() -> bool {
@@ -796,20 +804,21 @@ fn spare_idle(f: crate::cardmem::Figures, tight: bool, level: u32, recovering: b
 }
 
 /// Sweep idle, unreferenced card heaps about once a second on the trim worker.
-pub(crate) fn sweep() {
+pub(crate) fn sweep(current: Option<crate::cardmem::Figures>) {
     if !enabled() {
         return;
     }
-    let Some(f) = crate::cardmem::figures() else { return };
+    let Some(f) = current.or_else(crate::cardmem::sweep_figures) else { return };
     let Some((ms, frames)) = spare_idle(
-        f, crate::cardmem::tight_budget(), crate::cardmem::pressure_level(), crate::cardmem::recovering(),
+        f, crate::cardmem::tight_budget_with(|| Some(f)), crate::cardmem::pressure_level(), crate::cardmem::recovering(),
     ) else { return };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
-    let mut gone = Vec::new();
-    let card = [&SLABS.0, &UPLOADED.0].into_iter().chain(&OWNED_BINS).chain(&UPLOADED_BINS);
-    for slabs in card {
+    let mut gone = Deferred::new();
+    for slabs in active_card_slabs(bins_enabled()) {
         if let Ok(mut locked) = slabs.try_lock() {
-            gone.extend(locked.take_idle(idle));
+            let spare = locked.take_idle(idle);
+            drop(locked);
+            gone.extend(spare);
         }
         // Pace the additional preventive sweep even with all size bins
         // enabled. The existing small-card and pressure sweeps stay full.
@@ -936,8 +945,7 @@ pub(crate) fn flush_zeros() {
     }
     let (mut dirty, mut gone) = (Vec::new(), Deferred::new());
     if idle {
-        let card = [&SLABS.0, &UPLOADED.0].into_iter().chain(&OWNED_BINS).chain(&UPLOADED_BINS);
-        for slabs in card {
+        for slabs in active_card_slabs(bins_enabled()) {
             if let Ok(locked) = slabs.try_lock() {
                 locked.collect_dirty(&mut dirty, &mut gone);
             }
@@ -1267,7 +1275,7 @@ impl Zeroer {
                 break;
             }
             let taken = {
-                let mut f = lock(&slab.free);
+                let Ok(mut f) = slab.free.try_lock() else { continue };
                 let before = f.dirty.bytes;
                 let taken = f.dirty.take_front(left);
                 let bytes = before - f.dirty.bytes;
@@ -2249,6 +2257,12 @@ mod tests {
     }
 
     #[test]
+    fn sweeps_visit_only_enabled_card_pools() {
+        assert_eq!(active_card_slabs(false).count(), 2);
+        assert_eq!(active_card_slabs(true).count(), 2 + 2 * CLASSES);
+    }
+
+    #[test]
     fn dirty_heaps_are_collected_for_zeroing_and_the_rest_let_go() {
         let c = counts();
         let mut slabs = Slabs::<u32>::with_capacity(c, CARD_HEAP);
@@ -2256,6 +2270,11 @@ mod tests {
         let kept = slabs.place(ALIGN, || unreachable!()).unwrap();
         drop(a.take_lease());
         let (mut dirty, mut gone) = (Vec::new(), Deferred::new());
+        let held = lock(&slabs.now.as_ref().unwrap().free);
+        slabs.collect_dirty(&mut dirty, &mut gone);
+        assert_eq!((dirty.len(), gone.len()), (0, 1));
+        drop(held);
+        gone.clear();
         slabs.collect_dirty(&mut dirty, &mut gone);
         assert_eq!((dirty.len(), gone.len()), (1, 0));
         drop((a, dirty));
