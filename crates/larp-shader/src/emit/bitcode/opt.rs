@@ -2665,6 +2665,11 @@ impl Module {
             if passes & IDIOMS != 0 && gfx10_idioms() && !load_retype_held() {
                 p.run(self, "retype_bitcast_loads", Self::retype_bitcast_loads);
             }
+            // After every pass that moves or rematerializes values: inverting
+            // a compare in place never lengthens a live range.
+            if passes & FOLD != 0 && !self.blocks.is_empty() {
+                p.run(self, "invert_negated_compares", Self::invert_negated_compares);
+            }
             if passes & (IDIOMS | FOLD) != 0
                 && p.run(self, "fold_exact_copies", Self::fold_exact_copies)
             {
