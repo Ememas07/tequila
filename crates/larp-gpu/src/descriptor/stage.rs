@@ -1942,13 +1942,14 @@ fn stage_fast_on() -> bool {
 
 #[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    touch_at(used, now, stage_fast_on());
+    touch_at(used, now, stage_fast_on);
 }
 
 #[inline]
-fn touch_at(used: &AtomicU64, now: u64, fast: bool) {
+fn touch_at(used: &AtomicU64, now: u64, fast: impl FnOnce() -> bool) {
     let prev = used.load(Relaxed);
-    if now > prev && (prev == 0 || !fast || now - prev >= 8) {
+    // Repeated binds in a frame need only the timestamp, not a config read.
+    if now > prev && (prev == 0 || now - prev >= 8 || !fast()) {
         used.fetch_max(now, Relaxed);
     }
 }
@@ -1956,13 +1957,14 @@ fn touch_at(used: &AtomicU64, now: u64, fast: bool) {
 #[test]
 fn stage_fast_coarsens_without_aging_newer_publications() {
     let used = AtomicU64::new(0);
-    touch_at(&used, 2, true);
-    touch_at(&used, 9, true);
+    touch_at(&used, 2, || unreachable!());
+    touch_at(&used, 2, || unreachable!());
+    touch_at(&used, 9, || true);
     assert_eq!(used.load(Relaxed), 2);
-    touch_at(&used, 10, true);
-    touch_at(&used, 1, true);
+    touch_at(&used, 10, || unreachable!());
+    touch_at(&used, 1, || unreachable!());
     assert_eq!(used.load(Relaxed), 10);
-    touch_at(&used, 11, false);
+    touch_at(&used, 11, || false);
     assert_eq!(used.load(Relaxed), 11);
 }
 
@@ -2262,9 +2264,11 @@ fn is_other(view: &View) -> bool {
 /// `make` made now.
 fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
-    let framed = with_mine(|m| {
+    // Mip records have no frame-heap address. Skip the per-thread set
+    // lock and frame/region refresh for those shared lookups, and resolve
+    // named addresses before taking the lock.
+    let framed = super::placed_address(i, generation).and_then(|address| with_mine(|m| {
         m.begin();
-        let address = super::placed_address(i, generation)?;
         if !within(&m.heap, address, address + 1) {
             return None;
         }
@@ -2294,7 +2298,7 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
             }
             Err(got) => got,
         })
-    });
+    }));
     if let Some(got) = framed {
         return got;
     }
