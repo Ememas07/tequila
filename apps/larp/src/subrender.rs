@@ -482,6 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn wave_stops_at_sentinel_even_inside_carried_credits() {
+        let ring = [10, 11, 12, 0, 14];
+        for carried in 0..=ring.len() {
+            let mut reads = 0;
+            let tasks: Vec<_> = unpinned_wave(ring.len(), carried, |j| {
+                reads += 1;
+                ring[j]
+            }).collect();
+            assert_eq!(reads, 4);
+            assert_eq!(tasks, &ring[carried.min(3)..3]);
+        }
+        assert_eq!(unpinned_wave(2, 1, |j| ring[j]).collect::<Vec<_>>(), [11]);
+    }
+
+    #[test]
+    fn already_ordered_wave_keeps_its_credits_and_fifo_tail() {
+        let tasks = [(8, 3500, 0), (6, 3500, 1), (7, 0, 2), (5, 3200, 3)];
+        let mut out = [0; 4];
+        assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 2, &mut out), 2);
+        assert_eq!(out, [8, 6, 7, 5]);
+    }
+
+    #[test]
     fn bounded_wave_matches_stable_heavy_sort_across_the_full_ring() {
         let tasks: Vec<_> = (0..128).map(|i| (i, ((i * 13) % 17) as u32 * 500, i as u8)).collect();
         for limit in [0, 1, 4, 7, 128] {
@@ -3204,6 +3227,13 @@ fn segment_prefix_bound(cached: u64, wave: u64, head: usize) -> Option<u32> {
     (distance(head) < distance(end)).then_some((cached & 0xffff) as u32)
 }
 
+/// Read each slot once under the queue lock. Check for the segment boundary
+/// before skipping credits so a pinned prefix can never cross a sentinel.
+#[inline]
+fn unpinned_wave(count: usize, carried: usize, read: impl FnMut(usize) -> usize) -> impl Iterator<Item = usize> {
+    (0..count).map(read).take_while(|&ptr| ptr != 0).skip(carried)
+}
+
 /// Orders a wave slice of `(task_ptr, weight_us, fifo_index)` into `out`
 /// according to `mode` and hoist `limit`, returning the number of hoisted tasks
 /// placed ahead of the FIFO remainder.
@@ -3237,6 +3267,14 @@ fn lpt_schedule_wave(tasks: &[(usize, u32, u8)], mode: LptMode, limit: usize, ou
             }
             winners[at] = j as u8;
         }
+    }
+    // Already ordered waves (including all-light waves) only need a copy.
+    // Their winning prefix still consumes the same hoist credits.
+    if winners[..n].iter().enumerate().all(|(j, &winner)| j == winner as usize) {
+        for (dst, task) in out.iter_mut().zip(tasks) {
+            *dst = task.0;
+        }
+        return n;
     }
     let mut chosen = 0u128;
     for (dst, &j) in out.iter_mut().zip(&winners[..n]) {
@@ -3567,11 +3605,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
             let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
 
             if count > 1 && count <= 120 && (read_idx + count) % 128 == write_idx % 128 {
-                let bounded = (0..count).take_while(|&j| ring.add((read_idx + 1 + j) & 127).read() != 0).count();
-                let pinned = carried.min(bounded);
-                let read_idx = read_idx + pinned;
-                let count = bounded - pinned;
-                let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                let wave = unpinned_wave(count, carried, |j| ring.add((read_idx + 1 + j) & 127).read());
+                // Only initialize the live prefix, usually a handful of entries.
+                let mut scratch = [std::mem::MaybeUninit::uninit(); 128];
+                let mut count = 0;
                 let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
                 let (allow_dep, cap_hoist, dep_mode_name) = hoist_dep_cfg();
                 let limit = initial_hoist_limit(mode, cap_hoist, room);
@@ -3581,9 +3618,8 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 let mut dep_zero = 0u32;
                 let mut dep_pos = 0u32;
                 let mut a1 = None;
-                for j in 0..count {
-                    let ptr = ring.add((read_idx + 1 + j) % 128).read();
-                    let weight: u32 = if ptr != 0 {
+                for ptr in wave {
+                    let weight: u32 = {
                         let phase = (ptr as *const usize).read();
                         if phase != 0 {
                             let dep_sem = (phase as *const usize).read();
@@ -3622,11 +3658,12 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                         } else {
                             0
                         }
-                    } else {
-                        0
                     };
-                    tasks[j] = (ptr, weight, j as u8);
+                    scratch[count].write((ptr, weight, count as u8));
+                    count += 1;
                 }
+                // SAFETY: count advances only after writing each consecutive slot.
+                let tasks = scratch[..count].assume_init_ref();
                 let reports = DEP_LOG_N.load(Ordering::Relaxed);
                 if dep_total > 0 && reports < LAST_DEP_REPORT {
                     let n = reports + 1;
@@ -3641,10 +3678,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                 }
 
                 let mut out: [usize; 128] = [0; 128];
-                let initial = lpt_schedule_wave(&tasks[..count], mode, limit, &mut out[..count]);
+                let initial = lpt_schedule_wave(tasks, mode, limit, &mut out[..count]);
 
                 if let Some(order) = order {
-                    let ready = tasks[..count].iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
+                    let ready = tasks.iter().filter(|t| t.1 != 0).map(|&(task, _, _)| {
                         (task, (task as *const usize).read())
                     });
                     order.order_wave(&mut out[..count], ready);
@@ -3658,7 +3695,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
 
                 for j in 0..count {
                     if out[j] != tasks[j].0 {
-                        ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                        ring.add((read_idx + 1 + carried + j) & 127).write(out[j]);
                     }
                 }
             }
