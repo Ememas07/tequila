@@ -75,19 +75,19 @@ pub(crate) struct Shader {
     /// First use by the pipeline workers, one bit each for the regular
     /// program and the pixel program with a quad mask. Updated under QUEUE.
     compile_started: std::sync::atomic::AtomicU8,
-    translated: OnceLock<Option<Translated>>,
+    translated: OnceLock<Option<Arc<Translated>>>,
     /// Pure translation without `shader_replace`, made only if D3D12 refuses a
     /// pipeline that used a shader replacement.
-    unreplaced: OnceLock<Option<Translated>>,
+    unreplaced: OnceLock<Option<Arc<Translated>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
-    quad: OnceLock<Option<Translated>>,
+    quad: OnceLock<Option<Arc<Translated>>>,
     /// The unpromoted (`lean`) translation ([`Shader::unpromoted_translated`]),
     /// made only for a pipeline over the 64-DWORD root budget. Its DXIL is
     /// shed with the others' ([`shed_dxil`]) and reloaded from the shader
     /// cache on demand ([`Shader::dxil_bytes_for`]).
-    unpromoted: OnceLock<Option<Translated>>,
+    unpromoted: OnceLock<Option<Arc<Translated>>>,
     /// The unpromoted quad mask variant, as `unpromoted`.
-    quad_unpromoted: OnceLock<Option<Translated>>,
+    quad_unpromoted: OnceLock<Option<Arc<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -327,9 +327,10 @@ impl Translated {
         KEPT[3].fetch_add(len, std::sync::atomic::Ordering::Relaxed);
         HELD_SINCE_SHED.fetch_add(1, Ordering::Relaxed);
     }
-    /// Returns the shared binding plan computed once for this translation.
-    pub(crate) fn plan(&self) -> Arc<host::Plan> {
-        Arc::clone(self.plan.get_or_init(|| Arc::new(host::Plan::of(self))))
+    /// Build a stage from an owned translation in canonical layout fixtures.
+    #[cfg(test)]
+    fn plan(self) -> host::StagePlan {
+        host::StagePlan::new(Arc::new(self))
     }
 }
 
@@ -441,6 +442,11 @@ impl Shader {
     /// translate is logged once.
     #[inline(always)]
     pub(crate) fn translated(&self) -> Option<&Translated> {
+        self.translated_shared().map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn translated_shared(&self) -> Option<&Arc<Translated>> {
         if let Some(t) = self.translated.get() {
             return t.as_ref();
         }
@@ -449,7 +455,7 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn translated_slow(&self) -> Option<&Translated> {
+    fn translated_slow(&self) -> Option<&Arc<Translated>> {
         timed(
             &self.translated,
             || {
@@ -579,6 +585,11 @@ impl Shader {
     /// replaced shader (e.g. an incompatible third-party shader pack).
     #[inline(always)]
     pub(crate) fn unreplaced_translated(&self) -> Option<&Translated> {
+        self.unreplaced_translated_shared().map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn unreplaced_translated_shared(&self) -> Option<&Arc<Translated>> {
         if let Some(t) = self.unreplaced.get() {
             return t.as_ref();
         }
@@ -587,7 +598,7 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn unreplaced_translated_slow(&self) -> Option<&Translated> {
+    fn unreplaced_translated_slow(&self) -> Option<&Arc<Translated>> {
         timed(&self.unreplaced, || {
             if self.container.is_empty() {
                 return None;
@@ -624,8 +635,13 @@ impl Shader {
     /// the other translations' ([`Shader::shed_unpromoted_if_safe`]).
     #[inline(always)]
     pub(crate) fn unpromoted_translated(&self, quad: bool) -> Option<&Translated> {
+        self.unpromoted_translated_shared(quad).map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn unpromoted_translated_shared(&self, quad: bool) -> Option<&Arc<Translated>> {
         if self.container.is_empty() {
-            return self.translated();
+            return self.translated_shared();
         }
         let slot = if quad { &self.quad_unpromoted } else { &self.unpromoted };
         if let Some(t) = slot.get() {
@@ -636,7 +652,7 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn unpromoted_translated_slow(&self, quad: bool) -> Option<&Translated> {
+    fn unpromoted_translated_slow(&self, quad: bool) -> Option<&Arc<Translated>> {
         let slot = if quad { &self.quad_unpromoted } else { &self.unpromoted };
         timed(slot, || {
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
@@ -675,6 +691,11 @@ impl Shader {
     /// sample mask are drawn whole. Each is said once.
     #[inline(always)]
     pub(crate) fn quad_translated(&self) -> Option<&Translated> {
+        self.quad_translated_shared().map(Arc::as_ref)
+    }
+
+    #[inline]
+    fn quad_translated_shared(&self) -> Option<&Arc<Translated>> {
         if let Some(t) = self.quad.get() {
             return t.as_ref();
         }
@@ -683,7 +704,7 @@ impl Shader {
 
     #[cold]
     #[inline(never)]
-    fn quad_translated_slow(&self) -> Option<&Translated> {
+    fn quad_translated_slow(&self) -> Option<&Arc<Translated>> {
         timed(
             &self.quad,
             || {
@@ -736,7 +757,7 @@ impl Shader {
 
 /// Only a read of the persisted variant can justify dropping the held bytes.
 fn shed_slot(
-    slot: &OnceLock<Option<Translated>>,
+    slot: &OnceLock<Option<Arc<Translated>>>,
     container: &[u8],
     quad: bool,
     probe: &dyn Fn(&[u8], bool) -> Option<Vec<u8>>,
@@ -765,7 +786,7 @@ pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
-fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Translated> {
+fn timed(cell: &OnceLock<Option<Arc<Translated>>>, init: impl FnOnce() -> Option<Translated>) -> Option<&Arc<Translated>> {
     if let Some(t) = cell.get() {
         return t.as_ref();
     }
@@ -773,7 +794,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
-        init()
+        init().map(Arc::new)
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -814,7 +835,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     };
     let dxil = Arc::from(std::mem::take(&mut host.dxil));
     let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let _ = translated.set(Some(Arc::new(Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -824,7 +845,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         replaced: false,
         dxil: Mutex::new(Some(dxil)),
         plan: OnceLock::new(),
-    }));
+    })));
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
@@ -1938,9 +1959,9 @@ mod shed_tests {
     }
     pub(super) fn shader(stage: &'static str, container: &[u8], normal: Option<Translated>, quad: Option<Translated>) -> Shader {
         let translated = OnceLock::new();
-        let _ = translated.set(normal);
+        let _ = translated.set(normal.map(Arc::new));
         let quad_lock = OnceLock::new();
-        let _ = quad_lock.set(quad);
+        let _ = quad_lock.set(quad.map(Arc::new));
         Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, compile_started: Default::default(), unreplaced: OnceLock::new(), quad: quad_lock, unpromoted: OnceLock::new(), quad_unpromoted: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
@@ -1949,6 +1970,22 @@ mod shed_tests {
             KEPT[3].fetch_sub(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    #[test]
+    fn stage_handles_share_the_selected_translation_across_dxil_shedding() {
+        let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let s = shader("pixel", b"stage", Some(translated(vec![1], false)), Some(translated(vec![2], false)));
+        let base = s.translated_shared().unwrap().clone();
+        let quad = s.quad_translated_shared().unwrap().clone();
+        let plan = host::StagePlan::new(quad.clone());
+        assert!(!Arc::ptr_eq(&base, &quad));
+        assert!(plan.tables.is_empty());
+        assert!(std::ptr::eq(&*quad, s.quad_translated().unwrap()));
+        assert_eq!(s.shed_dxil_if_safe_with(true, true, &|_, _| Some(vec![2])), Some(1));
+        assert!(quad.dxil.lock().unwrap().is_none());
+        assert_eq!(base.dxil.lock().unwrap().as_deref(), Some(&[1][..]));
+        rebalance(&base);
+    }
+
     #[test]
     fn shed_dxil_flag_parser_defaults_on_and_accepts_off_values() {
         assert!(shed_dxil_enabled_from(None));
@@ -2041,7 +2078,7 @@ mod shed_tests {
         rebalance(s.quad_translated().unwrap());
 
         let r = shader("pixel", b"fallback", Some(translated(vec![3], true)), None);
-        assert!(r.unreplaced.set(Some(translated(vec![4], false))).is_ok());
+        assert!(r.unreplaced.set(Some(Arc::new(translated(vec![4], false)))).is_ok());
         assert_eq!(r.shed_unreplaced_if_safe_with(true, &missing), None);
         assert_eq!(r.dxil_bytes_with(false, true, &unexpected).unwrap().as_ref(), &[4]);
         let persisted = |container: &[u8], quad: bool| {
@@ -2057,8 +2094,8 @@ mod shed_tests {
     fn unpromoted_dxil_is_shed_and_reloaded_from_its_own_cache_entry() {
         let _fixture = DXIL_FIXTURES.lock().unwrap_or_else(|e| e.into_inner());
         let s = shader("pixel", b"lean-container", None, None);
-        assert!(s.unpromoted.set(Some(translated(vec![7, 7, 7], false))).is_ok());
-        assert!(s.quad_unpromoted.set(Some(translated(vec![8, 8], false))).is_ok());
+        assert!(s.unpromoted.set(Some(Arc::new(translated(vec![7, 7, 7], false)))).is_ok());
+        assert!(s.quad_unpromoted.set(Some(Arc::new(translated(vec![8, 8], false)))).is_ok());
         // A stale or missing unpromoted entry keeps the held bytes.
         let stale = |_: &[u8], _: bool| Some(vec![0u8]);
         assert_eq!(s.shed_unpromoted_if_safe_with(false, true, &stale), None);
@@ -2090,8 +2127,8 @@ mod shed_tests {
         // Two shaders with the same short hash and stage keep distinct translations.
         let a = shader("pixel", b"lean-a", None, None);
         let b = shader("pixel", b"lean-b", None, None);
-        assert!(a.unpromoted.set(Some(translated(vec![1], false))).is_ok());
-        assert!(b.unpromoted.set(Some(translated(vec![2], false))).is_ok());
+        assert!(a.unpromoted.set(Some(Arc::new(translated(vec![1], false)))).is_ok());
+        assert!(b.unpromoted.set(Some(Arc::new(translated(vec![2], false)))).is_ok());
         assert_eq!(a.unpromoted_translated(false).unwrap().dxil.lock().unwrap().as_deref(), Some(&[1u8][..]));
         assert_eq!(b.unpromoted_translated(false).unwrap().dxil.lock().unwrap().as_deref(), Some(&[2u8][..]));
         rebalance(a.unpromoted_translated(false).unwrap());
@@ -2099,7 +2136,7 @@ mod shed_tests {
         // Dropping the shader drops its translations: nothing outlives it.
         let weak = {
             let s = Arc::new(shader("pixel", b"lean-c", None, None));
-            assert!(s.unpromoted.set(Some(translated(vec![3], false))).is_ok());
+            assert!(s.unpromoted.set(Some(Arc::new(translated(vec![3], false)))).is_ok());
             rebalance(s.unpromoted_translated(false).unwrap());
             Arc::downgrade(&s)
         };

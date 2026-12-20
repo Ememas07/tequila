@@ -30,12 +30,12 @@
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use smallvec::SmallVec;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -61,7 +61,7 @@ struct Pooled {
     lists: AtomicU32,
     /// Its resets since it was made ([`retire_after`]).
     resets: AtomicU32,
-    state: Mutex<Checkout>,
+    state: UnsafeCell<Checkout>,
 }
 
 // SAFETY: one thread owns the checkout and starts recordings. Release
@@ -73,7 +73,7 @@ unsafe impl Sync for Pooled {}
 
 /// One pin for the owning Taken (if any), plus one per live list.
 /// Only the owner adds pins, while still holding its own. This keeps the
-/// checkout lock off both the per-list claim and ordinary landing paths.
+/// checkout metadata off both the per-list claim and ordinary landing paths.
 #[derive(Default)]
 struct Pins(AtomicUsize);
 
@@ -116,7 +116,9 @@ impl Pooled {
     }
 
     fn recycle(self: Arc<Self>) {
-        let home = self.state.lock().unwrap_or_else(|e| e.into_inner()).home.take();
+        // SAFETY: the last pin acquired every prior release, including
+        // the owner's. The next checkout cannot start until free publishes.
+        let home = unsafe { (*self.state.get()).home.take() };
         let lists = self.lists.load(Relaxed);
         free(self, home, lists);
     }
@@ -186,14 +188,91 @@ struct Idle<T> {
     needs_reset: bool,
 }
 
+const EMPTY: u8 = 0;
+const BUSY: u8 = 1;
+const FULL: u8 = 2;
+
+/// A claim never spans driver work, a drop, or a second claim. On contention
+/// producers spill to another slot and consumers keep looking.
+struct Slot<T> {
+    state: AtomicU8,
+    value: UnsafeCell<Option<Idle<T>>>,
+}
+
+// SAFETY: only a successful transition to BUSY accesses value. Release
+// publishes the result to the next Acquire claim. Items move across threads.
+unsafe impl<T: Send> Sync for Slot<T> {}
+
+impl<T> Slot<T> {
+    fn new() -> Self {
+        Self { state: AtomicU8::new(EMPTY), value: UnsafeCell::new(None) }
+    }
+
+    fn offer(&self, entry: Idle<T>, affine: bool) -> Option<Idle<T>> {
+        let state = self.state.load(Relaxed);
+        if state == BUSY || (!affine && state == FULL)
+            || self.state.compare_exchange(state, BUSY, Acquire, Relaxed).is_err()
+        {
+            return Some(entry);
+        }
+        // SAFETY: exclusive BUSY claim. Keep a ready local over a lazy
+        // return, otherwise prefer the latest and pass on the old entry.
+        let slot = unsafe { &mut *self.value.get() };
+        let surplus = if entry.needs_reset && slot.as_ref().is_some_and(|old| !old.needs_reset) {
+            Some(entry)
+        } else {
+            slot.replace(entry)
+        };
+        self.state.store(FULL, Release);
+        surplus
+    }
+
+    fn take(&self) -> Option<Idle<T>> {
+        if self.state.load(Relaxed) != FULL || self.state.compare_exchange(FULL, BUSY, Acquire, Relaxed).is_err() {
+            return None;
+        }
+        // SAFETY: exclusive BUSY claim on a published value.
+        let entry = unsafe { (*self.value.get()).take() };
+        self.state.store(EMPTY, Release);
+        entry
+    }
+}
+
 struct FreeList<'a, T> {
-    items: Mutex<SmallVec<[Idle<T>; 1]>>,
+    slots: SmallVec<[Slot<T>; 1]>,
+    // A hint only. Racing publishers and consumers may change the order,
+    // but each slot independently transfers exactly one reservation.
+    newest: AtomicUsize,
     idle: &'a AtomicUsize,
 }
 
 impl<'a, T> FreeList<'a, T> {
     fn new(idle: &'a AtomicUsize) -> Self {
-        Self { items: Mutex::new(SmallVec::new()), idle }
+        Self::ring(idle, 1)
+    }
+
+    fn ring(idle: &'a AtomicUsize, capacity: usize) -> Self {
+        let slots = (0..capacity).map(|_| Slot::new()).collect();
+        Self { slots, newest: AtomicUsize::new(0), idle }
+    }
+
+    fn publish(&self, mut entry: Idle<T>, cap: usize) {
+        // The shared ring covers the entire kind's cap. Our reservation
+        // guarantees a vacancy, even counting in-progress claims. A miss
+        // means another worker moved the vacancy behind our scan.
+        debug_assert!(self.slots.len() >= cap);
+        loop {
+            let start = self.newest.load(Relaxed) + 1;
+            for i in (start..self.slots.len()).chain(0..start) {
+                match self.slots[i].offer(entry, false) {
+                    None => {
+                        self.newest.store(i, Relaxed);
+                        return;
+                    }
+                    Some(rest) => entry = rest,
+                }
+            }
+        }
     }
 
     fn put(&self, item: T, cap: usize, lazy: bool, reset: impl FnOnce(&T)) {
@@ -201,7 +280,7 @@ impl<'a, T> FreeList<'a, T> {
     }
 
     fn put_with_overflow(&self, item: T, cap: usize, lazy: bool, reset: impl FnOnce(&T), overflow: Option<&Self>) {
-        // Reserve before driver work and publication. Separate worker locks
+        // Reserve before driver work and publication. Independent workers
         // cannot overshoot this kind's shared cap, even on simultaneous returns.
         if self.idle.fetch_update(Relaxed, Relaxed, |n| (n < cap).then_some(n + 1)).is_err() {
             return;
@@ -209,21 +288,14 @@ impl<'a, T> FreeList<'a, T> {
         if !lazy {
             reset(&item);
         }
-        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         let entry = Idle { item, needs_reset: lazy };
-        if let Some(shared) = overflow.filter(|_| !items.is_empty()) {
-            // Prefer a ready allocator, then the newest. Transfer the other
-            // entry with its reservation and reset status, never nesting locks.
+        if let Some(shared) = overflow {
             debug_assert!(std::ptr::eq(self.idle, shared.idle));
-            let surplus = if lazy && !items[0].needs_reset {
-                entry
-            } else {
-                std::mem::replace(&mut items[0], entry)
-            };
-            drop(items);
-            shared.items.lock().unwrap_or_else(|e| e.into_inner()).push(surplus);
+            if let Some(surplus) = self.slots[0].offer(entry, true) {
+                shared.publish(surplus, cap);
+            }
         } else {
-            items.push(entry);
+            self.publish(entry, cap);
         }
     }
 
@@ -232,7 +304,17 @@ impl<'a, T> FreeList<'a, T> {
     }
 
     fn take(&self, reset: impl FnOnce(&T)) -> Option<T> {
-        let Idle { item, needs_reset } = self.items.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
+        let entry = if self.slots.len() == 1 {
+            self.slots[0].take()
+        } else {
+            let end = self.newest.load(Relaxed) + 1;
+            (0..end).rev().chain((end..self.slots.len()).rev()).find_map(|i| {
+                let entry = self.slots[i].take()?;
+                self.newest.store(if i == 0 { self.slots.len() - 1 } else { i - 1 }, Relaxed);
+                Some(entry)
+            })
+        };
+        let Idle { item, needs_reset } = entry?;
         self.idle.fetch_sub(1, Relaxed);
         if needs_reset {
             reset(&item);
@@ -245,14 +327,16 @@ impl<T> Drop for FreeList<'_, T> {
     fn drop(&mut self) {
         // Last strong reference, including any landing that upgraded a
         // weak home just before thread exit. Nothing can publish after this.
-        let items = self.items.get_mut().unwrap_or_else(|e| e.into_inner());
-        self.idle.fetch_sub(items.len(), Relaxed);
+        let held = self.slots.iter().filter(|s| s.state.load(Relaxed) == FULL).count();
+        self.idle.fetch_sub(held, Relaxed);
     }
 }
 
 type Pool = FreeList<'static, Arc<Pooled>>;
 static IDLE: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
-static FREE: std::sync::LazyLock<[Pool; 3]> = std::sync::LazyLock::new(|| IDLE.each_ref().map(Pool::new));
+static FREE: std::sync::LazyLock<[Pool; 3]> = std::sync::LazyLock::new(|| {
+    IDLE.each_ref().map(|idle| Pool::ring(idle, pool_limits().idle))
+});
 
 /// Defer driver work on callers that may be recording. The submit reaper
 /// already owns completed leases off the recording path (host/submit_workers.rs).
@@ -400,20 +484,20 @@ mod tests {
         let idle = AtomicUsize::new(0);
         let pool = FreeList::new(&idle);
         for i in 0..260 {
-            pool.put(i, 96, true, |_| unreachable!());
-            assert!(!pool.items.lock().unwrap().spilled());
+            pool.put(i, 1, true, |_| unreachable!());
+            assert!(!pool.slots.spilled());
             assert_eq!(pool.take(|_| {}), Some(i));
         }
     }
 
     #[test]
-    fn reset_once_outside_the_lock_and_only_on_demand_when_lazy() {
+    fn reset_once_outside_the_claim_and_only_on_demand_when_lazy() {
         for lazy in [false, true] {
             let idle = AtomicUsize::new(0);
-            let pool = FreeList::new(&idle);
+            let pool = FreeList::ring(&idle, 96);
             let mut reset = Vec::new();
             let mut driver = |item: &usize| {
-                assert!(pool.items.try_lock().is_ok());
+                assert!(pool.slots.iter().all(|s| s.state.load(Relaxed) != BUSY));
                 reset.push(*item);
             };
             for i in 0..50 {
@@ -422,7 +506,7 @@ mod tests {
             assert_eq!(reset.len(), if lazy { 0 } else { 50 });
             for i in (0..50).rev() {
                 let item = pool.take(|item| {
-                    assert!(pool.items.try_lock().is_ok());
+                    assert!(pool.slots.iter().all(|s| s.state.load(Relaxed) != BUSY));
                     reset.push(*item);
                 });
                 assert_eq!(item, Some(i));
@@ -436,8 +520,8 @@ mod tests {
     #[test]
     fn affine_stacks_share_capacity_and_release_it_after_the_last_landing() {
         let idle = AtomicUsize::new(0);
-        let home = Arc::new(FreeList::new(&idle));
-        let other = FreeList::new(&idle);
+        let home = Arc::new(FreeList::ring(&idle, 2));
+        let other = FreeList::ring(&idle, 2);
         let weak = Arc::downgrade(&home);
         home.put(1, 2, true, |_| unreachable!());
         other.put(2, 2, true, |_| unreachable!());
@@ -458,7 +542,7 @@ mod tests {
     fn affine_burst_prefers_ready_local_and_shares_surplus_without_double_reset() {
         let idle = AtomicUsize::new(0);
         let local = FreeList::new(&idle);
-        let shared = FreeList::new(&idle);
+        let shared = FreeList::ring(&idle, 3);
         let other = FreeList::new(&idle);
         let mut resets = Vec::new();
         for (item, lazy) in [(1, false), (2, false), (3, true)] {
@@ -467,8 +551,8 @@ mod tests {
                 3,
                 lazy,
                 |item| {
-                    assert!(local.items.try_lock().is_ok());
-                    assert!(shared.items.try_lock().is_ok());
+                    assert!(local.slots.iter().all(|s| s.state.load(Relaxed) != BUSY));
+                    assert!(shared.slots.iter().all(|s| s.state.load(Relaxed) != BUSY));
                     resets.push(*item);
                 },
                 Some(&shared),
@@ -489,7 +573,7 @@ mod tests {
     fn concurrent_affine_spills_share_one_reservation_per_idle_allocator() {
         for cap in [24, 96] {
             let idle = AtomicUsize::new(0);
-            let shared = FreeList::new(&idle);
+            let shared = FreeList::ring(&idle, cap);
             let stacks: [_; 8] = std::array::from_fn(|_| FreeList::new(&idle));
             std::thread::scope(|scope| {
                 for stack in &stacks {
@@ -502,13 +586,45 @@ mod tests {
                 }
             });
             assert_eq!(idle.load(Relaxed), cap);
-            let surplus = shared.items.lock().unwrap().len();
+            let surplus = shared.slots.iter().filter(|s| s.state.load(Relaxed) == FULL).count();
             assert!(surplus >= cap - stacks.len());
             drop(stacks);
             assert_eq!(idle.load(Relaxed), surplus);
             drop(shared);
             assert_eq!(idle.load(Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn ring_wraps_and_hands_off_each_reset_once_between_workers() {
+        let idle = AtomicUsize::new(0);
+        let ring = FreeList::ring(&idle, 24);
+        let resets = AtomicUsize::new(0);
+        let takes = AtomicUsize::new(0);
+        let reset = |_: &usize| {
+            resets.fetch_add(1, Relaxed);
+        };
+        ring.newest.store(21, Relaxed);
+        for id in 0..12 {
+            ring.put(id, 24, true, reset);
+        }
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for i in 0..267 {
+                        if let Some(id) = ring.take(reset) {
+                            takes.fetch_add(1, Relaxed);
+                            ring.put(id, 24, i % 2 == 0, reset);
+                        }
+                    }
+                });
+            }
+        });
+        let mut remaining = std::iter::from_fn(|| ring.take(reset)).collect::<Vec<_>>();
+        remaining.sort_unstable();
+        assert_eq!(remaining, (0..12).collect::<Vec<_>>());
+        assert_eq!(resets.load(Relaxed), takes.load(Relaxed) + 12);
+        assert_eq!(idle.load(Relaxed), 0);
     }
 
     #[test]
@@ -533,7 +649,7 @@ mod tests {
     #[test]
     fn concurrent_returns_do_not_exceed_the_shared_idle_limit() {
         let idle = AtomicUsize::new(0);
-        let stacks: [_; 8] = std::array::from_fn(|_| FreeList::new(&idle));
+        let stacks: [_; 8] = std::array::from_fn(|_| FreeList::ring(&idle, 96));
         std::thread::scope(|scope| {
             for stack in &stacks {
                 scope.spawn(move || {
@@ -678,7 +794,7 @@ fn take(kind: usize, frame: u64, taken: bool, home: Option<&Arc<Pool>>) -> windo
                 pins: Pins::default(),
                 lists: AtomicU32::new(0),
                 resets: AtomicU32::new(0),
-                state: Mutex::default(),
+                state: UnsafeCell::default(),
             })
         }
     };
@@ -686,13 +802,14 @@ fn take(kind: usize, frame: u64, taken: bool, home: Option<&Arc<Pool>>) -> windo
     pooled.recording.store(true, Relaxed);
     pooled.pins.start(taken);
     pooled.lists.store(1, Relaxed);
-    let mut state = pooled.state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: new or exclusively removed from an idle slot with Acquire.
+    // No other thread can receive a lease until this checkout returns.
+    let state = unsafe { &mut *pooled.state.get() };
     state.home = home.map(Arc::downgrade);
     if state.frame != Some(frame) {
         state.frame = Some(frame);
         COUNTS[USED].fetch_add(1, Relaxed);
     }
-    drop(state);
     Ok(pooled)
 }
 

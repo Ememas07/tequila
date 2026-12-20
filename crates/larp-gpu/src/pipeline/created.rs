@@ -241,8 +241,36 @@ struct Noted {
     fresh_shaders: Vec<Arc<Shader>>,
 }
 
-// A first draw need not wait for a creation to serialize its stream or
-// grow the much larger shader and creation sets.
+// Only the checkpoint side deduplicates history. Each Pending sends at
+// most once (the winning first request), even across recording workers.
+type DrawHint = (Key, Option<Key>);
+
+struct History {
+    tx: std::sync::mpsc::Sender<DrawHint>,
+    inbox: Mutex<Inbox>,
+}
+
+struct Inbox {
+    rx: std::sync::mpsc::Receiver<DrawHint>,
+    hints: Hints,
+}
+
+impl History {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self { tx, inbox: Mutex::new(Inbox { rx, hints: Hints::default() }) }
+    }
+
+    fn collect(&self) -> std::sync::MutexGuard<'_, Inbox> {
+        let mut guard = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
+        let Inbox { rx, hints } = &mut *guard;
+        for (key, base) in rx.try_iter() {
+            hints.record(key, base);
+        }
+        guard
+    }
+}
+
 #[derive(Default)]
 struct Hints {
     quads: crate::host::FastSet<Key>,
@@ -252,7 +280,7 @@ struct Hints {
 }
 
 static NOTED: std::sync::LazyLock<Mutex<Noted>> = std::sync::LazyLock::new(Mutex::default);
-static HINTS: std::sync::LazyLock<Mutex<Hints>> = std::sync::LazyLock::new(Mutex::default);
+static HISTORY: std::sync::LazyLock<History> = std::sync::LazyLock::new(History::new);
 
 /// The title created the pipeline with `key`, described by `record`, of
 /// `shaders`: put aside for the next save, with the containers of its
@@ -285,7 +313,7 @@ impl Hints {
     }
 }
 
-/// Publish both preload hints for a variant under one lock. The drawn
+/// Publish both preload hints for a variant in one message. The drawn
 /// file uses the variant key, the quad file its base pipeline's key.
 pub(super) fn note_drawn(key: &str, quad_base: Option<&str>) {
     if super::blobs::dir().is_none() {
@@ -293,7 +321,27 @@ pub(super) fn note_drawn(key: &str, quad_base: Option<&str>) {
     }
     let key = Key::of(key);
     let base = quad_base.map(Key::of);
-    HINTS.lock().unwrap_or_else(|e| e.into_inner()).record(key, base);
+    // The static receiver lives for the process. No checkpoint lock on a bind.
+    let _ = HISTORY.tx.send((key, base));
+}
+
+#[test]
+fn draws_during_checkpoint_are_collected_once_at_the_next_snapshot() {
+    let history = History::new();
+    let (base, variant) = (Key([1; 16]), Key([2; 16]));
+    history.tx.send((base, None)).unwrap();
+    let mut snapshot = history.collect();
+    assert_eq!(std::mem::take(&mut snapshot.hints.fresh_drawn), [base]);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| history.tx.send((variant, Some(base))).unwrap());
+        }
+    });
+    assert!(snapshot.hints.fresh_quads.is_empty());
+    drop(snapshot);
+    let next = history.collect();
+    assert_eq!(next.hints.fresh_drawn, [variant]);
+    assert_eq!(next.hints.fresh_quads, [base]);
 }
 
 #[test]
@@ -316,7 +364,7 @@ pub(crate) fn waiting() -> bool {
             return true;
         }
     }
-    let h = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+    let h = &HISTORY.collect().hints;
     !h.fresh_quads.is_empty() || !h.fresh_drawn.is_empty()
 }
 
@@ -535,11 +583,11 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             Err(e) => return Some(Err(e)),
         },
     };
-    // Take one consistent snapshot. Only the saver needs both locks,
-    // and only to move four buffers, before doing any file work.
+    // Collect draws before taking the creation snapshot. A later draw
+    // stays queued for the next checkpoint, even during file writes.
     let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+        let hints = &mut HISTORY.collect().hints;
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
@@ -571,7 +619,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
             noted.fresh.extend::<Vec<_>>(new);
         }
-        let mut hints = HINTS.lock().unwrap_or_else(|e| e.into_inner());
+        let hints = &mut HISTORY.inbox.lock().unwrap_or_else(|e| e.into_inner()).hints;
         hints.fresh_quads.extend(new_quads);
         hints.fresh_drawn.extend(new_drawn);
     };

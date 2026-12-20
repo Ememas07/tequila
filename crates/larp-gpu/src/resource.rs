@@ -424,15 +424,15 @@ pub(crate) fn target_format(format: u32) -> u32 {
 
 /// Whether the host copy of the title texture `this` is in a stand-in
 /// format ([`target_format`]): its texels are not laid out as the title's.
+#[inline]
 pub(crate) fn stands_in(this: This) -> bool {
     if this.is_null() {
         return false;
     }
-    let own = pc_format(resource(this).desc.format);
-    target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+    let r = resource(this);
+    let own = pc_format(r.desc.format);
+    let target = target_format(own);
+    target != own && hosted(r).is_some_and(|(host, _)| host.format == target)
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -814,13 +814,15 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
+#[inline]
 pub(crate) fn view_format(this: This) -> Option<u32> {
     // First: a view of no resource (a typed null view) has none.
-    let host = host_resource(this)?;
-    let own = pc_format(resource(this).desc.format);
-    // SAFETY: a live resource.
-    let format = unsafe { host.GetDesc() }.Format.0 as u32;
-    // A stand-in target is typed.
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    let format = hosted(r)?.0.format;
+    let own = pc_format(r.desc.format);
     (format != own && format != target_format(own)).then_some(own)
 }
 
@@ -1369,6 +1371,8 @@ pub(crate) struct HostTexture {
     /// changes): what the list's moves and [`HostTexture::title_written`]
     /// read in place of asking the texture (`GetDesc`) at every use.
     flags: u32,
+    /// Actual format, including typeless copies and driver-specific stand-ins.
+    format: u32,
     /// Whether its contents come from title memory ([`fills`]), for the
     /// memory line ([`census`]).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -2124,6 +2128,7 @@ impl HostTexture {
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
+            format: desc.Format.0 as u32,
             filled: false,
             fed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -4438,6 +4443,8 @@ mod lookup_tests {
                     for _ in 0..1024 {
                         assert_eq!(buffer_bytes(this), Some((address as *mut u8, 137)));
                         assert!(!title_fills(this));
+                        assert_eq!(view_format(this), None);
+                        assert!(!stands_in(this));
                         assert!(host_side(this).is_none());
                         assert!(twin_resource(this).is_none());
                         assert!(twin_plane_resource(this).is_none());
