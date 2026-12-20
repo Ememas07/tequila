@@ -60,14 +60,14 @@ Built on v0.4.3, with VODKA v0.8.0/v0.8.1 and larp-more-better v0.7.0 work adapt
 - **DualSense:** speaker peak limiter and live controller lighting.
 
 ### Opt-in, off by default
-- Raw sun and lamp shadows for Ray Reconstruction (`LARP_RAW_SHADOWS=1`), submit-ahead worker (`LARP_SUBMIT_AHEAD=1`), RenoDX HDR hook (`LARP_RENODX=1`), offline achievements.
+- Raw sun and lamp shadows for Ray Reconstruction (`LARP_RAW_SHADOWS=1`) and the RR guide decode fix (`LARP_RR_GUIDE_DECODE=1`), adapted from NEAT v0.2.0; submit-ahead worker (`LARP_SUBMIT_AHEAD=1`), RenoDX HDR hook (`LARP_RENODX=1`), offline achievements.
 
 ### Known issues
 - Some tiled cloud / sky rectangles can still appear: the same issue is open upstream in VODKA.
 - ASI mods turn off the job-system CPU hooks (as in 0.4.3), so a little more CPU use with mods.
 
 ### Credits
-Thanks to **Devcloud**, **saintsrfb**, **Dark**, **Wr250r**, **exotxmarzog** & **Aces** for testing the 0.5.0 builds, to **skuza** (VODKA) for fixes adapted from VODKA v0.8.0/v0.8.1, to **larp-more-better** for its v0.7.0 fixes, and to every contributor in [ATTRIBUTION.md](ATTRIBUTION.md).
+Thanks to **Devcloud**, **saintsrfb**, **Dark**, **Wr250r**, **exotxmarzog** & **Aces** for testing the 0.5.0 builds, to **skuza** (VODKA) for fixes adapted from VODKA v0.8.0/v0.8.1, to **larp-more-better** for its v0.7.0 fixes, to **NEAT** (clemthohere) for the Ray Reconstruction raw shadows, to **sov87** for the weather fix, and to every contributor in [ATTRIBUTION.md](ATTRIBUTION.md).
 
 ## v0.4.3 (2026-12-19) — T-pose fix, DLSS 5 back, black squares fix
 
