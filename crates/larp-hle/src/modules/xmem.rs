@@ -578,13 +578,23 @@ impl Section {
         let at = match wanted.filter(|&i| i < n && free(places, i)) {
             Some(i) => i,
             None => {
-                while places.next < n && !free(places, places.next) {
-                    places.next += 1;
+                // All bits below next are occupied permanently. Skip full
+                // words when a long run of preferred offsets precedes a gap.
+                while places.next < n {
+                    let word = places.next / 64;
+                    let used = places.taken[word].trailing_ones() as usize;
+                    places.next = word * 64 + used;
+                    if used < 64 {
+                        break;
+                    }
                 }
                 places.next.min(n.saturating_sub(1))
             }
         };
         places.taken[at / 64] |= 1 << (at % 64);
+        if at == places.next {
+            places.next += 1;
+        }
         at
     }
 }
@@ -2207,6 +2217,18 @@ mod placeholder_tests {
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         let committed = Box::new([AtomicU64::new(u64::MAX)]);
         Arc::new(Section(handle, committed, size, Mutex::default(), false))
+    }
+
+    #[test]
+    fn fallback_placement_skips_full_words_without_missing_holes() {
+        let section = section(131);
+        let mut places = Places::default();
+        for i in (1..131).rev().filter(|&i| i != 127 && i != 129) {
+            assert_eq!(section.take(&mut places, Some(i)), i);
+        }
+        assert_eq!(section.take(&mut places, None), 0);
+        assert_eq!(section.take(&mut places, Some(3)), 127);
+        assert_eq!(section.take(&mut places, Some(131)), 129);
     }
 
     #[test]

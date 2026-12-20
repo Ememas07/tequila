@@ -690,15 +690,19 @@ fn enqueue(
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
     let commands = state.commands;
     drop(state);
-    // Never bypass an outstanding decode on this stream. The connection
-    // result queue still enforces FIFO across different streams.
-    let inline_notify = matches!(command, Command::Notify) && previous.is_none();
     // A packet cannot overtake its activation (#3858). Wait only for the
     // previous send on this stream, never for the worker to finish decoding.
     // The common single-producer path observes an already published marker.
-    if let Some(previous) = previous {
+    let notify = matches!(command, Command::Notify);
+    let inline_notify = if let Some(previous) = previous {
         previous.dispatched.wait();
-    }
+        // A completed tail can still be awaiting dequeue. A notification
+        // needs no worker in that case. Pending tails stay on the same
+        // worker and the connection result queue retains FIFO order.
+        notify && previous.is_done()
+    } else {
+        notify
+    };
     let job = Job {
         shared: Arc::clone(&connection.shared),
         stream,
@@ -1646,6 +1650,34 @@ mod tests {
             processing_length: 0,
             processing: std::ptr::null_mut(),
         }
+    }
+
+    #[test]
+    fn notifications_skip_the_worker_only_after_the_stream_tail_completes() {
+        let (handle, _) = connect(DECODE_OPUS, 0, RESULT_EVENT);
+        // SAFETY: test owns the connection until disconnect below.
+        let connection = unsafe { &*handle };
+        let mut pending = Vec::new();
+        for sequence in 0..3 {
+            let cmd = CommandId { sequence, ..id(NOTIFY, 0) };
+            assert_eq!(enqueue(connection, cmd, Command::Notify, |_, job| {
+                assert_eq!(job.inline_notify, sequence != 1);
+                pending.push(job);
+            }), S_OK);
+            if sequence != 0 {
+                for job in pending.drain(..) {
+                    super::run(job);
+                }
+            }
+        }
+        for sequence in 0..3 {
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+            // SAFETY: successful dequeue initialized the result.
+            let actual = unsafe { out.assume_init() }.id.sequence;
+            assert_eq!(actual, sequence);
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 
     #[test]
