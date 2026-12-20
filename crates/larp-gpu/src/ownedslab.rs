@@ -150,6 +150,15 @@ impl FreeList {
             return true;
         }
         let Some(end) = at.checked_add(len) else { return false };
+        // Adjacent retirements in placement order extend the last range
+        // directly while the lease holds the slab lock.
+        if let Some((start, bytes)) = self.ranges.last_mut()
+            && *start + *bytes == at
+        {
+            *bytes += len;
+            self.bytes += len;
+            return true;
+        }
         let i = self.ranges.partition_point(|&(a, _)| a < at);
         let before = i.checked_sub(1).map(|p| self.ranges[p]);
         if before.is_some_and(|(a, l)| a + l > at) || self.ranges.get(i).is_some_and(|&(a, _)| a < end) {
@@ -364,7 +373,9 @@ impl<H> Drop for Slab<H> {
         self.counts.kept.fetch_sub(self.capacity, Relaxed);
         self.counts.reserved.fetch_sub(self.capacity, Relaxed);
         let dirty = self.free.get_mut().unwrap_or_else(|e| e.into_inner()).dirty.bytes;
-        self.counts.dirty.fetch_sub(dirty, Relaxed);
+        if dirty != 0 {
+            self.counts.dirty.fetch_sub(dirty, Relaxed);
+        }
     }
 }
 
@@ -605,10 +616,15 @@ impl<H: Clone> Slabs<H> {
         // GPL-3.0-or-later). The first that fits exactly, or that has at
         // most a quarter of its bytes left, ends the search: a load placing
         // thousands of copies a frame does not lock every heap for each.
-        self.older.retain(|(w, _)| w.strong_count() > 0);
         let mut best: Option<(u64, Arc<Slab<H>>)> = None;
-        let older = self.older.iter().filter(|(_, slack)| slack.load(Relaxed) >= bytes).filter_map(|(w, _)| w.upgrade());
-        for slab in self.now.iter().cloned().chain(older) {
+        // Prune on rotation, not on every grant. Peek before upgrading:
+        // if every older slab is full, take from the current one under
+        // one lock. No temporary strong reference can die under this lock.
+        let mut candidates = self.older.iter().filter(|(_, slack)| slack.load(Relaxed) >= bytes).peekable();
+        let only_current = candidates.peek().is_none();
+        let older = candidates.filter_map(|(w, _)| w.upgrade());
+        let current = self.now.iter().filter(|slab| slab.slack.load(Relaxed) >= bytes).cloned();
+        for slab in current.chain(older) {
             let left = {
                 let mut free = lock(&slab.free);
                 let left = free.slack();
@@ -617,7 +633,7 @@ impl<H: Clone> Slabs<H> {
                     gone.push(slab);
                     continue;
                 }
-                if self.older.is_empty() || left == bytes || left <= slab.capacity / 4 {
+                if only_current || left == bytes || left <= slab.capacity / 4 {
                     let got = slab.take(&mut free, bytes, want);
                     drop(free);
                     let Some((at, dirty)) = got else {
@@ -650,6 +666,7 @@ impl<H: Clone> Slabs<H> {
             gone.push(slab);
         }
         // A new heap. The one placed in now stays where copies hold it.
+        self.older.retain(|(w, _)| w.strong_count() > 0);
         if let Some(old) = self.now.take() {
             self.older.push((Arc::downgrade(&old), old.slack.clone()));
             gone.push(old);
@@ -1558,6 +1575,18 @@ mod tests {
     // ----- Free lists -----
 
     #[test]
+    fn adjacent_returns_extend_only_the_tail_and_reject_overflow() {
+        let mut f = FreeList::default();
+        for at in [0, 3, 4, 5] {
+            assert!(f.give(at * ALIGN, ALIGN));
+        }
+        assert_eq!(f.ranges, [(0, ALIGN), (3 * ALIGN, 3 * ALIGN)]);
+        assert!(!f.give(6 * ALIGN, u64::MAX));
+        assert!(!f.give(5 * ALIGN, ALIGN));
+        assert_eq!(f.bytes, 4 * ALIGN);
+    }
+
+    #[test]
     fn free_ranges_coalesce_with_both_neighbours() {
         let mut f = FreeList::default();
         assert!(f.give(4 * ALIGN, ALIGN));
@@ -1786,6 +1815,19 @@ mod tests {
         assert_eq!((big.1, big.2.dirty), (4 * ALIGN, true));
         assert_eq!(lock(&slab.free).dirty.bytes, 0);
         drop((small, big));
+    }
+
+    #[test]
+    fn full_current_slab_rotates_without_a_redundant_hold() {
+        let mut slabs = Slabs::<u32>::with_capacity(counts(), ALIGN);
+        let first = slabs.place(ALIGN, || Some(1)).unwrap();
+        let second = slabs.place_with_gone(ALIGN, Want::Any, false, || Some(2));
+        assert_eq!(second.placed.as_ref().unwrap().0, 2);
+        assert_eq!(second.gone.len(), 1);
+        drop((first, second));
+        let third = slabs.place(ALIGN, || Some(3)).unwrap();
+        assert_eq!(third.0, 3);
+        assert_eq!(slabs.older.len(), 1, "rotation prunes expired entries");
     }
 
     #[test]

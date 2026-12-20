@@ -1035,9 +1035,7 @@ fn host_memory_mb() -> [Option<u64>; 4] {
 /// (LarpCity PR #5691.)
 fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, interval: BudgetWindow) {
     let mb = |b: u64| b >> 20;
-    let (heaps, taken) = crate::texheap::blocks()
-        .zip(crate::texheap::bytes())
-        .map_or((0, 0), |([_, pooled, all], [_, taken])| (pooled, taken.saturating_sub(all.saturating_sub(pooled))));
+    let [_, heaps, _, taken] = crate::texheap::blocks().unwrap_or_default();
     let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
     let a = crate::hostmem::now();
     let pools = a
@@ -1223,21 +1221,23 @@ pub fn texture_drop_status() -> String {
 /// are counted once in `crate::ownedslab::reserved` (VODKA v0.8.0
 /// `cardmem.rs`, GPL-3.0-or-later).
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
+    may_grow_after(look(), || crate::texheap::bytes().map(|[heaps, _]| heaps), crate::ownedslab::reserved(), bytes)
 }
 
 /// [`may_grow`] given the look, the texture heaps' bytes now and the copy
 /// heaps reserved now.
-fn may_grow_after(l: Look, heaps: Option<u64>, slabs: u64, bytes: u64) -> bool {
+fn may_grow_after(l: Look, heaps: impl FnOnce() -> Option<u64>, slabs: u64, bytes: u64) -> bool {
     let Some(f) = l.figures else { return true };
-    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(l.heaps));
     let target = f.target().saturating_sub(l.first_load.headroom(f.budget, first_load_asked()));
+    // Heap growth can only add to the charge. Skip D3D12MA's budget lock
+    // when the placement already fails, but always price it before admitting.
+    let grown = || heaps().map_or(0, |heaps| heaps.saturating_sub(l.heaps));
     fits_growth(target, f.used, l.placed, grown, slabs.saturating_sub(l.slabs), bytes)
 }
 
-fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, slabs: u64, bytes: u64) -> bool {
-    u128::from(used) + u128::from(placed) + u128::from(grown) + u128::from(slabs) + u128::from(bytes)
-        <= u128::from(target)
+fn fits_growth(target: u64, used: u64, placed: u64, grown: impl FnOnce() -> u64, slabs: u64, bytes: u64) -> bool {
+    let charge = u128::from(used) + u128::from(placed) + u128::from(slabs) + u128::from(bytes);
+    charge <= u128::from(target) && charge + u128::from(grown()) <= u128::from(target)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -1616,7 +1616,10 @@ fn rollback_tick(card: Option<Figures>, [heaps, taken]: [u64; 2]) {
     let budget = pressure_figures(card).map_or(0, |f| f.budget);
     let delay = if card.is_some_and(|f| f.trim_cold()) { ROLLBACK_WARM_MS } else { ROLLBACK_IDLE_MS };
     let on = r.step(crate::host::now_ms(), budget, heaps, taken, crate::texheap::block(), delay);
-    if on != ROLLING_BACK.swap(on, Relaxed) {
+    // This mutex serializes the only writers. Leave the cache line shared
+    // with the mip worker on steady frames.
+    if on != idle_rollback() {
+        ROLLING_BACK.store(on, Relaxed);
         tracing::debug!(
             on,
             stranded_mb = heaps.saturating_sub(taken) >> 20,
@@ -1757,8 +1760,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let named: u64 = by.iter().sum();
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
-    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        let taken = crate::texheap::bytes().map_or(0, |[_, taken]| taken.saturating_sub(all.saturating_sub(pooled)));
+    let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, taken]| {
         let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
         format!(
             "; the streamed textures' heaps: {blocks} blocks ({} MB pooled, {} MB of them taken), {} MB in heaps of one \
@@ -1833,16 +1835,26 @@ mod tests {
 
     #[test]
     fn growth_counts_copies_since_sample() {
-        assert!(fits_growth(100, 70, 10, 15, 0, 5));
-        assert!(!fits_growth(100, 70, 10, 15, 0, 6));
-        assert!(fits_growth(100, 70, 0, 15, 0, 6));
-        assert!(!fits_growth(100, 70, 0, 15, 1, 15));
-        assert!(!fits_growth(u64::MAX, u64::MAX, 1, 0, 0, 1));
+        assert!(fits_growth(100, 70, 10, || 15, 0, 5));
+        assert!(!fits_growth(100, 70, 10, || 15, 0, 6));
+        assert!(fits_growth(100, 70, 0, || 15, 0, 6));
+        assert!(!fits_growth(100, 70, 0, || 15, 1, 15));
+        assert!(!fits_growth(u64::MAX, u64::MAX, 1, || 0, 0, 1));
     }
 
     /// A look past the first load (no first-load headroom).
     fn settled(figures: Option<Figures>) -> Look {
         Look { figures, first_load: FirstLoad { near_at: None, done: true }, ..Look::default() }
+    }
+
+    #[test]
+    fn impossible_growth_and_missing_figures_skip_allocator_queries() {
+        let f = Figures { budget: 15 * GIB, system: 15 * GIB, used: 14 * GIB };
+        let room = f.target() - f.used;
+        assert!(!may_grow_after(settled(Some(f)), || unreachable!(), 1, room));
+        assert!(may_grow_after(settled(None), || unreachable!(), 0, GIB));
+        assert!(!may_grow_after(settled(Some(f)), || Some(1), 0, room));
+        assert!(may_grow_after(settled(Some(f)), || Some(0), 0, room));
     }
 
     #[test]
@@ -1854,12 +1866,12 @@ mod tests {
         let at_look = GIB;
         let heaps = Some(at_look + grown);
         let mut l = Look { heaps: at_look, ..settled(Some(f)) };
-        assert!(may_grow_after(l, heaps, 0, room - grown));
+        assert!(may_grow_after(l, || heaps, 0, room - grown));
         l.placed = 1;
-        assert!(!may_grow_after(l, heaps, 0, room - grown));
-        assert!(may_grow_after(l, heaps, 0, room - grown - 1));
+        assert!(!may_grow_after(l, || heaps, 0, room - grown));
+        assert!(may_grow_after(l, || heaps, 0, room - grown - 1));
         // No figures: the system reports none, so growth is allowed.
-        assert!(may_grow_after(settled(None), heaps, u64::MAX, u64::MAX));
+        assert!(may_grow_after(settled(None), || heaps, u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -1868,12 +1880,12 @@ mod tests {
         let mut f = Figures { budget: 8 * GIB, system: 8 * GIB, used: 0 };
         f.used = f.target() - slab - 3;
         let l = Look { slabs: GIB, heaps: GIB, placed: 1, ..settled(Some(f)) };
-        assert!(may_grow_after(l, Some(GIB + 2), GIB, slab));
-        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, slab));
-        assert!(may_grow_after(l, Some(GIB + 2), GIB + slab, 0));
-        assert!(!may_grow_after(l, Some(GIB + 2), GIB + slab, 1));
+        assert!(may_grow_after(l, || Some(GIB + 2), GIB, slab));
+        assert!(!may_grow_after(l, || Some(GIB + 2), GIB + slab, slab));
+        assert!(may_grow_after(l, || Some(GIB + 2), GIB + slab, 0));
+        assert!(!may_grow_after(l, || Some(GIB + 2), GIB + slab, 1));
         // Slabs let go since the look are no room of their own.
-        assert!(may_grow_after(l, Some(GIB + 2), 0, slab));
+        assert!(may_grow_after(l, || Some(GIB + 2), 0, slab));
     }
 
     #[test]
@@ -1961,8 +1973,8 @@ mod tests {
         f.used = f.target() - FIRST_LOAD_HEADROOM;
         let loading = Look { figures: Some(f), ..Look::default() };
         let after = settled(Some(f));
-        assert!(!may_grow_after(loading, None, 0, 1));
-        assert!(may_grow_after(after, None, 0, FIRST_LOAD_HEADROOM));
+        assert!(!may_grow_after(loading, || None, 0, 1));
+        assert!(may_grow_after(after, || None, 0, FIRST_LOAD_HEADROOM));
         let f = Figures { used: 4 * GIB, ..f };
         let (loading, after) = (Look { figures: Some(f), ..loading }, settled(Some(f)));
         assert_eq!(loading.room(f, 0), after.room(f, 0) - FIRST_LOAD_HEADROOM);

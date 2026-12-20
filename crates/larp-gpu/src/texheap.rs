@@ -307,11 +307,20 @@ fn sparse_limit(last: &AtomicU64, frame: u64, cap: usize, paced: bool) -> Option
     }).ok().map(|_| cap.min(CALM_HEAPS))
 }
 
+// A scene change can leave every movable heap just above half full.
+// Spend one in four idle scans on those sources. Count actual scans,
+// since a worker that wakes only on odd frames would miss a frame mask.
+fn idle_cutoff(pass: &std::cell::Cell<u8>, cutoff: u64) -> u64 {
+    let next = (pass.get() + 1) % 4;
+    pass.set(next);
+    if next == 0 { cutoff.max(625) } else { cutoff }
+}
+
 /// The heaps of the pools for textures that are no targets that hold at
 /// most `most_milli` thousandths of their size, those that hold least first
 /// (at most `cap`), and the free bytes of the other heaps of those pools.
 /// (LarpCity PR #5691: heap compaction.)
-pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+pub(crate) fn sparse(most_milli: u64, cap: usize, idle: bool) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     static LAST_CALM: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
@@ -320,7 +329,15 @@ pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
         crate::cardmem::pressure_level(),
         crate::cardmem::recovering(),
     );
-    let cap = sparse_limit(&LAST_CALM, frame, cap, paced)?;
+    let cap = sparse_limit(&LAST_CALM, frame, cap, paced || idle)?;
+    let most_milli = if idle {
+        thread_local! {
+            static PASS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        PASS.with(|pass| idle_cutoff(pass, most_milli))
+    } else {
+        most_milli
+    };
     let mut heaps = vec![0u64; cap];
     let (mut count, mut free) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
@@ -425,15 +442,9 @@ fn compaction_wanted_with(
     block != 0 && free / blocks >= block && (over || idle || free >= preventive)
 }
 
-/// The pools' heaps, their count and bytes, and the bytes of all the
-/// allocator's heaps (the rest are heaps of one texture); `None` before
-/// the first texture. A pass over the heaps: for a line, not a frame.
-pub(crate) fn blocks() -> Option<[u64; 3]> {
-    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
-}
-
-/// Same pass, including allocated bytes for compaction.
-pub(crate) fn block_usage() -> Option<[u64; 4]> {
+/// Count, capacity, total heap bytes and occupied pool bytes. Derive
+/// occupancy from the same budget query, including during concurrent frees.
+pub(crate) fn blocks() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
@@ -441,12 +452,22 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
         larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
     }
-    Some([count, pooled, all, taken])
+    Some([count, pooled, all, taken.saturating_sub(all.saturating_sub(pooled))])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_scans_periodically_drain_half_full_heaps_without_an_extra_scan() {
+        let pass = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            for expected in [500, 500, 500, 625] {
+                assert_eq!(idle_cutoff(&pass, 500), expected);
+            }
+        }
+    }
 
     #[test]
     fn preventive_scans_page_sources_without_starving_coalesced_wakes() {

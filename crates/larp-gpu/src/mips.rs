@@ -800,10 +800,10 @@ impl PendingOps {
         end
     }
 
-    fn extend(&mut self, ops: impl IntoIterator<Item = Op>, upgrade: bool) {
+    fn extend(&mut self, ops: impl IntoIterator<Item = Op>, required: bool) {
         let start = self.ops.len();
         self.ops.extend(ops);
-        if !upgrade {
+        if required {
             self.required.extend(start..self.ops.len());
         }
     }
@@ -863,8 +863,8 @@ static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 static OPS: OpQueue = OpQueue::new();
 
-fn queue(ops: impl IntoIterator<Item = Op>, upgrade: bool) {
-    OPS.publish(|queued| queued.extend(ops, upgrade));
+fn queue(ops: impl IntoIterator<Item = Op>, required: bool) {
+    OPS.publish(|queued| queued.extend(ops, required));
 }
 
 fn optional_upgrade(shown: Option<&(u32, Arc<Shape>, Arc<Hosted>)>, first: u32) -> bool {
@@ -933,7 +933,7 @@ fn discard_superseded_uploads(ops: &mut [Op]) {
             let key = Arc::as_ptr(into) as usize;
             if let Some(batch) = untile {
                 later.extend(batch.copies().map(|(sub, _)| (key, sub)));
-            } else {
+            } else if !later.is_empty() {
                 copies.retain(|&(sub, _)| !later.contains(&(key, sub)));
             }
         }
@@ -1899,8 +1899,12 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows
         // (one take of the queue's lock for the buffer's ops).
-        let upgrade = optional_upgrade(r.shown.as_ref(), new.0);
-        queue(d.upload.into_iter().chain(d.gpu), upgrade);
+        if d.upload.is_some() || !d.gpu.is_empty() {
+            // With pacing disabled every drain sends everything. Avoid
+            // visibility probes and a parallel vector of required indices.
+            let required = pace_budget() != 0 && !optional_upgrade(r.shown.as_ref(), new.0);
+            queue(d.upload.into_iter().chain(d.gpu), required);
+        }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -3131,7 +3135,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
             queued.loaded_show(handle, &hosted);
         }
         crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-        queued.extend(ops, optional_upgrade(r.shown.as_ref(), first));
+        queued.extend(ops, pace_budget() != 0 && !optional_upgrade(r.shown.as_ref(), first));
     });
 }
 
@@ -4027,7 +4031,9 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let card_over = compaction_pressure(figures, always || recovery)?;
     let level = crate::cardmem::pressure_level();
     let cutoff = sparse_cutoff(mode, budget, card_over || level > 0, recovery, crate::frame::current());
-    let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS)?;
+    let idle = mode == CompactionMode::Worker && budget > 12 << 30 && budget <= 16 << 30
+        && !card_over && level == 0 && !recovery && crate::cardmem::idle_rollback();
+    let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS, idle)?;
     if ids.is_empty() || free == 0 {
         return None;
     }
@@ -4443,7 +4449,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 OPS.publish(|queued| {
                     queued.loaded_show(handle, &hosted);
                     crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                    queued.extend([upload, Op::Shows { handle, hosted }], false);
+                    queued.extend([upload, Op::Shows { handle, hosted }], pace_budget() != 0);
                 });
             }
         }
@@ -4561,7 +4567,7 @@ fn publish_loaded_detile(
             if let Some(upload) = upload {
                 OPS.publish(|queued| {
                     queued.loaded_show(handle, hosted);
-                    queued.extend([upload, Op::Shows { handle, hosted: hosted.clone() }], false);
+                    queued.extend([upload, Op::Shows { handle, hosted: hosted.clone() }], pace_budget() != 0);
                 });
             } else {
                 // No copy will initialize the heap. Future objects and
@@ -5568,9 +5574,9 @@ fn streamed_sw4kb_mixed_upload_roundtrip() {
             // dispatch when both land before the same drain.
             let older = vec![0x8d; bytes.len()];
             let prior = detile(&shape, &hosted, (0, 3), 0, &older, false, None, DETILED_BYTES, false, false);
-            queue(prior.upload, false);
+            queue(prior.upload, pace_budget() != 0);
         }
-        queue(d.upload.into_iter().chain(d.gpu), false);
+        queue(d.upload.into_iter().chain(d.gpu), pace_budget() != 0);
         let list = host.new_list().unwrap();
         list.note_gpu_work();
         list.close();
@@ -5610,6 +5616,16 @@ mod pace_tests {
     fn must(mut p: Paced) -> Paced {
         p.must = true;
         p
+    }
+
+    #[test]
+    fn unpaced_publication_preserves_order_without_required_indices() {
+        let mut pending = PendingOps::new();
+        let changes = [7, 8].map(|handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(0) });
+        pending.extend(changes, false);
+        assert_eq!(pending.required.capacity(), 0);
+        assert!(matches!(drain(&mut pending, 0).as_slice(), [Op::Shows { handle: 7, .. }, Op::Shows { handle: 8, .. }]));
+        assert!(pending.held.is_empty());
     }
 
     #[test]
@@ -5773,8 +5789,8 @@ mod pace_tests {
 
         let mut pending = PendingOps::new();
         let change = |handle| Op::Shows { handle, hosted: Hosted::for_compaction_test(handle) };
-        pending.extend([change(1)], optional_upgrade(Some(&shown), 1));
-        pending.extend([change(2)], optional_upgrade(None, 0));
+        pending.extend([change(1)], !optional_upgrade(Some(&shown), 1));
+        pending.extend([change(2)], !optional_upgrade(None, 0));
         // Simulate one previously held op and a fresh first upload that
         // landed before its handle could publish Shows.
         let mut ops = [upload(3, MB), upload(1, MB), upload(2, 64 * MB)];
