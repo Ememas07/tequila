@@ -91,7 +91,8 @@ float horizonTap(Search s, float2 offset, float horizon)
     float3 delta = float3(mad(ray, z, -s.origin.xy), mad(s.scale, inv, -s.origin.z));
     float cosine = orderedDot(delta.yxz, s.eye.yxz);
     float r = approxInvLength(delta.yxz);
-    float fade = abs(delta.z) * s.falloff;
+    // Squaring removes the sign without changing the rounded magnitude.
+    float fade = delta.z * s.falloff;
     return mad(mad(-r, cosine, horizon), saturate(fade * fade), r * cosine);
 }
 
@@ -373,8 +374,12 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
         if (f.weight > 0)
         {
             float inv = 1.0f / f.weight;
-            float3 mean = product3(f.dir, inv);
-            float len = product(f.lengthSum, inv);
+            // A positive tap weight is at least 2^-48: near cancellation
+            // the two FP32 factors in tapWeight have at most 48 product
+            // bits. The sum's reciprocal is finite, so zero needs no guard
+            // until the final rsqrt, where a zero vector is possible.
+            float3 mean = f.dir * inv;
+            float len = f.lengthSum * inv;
             other = product3(len * mean, rsqrt(orderedDot(mean.yxz, mean.yxz)));
         }
         if (needHistory)
