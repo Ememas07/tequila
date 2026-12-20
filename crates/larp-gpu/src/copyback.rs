@@ -399,11 +399,7 @@ pub(crate) fn behind<'a>(
     });
     // written() takes the deferred lock again for each list it visits.
     // A list with no keys cannot supply a source, even for an owed copy.
-    let kept = if buffers::will_copy(&textures) {
-        buffers::written(texture_writers)
-    } else {
-        Vec::new()
-    };
+    let kept = buffers::written(texture_writers, &textures);
     // readbacks::copies groups all lists by live object generation and
     // clips before joined(). The same intervals drive GPU copies and CPU
     // landing, so neither side can overwrite a gap between writes.
@@ -432,34 +428,20 @@ pub(crate) fn behind<'a>(
     let mut to = Vec::new();
     let mut from = Vec::new();
     for copy in unique_sources(&kept) {
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if there.is_empty() {
-            continue;
-        }
-        moved.push(Arc::as_ptr(copy) as usize);
-        if to.is_empty() {
-            // Reuse the first bracket directly for the common single source.
-            (to, from) = (there, back);
-        } else {
-            to.extend(there);
-            from.extend(back);
+        let before = to.len();
+        crate::barriers::append_scoped_bracket(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut to, &mut from);
+        if before != to.len() {
+            moved.push(Arc::as_ptr(copy) as usize);
         }
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
-    // The textures are live (the runs and the work hold them).
-    crate::barriers::record_textures(list, &to);
-    // Keep the buffer UAV dependency ahead of both sets of staging copies.
-    // This leaves CopyBufferRegion and CopyTextureRegion contiguous, with
-    // no layout restore or global UAV barrier between them. Both still
-    // complete in the original submission's final fence group.
-    // One call for the submission. record emits one UAV wait for all
-    // nonempty ranges, then one CopyBufferRegion per joined interval.
-    if !buffer_copies.is_empty() {
+    // The source dependencies share one Barrier call. No barrier or
+    // layout return between the two kinds of staging copy.
+    crate::barriers::record_copyback(list, &mut to, &mut from, buffer_copies.iter().map(readbacks::Back::source), || {
         readbacks::record(list, &buffer_copies);
-    }
-    buffers::record(list, &kept);
-    crate::barriers::record_textures(list, &from);
+        buffers::record(list, &kept);
+    });
     tail.finish_mark();
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);

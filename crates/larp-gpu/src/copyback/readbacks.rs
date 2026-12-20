@@ -449,6 +449,12 @@ pub(crate) struct Back {
 }
 
 impl Back {
+    /// One source per live generation, including diagnostic comparisons.
+    /// All intervals in a generation share its buffer dependency.
+    pub(super) fn source(&self) -> &ID3D12Resource {
+        &self.shadow.buffer
+    }
+
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
@@ -526,19 +532,16 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Back> 
     out
 }
 
-/// Records `copies` on `list`, behind what the submission's shaders wrote.
+/// The caller established the copy-source dependency alongside the
+/// texture brackets. Keep the GPU intervals identical to CPU landing.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Back]) {
-    if copies.is_empty() {
-        return;
-    }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                list.CopyBufferRegion(&c.buffer, from as u64, c.source(), from as u64, (to - from) as u64);
             }
         }
     }
