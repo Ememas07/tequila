@@ -42,14 +42,16 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     [loop]
     do
     {
-        uint2 cell = uint2(i % 10, i / 10);
-        uint slot = cell.y * pitch + cell.x;
+        // For i < 100 the excess over i/10 is < 0.06, so the floor is exact.
+        uint row = (i * 103u) >> 10;
+        uint2 cell = uint2(mad(row, 0u - 10u, i), row);
+        uint slot = mad(row, pitch - 10, i);
         int2 p = border + cell;
         uint bits = material.Load(int3(p, 0)).y;
         // One nibble per low-three-bit material ID, low to high:
         // 8, 1, 4, 8, 8, 1, 8, 8.
         tileMask[slot] = (0x88188418u >> ((bits & 7) * 4)) & 15;
-        bool valid = all(p >= 0) && !any(vp.xy <= float2(p));
+        bool valid = and(all(p >= 0), !any(vp.xy <= float2(p)));
         tileDepth[slot] = valid ? depth.Load(int3(p, 0)).x : farthest;
         i += 64;
     } while (i < 100);
@@ -57,7 +59,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 
     uint2 local = uint2(lane & 7, lane >> 3);
     uint2 pixel = origin + local;
-    uint base = local.y * pitch + local.x;
+    uint base = mad(local.y, pitch, local.x);
     uint mask = 0;
     float nearest = farthest;
     int winner = -4; // Pack the signed x offset above the two row bits.
