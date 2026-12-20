@@ -305,8 +305,9 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
     uint table0 = ud[1].x, table1 = ud[1].y;
 
     // 0x1c-0x68: the tile's word, at the constants' z * w - 1 - group in the list.
-    uint4 c0 = table_cbv(table_entry(table1, 128u), 0u);
-    View tiles = view_of(table_slot(table1, 96u));
+    uint2 tileSlots = table_lists.Load2(((table1 + 96u) >> 5u) << 2u);
+    uint4 c0 = table_cbv(tileSlots.y, 0u);
+    View tiles = view_of(min(tileSlots.x, NULL_SLOT));
     uint tile = c0.w * c0.z + ~(group_id.x + ud[1].w);
     uint word = uav(tiles.slot).Load(at(tiles, tile * 4u));
     if (word == 0xffffffffu) return;
@@ -326,7 +327,7 @@ void main(uint3 group_id : SV_GroupID, uint t : SV_GroupIndex)
         g.views = view_of(table_slot(table0, 1280u));
         g.decals = view_of(table_slot(table0, 544u));
         g.decal_boxes = table_slot(table0, 1888u);
-        g.c1 = table_cbv(table_entry(table1, 128u), 1u);
+        g.c1 = table_cbv(tileSlots.y, 1u);
         hit = pixel_hit(g, px, py, table_slot(table1, 32u));
 
         // 0x16c0-0x16e8: the tile's mask, all ones.
