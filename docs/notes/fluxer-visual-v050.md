@@ -13,17 +13,35 @@ the entire destination footprint for CPU delivery. For an 80×4 RGBA8
 footprint and a 2×2 copy, only eight bytes in each of two rows are defined.
 The old landing loop copied 320 bytes in each of four rows. Unwritten bytes
 could replace valid title data. The fix limits delivery to the copied extent
-while retaining full row and slice strides. A null box assumes the full
-destination as before. Direct GPU copies bypass that CPU loop.
+while retaining full row and slice strides. Direct GPU copies bypass that
+CPU loop.
 
 Record front camera → selfie → front camera and check the saved photo.
 If only the live preview fails, trace its RTV, subsequent SRV and any
 `CopyResource` or texture-to-texture copy first. Check for
 `render target: no recorded view` and `a copy between a stand-in target and
 title-format texels skipped`. Those warnings are rate limited. Correlate
-resource identities before attributing a failure. A readback explanation
-requires a smaller source box, CPU landing and a later consumer of the
-overwritten bytes. A tiny exposure readback alone does not establish that.
+resource identities before attributing a failure. To confirm an overwrite,
+identify a smaller copy, CPU delivery and a later read of the overwritten
+bytes. A tiny exposure readback alone does not establish that.
+
+### Black attachment in Jason's reply to Lucia (v0.5.1)
+
+At `127a263`, `644d066` handled explicit boxes at destination (0, 0, 0).
+Two other cases remained. A null box copies the selected source subresource,
+which can be smaller than the destination. The follow-up queries its layout
+before CPU delivery. A nonzero destination used to fail with
+`a destination corner other than the footprint's`. Both GPU paths now
+forward the coordinates and CPU delivery uses the corresponding block
+column, row and slice.
+
+Compare a newly taken photo in the gallery, the reply thumbnail and the
+opened attachment. If only the thumbnail fails, trace the smaller mip or
+atlas region through its last write and the message UI's SRV. Match the
+diagnostic `read back of` source subresource, destination coordinates, box
+and extent to the photo before attributing a black attachment to readback.
+If the pixels are correct at CPU delivery, inspect the subsequent upload,
+mip generation and sampled view. No attachment-specific trace was available.
 
 The automatic discard clear requires pooled storage and a qualifying
 undefined discard into shader use. Trace the actual subresource and its last
