@@ -1105,8 +1105,13 @@ fn take_range(free: &mut std::ops::Range<u64>, bytes: u64) -> Option<u64> {
 }
 
 fn reserve<T>(bytes: u64, batch: bool, mut allocate: impl FnMut(u64) -> Option<T>) -> Option<(T, u64)> {
-    if batch && bytes <= SPLIT_BYTES && let Some(slot) = allocate(BATCH_BYTES) {
-        return Some((slot, BATCH_BYTES));
+    // Include multi-record draws and guarded dispatches when at least
+    // four requests fit. Avoid stranding a partial record on each refill.
+    if batch && bytes != 0 && bytes <= BATCH_BYTES / 4 {
+        let size = if bytes <= SPLIT_BYTES { BATCH_BYTES } else { BATCH_BYTES / bytes * bytes };
+        if let Some(slot) = allocate(size) {
+            return Some((slot, size));
+        }
     }
     // If growth failed, the exact request may still fit the old buffer.
     Some((allocate(bytes)?, bytes))
@@ -1133,6 +1138,7 @@ impl Recording {
     }
 
     fn slot(&mut self, list: &HostList, bytes: u64, first: bool) -> Option<(ID3D12Resource, u64, u64)> {
+        use windows::core::Interface;
         if let Some(s) = &mut self.scratch
             && let Some(at) = take_range(&mut s.free, bytes)
         {
@@ -1142,11 +1148,27 @@ impl Recording {
         let _zone = larp_tracy::zone_fine!("indirect: reserve scratch");
         // Don't spend a batch on a one-off clamp or on every worker handoff.
         let ((buffer, at), reserved) = reserve(bytes, !first && self.batch, |n| list.indirect_slot(n))?;
+        let end = at.checked_add(reserved)?;
+        if !at.is_multiple_of(4) {
+            return None;
+        }
+        // On refill the old reference proves identity, base address and
+        // hot-buffer eligibility. Keep it and return the new reference
+        // from indirect_slot, avoiding both driver queries and a COM clone.
+        if let Some(s) = &mut self.scratch
+            && buffer.as_raw() == s.buffer.as_raw()
+        {
+            s.gpu.checked_add(end)?;
+            if reserved > bytes {
+                s.free = at + bytes..end;
+            }
+            self.batch &= end <= HOT_BYTES - BATCH_BYTES;
+            return Some((buffer, at, s.gpu + at));
+        }
         // SAFETY: the list owns the whole reservation in this live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        let end = at.checked_add(reserved)?;
         gpu.checked_add(end)?;
-        if !valid_root(gpu) || !at.is_multiple_of(4) {
+        if !valid_root(gpu) {
             return None;
         }
         if reserved > bytes {
@@ -1342,6 +1364,33 @@ mod guarded_tests {
         }
         assert_eq!(take_range(&mut second, 16), None);
         assert_eq!(cursor, 2 * BATCH_BYTES);
+    }
+
+    #[test]
+    fn medium_clamps_share_whole_reservations_with_exact_fallback() {
+        for bytes in [80, 96, 128, 160, BATCH_BYTES / 4] {
+            let mut requests = Vec::new();
+            let mut free = 0..0;
+            let mut cursor = 0;
+            for i in 0..32 {
+                let at = take_range(&mut free, bytes).unwrap_or_else(|| {
+                    let (at, len) = reserve(bytes, true, |n| {
+                        requests.push(n);
+                        let at = cursor;
+                        cursor += n;
+                        Some(at)
+                    }).unwrap();
+                    free = at..at + len;
+                    take_range(&mut free, bytes).unwrap()
+                });
+                assert_eq!(at, i * bytes);
+            }
+            assert!(requests.len() <= 8);
+            assert!(requests.iter().all(|n| *n <= BATCH_BYTES && n % bytes == 0));
+            assert_eq!(reserve(bytes, true, |n| (n == bytes).then_some(0)), Some((0, bytes)));
+        }
+        let large = BATCH_BYTES / 4 + 4;
+        assert_eq!(reserve(large, true, Some), Some((large, large)));
     }
 
     #[test]

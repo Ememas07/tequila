@@ -1712,6 +1712,12 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    // Monotonic for this recording. Pre-mark, close and urgent can all
+    // visit it, but only the first submitter needs to dirty the cache line.
+    fn mark_required(&self) -> bool {
+        !self.required.load(Acquire) && !self.required.swap(true, AcqRel)
+    }
+
     /// No chunk escaped the front. A null back is omitted by submitted().
     fn mark_empty_done(&self) {
         let mut inner = held(&self.inner);
@@ -2661,7 +2667,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
 /// lists (after it detached their host lists).
 pub(crate) struct Translated {
     lists: Vec<This>,
-    _kept: Vec<Arc<Recording>>,
+    _kept: Vec<Option<Arc<Recording>>>,
 }
 
 impl std::ops::Deref for Translated {
@@ -2726,7 +2732,7 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
                 && !r.done()
             {
                 priority.get_or_insert_with(Submission::begin);
-                marked_any |= !r.required.swap(true, AcqRel);
+                marked_any |= r.mark_required();
             }
         }
         if marked_any {
@@ -2743,7 +2749,7 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
         // Workers may take work while this loop closes the rest of the batch.
         if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
-            if !r.required.swap(true, AcqRel) {
+            if r.mark_required() {
                 mark_required_gen();
             }
         }
@@ -2798,7 +2804,7 @@ impl Closed {
         }
         let mut marked = false;
         for rec in &self.pending {
-            marked |= !rec.required.swap(true, AcqRel);
+            marked |= rec.mark_required();
         }
         if marked {
             mark_required_gen();
@@ -2845,7 +2851,7 @@ impl Closed {
     /// translated to its end: the second half of [`submitted`], on whichever
     /// thread waits (the title's, or `larp-submit-ahead`'s).
     pub(crate) fn wait(self) -> Translated {
-        let Closed { t0: thin_t0, closed_us, lists, mut out, slots, mut pending, priority, here, promoted } = self;
+        let Closed { t0: thin_t0, closed_us, lists, mut out, mut slots, mut pending, priority, here, promoted } = self;
         let wait_t0 = std::time::Instant::now();
         let threshold = trace_us();
         let by_size = largest_first();
@@ -3001,16 +3007,17 @@ impl Closed {
         // Resolve placeholders in submission order in the original output buffer.
         // Only a missing translated list removes a slot, so written never passes i.
         let mut written = 0;
-        let mut kept = Vec::with_capacity(slots.len());
-        for (i, slot) in slots.into_iter().enumerate() {
+        // Keep the original slots alive through detach. Only a missing
+        // back drops its reference here, as before.
+        for (i, slot) in slots.iter_mut().enumerate() {
             let list = match slot {
                 None => out[i],
                 Some(recording) => {
                     let back = recording.back();
                     if back.is_null() {
+                        *slot = None;
                         continue;
                     }
-                    kept.push(recording);
                     back
                 }
             };
@@ -3036,7 +3043,7 @@ impl Closed {
                 t.report(thin_t0);
             }
         }
-        Translated { lists: out, _kept: kept }
+        Translated { lists: out, _kept: slots }
     }
 }
 
@@ -4418,11 +4425,23 @@ mod scheduler_tests {
         let mut translated = finished(back_ptr);
         let gap: This = (&raw mut *missing).cast_const().cast();
         let front: This = (&raw mut *translated).cast_const().cast();
-        assert_eq!(
-            submitted(&[gap, direct_ptr, front, gap, std::ptr::null(), front]),
-            [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
-        );
+        let closed = close(&[gap, direct_ptr, front, gap, std::ptr::null(), front], true);
+        let storage = closed.slots.as_ptr();
+        let result = closed.wait();
+        assert_eq!(result.lists, [direct_ptr, back_ptr, std::ptr::null(), back_ptr]);
+        assert_eq!(result._kept.as_ptr(), storage);
+        assert_eq!(result._kept.iter().flatten().count(), 2);
         assert!(submitted(&[gap]).is_empty());
+    }
+
+    #[test]
+    fn only_one_submitter_marks_a_shared_recording_required() {
+        let rec = job(false);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| rec.mark_required());
+            assert_ne!(rec.mark_required(), other.join().unwrap());
+        });
+        assert!(!rec.mark_required());
     }
 
     #[test]
