@@ -5369,23 +5369,25 @@ type MadeView = (Kept, u32, u8, Option<BufferCopy>);
 
 // Per-list weak copy memo from larp-more-better v0.6.3 (GPL-3.0-or-later).
 fn parse_copy_memo(raw: Option<&str>) -> bool {
-    raw.map(str::trim).is_some_and(|v| {
-        v.eq_ignore_ascii_case("1")
-            || v.eq_ignore_ascii_case("on")
-            || v.eq_ignore_ascii_case("true")
-            || v.eq_ignore_ascii_case("yes")
-    })
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !(v.eq_ignore_ascii_case("0")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")),
+    }
 }
 
-/// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
-/// is enabled (`LARP_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
+/// Whether per-list thread-local buffer copy memoization (`find_in_list`)
+/// is enabled (`LARP_COPY_MEMO`, default on; `0`/`off`/`false`/`no` disables).
 pub(crate) fn copy_memo() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
-        if on {
-            tracing::info!("descriptor: LARP_COPY_MEMO=1, per-list weak shadow copy memo enabled");
-        }
+        tracing::info!(
+            on,
+            "descriptor: per-list weak shadow copy memo (LARP_COPY_MEMO, default on; 0 disables)"
+        );
         on
     })
 }
@@ -7263,14 +7265,14 @@ mod tests {
     }
 
     #[test]
-    fn copy_memo_defaults_off_and_honors_enable_values() {
-        assert!(!parse_copy_memo(None));
-        assert!(!parse_copy_memo(Some("")));
+    fn copy_memo_defaults_on_and_honors_disable_values() {
+        assert!(parse_copy_memo(None));
+        assert!(parse_copy_memo(Some("")));
         assert!(!parse_copy_memo(Some("0")));
         assert!(!parse_copy_memo(Some("off")));
         assert!(!parse_copy_memo(Some("FALSE")));
         assert!(!parse_copy_memo(Some(" no ")));
-        assert!(!parse_copy_memo(Some("invalid")));
+        assert!(parse_copy_memo(Some("invalid")));
 
         assert!(parse_copy_memo(Some("1")));
         assert!(parse_copy_memo(Some("on")));

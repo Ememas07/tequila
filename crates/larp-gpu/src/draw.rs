@@ -5286,7 +5286,7 @@ fn fast_heap_pass() -> bool {
 /// [`HeapPassPool`].
 const HEAP_PASS_MIN_PARALLEL: usize = 192;
 /// Number of `slots` indices claimed per `fetch_add` by each thread.
-const HEAP_PASS_CHUNK: usize = 64;
+const HEAP_PASS_CHUNK: usize = 32;
 
 fn parse_parallel_heap_pass(value: Option<&str>) -> bool {
     !setting_off(value)
@@ -5414,6 +5414,31 @@ impl HeapPassPool {
     }
 
     fn worker_loop(&self, worker_id: usize) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadPowerThrottling,
+                THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            // Keep parallel heap-pass workers off EcoQoS and above normal so a
+            // preempted worker never stalls the owner and every closing list.
+            unsafe {
+                let thread = GetCurrentThread();
+                let _ = SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+                let mut throttle = THREAD_POWER_THROTTLING_STATE {
+                    Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+                    ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+                    StateMask: 0,
+                };
+                let _ = SetThreadInformation(
+                    thread,
+                    ThreadPowerThrottling,
+                    std::ptr::addr_of_mut!(throttle).cast(),
+                    std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+                );
+            }
+        }
         let mut seen_epoch = 0u64;
         loop {
             let (epoch, job) = {
