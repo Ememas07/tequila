@@ -379,15 +379,8 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     float3 origin = asfloat(views.Load3(at(g.views, vr + 128u)));
     float3 extent = asfloat(views.Load3(at(g.views, vr + 144u)));
     float d0 = asfloat(decals.Load(at(g.decals, dr)));
-    uint mat = decals.Load(at(g.decals, dr + 0x90u + P));    // v82
-    uint w93 = decals.Load(at(g.decals, dr + 0x98u + P));    // v93
-    uint3 wa0 = decals.Load3(at(g.decals, dr + 0xa0u + P));  // v71, v72, v73
-    uint2 wb0 = decals.Load2(at(g.decals, dr + 0xb0u + P));  // v80, v81
-    uint2 wb8 = decals.Load2(at(g.decals, dr + 0xb8u + P));  // v94, v95
     uint4 wc0 = decals.Load4(at(g.decals, dr + 0xc0u + P));  // v74, v75, v76, v77
     float scale = asfloat(decals.Load(at(g.decals, dr + 12u)));
-    uint2 wd0 = decals.Load2(at(g.decals, dr + 0xd0u + P));  // v69, v70
-    uint wd8 = decals.Load(at(g.decals, dr + 0xd8u + P));    // v45
 
     // 0x1d54-0x1e78: the box test.
     float cell_y = mul_legacy(asfloat(0x3a802008u), extent.y);   // 1 / 1023
@@ -395,14 +388,6 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     float cell_z = mul_legacy(asfloat(0x3a001002u), extent.z);
     uint box = asuint(tex(g.boxes).Load(int3(int(d0), int(p.view), 0)).x);
     float inv = 1.0f / mad(f16lo(wc0.x), scale, 0.0f);          // v_fma_mix_f32, v_rcp_f32
-    float f69h = f16hi(wd0.x);                                  // v40
-    float f70l = f16lo(wd0.y), f70h = f16hi(wd0.y);              // v45, v47
-    float f75l = f16lo(wc0.y);                                  // v92
-    float f77l = f16lo(wc0.w), f77h = f16hi(wc0.w);              // v50, v43
-    float d8b1 = mul_legacy(K255, ubyte(wd8, 1u));              // v54
-    float d8b2 = mul_legacy(K255, ubyte(wd8, 2u));              // v74
-    float d8b3 = mul_legacy(K255, ubyte(wd8, 3u));              // v78
-    float d8b0 = mul_legacy(K255, ubyte(wd8, 0u));              // v52
     float by = float((box >> 11u) & 0x3ffu) + 0.5f;
     float bx = float(box >> 21u) + 0.5f;
     float cy = mad(cell_y, by, origin.y);                       // v100
@@ -414,6 +399,24 @@ void apply_decal(Bindings g, Pixel p, uint d, bool one_decal, inout Blend acc)
     float sz = mul_legacy(p.pos.z - cz, inv);
     float d2 = mad(sz, sz, mad(sx, sx, mul_legacy(sy, sy)));   // v83
     if (!(1.0f > d2)) return;
+
+    // Rejected boxes need none of the remaining material or blend fields.
+    uint mat = decals.Load(at(g.decals, dr + 0x90u + P));    // v82
+    uint w93 = decals.Load(at(g.decals, dr + 0x98u + P));    // v93
+    uint3 wa0 = decals.Load3(at(g.decals, dr + 0xa0u + P));  // v71, v72, v73
+    uint2 wb0 = decals.Load2(at(g.decals, dr + 0xb0u + P));  // v80, v81
+    uint2 wb8 = decals.Load2(at(g.decals, dr + 0xb8u + P));  // v94, v95
+    uint2 wd0 = decals.Load2(at(g.decals, dr + 0xd0u + P));  // v69, v70
+    uint wd8 = decals.Load(at(g.decals, dr + 0xd8u + P));    // v45
+
+    float f69h = f16hi(wd0.x);                                  // v40
+    float f70l = f16lo(wd0.y), f70h = f16hi(wd0.y);              // v45, v47
+    float f75l = f16lo(wc0.y);                                  // v92
+    float f77l = f16lo(wc0.w), f77h = f16hi(wc0.w);              // v50, v43
+    float d8b1 = mul_legacy(K255, ubyte(wd8, 1u));              // v54
+    float d8b2 = mul_legacy(K255, ubyte(wd8, 2u));              // v74
+    float d8b3 = mul_legacy(K255, ubyte(wd8, 3u));              // v78
+    float d8b0 = mul_legacy(K255, ubyte(wd8, 0u));              // v52
 
     // 0x1e8c-0x2058: the projection, u, v and their changes to the quad's neighbours.
     float3 A = asfloat(decals.Load3(at(g.decals, dr + 32u)));  // v89, v90, v91
