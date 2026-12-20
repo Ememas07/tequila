@@ -348,12 +348,43 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     })
 }
 
+// Negative membership test for descriptor lookups. Collisions only cause
+// an extra locked lookup. Writers are serialized by PAGING and publish
+// the counts before exposing a resource, just like PENDING.
+struct PendingKeys([AtomicU64; 256]);
+
+static PENDING_KEYS: PendingKeys = PendingKeys::new();
+
+impl PendingKeys {
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; 256])
+    }
+
+    fn bucket(&self, key: usize) -> &AtomicU64 {
+        &self.0[(key.wrapping_mul(0x9e37_79b9) >> 24) & 255]
+    }
+
+    fn insert(&self, key: usize) {
+        self.bucket(key).fetch_add(1, Ordering::Release);
+    }
+
+    fn remove(&self, key: usize) {
+        self.bucket(key).fetch_sub(1, Ordering::Release);
+    }
+
+    fn may_contain(&self, key: usize) -> bool {
+        self.bucket(key).load(Ordering::Acquire) != 0
+    }
+}
+
 impl Pending {
+    fn keys(&self) -> impl Iterator<Item = usize> + '_ {
+        let objects = if self.resource.is_none() { self.objects.as_slice() } else { &[] };
+        self.resource.into_iter().chain(objects.iter().flatten().map(|p| p.as_raw() as usize))
+    }
+
     fn contains(&self, key: usize) -> bool {
-        match self.resource {
-            Some(resource) => resource == key,
-            None => self.objects.iter().flatten().any(|p| p.as_raw() as usize == key),
-        }
+        self.keys().any(|k| k == key)
     }
 
     /// Membership in the gate is the publication marker. Every committed
@@ -361,6 +392,9 @@ impl Pending {
     /// texheap (resident heaps), so it never adds speculative waits here.
     pub(crate) fn publish(self) {
         let mut p = paging();
+        for key in self.keys() {
+            PENDING_KEYS.insert(key);
+        }
         p.pending.push(self);
         PENDING.store(p.pending.len() as u64, Ordering::Release);
     }
@@ -370,6 +404,9 @@ impl Pending {
 // while another worker needs the paging lock.
 fn retire(p: &mut Paging, index: usize) -> Pageables {
     let done = p.pending.swap_remove(index);
+    for key in done.keys() {
+        PENDING_KEYS.remove(key);
+    }
     p.free.push(PagingFence { fence: done.fence, value: done.value });
     done.objects
 }
@@ -426,6 +463,20 @@ fn wait_once<E>(waited: &mut WaitedQueues, key: usize, wait: impl FnOnce() -> Re
     wait()?;
     waited.push(key);
     Ok(true)
+}
+
+#[test]
+fn colliding_pending_resources_remain_visible_until_both_retire() {
+    let keys = PendingKeys::new();
+    let a = 0x1000usize;
+    keys.insert(a);
+    let b = (2..=4096).map(|i| i * 4096).find(|&key| keys.may_contain(key)).unwrap();
+    assert!(!keys.may_contain(a + 4096));
+    keys.insert(b);
+    keys.remove(a);
+    assert!(keys.may_contain(b));
+    keys.remove(b);
+    assert!(!keys.may_contain(a));
 }
 
 #[test]
@@ -530,6 +581,10 @@ impl PublicationFence {
 /// anyway ([`gate`]). `Err(None)`: the device is lost.
 pub(crate) fn settle(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Option<PublicationFence>> {
     if PENDING.load(Ordering::Acquire) == 0 {
+        return Ok(());
+    }
+    // During backoff even an unrelated lookup helps drain completed work.
+    if !PAGING_BACKOFF.load(Ordering::Acquire) && !PENDING_KEYS.may_contain(resource.as_raw() as usize) {
         return Ok(());
     }
     settle_pending(resource, title_slot)
