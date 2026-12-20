@@ -116,14 +116,14 @@ static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_INDEX = 134217727u;
 
 // v_mul_legacy_f32: 0 times anything is +0.
-float lmul(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
+float lmul(float a, float b) { return or(a == 0.0f, b == 0.0f) ? 0.0f : a * b; }
 float fmax_(float a, float b) { return max(a, b); }
 float fmin_(float a, float b) { return min(a, b); }
 float fmed3(float a, float b, float c)
 {
     float lo = min(a, b), hi = max(a, b);
     float m = max(lo, min(hi, c));
-    return (isnan(a) || isnan(b) || isnan(c)) ? min(lo, c) : m;
+    return or(isnan(a), or(isnan(b), isnan(c))) ? min(lo, c) : m;
 }
 uint umulhi(uint a, uint b) { return (uint)(((uint64_t)a * (uint64_t)b) >> 32); }
 int imed3(int a, int b, int c) { return max(min(a, b), min(max(a, b), c)); }
@@ -163,14 +163,15 @@ uint constant_slot(uint e)
     return min((e >> 31u) ? HEAP_VIEW_SLOT : e, NULL_SLOT);
 }
 
-// The first three words fit in one 32-byte stride even with the 12-byte
-// view bias. MAX_BYTE is stride-aligned, so either all three clamp or none do.
-void frame_words(uint index, out uint x, out uint y, out uint z)
+// The first four words fit in one 32-byte stride even with the 12-byte
+// view bias. MAX_BYTE is stride-aligned, so all four clamp together.
+// Keep +20 separate since it can wrap with a 12-byte bias.
+void frame_words(uint index, out uint x, out uint y, out uint z, out uint w)
 {
     uint b = min(index * 32u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE);
-    uint3 row = t1.Load3(b);
-    if (b == MAX_BYTE) row = row.xxx;
-    x = row.x; y = row.y; z = row.z;
+    uint4 row = t1.Load4(b);
+    if (b == MAX_BYTE) row = row.xxxx;
+    x = row.x; y = row.y; z = row.z; w = row.w;
 }
 
 uint heap_cbv(uint e, uint off)
@@ -200,10 +201,11 @@ void heap_pair(uint e, uint off, out uint x, out uint y)
 }
 
 // Console-wave exchanges: [site][console wave].
-groupshared uint xs_first[32][2];   // lowest active console lane at a readfirstlane
-groupshared uint xs_any[32][2];     // some active console lane has the mask bit
+groupshared uint xs_first[4][2];   // lowest active console lane at a readfirstlane
+groupshared uint xs_any[8][2];     // some active console lane has the mask bit
 groupshared uint xs_min[2], xs_max[2];  // the wave-wide minimum / maximum (ordered keys)
-groupshared uint xs_val[2][128];    // values offered at a readfirstlane (double-buffered by site)
+// Each first-lane read is followed by a vote barrier before the next write.
+groupshared uint xs_val[128];
 
 // Floats as unsigned keys in their numeric order (-0 below +0).
 uint fkey(float f) { uint u = asuint(f); return (u >> 31u) != 0u ? ~u : (u | 0x80000000u); }
@@ -224,15 +226,17 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     exec = true;
     v0 = gtid.x; v1 = gtid.y;
     s7 = gid.x + ud[1].w;
-    if (gi < 64u) { xs_first[gi >> 1u][gi & 1u] = 64u; xs_any[gi >> 1u][gi & 1u] = 0u; }
+    if (gi < 8u) {
+        xs_first[gi >> 1u][gi & 1u] = 64u;
+        xs_any[gi >> 1u][gi & 1u] = 0u;
+        xs_any[4u + (gi >> 1u)][gi & 1u] = 0u;
+    }
     if (gi < 2u) { xs_min[gi] = 0xff800000u; xs_max[gi] = 0x007fffffu; }
     GroupMemoryBarrierWithGroupSync();
     s80 = s5;   // 0002c
     s5 = 0u;   // 00030
     s81 = 0u;   // 00034
     if (exec) {
-        // 00048 v_mbcnt_lo_u32_b32 v5, -1, 0  [lane_lo]
-        v5 = min(lane, 32u);
         v4 = 0u;   // 00050
     }
     s20 = s7;   // 00054
@@ -241,8 +245,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     // 0005c s_mov_b64 s[22:23], exec
     k22 = exec;
     if (exec) {
-        // 00060 v_mbcnt_hi_u32_b32 v7, -1, v5  [lane_hi]
-        v7 = v5 + (lane > 32u ? lane - 32u : 0u);
+        // 00060 Combined all-ones mbcnt_lo + mbcnt_hi counts the preceding lanes.
+        v7 = lane;
         v5 = v4;   // 00068
         v6 = v4;   // 0006c
     }
@@ -1274,9 +1278,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         k22 = exec;
                         if (exec) {
                             // 00c6c buffer_load_dwordx3 v[58:60], v48, s[0:3], 0 idxen
-                            frame_words(v48, v58, v59, v60);
+                            frame_words(v48, v58, v59, v60, v54);
                             // 00c74 buffer_load_dwordx3 v[54:56], v48, s[0:3], 0 idxen offset:12
-                            v54 = t1.Load(min(v48 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v55 = t1.Load(min(v48 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v56 = t1.Load(min(v48 * 32u + 20u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v51 = asuint((asfloat(v59) * asfloat(v55)));   // 00c80
@@ -2845,7 +2848,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     exec = k28;
                     // 02420 v_readfirstlane_b32 s10, v53  [xfirst] (exchange 0)
                     if (exec) InterlockedMin(xs_first[0][cw], lane);
-                    xs_val[0 & 1][gi] = v53;
+                    xs_val[gi] = v53;
                 }
             }
         }
@@ -2855,7 +2858,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         if (q60) {
             if (q62) {
                 if (q70) {
-                    s10 = xs_val[0 & 1][cw * 64u + min(xs_first[0][cw], 63u)];
+                    s10 = xs_val[cw * 64u + min(xs_first[0][cw], 63u)];
                     if (exec) {
                         v47 = v53;   // 02424
                     }
@@ -2863,7 +2866,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 0242c s_xor_b64 s[10:11], vcc, exec
                     k10 = (vcc != exec);
                     // 02430 s_bcnt1_i32_b64 s10, s[10:11]  [xany] (exchange 1)
-                    if (k10) xs_any[1][cw] = 1u;
+                    if (k10) xs_any[0][cw] = 1u;
                 }
             }
         }
@@ -2873,7 +2876,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         if (q60) {
             if (q62) {
                 if (q70) {
-                    scc = xs_any[1][cw] != 0u;
+                    scc = xs_any[0][cw] != 0u;
                     s10 = scc ? 1u : 0u;   // (only SCC is read)
                     q94 = scc;   // 02434
                     if (q94) {
@@ -5774,7 +5777,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v34 = asuint((asfloat(v43) * asfloat(v47)));   // 047f4
                             }
                             // 047f8 s_bcnt1_i32_b64 s0, vcc  [xany] (exchange 2)
-                            if (vcc) xs_any[2][cw] = 1u;
+                            if (vcc) xs_any[1][cw] = 1u;
                         }
                     }
                 }
@@ -5788,7 +5791,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 if (q107) {
                     if (q112) {
                         if (q153) {
-                            scc = xs_any[2][cw] != 0u;
+                            scc = xs_any[1][cw] != 0u;
                             s0 = scc ? 1u : 0u;   // (only SCC is read)
                             q158 = scc;   // 047fc
                             if (q158) {
@@ -7456,8 +7459,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 // 06024 s_mov_b64 exec, s[28:29]
                 exec = k28;
                 // 06028 v_readfirstlane_b32 s10, v53  [xfirst] (exchange 3)
-                if (exec) InterlockedMin(xs_first[3][cw], lane);
-                xs_val[3 & 1][gi] = v53;
+                if (exec) InterlockedMin(xs_first[1][cw], lane);
+                xs_val[gi] = v53;
             }
         }
     }
@@ -7465,7 +7468,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     if (q59) {
         if (q163) {
             if (q171) {
-                s10 = xs_val[3 & 1][cw * 64u + min(xs_first[3][cw], 63u)];
+                s10 = xs_val[cw * 64u + min(xs_first[1][cw], 63u)];
                 if (exec) {
                     v47 = v53;   // 0602c
                 }
@@ -7473,7 +7476,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 // 06034 s_xor_b64 s[10:11], vcc, exec
                 k10 = (vcc != exec);
                 // 06038 s_bcnt1_i32_b64 s10, s[10:11]  [xany] (exchange 4)
-                if (k10) xs_any[4][cw] = 1u;
+                if (k10) xs_any[2][cw] = 1u;
             }
         }
     }
@@ -7481,7 +7484,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     if (q59) {
         if (q163) {
             if (q171) {
-                scc = xs_any[4][cw] != 0u;
+                scc = xs_any[2][cw] != 0u;
                 s10 = scc ? 1u : 0u;   // (only SCC is read)
                 q195 = scc;   // 0603c
                 if (q195) {
@@ -10382,7 +10385,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             v34 = asuint((asfloat(v43) * asfloat(v47)));   // 083fc
                         }
                         // 08400 s_bcnt1_i32_b64 s0, vcc  [xany] (exchange 5)
-                        if (vcc) xs_any[5][cw] = 1u;
+                        if (vcc) xs_any[3][cw] = 1u;
                     }
                 }
             }
@@ -10394,7 +10397,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             if (q208) {
                 if (q213) {
                     if (q254) {
-                        scc = xs_any[5][cw] != 0u;
+                        scc = xs_any[3][cw] != 0u;
                         s0 = scc ? 1u : 0u;   // (only SCC is read)
                         q259 = scc;   // 08404
                         if (q259) {
@@ -10913,17 +10916,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         scc = s0 == 0u;   // 08ab0
         q268 = !scc;   // 08ab4
         if (q268) {
-            if (exec) {
-                // 08ab8 v_mbcnt_lo_u32_b32 v23, -1, 0  [lane_lo]
-                v23 = min(lane, 32u);
-            }
             // 08ac0 s_ff1_i32_b64 s2, exec  [const]
             s2 = 0x00000000u;
             // 08ac4 s_mov_b64 s[0:1], exec
             k0 = exec;
             if (exec) {
-                // 08ac8 v_mbcnt_hi_u32_b32 v24, -1, v23  [lane_hi]
-                v24 = v23 + (lane > 32u ? lane - 32u : 0u);
+                // 08ac8 Combined all-ones mbcnt_lo + mbcnt_hi counts the preceding lanes.
+                v24 = lane;
                 v23 = 0u;   // 08ad0
             }
             // 08ad8 s_cbranch_execz label_8B18 (region)
@@ -11818,9 +11817,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             k22 = exec;
                             if (exec) {
                                 // 09540 buffer_load_dwordx3 v[54:56], v42, s[0:3], 0 idxen
-                                frame_words(v42, v54, v55, v56);
+                                frame_words(v42, v54, v55, v56, v50);
                                 // 09548 buffer_load_dwordx3 v[50:52], v42, s[0:3], 0 idxen offset:12
-                                v50 = t1.Load(min(v42 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v51 = t1.Load(min(v42 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v52 = t1.Load(min(v42 * 32u + 20u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v47 = asuint(lmul(asfloat(v55), asfloat(v51)));   // 09554
@@ -13369,8 +13367,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 0ac50 s_mov_b64 exec, s[28:29]
                         exec = k28;
                         // 0ac54 v_readfirstlane_b32 s10, v47  [xfirst] (exchange 7)
-                        if (exec) InterlockedMin(xs_first[7][cw], lane);
-                        xs_val[7 & 1][gi] = v47;
+                        if (exec) InterlockedMin(xs_first[2][cw], lane);
+                        xs_val[gi] = v47;
                     }
                 }
             }
@@ -13382,7 +13380,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             if (q323) {
                 if (q325) {
                     if (q333) {
-                        s10 = xs_val[7 & 1][cw * 64u + min(xs_first[7][cw], 63u)];
+                        s10 = xs_val[cw * 64u + min(xs_first[2][cw], 63u)];
                         if (exec) {
                             v43 = v47;   // 0ac58
                         }
@@ -13390,7 +13388,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         // 0ac60 s_xor_b64 s[10:11], vcc, exec
                         k10 = (vcc != exec);
                         // 0ac64 s_bcnt1_i32_b64 s10, s[10:11]  [xany] (exchange 8)
-                        if (k10) xs_any[8][cw] = 1u;
+                        if (k10) xs_any[4][cw] = 1u;
                     }
                 }
             }
@@ -13402,7 +13400,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             if (q323) {
                 if (q325) {
                     if (q333) {
-                        scc = xs_any[8][cw] != 0u;
+                        scc = xs_any[4][cw] != 0u;
                         s10 = scc ? 1u : 0u;   // (only SCC is read)
                         q357 = scc;   // 0ac68
                         if (q357) {
@@ -16237,7 +16235,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                     v23 = asuint(lmul(asfloat(v35), asfloat(v38)));   // 0cf90
                                 }
                                 // 0cf94 s_bcnt1_i32_b64 s8, vcc  [xany] (exchange 9)
-                                if (vcc) xs_any[9][cw] = 1u;
+                                if (vcc) xs_any[5][cw] = 1u;
                             }
                         }
                     }
@@ -16253,7 +16251,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     if (q369) {
                         if (q374) {
                             if (q415) {
-                                scc = xs_any[9][cw] != 0u;
+                                scc = xs_any[5][cw] != 0u;
                                 s8 = scc ? 1u : 0u;   // (only SCC is read)
                                 q420 = scc;   // 0cf98
                                 if (q420) {
@@ -18233,8 +18231,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 0ea9c s_mov_b64 exec, s[28:29]
                     exec = k28;
                     // 0eaa0 v_readfirstlane_b32 s10, v48  [xfirst] (exchange 10)
-                    if (exec) InterlockedMin(xs_first[10][cw], lane);
-                    xs_val[10 & 1][gi] = v48;
+                    if (exec) InterlockedMin(xs_first[3][cw], lane);
+                    xs_val[gi] = v48;
                 }
             }
         }
@@ -18244,7 +18242,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         if (q322) {
             if (q429) {
                 if (q437) {
-                    s10 = xs_val[10 & 1][cw * 64u + min(xs_first[10][cw], 63u)];
+                    s10 = xs_val[cw * 64u + min(xs_first[3][cw], 63u)];
                     if (exec) {
                         v44 = v48;   // 0eaa4
                     }
@@ -18252,7 +18250,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     // 0eaac s_xor_b64 s[10:11], vcc, exec
                     k10 = (vcc != exec);
                     // 0eab0 s_bcnt1_i32_b64 s10, s[10:11]  [xany] (exchange 11)
-                    if (k10) xs_any[11][cw] = 1u;
+                    if (k10) xs_any[6][cw] = 1u;
                 }
             }
         }
@@ -18262,7 +18260,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         if (q322) {
             if (q429) {
                 if (q437) {
-                    scc = xs_any[11][cw] != 0u;
+                    scc = xs_any[6][cw] != 0u;
                     s10 = scc ? 1u : 0u;   // (only SCC is read)
                     q461 = scc;   // 0eab4
                     if (q461) {
@@ -21037,7 +21035,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 v4 = asuint(lmul(asfloat(v32), asfloat(v35)));   // 10d18
                             }
                             // 10d1c s_bcnt1_i32_b64 s8, vcc  [xany] (exchange 12)
-                            if (vcc) xs_any[12][cw] = 1u;
+                            if (vcc) xs_any[7][cw] = 1u;
                         }
                     }
                 }
@@ -21051,7 +21049,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 if (q473) {
                     if (q478) {
                         if (q519) {
-                            scc = xs_any[12][cw] != 0u;
+                            scc = xs_any[7][cw] != 0u;
                             s8 = scc ? 1u : 0u;   // (only SCC is read)
                             q524 = scc;   // 10d20
                             if (q524) {
@@ -21835,17 +21833,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     }
     q533 = scc;   // 11574
     if (q533) {
-        if (exec) {
-            // 11578 v_mbcnt_lo_u32_b32 v1, -1, 0  [lane_lo]
-            v1 = min(lane, 32u);
-        }
         // 11580 s_ff1_i32_b64 s0, exec  [const]
         s0 = 0x00000000u;
         // 11584 s_mov_b64 s[24:25], exec
         k24 = exec;
         if (exec) {
-            // 11588 v_mbcnt_hi_u32_b32 v1, -1, v1  [lane_hi]
-            v1 = v1 + (lane > 32u ? lane - 32u : 0u);
+            // 11588 Combined all-ones mbcnt_lo + mbcnt_hi counts the preceding lanes.
+            v1 = lane;
         }
         // 11594 s_cbranch_execz label_11628 (region)
         q534 = exec;
