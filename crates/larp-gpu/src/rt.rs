@@ -5030,16 +5030,19 @@ impl Job {
     /// Adjacent requests of one native batch see the same inputs. Never
     /// carry this proof across a command, a post-build query or an allocation
     /// change. A layout signature alone says nothing about input addresses.
-    fn repeats_update(&self, prior: &Job) -> bool {
-        if self.dest != prior.dest || self.flags & PERFORM_UPDATE == 0
+    fn repeats_build(&self, prior: &Job) -> bool {
+        if self.dest != prior.dest
             || self.flags != prior.flags || self.top != prior.top || self.count != prior.count
             || !self.posts.is_empty() || !prior.posts.is_empty() || self.scratch != prior.scratch
-            || self.flags & ALLOW_COMPACTION != 0
+            || self.flags & ALLOW_COMPACTION != 0 || self.geom_sig != prior.geom_sig
         {
             return false;
         }
         if self.top {
-            return self.instances == prior.instances;
+            // A synthetic refit has a per-build refresh cadence and CPU
+            // activity snapshot. Leave that sequence intact.
+            return self.instances == prior.instances && self.instance_at == prior.instance_at
+                && (self.flags & PERFORM_UPDATE != 0 || tl_refit_every().is_none());
         }
         self.transforms == prior.transforms && self.decodes == prior.decodes && self.positions == prior.positions
             && self.geometries.len() == prior.geometries.len()
@@ -5067,15 +5070,15 @@ fn repeat_update_checks_full_inputs_and_excludes_compaction_and_queries() {
     let mut a = update(true);
     let mut b = update(true);
     a.instances = Some((4096, 0));
-    assert!(!a.repeats_update(&b));
+    assert!(!a.repeats_build(&b));
     b.instances = a.instances;
-    assert!(a.repeats_update(&b));
+    assert!(a.repeats_build(&b));
     b.posts.push(8);
-    assert!(!a.repeats_update(&b));
+    assert!(!a.repeats_build(&b));
     b.posts.clear();
     a.flags |= ALLOW_COMPACTION;
     b.flags = a.flags;
-    assert!(!a.repeats_update(&b));
+    assert!(!a.repeats_build(&b));
     let mut a = update(false);
     let mut b = update(false);
     let triangle = D3D12_RAYTRACING_GEOMETRY_DESC {
@@ -5084,9 +5087,19 @@ fn repeat_update_checks_full_inputs_and_excludes_compaction_and_queries() {
     };
     a.geometries.push(triangle);
     b.geometries.push(triangle);
-    assert!(a.repeats_update(&b));
+    assert!(a.repeats_build(&b));
+    a.flags = 0;
+    assert!(!a.repeats_build(&b));
+    b.flags = 0;
+    assert!(a.repeats_build(&b));
+    b.transforms.push((0, 32, [1; 12]));
+    assert!(!a.repeats_build(&b));
+    b.transforms.clear();
+    b.scratch = Some((256, 4096));
+    assert!(!a.repeats_build(&b));
+    b.scratch = None;
     b.geometries[0].Anonymous.Triangles.IndexBuffer = 4096;
-    assert!(!a.repeats_update(&b));
+    assert!(!a.repeats_build(&b));
 }
 
 /// Reject only this build, before changing any standing structure or instance array.
@@ -6949,18 +6962,24 @@ mod indexed_table_tests {
     }
 }
 
-/// The last output of one decoder in one recording call. All source refreshes
+/// Recent outputs of one decoder in one recording call. All source refreshes
 /// precede this pass and only its private output buffer is written. Equal SRV
 /// addresses and *all* root constants therefore produce identical bytes. The
 /// result is read-only after the UAV transition, through the list's own hold.
 /// Never carry this across calls: even an in-place refit can change the bytes
 /// behind the same address, and other lists may run in a different order.
 #[derive(Default)]
-struct LastDecode<const N: usize>(Option<(u64, [u32; N], u64)>);
+struct DecodeCache<const N: usize> {
+    slots: [Option<(u64, [u32; N], u64)>; 16],
+}
 
-impl<const N: usize> LastDecode<N> {
+impl<const N: usize> DecodeCache<N> {
     fn output(&mut self, source: u64, constants: [u32; N], next: u64, dispatch: impl FnOnce()) -> u64 {
-        if let Some((old, params, output)) = self.0
+        // Index by address only. A collision or a different decode of
+        // the same view evicts the entry, never substitutes its output.
+        let key = source.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let slot = &mut self.slots[(key >> 60) as usize];
+        if let Some((old, params, output)) = *slot
             && old == source
             && params == constants
         {
@@ -6969,7 +6988,7 @@ impl<const N: usize> LastDecode<N> {
             return output;
         }
         dispatch();
-        self.0 = Some((source, constants, next));
+        *slot = Some((source, constants, next));
         next
     }
 }
@@ -7175,7 +7194,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     if !rehydrate && jobs.len() > 1 && coalesce_build_barriers() {
         jobs.dedup_by(|next, prior| {
-            next.repeats_update(prior) && matches!((&next.placement, &prior.placement),
+            next.repeats_build(prior) && matches!((&next.placement, &prior.placement),
                 (Placement::Block { resource: a, capacity: x, .. }, Placement::Block { resource: b, capacity: y, .. })
                 if a == b && x == y)
         });
@@ -7241,7 +7260,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // Preserve the original allocation and offsets even on a hit. No
         // lookup table or separate sizing pass for unrelated geometries.
         let mut at = 0u64;
-        let mut indices = LastDecode::default();
+        let mut indices = DecodeCache::default();
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -7267,7 +7286,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
         }
-        let mut positions = LastDecode::default();
+        let mut positions = DecodeCache::default();
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let constants = [vertices, stride, bias as u32, 0];
@@ -7691,6 +7710,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             .then(|| shared_title_plan(descs.iter().map(|(d, _, _)| d.DestAccelerationStructureData), build_memory))
             .flatten();
         if let Some(plan) = common {
+            plan.assign(build_memory, allocate)
+        } else if coalesce && parallel_rt && !pure_level
+            && let Some(plan) = mixed_title_plan(build_memory, |i| {
+                let (desc, k, _) = &descs[i];
+                (jobs[*k].top, desc.DestAccelerationStructureData)
+            })
+        {
             plan.assign(build_memory, allocate)
         } else {
             let builds = descs.iter().zip(build_memory.iter_mut()).map(|((desc, k, _), memory)| {
@@ -8225,6 +8251,11 @@ impl SharedTitlePlan {
     fn assign<T>(self, memory: &mut [BuildMemory], allocate: impl FnOnce(u64) -> Option<T>) -> Option<T> {
         // No staging vector. On failure every original address is intact.
         let buffer = allocate(self.bytes)?;
+        self.apply(memory);
+        Some(buffer)
+    }
+
+    fn apply(self, memory: &mut [BuildMemory]) {
         let mut cursor = 0;
         for (i, m) in memory.iter_mut().enumerate() {
             if i != self.keep {
@@ -8234,6 +8265,44 @@ impl SharedTitlePlan {
         }
         debug_assert_eq!(cursor, self.bytes);
         REDIRECTED_BUILDS.fetch_add((memory.len() - 1) as u64, Ordering::Relaxed);
+    }
+}
+
+/// A BLAS/TLAS boundary always orders the preceding segment, so the
+/// largest scratch user can stay on the title allocation independently
+/// in each segment. The others share one lease sized to the peak.
+/// Recording still checks actual addresses and emits every level wait.
+struct MixedTitlePlan {
+    runs: smallvec::SmallVec<[(std::ops::Range<usize>, SharedTitlePlan); 4]>,
+    peak: u64,
+}
+
+fn mixed_title_plan(memory: &[BuildMemory], at: impl Fn(usize) -> (bool, u64)) -> Option<MixedTitlePlan> {
+    let mut plan = MixedTitlePlan { runs: smallvec::SmallVec::new(), peak: 0 };
+    let mut first = 0;
+    while first < memory.len() {
+        let top = at(first).0;
+        let mut end = first + 1;
+        while end < memory.len() && at(end).0 == top {
+            end += 1;
+        }
+        if end > first + 1 {
+            let run = first..end;
+            let shared = shared_title_plan(run.clone().map(|i| at(i).1), &memory[run.clone()])?;
+            plan.peak = plan.peak.max(shared.bytes);
+            plan.runs.push((run, shared));
+        }
+        first = end;
+    }
+    (plan.peak != 0).then_some(plan)
+}
+
+impl MixedTitlePlan {
+    fn assign<T>(self, memory: &mut [BuildMemory], allocate: impl FnOnce(u64) -> Option<T>) -> Option<T> {
+        let buffer = allocate(self.peak)?;
+        for (run, shared) in self.runs {
+            shared.apply(&mut memory[run]);
+        }
         Some(buffer)
     }
 }
@@ -8494,7 +8563,7 @@ mod uav_barrier_tests {
 mod build_batch_tests {
     use super::BuildScratch::{LayerOffset, TitleAddress};
     use super::{
-        BuildBatch, BuildMemory, InstanceBatch, InstanceWait, LastDecode, PARALLEL_SCRATCH_LIMIT,
+        BuildBatch, BuildMemory, DecodeCache, InstanceBatch, InstanceWait, PARALLEL_SCRATCH_LIMIT,
         changed_position_views, instance_table, ordered_builds, ordered_disjoint, ordered_scratch_addresses,
         next_scratch, parallel_scratch,
     };
@@ -8611,6 +8680,26 @@ mod build_batch_tests {
         assert_eq!(plan.assign(&mut memory, Some), Some(768));
         assert_eq!(barriers(&memory), 0);
         assert_eq!(memory.map(|m| m.scratch), [LayerOffset(0), TitleAddress(0x8000), LayerOffset(512)]);
+    }
+
+    #[test]
+    fn mixed_levels_keep_their_largest_scratch_and_share_one_peak_lease() {
+        let mut memory = [build(256), build(PARALLEL_SCRATCH_LIMIT), build(1), build(512), build(4096)];
+        let at = |i: usize| (i >= 3, 0x1000 + 256 * i as u64);
+        let plan = super::mixed_title_plan(&memory, at).unwrap();
+        assert_eq!(plan.assign(&mut memory, |_| None::<u64>), None);
+        assert!(memory.iter().all(|m| m.scratch == TitleAddress(0x8000)));
+        let plan = super::mixed_title_plan(&memory, at).unwrap();
+        assert_eq!(plan.assign(&mut memory, Some), Some(512));
+        let mut batch = BuildBatch::default();
+        let waits: Vec<_> = memory.iter().enumerate().filter_map(|(i, m)| {
+            let (top, dest) = at(i);
+            batch.push(top, dest, m.size, m.scratch.address(0x4000000), m.need).then_some(i)
+        }).collect();
+        assert_eq!(waits, [3]);
+        assert_eq!(memory.map(|m| m.scratch), [
+            LayerOffset(0), TitleAddress(0x8000), LayerOffset(256), LayerOffset(0), TitleAddress(0x8000),
+        ]);
     }
 
     #[test]
@@ -8740,7 +8829,7 @@ mod build_batch_tests {
     #[test]
     fn decode_sharing_checks_the_full_view_and_every_shader_constant() {
         fn check<const N: usize>(params: [u32; N]) {
-            let mut pass = LastDecode::default();
+            let mut pass = DecodeCache::default();
             let mut calls = 0usize;
             assert_eq!(pass.output(0x1000, params, 0x8000, || calls += 1), 0x8000);
             assert_eq!(pass.output(0x1000, params, 0x8100, || panic!("duplicate")), 0x8000);
@@ -8760,16 +8849,27 @@ mod build_batch_tests {
     }
 
     #[test]
+    fn interleaved_decodes_reuse_only_matching_views_within_the_pass() {
+        let mut pass = DecodeCache::default();
+        let params = [512, 12, 8, 0];
+        for (source, target) in [(0x1000, 0x8000), (0x2000, 0x9000)] {
+            assert_eq!(pass.output(source, params, target, || {}), target);
+        }
+        assert_eq!(pass.output(0x1000, params, 0xa000, || panic!("duplicate")), 0x8000);
+        assert_eq!(pass.output(0x2000, params, 0xb000, || panic!("duplicate")), 0x9000);
+    }
+
+    #[test]
     fn refits_and_independent_recordings_never_inherit_decode_addresses() {
         let params = [512, 12, 8, 0];
-        let mut first = LastDecode::default();
-        let mut concurrent = LastDecode::default();
+        let mut first = DecodeCache::default();
+        let mut concurrent = DecodeCache::default();
         let mut calls = 0;
         assert_eq!(first.output(0x1000, params, 0x8000, || calls += 1), 0x8000);
         assert_eq!(concurrent.output(0x1000, params, 0x9000, || calls += 1), 0x9000);
         assert_eq!(first.output(0x1000, params, 0x8100, || panic!("lost first result")), 0x8000);
         // A refit refreshes the same source address in a new recording call.
-        let mut refit = LastDecode::default();
+        let mut refit = DecodeCache::default();
         assert_eq!(refit.output(0x1000, params, 0xa000, || calls += 1), 0xa000);
         assert_eq!(calls, 3);
     }
@@ -9214,8 +9314,9 @@ fn instance_array(dest: u64, len: u64) -> Option<Arc<Range>> {
     Some(made)
 }
 
-/// Each row gets the same group count and its own index view. The second uses the otherwise idle
-/// transform SRV, so only the vertices have to be shared.
+/// The shader bounds each row by its own triangle count. Round up to
+/// the larger row, allowing at most one idle group to save a dispatch.
+/// The second index view uses the otherwise idle transform SRV.
 fn paired_indices(
     t: &D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC,
     triangles: u32,
@@ -9226,7 +9327,8 @@ fn paired_indices(
     // SAFETY: `geometry` only produces triangle descriptions.
     let other = unsafe { next.Anonymous.Triangles };
     (triangles != 0
-        && triangles.div_ceil(64) == count.div_ceil(64)
+        && count != 0
+        && triangles.div_ceil(64).abs_diff(count.div_ceil(64)) <= 1
         && t.Transform3x4 == 0
         && other.Transform3x4 == 0
         && t.IndexBuffer != 0
@@ -9269,7 +9371,7 @@ fn triangle_dispatch(
     let rows = 1 + u32::from(pair.is_some());
     let (second, auxiliary) = pair.unwrap_or((0, t.Transform3x4));
     let (tf, tbias) = align(if auxiliary != 0 { auxiliary } else { any });
-    let groups = triangles.div_ceil(64).clamp(1, MOST_GROUPS);
+    let groups = triangles.max(second).div_ceil(64).clamp(1, MOST_GROUPS);
     let constants = [
         triangles,
         first,
@@ -9300,6 +9402,7 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
     let mut previous_views = None;
     let mut written = Titles::default();
     let mut pairs = 0u64;
+    let mut total_triangles = 0;
     for (k, range) in writes {
         if !written.insert(range.at) {
             // Multiple builds can reuse a BLAS copy in one rehydrate batch.
@@ -9348,10 +9451,17 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
             pairs += u64::from(rows - 1);
             g += rows as usize;
         }
-        l.hold(Box::new(range.clone()));
-        POS[X_WRITTEN].fetch_add(1, Ordering::Relaxed);
-        POS[X_TRIANGLES].fetch_add(u64::from(first), Ordering::Relaxed);
+        total_triangles += u64::from(first);
     }
+    // Keep every allocation through replay, with one deferred-list lock
+    // per batch. Singletons retain the original single allocation.
+    if let [(_, range)] = writes {
+        l.hold(Box::new(range.clone()));
+    } else {
+        l.hold(Box::new(writes.iter().map(|(_, range)| range.clone()).collect::<Vec<_>>()));
+    }
+    POS[X_WRITTEN].fetch_add(writes.len() as u64, Ordering::Relaxed);
+    POS[X_TRIANGLES].fetch_add(total_triangles, Ordering::Relaxed);
     if pairs > 0 {
         PAIRED_COPIES.fetch_add(pairs, Ordering::Relaxed);
     }
@@ -11825,7 +11935,7 @@ mod triangles_shader_tests {
     use super::*;
 
     #[test]
-    fn paired_indices_requires_shared_vertices_and_equal_group_counts() {
+    fn paired_indices_requires_shared_vertices_and_at_most_one_idle_group() {
         let t = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
             VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x1000, StrideInBytes: 12 },
             VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
@@ -11847,13 +11957,19 @@ mod triangles_shader_tests {
         assert_eq!(pair(1, next), Some((64, 0x3002)));
         assert_eq!(paired_indices(&t, 1, None), None);
         assert_eq!(pair(0, next), None);
-        assert_eq!(pair(65, next), None);
+        assert_eq!(pair(65, next), Some((64, 0x3002)));
+        assert_eq!(pair(129, next), None);
         let two_groups = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexCount: 384, ..next };
         assert_eq!(pair(65, two_groups), Some((128, 0x3002)));
-        assert_eq!(pair(129, two_groups), None);
+        assert_eq!(pair(129, two_groups), Some((128, 0x3002)));
+        let larger_second = pair(1, two_groups);
+        assert_eq!(larger_second, Some((128, 0x3002)));
+        let dispatch = triangle_dispatch(&t, 0, 0, 2, 0, 1, larger_second);
+        assert_eq!((dispatch.groups, dispatch.rows, dispatch.written), (2, 2, 129));
+        assert_eq!(&dispatch.constants[12..14], &[128, 128]);
         for change in [
             D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexCount: 0, ..next },
-            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexCount: 195, ..next },
+            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexCount: 387, ..next },
             D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { Transform3x4: 0x4000, ..next },
             D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { VertexCount: 3, ..next },
             D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC { IndexFormat: DXGI_FORMAT_R32_UINT, ..next },

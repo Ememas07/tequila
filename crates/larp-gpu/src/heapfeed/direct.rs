@@ -45,17 +45,12 @@
 //! newest submission. Older unfinished copies contribute their bits too:
 //! they may wait longer, but cannot be released early.
 //!
-//! Two generations a page (W3-O4). With one mask, the lines of every older
-//! copy into a page stayed held until the page's newest copy had run: a
-//! page the title touches each submission never let any of its lines go
-//! while the card was a frame behind. The page keeps the newest
-//! submission's lines (or the pending ones) apart from the union of all
-//! older unfinished ones, each with the newest submission that copied into
-//! it; a line is held while either generation holding it is unfinished.
-//! Every line a copy not yet run covers is in a generation numbered at
-//! least that copy's submission (or [`PENDING`]), so nothing is released
-//! before its copy has run, and the older union goes as soon as its own
-//! newest submission has finished.
+//! A page touched on every submission can keep even a two-generation
+//! mask alive indefinitely: while two cuts are outstanding, the older
+//! union keeps being stamped with a newer number. Keep separate masks
+//! for up to eight generations on these hot pages, folding only overflow
+//! into the oldest retained generation. Every line is held at least until
+//! its own copy has run. Cold pages never allocate the extra masks.
 //! At 64 KiB, one ~210-byte queued copy held 2,048 neighbouring descriptors
 //! queued until its submission finished, and every announcement into that
 //! stripe meanwhile queued a copy of its own and re-armed it: a stripe the
@@ -174,18 +169,25 @@ impl CopyGen {
     }
 }
 
-/// A page's `COPY` mark in two generations: `newest`, the lines of the
-/// newest submission's copies (or of copies still waiting for a cut), and
-/// `older`, the union of the lines of older copies not known finished.
+/// Descending submission numbers, with pending in the first slot only.
+/// The first two slots cover cold pages and both drains of a single cut.
 struct CopyPage {
     newest: CopyGen,
     older: CopyGen,
+    history: OnceLock<Box<[CopyGen; 6]>>,
 }
 
 impl CopyPage {
     /// Whether a copy not yet run may write any of `lines`.
     fn holds(&self, lines: u64, finished: u64) -> bool {
-        self.newest.holds(lines, finished) || self.older.holds(lines, finished)
+        if self.newest.submission.load(Relaxed) <= finished {
+            return false;
+        }
+        self.newest.lines.load(Relaxed) & lines != 0 || self.older.holds(lines, finished)
+            || self.history.get().is_some_and(|tail| {
+                tail.iter().take_while(|g| g.submission.load(Relaxed) > finished)
+                    .any(|g| g.lines.load(Relaxed) & lines != 0)
+            })
     }
 
     /// `lines` queued for a copy: pending until a cut takes it. A newest
@@ -197,18 +199,35 @@ impl CopyPage {
             self.newest.lines.fetch_or(lines, Relaxed);
             return;
         }
-        let older = self.older.submission.load(Relaxed);
-        let (mut keep, mut number) = (0, 0);
-        if older > finished {
-            keep = self.older.lines.load(Relaxed);
-            number = older;
-        }
         if newest > finished {
-            keep |= self.newest.lines.load(Relaxed);
-            number = number.max(newest);
+            let mut number = self.older.submission.load(Relaxed);
+            let mut mask = self.newest.lines.load(Relaxed);
+            if number == newest {
+                // More than one drain of the same submission.
+                mask |= self.older.lines.load(Relaxed);
+            } else if number > finished {
+                let tail = self.history.get_or_init(|| Box::new(std::array::from_fn(|_| CopyGen::new(0, 0))));
+                let mut displaced = self.older.lines.load(Relaxed);
+                for slot in tail.iter() {
+                    let prior = slot.submission.load(Relaxed);
+                    let old = slot.lines.load(Relaxed);
+                    slot.submission.store(number, Relaxed);
+                    slot.lines.store(displaced, Relaxed);
+                    number = prior;
+                    displaced = old;
+                    if number <= finished {
+                        break;
+                    }
+                }
+                if number > finished {
+                    // Backlog beyond the bounded history. Delay the
+                    // displaced lines, never evict an unfinished copy.
+                    tail[tail.len() - 1].lines.fetch_or(displaced, Relaxed);
+                }
+            }
+            self.older.lines.store(mask, Relaxed);
+            self.older.submission.store(newest, Relaxed);
         }
-        self.older.lines.store(keep, Relaxed);
-        self.older.submission.store(number, Relaxed);
         self.newest.lines.store(lines, Relaxed);
         self.newest.submission.store(PENDING, Relaxed);
     }
@@ -221,6 +240,18 @@ impl CopyPage {
     fn sent(&self, lines: u64, number: u64) {
         self.newest.lines.fetch_or(lines, Relaxed);
         self.newest.submission.store(number, Relaxed);
+    }
+
+    /// The drain has retired every earlier cut. Discard a stale mask
+    /// (including the whole-page first fill) instead of rearming it.
+    /// Preserve both this submission's first drain and any queued staging.
+    fn recovered(&self, lines: u64, number: u64, finished: u64) {
+        if self.newest.submission.load(Relaxed) <= finished {
+            self.newest.lines.store(lines, Relaxed);
+            self.newest.submission.store(number, Relaxed);
+        } else {
+            self.newest.lines.fetch_or(lines, Relaxed);
+        }
     }
 }
 
@@ -240,7 +271,11 @@ impl Marks {
     fn new(heap_len: usize) -> Marks {
         Marks {
             copy: (0..heap_len.div_ceil(PAGE))
-                .map(|_| CopyPage { newest: CopyGen::new(PENDING, u64::MAX), older: CopyGen::new(0, 0) })
+                .map(|_| CopyPage {
+                    newest: CopyGen::new(PENDING, u64::MAX),
+                    older: CopyGen::new(0, 0),
+                    history: OnceLock::new(),
+                })
                 .collect(),
             direct: (0..heap_len.div_ceil(SPAN)).map(|_| AtomicU64::new(0)).collect(),
         }
@@ -358,6 +393,18 @@ impl Held {
         for s in self.dirty.drain(..) {
             self.words[s] = 0;
         }
+    }
+
+    /// Publish CPU replays together, under FEED, after the last verdict.
+    /// Otherwise each replay looks like staged GPU work to later writes
+    /// on its lines, even though the stores are in capture order.
+    pub(super) fn publish_replays(&mut self, number: u64, finished: u64) {
+        if let Some(marks) = MARKS.get() {
+            for &page in &self.dirty {
+                marks.copy[page].recovered(self.words[page], number, finished);
+            }
+        }
+        self.clear();
     }
 }
 
@@ -618,6 +665,58 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{COPY_SPAN, Held, Marks, PAGE, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn hot_page_retires_each_cut_even_with_two_drains_and_constant_backlog() {
+        let m = Marks::new(PAGE);
+        m.sent([(0, PAGE as u64)].into_iter(), 0);
+        for cut in 1..=128u64 {
+            let done = cut.saturating_sub(6);
+            for i in 0..2 {
+                let line = (cut as usize * 2 + i) % 64;
+                let from = line * COPY_SPAN;
+                m.queued(from, from + 1, done);
+                m.sent([(from as u64, 1)].into_iter(), cut);
+            }
+            for age in 0..cut.min(32) {
+                let from = ((cut - age) as usize * 2 % 64) * COPY_SPAN;
+                let want = if age >= 6 { Verdict::InPlace } else { Verdict::CopyPending };
+                assert_eq!(m.check(from, from + 2 * COPY_SPAN, done, cut), want, "cut {cut}, age {age}");
+            }
+        }
+    }
+
+    #[test]
+    fn overflowing_history_keeps_every_unfinished_line() {
+        let m = Marks::new(PAGE);
+        m.sent([(0, PAGE as u64)].into_iter(), 0);
+        for n in 1..=64 {
+            let at = (n - 1) * COPY_SPAN;
+            m.queued(at, at + 1, 0);
+            m.sent([(at as u64, 1)].into_iter(), n as u64);
+        }
+        for n in 1..=64 {
+            let at = (n - 1) * COPY_SPAN;
+            assert_eq!(m.check(at, at + 1, n as u64 - 1, 64), Verdict::CopyPending);
+        }
+        assert_eq!(m.check(0, PAGE, 64, 64), Verdict::InPlace);
+    }
+
+    #[test]
+    fn recovery_drops_stale_fill_but_keeps_both_drains_and_pending_staging() {
+        let m = Marks::new(PAGE);
+        m.sent([(0, PAGE as u64)].into_iter(), 1);
+        let p = &m.copy[0];
+        p.recovered(1, 2, 1);
+        p.recovered(2, 2, 1);
+        assert!(!p.holds(4, 1));
+        assert!(p.holds(1, 1) && p.holds(2, 1));
+        p.queued(4, 1);
+        p.recovered(8, 2, 1);
+        assert!(p.holds(4, 2) && p.holds(8, 2));
+        p.sent(4, 2);
+        assert!(p.holds(8, 1) && !p.holds(u64::MAX, 2));
+    }
 
     #[test]
     fn disjoint_marks_never_justify_an_open_or_unfinished_cut() {

@@ -859,6 +859,22 @@ fn pending_conflicts(
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
 }
 
+/// A large write can join a buffered run without waiting for retirement.
+/// Only pay for the extra RAM snapshot when a merge is possible. The
+/// envelope and line tests reject sparse writes before the exact scan.
+fn joins_pending(
+    pending: &[SmallWrite],
+    held: &direct::Held,
+    min_at: u64,
+    max_end: u64,
+    from: usize,
+    to: usize,
+) -> bool {
+    !pending.is_empty() && from as u64 <= max_end && to as u64 >= min_at
+        && held.holds(from.saturating_sub(1), to.saturating_add(1))
+        && pending_conflicts(pending, min_at, max_end, from as u64, to as u64, 1)
+}
+
 /// Keeps the unflushed bytes, including the tail of a split overlap group.
 fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first: usize, start: u64) {
     writes.drain(..first);
@@ -902,6 +918,8 @@ struct Feed {
     pending_max_end: u64,
     /// `LARP_HEAP_DIRECT`: the stripes of `pending_small` ([`direct::Held`]).
     pending_stripes: direct::Held,
+    /// Lines replayed in capture order during this drain only.
+    replayed: direct::Held,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
@@ -932,6 +950,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_min_at: u64::MAX,
     pending_max_end: 0,
     pending_stripes: direct::Held::new(),
+    replayed: direct::Held::new(),
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
@@ -1358,11 +1377,16 @@ impl Feed {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         // Buffer even whole transient pages when just the current cut
-        // remains. Keep large uploads on the single-copy path under GPU
-        // backlog. Eligibility is checked again under FEED at drain.
+        // remains. Under backlog still combine touching and overlapping
+        // pages, without forcing out unrelated snapshots. Eligibility
+        // for CPU replay is checked again under FEED at drain.
         if coalesce_on() && (byte_len <= small_max()
             || (byte_len <= MAX_SPAN_BYTES as usize && self.direct != 0 && parallel_direct()
-                && direct::post_cut() && direct::cut_now() <= crate::host::finished().saturating_add(1)))
+                && ((direct::post_cut() && direct::cut_now() <= crate::host::finished().saturating_add(1))
+                    || (self.scratch.len() + byte_len <= SCRATCH_CAP && joins_pending(
+                        &self.pending_small, &self.pending_stripes, self.pending_min_at,
+                        self.pending_max_end, from - start, to - start,
+                    )))))
         {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
@@ -1397,9 +1421,9 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty()
-            || (self.direct != 0 && parallel_direct() && heap_recover_enabled())
-        {
+        // Match flush_pending: no gap read can cross this upload on the
+        // striped path. Keep nearby disjoint snapshots in the same batch.
+        let pad = if self.cards_own.is_empty() || (self.direct != 0 && parallel_direct()) {
             0
         } else {
             coalesce_gap()
@@ -3852,10 +3876,12 @@ pub(crate) fn line(frames: f64) {
     lie_line(frames);
     direct::line(frames);
     let recovered = RECOVERED.swap(0, Ordering::Relaxed);
-    if recovered != 0 {
+    let busy = BUSY_DRAINS.swap(0, Ordering::Relaxed);
+    if recovered != 0 || busy != 0 {
         tracing::info!(
-            "LARP_HEAP_DIRECT: {:.1} of the queued ranges per frame ({:.3} MB) recovered in place at drain",
-            n(recovered), mb(RECOVERED_BYTES.swap(0, Ordering::Relaxed))
+            "LARP_HEAP_DIRECT: {:.1} of the queued ranges per frame ({:.3} MB) recovered in place at drain, \
+             {:.2} drains blocked by unfinished work",
+            n(recovered), mb(RECOVERED_BYTES.swap(0, Ordering::Relaxed)), n(busy)
         );
     }
 }
@@ -3954,6 +3980,7 @@ fn take_queued_pieces<T>(
 /// recovered snapshots separately, without counting an announcement twice.
 static RECOVERED: AtomicU64 = AtomicU64::new(0);
 static RECOVERED_BYTES: AtomicU64 = AtomicU64::new(0);
+static BUSY_DRAINS: AtomicU64 = AtomicU64::new(0);
 
 // Only refine destinations within the *current* submission, once all
 // earlier readers have retired. Never use these smaller pages to infer
@@ -4043,12 +4070,16 @@ impl Feed {
         // COPY available for detecting staged destinations at either drain.
         let finished = if heap_recover_enabled() {
             if !idle {
+                BUSY_DRAINS.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             mark_staged(&mut self.staged, &self.queued, number);
             None
         } else {
-            let Some(finished) = direct::retired_through() else { return };
+            let Some(finished) = direct::retired_through() else {
+                BUSY_DRAINS.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
             Some(finished)
         };
         let heap = self.heap.as_ref().expect("mapped heap");
@@ -4076,9 +4107,14 @@ impl Feed {
             // capture. All previous queues have completed and this drain
             // excludes staged destinations, including the first drain's.
             unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, len) };
-            // As for the copy replaced, keep the destination protected
-            // through this submission's completion, including before cut.
-            direct::sent(std::iter::once((w.at, u64::from(w.len))), number);
+            // Ordinary recovery checks COPY on each verdict. Publish its
+            // stores together so one does not block its own successors.
+            // Opt-in recovery uses separate page reservations instead.
+            if finished.is_some() {
+                self.replayed.hold(at, at + len);
+            } else {
+                direct::sent(std::iter::once((w.at, u64::from(w.len))), number);
+            }
         };
         let recovered = if let Some(done) = finished {
             recover_lines(&mut self.pending_small, &mut self.pending_stripes, |w| {
@@ -4088,6 +4124,9 @@ impl Feed {
             recover_snapshots(&mut self.pending_small, &mut self.staged, number, eligible, replay)
         };
         if recovered != 0 {
+            if let Some(done) = finished {
+                self.replayed.publish_replays(number, done);
+            }
             // As in mapped_fill, drain WC stores before releasing FEED.
             std::sync::atomic::fence(Ordering::SeqCst);
             RECOVERED.fetch_add(recovered as u64, Ordering::Relaxed);
@@ -4430,6 +4469,24 @@ mod recovery_tests {
 
     fn write(at: usize, len: u32, scratch_off: u32) -> SmallWrite {
         SmallWrite { at: at as u64, len, scratch_off }
+    }
+
+    #[test]
+    fn striped_large_uploads_merge_across_backlog_without_bridging_even_one_byte() {
+        let mut held = direct::Held::new();
+        let mut pending = vec![write(0, 64, 0), write(65536, 64, 64)];
+        held.hold(0, 64);
+        held.hold(65536, 65600);
+        let joins = |a, b| joins_pending(&pending, &held, 0, 65600, a, b);
+        assert!(!joins(65, 65535));
+        assert!(joins(64, 65535));
+        assert!(joins(65, 65536));
+        assert!(joins(63, 65537));
+        pending.push(write(64, 65536 - 64, 128));
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut pending, 0, &[], 0, MAX_SPAN_BYTES, 0, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 65600));
     }
 
     #[test]
