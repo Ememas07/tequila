@@ -10,8 +10,9 @@
 //!
 //! `LARP_SEND_AS_PREPARED` defaults to live. Set it to `0` or `off` to disable
 //! splitting, or `report` to time proposed cuts in a single submission.
-//! `LARP_SEND_AS_PREPARED_PARTS` allows two or three groups. The default three
-//! target a quarter, a quarter and a half of the batch's preparation weight.
+//! `LARP_SEND_AS_PREPARED_PARTS` allows two to four groups. The default three
+//! target a quarter, a quarter and a half of the batch's preparation weight;
+//! four send an eighth first so the queue starts on a call sooner.
 //! `LARP_SEND_AS_PREPARED_MAX_INFLIGHT` keeps batches whole at two outstanding
 //! queue signals by default. Zero restores depth-independent planning.
 
@@ -103,9 +104,10 @@ fn name(m: u8) -> &'static str {
     }
 }
 
-/// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >12T CPUs.
+/// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into,
+/// 2 to [`MAX_PARTS`]. Defaults to 2 on <=12T CPUs (cuts extra
+/// ExecuteCommandLists overhead while still overlapping GPU work) and 3 on
+/// >12T CPUs. Each further part halves the first group's target weight.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
@@ -118,9 +120,13 @@ fn parts() -> usize {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(default)
-            .clamp(2, 3)
+            .clamp(2, MAX_PARTS)
     })
 }
+
+/// The cut targets are halvings of the call's weight from the end, so a
+/// fourth group already starts after an eighth of it.
+const MAX_PARTS: usize = 4;
 
 // The counters, since the start.
 const CALLS: usize = 0;
@@ -517,8 +523,9 @@ fn cut_bounds_in(
         add(SMALL, 1);
         return Cuts::Fallback;
     }
-    // The remaining cut count is also the shift for the next target:
-    // one quarter then one half for three groups, just half for two.
+    // The remaining cut count is also the shift for the next target: an
+    // eighth, a quarter then a half for four groups, a quarter then a half
+    // for three, just half for two.
     let mut remaining = groups - 1;
     let mut bounds = Vec::with_capacity(groups + 1);
     bounds.push(0);
@@ -594,7 +601,7 @@ struct Call {
     /// The last group sent, and the fence value behind it.
     last_sent: Option<(usize, u64)>,
     /// Live: when each group was sent.
-    sends: smallvec::SmallVec<[Instant; 3]>,
+    sends: smallvec::SmallVec<[Instant; MAX_PARTS]>,
     /// The submission under way: its start, and each run's preparation's end.
     begun: Option<Instant>,
     /// Live groups submit one run per order entry. Only time the endpoints.
@@ -1150,6 +1157,54 @@ mod tests {
         lists[0].weight += 1;
         assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 3]);
         assert_eq!(cut_bounds(&lists, 2), [0, 2, 3]);
+    }
+
+    #[test]
+    fn four_parts_send_an_eighth_first_and_keep_dependencies_together() {
+        let mut sums: Vec<_> = [32; 8].map(|weight| Summary { weight, ..Summary::default() }).into();
+        // An eighth, a quarter, a half, then the rest.
+        assert_eq!(cut_bounds_with(&sums, 4, 128, || false), Cuts::Split(vec![0, 1, 2, 4, 8]));
+        assert_eq!(cut_bounds_with(&sums, 3, 128, || false), Cuts::Split(vec![0, 2, 4, 8]));
+        // A fill that reads what list 1 writes keeps lists 1 and 2 together.
+        sums[1].writes.push((0, 100, 110));
+        sums[2].reads.push((0, 100, 104, K_FILL));
+        let Cuts::Split(bounds) = cut_bounds_with(&sums, 4, 128, || false) else { panic!() };
+        assert_eq!(bounds, [0, 1, 3, 4, 8]);
+        // Every accepted cut is closed against everything before it.
+        for &cut in &bounds[1..bounds.len() - 1] {
+            let mut prefix = Prefix::default();
+            prefix.take(&sums[..cut], true);
+            assert_eq!(rest_reason(&prefix, &sums[cut..]), None, "cut at {cut}");
+        }
+        let counts = [1usize; 8];
+        let mut remaining = (0..8).collect::<Vec<_>>().into_iter();
+        let mut calls = Vec::new();
+        let lock = Mutex::new(0u64);
+        send(
+            LIVE, bounds, &counts,
+            #[cfg(feature = "diagnostics")]
+            sums,
+            |range| take_group(&mut remaining, &counts[range]),
+            lock.lock().unwrap(),
+            |group, order, mut guard| {
+                assert!(lock.try_lock().is_err());
+                assert!(order.iter().copied().eq(0..group.len()));
+                calls.push(group);
+                *guard += 1;
+                let sent = super::super::Sent {
+                    number: *guard, queue: 0, fence: *guard, card: None,
+                    back: Vec::new(), closed: Vec::new(), backs: Vec::new(),
+                    writes: Vec::new(), touch: None, layers: Vec::new(), sent_at: Default::default(),
+                };
+                sent_in_call(&sent, order.len());
+                guard
+            },
+        );
+        assert_eq!(calls, [vec![0], vec![1, 2], vec![3], vec![4, 5, 6, 7]]);
+        assert_eq!(remaining.len(), 0);
+        assert!(CALL.with_borrow(Option::is_none));
+        assert_eq!(TOTAL[ORDER_BAD].load(Relaxed), 0, "order_violations");
+        assert_eq!(TOTAL[DEP_UNSENT].load(Relaxed), 0, "sent_with_unsent_dependency");
     }
 
     #[test]

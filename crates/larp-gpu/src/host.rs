@@ -7816,8 +7816,27 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// asked and none refused; watch "tables asked, N refused"): their dynamic
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
-/// all at once ran the slots out before.
+/// all at once ran the slots out before. Frames of 241-267 lists now reach
+/// this with about one frame in the air; `LARP_LATE_MOST` (64 to 1024)
+/// moves it for an A/B, watching "lists in the air" settles and "tables
+/// asked, N refused" ([`late_most`]).
 const LATE_MOST: usize = 256;
+
+/// [`LATE_MOST`], or `LARP_LATE_MOST` when set to a number, read once.
+fn late_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = parse_late_most(std::env::var("LARP_LATE_MOST").ok().as_deref());
+        if most != LATE_MOST {
+            tracing::info!(most, "flights in the air (LARP_LATE_MOST): the submitting thread waits at {most} host lists");
+        }
+        most
+    })
+}
+
+fn parse_late_most(asked: Option<&str>) -> usize {
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).map_or(LATE_MOST, |v| v.clamp(64, 1024))
+}
 
 /// The line held [`LATE_MOST`] lists when a flight last joined it, and the
 /// submitter that found it so waited without the submission lock
@@ -7835,7 +7854,7 @@ fn late_admission() {
     if !LATE_FULL.load(Ordering::Relaxed) {
         return;
     }
-    relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+    relay_wait(WHY_MOST, |line| line.lists < late_most());
     LATE_FULL.store(false, Ordering::Relaxed);
 }
 
@@ -7850,6 +7869,41 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// same bytes there). Until then they count as that other copy's writes
 /// in the air.
 type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
+
+/// A submission's ranges closed to refreshes ([`Closed`]), by copy and
+/// source in first-seen order, each range once. Hashed: refreshes behind
+/// flights close a piece per range, and a linear search of the entries and
+/// their ranges for each was quadratic on the submitting thread.
+#[derive(Default)]
+struct ClosedJoin {
+    at: FastMap<(usize, usize), usize>,
+    seen: FastSet<(usize, usize, usize)>,
+}
+
+impl ClosedJoin {
+    fn add(
+        &mut self,
+        closed: &mut Vec<Closed>,
+        copy: &std::sync::Arc<crate::shadow::Shadow>,
+        range: (usize, usize),
+        from: &std::sync::Arc<crate::shadow::Shadow>,
+    ) {
+        let key = (std::sync::Arc::as_ptr(copy) as usize, std::sync::Arc::as_ptr(from) as usize);
+        if let Some(at) = self.place(key, range, || {
+            closed.push((copy.clone(), Vec::new(), from.clone()));
+            closed.len() - 1
+        }) {
+            closed[at].1.push(range);
+        }
+    }
+
+    /// The entry of `key` (`make` pushes it and says where, if new), if
+    /// `range` is not in it yet.
+    fn place(&mut self, key: (usize, usize), range: (usize, usize), make: impl FnOnce() -> usize) -> Option<usize> {
+        let at = *self.at.entry(key).or_insert_with(make);
+        self.seen.insert((at, range.0, range.1)).then_some(at)
+    }
+}
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
 /// (owner, address, end), the owner the copy the bytes came from.
@@ -9829,7 +9883,7 @@ fn publish_flight(sent: Sent, lists: Vec<crate::list::Detached>, order: Vec<usiz
             sent_at: sent.sent_at,
         }));
         items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-        (wake, *flying >= LATE_MOST)
+        (wake, *flying >= late_most())
     };
     LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
     if wake {
@@ -14235,12 +14289,12 @@ impl Host {
             if own_lock && crate::perf_flags::host_offlock_prep() {
                 drop(submitted);
                 recycle_submit_lists(native);
-                relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+                relay_wait(WHY_MOST, |line| line.lists < late_most());
                 LATE_FULL.store(false, Ordering::Relaxed);
                 return None;
             }
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
             LATE_FULL.store(false, Ordering::Relaxed);
         }
         // A split caller must keep its guard across groups. For the usual
@@ -15107,24 +15161,14 @@ impl Host {
                 self.sends_at.store(mark, Ordering::Release);
             }
             let mut closed: Vec<Closed> = Vec::new();
+            let mut closing = ClosedJoin::default();
             let mut backs = Vec::new();
             let mut writes = Vec::new();
             let mut group = 0;
             for list in runs {
                 if list.has_dirty(DIRTY_CARD_CLOSED) {
                     for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                        let range = (*address, *address + *len);
-                        match closed
-                            .iter_mut()
-                            .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
-                        {
-                            Some((_, ranges, _)) => {
-                                if !ranges.contains(&range) {
-                                    ranges.push(range);
-                                }
-                            }
-                            None => closed.push((copy.clone(), vec![range], from.clone())),
-                        }
+                        closing.add(&mut closed, copy, (*address, *address + *len), from);
                     }
                 }
                 let deferred = list.deferred();
@@ -23918,6 +23962,50 @@ mod lazy_touch_and_submit_tests {
             }
             None => out.push((key, vec![range])),
         }
+    }
+
+    #[test]
+    fn closed_join_matches_linear_reference() {
+        type Entries = Vec<((usize, usize), Vec<(usize, usize)>)>;
+        let linear = |entries: &mut Entries, key, range| match entries.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, ranges)) => {
+                if !ranges.contains(&range) {
+                    ranges.push(range);
+                }
+            }
+            None => entries.push((key, vec![range])),
+        };
+        let mut seed: u64 = 0xC105_ED00_D1CE_5EED;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n) as usize
+        };
+        let (mut fast, mut slow): (Entries, Entries) = Default::default();
+        let mut join = ClosedJoin::default();
+        for _ in 0..2_000 {
+            let key = (next(6) * 0x40, next(3) * 0x40 + 0x1000);
+            let at = next(32) * 0x100;
+            let range = (at, at + 0x100 * (1 + next(2)));
+            if let Some(i) = join.place(key, range, || {
+                fast.push((key, Vec::new()));
+                fast.len() - 1
+            }) {
+                fast[i].1.push(range);
+            }
+            linear(&mut slow, key, range);
+        }
+        assert_eq!(fast, slow);
+    }
+
+    #[test]
+    fn late_most_defaults_to_256_and_clamps_overrides() {
+        assert_eq!(parse_late_most(None), 256);
+        assert_eq!(parse_late_most(Some("junk")), 256);
+        assert_eq!(parse_late_most(Some(" 384 ")), 384);
+        assert_eq!(parse_late_most(Some("8")), 64);
+        assert_eq!(parse_late_most(Some("100000")), 1024);
     }
 
     #[test]
