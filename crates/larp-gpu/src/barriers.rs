@@ -913,6 +913,10 @@ pub(crate) struct Read {
     /// twin ledger proving the twin already holds what it would copy
     /// ([`TwinLedger::step`], `LARP_TWIN_LEDGER`).
     twin_skip: Vec<bool>,
+    /// For each of `twins`: whether `HostList::twin_out` actually executed the
+    /// colour twin copy into the depth texture (`TwinOut::colour_copied`),
+    /// never set when gated out by `LARP_TWIN_ASKED_GATE` or skipped.
+    twin_copied: Vec<bool>,
     /// The host textures of the call's entries that drop their contents
     /// ([`Texture::discards_contents`]), each once: whose depth/twin sync
     /// proofs the call ends ([`twin_discard_scope`]).
@@ -1416,9 +1420,9 @@ impl Read {
                 // barrier when entering, leaving, or staying in a twin layout.
                 self.take(Global { sync: r.sync, access: r.access });
             }
-            // twin_out returns the plane pass's exit layout, not whether
-            // the colour copy ran. With the asked gate on, even a whole
-            // copy may be skipped and a UAV created only afterwards.
+            // `HostList::twin_out` reports `TwinOut::colour_copied` directly,
+            // and `HostList::twin_in` reports whether its copy executed, so
+            // `TwinLedger` never assumes a gated-out or skipped copy ran.
             if ledger_enabled() {
                 let depth = &self.copies[at];
                 let range = direct_range(depth.shape(), r.sub);
@@ -3002,8 +3006,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         invalidate_discarded_twins(list, &read.discarded, discard_scope);
         // The list's own barrier below advances the indirect epoch. Compare
         // the incoming epoch and publish the outgoing one only after copies
-        // out, zeroing and discard invalidations have run.
-        let ledger = (!read.twin_steps.is_empty() || discard_scope != TwinDiscard::Untouched || read.refused != 0)
+        // out, zeroing and discard invalidations have run. Lists that never
+        // touched their twin ledger skip locking it on discards/refusals.
+        let ledger = (!read.twin_steps.is_empty()
+            || ((discard_scope != TwinDiscard::Untouched || read.refused != 0) && list.has_twin_ledger()))
             && ledger_enabled();
         let before = ledger.then(|| list.indirect_epoch());
         read.batch_twin_copies();
@@ -3018,15 +3024,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !read.twins.is_empty() && !twin_call_skips_flush(queues, read.twins.iter().any(|t| !t.0)) {
             list.flush_pending_barriers();
         }
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+        let track_copied = ledger && !read.twin_steps.is_empty();
+        if track_copied {
+            read.twin_copied.clear();
+            read.twin_copied.resize(read.twins.len(), false);
+        }
+        for (i, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| !t.0) {
             let depth = &read.copies[*at];
             let exit = (!list.compute && twin.plane_if_made().is_some() && *sub == WHOLE && twin_fast())
                 .then(|| plane_pass_exit_entry(&read.textures, depth.texture.as_raw()))
                 .flatten();
-            if list.twin_out(depth, twin, *sub, exit.is_some())
+            let out = list.twin_out(depth, twin, *sub, exit.is_some());
+            if out.left_written
                 && let Some(entry) = exit
             {
                 fold_plane_pass_exit(&mut read.textures[entry]);
+            }
+            if track_copied {
+                read.twin_copied[i] = out.colour_copied;
             }
         }
         if !read.twin_waits.is_empty() {
@@ -3083,7 +3098,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 if read.refused != 0 || discard_scope == TwinDiscard::Every {
                     l.twins.clean.clear();
                 } else {
-                    l.twins.step(&read.twin_steps, &mut read.twin_skip);
+                    l.twins.step(&read.twin_steps, &read.twin_copied, &mut read.twin_skip);
                 }
             });
         }
@@ -3092,7 +3107,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 twin_copy_left_out();
                 continue;
             }
-            list.twin_in(&read.copies[*at], twin, *sub);
+            // Entering UNORDERED_ACCESS lets shaders write the twin afterward,
+            // and a false return means the copy was gated out or skipped; in
+            // neither case may the pair be marked clean in `TwinLedger`.
+            let _copied = list.twin_in(&read.copies[*at], twin, *sub);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -3101,6 +3119,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twin_waits.clear();
         read.twin_steps.clear();
         read.twin_skip.clear();
+        read.twin_copied.clear();
         read.discarded.clear();
         zero.clear();
         read.orders_indirect
@@ -3231,23 +3250,13 @@ fn twin_call_skips_flush(queues: bool, any_out: bool) -> bool {
 //   ([`around`]'s rule), and buffers have writers whose scope is not a
 //   shading stage (`WriteBufferImmediate`, post-build information).
 
-// Only the direct path is guaranteed to copy (or find a host proof)
-// without feedback from HostList. Never infer success from the plane
-// pass's bool, or from process-wide counters shared by recording threads.
+// `HostList::twin_out` reports `TwinOut::colour_copied` per call and
+// `HostList::twin_in` returns whether its copy executed, so the ledger is
+// sound alongside `LARP_TWIN_ASKED_GATE` without guessing from counters or
+// the plane pass's exit layout.
 fn ledger_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        if !crate::perf_flags::twin_ledger() {
-            return false;
-        }
-        if crate::perf_flags::twin_asked_gate() {
-            tracing::info!(
-                "depth twins: LARP_TWIN_LEDGER inactive because LARP_TWIN_ASKED_GATE can skip the source copy"
-            );
-            return false;
-        }
-        true
-    })
+    *ENABLED.get_or_init(crate::perf_flags::twin_ledger)
 }
 
 fn ledger_access(r: &TextureRecord) -> bool {
@@ -3437,10 +3446,11 @@ impl TwinLedger {
     /// each copy into a twin (its place `i` in [`Read::twins`]) that the
     /// ledger proves would copy what the twin holds; the ledger left as
     /// the call leaves the textures (the copies out of twins it names
-    /// recorded ahead of it, as `title_groups` records them).
-    fn step(&mut self, steps: &[TwinStep], skip: &mut [bool]) {
+    /// recorded ahead of it, as `title_groups` records them, with
+    /// `copied[i]` true only when the colour twin copy actually executed).
+    fn step(&mut self, steps: &[TwinStep], copied: &[bool], skip: &mut [bool]) {
         // A pathological group must not cause an unbounded quadratic
-        // duplicate check while holding the shared ledger lock.
+        // duplicate check while holding the list's ledger lock.
         if steps.len() > LEDGER_PAIRS {
             self.clean.clear();
             return;
@@ -3458,12 +3468,17 @@ impl TwinLedger {
                     if let Some(slot) = skip.get_mut(at) {
                         *slot = from_read && self.covers_pair(s.depth, s.colour, s.sub);
                     }
-                    // Into UNORDERED_ACCESS: the shaders write the twin.
+                    // Into UNORDERED_ACCESS: shaders may write the twin, and a
+                    // gated/skipped `twin_in` proves nothing; never mark clean.
                     self.forget(s.depth);
                 }
-                Some((false, _)) if kept && unordered_layout(s.layout[0]) => {
+                Some((false, at)) if kept && unordered_layout(s.layout[0]) => {
                     self.forget(s.depth);
-                    self.synced(s.depth, s.colour, s.sub);
+                    // Only mark clean when `HostList::twin_out` actually
+                    // executed the colour copy (not gated out or skipped).
+                    if copied.get(at).copied().unwrap_or(false) {
+                        self.synced(s.depth, s.colour, s.sub);
+                    }
                 }
                 _ if from_read && kept => {}
                 _ => self.forget(s.depth),
@@ -3472,11 +3487,11 @@ impl TwinLedger {
     }
 }
 
-/// What this module keeps of one host list's recording beside the list
-/// ([`with_ledger`]): the list's number ([`HostList::id`], new at each
-/// reset) and its twin ledger.
+/// What this module keeps of one host list's recording directly on the list
+/// ([`HostList::twin_ledger`], [`with_ledger`]): the list's number
+/// ([`HostList::id`], new at each reset) and its twin ledger.
 #[derive(Default)]
-struct ListLedger {
+pub(crate) struct ListLedger {
     id: u64,
     epoch: u64,
     uses: u64,
@@ -3496,24 +3511,20 @@ impl ListLedger {
             self.uses = uses;
         }
     }
+
+    pub(crate) fn clear(&mut self) {
+        self.id = 0;
+        self.epoch = 0;
+        self.uses = 0;
+        self.twins.clean.clear();
+    }
 }
 
-/// The most lists kept beside: past it they all start over (forgetting
-/// proves nothing).
-const LEDGER_LISTS: usize = 4096;
-
-/// `f` on the ledger of `list`'s recording now (a new one where the list
-/// was reset since). Called only where a call names a depth texture with a
-/// twin: never on the path of every call.
+/// `f` on the ledger stored directly on `list` (zero global mutex contention
+/// across concurrent recording threads). Called only where a call names a depth
+/// texture with a twin, or discards/refuses while the list's ledger is active.
 fn with_ledger<R>(list: &HostList, f: impl FnOnce(&mut ListLedger) -> R) -> R {
-    static LEDGERS: std::sync::Mutex<Option<std::collections::HashMap<usize, ListLedger>>> = std::sync::Mutex::new(None);
-    let key = list.list7.as_raw() as usize;
-    let mut ledgers = LEDGERS.lock().unwrap_or_else(|e| e.into_inner());
-    let ledgers = ledgers.get_or_insert_with(std::collections::HashMap::new);
-    if ledgers.len() >= LEDGER_LISTS && !ledgers.contains_key(&key) {
-        ledgers.clear();
-    }
-    f(ledgers.entry(key).or_default())
+    list.with_twin_ledger(f)
 }
 
 /// A copy into a twin left out by the ledger: counted, said once.
@@ -6178,8 +6189,13 @@ mod wave4_tests {
 
     /// One title call's twin entries, each from `from` to `to`, as
     /// [`Read::texture`] reads them; then the ledger's step and the copies
-    /// into twins it leaves out.
-    fn call(ledger: &mut TwinLedger, entries: &[(usize, u32, u32, [u32; 6], u32, bool)]) -> Vec<bool> {
+    /// into twins it leaves out. `copied` marks which twin copies actually
+    /// executed (not gated out by `LARP_TWIN_ASKED_GATE` or skipped).
+    fn call_with_copied(
+        ledger: &mut TwinLedger,
+        entries: &[(usize, u32, u32, [u32; 6], u32, bool)],
+        copied: &[bool],
+    ) -> Vec<bool> {
         let mut twins = 0;
         let steps: Vec<TwinStep> = entries
             .iter()
@@ -6192,8 +6208,13 @@ mod wave4_tests {
             })
             .collect();
         let mut skip = vec![false; twins];
-        ledger.step(&steps, &mut skip);
+        ledger.step(&steps, copied, &mut skip);
         skip
+    }
+
+    fn call(ledger: &mut TwinLedger, entries: &[(usize, u32, u32, [u32; 6], u32, bool)]) -> Vec<bool> {
+        let copied = vec![true; entries.len()];
+        call_with_copied(ledger, entries, &copied)
     }
 
     fn one(ledger: &mut TwinLedger, from: u32, to: u32) -> Vec<bool> {
@@ -6318,7 +6339,7 @@ mod wave4_tests {
             });
             read.prepare_for_list(compute);
             let mut ledger = TwinLedger::default();
-            ledger.step(&read.twin_steps, &mut [false]);
+            ledger.step(&read.twin_steps, &[true], &mut [false]);
             assert_eq!(one(&mut ledger, to, UAV), [skip]);
         }
     }
@@ -6520,6 +6541,70 @@ mod wave4_tests {
         assert_eq!(one(&mut ledger, UAV, SRV), [false]);
         assert!(one(&mut ledger, SRV, DSW).is_empty());
         assert_eq!(one(&mut ledger, DSW, UAV), [false]);
+    }
+
+    #[test]
+    fn gated_twin_out_never_marks_pair_clean_while_executed_twin_out_does() {
+        // LARP_TWIN_ASKED_GATE skipped twin_out (`copied = false`): the pair
+        // must NOT be marked clean, so once a UAV is created later the next
+        // SRV -> UAV (`twin_in`) still executes.
+        let mut ledger = TwinLedger::default();
+        assert_eq!(call_with_copied(&mut ledger, &[(DEPTH, UAV, SRV, WHOLE, 0, true)], &[false]), [false]);
+        assert!(!ledger.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+        assert!(one(&mut ledger, SRV, DSR).is_empty());
+        assert_eq!(one(&mut ledger, DSR, UAV), [false]);
+
+        // Once the twin is asked and twin_out actually runs (`copied = true`),
+        // read-only barriers keep the proof and the next twin_in is skipped.
+        assert_eq!(call_with_copied(&mut ledger, &[(DEPTH, UAV, SRV, WHOLE, 0, true)], &[true]), [false]);
+        assert!(ledger.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+        assert!(one(&mut ledger, SRV, DSR).is_empty());
+        assert_eq!(one(&mut ledger, DSR, UAV), [true]);
+        assert!(!ledger.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+
+        // Mixed batch: only the texture whose colour twin_out actually copied
+        // is marked clean; the gated-out texture stays dirty.
+        let mut ledger = TwinLedger::default();
+        assert_eq!(
+            call_with_copied(
+                &mut ledger,
+                &[(DEPTH, UAV, SRV, WHOLE, 0, true), (OTHER, UAV, SRV, WHOLE, 0, true)],
+                &[true, false],
+            ),
+            [false, false]
+        );
+        assert!(ledger.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+        assert!(!ledger.covers_pair(OTHER, OTHER + 1, WHOLE));
+        assert_eq!(
+            call_with_copied(
+                &mut ledger,
+                &[(DEPTH, SRV, UAV, WHOLE, 0, true), (OTHER, SRV, UAV, WHOLE, 0, true)],
+                &[false, true],
+            ),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn twin_in_never_marks_pair_clean_whether_executed_or_gated() {
+        for copied in [false, true] {
+            let mut ledger = TwinLedger::default();
+            assert_eq!(call_with_copied(&mut ledger, &[(DEPTH, SRV, UAV, WHOLE, 0, true)], &[copied]), [false]);
+            assert!(!ledger.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+            // Even a repeated SRV -> UAV must not skip after entering UAV.
+            assert_eq!(call_with_copied(&mut ledger, &[(DEPTH, SRV, UAV, WHOLE, 0, true)], &[copied]), [false]);
+        }
+    }
+
+    #[test]
+    fn list_ledger_clear_drops_proofs_and_identity() {
+        let mut list = ListLedger::default();
+        list.begin(4, 10, 20);
+        one(&mut list.twins, UAV, SRV);
+        assert!(list.twins.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+        list.clear();
+        assert!(!list.twins.covers_pair(DEPTH, DEPTH + 1, WHOLE));
+        assert_eq!((list.id, list.epoch, list.uses), (0, 0, 0));
     }
 
     #[test]

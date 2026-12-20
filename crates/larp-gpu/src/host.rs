@@ -3419,6 +3419,7 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
 const DIRTY_GPU_WRITES: u16 = 1 << 14;
+const DIRTY_TWIN_LEDGER: u16 = 1 << 15;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -3662,6 +3663,9 @@ pub(crate) struct HostList {
     /// What depth/twin copies made equal on this list when `gpu_work` is
     /// GPU_TWIN_SYNCED (tracks up to 8 concurrent pairs under `LARP_TWIN_VERSIONING`).
     synced_twin: Mutex<TwinSyncTracker>,
+    /// Per-list `TwinLedger` (`LARP_TWIN_LEDGER`), stored inline on the list
+    /// to eliminate global ledger mutex contention across recording threads.
+    twin_ledger: Mutex<crate::barriers::ListLedger>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -7164,6 +7168,70 @@ struct Deferred {
     span_prep: Option<Box<SpanPrep>>,
 }
 
+/// Higher retention cap for the three `Deferred` containers populated by
+/// `heap_buffers_pass` (~6,000 copies, which exceeds `KEEP_BYTES` and would
+/// otherwise free and reallocate every frame).
+const BATCH_KEEP_BYTES: usize = 768 << 10;
+/// Upper bound on adaptive pre-reservation hints learned by
+/// [`HostList::defer_refresh_batch`].
+const DEFERRED_BATCH_HINT_CAP: usize = 16_384;
+static DEFERRED_BATCH_COPIES_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static DEFERRED_BATCH_HELD_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn reserve_deferred_batch(deferred: &mut Deferred, copies_hint: usize, held_hint: usize) {
+    if copies_hint > 0 {
+        if deferred.copies.capacity() < copies_hint {
+            deferred.copies.reserve(copies_hint.saturating_sub(deferred.copies.len()));
+        }
+        if deferred.refreshed.capacity() < copies_hint {
+            deferred.refreshed.reserve(copies_hint.saturating_sub(deferred.refreshed.len()));
+        }
+    }
+    if held_hint > 0 && deferred.copies_held.capacity() < held_hint {
+        deferred.copies_held.reserve(held_hint.saturating_sub(deferred.copies_held.len()));
+    }
+}
+
+#[inline]
+fn note_deferred_batch_hints(copies_delta: usize, held_delta: usize) {
+    let copies_target = copies_delta.min(DEFERRED_BATCH_HINT_CAP);
+    if copies_target > DEFERRED_BATCH_COPIES_HINT.load(Ordering::Relaxed) {
+        DEFERRED_BATCH_COPIES_HINT.fetch_max(copies_target, Ordering::Relaxed);
+    }
+    let held_target = held_delta.min(DEFERRED_BATCH_HINT_CAP);
+    if held_target > DEFERRED_BATCH_HELD_HINT.load(Ordering::Relaxed) {
+        DEFERRED_BATCH_HELD_HINT.fetch_max(held_target, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn reuse_capped_vec<T>(v: &mut Vec<T>, cap_bytes: usize) {
+    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > cap_bytes {
+        *v = Vec::new();
+    } else {
+        v.clear();
+    }
+}
+
+#[inline]
+fn reuse_capped_map<K, V, S: Default>(m: &mut std::collections::HashMap<K, V, S>, cap_bytes: usize) {
+    if m.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > cap_bytes {
+        *m = std::collections::HashMap::default();
+    } else {
+        m.clear();
+    }
+}
+
+#[inline]
+fn reuse_capped_set<K, S: Default>(s: &mut std::collections::HashSet<K, S>, cap_bytes: usize) {
+    if s.capacity().saturating_mul(std::mem::size_of::<K>()) > cap_bytes {
+        *s = std::collections::HashSet::default();
+    } else {
+        s.clear();
+    }
+}
+
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
@@ -7409,7 +7477,7 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub((uploads.len() + pool_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
-        copies.reuse();
+        reuse_capped_vec(copies, BATCH_KEEP_BYTES);
         gpu_writes.reuse();
         uploads.reuse();
         // Only after the list's last submission has run (`HostList::clear`).
@@ -7417,9 +7485,9 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
-        copies_held.reuse();
+        reuse_capped_map(copies_held, BATCH_KEEP_BYTES);
         held.reuse();
-        refreshed.reuse();
+        reuse_capped_set(refreshed, BATCH_KEEP_BYTES);
         table_constants.reuse();
         textures.reuse();
         writes.reuse();
@@ -11078,6 +11146,7 @@ impl Host {
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
+                twin_ledger: Mutex::default(),
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
@@ -15985,6 +16054,9 @@ impl HostList {
         if dirty & DIRTY_TWINS != 0 {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if dirty & DIRTY_TWIN_LEDGER != 0 {
+            self.twin_ledger.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.pass_state.store(false, Ordering::Relaxed);
         if dirty & DIRTY_PIPELINES != 0 {
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -16573,27 +16645,47 @@ impl HostList {
         copied
     }
 
+    /// Whether this list's inline `TwinLedger` was touched since its last reset.
+    #[inline(always)]
+    pub(crate) fn has_twin_ledger(&self) -> bool {
+        self.has_dirty(DIRTY_TWIN_LEDGER)
+    }
+
+    /// Runs `f` on this list's inline `TwinLedger` (no global mutex).
+    pub(crate) fn with_twin_ledger<R>(&self, f: impl FnOnce(&mut crate::barriers::ListLedger) -> R) -> R {
+        self.mark_dirty(DIRTY_TWIN_LEDGER);
+        let mut ledger = self.twin_ledger.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut ledger)
+    }
+
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
+    /// Returns `true` only when `self.twin_copy` actually executed and
+    /// returned `true` (`false` when gated out by `LARP_TWIN_ASKED_GATE` or
+    /// when `twin_copy` returned `false`).
     pub(crate) fn twin_in(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
-    ) {
-        // `LARP_TWIN_ASKED_GATE`: no unordered view of the twin was ever
-        // made, so no shader reads what the copy would give it.
-        if !twin_in_should_copy(crate::perf_flags::twin_asked_gate(), twin_asked(twin).0) {
-            TWIN_GATED[0].fetch_add(1, Ordering::Relaxed);
-            return;
-        }
+    ) -> bool {
         let mut carry = Vec::new();
-        if self.twin_copy(depth, twin, sub, true, &mut carry) {
+        let outcome = twin_in_result(crate::perf_flags::twin_asked_gate(), twin_asked(twin).0, || {
+            self.twin_copy(depth, twin, sub, true, &mut carry)
+        });
+        let Some(copied) = outcome else {
+            // `LARP_TWIN_ASKED_GATE`: no unordered view of the twin was ever
+            // made, so no shader reads what the copy would give it.
+            TWIN_GATED[0].fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if copied {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
         self.record_carried(&mut carry);
+        copied
     }
 
     /// For [`HostList::twin_out`] when only the depth plane's twin was ever
@@ -16635,21 +16727,22 @@ impl HostList {
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
-    /// Returns true only when the caller must start its next whole
-    /// barrier from DEPTH_STENCIL_WRITE.
+    /// Returns [`TwinOut`]: `left_written` when the caller must start its
+    /// next whole barrier from DEPTH_STENCIL_WRITE, and `colour_copied` only
+    /// when the colour twin's copy actually executed and returned `true`.
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
         keep_written: bool,
-    ) -> bool {
+    ) -> TwinOut {
         // What the copy left due (`LARP_TWIN_BATCH_BARRIERS`) and the pass
         // did not take: recorded before anything else of the list's.
         let mut carry = Vec::new();
-        let left_written = self.twin_out_carried(depth, twin, sub, keep_written, &mut carry);
+        let out = self.twin_out_carried(depth, twin, sub, keep_written, &mut carry);
         self.record_carried(&mut carry);
-        left_written
+        out
     }
 
     /// [`HostList::twin_out`], the transitions due behind the stencil
@@ -16664,7 +16757,7 @@ impl HostList {
         sub: [u32; 6],
         keep_written: bool,
         carry: &mut Vec<D3D12_RESOURCE_BARRIER>,
-    ) -> bool {
+    ) -> TwinOut {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         // `LARP_TWIN_ASKED_GATE`: a twin no unordered view was ever made of
@@ -16675,33 +16768,34 @@ impl HostList {
         let run_plane = run_plane && twin.plane_if_made().is_some();
         if !run_colour && !run_plane {
             TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
-            return false;
+            return TwinOut { left_written: false, colour_copied: false };
         }
         let copied = run_colour;
         if copied {
             if !self.twin_copy(depth, twin, sub, false, carry) {
-                return false;
+                return TwinOut { left_written: false, colour_copied: false };
             }
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         } else {
             TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
             if !self.twin_plane_only(depth, twin, sub) {
-                return false;
+                return TwinOut { left_written: false, colour_copied: false };
             }
         }
+        let colour_copied = copied;
         if !run_plane {
-            return false;
+            return TwinOut { left_written: false, colour_copied };
         }
-        let Some(plane) = twin.plane_if_made() else { return false };
-        let Some(range) = plane_range(sub, depth.shape()) else { return false };
-        if range[4] != 0 { return false; }
+        let Some(plane) = twin.plane_if_made() else { return TwinOut { left_written: false, colour_copied } };
+        let Some(range) = plane_range(sub, depth.shape()) else { return TwinOut { left_written: false, colour_copied } };
+        if range[4] != 0 { return TwinOut { left_written: false, colour_copied }; }
         if self.compute {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!("depth twin plane pass skipped on a compute command list (said once)");
             });
-            return false;
+            return TwinOut { left_written: false, colour_copied };
         }
         let heaps = if crate::perf_flags::plane_main_heap() { main_plane_heaps() } else { None };
         if let Some((ring, samplers)) = &heaps {
@@ -16753,7 +16847,7 @@ impl HostList {
         if left_written {
             TWIN_FAST_FOLDED.fetch_add(1, Ordering::Relaxed);
         }
-        left_written
+        TwinOut { left_written, colour_copied }
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
@@ -17175,10 +17269,23 @@ impl HostList {
     }
 
     /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
+    /// Pre-reserves `copies`, `refreshed`, and `copies_held` from the adaptive batch
+    /// hints so `heap_buffers_pass` (~6,000 copies/frame) avoids growth reallocations.
     pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
         let mut deferred = self.deferred();
+        let copies_before = deferred.copies.len();
+        let held_before = deferred.copies_held.len();
+        reserve_deferred_batch(
+            &mut deferred,
+            DEFERRED_BATCH_COPIES_HINT.load(Ordering::Relaxed),
+            DEFERRED_BATCH_HELD_HINT.load(Ordering::Relaxed),
+        );
         let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
         f(&mut batch);
+        note_deferred_batch_hints(
+            deferred.copies.len().saturating_sub(copies_before),
+            deferred.copies_held.len().saturating_sub(held_before),
+        );
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
@@ -17922,6 +18029,7 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -17955,10 +18063,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                            _ => None,
+                        })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -17992,10 +18102,12 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_planned
+                        && let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                            Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
+                            _ => None,
+                        })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
@@ -18029,37 +18141,39 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_planned {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.mark_dirty(DIRTY_CARD_CLOSED);
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        batch.card_copies.push(CardCopy {
+                                            src: source.clone(),
+                                            from,
+                                            dst: shadow.clone(),
+                                            to,
+                                            len: (b - a) as u64,
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.mark_dirty(DIRTY_CARD_CLOSED);
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    batch.card_copies.push(CardCopy {
-                                        src: source.clone(),
-                                        from,
-                                        dst: shadow.clone(),
-                                        to,
-                                        len: (b - a) as u64,
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -18335,14 +18449,15 @@ impl Batch {
             let worker_bytes = bytes.clone();
             let copy = move |gathered| Self::update::<true>(gathered, &worker_bytes);
             let started = std::time::Instant::now();
+            let items = std::mem::take(&mut self.refreshes);
+            let next_cap = items.len().min(BATCH_KEEP_BYTES / std::mem::size_of::<Gathered>().max(1));
             #[cfg(feature = "diagnostics")]
             {
                 // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
                 // and the submitting thread's own share.
                 let me = std::thread::current().id();
                 let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-                let n = self.refreshes.len() as u64;
-                let items: Vec<_> = self.refreshes.drain(..).collect();
+                let n = items.len() as u64;
                 let times_work = times.clone();
                 crate::shadow::wide_for_each(items, move |gathered| {
                     let at = std::time::Instant::now();
@@ -18364,9 +18479,9 @@ impl Batch {
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                let items: Vec<_> = self.refreshes.drain(..).collect();
                 crate::shadow::wide_for_each(items, copy);
             }
+            self.refreshes.reserve(next_cap);
             let copied = bytes.swap(0, Ordering::Relaxed);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied, Ordering::Relaxed);
@@ -22688,10 +22803,26 @@ fn twin_asked(twin: &crate::resource::Twin) -> (bool, bool) {
     )
 }
 
+/// Outcome of [`HostList::twin_out`]: `left_written` when the caller must
+/// start its next whole barrier from `DEPTH_STENCIL_WRITE`, and `colour_copied`
+/// only when the colour twin's copy actually executed and returned `true`
+/// (`false` when gated out by `LARP_TWIN_ASKED_GATE` or skipped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TwinOut {
+    pub(crate) left_written: bool,
+    pub(crate) colour_copied: bool,
+}
+
 /// Whether [`HostList::twin_in`] copies into the colour twin: always with
 /// the gate off, else only for a twin asked for.
 fn twin_in_should_copy(gate: bool, asked_colour: bool) -> bool {
     !gate || asked_colour
+}
+
+/// Runs `copy` iff `twin_in_should_copy` allows it; returns `None` when gated
+/// out by `LARP_TWIN_ASKED_GATE`, or `Some(copied)` with the copy's result.
+fn twin_in_result(gate: bool, asked_colour: bool, copy: impl FnOnce() -> bool) -> Option<bool> {
+    twin_in_should_copy(gate, asked_colour).then(copy)
 }
 
 /// What [`HostList::twin_out`] gives the depth texture: the colour twin's
@@ -24690,6 +24821,83 @@ mod wave6f_tests {
         assert_eq!(twin_out_targets(true, (false, true)), (false, true));
         assert_eq!(twin_out_targets(true, (true, true)), (true, true));
         assert_eq!(twin_out_targets(false, (false, false)), (true, true));
+        // `twin_in_result` returns `None` (mapped to `false`) when gated out,
+        // `Some(false)` when `twin_copy` declined, and `Some(true)` only when
+        // the copy actually executed.
+        let mut called = false;
+        assert_eq!(twin_in_result(true, false, || { called = true; true }), None);
+        assert!(!called);
+        assert_eq!(twin_in_result(true, true, || false), Some(false));
+        assert_eq!(twin_in_result(true, true, || true), Some(true));
+        assert_eq!(twin_in_result(false, false, || true), Some(true));
+    }
+
+    #[test]
+    fn defer_refresh_batch_reserves_deduplicates_and_keeps_batch_capacity() {
+        let mut a = vec![0u8; 256];
+        let mut b = vec![0u8; 256];
+        let base_a = a.as_mut_ptr() as usize;
+        let base_b = b.as_mut_ptr() as usize;
+        crate::shadow::register(9_001, base_a as u64, a.len() as u64);
+        crate::shadow::register(9_002, base_b as u64, b.len() as u64);
+        let sa = crate::shadow::find(base_a as u64, 64).unwrap();
+        let sb = crate::shadow::find(base_b as u64, 64).unwrap();
+
+        let mut deferred = Deferred::default();
+        reserve_deferred_batch(&mut deferred, 128, 64);
+        assert!(deferred.copies.capacity() >= 128);
+        assert!(deferred.refreshed.capacity() >= 128);
+        assert!(deferred.copies_held.capacity() >= 64);
+
+        let held_lately: HeldLately = std::array::from_fn(|_| HeldSet::default());
+        let before_sa = std::sync::Arc::strong_count(&sa);
+        {
+            let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &held_lately };
+            batch.hold_plain(&sa);
+            assert_eq!(std::sync::Arc::strong_count(&sa), before_sa + 1);
+            // Second hold hits `held_lately`: no extra Arc clone or map insert.
+            batch.hold_plain(&sa);
+            assert_eq!(std::sync::Arc::strong_count(&sa), before_sa + 1);
+            batch.hold_plain(&sb);
+            batch.refresh(&sa, base_a as u64, 64, Ask::sized(Who::HeapViews, 64));
+            batch.refresh(&sa, base_a as u64, 64, Ask::sized(Who::HeapViews, 64));
+            batch.refresh(&sb, base_b as u64, 64, Ask::sized(Who::HeapViews, 64));
+        }
+        assert_eq!(deferred.copies_held.len(), 2);
+        assert_eq!(deferred.refreshed.len(), 2);
+        assert_eq!(deferred.copies.len(), 2);
+
+        // `reuse_capped_*` keeps allocations sized for `heap_buffers_pass`
+        // (above KEEP_BYTES but within BATCH_KEEP_BYTES) and drops runaway ones.
+        let mut v: Vec<u8> = Vec::with_capacity(512 << 10);
+        reuse_capped_vec(&mut v, BATCH_KEEP_BYTES);
+        assert!(v.capacity() >= 512 << 10);
+        reuse_capped_vec(&mut v, KEEP_BYTES);
+        assert_eq!(v.capacity(), 0);
+
+        let mut s: FastSet<(usize, usize, usize)> = FastSet::default();
+        s.reserve(12_000);
+        let cap = s.capacity();
+        assert!(cap.saturating_mul(std::mem::size_of::<(usize, usize, usize)>()) > KEEP_BYTES);
+        reuse_capped_set(&mut s, BATCH_KEEP_BYTES);
+        assert_eq!(s.capacity(), cap);
+        reuse_capped_set(&mut s, KEEP_BYTES);
+        assert_eq!(s.capacity(), 0);
+
+        let mut m: FastMap<usize, usize> = FastMap::default();
+        m.reserve(20_000);
+        let mcap = m.capacity();
+        assert!(mcap.saturating_mul(std::mem::size_of::<(usize, usize)>()) > KEEP_BYTES);
+        reuse_capped_map(&mut m, BATCH_KEEP_BYTES);
+        assert_eq!(m.capacity(), mcap);
+        reuse_capped_map(&mut m, KEEP_BYTES);
+        assert_eq!(m.capacity(), 0);
+
+        drop(deferred);
+        drop(sa);
+        drop(sb);
+        crate::shadow::unregister(9_001, base_a as u64);
+        crate::shadow::unregister(9_002, base_b as u64);
     }
 
     /// The commands [`through_sequence`] records, in order: a barrier call
