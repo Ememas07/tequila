@@ -2797,12 +2797,20 @@ impl Shadow {
         self.id
     }
 
+    /// Stamps `used` at most once per frame to avoid bouncing the copy's cache
+    /// line across parallel recording threads (e.g. 6-thread `heap_buffers_pass`).
+    #[inline]
+    fn touch_used(&self, frame: u64) {
+        touch_used_at(&self.used, frame, crate::host::moment);
+    }
+
     /// An answer of [`find`] the bind path kept (`crate::draw`) is used again: a window's use is noted
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
+    #[inline]
     pub(crate) fn used_again(&self) {
         if self.window || self.card.is_some() {
-            crate::host::note_used(&self.used);
+            self.touch_used(crate::frame::current());
         }
     }
 
@@ -2888,10 +2896,12 @@ impl Shadow {
     /// owns, a buffer of pieces, and unlike [`Shadow::owned`] also a buffer
     /// object's copy and the fed heap): what a list needs of it is only
     /// that the list holds it ([`Shadow::owned_use`]).
+    #[inline]
     pub(crate) fn only_held(&self) -> bool {
         self.owned
     }
 
+    #[inline]
     pub(crate) fn has_uploaded(&self) -> bool {
         self.uploaded.is_some()
     }
@@ -2915,8 +2925,8 @@ impl Shadow {
     /// heap pass holds it in its deferred batch, `crate::draw`): records
     /// the read outside the list's deferred lock (VODKA v0.7.7 976bcc1,
     /// GPL-3.0-or-later).
+    #[inline]
     pub(crate) fn note_owned_use(&self, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) {
-        let len = asked.min(self.start + self.len - address);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2924,10 +2934,13 @@ impl Shadow {
         if let Some(object) = &self.uploaded {
             if object.lock_open() && list.note_open_use(object) {
                 #[cfg(feature = "diagnostics")]
-                crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
+                {
+                    let len = asked.min(self.start + self.len - address);
+                    crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
+                }
             }
             #[cfg(not(feature = "diagnostics"))]
-            let _ = (address, len, asked, ask);
+            let _ = (address, asked, ask);
             return;
         }
         // The fed heap: its truth is title memory, not the GPU's. With the
@@ -2935,14 +2948,18 @@ impl Shadow {
         if self.fed {
             #[cfg(feature = "diagnostics")]
             if crate::heapfeed::check_on() {
+                let len = asked.min(self.start + self.len - address);
                 list.fed_read(address, len, ask);
             }
             return;
         }
         #[cfg(feature = "diagnostics")]
-        crate::regions::kept(address as usize, len as usize);
+        {
+            let len = asked.min(self.start + self.len - address);
+            crate::regions::kept(address as usize, len as usize);
+        }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = (address, len);
+        let _ = (address, asked);
     }
 
     /// Brings exactly `len` bytes at `address` up to date when `list` is
@@ -4845,24 +4862,34 @@ impl Drop for BuffersMut {
     }
 }
 
-/// [`RADIX`]'s answer for a plain mirrored copy, or an in-class buffer
-/// object's: `None` where [`lookup`] must decide.
+enum RadixOutcome {
+    Hit(Arc<Shadow>),
+    Miss,
+    SlowPath,
+}
+
+/// [`RADIX`]'s answer for a plain mirrored copy, an in-class buffer object's,
+/// or a guaranteed miss across the quiescent table: `SlowPath` where [`lookup`]
+/// must decide.
 #[inline]
-fn shadow_from_radix(address: u64, end: u64) -> Option<Arc<Shadow>> {
+fn shadow_from_radix(address: u64, end: u64) -> RadixOutcome {
     let epoch = RADIX.epoch();
-    let radix::FastLookup::Hit { copy, has_object } =
-        RADIX_TLS.with_borrow_mut(|tls| RADIX.lookup_with_tls(tls, epoch, address, end))
-    else {
-        return None;
+    let outcome = RADIX_TLS.with_borrow_mut(|tls| RADIX.lookup_with_tls(tls, epoch, address, end));
+    let radix::FastLookup::Hit { copy, has_object } = outcome else {
+        return match outcome {
+            radix::FastLookup::Miss { .. } => RadixOutcome::Miss,
+            radix::FastLookup::SlowPath => RadixOutcome::SlowPath,
+            radix::FastLookup::Hit { .. } => unreachable!(),
+        };
     };
     // A buffer object that left its class: its uploaded copy is replaced
     // by [`lookup`].
     if has_object && copy.uploaded.as_ref().is_some_and(|o| !o.in_class()) {
-        return None;
+        return RadixOutcome::SlowPath;
     }
     #[cfg(feature = "diagnostics")]
     SHADOW_RADIX_HITS.fetch_add(1, Ordering::Relaxed);
-    Some(copy)
+    RadixOutcome::Hit(copy)
 }
 
 /// How often the table of title buffers was opened for a change
@@ -5093,11 +5120,15 @@ pub(crate) fn kept_report(frames: f64) {
 }
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does. Checks slot 0 first so the hottest answer hits in O(1).
+/// end)`, if one does. Checks `kept.is_empty()` before loading `OPENED` so
+/// threads without fed-heap entries never touch the shared generation line.
 #[inline]
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
-    let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        if kept.is_empty() {
+            return None;
+        }
+        let opened = OPENED.load(Ordering::Acquire);
         kept.iter()
             .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
             .map(|k| f(&k.copy))
@@ -5107,12 +5138,25 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
 /// Same as [`kept`], returning the full valid span `(from, until, end)` alongside the copy.
 #[inline]
 fn kept_with_span(address: u64, end: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
-    let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        if kept.is_empty() {
+            return None;
+        }
+        let opened = OPENED.load(Ordering::Acquire);
         kept.iter()
             .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
             .map(|k| (Arc::clone(&k.copy), k.from, k.until, k.end))
     })
+}
+
+#[inline]
+fn clear_stale_kept() {
+    let stale = KEPT_ANSWERS.with_borrow(|(kept, _)| {
+        kept.first().is_some_and(|k| k.opened != OPENED.load(Ordering::Acquire))
+    });
+    if stale {
+        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| kept.clear());
+    }
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
@@ -5863,7 +5907,24 @@ pub(crate) fn try_find_with_span(
     // Unless an established non-object holder proves a wider span, this
     // result is valid only for the exact ask.
     let mut span = (address, address.saturating_add(1), end);
+    if shadow_radix_enabled() && matches!(shadow_from_radix(address, end), RadixOutcome::Miss) {
+        clear_stale_kept();
+        return Ok(missed_after_radix(address, end, len).map(|s| (s, span.0, span.1, span.2)));
+    }
     Ok(lookup(address, len, end, Some(&mut span))?.map(|s| (s, span.0, span.1, span.2)))
+}
+
+#[inline]
+fn finish_shared_hit(copy: &Arc<Shadow>) {
+    clear_stale_kept();
+    if copy.prefetched.load(Ordering::Acquire) && copy.prefetched.swap(false, Ordering::AcqRel) {
+        crate::bufahead::used(Arc::as_ptr(copy) as usize);
+    }
+    // As [`lookup`]: an in-class buffer object's uploaded copy is not
+    // counted as a small copy.
+    if copy.uploaded.is_none() {
+        note_small(copy);
+    }
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -5894,27 +5955,25 @@ pub(crate) fn try_found(address: u64, len: u64) -> Result<Option<Found>, UploadU
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(Found::Kept(copy)));
     }
-    // A materialized copy from the lock-free radix page table
-    // (`LARP_SHADOW_RADIX`), else a plain mirrored copy from the snapshot of
-    // the table as it is now (`LARP_SHADOW_RCU`): no lock shared with the
+    // A materialized copy or guaranteed miss from the lock-free radix page
+    // table (`LARP_SHADOW_RADIX`), else a plain mirrored copy from the snapshot
+    // of the table as it is now (`LARP_SHADOW_RCU`): no lock shared with the
     // other recording threads either way.
-    if let Some(copy) = (shadow_radix_enabled().then(|| shadow_from_radix(address, end)).flatten())
-        .or_else(|| shadow_rcu_enabled().then(|| shadow_from_index(address, end)).flatten())
-    {
-        // As [`lookup`]: kept answers of an older table go with this ask.
-        KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-            if kept.first().is_some_and(|k| k.opened != OPENED.load(Ordering::Acquire)) {
-                kept.clear();
+    if shadow_radix_enabled() {
+        match shadow_from_radix(address, end) {
+            RadixOutcome::Hit(copy) => {
+                finish_shared_hit(&copy);
+                return Ok(Some(Found::Shared(copy)));
             }
-        });
-        if copy.prefetched.load(Ordering::Acquire) && copy.prefetched.swap(false, Ordering::AcqRel) {
-            crate::bufahead::used(Arc::as_ptr(&copy) as usize);
+            RadixOutcome::Miss => {
+                clear_stale_kept();
+                return Ok(missed_after_radix(address, end, len).map(Found::Shared));
+            }
+            RadixOutcome::SlowPath => {}
         }
-        // As [`lookup`]: an in-class buffer object's uploaded copy is not
-        // counted as a small copy.
-        if copy.uploaded.is_none() {
-            note_small(&copy);
-        }
+    }
+    if let Some(copy) = shadow_rcu_enabled().then(|| shadow_from_index(address, end)).flatten() {
+        finish_shared_hit(&copy);
         return Ok(Some(Found::Shared(copy)));
     }
     Ok(lookup(address, len, end, None)?.map(Found::Shared))
@@ -6088,6 +6147,13 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     if kept(base, end, |_| ()).is_some() {
         return width;
     }
+    if shadow_radix_enabled() {
+        let epoch = RADIX.epoch();
+        match RADIX_TLS.with_borrow_mut(|tls| RADIX.check_held_with_tls(tls, epoch, base, end)) {
+            radix::FastViewExtent::Held | radix::FastViewExtent::EmptyGranule => return width,
+            radix::FastViewExtent::SlowPath => {}
+        }
+    }
     let map = buffers();
     if holding(&map, base, end).is_some() {
         return width;
@@ -6254,15 +6320,34 @@ fn windows_in_heaps() -> (u64, u64) {
         .fold((0, 0), |(n, bytes), s| (n + 1, bytes + s.len))
 }
 
+/// Updates `used` at most once per `frame`, skipping `moment()` and any atomic
+/// write when `used`'s frame half already matches `frame`.
+#[inline]
+fn touch_used_at(used: &AtomicU64, frame: u64, moment: impl FnOnce() -> u64) -> bool {
+    if (used.load(Ordering::Relaxed) >> 32) == frame {
+        return false;
+    }
+    let now = moment();
+    if used.load(Ordering::Relaxed) != now {
+        used.store(now, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if shadow.card.is_some() {
-        crate::host::note_used(&shadow.used);
+    let check_small = !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST;
+    if shadow.card.is_none() && !check_small {
+        return;
     }
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    let frame = crate::frame::current();
+    if shadow.card.is_some() {
+        shadow.touch_used(frame);
+    }
+    if check_small {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
-        let frame = crate::frame::current();
         if shadow.seen.load(Ordering::Relaxed) != frame && shadow.seen.swap(frame, Ordering::Relaxed) != frame {
             SMALL[if shadow.card.is_some() { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
         }
@@ -6346,11 +6431,7 @@ fn lookup(
 ) -> Result<Option<Arc<Shadow>>, UploadUnavailable> {
     // keep() maintains a single table generation per thread. Drop stale
     // references outside the map, without scanning the entire cache again.
-    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.first().is_some_and(|k| k.opened != OPENED.load(Ordering::Acquire)) {
-            kept.clear();
-        }
-    });
+    clear_stale_kept();
     let copy = lookup_inner(address, len, end, None, span)?;
     if let Some(copy) = &copy
         && copy.prefetched.load(Ordering::Acquire)
@@ -6364,7 +6445,22 @@ fn lookup(
 /// Speculative lookups may never open loose windows or initialize a fed heap.
 /// Recheck the registration and its entire size under the normal lookup lock.
 pub(crate) fn precreate(address: u64, len: u64, budget: u64) -> Option<Arc<Shadow>> {
-    lookup_inner(address, len, address.checked_add(len)?, Some(budget), None).ok().flatten()
+    let end = address.checked_add(len)?;
+    if len > 0 && shadow_radix_enabled() {
+        match shadow_from_radix(address, end) {
+            RadixOutcome::Hit(copy) => {
+                if copy.len.next_multiple_of(1 << 16) > budget
+                    || copy.uploaded.as_ref().is_some_and(|o| o.lock_open())
+                {
+                    return None;
+                }
+                return Some(copy);
+            }
+            RadixOutcome::Miss => return None,
+            RadixOutcome::SlowPath => {}
+        }
+    }
+    lookup_inner(address, len, end, Some(budget), None).ok().flatten()
 }
 
 #[track_caller]
@@ -6758,6 +6854,30 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     Some(shadow)
 }
 
+#[track_caller]
+fn missed_after_radix(address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    if address >= NULL_PAGE && crate::bufobj::counts_miss(address as usize) {
+        let map = buffers();
+        return missed(map, address, end, len);
+    }
+    missed_unlocked(address, end, len)
+}
+
+#[track_caller]
+fn missed_unlocked(address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+    // An ask in the first 64 KiB, which nothing maps (one run: a window
+    // at 0 refreshed 2.2 times a frame, 15 ms, reaching a thread's
+    // stack at 0x10000; a refresh of 0x0+0x20).
+    if address < NULL_PAGE {
+        #[cfg(feature = "diagnostics")]
+        say_null_ask(address, len, std::panic::Location::caller());
+        NULL_ASKS.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    loose(address, end, len <= 1)
+}
+
 /// An ask that no registered title buffer holds (`map`, the table as the
 /// lookup read it, is let go first): no copy in the first 64 KiB, else the
 /// window outside buffers ([`loose`]).
@@ -6771,9 +6891,6 @@ fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, 
         map.range(..=(address, usize::MAX)).rev().take(64).any(|(k, e)| k.0 <= address && e.end > address)
     });
     drop(map);
-    // An ask in the first 64 KiB, which nothing maps (one run: a window
-    // at 0 refreshed 2.2 times a frame, 15 ms, reaching a thread's
-    // stack at 0x10000; a refresh of 0x0+0x20).
     if address < NULL_PAGE {
         #[cfg(feature = "diagnostics")]
         say_null_ask(address, len, std::panic::Location::caller());
@@ -9382,7 +9499,7 @@ mod shadow_radix_tests {
         // Mirrored (no copy made yet): the radix knows its holder but leaves
         // the ask to `lookup`, which makes the copy.
         assert_eq!(holder_of(start + len - 16, start + len), Some((start, resource)));
-        assert!(shadow_from_radix(start + 16, start + 32).is_none());
+        assert!(matches!(shadow_from_radix(start + 16, start + 32), RadixOutcome::SlowPath));
         assert!(mirror_has(start, resource));
         unregister(resource, start);
         assert!(!mirror_has(start, resource));
@@ -9391,6 +9508,75 @@ mod shadow_radix_tests {
         let map = buffers();
         assert_eq!(RADIX.epoch() & 1, 0, "even while no writer holds the table");
         drop(map);
+    }
+
+    #[test]
+    fn touch_used_at_skips_redundant_writes_within_the_same_frame() {
+        let used = AtomicU64::new((7u64 << 32) | 42);
+        let calls = AtomicU64::new(0);
+        // Same frame: neither `moment()` nor an atomic store runs.
+        assert!(!touch_used_at(&used, 7, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            (7u64 << 32) | 99
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(used.load(Ordering::Relaxed), (7u64 << 32) | 42);
+        // Concurrent advance to frame 8 across 6 threads: stored once.
+        let stored = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let used = &used;
+                let stored = &stored;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        if touch_used_at(used, 8, || (8u64 << 32) | 50) {
+                            stored.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(stored.load(Ordering::Relaxed), 1);
+        assert_eq!(used.load(Ordering::Relaxed), (8u64 << 32) | 50);
+    }
+
+    #[test]
+    fn concurrent_radix_lookups_and_view_extent_scale_without_locking_buffers() {
+        assert!(shadow_radix_enabled());
+        // Dedicated high-aperture range untouched by other tests.
+        let base = 0x7C_0000_0000u64;
+        let len = 2 * radix::GRANULE_SIZE;
+        let resource = 0x5A_D1C6;
+        insert(resource, base, len, Registered::Mirrored);
+        let miss_addr = base + 16 * radix::GRANULE_SIZE;
+        let saw_miss = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let saw_miss = &saw_miss;
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        // Registered but unmaterialized: must be SlowPath, never Miss.
+                        assert!(matches!(shadow_from_radix(base + 16, base + 32), RadixOutcome::SlowPath));
+                        // Empty granule: lock-free Miss (or SlowPath only if another test holds BUFFERS.write()).
+                        match shadow_from_radix(miss_addr, miss_addr + 64) {
+                            RadixOutcome::Miss => {
+                                saw_miss.fetch_add(1, Ordering::Relaxed);
+                            }
+                            RadixOutcome::SlowPath => {}
+                            RadixOutcome::Hit(_) => panic!("empty granule must never hit"),
+                        }
+                        assert!(precreate(miss_addr, 64, 1 << 20).is_none());
+                        assert_eq!(view_extent(miss_addr, 256, miss_addr + 256), 256);
+                        // Held inside registered entry: view_extent returns width via radix.
+                        assert_eq!(view_extent(base, 256, base + 256), 256);
+                    }
+                });
+            }
+        });
+        assert!(saw_miss.load(Ordering::Relaxed) > 0, "expected lock-free radix misses");
+        unregister(resource, base);
+        assert_eq!(holder_of(base + 16, base + 32), None);
+        assert!(!matches!(shadow_from_radix(base + 16, base + 32), RadixOutcome::Hit(_)));
     }
 
     /// The radix's holder, read as its locked readers do (under the table's
