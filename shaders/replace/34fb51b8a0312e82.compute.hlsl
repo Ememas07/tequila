@@ -140,10 +140,9 @@ float3 unpack_655(uint word)
                            (float)((word >> 11u) & 31u) * 0.0322580636f));
 }
 
-uint pack_rgb9e5(float3 rgb)
+uint pack_rgb9e5(float3 c)
 {
-    // All callers pass finite_radiance output (or zero).
-    float3 c = min(rgb, 65408.0f);
+    // Callers clamp finite radiance to the RGB9E5 maximum.
     float maxC = max(1.52587891e-05f, max(c.x, max(c.y, c.z)));
     uint e = (asuint(maxC) + 125845504u) & 2139095040u;
     float bias = asfloat(e);
@@ -171,11 +170,11 @@ float3 finite_or(float3 v, float3 fallback)
 }
 
 // Radiance for an HDR target: a texel with any non-finite channel is written as 0, finite values are
-// clamped to [0, 65504] (bit-identical for in-range values).
-float3 finite_radiance(float3 c)
+// clamped once to the target range (65408 for RGB9E5, 65504 for FP16).
+float3 finite_radiance(float3 c, float upper)
 {
     bool ok = all(isfinite(c));
-    return select(ok, min(max(c, 0.0f), 65504.0f), 0.0f);
+    return select(ok, min(max(c, 0.0f), upper), 0.0f);
 }
 
 // cos(angle) between N and one previous-frame tap's 8:8 octahedral normal.
@@ -469,8 +468,9 @@ void main(uint3 dtid : SV_DispatchThreadID)
             if ((useRoughDisocc > 0.0f) & ((material & 0x180u) == 0u) &
                 (histCount > 1) & (reprojConf > 0.0f))
             {
-                float4 tapRough2 = (float4)((tapMeta >> 4u) & 3u) * 0.333333343f;
-                float rough3 = (float)((material >> 4u) & 7u) * 0.142857149f;
+                // Both roughness codes start at bit 4. Scaling the reciprocal by 2^-4 is exact.
+                float4 tapRough2 = (float4)(tapMeta & 0x30u) * (0.333333343f / 16.0f);
+                float rough3 = (float)(material & 0x70u) * (0.142857149f / 16.0f);
                 float prevRough2 = dot(reprojW, tapRough2);
                 float2 cbMain176 = asfloat(cbMain_d[11].zw); // +176 .zw
                 float invDenom = 1.0f / (cbMain176.x - cbMain176.y);
@@ -491,8 +491,8 @@ void main(uint3 dtid : SV_DispatchThreadID)
 
             float2 cbMain400 = asfloat(cbMain_d[25].xy);
             float rough4 = (float)(material & 15u) * 0.0666666701f;
-            bool  isMat1Or2 = ((material >> 30u) - 1u) < 2u;
-            float roughMod4 = select(isMat1Or2 & (cbMain400.x > 0.0f), mad(cbMain400.y, 1.0f - rough4, rough4), rough4);
+            bool  isMat1Or2 = (material - 0x40000000u) < 0x80000000u;
+            float roughMod4 = select(and(isMat1Or2, cbMain400.x > 0.0f), mad(cbMain400.y, 1.0f - rough4, rough4), rough4);
 
             float specHistScale = asfloat(cbMain_d[30].z); // +480 .z
             specHistFactor = specHistScale * roughMod4;
@@ -526,7 +526,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
                     // of NaN.
                     float3 prevV   = prevRay * negMaxPrevDepth;
                     float  prevL2  = dot(prevV, prevV);
-                    float3 prevDir = (prevL2 > 1e-12f) ? prevV * rsqrt(prevL2) : float3(0.0f, 0.0f, 0.0f);
+                    float3 prevDir = select(prevL2 > 1e-12f, prevV * rsqrt(prevL2), 0.0f);
                     float3 curDir  = normalize(pos);
                     viewAlign = saturate((-dot(curDir, prevDir) - 0.995000005f) * 200.000198f);
                 }
@@ -549,7 +549,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // 6. Store diffuse GI, signed linear depth and packed history metadata.
-    float3 diffFinal = finite_radiance(diffOut * expCur.y);
+    float3 diffFinal = finite_radiance(diffOut * expCur.y, packFlag == 0u ? 65504.0f : 65408.0f);
     bool hasSpec = (material & 0x40000u) != 0u;
     bool hasTrans = (material & 0x80000u) != 0u;
     if (packFlag != 0u)
@@ -601,10 +601,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
     }
 
     // Only specular and translucent paths need the tonemap scale.
-    uint packSpecFlag = cbTonemap_d[42].x;
+    bool packSpec = cbTonemap_d[42].x != 0u;
 
     float tonemapScale = 0.0f;
-    if (hasSpec | (hasTrans & (blendFactor > 0.0f)))
+    if (or(hasSpec, and(hasTrans, blendFactor > 0.0f)))
         tonemapScale = asfloat(cbTonemap_d[9].x) * expLutTex.Load(int3(0, 0, 0)).x;
 
     float specBlend = (blendFactor * specHistFactor) * viewAlign;
@@ -622,12 +622,12 @@ void main(uint3 dtid : SV_DispatchThreadID)
             tmSpec = lerp(tmSpec, tmPrevSpec, specBlend);
         }
 
-        float3 specFinal = finite_radiance(tonemap_inv(tmSpec, tonemapScale) * expCur.y);
+        float3 specFinal = finite_radiance(tonemap_inv(tmSpec, tonemapScale) * expCur.y, 65504.0f);
 
-        if (packSpecFlag != 0u)
+        if (packSpec)
         {
             RWTexture2D<float4> outSpec2P = uavTab1_608;
-            outSpec2P[pix] = asfloat(pack_rgb9e5(specFinal)).xxxx;
+            outSpec2P[pix] = asfloat(pack_rgb9e5(min(specFinal, 65408.0f))).xxxx;
         }
         else
         {
@@ -665,10 +665,10 @@ void main(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
-        transFinal = finite_radiance(transVal * expCur.y);
+        transFinal = finite_radiance(transVal * expCur.y, packSpec ? 65408.0f : 65504.0f);
     }
 
-    if (packSpecFlag != 0u)
+    if (packSpec)
     {
         RWTexture2D<float4> outSpecP = uavTab1_640;
         // transFinal stays zero when absent, and RGB9E5 encodes black as zero.
