@@ -382,6 +382,59 @@ pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
     Ok(parse(&after))
 }
 
+/// Keys of the PS5 Pro preset the Series S preset leaves as the player set them:
+/// display, input and upscaler choices, not graphics quality.
+const SERIES_S_KEEPS: &[&str] = &[
+    "hdr",
+    "upscaler",
+    "frame_generation",
+    "frame_generator",
+    "frame_rate",
+    "first_person",
+    "motion_blur",
+    "reflex",
+    "draw_scale",
+];
+
+/// The Series S preset (Tequila 0.5.1, after larp-more-better's `series-s` profile,
+/// GPL-3.0-or-later): every graphics quality the PS5 Pro preset sets goes back to
+/// the title's own default, which the title picks for the console it runs as, so
+/// Series S really asks less of the GPU; DLSS Balanced and no Ray Reconstruction.
+/// Merged into the player's file (`save_with_backup`), so the ↺ button restores it.
+fn series_s_values() -> Values {
+    let mut values: Values = PS5_PRO_PRESET
+        .iter()
+        .filter(|(key, _)| !SERIES_S_KEEPS.contains(key))
+        .map(|&(key, _)| (key.into(), DEFAULT.into()))
+        .collect();
+    values.insert("upscaler_mode".into(), "balanced".into());
+    values.insert("ray_reconstruction".into(), "off".into());
+    values
+}
+
+/// The values the Series S preset writes, as `load` reads them back from an empty file.
+pub fn series_s_preset_values() -> Result<Values> {
+    Ok(parse(&rewrite("", &series_s_values())?))
+}
+
+pub fn apply_series_s_preset(data_dir: &Path) -> Result<Values> {
+    save_with_backup(data_dir, &series_s_values())
+}
+
+/// Whether a card with `vram_bytes` of dedicated memory starts on Series X: from
+/// 12 GB-class cards (the same ~11 GiB floor as Ray Reconstruction in the PS5 Pro
+/// preset). Smaller ones start on Series S, whose texture pool (3977 MiB instead
+/// of 6236) leaves an 8-10 GB card room for the rest.
+pub fn series_x_for_vram(vram_bytes: u64) -> bool {
+    vram_bytes >= RR_PRESET_MIN_VRAM_BYTES
+}
+
+/// The dedicated memory of the card the presets go by; 0 when unknown.
+pub fn detected_vram() -> u64 {
+    static VRAM: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VRAM.get_or_init(|| detect_gpu().map_or(0, |gpu| gpu.vram_bytes))
+}
+
 /// The values the PS5 Pro preset writes on this PC, as `load` reads them back.
 pub fn ps5_pro_preset_values() -> Result<Values> {
     Ok(parse(&rewrite("", &ps5_pro_values_for(detect_gpu()))?))
@@ -542,6 +595,28 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn series_s_preset_resets_quality_and_keeps_display_choices() {
+        let values = series_s_values();
+        assert_eq!(values["upscaler_mode"], "balanced");
+        assert_eq!(values["ray_reconstruction"], "off");
+        assert_eq!(values["vehicle_max_texture_quality"], DEFAULT);
+        assert_eq!(values["bvh_quality"], DEFAULT);
+        for key in SERIES_S_KEEPS {
+            assert!(!values.contains_key(*key), "{key}");
+        }
+        // Every key and value is one rewrite accepts.
+        rewrite("", &values).unwrap();
+        // Merged into a player's file: quality overrides go, other lines stay.
+        let before = "hdr = on\r\nbvh_quality = ultra\r\nupscaler_mode = quality\r\n";
+        let after = parse(&rewrite(before, &values).unwrap());
+        assert_eq!(after.get("hdr").map(String::as_str), Some("on"));
+        assert_eq!(after.get("upscaler_mode").map(String::as_str), Some("balanced"));
+        assert!(after.get("bvh_quality").is_none_or(|v| v == DEFAULT));
+        assert!(series_x_for_vram(12 << 30) && series_x_for_vram(11 << 30));
+        assert!(!series_x_for_vram(10 << 30) && !series_x_for_vram(8 << 30) && !series_x_for_vram(0));
+    }
+
     use super::*;
 
     #[test]

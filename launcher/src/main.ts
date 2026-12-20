@@ -3523,8 +3523,12 @@ async function openRuntimeFolderDialog(pkgId: string): Promise<void> {
  * ============================================================================ */
 
 function setLaunchOptionValue(key: keyof LaunchOptions, value: string | boolean | number | null): void {
+  const toSeriesS = key === 'console' && value === 'series-s' && config.launch.console !== 'series-s'
   Object.assign(config.launch, { [key]: value })
   if (key === 'console') dropNativeOnSeriesS()
+  // Series S asks less of the GPU: its preset hands graphics quality back to the
+  // game's Series S defaults (↺ restores the previous settings).
+  if (toSeriesS) void replaceSettings('apply_series_s_preset')
   const field = launchFields.find(f => f.key === key)
   const label = key === 'resolution' ? 'Resolution' : field?.label ?? key
   const choiceLabel = field?.choices?.find(([v]) => v === value)?.[1]
@@ -3562,10 +3566,10 @@ function handleLaunchInput(target: HTMLInputElement | HTMLSelectElement, key: ke
   setLaunchOptionValue(key, value)
 }
 
-async function replaceSettings(command: 'apply_ps5_pro_preset' | 'restore_settings_backup'): Promise<void> {
+async function replaceSettings(command: 'apply_ps5_pro_preset' | 'apply_series_s_preset' | 'restore_settings_backup'): Promise<void> {
   if (presetDisabled()) return
   const dataDir = config.paths.dataDir
-  const applying = command === 'apply_ps5_pro_preset'
+  const applying = command !== 'restore_settings_backup'
   const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
@@ -3574,9 +3578,11 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'restore_settin
     if (!previousSaved) return
     values = await invoke<Values>(command, { dataDir })
     hasSettingsBackup = applying
-    setNotice(applying
-      ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
-      : 'Previous settings.ini restored')
+    setNotice(command === 'apply_series_s_preset'
+      ? 'Series S Preset applied (previous settings backed up to settings-old.ini)'
+      : applying
+        ? 'PS5 Pro Preset applied (previous settings backed up to settings-old.ini)'
+        : 'Previous settings.ini restored')
   })
   presetBusy = false
   updateChrome()
