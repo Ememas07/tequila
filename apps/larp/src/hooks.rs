@@ -1751,9 +1751,11 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         }
         for i in 0..n {
             count -= sysdep_awake(slots, i).load(Ordering::Acquire) as i32;
-        }
-        if count <= 0 {
-            return;
+            // Awake flags are 0/1. Once covered, no later slot can
+            // increase demand. Avoid touching the remaining worker lines.
+            if count <= 0 {
+                return;
+            }
         }
         for i in 0..n {
             let awake = sysdep_awake(slots, i);
@@ -1987,19 +1989,25 @@ impl GlobalTableGate {
         // Never wait for the writer while holding a stripe: the current
         // setter may need that stripe recursively. Recheck under the writer
         // before draining, and release it before a losing caller binds.
-        let writer = (inside == 0).then(|| match self.writer.try_lock() {
-            Ok(held) => held,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                global_table_waited();
-                self.writer.lock().unwrap_or_else(|e| e.into_inner())
+        // The probe and shared counters only feed the debug wait report.
+        let report = tracing::enabled!(tracing::Level::DEBUG);
+        let writer = (inside == 0).then(|| {
+            if report {
+                match self.writer.try_lock() {
+                    Ok(held) => return held,
+                    Err(std::sync::TryLockError::Poisoned(e)) => return e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => global_table_waited(),
+                }
             }
+            self.writer.lock().unwrap_or_else(|e| e.into_inner())
         });
         if written() {
             drop(writer);
             return bind();
         }
-        GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        if report {
+            GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        }
         let exclusive = gate.lock.write().unwrap_or_else(|e| e.into_inner());
         let _seq = SeqGuard::enter(&gate.seq);
         let drained = writer.as_ref().map(|_| drain());

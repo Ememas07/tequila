@@ -1050,17 +1050,15 @@ fn env_opt_in(name: &str) -> bool {
 
 #[inline(always)]
 fn bump_pso_gen(counter: &AtomicU64) -> u64 {
+    let mut cur = counter.load(Ordering::Acquire);
     loop {
-        let cur = counter.load(Ordering::Acquire);
         let mut next = (cur.wrapping_add(1)) & PSO_GEN_MASK;
         if next == 0 {
             next = 1;
         }
-        if counter
-            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return next;
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
         }
     }
 }
@@ -1141,13 +1139,16 @@ impl PsoCache {
     #[inline(always)]
     fn lookup(&mut self, set_idx: usize, key: &PsoKey) -> usize {
         let set = &self.sets[set_idx];
-        if key.matches(&set[0]) {
-            self.lru[set_idx] = 1;
-            return set[0].pso;
+        // Repeated draws tend to reuse the most recent way. A hit there
+        // needs neither the other cache line nor an LRU write.
+        let lru = self.lru[set_idx] as usize;
+        let recent = &set[lru ^ 1];
+        if key.matches(recent) {
+            return recent.pso;
         }
-        if key.matches(&set[1]) {
-            self.lru[set_idx] = 0;
-            return set[1].pso;
+        if key.matches(&set[lru]) {
+            self.lru[set_idx] ^= 1;
+            return set[lru].pso;
         }
         0
     }
@@ -2858,6 +2859,28 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicPtr, AtomicU16, AtomicU32};
+
+    #[test]
+    fn repeated_pso_hits_protect_the_recent_way_and_check_generation() {
+        let mut cache = PsoCache::new();
+        let key = PsoKey {
+            prog_hash: 1, blend_hash: 2, ds_hash: 3, rs_hash: 4, tail_hi: 5, tail_lo_gen: 1 << 24,
+        };
+        // Generation bits do not participate in set selection.
+        let newer = PsoKey { tail_lo_gen: 2 << 24, ..key };
+        let newest = PsoKey { tail_lo_gen: 3 << 24, ..key };
+        let set = key.set_index();
+        assert_eq!(set, newer.set_index());
+        cache.insert(set, &key, 11);
+        cache.insert(set, &newer, 22);
+        assert_eq!(cache.lookup(set, &newer), 22);
+        assert_eq!(cache.lookup(set, &key), 11);
+        assert_eq!(cache.lookup(set, &key), 11);
+        cache.insert(set, &newest, 33);
+        assert_eq!(cache.lookup(set, &newer), 0);
+        assert_eq!(cache.lookup(set, &newest), 33);
+        assert_eq!(cache.lookup(set, &key), 11);
+    }
 
     #[repr(C)]
     struct MockProg {
