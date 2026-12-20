@@ -496,13 +496,19 @@ fn merge_owed<K, S>(work: &mut Vec<(Arc<K>, Arc<S>)>, owed: Vec<(Arc<K>, Arc<S>)
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
+pub(super) fn written(runs: &[&HostList], candidates: &[usize]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let (mut work, any_first) = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
             return Vec::new();
         }
-        let work = collect_writes(&kepts.by_resource, runs.iter().rev().flat_map(|run| run.wrote()));
+        // Check and collect under one registry read. An owed copy alone
+        // needs no second pass over the lists and no cloned write maps.
+        let work = if copies_written(candidates, &kepts.by_resource, false) {
+            collect_writes(&kepts.by_resource, runs.iter().rev().flat_map(|run| run.wrote()))
+        } else {
+            Vec::new()
+        };
         (work, !kepts.first.is_empty())
     };
     if any_first {

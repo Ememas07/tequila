@@ -453,6 +453,19 @@ fn other_queue_cannot_reach(layout: u32, compute_list: bool) -> bool {
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
+    append_scoped_bracket(texture, access, &mut there, &mut back);
+    (there, back)
+}
+
+/// Accumulate a submission's brackets without allocating two vectors per
+/// source. Queue exclusivity must be tested on this source alone.
+pub(crate) fn append_scoped_bracket(
+    texture: &crate::resource::HostTexture,
+    access: u32,
+    there: &mut Vec<Texture>,
+    back: &mut Vec<Texture>,
+) {
+    let start = there.len();
     let first = access == ACCESS_COPY_SOURCE && COPYBACK.with_borrow(|c| c.as_ref().is_some_and(|c| c.first_only));
     if first && let Some(layout) = texture.layout_of(0) {
         // holds() already includes the compute queue's own copy layouts.
@@ -463,8 +476,9 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
             stats::add(stats::BRACKETS, 1);
         }
     } else {
-        append_bracket(texture, access, &mut there, &mut back);
+        append_bracket(texture, access, there, back);
     }
+    let there = &there[start..];
     if access == ACCESS_COPY_SOURCE && !there.is_empty() {
         COPYBACK.with_borrow_mut(|c| {
             if let Some(c) = c
@@ -475,7 +489,6 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
             }
         });
     }
-    (there, back)
 }
 
 /// Adapted from @frizzynero's Whiskey v0.1.2. Runtime recording only.
@@ -1425,13 +1438,11 @@ impl Read {
             // `TwinLedger` never assumes a gated-out or skipped copy ran.
             if ledger_enabled() {
                 let depth = &self.copies[at];
-                let range = direct_range(depth.shape(), r.sub);
+                let range = ledger_range(depth.shape(), r.sub, twin.through.is_some(), twin.has_plane());
                 self.twin_steps.push(TwinStep {
                     depth: resource as usize,
                     colour: twin.colour.texture.as_raw() as usize,
                     eligible: range.is_some()
-                        && twin.through.is_none()
-                        && !twin.has_plane()
                         && twin.copies_keep_pair(r.sub)
                         && ledger_access(r)
                         && !alias_pooled(&depth.texture),
@@ -1448,18 +1459,14 @@ impl Read {
         self.push_texture(at, resource, r, depth_unordered);
     }
 
-    // Copies of one direction already run together on the same side
-    // of the title barriers. Only join consecutive direct copies of the
-    // same pair. Keep every original layout statement and wait, and keep
-    // the original indices when the opt-in ledger needs them.
-    fn batch_twin_copies(&mut self) {
-        if self.twins.len() < 2 || !self.twin_steps.is_empty() || self.textures.iter().any(Texture::ordering_boundary) {
-            return;
-        }
-        compact_twin_copies(&mut self.twins, |at, twin, other| {
-            (std::sync::Arc::ptr_eq(twin, other) && twin.through.is_none() && !twin.has_plane())
+    // Run indices refer to the original entries throughout. A joined
+    // copy out reports its result to each member. Copies in are grouped
+    // only after the ledger has decided which members still need work.
+    fn twin_runs(&self, into: bool, batch: bool) -> TwinRuns {
+        twin_runs(&self.twins, into, &self.twin_skip, |at, twin, other| {
+            (batch && std::sync::Arc::ptr_eq(twin, other) && twin.through.is_none() && !twin.has_plane())
                 .then(|| self.copies[at].shape())
-        });
+        })
     }
 
     fn push_texture(&mut self, at: usize, resource: *mut core::ffi::c_void, r: &TextureRecord, depth_unordered: bool) {
@@ -1705,15 +1712,83 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
-fn record_buffers(list: &HostList, barriers: &[Buffer]) {
-    let group = D3D12_BARRIER_GROUP {
+fn buffer_group(barriers: &[Buffer]) -> D3D12_BARRIER_GROUP {
+    D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
         Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
-    };
+    }
+}
+
+fn record_buffers(list: &HostList, barriers: &[Buffer]) {
     // SAFETY: Buffer matches D3D12_BUFFER_BARRIER. Callers hold the
     // resources and the slice through this call on an open list.
-    unsafe { list.list7.Barrier(&[group]) };
+    unsafe { list.list7.Barrier(&[buffer_group(barriers)]) };
+}
+
+// The title may have uploaded, cleared, copied or stored through a UAV.
+// Keep the full producer scope, but publish only these buffers, and only
+// to copy reads. A legacy NULL UAV wait neither scopes the resources nor
+// names the copy consumer. Enhanced buffer barriers cover whole buffers,
+// even for sparse readbacks. The copy commands still use exact intervals.
+fn copyback_source(resource: *mut core::ffi::c_void) -> Buffer {
+    Buffer {
+        sync: [SYNC_ALL, SYNC_COPY],
+        access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+        resource,
+        offset: 0,
+        size: u64::MAX,
+    }
+}
+
+fn copyback_groups(textures: &[Texture], buffers: &[Buffer], emit: impl FnOnce(&[D3D12_BARRIER_GROUP])) {
+    record_ordered(&[], textures, 0, |groups| {
+        match (groups, buffers.is_empty()) {
+            ([], true) => {}
+            ([], false) => emit(&[buffer_group(buffers)]),
+            (_, true) => emit(groups),
+            // No globals or prefix, so at most one texture group.
+            ([texture], false) => emit(&[*texture, buffer_group(buffers)]),
+            _ => unreachable!(),
+        }
+    });
+}
+
+/// One dependency point, all staging copies, then only the texture
+/// returns. Buffer sources have no layout to restore. The submission's
+/// last fence still covers all the copies on both queue types.
+pub(crate) fn record_copyback<'a>(
+    list: &ID3D12GraphicsCommandList,
+    to: &mut [Texture],
+    from: &mut [Texture],
+    sources: impl Iterator<Item = &'a ID3D12Resource>,
+    copies: impl FnOnce(),
+) {
+    let buffers: smallvec::SmallVec<[_; 8]> = sources.map(|s| copyback_source(s.as_raw())).collect();
+    if buffers.is_empty() && to.is_empty() && from.is_empty() {
+        return copies();
+    }
+    let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => list7,
+        Err(e) => crate::host::fail(format_args!("a copyback list is no ID3D12GraphicsCommandList7 ({e})")),
+    };
+    // SAFETY: the submission owns this open list.
+    if !to.is_empty() && crate::queues::async_compute()
+        && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
+    {
+        for t in to.iter_mut().chain(from.iter_mut()) {
+            *t = sanitize_compute_texture(t);
+        }
+    }
+    copyback_groups(to, &buffers, |groups| {
+        // SAFETY: both arrays have the native layout and their sources
+        // are held by the copy work throughout recording and execution.
+        unsafe { list7.Barrier(groups) };
+    });
+    copies();
+    if !from.is_empty() {
+        record(&list7, &[], from);
+    }
 }
 
 fn card_copy_barriers_before(
@@ -2043,7 +2118,10 @@ fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
     {
         return None;
     }
-    Some(Texture { sub: adjacent_ranges(a.sub, b.sub)?, ..*a })
+    // Descending mip chains are disjoint as well. Keep tuple order
+    // everywhere else and never reorder the transitions themselves.
+    let sub = adjacent_ranges(a.sub, b.sub).or_else(|| adjacent_ranges(b.sub, a.sub))?;
+    Some(Texture { sub, ..*a })
 }
 
 // Same planes, consecutive mips or slices, and identical extent on
@@ -2109,6 +2187,11 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 fn record_ordered(globals: &[Global], textures: &[Texture], prefix: usize, emit: impl FnOnce(&[D3D12_BARRIER_GROUP])) {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (before, after) = textures.split_at(prefix.min(textures.len()));
+    let after = if !after.is_empty() && let Some(&last) = globals.last() && repeat_barriers_enabled() {
+        after_global_uav(last, after)
+    } else {
+        after
+    };
     if (before.len() < 2 && after.len() < 2) || !*RUNS.get_or_init(|| crate::enabled_by_default("LARP_TRANSITION_RUNS")) {
         return emit_ordered(globals, before, after, emit);
     }
@@ -2252,7 +2335,7 @@ fn sync_may_chain(after: u32, before: u32) -> bool {
 /// - every pending entry naming a range of `b`'s that overlaps is `b`'s
 ///   barrier exactly (sync, access, layout, flags): no transition of the
 ///   range is pending;
-/// - one of them, `a`, names `b`'s range exactly or the whole texture,
+/// - one of them, `a`, covers all of `b`'s range,
 ///   in the same group as `b` would stand (behind the globals, where the
 ///   batch has any);
 /// - no other barrier between `a` and `b` (pending behind `a`, or ahead of
@@ -2277,13 +2360,26 @@ fn repeats_pending(pending: &[Texture], prefix: usize, globals: bool, ahead: &[T
         if !same(a) {
             return false;
         }
-        let names = a.sub == b.sub || (a.sub[0] == ALL_SUBRESOURCES && a.sub[1] == 0);
+        let names = range_contains(a.sub, b.sub);
         if names && (!globals || at >= prefix) {
             last = Some(at);
         }
     }
     let Some(last) = last else { return false };
     pending[last + 1..].iter().chain(ahead).all(|c| same(c) || !sync_may_chain(c.sync[1], b.sync[0]))
+}
+
+/// Explicit mip, slice and plane intervals use half-open endpoints.
+/// Without the texture shape a flat index only matches itself or WHOLE.
+fn range_contains(outer: [u32; 6], inner: [u32; 6]) -> bool {
+    if outer == inner || outer == WHOLE {
+        return true;
+    }
+    [0, 2, 4].into_iter().all(|i| {
+        outer[i] <= inner[i] && inner[i + 1] > 0
+            && outer[i].checked_add(outer[i + 1]).is_some()
+            && inner[i + 1] <= outer[i + 1].saturating_sub(inner[i] - outer[i])
+    })
 }
 
 /// Title barrier calls joined to the pending batch by [`globals_subsumed`]
@@ -2333,6 +2429,26 @@ fn transition_chains_global(t: &Texture, g: &Global) -> bool {
 /// after.
 pub(crate) const UAV_GLOBAL: Global =
     Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS] };
+
+/// The global immediately before this group already orders UAV access
+/// on every resource for its two scopes. Stop at the first other entry,
+/// even on another texture, to preserve barrier chains. In particular a
+/// depth twin's COMMON transition is never a redundant UAV wait.
+fn after_global_uav(g: Global, mut textures: &[Texture]) -> &[Texture] {
+    if g.access != [ACCESS_UNORDERED_ACCESS; 2] || g.sync.contains(&SYNC_NONE) || has_split(g) {
+        return textures;
+    }
+    while let Some((t, rest)) = textures.split_first() {
+        if t.layout[0] != t.layout[1] || !unordered_layout(t.layout[0]) || t.ordering_boundary()
+            || t.access != g.access || t.sync.contains(&SYNC_NONE)
+            || !sync_covers(g.sync[0], t.sync[0]) || !sync_covers(g.sync[1], t.sync[1])
+        {
+            break;
+        }
+        textures = rest;
+    }
+    textures
+}
 
 /// `LARP_LIST_START_DEDUP`: the title's legacy barrier call that holds only
 /// UAV barriers on no resource (or a buffer, which has no host resource),
@@ -2769,7 +2885,7 @@ impl Batch {
         let mixed = !globals.is_empty() && !self.textures.is_empty();
         self.merge(
             globals, textures, mixed && list_start_dedup_enabled(), mixed && mixed_barriers_enabled(),
-            globals.is_empty() && !textures.is_empty() && repeat_barriers_enabled(),
+            !textures.is_empty() && repeat_barriers_enabled(),
         )
     }
 
@@ -2803,7 +2919,7 @@ impl Batch {
     /// a texture-only prefix as its own later group: T,G and T,G,T but never
     /// G,T,G (two distinct global groups), never across a hazard.
     /// `repeats` (`LARP_COALESCE_REPEAT_BARRIERS`) lets a call without
-    /// globals whose entries naming pending ranges all repeat the batch
+    /// remaining globals whose entries naming pending ranges all repeat the batch
     /// ([`repeats_pending`]) join it, those entries left out.
     fn merge(&mut self, globals: &[Global], textures: &[Texture], subsume: bool, mixed: bool, repeats: bool) -> bool {
         if globals.is_empty() && textures.is_empty() {
@@ -2817,6 +2933,19 @@ impl Batch {
             let unchecked = if self.textures_checked { &[][..] } else { self.textures.as_slice() };
             if ordering_boundary(&self.globals, unchecked) || ordering_boundary(globals, textures) {
                 return false;
+            }
+            // Prove global coverage before testing overlaps. A repeated
+            // UAV call can carry both a global and a same-layout texture
+            // dependency. Neither may be dropped unless both tests pass.
+            let covered = subsume
+                && !self.textures.is_empty()
+                && !globals.is_empty()
+                && globals_subsumed(&self.globals, globals)
+                && !self.textures[self.prefix.min(self.textures.len())..]
+                    .iter()
+                    .any(|t| globals.iter().any(|g| transition_chains_global(t, g)));
+            if covered {
+                globals = &[];
             }
             let overlaps = |b: &Texture| {
                 self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
@@ -2844,19 +2973,14 @@ impl Batch {
                     }
                 }
                 REPEATS_JOINED.fetch_add(left_out, std::sync::atomic::Ordering::Relaxed);
+                if covered {
+                    LIST_START_DEDUPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.textures_checked = true;
                 return true;
             }
-            if subsume
-                && !self.textures.is_empty()
-                && !globals.is_empty()
-                && globals_subsumed(&self.globals, globals)
-                && !self.textures[self.prefix.min(self.textures.len())..]
-                    .iter()
-                    .any(|t| globals.iter().any(|g| transition_chains_global(t, g)))
-            {
+            if covered {
                 LIST_START_DEDUPED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                globals = &[];
             }
             if !self.textures.is_empty() && !globals.is_empty() {
                 // G,T,G needs two distinct global groups. Never deduplicate
@@ -3012,7 +3136,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             || ((discard_scope != TwinDiscard::Untouched || read.refused != 0) && list.has_twin_ledger()))
             && ledger_enabled();
         let before = ledger.then(|| list.indirect_epoch());
-        read.batch_twin_copies();
+        let batch = read.twins.len() > 1 && !read.textures.iter().any(Texture::ordering_boundary);
         // `LARP_TWIN_COALESCE`: the call joins the list's pending barriers
         // as a call without twins does ([`twin_call_queues`]).
         let queues = twin_call_queues(
@@ -3029,19 +3153,24 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.twin_copied.clear();
             read.twin_copied.resize(read.twins.len(), false);
         }
-        for (i, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| !t.0) {
+        for (indices, sub) in read.twin_runs(false, batch) {
+            let (_, at, twin, _) = &read.twins[indices.start];
             let depth = &read.copies[*at];
-            let exit = (!list.compute && twin.plane_if_made().is_some() && *sub == WHOLE && twin_fast())
+            let exit = (!list.compute && twin.plane_if_made().is_some() && sub == WHOLE && twin_fast())
                 .then(|| plane_pass_exit_entry(&read.textures, depth.texture.as_raw()))
                 .flatten();
-            let out = list.twin_out(depth, twin, *sub, exit.is_some());
+            let out = list.twin_out(depth, twin, sub, exit.is_some());
+            #[cfg(feature = "diagnostics")]
+            if out.colour_copied {
+                stats::copied(false, twin.through.is_some(), sub == WHOLE, indices.len());
+            }
             if out.left_written
                 && let Some(entry) = exit
             {
                 fold_plane_pass_exit(&mut read.textures[entry]);
             }
             if track_copied {
-                read.twin_copied[i] = out.colour_copied;
+                read.twin_copied[indices].fill(out.colour_copied);
             }
         }
         if !read.twin_waits.is_empty() {
@@ -3109,15 +3238,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 }
             });
         }
-        for (i, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| t.0) {
-            if read.twin_skip.get(i).copied().unwrap_or(false) {
-                twin_copy_left_out();
-                continue;
-            }
+        for _ in read.twin_skip.iter().filter(|&&skip| skip) {
+            twin_copy_left_out();
+        }
+        for (indices, sub) in read.twin_runs(true, batch) {
+            let (_, at, twin, _) = &read.twins[indices.start];
             // Entering UNORDERED_ACCESS lets shaders write the twin afterward,
             // and a false return means the copy was gated out or skipped; in
             // neither case may the pair be marked clean in `TwinLedger`.
-            let _copied = list.twin_in(&read.copies[*at], twin, *sub);
+            let _copied = list.twin_in(&read.copies[*at], twin, sub);
+            #[cfg(feature = "diagnostics")]
+            if _copied {
+                stats::copied(true, twin.through.is_some(), sub == WHOLE, indices.len());
+            }
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
@@ -3302,36 +3435,52 @@ fn direct_range([mips, slices, planes]: [u32; 3], sub: [u32; 6]) -> Option<[u32;
     (m.checked_add(n)? <= mips && k > 0 && s.checked_add(k)? <= slices && p == 0 && q == 1).then_some(sub)
 }
 
+// For a two-plane texture the only data twin_in copies is stencil.
+// A successful whole colour copy out included all stencil subresources,
+// even if the separate depth draw did not run. Never infer anything
+// about that draw, or use this proof to omit a copy out.
+fn ledger_range(shape: [u32; 3], sub: [u32; 6], through: bool, plane: bool) -> Option<[u32; 6]> {
+    if through {
+        let [mips, slices, planes] = shape;
+        return (sub == WHOLE && planes == 2 && mips.checked_mul(slices)? > 0).then_some(WHOLE);
+    }
+    if plane { None } else { direct_range(shape, sub) }
+}
+
 fn join_direct_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
     let joined = adjacent_ranges(direct_range(shape, a)?, direct_range(shape, b)?)?;
     // A complete rectangle lets HostList issue a single CopyResource.
     Some(if joined == [0, shape[0], 0, shape[1], 0, 1] { WHOLE } else { joined })
 }
 
-// Treat the completed prefix as a stack. Two completed rows can become
-// a whole resource. Swapping with retired entries avoids cloning Arcs.
-fn compact_twin_copies<T>(
-    copies: &mut Vec<(bool, usize, T, [u32; 6])>,
+type TwinRuns = smallvec::SmallVec<[(std::ops::Range<usize>, [u32; 6]); 4]>;
+
+fn twin_runs<T>(
+    copies: &[(bool, usize, T, [u32; 6])],
+    into: bool,
+    skip: &[bool],
     direct_shape: impl Fn(usize, &T, &T) -> Option<[u32; 3]>,
-) {
-    let mut out = 0;
-    for i in 0..copies.len() {
-        copies.swap(out, i);
-        out += 1;
-        while out >= 2 {
-            let (left, right) = copies.split_at_mut(out - 1);
-            let (into, at, twin, sub) = &mut left[out - 2];
-            let next = &right[0];
-            if *into != next.0 || *at != next.1 {
+) -> TwinRuns {
+    let mut runs = TwinRuns::new();
+    for (i, &(direction, at, ref twin, mut sub)) in copies.iter().enumerate() {
+        if direction != into || (into && skip.get(i) == Some(&true)) {
+            continue;
+        }
+        let mut start = i;
+        while let Some((prev, left)) = runs.last() {
+            let prior = &copies[prev.start];
+            if prev.end != start || prior.1 != at {
                 break;
             }
-            let Some(shape) = direct_shape(*at, twin, &next.2) else { break };
-            let Some(joined) = join_direct_copies(shape, *sub, next.3) else { break };
-            *sub = joined;
-            out -= 1;
+            let Some(shape) = direct_shape(at, &prior.2, twin) else { break };
+            let Some(joined) = join_direct_copies(shape, *left, sub) else { break };
+            start = prev.start;
+            sub = joined;
+            runs.pop();
         }
+        runs.push((start..i + 1, sub));
     }
-    copies.truncate(out);
+    runs
 }
 
 /// One title entry naming a depth texture with a twin, as the list's twin
@@ -3388,9 +3537,9 @@ const LEDGER_PAIRS: usize = 64;
 /// point of one host list's recording, as the list's own commands made
 /// them (a copy between the two, `HostList::twin_out`), kept through the
 /// title's entries that take the texture only to layouts nothing writes
-/// it or its twin in ([`twin_read_only_layout`]). An entry that takes it
-/// anywhere else, discards it, names it twice in one call, or names a
-/// range no copy proves, forgets every range of the texture.
+/// it or its twin in ([`twin_read_only_layout`]). Valid direct copies of
+/// disjoint ranges are independent. Ambiguous coverage, overlapping entries
+/// in one call and discards still invalidate the entire texture.
 ///
 /// Behind such a proof the copy into the twin as the title takes the
 /// range back into UNORDERED_ACCESS (`HostList::twin_in`) would copy what
@@ -3422,6 +3571,51 @@ impl TwinLedger {
         self.clean.retain(|&(d, _, _)| d != depth);
     }
 
+    // Subtract a normalized direct rectangle. Keep only complete strips
+    // outside the intersection. WHOLE is opaque (stencil), never split.
+    fn forget_range(&mut self, depth: usize, colour: usize, sub: [u32; 6]) {
+        if self.clean.is_empty() {
+            return;
+        }
+        if sub == WHOLE {
+            return self.forget(depth);
+        }
+        let mut parts = smallvec::SmallVec::<[[u32; 6]; 4]>::new();
+        self.clean.retain(|&(d, c, mut old)| {
+            if d != depth {
+                return true;
+            }
+            if c != colour || old == WHOLE {
+                return false;
+            }
+            if !subresources_overlap(old, sub) {
+                return true;
+            }
+            // Trim mip edges first, then slice edges of the middle.
+            for i in [0, 2] {
+                let end = old[i] + old[i + 1];
+                let lo = old[i].max(sub[i]);
+                let hi = end.min(sub[i] + sub[i + 1]);
+                if old[i] < lo {
+                    let mut left = old;
+                    left[i + 1] = lo - old[i];
+                    parts.push(left);
+                }
+                if hi < end {
+                    let mut right = old;
+                    right[i] = hi;
+                    right[i + 1] = end - hi;
+                    parts.push(right);
+                }
+                old[i] = lo;
+                old[i + 1] = hi - lo;
+            }
+            false
+        });
+        let room = LEDGER_PAIRS - self.clean.len();
+        self.clean.extend(parts.into_iter().take(room).map(|part| (depth, colour, part)));
+    }
+
     /// A title call's discards of host textures `discarded`, `scope` as
     /// [`twin_discard_scope`] gives it: as the host's own proofs end
     /// ([`invalidate_discarded_twins`]), every range proved ends where a
@@ -3439,9 +3633,19 @@ impl TwinLedger {
         }
     }
 
-    fn synced(&mut self, depth: usize, colour: usize, sub: [u32; 6]) {
+    fn synced(&mut self, depth: usize, colour: usize, mut sub: [u32; 6]) {
         if self.covers_pair(depth, colour, sub) {
             return;
+        }
+        // Restore coverage of a complete row or rectangle when a batched
+        // copy reports success for its consecutive original entries.
+        while let Some(&(d, c, prev)) = self.clean.last() {
+            if d != depth || c != colour || prev[4..] != sub[4..] {
+                break;
+            }
+            let Some(joined) = adjacent_ranges(prev, sub) else { break };
+            self.clean.pop();
+            sub = joined;
         }
         if self.clean.len() >= LEDGER_PAIRS {
             self.clean.clear();
@@ -3462,9 +3666,20 @@ impl TwinLedger {
             self.clean.clear();
             return;
         }
+        // Copies out run before *all* entries, copies in after them.
+        // Reject the entire depth's group before using any proofs if
+        // order could matter, including invalid entries later in the call.
+        let mut ambiguous = smallvec::SmallVec::<[usize; 4]>::new();
+        for (i, s) in steps.iter().enumerate() {
+            if steps[..i].iter().any(|other| {
+                s.depth == other.depth && (s.colour != other.colour || s.invalidates() || other.invalidates()
+                    || subresources_overlap(s.sub, other.sub))
+            }) && !ambiguous.contains(&s.depth) {
+                ambiguous.push(s.depth);
+            }
+        }
         for s in steps {
-            let alone = steps.len() == 1 || steps.iter().filter(|o| o.depth == s.depth).nth(1).is_none();
-            if !alone || s.invalidates() {
+            if s.invalidates() || ambiguous.contains(&s.depth) {
                 self.forget(s.depth);
                 continue;
             }
@@ -3477,10 +3692,10 @@ impl TwinLedger {
                     }
                     // Into UNORDERED_ACCESS: shaders may write the twin, and a
                     // gated/skipped `twin_in` proves nothing; never mark clean.
-                    self.forget(s.depth);
+                    self.forget_range(s.depth, s.colour, s.sub);
                 }
                 Some((false, at)) if kept && unordered_layout(s.layout[0]) => {
-                    self.forget(s.depth);
+                    self.forget_range(s.depth, s.colour, s.sub);
                     // Only mark clean when `HostList::twin_out` actually
                     // executed the colour copy (not gated out or skipped).
                     if copied.get(at).copied().unwrap_or(false) {
@@ -3488,7 +3703,7 @@ impl TwinLedger {
                     }
                 }
                 _ if from_read && kept => {}
-                _ => self.forget(s.depth),
+                _ => self.forget_range(s.depth, s.colour, s.sub),
             }
         }
     }
@@ -3512,6 +3727,10 @@ impl ListLedger {
     // counter alone proves equality: the read-only layout test still applies.
     fn begin(&mut self, id: u64, epoch: u64, uses: u64) {
         if (self.id, self.epoch, self.uses) != (id, epoch, uses) {
+            #[cfg(feature = "diagnostics")]
+            if self.id == id && !self.twins.clean.is_empty() {
+                stats::add(if self.epoch != epoch { stats::TWIN_EPOCH } else { stats::TWIN_USES }, 1);
+            }
             self.twins.clean.clear();
             self.id = id;
             self.epoch = epoch;
@@ -3566,6 +3785,8 @@ fn with_ledger<R>(list: &HostList, f: impl FnOnce(&mut ListLedger) -> R) -> R {
 
 /// A copy into a twin left out by the ledger: counted, said once.
 fn twin_copy_left_out() {
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::TWIN_SKIPPED, 1);
     if crate::resource::TWIN_COPIES_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
         tracing::info!(
             "depth twins: copies into a twin left out where the list proved the depth texture unchanged since it \
@@ -4025,7 +4246,28 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    const DIRECT_IN: usize = 34;
+    const DIRECT_OUT: usize = 35;
+    const STENCIL_IN: usize = 36;
+    const STENCIL_OUT: usize = 37;
+    const JOINED: usize = 38;
+    pub(super) const TWIN_SKIPPED: usize = 39;
+    pub(super) const TWIN_EPOCH: usize = 40;
+    pub(super) const TWIN_USES: usize = 41;
+    const COUNTERS: usize = 42;
+
+    // A partial plane request can report success for a depth draw
+    // alone. Count stencil only for confirmed whole colour copies.
+    pub(super) fn copied(into: bool, through: bool, whole: bool, entries: usize) {
+        if !through {
+            add(if into { DIRECT_IN } else { DIRECT_OUT }, 1);
+            if entries > 1 {
+                add(JOINED, (entries - 1) as u64);
+            }
+        } else if whole {
+            add(if into { STENCIL_IN } else { STENCIL_OUT }, 1);
+        }
+    }
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -4127,6 +4369,13 @@ pub(crate) mod stats {
             c[TWINS_IN],
             c[TWINS_OUT],
             c[TWINS_NOT],
+        );
+        tracing::debug!(
+            "  depth twin copies per frame (in / out) direct {:.1} / {:.1}, whole stencil {:.1} / {:.1}, \
+             {:.1} extra entries grouped, {:.1} uploads skipped by the ledger, nonempty ledger resets \
+             after an epoch change {:.1}, after a texture use change alone {:.1}",
+            c[DIRECT_IN], c[DIRECT_OUT], c[STENCIL_IN], c[STENCIL_OUT],
+            c[JOINED], c[TWIN_SKIPPED], c[TWIN_EPOCH], c[TWIN_USES],
         );
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -4532,6 +4781,19 @@ mod tests {
     }
 
     #[test]
+    fn descending_transitions_join_exact_rectangles_only() {
+        let mut scratch = Vec::new();
+        let input = [transition(2, 1), transition(1, 1), transition(2, 0), transition(1, 0)];
+        let runs = transition_runs(&input, &mut scratch);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].sub, [1, 2, 0, 2, 0, 1]);
+        assert_eq!(transition_runs(&input[..3], &mut scratch).len(), 2);
+        for other in [transition(0, 1), transition(1, 0), Texture { flags: 1, ..input[1] }] {
+            assert_eq!(transition_runs(&[input[0], other], &mut scratch).len(), 2);
+        }
+    }
+
+    #[test]
     fn transition_runs_never_bridge_gaps_scopes_or_ambiguous_ranges() {
         let first = transition(0, 0);
         let next = transition(1, 0);
@@ -4863,6 +5125,38 @@ mod tests {
     }
 
     #[test]
+    fn copyback_barriers_use_one_call_and_only_copy_sources() {
+        let sources = [1usize, 2].map(|id| copyback_source(id as *mut _));
+        let textures = [transition(0, 0)];
+        for (i, b) in sources.iter().enumerate() {
+            assert_eq!(b.resource as usize, i + 1);
+            assert_eq!(b.sync, [SYNC_ALL, SYNC_COPY]);
+            assert_eq!(b.access, [ACCESS_COMMON, ACCESS_COPY_SOURCE]);
+            assert_eq!((b.offset, b.size), (0, u64::MAX));
+        }
+        for n in 0..=1 {
+            for m in 0..=2 {
+                let mut called = false;
+                copyback_groups(&textures[..n], &sources[..m], |groups| {
+                    called = true;
+                    assert_eq!(groups.len(), n + usize::from(m != 0));
+                    if n == 1 {
+                        assert_eq!(groups[0].Type, D3D12_BARRIER_TYPE_TEXTURE);
+                        assert_eq!(groups[0].NumBarriers, 1);
+                    }
+                    if m > 0 {
+                        assert_eq!(groups[n].Type, D3D12_BARRIER_TYPE_BUFFER);
+                        assert_eq!(groups[n].NumBarriers, m as u32);
+                        // SAFETY: the group type selects the buffer member.
+                        assert_eq!(unsafe { groups[n].Anonymous.pBufferBarriers }, sources.as_ptr().cast());
+                    }
+                });
+                assert_eq!(called, n + m != 0);
+            }
+        }
+    }
+
+    #[test]
     fn copyback_policy_is_local_to_the_recording_and_restored_on_unwind() {
         assert!(COPYBACK.with_borrow(Option::is_none));
         let outer = copyback_scope(false, || {
@@ -5182,6 +5476,50 @@ mod tests {
             sub: WHOLE,
             flags: 0,
         }
+    }
+
+    #[test]
+    fn only_the_adjacent_global_can_cover_plain_uav_waits() {
+        let g = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        let t = Texture { access: g.access, layout: [LAYOUT_UNORDERED_ACCESS; 2], ..transition(0, 0) };
+        let pixel = Texture { sync: [SYNC_PIXEL_SHADING; 2], ..t };
+        assert!(after_global_uav(UAV_GLOBAL, &[t, pixel]).is_empty());
+        assert_eq!(after_global_uav(g, &[t, pixel, t]).len(), 2);
+        for layout in [20, 26] {
+            assert!(after_global_uav(g, &[Texture { layout: [layout; 2], ..t }]).is_empty());
+        }
+        for first in [
+            transition(0, 0), Texture { flags: 1, ..t }, Texture { layout: [LAYOUT_COMMON; 2], ..t },
+            Texture { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..t },
+            Texture { sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING], ..t },
+            Texture { access: [ACCESS_COMMON; 2], ..t },
+        ] {
+            assert_eq!(after_global_uav(g, &[first, t]).len(), 2);
+        }
+        for other in [FULL, Global { sync: [SYNC_SPLIT; 2], ..g }, Global { sync: [SYNC_NONE; 2], ..g }] {
+            assert_eq!(after_global_uav(other, &[t]).len(), 1);
+        }
+    }
+
+    #[test]
+    fn mixed_repeats_need_full_scope_range_and_chain_coverage() {
+        let g = global(SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS);
+        let a = Texture { access: g.access, layout: [20; 2], sub: [1, 3, 2, 2, 0, 1], ..transition(1, 2) };
+        let sub = Texture { sub: [2, 2, 3, 1, 0, 1], ..a };
+        let mut batch = Batch::new(&[g], &[a]);
+        assert!(batch.merge(&[g], &[sub], true, false, true));
+        assert_eq!((batch.globals.len(), batch.textures.len()), (1, 1));
+        assert!(!batch.merge(&[UAV_GLOBAL], &[sub], true, false, true));
+        assert!(!batch.merge(&[g], &[sub], false, false, true));
+        assert!(!batch.merge(&[g], &[sub], true, false, false));
+        for range in [[2, 3, 3, 1, 0, 1], [2, 2, 3, 2, 0, 1], [2, 1, 3, 1, 0, 2], WHOLE, FIRST] {
+            assert!(!batch.merge(&[g], &[Texture { sub: range, ..a }], true, false, true));
+        }
+        assert!(!range_contains([1, u32::MAX, 1, 1, 0, 1], [1, 1, 1, 1, 0, 1]));
+        let chain = read_barrier(2, SYNC_COMPUTE_SHADING);
+        let mut chained = Batch::new(&[g], &[a, chain]);
+        assert!(!chained.merge(&[g], &[sub], true, false, true));
+        assert_eq!((chained.globals.len(), chained.textures.len()), (1, 2));
     }
 
     #[test]
@@ -6278,9 +6616,21 @@ mod wave4_tests {
             (true, 4, 5, flat(0)), (true, 4, 5, flat(1)),
         ];
         copies.extend(separate);
-        compact_twin_copies(&mut copies, |depth, a, b| (a == b && depth != 4).then_some([3, 2, 1]));
-        assert_eq!(copies[..2], [(true, 1, 2, WHOLE), (false, 1, 2, WHOLE)]);
-        assert_eq!(copies[2..], separate);
+        let shape = |depth, a: &i32, b: &i32| (a == b && depth != 4).then_some([3, 2, 1]);
+        let mut runs = twin_runs(&copies, true, &[], shape);
+        runs.extend(twin_runs(&copies, false, &[], shape));
+        runs.sort_unstable_by_key(|(indices, _)| indices.start);
+        assert_eq!(runs[..2], [(0..6, WHOLE), (6..12, WHOLE)]);
+        for (i, (indices, sub)) in runs[2..].iter().enumerate() {
+            assert_eq!(*indices, i + 12..i + 13);
+            assert_eq!(*sub, separate[i].3);
+        }
+        assert_eq!(runs.len(), separate.len() + 2);
+        // A clean interior mip must not be copied over by a joined run.
+        let partial = twin_runs(&copies[..6], true, &[false, true], shape);
+        assert_eq!(partial.as_slice(), &[(0..1, flat(0)), (2..3, flat(2)), (3..6, [0, 3, 1, 1, 0, 1])]);
+        let separate = twin_runs(&copies[..6], true, &[], |_, _, _| None);
+        assert_eq!(separate.len(), 6);
     }
 
     #[test]
@@ -6303,6 +6653,75 @@ mod wave4_tests {
             assert_eq!(direct_range(shape, WHOLE), None);
             assert_eq!(join_direct_copies(shape, row(0), row(1)), None);
         }
+    }
+
+    #[test]
+    fn stencil_proves_only_a_whole_upload_after_a_real_colour_copy() {
+        let shape = [4, 2, 2];
+        for plane in [true, false] {
+            assert_eq!(ledger_range(shape, WHOLE, true, plane), Some(WHOLE));
+            for sub in [MIP1, [0, 4, 0, 2, 1, 1], [0, 4, 0, 2, 0, 2], [8, 0, 0, 0, 0, 0]] {
+                assert_eq!(ledger_range(shape, sub, true, plane), None);
+            }
+            for bad in [[0, 1, 2], [1, 0, 2], [1, 1, 1], [u32::MAX, 2, 2]] {
+                assert_eq!(ledger_range(bad, WHOLE, true, plane), None);
+            }
+        }
+        assert_eq!(ledger_range([1, 1, 1], WHOLE, false, true), None);
+        for copied in [false, true] {
+            let mut ledger = TwinLedger::default();
+            let sub = ledger_range(shape, WHOLE, true, true).unwrap();
+            let out = (DEPTH, UAV, SRV, sub, 0, true);
+            assert_eq!(call_with_copied(&mut ledger, &[out], &[copied]), [false]);
+            assert_eq!(one(&mut ledger, SRV, UAV), [copied]);
+            assert_eq!(one(&mut ledger, UAV, SRV), [false]);
+            call(&mut ledger, &[(DEPTH, SRV, DSR, MIP1, 0, false)]);
+            assert_eq!(one(&mut ledger, DSR, UAV), [false]);
+        }
+    }
+
+    #[test]
+    fn direct_proof_subtraction_matches_every_mip_and_slice() {
+        let shape = [4, 3, 1];
+        let all = direct_range(shape, WHOLE).unwrap();
+        for m in 0..4 {
+            for n in 1..=4 - m {
+                for s in 0..3 {
+                    for k in 1..=3 - s {
+                        let mut ledger = TwinLedger::default();
+                        let write = [m, n, s, k, 0, 1];
+                        call(&mut ledger, &[(DEPTH, UAV, SRV, all, 0, true)]);
+                        assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, write, 0, true)]), [true]);
+                        for i in 0..12 {
+                            let sub = direct_range(shape, [i, 0, 0, 0, 0, 0]).unwrap();
+                            let touched = (m..m + n).contains(&(i % 4)) && (s..s + k).contains(&(i / 4));
+                            assert_eq!(ledger.covers_pair(DEPTH, DEPTH + 1, sub), !touched);
+                        }
+                        assert!(!ledger.covers_pair(DEPTH, DEPTH + 1, all));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn disjoint_entries_keep_independent_results_and_reject_ambiguous_batches() {
+        let mip = |i| [i, 1, 0, 1, 0, 1];
+        let out = |i| (DEPTH, UAV, SRV, mip(i), 0, true);
+        let into = |i| (DEPTH, SRV, UAV, mip(i), 0, true);
+        let mut ledger = TwinLedger::default();
+        call_with_copied(&mut ledger, &[out(0), out(1), out(2)], &[true, false, true]);
+        assert_eq!(call(&mut ledger, &[into(0), into(1), into(2)]), [true, false, true]);
+        call(&mut ledger, &[out(0), out(1), out(2)]);
+        assert!(ledger.covers_pair(DEPTH, DEPTH + 1, [0, 3, 0, 1, 0, 1]));
+        assert_eq!(call(&mut ledger, &[into(0), into(1), into(1)]), [false; 3]);
+        assert!(ledger.clean.is_empty());
+        call(&mut ledger, &[out(0), out(1)]);
+        assert_eq!(call(&mut ledger, &[into(0), (DEPTH, SRV, DSR, mip(1), 0, false)]), [false]);
+        assert!(ledger.clean.is_empty());
+        call(&mut ledger, &[out(0), out(1)]);
+        assert_eq!(call(&mut ledger, &[into(0), out(1)]), [true, false]);
+        assert_eq!(call(&mut ledger, &[into(0), into(1)]), [false, true]);
     }
 
     #[test]
@@ -6510,10 +6929,10 @@ mod wave4_tests {
         one(&mut ledger, UAV, SRV);
         call(&mut ledger, &[(OTHER, SRV, DSW, WHOLE, 0, true)]);
         assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, true)]), [true]);
-        // The texture named twice in one call: no skip, forgotten.
+        // Overlapping entries for the texture in one call: no skip, forgotten.
         let mut ledger = TwinLedger::default();
         one(&mut ledger, UAV, SRV);
-        let skip = call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, true), (DEPTH, SRV, DSR, [0, 1, 0, 1, 0, 1], 0, true)]);
+        let skip = call(&mut ledger, &[(DEPTH, SRV, UAV, MIP1, 0, true), (DEPTH, SRV, DSR, MIP1, 0, true)]);
         assert_eq!(skip, [false]);
         assert!(!ledger.covers_pair(DEPTH, DEPTH + 1, MIP1));
         // A twin whose copies of the range may not run (a stencil plane's
