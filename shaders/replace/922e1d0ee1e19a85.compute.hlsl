@@ -175,6 +175,16 @@ void frame_words(uint index, out uint x, out uint y, out uint z)
     x = row.x; y = row.y; z = row.z;
 }
 
+// The pair starts at byte 12..24 of a 32-byte row, so neither word
+// can wrap or cross MAX_BYTE. The third word can wrap, keep it separate.
+void frame_pair(uint index, out uint x, out uint y)
+{
+    uint b = min(index * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE);
+    uint2 pair = t1.Load2(b);
+    x = pair.x;
+    y = b == MAX_BYTE ? pair.x : pair.y;
+}
+
 uint heap_cbv(uint e, uint off)
 {
     uint b = (e >> 31u) ? min((e << 4u) + off, MAX_BYTE) : off;
@@ -1367,8 +1377,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                             // 00c64 buffer_load_dwordx3 v[58:60], v54, s[0:3], 0 idxen
                             frame_words(v54, v58, v59, v60);
                             // 00c6c buffer_load_dwordx3 v[50:52], v54, s[0:3], 0 idxen offset:12
-                            v50 = t1.Load(min(v54 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
-                            v51 = t1.Load(min(v54 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                            frame_pair(v54, v50, v51);
                             v52 = t1.Load(min(v54 * 32u + 20u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                             v55 = asuint((asfloat(v59) * asfloat(v51)));   // 00c78
                             v55 = asuint(mad(asfloat(v58), asfloat(v50), asfloat(v55)));   // 00c7c
@@ -12355,8 +12364,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                                 // 0b8a8 buffer_load_dwordx3 v[54:56], v42, s[0:3], 0 idxen
                                 frame_words(v42, v54, v55, v56);
                                 // 0b8b0 buffer_load_dwordx3 v[50:52], v42, s[0:3], 0 idxen offset:12
-                                v50 = t1.Load(min(v42 * 32u + 12u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
-                                v51 = t1.Load(min(v42 * 32u + 16u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
+                                frame_pair(v42, v50, v51);
                                 v52 = t1.Load(min(v42 * 32u + 20u + (((ud[2].x >> 28u) & 3u) << 2u), MAX_BYTE));
                                 v47 = asuint(lmul(asfloat(v55), asfloat(v51)));   // 0b8bc
                                 v47 = asuint(mad(asfloat(v54), asfloat(v50), asfloat(v47)));   // 0b8c0
