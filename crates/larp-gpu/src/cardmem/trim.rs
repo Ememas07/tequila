@@ -1,8 +1,9 @@
 //! The background VRAM trimmer (`LARP_VRAM_TRIM`, default on): a
 //! `larp-vram-trim` thread at below-normal priority looks at the card's
 //! last figures every 250 ms. Above 80% of target on larger cards it
-//! retires bounded batches of cold, unused mip textures. At 88% of
-//! the budget and past it, the worker gives
+//! retires bounded batches of cold, unused mip textures. A larger card
+//! whose DXGI budget fell to 12 GiB or less keeps that pass at Critical.
+//! At 88% of the budget and past it, the worker gives
 //! back what the layer holds only as caches (empty small-buffer heaps, cold
 //! empty card heaps, RT spare slabs past the budget) before WDDM paging
 //! forces it. Never the title's memory. Once a second it also lets the
@@ -40,7 +41,8 @@ fn on() -> bool {
         let on = parse_trim_enabled(std::env::var("LARP_VRAM_TRIM").ok().as_deref());
         tracing::info!(
             on,
-            "card memory: background VRAM trim (LARP_VRAM_TRIM: cold mips from 80% of target above 12 GiB; from 88% empty \
+            "card memory: background VRAM trim (LARP_VRAM_TRIM: cold mips from 80% of target above 12 GiB, also at \
+             critical pressure on larger cards with reduced DXGI budgets; from 88% empty \
              heaps and spare caches go back on a 1 to 30 s cooldown; past the budget at once)"
         );
         on
@@ -144,9 +146,14 @@ pub(crate) fn start() {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let tiered = on();
         let mut said = Said::default();
+        let mut next = Instant::now() + Duration::from_millis(rules::TICK_MS);
         loop {
-            std::thread::park_timeout(Duration::from_millis(rules::TICK_MS));
-            live_tick(AT_ONCE.swap(false, Ordering::AcqRel), tiered, &mut said);
+            std::thread::park_timeout(next.saturating_duration_since(Instant::now()));
+            let fresh = AT_ONCE.swap(false, Ordering::AcqRel);
+            let periodic = periodic_due(&mut next, Instant::now());
+            if fresh || periodic {
+                live_tick(fresh, periodic, tiered, &mut said);
+            }
         }
     });
     match made {
@@ -213,7 +220,25 @@ fn figures_readonly(fresh: bool) -> Option<super::Figures> {
     super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).figures
 }
 
-fn live_tick(at_once: bool, tiered: bool, said: &mut Said) {
+// An explicit wake requests a fresh sample. Repeated commit refusals must
+// neither reset the periodic deadline nor run cold maintenance per refusal.
+fn periodic_due(next: &mut Instant, now: Instant) -> bool {
+    if now < *next {
+        return false;
+    }
+    *next = now + Duration::from_millis(rules::TICK_MS);
+    true
+}
+
+fn cold_mips_due(f: super::Figures, tier: Tier, dedicated: impl FnOnce() -> u64) -> bool {
+    // A 16 GiB adapter can lose several GiB of DXGI budget under load.
+    // Don't switch off cold relief precisely when that crosses 12 GiB.
+    // Preserve smaller cards, unknown budgets and explicit lower caps.
+    f.trim_cold()
+        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > 12 << 30)
+}
+
+fn live_tick(at_once: bool, periodic: bool, tiered: bool, said: &mut Said) {
     let figures = figures_readonly(at_once);
     let load = figures.map(|f| Load { used: f.used, budget: f.budget });
     let tick = {
@@ -223,7 +248,9 @@ fn live_tick(at_once: bool, tiered: bool, said: &mut Said) {
     let tier = tick.tier.unwrap_or(Tier::Calm);
     // Commit refusals can wake this thread repeatedly within one frame.
     // Only the regular worker tick does preventive cache maintenance.
-    if tiered && !at_once && let Some(f) = figures.filter(super::Figures::trim_cold) {
+    if tiered && periodic
+        && let Some(f) = figures.filter(|&f| cold_mips_due(f, tier, super::dedicated_bytes))
+    {
         crate::mips::trim_cold(f);
     }
     TIER.store(tier as u8, Ordering::Relaxed);
@@ -294,6 +321,35 @@ mod tests {
 
     fn fake() -> Fake {
         Fake { ms: 0, releases: 0, gives: 0, sweeps: 0 }
+    }
+
+    #[test]
+    fn refusal_wakes_cannot_starve_or_multiply_cold_passes() {
+        let start = Instant::now();
+        let mut next = start + Duration::from_millis(rules::TICK_MS);
+        let due: Vec<_> = (1u64..=20)
+            .filter(|&i| periodic_due(&mut next, start + Duration::from_millis(i * 50)))
+            .collect();
+        assert_eq!(due, [5, 10, 15, 20]);
+        let late = start + Duration::from_secs(10);
+        assert!(periodic_due(&mut next, late));
+        assert!(!periodic_due(&mut next, late));
+    }
+
+    #[test]
+    fn critical_dxgi_cut_on_a_large_card_keeps_cold_relief() {
+        let f = super::super::Figures { budget: 11 * GIB, system: 11 * GIB, used: 10 * GIB };
+        let tier = rules::tier(&Load { used: f.used, budget: f.budget }, Tier::Calm);
+        assert_eq!(tier, Tier::Critical);
+        assert!(cold_mips_due(f, tier, || 16 * GIB));
+        for dedicated in [0, 8 * GIB, 12 * GIB] {
+            assert!(!cold_mips_due(f, tier, || dedicated));
+        }
+        assert!(!cold_mips_due(f, Tier::Warm, || 16 * GIB));
+        assert!(!cold_mips_due(super::super::Figures { system: 15 * GIB, ..f }, tier, || 16 * GIB));
+        assert!(!cold_mips_due(super::super::Figures { budget: 0, system: 0, ..f }, tier, || 16 * GIB));
+        let large = super::super::Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB };
+        assert!(cold_mips_due(large, Tier::Warm, || panic!("already eligible")));
     }
 
     #[test]
