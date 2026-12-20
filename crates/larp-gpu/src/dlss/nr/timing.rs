@@ -49,6 +49,7 @@ impl Timer {
         let mut heap = None;
         // SAFETY: a fixed-size timestamp heap owned by the NR session.
         unsafe { host.device.CreateQueryHeap(&desc, &mut heap) }.ok()?;
+        crate::hostmem::query_heap(heap.as_ref()?, desc.Count);
         Some(Self {
             heap: heap?,
             readback: host.read_back_buffer(crate::hostmem::Pool::FrameGen, 32)?,

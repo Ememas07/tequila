@@ -657,6 +657,7 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            crate::hostmem::descriptor_heap(device, &views);
             Ok(Pass {
                 #[cfg(feature = "replay")]
                 signature: bytes,

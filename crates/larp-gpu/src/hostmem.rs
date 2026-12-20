@@ -196,9 +196,9 @@ pub(crate) enum NoPoolKind {
     QueryHeaps,
     /// DXGI swap chain backbuffers (`host.rs:20062`, `present_queue.rs:1042`).
     SwapChain,
-    /// Overlay VRAM buffer (`overlay.rs:1195`).
+    /// Reserved for overlay allocations outside the diagnostics pool.
     Overlay,
-    /// Frame Warp field UAV texture (`framewarp/field.rs:226`).
+    /// Reserved. Published Frame Warp fields are charged to Pool::FrameGen.
     FrameWarpField,
     /// Fallback 1x1 neutral texture (`descriptor/host.rs:6347`).
     NeutralTexture,
@@ -293,6 +293,31 @@ pub(crate) fn tag_nopool(object: &ID3D12Object, kind: NoPoolKind, bytes: u64) {
             "memory account: a no-pool host object takes no private data and is not counted (said once; counted)"
         );
     }
+}
+
+/// Descriptor stride and query payloads are attribution estimates, not
+/// driver allocation sizes. Keep them out of the named card pool totals.
+pub(crate) fn descriptor_heap(device: &ID3D12Device, heap: &ID3D12DescriptorHeap) {
+    // SAFETY: the heap was just created on this device.
+    let desc = unsafe { heap.GetDesc() };
+    if desc.Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
+        tag_nopool(heap, NoPoolKind::DescriptorHeaps, u64::from(desc.NumDescriptors) * u64::from(step));
+    }
+}
+
+/// One u64 per timestamp or occlusion result.
+pub(crate) fn query_heap(heap: &ID3D12QueryHeap, count: u32) {
+    tag_nopool(heap, NoPoolKind::QueryHeaps, u64::from(count) * 8);
+}
+
+#[cfg(test)]
+pub(crate) fn accounting_tags(object: &ID3D12Object) -> [bool; 2] {
+    [KEY, NO_POOL_KEY].map(|key| {
+        let mut size = 0;
+        // SAFETY: query only the size of the object's private interface.
+        unsafe { object.GetPrivateData(&key, &mut size, None) }.is_ok() && size != 0
+    })
 }
 
 /// Tags a committed resource into a [`NoPoolKind`] bucket, sizing buffers to

@@ -798,6 +798,7 @@ impl Pass {
                     NodeMask: 0,
                 })
                 .map_err(|e| format!("its descriptor heap was not made ({e})"))?;
+            crate::hostmem::descriptor_heap(device, &views);
             Ok(Pass {
                 device: device.clone(),
                 cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,

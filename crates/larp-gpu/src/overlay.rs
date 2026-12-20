@@ -1223,7 +1223,7 @@ mod copy {
         Some(Prepared { buffer, vram: None, footprint, inset, blend: false })
     }
 
-    fn alloc_vram_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    fn alloc_vram_buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -1243,7 +1243,7 @@ mod copy {
         let mut res: Option<ID3D12Resource> = None;
         // SAFETY: standard committed DEFAULT-heap buffer in COMMON state.
         unsafe {
-            host.device
+            device
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -1254,7 +1254,7 @@ mod copy {
                 )
                 .ok()?;
         }
-        res
+        res.inspect(|buffer| crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, buffer))
     }
 
     fn prepare_blended_rgba(
@@ -1271,7 +1271,7 @@ mod copy {
         unsafe {
             std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4);
         }
-        let vram = alloc_vram_buffer(host, bytes).map(|r| (r, bytes, Arc::new(AtomicBool::new(false))));
+        let vram = alloc_vram_buffer(&host.device, bytes).map(|r| (r, bytes, Arc::new(AtomicBool::new(false))));
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1640,6 +1640,42 @@ mod copy {
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some((vec![buffer.clone()], [x, y, f.Width, f.Height]))
+    }
+
+    #[test]
+    fn overlay_buffers_and_visible_heaps_use_distinct_memory_accounts() {
+        use crate::hostmem::{accounting_tags, descriptor_heap, query_heap};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+
+        // SAFETY: standalone software device, no game or physical adapter.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let Ok(adapter) = factory.EnumWarpAdapter::<IDXGIAdapter>() else { return };
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let buffer = alloc_vram_buffer(&device, 65537).unwrap();
+            assert_eq!(accounting_tags(&buffer), [true, false]);
+            for visible in [false, true] {
+                let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                    NodeMask: 0,
+                }).unwrap();
+                descriptor_heap(&device, &heap);
+                assert_eq!(accounting_tags(&heap), [false, visible]);
+            }
+            let mut query = None;
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 },
+                &mut query,
+            ).unwrap();
+            let query = query.unwrap();
+            query_heap(&query, 2);
+            assert_eq!(accounting_tags(&query), [false, true]);
+        }
     }
 
     #[cfg(test)]
