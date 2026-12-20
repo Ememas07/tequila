@@ -94,7 +94,8 @@
 //! decided again there ([`upload_then`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1781,6 +1782,9 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        if self.last_cut.is_none() && self.spares.len() >= SPARES {
+            DRAIN_AT.store(0, Release);
+        }
         self.last_cut = Some(std::time::Instant::now());
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
@@ -1788,6 +1792,34 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+// Published under QUEUE. All event mutations use with_queue. Arena cuts
+// and spare creation also run directly under QUEUE, so either can arm
+// maintenance independently of the event producers.
+// Zero means work now, MAX means no work. A finite deadline avoids
+// reacquiring QUEUE every submission just to check an idle arena's age.
+// A later cut may postpone trimming. take always rechecks under the lock.
+static DRAIN_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn arena_tick(at: std::time::Instant) -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    at.saturating_duration_since(*START.get_or_init(|| at)).as_millis() as u64
+}
+
+fn trim_at(last_cut: Option<std::time::Instant>, spares: usize) -> u64 {
+    match last_cut {
+        Some(last) if spares >= SPARES => arena_tick(last) + ARENA_IDLE.as_millis() as u64,
+        _ => u64::MAX,
+    }
+}
+
+impl Queue {
+    fn drain_at(&self) -> u64 {
+        if !self.uploads.is_empty() || !self.mirrors.is_empty() || !self.unbind.is_empty() || !self.remakes.is_empty() {
+            return 0;
+        }
+        trim_at(self.last_cut, self.spares.len())
+    }
+}
 
 /// Spare arenas kept at most ([`Queue::spares`]): each holds 32 MiB of a
 /// heap of upload memory.
@@ -1852,6 +1884,9 @@ impl Queue {
     fn keep_spare(&mut self, arena: Arena) -> Option<Arena> {
         if self.spares.len() < SPARES {
             self.spares.push(arena);
+            if self.last_cut.is_some() && self.spares.len() >= SPARES {
+                DRAIN_AT.store(0, Release);
+            }
             None
         } else {
             Some(arena)
@@ -1987,7 +2022,10 @@ fn make_ahead() {
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    f(g.get_or_insert_with(Queue::default))
+    let q = g.get_or_insert_with(Queue::default);
+    let result = f(q);
+    DRAIN_AT.store(q.drain_at(), Release);
+    result
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -4911,7 +4949,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            OBJECT_UPLOADS.push(ObjectUpload { host: host.clone(), buffer, copies });
             fed.push((resource, host));
         }
     });
@@ -5157,7 +5195,35 @@ fn fed_check(resource: crate::object::This) {
 
 // Object events already own their staged bytes. Their publication and
 // drain do not need the registry upload queue or its arena lock.
-static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
+static OBJECT_UPLOADS: UploadBatch<ObjectUpload> = UploadBatch::new();
+
+struct UploadBatch<T> {
+    pending: AtomicBool,
+    items: Mutex<Vec<T>>,
+}
+
+impl<T> UploadBatch<T> {
+    const fn new() -> Self {
+        Self { pending: AtomicBool::new(false), items: Mutex::new(Vec::new()) }
+    }
+
+    fn push(&self, item: T) {
+        let mut items = lock(&self.items);
+        items.push(item);
+        self.pending.store(true, Release);
+    }
+
+    fn take(&self) -> Vec<T> {
+        if !self.pending.load(Acquire) {
+            return Vec::new();
+        }
+        let mut items = lock(&self.items);
+        // Clear under the same lock as push so a racing producer cannot
+        // have its publication erased after we take the vector.
+        self.pending.store(false, Release);
+        std::mem::take(&mut *items)
+    }
+}
 
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
@@ -5174,7 +5240,10 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// dropped ([`drop_overwritten_copies`]); an upload left with no copy goes
 /// with its upload memory, which no list names then.
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    let mut uploads = std::mem::take(&mut *lock(&OBJECT_UPLOADS));
+    let mut uploads = OBJECT_UPLOADS.take();
+    if uploads.is_empty() {
+        return uploads;
+    }
     video_staging_sent(uploads.iter().map(|u| &u.buffer));
     static ON: OnceLock<bool> = OnceLock::new();
     if uploads.len() > 1 && *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DEDUP")) {
@@ -5415,6 +5484,10 @@ pub(crate) fn take() -> Option<Drained> {
     // the texture thread has not reached, and waits for the one it is in.
     if filled_on() {
         filled_watch();
+    }
+    let due = DRAIN_AT.load(Acquire);
+    if due == u64::MAX || (due != 0 && arena_tick(std::time::Instant::now()) < due) {
+        return None;
     }
     let mut read = None;
     let (pending, mut mirrors, unbind, mut remakes) = loop {
@@ -7763,6 +7836,60 @@ mod retention_tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn empty_object_drain_skips_lock_and_preserves_order_after_refill() {
+        let batch = UploadBatch::new();
+        let held = lock(&batch.items);
+        assert!(batch.take().is_empty());
+        drop(held);
+        batch.push(10);
+        batch.push(20);
+        assert_eq!(batch.take(), [10, 20]);
+        assert!(batch.take().is_empty());
+        batch.push(30);
+        assert_eq!(batch.take(), [30]);
+    }
+
+    #[test]
+    fn concurrent_object_drains_lose_no_publications() {
+        let batch = UploadBatch::new();
+        let mut seen = Vec::new();
+        std::thread::scope(|scope| {
+            let producer = scope.spawn(|| {
+                for i in 0..4096 {
+                    batch.push(i);
+                }
+            });
+            while !producer.is_finished() {
+                seen.extend(batch.take());
+                std::thread::yield_now();
+            }
+        });
+        seen.extend(batch.take());
+        assert!(seen.into_iter().eq(0..4096));
+    }
+
+    #[test]
+    fn descriptor_only_events_require_a_drain() {
+        let mut q = Queue::default();
+        assert_eq!(q.drain_at(), u64::MAX);
+        q.mirrors.push(7);
+        assert_eq!(q.drain_at(), 0);
+        q.mirrors.clear();
+        q.remakes.push(9);
+        assert_eq!(q.drain_at(), 0);
+        q.remakes.clear();
+        arena_tick(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        q.last_cut = Some(now);
+        assert_eq!(q.drain_at(), u64::MAX);
+        assert_eq!(trim_at(None, SPARES), u64::MAX);
+        assert_eq!(trim_at(Some(now), SPARES - 1), u64::MAX);
+        let due = trim_at(Some(now), SPARES);
+        assert!(arena_tick(now) < due);
+        assert_eq!(arena_tick(now + ARENA_IDLE), due);
     }
 
     #[test]
