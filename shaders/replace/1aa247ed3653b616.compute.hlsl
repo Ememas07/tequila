@@ -213,8 +213,11 @@ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
     if (scaleAddr == MAX_BYTE) factors = factors.xx;
     float scaleDepth = raw_f(scale, 0x34u);
     float2 pixelScale = asfloat(cbv_pair(frame, 0x18u));
-    uint nx = uint(lmul(factors.x, lmul(pixelScale.x, fx)));
-    uint ny = uint(lmul(factors.y, lmul(pixelScale.y, fy)));
+    // Both pixel centers are finite and positive. Keep the legacy zero test on the scale.
+    P float px = pixelScale.x * fx;
+    P float py = pixelScale.y * fy;
+    uint nx = uint(lmul(factors.x, pixelScale.x == 0.0f ? 0.0f : px));
+    uint ny = uint(lmul(factors.y, pixelScale.y == 0.0f ? 0.0f : py));
     uint cx = udiv_c(nx, cell);
     uint cy = udiv_c(ny, cell);
 
