@@ -12,7 +12,7 @@
 - **Series S did not lower anything, and Series X looked like PS5 Pro:** switching console only changed the game's device type and kept every graphics override. Each console now applies its own preset (your previous `settings.ini` is backed up; ↺ restores it):
   - **Series S:** the game's Series S graphics, DLSS Balanced, Ray Reconstruction off.
   - **Series X:** the game's Series X graphics, DLSS Quality, the finest car, people and decal textures.
-  - **PS5 Pro:** the best of the three, as VODKA and LMB ship it (ultra ray-tracing structures, ray-traced shadows of distant lights, long shadows); runs as Series X.
+  - **PS5 Pro:** the best of the three (ultra ray-tracing structures, ray-traced shadows of distant lights, long shadows); runs as Series X.
 - **Blurry or blocky car liveries and faces up close:** profiles started on Series S, whose texture pool is 3977 MiB instead of 6236. PCs with a 12 GB or larger card now start on Series X, and older profiles on Series S move to Series X once on such cards. 8-10 GB cards keep Series S.
 - **Freezes on PCs short of RAM:** the driver shader cache is trimmed once when RAM runs short again, not every 30 s (each trim made the next pipeline compilations reload it).
 
