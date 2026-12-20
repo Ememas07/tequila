@@ -2521,6 +2521,13 @@ fn release_range<T>(
     old
 }
 
+/// Consecutive slots can be copied as one simple range. A wrap to zero
+/// starts a new range even when it follows the largest possible index.
+#[inline]
+fn consecutive_slots(slots: &[u32]) -> bool {
+    slots.windows(2).all(|pair| pair[0].checked_add(1) == Some(pair[1]))
+}
+
 /// Fill one D3D12 gather. The stack limit applies to source ranges, not
 /// descriptors. Visit each consumed slot once for its shift and shape.
 #[inline]
@@ -3031,16 +3038,18 @@ impl HostHeap {
             }
             _ => {}
         }
-        let stride = stride_from_elements(elements);
-        let kind = kind_from_elements(elements);
-        let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.amd);
-        write_stride_with(self.strides.as_ref().map(|s| &s.1), self.mirror.as_deref(), index, stride_val);
+        if let Some((_, strides)) = &self.strides {
+            let stride = stride_from_elements(elements);
+            let kind = kind_from_elements(elements);
+            let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.amd);
+            write_stride_with(Some(strides), self.mirror.as_deref(), index, stride_val);
+        }
         update_buffer_membership(
             &self.buffers,
             &self.changed,
             self.mirror.as_deref(),
             index,
-            stride.is_some(),
+            elements.is_some(),
             publication.map(|(_, by)| by),
         );
     }
@@ -3294,7 +3303,7 @@ impl HostHeap {
     /// [`HostHeap::raw_at`] for a freshly allocated dynamic view slot
     /// (VODKA v0.7.7, GPL-3.0-or-later). Without `write_shadow` the view is
     /// created straight into the shader-visible slot, leaving the shadow
-    /// stale: every future `copy_slot` or `copy_bundle` source needs
+    /// stale: every future `copy_bundle` source needs
     /// `write_shadow`. Without `keep_in_slot` the list must already hold the
     /// buffer through GPU completion, including on cache hits.
     pub(crate) fn raw_at_fast(
@@ -3499,18 +3508,8 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Copies the view of slot `from` to slot `to` (a dynamic one a list
-    /// holds), with what the heap's tables say of it.
-    pub(crate) fn copy_slot(&self, to: u32, from: u32) {
-        let Some(host) = host() else { return };
-        let Some(shadow) = &self.shadow else { return };
-        // SAFETY: the dynamic destination is distinct from the source. Publish
-        // from the copied CPU slot so it can itself be a later source.
-        unsafe {
-            let dst = shadow.at(to);
-            host.device.CopyDescriptorsSimple(1, dst, shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            host.device.CopyDescriptorsSimple(1, self.cpu(to), dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
+    #[inline]
+    fn copy_slot_metadata(&self, to: u32, from: u32) {
         self.set_shift(to, u32::from(self.slot_shift(from)));
         self.set_slot_shape(to, self.slot_shape(from));
     }
@@ -3518,13 +3517,23 @@ impl HostHeap {
     /// Copies `from_slots` into consecutive dynamic slots starting at `first`
     /// in the CPU shadow, publishing the completed run to the visible heap.
     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
-        match from_slots {
-            [] => return,
-            &[from] => return self.copy_slot(first, from),
-            _ => {}
-        }
+        let Some(&from) = from_slots.first() else { return };
         let Some(shadow) = &self.shadow else { return };
         let Some(host) = host() else { return };
+        if consecutive_slots(from_slots) {
+            let n = from_slots.len() as u32;
+            let dst = shadow.at(first);
+            // SAFETY: the dynamic run is disjoint from the consecutive
+            // sources. Keep the CPU copy valid for future chained copies.
+            unsafe {
+                host.device.CopyDescriptorsSimple(n, dst, shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                host.device.CopyDescriptorsSimple(n, self.cpu(first), dst, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            for k in 0..n {
+                self.copy_slot_metadata(first + k, from + k);
+            }
+            return;
+        }
         let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
         let mut src_sizes = [1u32; 64];
         let mut done = 0;
@@ -3532,10 +3541,7 @@ impl HostHeap {
             let dst_base = first + done as u32;
             let (n, ranges) = bundle_batch(
                 &from_slots[done..], &mut src_handles, &mut src_sizes, |from| shadow.at(from),
-                |k, from| {
-                    self.set_shift(dst_base + k, u32::from(self.slot_shift(from)));
-                    self.set_slot_shape(dst_base + k, self.slot_shape(from));
-                },
+                |k, from| self.copy_slot_metadata(dst_base + k, from),
             );
             done += n;
             let dst_start = shadow.at(dst_base);
@@ -3800,7 +3806,7 @@ impl HostHeap {
             let ready = &self.made_ready[index as usize];
             let key = ready.load(Acquire);
             if key != 0 && key != REMADE_AWAY {
-                let [tag, i, generation] = super::read_record::<3>(handle);
+                let [tag, i, generation] = super::mirror_header(handle, true);
                 if tag == VIEW_TAG && key == (u64::from(generation) << 32 | u64::from(i))
                     && let Some(view) = view_at(i, generation)
                     && ready.load(Acquire) == key
@@ -3816,7 +3822,7 @@ impl HostHeap {
         // the slot is unchanged (`for_draw && !again`).
         #[cfg(not(feature = "diagnostics"))]
         if for_draw && !again && !fast_draw {
-            let [tag, i, generation] = super::read_record::<3>(handle);
+            let [tag, i, generation] = super::mirror_header(handle, false);
             if tag == VIEW_TAG {
                 let key = u64::from(generation) << 32 | u64::from(i);
                 if key != 0
@@ -5470,7 +5476,10 @@ impl<T> CopyMemo<T> {
     }
 
     fn slot_index(address: u64, len: u64) -> usize {
-        let h = (address ^ (address >> 17) ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        // Preserve the regular spacing of aligned tables through the
+        // multiply. Folding address bits down broke that spacing every
+        // 128 KiB, clustering unrelated ranges in the same four probes.
+        let h = address.wrapping_add(len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         (h >> (64 - LIST_MEMO_BITS)) as usize
     }
 
@@ -5574,9 +5583,7 @@ fn memo_scope_with(list: usize, enabled: bool) -> MemoScope {
     if !enabled {
         return MemoScope(None);
     }
-    let prev = MEMO_LIST.get();
-    MEMO_LIST.set(list);
-    MemoScope(Some(prev))
+    MemoScope(Some(MEMO_LIST.replace(list)))
 }
 
 /// Scopes [`find_in_list`] lookups on this thread to `list` until dropped.
@@ -8981,6 +8988,17 @@ mod fastmirror_tests {
     }
 
     #[test]
+    fn simple_bundle_requires_one_unbroken_source_range() {
+        assert!(consecutive_slots(&[91]));
+        assert!(consecutive_slots(&(23..5023).collect::<Vec<_>>()));
+        assert!(consecutive_slots(&[u32::MAX - 1, u32::MAX]));
+        assert!(!consecutive_slots(&[u32::MAX, 0]));
+        assert!(!consecutive_slots(&[3, 4, 4]));
+        assert!(!consecutive_slots(&[3, 4, 6]));
+        assert!(!consecutive_slots(&[4, 3]));
+    }
+
+    #[test]
     fn bundle_batches_preserve_sources_and_metadata_across_range_boundaries() {
         fn check(slots: &[u32], expected: &[(usize, usize)]) {
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
@@ -9051,6 +9069,28 @@ mod fastmirror_tests {
         assert_eq!(memo.occupied.len(), 4);
         memo.clear();
         assert!(owners.iter().all(|o| Arc::weak_count(o) == 0));
+    }
+
+    #[test]
+    fn copy_memo_retains_aligned_tables_across_second_pass() {
+        use std::sync::Arc;
+        let mut memo = CopyMemo::default();
+        let owners: Vec<_> = (0..5000).map(Arc::new).collect();
+        for stride in [64, 256, 1024, 2048, 4096] {
+            memo.clear();
+            for pass in 0..2 {
+                for (i, owner) in owners.iter().enumerate() {
+                    let address = 0x1_0000_0000 + i as u64 * stride;
+                    let found = memo.get_or_insert_with(
+                        1, 1, 1, address, 256, || 1, || 1, |_| {}, |_, _| {
+                            assert_eq!(pass, 0, "miss at stride {stride}, index {i}");
+                            Some(owner.clone())
+                        },
+                    );
+                    assert!(Arc::ptr_eq(&found.unwrap(), owner));
+                }
+            }
+        }
     }
 
     #[test]
