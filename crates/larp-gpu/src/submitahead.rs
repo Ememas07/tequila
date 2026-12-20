@@ -83,6 +83,12 @@
 //! the title's order. The translate-ahead thread takes a submission only
 //! once the one before it is translated, so a later submission's lists are
 //! never put before an earlier one's in the translators' line.
+//!
+//! With direct recording (the default), no written lists exist. Offer the
+//! same thread the immutable copy-step and refresh-span work of large
+//! detached submissions. The worker can take an unclaimed submission
+//! immediately and use its usual preparation path. No title pointers,
+//! flight snapshots, queue locks or write-watch reads cross this boundary.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -112,6 +118,8 @@ const DRAIN_SPIN: Duration = Duration::from_micros(50);
 const MOST_QUEUED: usize = 128;
 /// Drain the available burst in one lock acquisition. Never wait to fill it.
 const CALL_GROUP_MOST: usize = MOST_QUEUED;
+/// Amortize the slot and wake over a batch, never a lone list or wait.
+const PREP_MIN_LISTS: usize = 8;
 
 /// Whether a switch value turns a default-on feature off (`0`, `off`,
 /// `false`, `no`; any case, surrounding blanks ignored).
@@ -238,7 +246,9 @@ enum Work {
     /// A title submission whose lists' translation is waited for here, or
     /// ahead on `larp-submit-translate` ([`Prewait`]), before it is detached
     /// (`LARP_SUBMIT_AHEAD_WAIT=worker`).
-    Written(std::sync::Arc<Prewait<crate::queue::WrittenDown, crate::queue::Translated>>),
+    Written(Slot),
+    /// Direct recording: the host lists already exist.
+    Prepare(DirectSlot),
     /// A queue `Signal` or `Wait` (no heap allocation).
     Fence(crate::queue::FenceCall),
     /// Generic closure used by unit tests.
@@ -367,7 +377,13 @@ const AHEAD_MADE: usize = DRAIN_SPUN + 1;
 const AHEAD_WAIT_US: usize = AHEAD_MADE + 1;
 const SELF_WAIT_US: usize = AHEAD_WAIT_US + 1;
 const AHEAD_US: usize = SELF_WAIT_US + 1;
-const N: usize = AHEAD_US + 1;
+const DIRECT_OFFERED: usize = AHEAD_US + 1;
+const DIRECT_MADE: usize = DIRECT_OFFERED + 1;
+const DIRECT_LISTS: usize = DIRECT_MADE + 1;
+const DIRECT_US: usize = DIRECT_LISTS + 1;
+const DIRECT_WAIT_US: usize = DIRECT_US + 1;
+const DIRECT_USED: usize = DIRECT_WAIT_US + 1;
+const N: usize = DIRECT_USED + 1;
 
 /// Threshold (8 ms, half a 60 FPS frame) past which a queued run is counted late ([`LATE`]).
 const LATE_US: u64 = 8_000;
@@ -376,6 +392,12 @@ static STATS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Relaxed);
+}
+
+/// Count only indexes the submitter actually reused. A held queue or a
+/// live split can discard a completed whole-submission index.
+pub(crate) fn used_preparation() {
+    add(DIRECT_USED, 1);
 }
 
 /// Spawns `larp-submit-ahead` once; returns false if spawning failed (calls run inline).
@@ -415,15 +437,17 @@ fn push(work: Work) {
     // Another producer could otherwise promote B while A's producer was
     // descheduled between push and offer. The translator drops OFFERED
     // before claiming a slot and never acquires LINE under it.
-    let wake_translator = match &work {
-        Work::Written(slot) if translates_ahead() => {
-            let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
-            let empty = offered.is_empty();
-            offered.push_back(slot.clone());
-            empty
-        }
-        _ => false,
+    let offer = match &work {
+        Work::Written(slot) if translates_ahead() => Some(Offer::Written(slot.clone())),
+        Work::Prepare(slot) => Some(Offer::Direct(slot.clone())),
+        _ => None,
     };
+    let wake_translator = offer.is_some_and(|offer| {
+        let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+        let empty = offered.is_empty();
+        offered.push_back(offer);
+        empty
+    });
     let wake = std::mem::replace(&mut line.parked, false);
     line.queue.push_back((work, at));
     line.pushed += 1;
@@ -447,7 +471,12 @@ fn push(work: Work) {
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
-    push(Work::Lists(ahead));
+    if ahead.head_len() >= PREP_MIN_LISTS && translates_ahead() {
+        add(DIRECT_OFFERED, 1);
+        push(Work::Prepare(std::sync::Arc::new(Prewait::new(ahead))));
+    } else {
+        push(Work::Lists(ahead));
+    }
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
@@ -573,8 +602,8 @@ impl<T, U> Prewait<T, U> {
     }
 }
 
-/// `LARP_SUBMIT_AHEAD_PREWAIT` (on by default): whether written-down
-/// submissions are translated ahead on `larp-submit-translate`. Read once;
+/// `LARP_SUBMIT_AHEAD_PREWAIT` (on by default): whether to translate
+/// written submissions or prepare detached recordings ahead. Read once;
 /// only with [`waits_for_translation`], and off if the thread cannot start.
 fn translates_ahead() -> bool {
     static AHEAD: OnceLock<bool> = OnceLock::new();
@@ -590,21 +619,26 @@ fn translates_ahead() -> bool {
             };
         tracing::info!(
             on,
-            "submit ahead (LARP_SUBMIT_AHEAD_PREWAIT): written-down submissions translated ahead on larp-submit-translate"
+            "submit ahead (LARP_SUBMIT_AHEAD_PREWAIT): larp-submit-translate handles deferred translation or direct-list preparation"
         );
         on
     })
 }
 
 type Slot = std::sync::Arc<Prewait<crate::queue::WrittenDown, crate::queue::Translated>>;
+type DirectSlot = std::sync::Arc<Prewait<crate::queue::Ahead, (crate::queue::Ahead, crate::host::Prepared)>>;
 
-/// Written submissions offered to `larp-submit-translate`, in the line's order.
-static OFFERED: Mutex<VecDeque<Slot>> = Mutex::new(VecDeque::new());
+enum Offer {
+    Written(Slot),
+    Direct(DirectSlot),
+}
+
+/// Both kinds of submission share the same FIFO and claim protocol.
+static OFFERED: Mutex<VecDeque<Offer>> = Mutex::new(VecDeque::new());
 /// Signalled when a submission is offered.
 static OFFER: Condvar = Condvar::new();
 
-/// `larp-submit-translate`: waits for the translation of each written
-/// submission offered, in order, unless the worker came to it first.
+/// Claim each offered submission in order unless the worker came first.
 fn translator() {
     // A drain here would wait for the worker, which may wait for this thread.
     WORKER.set(true);
@@ -619,15 +653,26 @@ fn translator() {
                 offered = OFFER.wait(offered).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let Some(written) = slot.claim() else { continue };
-        let began = Instant::now();
         // The worker waits for this slot: a panic must not leave it waiting.
-        let Ok(made) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| written.translate())) else {
-            tracing::error!("submit ahead: a translation waited for on larp-submit-translate panicked; aborting");
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match slot {
+            Offer::Written(slot) => {
+                let Some(written) = slot.claim() else { return };
+                let began = Instant::now();
+                let made = written.translate();
+                add(AHEAD_US, began.elapsed().as_micros() as u64);
+                slot.made(made);
+            }
+            Offer::Direct(slot) => {
+                let Some(ahead) = slot.claim() else { return };
+                let began = Instant::now();
+                let prepared = ahead.prepare();
+                add(DIRECT_US, began.elapsed().as_micros() as u64);
+                slot.made((ahead, prepared));
+            }
+        })).is_err() {
+            tracing::error!("submit ahead: larp-submit-translate panicked; aborting");
             std::process::abort();
-        };
-        add(AHEAD_US, began.elapsed().as_micros() as u64);
-        slot.made(made);
+        }
     }
 }
 
@@ -698,7 +743,21 @@ fn wait_all(why: Drain) {
 
 fn run(work: Work) {
     match work {
-        Work::Lists(ahead) => ahead.run(),
+        Work::Lists(ahead) => ahead.run(None),
+        Work::Prepare(slot) => match slot.take() {
+            Turn::Made((ahead, prepared), waited) => {
+                add(DIRECT_MADE, 1);
+                add(DIRECT_LISTS, ahead.head_len() as u64);
+                add(DIRECT_WAIT_US, waited.as_micros() as u64);
+                ahead.run(Some(prepared));
+            }
+            Turn::Closed(ahead) => {
+                // No translator to wait for. Release the next offer before
+                // inline preparation, so the two workers can overlap.
+                slot.waited();
+                ahead.run(None);
+            }
+        },
         Work::Written(slot) => run_written(&slot),
         Work::Fence(call) => call.run(),
         #[cfg(test)]
@@ -709,7 +768,7 @@ fn run(work: Work) {
 impl Work {
     /// A title submission (counted in [`OUTSTANDING`]).
     fn submits(&self) -> bool {
-        matches!(self, Work::Lists(_) | Work::Written(_))
+        matches!(self, Work::Lists(_) | Work::Written(_) | Work::Prepare(_))
     }
 }
 
@@ -940,8 +999,10 @@ pub(crate) fn line(frames: f64) {
          enqueue on average and {:.3} at most, {} runs over 8 ms late; at most {} calls waiting; {:.1} calls \
          (signals, waits and title submissions) taken behind another without the line's lock, {:.1} multi-list \
          calls kept whole under backlog (LARP_WDDM_BATCH); {:.1} calls found spinning and {:.1} parks on \
-         larp-submit-ahead, {:.1} drains met spinning; translations: {:.1} done ahead on larp-submit-translate \
-         ({:.3} ms there), at their turn {:.3} ms waiting for the rest of those and {:.3} ms for the others",
+         larp-submit-ahead, {:.1} drains met spinning; deferred translations: {:.1} done ahead on larp-submit-translate \
+         ({:.3} ms there), at their turn {:.3} ms waiting for the rest of those and {:.3} ms for the others; \
+         direct preparation: {:.1} of {:.1} offers ({:.1} lists) on larp-submit-translate, {:.1} reused, \
+         {:.3} ms there, {:.3} ms waiting",
         per(s[CALLS]),
         per(s[LISTS]),
         per(s[OTHER]),
@@ -970,6 +1031,12 @@ pub(crate) fn line(frames: f64) {
         ms(s[AHEAD_US]),
         ms(s[AHEAD_WAIT_US]),
         ms(s[SELF_WAIT_US]),
+        per(s[DIRECT_MADE]),
+        per(s[DIRECT_OFFERED]),
+        per(s[DIRECT_LISTS]),
+        per(s[DIRECT_USED]),
+        ms(s[DIRECT_US]),
+        ms(s[DIRECT_WAIT_US]),
     );
 }
 

@@ -485,7 +485,16 @@ impl Ahead {
         self.lists
     }
 
-    pub(crate) fn run(self) {
+    pub(crate) fn head_len(&self) -> usize {
+        self.head.as_ref().map_or(0, |(_, order)| order.len())
+    }
+
+    pub(crate) fn prepare(&self) -> crate::host::Prepared {
+        let (taken, order) = self.head.as_ref().expect("only immediate prefixes are offered");
+        crate::host::Prepared::detached(taken, order)
+    }
+
+    pub(crate) fn run(self, prepared: Option<crate::host::Prepared>) {
         let this = self.queue as This;
         let Some(host) = crate::host::host() else {
             return;
@@ -497,7 +506,7 @@ impl Ahead {
         let mut behind = self.head;
         if held.is_empty() && let Some((taken, order)) = behind.take() {
             drop(held);
-            crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to);
+            crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to, prepared);
             if self.tail.is_empty() {
                 release_held(false, Releaser::Queue);
                 return;
@@ -592,7 +601,7 @@ fn run_written(this: This, made: &crate::list::ThinMade) {
     tele(crate::queues::for_kind(queue(this).kind), T_SUBMITS, 1);
     let ahead = Ahead::take(this, lists);
     crate::dlssfg::submitted(lists);
-    ahead.run();
+    ahead.run(None);
 }
 
 /// Publish exactly on the empty-to-nonempty transition under the queue

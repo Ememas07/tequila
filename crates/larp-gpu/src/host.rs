@@ -3826,16 +3826,48 @@ const GPU_TWIN_SYNCED: u8 = 3;
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Native command lists close on the title's recording worker by default;
-/// `LARP_DEFER_CLOSE=1` opts back into parking a bounded set for the
-/// submitter to close. Adapted from VODKA v0.8.0 #3579, GPL-3.0-or-later.
-fn defer_close() -> bool {
-    static DEFER: OnceLock<bool> = OnceLock::new();
-    *DEFER.get_or_init(|| defer_close_requested(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
+/// Explicit 0 keeps all closes on recording workers. Explicit 1 parks
+/// every eligible list up to the original limit. Unset learns where a
+/// following barrier or maintenance list could share an open recording.
+fn defer_close() -> Option<bool> {
+    static DEFER: OnceLock<Option<bool>> = OnceLock::new();
+    *DEFER.get_or_init(|| std::env::var("LARP_DEFER_CLOSE").ok().map(|v| defer_close_requested(Some(&v))))
 }
 
 fn defer_close_requested(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+// A hint affects only when to Close. The submitter still proves adjacency,
+// uniqueness and fence boundaries from the current submission. Collisions
+// can waste a parked allocator, never move commands. Keep the speculative
+// budget below the explicit limit and expire hints after two frames.
+const AUTO_PENDING_CLOSES: usize = 16;
+static APPEND_HINTS: [AtomicU64; 256] = [const { AtomicU64::new(u64::MAX) }; 256];
+static APPENDED: AtomicU64 = AtomicU64::new(0);
+static AUTO_PARKED: AtomicU64 = AtomicU64::new(0);
+
+fn append_hint(compute: bool, epoch: u64, steps: usize) -> &'static AtomicU64 {
+    let key = (epoch as usize).wrapping_mul(31).wrapping_add(steps);
+    &APPEND_HINTS[2 * (key % (APPEND_HINTS.len() / 2)) + usize::from(compute)]
+}
+
+fn recent_append(frame: u64, hinted: u64) -> bool {
+    frame.checked_sub(hinted).is_some_and(|age| age <= 2)
+}
+
+/// The next nonempty recording may need a prelude, or consist entirely
+/// of foldable barriers. Empty lists preserve the candidate until a mark.
+fn append_candidate<T>(
+    prior: &mut Option<T>, current: T, work: u8, maintenance: bool, mark: bool,
+) -> Option<T> {
+    let hint = if maintenance || work == GPU_BARRIERS { prior.take() } else { None };
+    if mark {
+        *prior = None;
+    } else if work >= GPU_COMMANDS {
+        *prior = Some(current);
+    }
+    hint
 }
 
 // A parked list stays appendable until the submitter has recorded its last
@@ -9180,6 +9212,13 @@ struct SubmitCopies {
 }
 
 impl SubmitCopies {
+    /// The live flight snapshot comes later. Index every potentially
+    /// blocking step even when the previous submission has not landed yet.
+    fn gather_ahead(&mut self, list: usize, steps: &[Step]) {
+        self.gather_items(list, steps);
+        self.gather_spans(list, steps);
+    }
+
     fn span(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut RefreshSpan {
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let index = self.by_shadow.entry(key).or_insert_with(|| {
@@ -9291,10 +9330,42 @@ impl SubmitCopies {
     }
 }
 
+/// Immutable part of a detached submission, in execution order. The
+/// translator owns the detached recordings while building this. Step
+/// addresses stay valid until those recordings are recycled. No flight
+/// snapshot, title memory read, or card planning is done on that thread.
+pub(crate) struct Prepared(SubmitCopies);
+
+// Reuse the large step and span arrays across the producer/consumer handoff.
+// Keep at most two spares even after a burst fills the submission line.
+static PREP_SPARES: Mutex<Vec<SubmitCopies>> = Mutex::new(Vec::new());
+
+impl Prepared {
+    pub(crate) fn detached(lists: &[crate::list::Detached], order: &[usize]) -> Self {
+        let spare = PREP_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut copies = spare.unwrap_or_default();
+        for (i, &index) in order.iter().enumerate() {
+            let deferred = lists[index].host().deferred();
+            copies.gather_ahead(i, &deferred.copies);
+        }
+        Self(copies)
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        self.0.reset();
+        let mut spares = PREP_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() < 2 {
+            spares.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
 /// Snapshot the flights once for planning and the initial block check.
 /// Only the relay can change the line under the submission lock, by
 /// landing writes. Wait predicates and post-watch checks use the live line.
-fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies, spans_gathered: bool) {
+fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies, spans_gathered: bool, prepared: bool) {
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().reuse());
     let planning = late && (copy_late() || refresh_late() || fill_late());
@@ -9313,20 +9384,19 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies, spa
             }
         }
     }
-    for (i, list) in runs.iter().enumerate() {
-        if spans_gathered {
-            // The spans were gathered before the submission lock
-            // ([`gather_spans_offlock`]): only what the snapshot makes
-            // worth checking is left.
-            if copies.written.is_empty() {
-                break;
+    if !prepared {
+        for (i, list) in runs.iter().enumerate() {
+            if spans_gathered {
+                if copies.written.is_empty() {
+                    break;
+                }
+                copies.gather_items(i, &list.deferred().copies);
+            } else {
+                copies.gather(i, &list.deferred().copies);
             }
-            copies.gather_items(i, &list.deferred().copies);
-        } else {
-            copies.gather(i, &list.deferred().copies);
         }
     }
-    if planning && !copies.has_run && !copies.items.is_empty() {
+    if planning && !copies.written.is_empty() && !copies.has_run && !copies.items.is_empty() {
         plan_card_order(runs, copies, &owners);
     }
 }
@@ -11377,6 +11447,7 @@ impl Host {
             // One mark for the entire appended sequence.
             crate::cardzones::own(title, name);
             Self::record_prelude(&title.list, prelude, Some(&title.list7));
+            APPENDED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         self.open_prelude(queue, prelude).close(number, lists);
@@ -13807,7 +13878,7 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
-        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None);
+        let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2], false, None, None);
     }
 
     /// A value through which this queue is known complete. Always query
@@ -14280,7 +14351,7 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
-        drop(self.execute_late_group(lists, order, queue, after, None));
+        drop(self.execute_late_group(lists, order, queue, after, None, None));
     }
 
     /// Split title submissions keep the submission lock across the groups
@@ -14292,6 +14363,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        prepared: Option<Prepared>,
     ) -> Option<std::sync::MutexGuard<'a, [u64; 2]>> {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -14307,7 +14379,7 @@ impl Host {
             let runs: smallvec::SmallVec<[&HostList; 32]> = order.iter().map(|&i| lists[i].host()).collect();
             // Every detached list occurs at least once in `order`. Any
             // extra entry reuses the same native recording.
-            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted)
+            self.submit(&runs, true, false, queue, after, order.len() == lists.len(), submitted, prepared)
         };
         let Some((submitted, sent, native)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -14393,7 +14465,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent, native)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None) else {
+        let Some((submitted, sent, native)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, None) else {
             return 0;
         };
         let number = sent.number;
@@ -14433,6 +14505,7 @@ impl Host {
         after: [u64; 2],
         unique: bool,
         submitted: Option<std::sync::MutexGuard<'a, [u64; 2]>>,
+        mut prepared: Option<Prepared>,
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent, SubmitLists)> {
         use slow_submit::Stage;
         let mut stages = slow_submit::Stages::begin(late, runs.len());
@@ -14453,7 +14526,13 @@ impl Host {
         thread_local! {
             static SUBMIT_COPIES: std::cell::RefCell<SubmitCopies> = std::cell::RefCell::new(SubmitCopies::default());
         }
-        let mut copies = SUBMIT_COPIES.take();
+        let gathered = prepared.is_some();
+        let mut copies = if let Some(prep) = &mut prepared {
+            crate::submitahead::used_preparation();
+            std::mem::take(&mut prep.0)
+        } else {
+            SUBMIT_COPIES.take()
+        };
         // Grow the reusable execution arrays before contending for the
         // submission lock. A split caller already holds the lock for order.
         thread_local! {
@@ -14467,12 +14546,12 @@ impl Host {
         // Only try_park can produce Parked, and only a parked list can
         // enter Closing. With worker-side Close the entire submit-time
         // state scan (including the reverse join) is unnecessary.
-        let parked = defer_close();
+        let parked = PENDING_CLOSES.load(Ordering::Relaxed) != 0;
         // `LARP_HOST_OFFLOCK_PREP`: what only the closed lists decide is
         // planned before the submission lock, and a full line of flights is
         // waited out without it ([`late_admission`]).
         let offlock = crate::perf_flags::host_offlock_prep();
-        if offlock {
+        if offlock && !gathered {
             gather_spans_offlock(runs, &mut copies);
         }
         if submitted.is_none() {
@@ -14496,7 +14575,7 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
-        prepare_copies(runs, late, &mut copies, offlock);
+        prepare_copies(runs, late, &mut copies, offlock, gathered);
         stages.to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -14761,6 +14840,9 @@ impl Host {
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
+        let learn = late && unique && fold_barriers && defer_close().is_none()
+            && crate::perf_flags::wddm_batch() && crate::submitahead::on();
+        let mut candidate = None;
         for (i, list) in runs.iter().enumerate() {
             stages.to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -14802,6 +14884,13 @@ impl Host {
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
             let write_mark = late && ends_at_write;
+            if learn {
+                let work = if released { GPU_EMPTY } else { list.gpu_work.load(Ordering::Relaxed) };
+                if let Some(previous) = append_candidate(&mut candidate, *list, work, !prelude.is_empty(), write_mark) {
+                    let hint = append_hint(previous.compute, previous.indirect_epoch(), previous.deferred().copies.len());
+                    hint.store(crate::frame::current(), Ordering::Relaxed);
+                }
+            }
             let folded = list.fold_barriers(fold_barriers && !released, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
                     next_in_group(runs[i + 1..].iter().map(|next| {
@@ -15029,8 +15118,12 @@ impl Host {
         // the final drains, while direct writes can still land in place.
         // Only the compare ranges and the exact preceding signal depend
         // on card_before. No flight can be added under the submission lock.
-        copies.reset();
-        SUBMIT_COPIES.set(copies);
+        if let Some(mut prep) = prepared.take() {
+            prep.0 = copies;
+        } else {
+            copies.reset();
+            SUBMIT_COPIES.set(copies);
+        }
         let above = late.then(|| self.flight_floor(crate::queues::other(queue), floor)).flatten();
         let mut eager = (late && (own || above.is_some())).then(|| Box::new(Touch::of(runs, None, &noted, 0)));
         // Take the pieces and their mappings alongside the other late uploads.
@@ -15873,8 +15966,8 @@ impl HostList {
     }
 
     /// Finish the title's recording work on its worker, closing the native
-    /// list there by default. `LARP_DEFER_CLOSE=1` keeps a bounded number
-    /// open for maintenance the submitter appends after the title's final
+    /// list there unless selected for a bounded set kept open for
+    /// maintenance the submitter appends after the title's final
     /// command. Adapted from VODKA v0.8.0 #3579, GPL-3.0-or-later.
     pub(crate) fn close_title(&self) {
         let state = closing::State::recorded(|| self.prepare_close(), || self.try_park(), || self.close_native());
@@ -15882,15 +15975,34 @@ impl HostList {
     }
 
     /// Whether this list may stay natively open for the submitter
-    /// (`LARP_DEFER_CLOSE=1`), counted against [`MOST_PENDING_CLOSES`].
+    /// ([`defer_close`]), counted against [`MOST_PENDING_CLOSES`].
     fn try_park(&self) -> bool {
-        let can_park = defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
+        if self.gpu_work.load(Ordering::Relaxed) < GPU_COMMANDS || !late() || dred_on() {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
-        let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
-        can_park
-            && PENDING_CLOSES
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MOST_PENDING_CLOSES).then_some(n + 1))
-                .is_ok()
+        if crate::capture::folder().is_some() || crate::passrec::on() {
+            return false;
+        }
+        let limit = match defer_close() {
+            Some(false) => return false,
+            Some(true) => MOST_PENDING_CLOSES,
+            None => {
+                let deferred = self.deferred();
+                let hint = append_hint(self.compute, self.indirect_epoch(), deferred.copies.len());
+                if deferred.ends_at_write || !recent_append(crate::frame::current(), hint.load(Ordering::Relaxed)) {
+                    return false;
+                }
+                AUTO_PENDING_CLOSES
+            }
+        };
+        let parked = PENDING_CLOSES
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
+            .is_ok();
+        if parked && limit == AUTO_PENDING_CLOSES {
+            AUTO_PARKED.fetch_add(1, Ordering::Relaxed);
+        }
+        parked
     }
 
     fn close_state(&self) -> std::sync::MutexGuard<'_, closing::State> {
@@ -19838,6 +19950,14 @@ impl Meter {
             );
         }
         let [batches, saved] = submit_batch::take_merged();
+        let appended = APPENDED.swap(0, Ordering::Relaxed);
+        let parked = AUTO_PARKED.swap(0, Ordering::Relaxed);
+        if appended != 0 || parked != 0 {
+            tracing::info!(
+                "native lists per frame: {:.1} automatically parked, {:.1} maintenance sequences appended to title lists",
+                parked as f64 / frames, appended as f64 / frames,
+            );
+        }
         if batches != 0 {
             tracing::debug!(
                 "prelude helper lists a frame: {:.1} batches sent in one call, {:.1} ExecuteCommandLists saved (LARP_SUBMIT_PRELUDE_MERGE)",
@@ -23264,6 +23384,37 @@ mod group_plan_tests {
     use super::*;
 
     #[test]
+    fn append_hints_follow_only_the_preceding_commands_in_the_same_group() {
+        let mut candidate = None;
+        let mut observe = |i, work, maintenance, mark| append_candidate(&mut candidate, i, work, maintenance, mark);
+        assert_eq!(observe(0, GPU_COMMANDS, false, false), None);
+        assert_eq!(observe(1, GPU_EMPTY, false, false), None);
+        assert_eq!(observe(2, GPU_BARRIERS, false, false), Some(0));
+        assert_eq!(observe(3, GPU_BARRIERS, false, false), None);
+        assert_eq!(observe(4, GPU_COMMANDS, false, false), None);
+        assert_eq!(observe(5, GPU_TWIN_SYNCED, false, false), None);
+        assert_eq!(observe(6, GPU_COMMANDS, true, true), Some(5));
+        assert_eq!(observe(7, GPU_BARRIERS, false, false), None);
+        assert_eq!(observe(8, GPU_COMMANDS, false, false), None);
+        assert_eq!(observe(9, GPU_EMPTY, false, true), None);
+        assert_eq!(observe(10, GPU_COMMANDS, true, false), None);
+        assert_eq!(observe(11, GPU_BARRIERS, false, true), Some(10));
+        assert_eq!(observe(12, GPU_BARRIERS, false, false), None);
+    }
+
+    #[test]
+    fn append_hints_expire_and_never_mix_direct_and_compute_lists() {
+        assert!(!recent_append(0, u64::MAX));
+        assert!(recent_append(50, 50));
+        assert!(recent_append(52, 50));
+        assert!(!recent_append(53, 50));
+        assert!(!recent_append(49, 50));
+        for n in 0..268 {
+            assert!(!std::ptr::eq(append_hint(true, n, 0), append_hint(false, n, 0)));
+        }
+    }
+
+    #[test]
     fn barrier_folding_requires_shared_work_in_the_same_fence_group() {
         let commands = || Some((GPU_COMMANDS, Repeat::default(), false));
         let barriers = || Some((GPU_BARRIERS, Repeat::default(), false));
@@ -23797,6 +23948,34 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(waits.len(), 2);
         assert_eq!(&waits[&2][..], &[(10, 20), (30, 40)]);
         assert_eq!(&waits[&4][..], &[(1, 2)]);
+    }
+
+    #[test]
+    fn detached_preparation_indexes_occurrences_before_the_flight_snapshot() {
+        let a = [Step::Host(Box::new(|| panic!("host work ran ahead"))), Step::Copy(40, 10, 4, StepFrom::CopyRegion)];
+        let b = [Step::Fill(80, 12, 8, StepFrom::FillTable), Step::HostRead(52, 8, Box::new(|| panic!("read ran ahead")))];
+        let mut prepared = Prepared::detached(&[], &[]);
+        let mut inline = SubmitCopies::default();
+        inline.written.push((10, 16));
+        for i in 0..268 {
+            let steps = if i % 3 == 0 { &a } else { &b };
+            prepared.0.gather_ahead(i, steps);
+            inline.gather(i, steps);
+        }
+        let key = |t: &CardStep| (t.list, t.step_idx, t.at, t.kind, t.from, t.to, t.src);
+        assert!(prepared.0.items.iter().map(key).eq(inline.items.iter().map(key)));
+        let plan = FastMap::default();
+        assert_eq!(blocked_by_steps(&[], &[], &prepared.0.items, &plan), None);
+        for address in 0..64 {
+            let written = [(address, address + 1)];
+            assert_eq!(blocked_by_steps(&written, &[], &prepared.0.items, &plan),
+                blocked_by_steps(&written, &[], &inline.items, &plan));
+        }
+        prepared.0.gather_ahead(268, &[Step::Run(Box::new(|| panic!("run ahead")))]);
+        assert!(prepared.0.has_run);
+        drop(prepared);
+        let next = Prepared::detached(&[], &[]);
+        assert!(!next.0.has_run && next.0.items.is_empty() && next.0.written.is_empty());
     }
 
     #[test]

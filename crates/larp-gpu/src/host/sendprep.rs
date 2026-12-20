@@ -675,7 +675,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             // Returning false here would release both ordering locks. A
             // signal could pass us or another call could take the owed copy.
             let (taken, order) = crate::list::detach(lists);
-            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+            drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, None));
             return true;
         }
         Cuts::Split(bounds) => bounds,
@@ -686,7 +686,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         plan.summaries,
         |range| crate::list::detach(&lists[range]),
         submitted,
-        |taken, order, lock| host.execute_late_group(taken, order, queue, [0; 2], lock),
+        |taken, order, lock| host.execute_late_group(taken, order, queue, [0; 2], lock, None),
     );
     true
 }
@@ -724,10 +724,11 @@ pub(crate) fn execute_ahead(
     order: Vec<usize>,
     counts: Vec<usize>,
     queue: usize,
+    prepared: Option<super::Prepared>,
 ) {
     use crate::list::Detached;
     if !matches_detached(&counts, taken.len(), &order) {
-        host.execute_late(taken, order, queue, [0; 2]);
+        drop(host.execute_late_group(taken, order, queue, [0; 2], None, prepared));
         return;
     }
     line_due();
@@ -736,11 +737,11 @@ pub(crate) fn execute_ahead(
     // Each detached host contributes at least one unit without locking it.
     if (taken.len() as u64) < threshold && quick_weight(taken.iter().map(Detached::host), threshold) < threshold {
         add(SMALL, 1);
-        host.execute_late(taken, order, queue, [0; 2]);
+        drop(host.execute_late_group(taken, order, queue, [0; 2], None, prepared));
         return;
     }
     if !queue_ready(host, queue) {
-        host.execute_late(taken, order, queue, [0; 2]);
+        drop(host.execute_late_group(taken, order, queue, [0; 2], None, prepared));
         return;
     }
     let planning = Instant::now();
@@ -755,9 +756,12 @@ pub(crate) fn execute_ahead(
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let Cuts::Split(bounds) = plan.cuts else {
         // Including readbacks: never release the lock between planning and sending.
-        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        drop(host.execute_late_group(taken, order, queue, [0; 2], submitted, prepared));
         return;
     };
+    // A real split needs group-local step indices and refresh spans.
+    // Report mode still submits the original recording in one piece.
+    let mut prepared = if mode() == REPORT { prepared } else { None };
     let mut remaining = taken.into_iter();
     send(
         mode(), bounds, &plan.hosts,
@@ -765,7 +769,7 @@ pub(crate) fn execute_ahead(
         plan.summaries,
         |range| take_group(&mut remaining, &plan.hosts[range]),
         submitted,
-        |taken, order, lock| host.execute_late_group(taken, order, queue, [0; 2], lock),
+        |taken, order, lock| host.execute_late_group(taken, order, queue, [0; 2], lock, prepared.take()),
     );
 }
 
