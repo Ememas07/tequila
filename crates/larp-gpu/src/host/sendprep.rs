@@ -65,6 +65,18 @@ fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -
     max_inflight == 0 || sent < max_inflight || sent.saturating_sub(completed()) < max_inflight
 }
 
+/// Submit-ahead's outstanding count measures the CPU backlog. Check the
+/// actual queue at consumption time too, before taking the submission lock
+/// or building the flight index. A busy queue can overlap the whole call.
+fn queue_ready(host: &super::Host, queue: usize) -> bool {
+    let sent = host.signalled[queue].load(Acquire);
+    if should_split(sent, split_max_inflight(), || host.completed_through(queue, sent)) {
+        return true;
+    }
+    add(BUSY, 1);
+    false
+}
+
 /// Boundaries looked at and found not closed, at most, in one call.
 const MAX_TRIES: usize = 4;
 
@@ -645,17 +657,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    let sent = host.signalled[queue].load(Acquire);
-    if !should_split(sent, split_max_inflight(), || {
-        // SAFETY: a plain query of the live host queue's fence.
-        unsafe { host.fences[queue].GetCompletedValue() }
-    }) {
-        add(BUSY, 1);
-        return false;
-    }
     let threshold = min_weight();
     if quick_weight(lists.iter().flat_map(|&l| crate::list::host_lists_of(l)), threshold) < threshold {
         add(SMALL, 1);
+        return false;
+    }
+    if !queue_ready(host, queue) {
         return false;
     }
     let planning = Instant::now();
@@ -729,6 +736,10 @@ pub(crate) fn execute_ahead(
     // Each detached host contributes at least one unit without locking it.
     if (taken.len() as u64) < threshold && quick_weight(taken.iter().map(Detached::host), threshold) < threshold {
         add(SMALL, 1);
+        host.execute_late(taken, order, queue, [0; 2]);
+        return;
+    }
+    if !queue_ready(host, queue) {
         host.execute_late(taken, order, queue, [0; 2]);
         return;
     }
@@ -1071,6 +1082,66 @@ mod tests {
         assert!(!matches_detached(&[1, 1], 2, &[0, 0]));
         assert!(!matches_detached(&[1, 1], 2, &[1, 0]));
         assert!(!matches_detached(&[1, 1], 2, &[0, 1, 0]));
+    }
+
+    #[test]
+    fn busy_and_shallow_queues_preserve_every_part_and_dependency() {
+        // Multipart recordings with a dependency across each possible
+        // boundary. Exercise both saturated and newly drained fences.
+        let counts = [1, 2, 1, 3, 1, 1, 2, 1];
+        let total = counts.iter().sum::<usize>();
+        for parts in 2..=MAX_PARTS {
+            for edge in 1..counts.len() {
+                for completed in [8, 9, 10] {
+                    let mut sums = (0..counts.len())
+                        .map(|_| Summary { weight: 32, ..Default::default() })
+                        .collect::<Vec<_>>();
+                    sums[edge - 1].writes.push((1, 32, 64));
+                    sums[edge].reads.push((2, 48, 80, K_FILL));
+                    let bounds = if should_split(10, 2, || completed) {
+                        match cut_bounds_with(&sums, parts, 128, || false) {
+                            Cuts::Split(bounds) => bounds,
+                            _ => panic!("room for another dependency-closed group"),
+                        }
+                    } else {
+                        vec![0, counts.len()]
+                    };
+                    assert!(!bounds.contains(&edge));
+                    assert_eq!(bounds.len() == 2, completed == 8);
+                    for &end in bounds.iter().skip(1) {
+                        let mut prefix = Prefix::default();
+                        prefix.take(&sums[..end], true);
+                        assert_eq!(rest_reason(&prefix, &sums[end..]), None);
+                    }
+                    let mut remaining = (0..total).collect::<Vec<_>>().into_iter();
+                    let mut executed = Vec::new();
+                    let mut fences = Vec::new();
+                    send(
+                        LIVE, bounds, &counts,
+                        #[cfg(feature = "diagnostics")]
+                        sums,
+                        |range| take_group(&mut remaining, &counts[range]),
+                        10u64,
+                        |group, order, previous| {
+                            executed.extend(order.iter().map(|&i| group[i]));
+                            let fence = previous + 1;
+                            fences.push(fence);
+                            let sent = super::super::Sent {
+                                number: fence, queue: 0, fence, card: None, back: Vec::new(),
+                                closed: Vec::new(), backs: Vec::new(), writes: Vec::new(),
+                                touch: None, layers: Vec::new(), sent_at: Default::default(),
+                            };
+                            sent_in_call(&sent, order.len());
+                            fence
+                        },
+                    );
+                    assert!(executed.into_iter().eq(0..total));
+                    assert!(fences.iter().copied().eq(11..11 + fences.len() as u64));
+                }
+            }
+        }
+        assert_eq!(TOTAL[ORDER_BAD].load(Relaxed), 0, "order_violations");
+        assert_eq!(TOTAL[DEP_UNSENT].load(Relaxed), 0, "sent_with_unsent_dependency");
     }
 
     #[test]

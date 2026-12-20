@@ -19,18 +19,33 @@ pub(super) enum Plan {
 
 const DESTINATIONS: usize = 8;
 
-/// The common case is grouped by destination, with increasing offsets.
-fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+/// An inversion within one destination cannot pass the interleaved
+/// check either. Only a change of destination can warrant a second scan.
+enum Order {
+    Linear,
+    CheckDestinations,
+    Sort,
+}
+
+fn order(n: usize, upload: &impl Fn(usize) -> Upload) -> Order {
     let mut previous = None;
     for index in 0..n {
         let c = upload(index);
-        let Some(end) = c.at.checked_add(c.len) else { return false };
-        if c.len == 0 || previous.is_some_and(|(to, end)| c.to < to || (c.to == to && c.at < end)) {
-            return false;
+        let Some(end) = c.at.checked_add(c.len) else { return Order::Sort };
+        if c.len == 0 {
+            return Order::Sort;
+        }
+        if let Some((to, last)) = previous {
+            if c.to == to && c.at < last {
+                return Order::Sort;
+            }
+            if c.to < to {
+                return Order::CheckDestinations;
+            }
         }
         previous = Some((c.to, end));
     }
-    true
+    Order::Linear
 }
 
 /// Also accept interleaved uploads when each destination is ordered on its
@@ -61,15 +76,13 @@ fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
 }
 
 pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
-    if linear(n, &upload) {
-        Plan::Direct(n)
-    } else if interleaved(n, &upload) {
-        Plan::Interleaved(n)
-    } else {
-        Plan::Spans(copy_spans((0..n).map(|i| {
+    match order(n, &upload) {
+        Order::Linear => Plan::Direct(n),
+        Order::CheckDestinations if interleaved(n, &upload) => Plan::Interleaved(n),
+        _ => Plan::Spans(copy_spans((0..n).map(|i| {
             let c = upload(i);
             (c.to, c.at, c.len)
-        })))
+        }))),
     }
 }
 
@@ -226,6 +239,56 @@ mod tests {
         prepare(6, info).emit(info, |i, at, offset, len| sent.push((i, at, offset, len)));
         sent.sort_unstable();
         assert_eq!(sent, [(0, 0, 0, 12), (1, 0, 0, 8), (5, 8, 12, 4)]);
+    }
+
+    #[test]
+    fn late_overlap_skips_a_second_destination_scan() {
+        let reads = std::cell::Cell::new(0);
+        let plan = prepare(1024, |i| {
+            reads.set(reads.get() + 1);
+            Upload { to: 1, from: 2, at: i.min(1022) as u64, offset: i as u64, len: 1, class: 0 }
+        });
+        assert!(matches!(plan, Plan::Spans(_)));
+        assert_eq!(reads.get(), 2 * 1024); // linear prefix and sort keys only
+    }
+
+    #[test]
+    fn mixed_drains_match_the_last_source_for_every_byte() {
+        // Exercise scratch reuse, ties, covered writes, holes and adjacent
+        // pieces of a shared source. A surviving byte is emitted exactly once.
+        let mut seed = 73u32;
+        let mut random = |n| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize % n
+        };
+        for count in [0, 1, 2, 7, 64, 1024, 3, 128] {
+            for destinations in [1, 2, DESTINATIONS + 1] {
+                let mut expected = vec![[None; 128]; destinations];
+                let mut items = Vec::new();
+                for _ in 0..count {
+                    let (to, from, class) = (random(destinations), random(3), random(4));
+                    let (at, len, offset) = (random(112), random(17), random(512));
+                    items.push((to, from, class, at as u64, len as u64, offset as u64));
+                    for byte in 0..len {
+                        expected[to][at + byte] = Some((from, class, offset + byte));
+                    }
+                }
+                let info = |i: usize| {
+                    let (to, from, class, at, len, offset) = items[i];
+                    Upload { to, from, class, at, len, offset }
+                };
+                let mut actual = vec![[None; 128]; destinations];
+                prepare(count, info).emit(info, |i, at, offset, len| {
+                    let u = info(i);
+                    assert_ne!(len, 0);
+                    for byte in 0..len {
+                        let value = (u.from, u.class, (offset + byte) as usize);
+                        assert!(actual[u.to][(at + byte) as usize].replace(value).is_none());
+                    }
+                });
+                assert_eq!(actual, expected);
+            }
+        }
     }
 
     #[test]
