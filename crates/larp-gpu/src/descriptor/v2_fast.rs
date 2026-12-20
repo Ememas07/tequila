@@ -454,22 +454,27 @@ impl AtomicSlotPool {
     }
 }
 
-fn zero_run(mut bits: u64, n: u32) -> Option<u32> {
-    let mut offset = 0;
-    while offset <= 64 - n {
-        let clear = bits.trailing_zeros().min(64 - offset);
-        if clear >= n {
-            return Some(offset);
-        }
-        bits >>= clear;
-        let taken = bits.trailing_ones();
-        offset += clear + taken;
-        if taken == 64 {
-            break;
-        }
-        bits >>= taken;
+#[inline]
+fn zero_run(bits: u64, n: u32) -> Option<u32> {
+    // The current small-allocation word usually has a packed prefix.
+    // Singles and packed words need only the first free bit and room.
+    let first = bits.trailing_ones();
+    if first > 64 - n {
+        return None;
     }
-    None
+    if n == 1 || bits & bits.wrapping_add(1) == 0 {
+        return Some(first);
+    }
+    // Bit i survives iff the run starting at i is free. Double the
+    // tested width each step, overlapping the last pair for odd sizes.
+    let mut starts = !bits;
+    let mut width = 1;
+    while width < n && starts != 0 {
+        let shift = width.min(n - width);
+        starts &= starts >> shift;
+        width += shift;
+    }
+    (starts != 0).then(|| starts.trailing_zeros())
 }
 
 #[cfg(test)]
@@ -615,6 +620,20 @@ mod tests {
         Barrier,
         atomic::{AtomicBool, Ordering::AcqRel},
     };
+
+    #[test]
+    fn zero_runs_match_first_fit_even_in_fragmented_words() {
+        let mut bits = 0x5555_5555_5555_5555u64;
+        for _ in 0..256 {
+            for word in [bits, bits & (bits >> 1), 0, u64::MAX, 1, 1 << 63] {
+                for n in 1..=64 {
+                    let expected = (0..=64 - n).find(|&i| word & (low_bits(n) << i) == 0);
+                    assert_eq!(zero_run(word, n), expected, "{word:x}, {n}");
+                }
+            }
+            bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+        }
+    }
 
     #[test]
     fn atomic_slot_pool_8thread_no_duplicates_and_exact_reclaim() {

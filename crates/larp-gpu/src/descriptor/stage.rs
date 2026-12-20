@@ -1940,16 +1940,21 @@ fn stage_fast_on() -> bool {
     *ON.get_or_init(|| crate::optimization("LARP_STAGE_FAST"))
 }
 
+// A coarsened stamp must be refreshed before a continuously bound view
+// looks idle. The submitter publishes the current window once per sweep.
+const TOUCH_FRAMES: u64 = 8;
+static TOUCH_WINDOW: AtomicU64 = AtomicU64::new(TOUCH_FRAMES);
+
 #[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    touch_at(used, now, stage_fast_on);
+    touch_at(used, now, || if stage_fast_on() { TOUCH_WINDOW.load(Relaxed) } else { 1 });
 }
 
 #[inline]
-fn touch_at(used: &AtomicU64, now: u64, fast: impl FnOnce() -> bool) {
+fn touch_at(used: &AtomicU64, now: u64, window: impl FnOnce() -> u64) {
     let prev = used.load(Relaxed);
     // Repeated binds in a frame need only the timestamp, not a config read.
-    if now > prev && (prev == 0 || now - prev >= 8 || !fast()) {
+    if now > prev && (prev == 0 || now - prev >= TOUCH_FRAMES || now - prev >= window()) {
         used.fetch_max(now, Relaxed);
     }
 }
@@ -1959,13 +1964,27 @@ fn stage_fast_coarsens_without_aging_newer_publications() {
     let used = AtomicU64::new(0);
     touch_at(&used, 2, || unreachable!());
     touch_at(&used, 2, || unreachable!());
-    touch_at(&used, 9, || true);
+    touch_at(&used, 9, || TOUCH_FRAMES);
     assert_eq!(used.load(Relaxed), 2);
     touch_at(&used, 10, || unreachable!());
     touch_at(&used, 1, || unreachable!());
     assert_eq!(used.load(Relaxed), 10);
-    touch_at(&used, 11, || false);
+    touch_at(&used, 11, || 1);
     assert_eq!(used.load(Relaxed), 11);
+}
+
+#[test]
+fn fast_touches_keep_hot_views_through_pressure_transitions() {
+    let used = AtomicU64::new(0);
+    let mut now = 1;
+    for idle in [TIGHT_IDLE_FRAMES, PRESSED_IDLE_FRAMES, 2, IDLE_FRAMES] {
+        for _ in 0..32 {
+            touch_at(&used, now, || idle.min(TOUCH_FRAMES));
+            // Even a sweep just before the next bind must see it as live.
+            assert!(used.load(Relaxed) + idle >= now + 1);
+            now += 1;
+        }
+    }
 }
 
 /// Whether kept view `k` is the one an entry whose key is `key` answers
@@ -2984,6 +3003,23 @@ impl Sweep {
         (index % stripes + stripes - self.first) % stripes < self.count
     }
 
+    /// Spread a dense page over four visits, four stripes apart. At
+    /// over-budget speed each frame still checks a quarter of every page.
+    /// Iterate only the claimed slices, including on catch-up and wrap.
+    fn page_slices(&self) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> + '_ {
+        const PARTS: usize = 4;
+        const GROUPS: usize = SWEEP_FRAMES as usize / PARTS;
+        const WIDTH: usize = PAGE / PARTS;
+        const _: () = assert!(PAGE.is_multiple_of(PARTS) && (SWEEP_FRAMES as usize).is_multiple_of(PARTS));
+        (self.first..self.first + self.count).flat_map(|s| {
+            let stripe = s % SWEEP_FRAMES as usize;
+            (stripe % GROUPS..PAGES).step_by(GROUPS).map(move |page| {
+                let start = ((stripe / GROUPS + page / GROUPS) % PARTS) * WIDTH;
+                (page, start..start + WIDTH)
+            })
+        })
+    }
+
     /// Whether it looks for threads whose sets should end: every
     /// [`SET_LOOK_FRAMES`] stripes, so as often as when the sweep had 4.
     fn visits_sets(&self) -> bool {
@@ -3122,7 +3158,7 @@ fn idle_now(heap: Option<&Heap>, configured: u64, card: CardPressure) -> u64 {
     }
 }
 
-/// Once per cycle for each page and shard: lets go of the kept views no list used
+/// Once per cycle for each page slice and shard: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
@@ -3141,14 +3177,16 @@ pub(crate) fn sweep() {
     let Some(sweep) = Sweep::claim_strided(&SWEPT, &STRIPES, frame, striped, card.stride()) else { return };
     let now = frame + 1;
     let idle = idle_now(heap(), idle_frames(), card);
+    TOUCH_WINDOW.store(idle.min(TOUCH_FRAMES), Relaxed);
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
-        for (p, page) in table.0.iter().enumerate().filter(|(p, _)| sweep.visits(*p)) {
-            let Some(page) = page.get() else { continue };
+        for (p, slice) in sweep.page_slices() {
+            let Some(page) = table.0[p].get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;
             }
-            for (n, e) in page.entries.iter().enumerate() {
+            let base = p * PAGE + slice.start;
+            for (n, e) in page.entries[slice].iter().enumerate() {
                 let used = e.used.load(Relaxed);
                 if used == 0 {
                     continue;
@@ -3173,7 +3211,7 @@ pub(crate) fn sweep() {
                 if had_range
                     && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
                 {
-                    ranged.remove((p * PAGE + n) as u32);
+                    ranged.remove((base + n) as u32);
                 }
             }
         }
@@ -3838,6 +3876,30 @@ mod tests {
         assert!(old.upgrade().is_some());
         drop(ended);
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn dense_page_slices_cover_once_across_wrap_and_pressure_changes() {
+        let mut seen = vec![0u8; PAGES];
+        let mut first = 14;
+        for count in [1, 4, 4, 3, 4] {
+            let mut visits = vec![0; PAGES];
+            for (page, slice) in (Sweep { first, count }).page_slices() {
+                assert_eq!(slice.len(), PAGE / 4);
+                assert_eq!(slice.start % (PAGE / 4), 0);
+                assert!(slice.end <= PAGE);
+                let bit = 1 << (slice.start / (PAGE / 4));
+                assert_eq!(seen[page] & bit, 0);
+                seen[page] |= bit;
+                visits[page] += 1;
+            }
+            assert!(visits.iter().all(|&n| n <= 1));
+            if count == 4 {
+                assert!(visits.iter().all(|&n| n == 1));
+            }
+            first = (first + count) % SWEEP_FRAMES as usize;
+        }
+        assert!(seen.iter().all(|&mask| mask == 0b1111));
     }
 
     #[test]

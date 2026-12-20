@@ -1974,6 +1974,13 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     read_striped(handle, || read_words::<N>(handle))
 }
 
+/// A mirror hit already selected the process-wide stripe set. Keep the
+/// same retry protocol without consulting the configuration again.
+#[inline]
+fn mirror_header(handle: u64, fast: bool) -> [u32; 3] {
+    read_on_stripe(stripe_in(fast, handle), || read_words::<3>(handle))
+}
+
 /// Keep the guest's aligned load width separate from the retry protocol.
 /// Tests can exercise the same protocol with concurrently updated Rust atomics.
 #[inline]
