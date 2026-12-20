@@ -249,13 +249,13 @@ float4 neighbourhood(uint start, out float3 mean, out float3 sigma)
     precise float4 filtered = total * first;
     // The remaining eight weights occupy exactly two constant rows.
     [loop]
-    for (uint row = 0; row < 2; ++row)
+    for (uint row = 7; row < 9; ++row)
     {
-        float4 weights = params[7 + row];
+        float4 weights = params[row];
         [unroll]
         for (uint j = 0; j < 4; ++j)
         {
-            uint offset = row == 0 ? neighbour(1 + j) : neighbour(5 + j);
+            uint offset = row == 7 ? neighbour(1 + j) : neighbour(5 + j);
             float4 c = read_colour(start + offset);
             low = min(low, c.xyz);
             high = max(high, c.xyz);
@@ -392,12 +392,13 @@ float3 flicker_samples(uint start, float2 centreUV, float centreDepth, float cen
                        float3 reactive, float edge)
 {
     float previous = flickerHistory.SampleLevel(s0, centreUV, 0).x;
+    bool movingSky = (centreDepth == 0.0f) & any(abs(cameraOffset) > 0.0f);
+    // The continuous terms are saturated, so any hard rejection wins.
+    bool rejectAll = movingSky | (reactive.x > 0.0f) | (edge > 0.0f);
     float pattern;
     float current = flicker_edge(start, reactive.z > 0.0f, pattern);
-    bool movingSky = (centreDepth == 0.0f) & any(abs(cameraOffset) > 0.0f);
-    float reject = max(max(centreSpeed, float(movingSky)), float(reactive.x > 0.0f));
-    reject = max(max(max(0.1f * pattern, saturate(10.0f * reactive.y)), float(edge > 0.0f)), reject);
-    return float3(previous, current, 1.0f - reject);
+    float reject = max(max(0.1f * pattern, saturate(10.0f * reactive.y)), centreSpeed);
+    return float3(previous, current, rejectAll ? 0.0f : 1.0f - reject);
 }
 
 float history_confidence(float4 h, float tone, float toneSample, float3 filtered,
@@ -509,8 +510,8 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 
     // Slow and non-sky can come from different lanes or different waves.
     // Each wave keeps its own vote and reads only its peer's after sync.
-    uint vote = (WaveActiveAnyTrue(!(centreSpeed >= 1.0f)) ? 1u : 0u)
-              | (WaveActiveAnyTrue(centre != 0.0f) ? 2u : 0u);
+    uint vote = WaveActiveBitOr((!(centreSpeed >= 1.0f) ? 1u : 0u)
+                              | (centre != 0.0f ? 2u : 0u));
     if (WaveIsFirstLane()) waveVotes[wave] = vote;
     GroupMemoryBarrierWithGroupSync();
     uint votes = vote | waveVotes[wave ^ 1u];
