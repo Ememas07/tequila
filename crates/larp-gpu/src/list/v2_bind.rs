@@ -287,13 +287,20 @@ impl FastSent {
         self.points[usize::from(compute)].slot(param)
     }
 
-    pub(crate) fn compute_constant(&self, param: u32, kind: u8, word: u32) -> Option<u32> {
-        let point = &self.points[1];
+    /// A single-word host write may patch only a known, complete block.
+    /// An old allocation alone does not make the other words valid.
+    pub(crate) fn compute_constant_mut(&mut self, param: u32, kind: u8, word: u32) -> Option<&mut u32> {
+        let point = &mut self.points[1];
         let p = param as usize;
         if point.slot(param)?.0 != kind || point.const_alloc & (1 << p) == 0 || word >= u32::from(point.const_len[p]) {
             return None;
         }
-        Some(point.const_values[point.const_base[p] as usize + word as usize])
+        Some(&mut point.const_values[point.const_base[p] as usize + word as usize])
+    }
+
+    #[cfg(test)]
+    fn compute_constant(&mut self, param: u32, kind: u8, word: u32) -> Option<u32> {
+        self.compute_constant_mut(param, kind, word).copied()
     }
 
     #[cfg(test)]
@@ -361,6 +368,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_base_write_is_restored_by_the_next_minimal_constant_span() {
+        let mut sent = FastSent::new();
+        let words = [9, 1, 0, 2, 8];
+        for compute in [false, true] {
+            assert_eq!(sent.check_and_update_constants(compute, 3, 5, &words), Some((0, 5)));
+        }
+        *sent.compute_constant_mut(3, 5, 2).unwrap() = 65535;
+        assert_eq!(sent.check_and_update_constants(false, 3, 5, &words), None);
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &words), Some((2, 1)));
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &words), None);
+        *sent.compute_constant_mut(3, 5, 2).unwrap() = 131070;
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &[9, 4, 0, 6, 8]), Some((1, 3)));
+        sent.invalidate_all();
+        assert!(sent.compute_constant_mut(3, 5, 2).is_none());
+        assert_eq!(sent.check_and_update_constants(true, 3, 5, &words), Some((0, 5)));
     }
 
     #[test]

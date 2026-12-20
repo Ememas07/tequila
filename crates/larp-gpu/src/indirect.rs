@@ -683,7 +683,7 @@ pub(crate) fn bound_split(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     let input = ClampInput::new(src, None, spec, split_flags(hash))?;
-    clamp_into(list, input)
+    clamp_into(list, input, None)
 }
 
 /// Bits of the clamp's `has_count`.
@@ -721,6 +721,7 @@ pub(crate) fn expand_rect_vertices(count: u32) -> u32 {
 /// buffer, byte offset, and resulting `DRAW` record stride.
 pub(crate) fn expand_rect_draw(
     list: &HostList,
+    state: &mut crate::draw::State,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     kind: u32,
@@ -738,7 +739,7 @@ pub(crate) fn expand_rect_draw(
         return Some((src.0.clone(), src.1, dst_stride));
     }
     let input = ClampInput::new(src, count, spec, how)?;
-    let (dst, at) = clamp_into(list, input)?;
+    let (dst, at) = clamp_into(list, input, Some(state))?;
     Some((dst, at, dst_stride))
 }
 
@@ -979,7 +980,7 @@ pub(crate) fn bound_guarded(
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, stride, records);
     let input = ClampInput::new(src, count, spec, 0)?;
-    clamp_into(list, input)
+    clamp_into(list, input, None)
 }
 
 // One immutable lookup for both tables. Hash a prefix to choose a bucket,
@@ -1045,16 +1046,16 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     // SAFETY: a live D3D12 buffer resource.
     let base = unsafe { src.GetGPUVirtualAddress() };
     let Some((src_gpu, args_offset)) = clamp_address(base, src_offset, bytes) else { return false };
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
     if !valid_root(budget) {
         return false;
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
-    list.note_gpu_work();
+    list.note_gpu_commands(|| true);
     // SAFETY: an open list; our root signature and pipeline; the record's
     // buffer and the list's budget words, live. Nothing is written but the
     // budget's words 7 and 8, by atomics.
@@ -1123,7 +1124,8 @@ fn reserve<T>(bytes: u64, batch: bool, mut allocate: impl FnMut(u64) -> Option<T
 // through execution. A reset/release gives the list a fresh id.
 struct Recording {
     id: u64,
-    budget: u64,
+    // Rectangles can reserve scratch without ever using a budget.
+    budget: Option<u64>,
     batch: bool,
     scratch: Option<Scratch>,
 }
@@ -1135,6 +1137,16 @@ thread_local! {
 impl Recording {
     fn take(id: u64) -> Option<Self> {
         LAST.take().filter(|r| r.id == id)
+    }
+
+    /// First charging dispatch on this worker, independent of scratch refills.
+    fn charge(&mut self, get: impl FnOnce() -> Option<u64>) -> Option<(u64, bool)> {
+        if let Some(gpu) = self.budget {
+            return Some((gpu, false));
+        }
+        let gpu = get().filter(|&gpu| valid_root(gpu))?;
+        self.budget = Some(gpu);
+        Some((gpu, true))
     }
 
     fn slot(&mut self, list: &HostList, bytes: u64, first: bool) -> Option<(ID3D12Resource, u64, u64)> {
@@ -1185,9 +1197,13 @@ impl Recording {
     }
 }
 
-/// Only reuse addresses and unspent space. Never reuse a previous clamp's
-/// contents, pipeline bindings or UAV-to-indirect dependency.
-fn clamp_into(list: &HostList, input: ClampInput) -> Option<(ID3D12Resource, u64)> {
+/// Every new output needs its own UAV-to-indirect dependency. Only the
+/// graphics recorder can retain compute bindings between rectangle draws.
+fn clamp_into(
+    list: &HostList,
+    input: ClampInput,
+    rect: Option<&mut crate::draw::State>,
+) -> Option<(ID3D12Resource, u64)> {
     let _zone = larp_tracy::zone_fine!("indirect: clamp");
     let c = clamp()?;
     let id = list.id();
@@ -1195,25 +1211,32 @@ fn clamp_into(list: &HostList, input: ClampInput) -> Option<(ID3D12Resource, u64
     // discards the cache, never publishing an uncharged budget as charged.
     let cached = Recording::take(id);
     let first = cached.is_none();
-    let mut recording = match cached {
-        Some(r) => r,
-        None => {
-            let _zone = larp_tracy::zone_fine!("indirect: list budget");
-            let budget = list.budget()?;
-            if !valid_root(budget) {
-                return None;
-            }
-            Recording { id, budget, batch: true, scratch: None }
-        }
-    };
+    let mut recording = cached.unwrap_or(Recording { id, budget: None, batch: true, scratch: None });
     let (dst, at, gpu) = recording.slot(list, input.output_bytes(), first)?;
-    // note_gpu_work flushes pending title barriers before the dispatch.
-    list.note_gpu_work();
-    input.record(c, &list.list, gpu, recording.budget);
-    if first {
-        // Promotion from COMMON to UAV lasts until close. The shader
-        // still charges the same budget with atomics on every dispatch.
-        list.budget_charged();
+    // Both paths read buffers and write only private buffers, never depth
+    // textures or their twins. Flush pending title barriers in either case.
+    if let Some(state) = rect {
+        // The uniform rectangle branch returns before all budget accesses.
+        // Do not even acquire the budget: that can emit a clear, transitions
+        // and a close-time copy for a list consisting solely of these draws.
+        assert!(matches!(input.constants[4] & !1, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED));
+        list.note_gpu_commands(|| true);
+        state.bind_rect_expansion(list, &c.root, &c.pso, &input.constants, [input.src_gpu, input.count_gpu], gpu);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+        // SAFETY: the expansion's sources and reserved output are live
+        // through execution; its validated record count fits one row.
+        unsafe { list.list.Dispatch(input.constants[2].div_ceil(RECORDS_PER_GROUP), 1, 1) };
+    } else {
+        let (budget, charge) = recording.charge(|| {
+            let _zone = larp_tracy::zone_fine!("indirect: list budget");
+            list.budget()
+        })?;
+        list.note_gpu_commands(|| true);
+        input.record(c, &list.list, gpu, budget);
+        if charge {
+            list.budget_charged();
+        }
     }
     crate::barriers::clamp_after(list, &dst);
     LAST.set(Some(recording));
@@ -1414,13 +1437,24 @@ mod guarded_tests {
     }
 
     #[test]
+    fn scratch_only_recording_still_charges_the_first_real_clamp_once() {
+        let mut rec = Recording { id: crate::host::fresh_id(), budget: None, batch: true, scratch: None };
+        for bad in [None, Some(0), Some(3)] {
+            assert_eq!(rec.charge(|| bad), None);
+            assert_eq!(rec.budget, None);
+        }
+        assert_eq!(rec.charge(|| Some(0x4000)), Some((0x4000, true)));
+        assert_eq!(rec.charge(|| unreachable!()), Some((0x4000, false)));
+    }
+
+    #[test]
     fn charged_budget_is_private_to_the_worker_and_recording() {
         let id = crate::host::fresh_id();
         let next = crate::host::fresh_id();
-        LAST.set(Some(Recording { id, budget: 0x4000, batch: true, scratch: None }));
+        LAST.set(Some(Recording { id, budget: Some(0x4000), batch: true, scratch: None }));
         std::thread::spawn(move || assert!(Recording::take(id).is_none())).join().unwrap();
         let hit = Recording::take(id).unwrap();
-        assert_eq!(hit.budget, 0x4000);
+        assert_eq!(hit.budget, Some(0x4000));
         // A failed setup would leave the cache empty here.
         assert!(Recording::take(id).is_none());
         LAST.set(Some(hit));
@@ -1953,6 +1987,56 @@ mod tests {
         clamp.release();
         copy.release();
         records
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to read back budget-free rectangle expansions"]
+    fn rectangle_roots_survive_repeated_expansions_and_a_late_charging_clamp() {
+        use crate::hostmem::Pool;
+
+        let host = host().expect("D3D12 host");
+        let records = [[3u32, 2, 6, 77, 8], [9, 1, 12, 66, 7], [6, 3, 0, 55, 9]];
+        let (src, data) = host.upload_buffer(Pool::Upload, 60).unwrap();
+        let back = host.read_back_buffer(Pool::ReadBack, 48).unwrap();
+        // SAFETY: three complete indexed records in the mapped upload.
+        unsafe { data.cast::<[[u32; 5]; 3]>().write_unaligned(records) };
+        let list = host.new_list().unwrap();
+        let mut state = crate::draw::State::default();
+        state.reset(std::ptr::null());
+        let mut slots = Vec::new();
+        for i in 0..3 {
+            let (dst, at, stride) = expand_rect_draw(&list, &mut state, (&src, i * 20), None, 1, 20, 1).unwrap();
+            assert_eq!(stride, 16);
+            slots.push((dst, at));
+            let rec = Recording::take(list.id()).unwrap();
+            assert_eq!(rec.budget.is_some(), i == 2);
+            LAST.set(Some(rec));
+            if i == 1 {
+                bound_split(&list, (&src, 0), "test").unwrap();
+                state.host_compute_lost();
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        let copy = host.new_list().unwrap();
+        for (i, (dst, at)) in slots.iter().enumerate() {
+            // SAFETY: distinct output records from the completed submission.
+            unsafe { copy.list.CopyBufferRegion(&back, i as u64 * 16, dst, *at, 16) };
+        }
+        copy.note_gpu_work();
+        copy.close();
+        host.execute(&[&copy]);
+        // SAFETY: all 48 bytes were copied and the fence has completed.
+        let actual = unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let data = mapped.cast::<[[u32; 4]; 3]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
+            data
+        };
+        copy.release();
+        list.release();
+        assert_eq!(actual, [[6, 2, 12, 8], [18, 1, 24, 7], [12, 3, 0, 9]]);
     }
 
     #[test]
