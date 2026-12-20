@@ -23,7 +23,7 @@
 pub(crate) mod rules;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use rules::{Load, Tier};
@@ -125,7 +125,6 @@ pub(crate) fn step(state: &mut State, load: Option<Load>, sources: &mut impl Sou
 }
 
 static TIER: AtomicU8 = AtomicU8::new(Tier::Calm as u8);
-static STATE: Mutex<State> = Mutex::new(State::new());
 static AT_ONCE: AtomicBool = AtomicBool::new(false);
 static THREAD: OnceLock<std::thread::Thread> = OnceLock::new();
 /// `[ticks, wakes, releases, bytes released]`.
@@ -143,10 +142,11 @@ pub(crate) fn start() {
         // SAFETY: setting our own background worker thread's priority.
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let tiered = on();
+        let mut state = State::new();
         let mut said = Said::default();
         loop {
             std::thread::park_timeout(Duration::from_millis(rules::TICK_MS));
-            live_tick(AT_ONCE.swap(false, Ordering::AcqRel), tiered, &mut said);
+            live_tick(AT_ONCE.swap(false, Ordering::AcqRel), tiered, &mut state, &mut said);
         }
     });
     match made {
@@ -213,13 +213,10 @@ fn figures_readonly(fresh: bool) -> Option<super::Figures> {
     super::LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).figures
 }
 
-fn live_tick(at_once: bool, tiered: bool, said: &mut Said) {
+fn live_tick(at_once: bool, tiered: bool, state: &mut State, said: &mut Said) {
     let figures = figures_readonly(at_once);
     let load = figures.map(|f| Load { used: f.used, budget: f.budget });
-    let tick = {
-        let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        step(&mut state, load, &mut Live, tiered)
-    };
+    let tick = step(state, load, &mut Live, tiered);
     let tier = tick.tier.unwrap_or(Tier::Calm);
     // Commit refusals can wake this thread repeatedly within one frame.
     // Only the regular worker tick does preventive cache maintenance.
