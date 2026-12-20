@@ -2685,6 +2685,11 @@ impl Module {
                     m.try_late_reuse(LateReuse::Copies)
                 });
             }
+            if passes & (FOLD | IDIOMS) == (FOLD | IDIOMS)
+                && p.run(self, "fold_late_idioms", Self::fold_late_idioms)
+            {
+                p.run(self, "drop_dead", Self::drop_dead);
+            }
         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
