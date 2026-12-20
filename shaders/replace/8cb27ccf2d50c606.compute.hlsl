@@ -413,7 +413,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float sW = s968 * W;
     float sH = s968 * H;
     bool ownFirst = ((rec.x >> 26) & 1u) == 1u;
-    bool ownLast = (rec.x >> 31) == 0u;
+    uint centerLimit = (rec.x >> 31) != 0u ? listLimit : 0u;
     float A0 = 0.0f, A1 = 1.0f, A2 = 0.0f, A3 = 0.0f, A4 = 0.0f, A5 = 0.0f, A6 = 0.0f, A7 = 0.0f;
     float B = oB, G = oG, R = oR, R2 = oR * oR, B2 = oB * oB, G2 = oG * oG;
     float Bw = lm2(oB, oW);
@@ -462,15 +462,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float t1244 = saturate(mad(fz, ez, mad(ew, fy, ex * fx)));
                     float iw = 1.0f / mad(mad(LUM_B, eB, mad(LUM_R, eR, LUM_G * eG)), lum, 1.0f);
                     float w1249 = t1244 == 0.0f ? 0.0f : t1192 * t1244;
-                    float nR = lm2(eR, iw);
-                    float nG = lm2(eG, iw);
-                    float nB = lm2(eB, iw);
                     A0 = mad(t1192, t1244, A0);
+                    // Consume each normalized channel before computing the next.
+                    float nR = lm2(eR, iw);
                     A3 = mad(w1249, nR, A3);
-                    A4 = mad(nG, w1249, A4);
-                    A2 = mad(nB, w1249, A2);
                     A6 = mad(w1249, nR * nR, A6);
+                    float nG = lm2(eG, iw);
+                    A4 = mad(nG, w1249, A4);
                     A7 = mad(w1249, nG * nG, A7);
+                    float nB = lm2(eB, iw);
+                    A2 = mad(nB, w1249, A2);
                     A5 = mad(w1249, nB * nB, A5);
                 }
                 if (idx != tile)
@@ -501,14 +502,13 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float sG = lm2(expo.x, smpc.y);
                     float sR = lm2(expo.x, smpc.x);
                     float sB = lm2(expo.x, smpc.z);
-                    float up = 0.0f < uz ? 1.0f : 0.0f;
-                    A1 = mad(t1145, up, A1);
                     float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
+                    float wu = 0.0f < uz ? t1145 : 0.0f;
                     float t1457 = 0.0f;
                     // Zero depth weight makes t1192 +0. Saturate maps NaN
                     // to zero, so lm1(occ, +0) is +0 for every possible hit.
                     [branch]
-                    if ((0.0f < uz) & (t1145 != 0.0f))
+                    if (wu != 0.0f)
                     {
                         float hd = min(ownHit, hitDist.Load(int3(((idx << 3) & 2040u) + uint(min(7.0f, u1)),
                                                                 ((idx >> 5) & 134217720u) + uint(min(7.0f, v1)), 0)).x);
@@ -532,7 +532,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         t1457 = select(occ == 0.0f, 0.0f, occ * t1192);
                     }
                     float t1462 = lm2(t1457, iw);
-                    float wu = 0.0f < uz ? t1145 : 0.0f;
+                    // t1145 is saturated (NaN becomes zero). Multiplication by
+                    // the hemisphere's 0/1 mask is exact, and A1 starts at one.
+                    A1 += wu;
                     Wsum = mad(t1457, iw, Wsum);
                     Rw = mad(t1462, sR, Rw);
                     Gw = mad(t1462, sG, Gw);
@@ -545,7 +547,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     G2 = mad(sG * sG, wu, G2);
                 }
             }
-            bool more = live && (yo | xo) == 0 && !ownLast && k + 1u < listLimit;
+            // All predicates are side-effect free. Reuse the increment for k below.
+            bool more = live & ((yo | xo) == 0) & (k + 1u < centerLimit);
             // Only the center can extend its list, so the last row always advances.
             if ((xo == r && yo == r) || count == 0)
                 break;
@@ -583,12 +586,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
             // 3x3 neighbourhood in column order. Skip the summary at (0,0) as in the translation.
             float n1776 = A1;
             float nB = B, nG = G, nR = R, nR2 = R2, nB2 = B2, nG2 = G2;
+            // Recover the 8x8 lane coordinates from the flattened index
+            // here instead of carrying them through both walks.
+            uint xStart = (gi & 7u) - 1u, yStart = (gi >> 3) - 1u;
             [loop]
             for (uint shift = 0u; shift < 18u; shift += 2u)
             {
                 // Packed two-bit coordinates in the original column order.
-                uint qx = tx + ((0x2a540u >> shift) & 3u) - 1u;
-                uint qy = ty + ((0x24924u >> shift) & 3u) - 1u;
+                uint qx = xStart + ((0x2a540u >> shift) & 3u);
+                uint qy = yStart + ((0x24924u >> shift) & 3u);
                 if (qx < 8u && qy < 8u && (qx | qy) != 0u)
                 {
                     float3 c = nbr[qy * 8u + qx];
