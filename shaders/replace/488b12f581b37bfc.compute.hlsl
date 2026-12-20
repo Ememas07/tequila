@@ -42,22 +42,26 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     [loop]
     do
     {
-        uint2 cell = uint2(i % 10, i / 10);
-        uint slot = cell.y * pitch + cell.x;
-        int2 p = border + cell;
+        // i = 10*y + x < 100, so 103*i = 1024*y + (6*y + 103*x).
+        // The remainder is at most 981, giving the exact row.
+        uint row = (103 * i) >> 10;
+        int2 p = border + uint2(mad(row, -10u, i), row);
+        bool valid = !any(bool4(vp.xy <= float2(p), p < 0));
+        // Issue both texture reads before consuming either result.
         uint bits = material.Load(int3(p, 0)).y;
+        float z = valid ? depth.Load(int3(p, 0)).x : farthest;
+        uint slot = mad(row, pitch - 10u, i);
         // One nibble per low-three-bit material ID, low to high:
         // 8, 1, 4, 8, 8, 1, 8, 8.
         tileMask[slot] = (0x88188418u >> ((bits & 7) * 4)) & 15;
-        bool valid = all(p >= 0) && !any(vp.xy <= float2(p));
-        tileDepth[slot] = valid ? depth.Load(int3(p, 0)).x : farthest;
+        tileDepth[slot] = z;
         i += 64;
     } while (i < 100);
     GroupMemoryBarrierWithGroupSync();
 
     uint2 local = uint2(lane & 7, lane >> 3);
     uint2 pixel = origin + local;
-    uint base = local.y * pitch + local.x;
+    uint base = mad(local.y, pitch, local.x);
     uint mask = 0;
     float nearest = farthest;
     int winner = -4; // Pack the signed x offset above the two row bits.
