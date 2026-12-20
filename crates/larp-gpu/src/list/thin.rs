@@ -408,15 +408,29 @@ impl Front {
             recording.clone().run_guarded();
             return;
         }
-        let wake = {
+        let (wake, inline) = {
             let mut ready = held(&READY);
-            if recording.required.load(Acquire) {
-                ready.queue.push_front(recording.clone());
+            if !self.closed
+                && !REWRITING.get()
+                && !recording.required.load(Acquire)
+                && backpressure_active(ready.idle, ready.queue.len(), backlog_limit())
+            {
+                (false, true)
             } else {
-                ready.queue.push_back(recording.clone());
+                if recording.required.load(Acquire) {
+                    mark_required_gen();
+                    ready.queue.push_front(recording.clone());
+                } else {
+                    ready.queue.push_back(recording.clone());
+                }
+                (ready.idle != 0, false)
             }
-            ready.idle != 0
         };
+        if inline {
+            BACKPRESSURE_INLINE.fetch_add(1, Relaxed);
+            recording.clone().run_guarded();
+            return;
+        }
         if wake {
             WORK.notify_one();
         }
@@ -586,8 +600,10 @@ static WORK: Condvar = Condvar::new();
 // `try_lock`s `READY` (never blocks) and scans a queue of at most a few dozen
 // entries. Required lists, which are the submitter's critical path, never take
 // this branch.
+#[cfg(test)]
 const WORKER_QUANTUM: usize = 4;
 
+#[cfg(test)]
 fn parse_quantum(asked: Option<&str>) -> usize {
     asked
         .and_then(|raw| raw.trim().parse::<usize>().ok())
@@ -595,10 +611,53 @@ fn parse_quantum(asked: Option<&str>) -> usize {
         .unwrap_or(WORKER_QUANTUM)
 }
 
-fn worker_quantum() -> usize {
-    static QUANTUM: OnceLock<usize> = OnceLock::new();
-    *QUANTUM.get_or_init(|| parse_quantum(std::env::var("LARP_THIN_QUANTUM").ok().as_deref()))
+fn quantum_override() -> Option<usize> {
+    static OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_THIN_QUANTUM")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|n| (1..=64).contains(n))
+    })
 }
+
+/// Generation counters avoiding O(N) `take_required` scans of `READY` when no
+/// `required` recording is queued. Every `required` transition or push bumps
+/// `REQUIRED_GEN`; `take_required_global` advances `SEEN_REQUIRED_GEN` under
+/// `READY` only after confirming zero `required` entries remain.
+static REQUIRED_GEN: AtomicU64 = AtomicU64::new(0);
+static SEEN_REQUIRED_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mark_required_gen() {
+    REQUIRED_GEN.fetch_add(1, AcqRel);
+}
+
+#[inline]
+fn required_queued() -> bool {
+    REQUIRED_GEN.load(Acquire) != SEEN_REQUIRED_GEN.load(Acquire)
+}
+
+/// Max queued recordings before an open-list chunk handover translates that
+/// chunk inline on the recording thread instead of piling onto a saturated
+/// `READY` queue (`LARP_THIN_BACKLOG`, default `(threads() * 4).max(32)`;
+/// `0` disables inline backpressure).
+fn backlog_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_THIN_BACKLOG")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| (threads() * 4).max(32))
+    })
+}
+
+#[inline]
+fn backpressure_active(idle: usize, queued: usize, limit: usize) -> bool {
+    limit != 0 && idle == 0 && queued >= limit
+}
+
+static BACKPRESSURE_INLINE: AtomicU64 = AtomicU64::new(0);
 static SUBMITTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn default_on_flag(asked: Option<&str>) -> bool {
@@ -872,8 +931,37 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
     ready.remove(index)
 }
 
+fn take_required_with_gen(
+    ready: &mut VecDeque<Arc<Recording>>,
+    by_size: bool,
+    req_gen: &AtomicU64,
+    seen_gen: &AtomicU64,
+) -> Option<Arc<Recording>> {
+    let epoch = req_gen.load(Acquire);
+    if epoch == seen_gen.load(Relaxed) {
+        return None;
+    }
+    let found = take_required(ready, by_size);
+    if found.is_none() {
+        seen_gen.store(epoch, Release);
+    }
+    found
+}
+
+fn take_required_global(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<Arc<Recording>> {
+    take_required_with_gen(ready, by_size, &REQUIRED_GEN, &SEEN_REQUIRED_GEN)
+}
+
+#[cfg(test)]
 fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
     if submitting && let Some(required) = take_required(ready, by_size) {
+        return Some(required);
+    }
+    ready.pop_front()
+}
+
+fn take_ready_global(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
+    if submitting && let Some(required) = take_required_global(ready, by_size) {
         return Some(required);
     }
     ready.pop_front()
@@ -896,14 +984,14 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `Demand` (`demand` / `auto`): steady-state `NORMAL` (0) so idle or
+/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
-///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
+///   6C/8C/hybrid CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
 ///   only while translating a `required` recording for a blocked submission (or a
 ///   recording a waiter is actively blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
 /// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
-/// - `AboveNormal` (default / `1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -921,7 +1009,7 @@ impl PriorityMode {
                 | "ALWAYS",
             ) => Self::AboveNormal,
             Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
-            None => Self::AboveNormal,
+            None => Self::Demand,
             _ => Self::Demand,
         }
     }
@@ -1324,9 +1412,33 @@ fn backs_most() -> usize {
     (std::thread::available_parallelism().map_or(16, |n| n.get()) * 12).clamp(48, 192)
 }
 
+/// A cached back-list plus the oversized indirect scratch bytes it counts
+/// against [`BACKS_INDIRECT_BYTES`].
+struct BackEntry {
+    ptr: usize,
+    indirect_excess: u64,
+}
+
+/// Cap on oversized (> `INDIRECT_HOT_MIN`) indirect scratch bytes kept inside
+/// [`BACKS`] per list type, keeping `BACKS` from bypassing `list.rs`'s
+/// `IDLE_INDIRECT_CAP` (8 MiB/type on standard GPUs, 4 MiB/type on tight
+/// budgets, `0` disables when `LARP_IDLE_INDIRECT_CAP_MB=0`).
+fn backs_indirect_cap() -> u64 {
+    super::idle_indirect_cap() / 4
+}
+
+fn over_backs_indirect_cap(retained: u64, bytes: u64, cap: u64) -> bool {
+    super::over_indirect_cap(retained, bytes, cap)
+}
+
 /// Lists of ours no recording uses, split by host command list type:
 /// `[0]` direct, `[1]` compute (`kind == 2`).
-static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+static BACKS: [Mutex<Vec<BackEntry>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+static BACKS_INDIRECT_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+const TAKEOVER_NONE: u8 = 0;
+const TAKEOVER_SLOW: u8 = 1;
+const TAKEOVER_TAIL: u8 = 2;
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -1355,9 +1467,10 @@ pub(crate) struct Recording {
     /// this recording (0 when none), for instant priority inheritance.
     owner: AtomicU64,
     /// A submitter sleeping on this recording asks for it
-    /// (`LARP_THIN_TAKEOVER`): its thread of ours gives it up at the next
-    /// chunk ([`Inner::yielded`]) when [`cores::TakeoverMode::give`] says so.
-    takeover: AtomicBool,
+    /// (`LARP_THIN_TAKEOVER`): `TAKEOVER_NONE`, `TAKEOVER_SLOW` (give up on a
+    /// slower core or under `Always`), or `TAKEOVER_TAIL` (single-list serial
+    /// tail requested by a fast-core submitter).
+    takeover: std::sync::atomic::AtomicU8,
     /// A thread of ours translates it on one of a hybrid host's slower
     /// cores, or gave it up to a submitter ([`Inner::yielded`]) and nobody
     /// has taken it yet: the submitter asks for it before one on a fast core
@@ -1497,7 +1610,7 @@ impl Recording {
             handed_words: AtomicU64::new(0),
             translated_words: AtomicU64::new(0),
             owner: AtomicU64::new(0),
-            takeover: AtomicBool::new(false),
+            takeover: std::sync::atomic::AtomicU8::new(TAKEOVER_NONE),
             running_slow: AtomicBool::new(false),
         }
     }
@@ -1720,10 +1833,11 @@ impl Recording {
                         }
                         if worker
                             && SUBMITTING.load(Acquire) != 0
-                            && completed.is_multiple_of(worker_quantum())
+                            && completed.is_multiple_of(quantum_override().unwrap_or(1))
                             && !self.required.load(Acquire)
                             && inner.has_pending()
                             && !wake
+                            && required_queued()
                             && let Ok(mut ready) = READY.try_lock()
                             && let Some(next) = handoff(&mut ready.queue, self, by_size)
                         {
@@ -1735,12 +1849,14 @@ impl Recording {
                             }
                             return Some(next);
                         }
-                        // A submitter sleeps on this list and runs on a better
-                        // core than this thread: give it the rest.
+                        // A submitter sleeps on this list and asks for it: yield
+                        // on a slow core, under `Always`, or for a fast-core
+                        // submitter's single-list serial tail.
+                        let takeover_req = self.takeover.load(Acquire);
                         if worker
-                            && self.takeover.load(Acquire)
+                            && takeover_req != TAKEOVER_NONE
                             && inner.pending_chunks() >= TAKEOVER_MIN_CHUNKS
-                            && give_takeover()
+                            && give_takeover_for(takeover_req)
                         {
                             inner.yielded = true;
                             // Given up and not taken yet: the submitter looks
@@ -1824,14 +1940,41 @@ impl Recording {
     }
 }
 
+/// Releases GPU scratch, `Pool::Bind` constant slabs, command allocator
+/// leases, and queued uploads on an abandoned (unsubmitted) back-list before
+/// it re-enters [`BACKS`] or drops.
+fn release_abandoned_back(back: This) {
+    // SAFETY: caller owns `back` exclusively.
+    let list = unsafe { super::recording(back) };
+    if list.taken {
+        return;
+    }
+    list.discard_hudless();
+    list.uploads.clear();
+    if list.uploads.capacity() > 64 {
+        list.uploads = Vec::new();
+    }
+    list.earlier.clear();
+    list.gate.clear();
+    list.pins.clear();
+    list.borrowed = false;
+    list.worked = false;
+    list.syncs = 0;
+    list.state.clear();
+    if let Some(host) = list.host.as_ref() {
+        host.release();
+    }
+}
+
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
+            let abandoned = *self.abandoned.get_mut();
             // FG inputs are keyed by the translated back, never the front.
             // Its next RESET may now be arbitrarily far away if lists are
             // elided. Retire abandoned inputs before pooling that back.
-            if *self.abandoned.get_mut() {
+            if abandoned {
                 crate::dlssfg::discard_recording(inner.back as This);
                 // SAFETY: the last owner has exclusive access to the back
                 // until it is returned to the pool below.
@@ -1841,12 +1984,85 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
+            if abandoned || !inner.closed {
+                release_abandoned_back(inner.back as This);
+            }
             let pool = usize::from(compute_for(self.kind));
+            let (released_unique, indirect) = {
+                // SAFETY: exclusive ownership of `inner.back`.
+                let list = unsafe { super::recording(inner.back as This) };
+                match list.host.as_ref() {
+                    Some(host)
+                        if !list.borrowed
+                            && list.pins.is_empty()
+                            && Arc::strong_count(host) == 1
+                            && host.released() =>
+                    {
+                        (true, host.indirect_bytes())
+                    }
+                    _ => (false, 0),
+                }
+            };
+            let cap = if released_unique && indirect > super::INDIRECT_HOT_MIN {
+                backs_indirect_cap()
+            } else {
+                0
+            };
+            let mut excess = if released_unique && indirect > super::INDIRECT_HOT_MIN {
+                indirect
+            } else {
+                0
+            };
+            if released_unique
+                && excess != 0
+                && over_backs_indirect_cap(BACKS_INDIRECT_BYTES[pool].load(Relaxed), excess, cap)
+            {
+                // Drop oversized indirect scratch outside `BACKS`.
+                // SAFETY: exclusive ownership of `inner.back`.
+                if let Some(host) = unsafe { super::recording(inner.back as This) }.host.as_ref()
+                    && let Some((buf, freed)) = host.take_oversized_indirect(super::INDIRECT_HOT_MIN)
+                {
+                    drop(buf);
+                    super::INDIRECT_SHED.fetch_add(freed, Relaxed);
+                }
+                excess = 0;
+            }
+            let mut shed_after_lock = None;
             let keep = {
                 let mut backs = held(&BACKS[pool]);
-                (backs.len() < backs_most()).then(|| backs.push(inner.back)).is_some()
+                if backs.len() < backs_most() {
+                    if released_unique
+                        && excess != 0
+                        && over_backs_indirect_cap(BACKS_INDIRECT_BYTES[pool].load(Relaxed), excess, cap)
+                    {
+                        // SAFETY: exclusive ownership of `inner.back`.
+                        if let Some(host) = unsafe { super::recording(inner.back as This) }.host.as_ref() {
+                            shed_after_lock = host.take_oversized_indirect(super::INDIRECT_HOT_MIN);
+                        }
+                        excess = 0;
+                    }
+                    if excess != 0 {
+                        BACKS_INDIRECT_BYTES[pool].fetch_add(excess, Relaxed);
+                    }
+                    backs.push(BackEntry { ptr: inner.back, indirect_excess: excess });
+                    true
+                } else {
+                    false
+                }
             };
+            if let Some((buf, freed)) = shed_after_lock {
+                drop(buf);
+                super::INDIRECT_SHED.fetch_add(freed, Relaxed);
+            }
             if !keep {
+                if released_unique {
+                    // Return the idle, released `HostList` to `super::IDLE`
+                    // instead of destroying and re-creating it on the next burst.
+                    // SAFETY: exclusive ownership of `inner.back`.
+                    if let Some(host) = unsafe { super::recording(inner.back as This) }.host.as_ref() {
+                        host.ran.store(true, Relaxed);
+                    }
+                }
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
                 unsafe { drop(Box::from_raw(inner.back as *mut List)) };
             }
@@ -1865,19 +2081,23 @@ impl Drop for Recording {
 /// takes ([`compute_for`]).
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
+    let pool = usize::from(compute);
     let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
+        let mut backs = held(&BACKS[pool]);
+        let at = backs.iter().rposition(|entry| {
             // SAFETY: a list of ours nobody uses.
-            let list = unsafe { super::recording(back as This) };
+            let list = unsafe { super::recording(entry.ptr as This) };
             list.host.as_ref().is_some_and(|host| host.compute == compute)
         });
         at.map(|at| backs.swap_remove(at))
     };
-    if let Some(back) = kept {
+    if let Some(entry) = kept {
+        if entry.indirect_excess != 0 {
+            BACKS_INDIRECT_BYTES[pool].fetch_sub(entry.indirect_excess, Relaxed);
+        }
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
-        return back as This;
+        unsafe { (*(entry.ptr as *mut List)).kind = kind };
+        return entry.ptr as This;
     }
     Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
 }
@@ -1894,9 +2114,9 @@ fn cores_mode() -> cores::CoresMode {
 
 /// Whether the translators are bound beside the title's threads
 /// (`LARP_THIN_CORES=all|fast|auto`, [`cores::CoresMode`]). `auto` (the
-/// default) binds them on hybrid hosts with a bound pool of at least 16 fast
-/// processors (8 P-cores), where they otherwise land on idle E-cores and the
-/// submitter waits on the slower core for the largest list's serial tail.
+/// default) binds them on hybrid hosts with a bound pool of at least 24 fast
+/// processors (12+ P-cores with HT), leaving 8P/6P pools free on all cores
+/// with [`TakeoverMode::Auto`] rescuing slow E-core lists and serial tails.
 fn fast_cores_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -1993,16 +2213,15 @@ fn alike_cores_tail(mode: cores::TakeoverMode, hybrid: bool, pending: usize) -> 
 }
 
 /// Whether a thread of ours asked for its list gives it up
-/// ([`cores::TakeoverMode::give`], and on alike cores [`alike_cores_tail`]).
-fn give_takeover() -> bool {
+/// ([`cores::TakeoverMode::give`], or for a fast-core submitter's single-list
+/// serial tail via [`TAKEOVER_TAIL`]).
+fn give_takeover_for(req: u8) -> bool {
     let mode = takeover_mode();
     // (Tests decide the cores; the host's kind is left out of them.)
     if cfg!(test) {
         return mode.give(on_slow_core());
     }
-    // The flag a submitter sets is only set on alike cores for its last
-    // list ([`alike_cores_tail`] with its pending count), so give it up.
-    mode.give(on_slow_core()) || alike_cores_tail(mode, hybrid_host(), 1)
+    mode.give(on_slow_core()) || (req == TAKEOVER_TAIL && mode.give_tail())
 }
 
 static TOPOLOGY: OnceLock<(usize, usize)> = OnceLock::new();
@@ -2063,7 +2282,7 @@ fn start() {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
                             && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
-                        if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
+                        if !capped && let Some(r) = take_ready_global(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
                             break (r, ActiveWorker::admit(slot));
@@ -2118,7 +2337,8 @@ fn start() {
         cores_mode = cores_mode().label(),
         hybrid = cores::classes().is_some_and(|c| c.hybrid()),
         takeover = takeover_mode().label(),
-        quantum = worker_quantum(),
+        quantum = quantum_override().unwrap_or(1),
+        backlog_limit = backlog_limit(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -2435,14 +2655,18 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
     if prioritize && lists.len() > 1 {
+        let mut marked_any = false;
         for &l in lists {
             if is_front(l)
                 && let Some(r) = &locked_front(l).recording
                 && !r.done()
             {
                 priority.get_or_insert_with(Submission::begin);
-                r.required.store(true, Release);
+                marked_any |= !r.required.swap(true, AcqRel);
             }
+        }
+        if marked_any {
+            mark_required_gen();
         }
     }
     for &l in lists {
@@ -2455,7 +2679,9 @@ pub(crate) fn close(lists: &[This], here: bool) -> Closed {
         // Workers may take work while this loop closes the rest of the batch.
         if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
-            r.required.store(true, Release);
+            if !r.required.swap(true, AcqRel) {
+                mark_required_gen();
+            }
         }
         front.close();
         front.submitted = true;
@@ -2496,11 +2722,11 @@ impl Closed {
         self.lists
     }
 
-    /// Marks the recordings still to translate `required` and counts the
-    /// submission in [`SUBMITTING`] until it has been waited for
-    /// ([`wait_help`]). Whoever takes [`READY`] next sees them first, and
-    /// a thread of ours on a background list gives it back for one of them
-    /// at its next quantum; a queued one goes to the front.
+    /// Marks the recordings still to translate `required`, counts the
+    /// submission in [`SUBMITTING`] until waited for ([`wait_help`]), moves
+    /// still-queued ones to the front of [`READY`] in `work_key` order, and
+    /// wakes idle workers immediately — even when [`early_priority`] already
+    /// set `required` during [`close`].
     fn urgent(&mut self) {
         self.pending.retain(|r| !r.done());
         if self.pending.is_empty() {
@@ -2510,33 +2736,52 @@ impl Closed {
         for rec in &self.pending {
             marked |= !rec.required.swap(true, AcqRel);
         }
+        if marked {
+            mark_required_gen();
+        }
         self.priority.get_or_insert_with(Submission::begin);
-        if !marked {
-            return;
+        if priority_mode() == PriorityMode::Demand {
+            for rec in &self.pending {
+                boost_owner(rec, false);
+            }
         }
         // The order [`promote_pending`] would put them in (copies and
         // compute first), so the wait claims from the front as it would.
         sort_pending(&mut self.pending, largest_first());
-        // Queued before they were required, they wait at the back: put them
-        // at the front, in their order, for the threads to take.
-        let ranks = PendingRanks::of(&self.pending);
         let wake = {
             let mut ready = held(&READY);
-            let mut ours = smallvec::SmallVec::<[(usize, Arc<Recording>); 8]>::new();
-            ready.queue.retain(|r| match ranks.rank(r) {
-                Some(rank) => {
-                    ours.push((rank, r.clone()));
-                    false
+            if ready.queue.is_empty() {
+                0
+            } else if self.pending.len() == 1 {
+                let target = &self.pending[0];
+                if let Some(pos) = ready.queue.iter().position(|r| Arc::ptr_eq(r, target))
+                    && let Some(r) = ready.queue.remove(pos)
+                {
+                    ready.queue.push_front(r);
+                    1usize.saturating_sub(usize::from(self.here)).min(ready.idle)
+                } else {
+                    0
                 }
-                None => true,
-            });
-            ours.sort_by_key(|&(rank, _)| rank);
-            let moved = ours.len();
-            for (_, r) in ours.into_iter().rev() {
-                ready.queue.push_front(r);
+            } else {
+                drop(ready);
+                let ranks = PendingRanks::of(&self.pending);
+                let mut ready = held(&READY);
+                let mut ours = smallvec::SmallVec::<[(usize, Arc<Recording>); 8]>::new();
+                ready.queue.retain(|r| match ranks.rank(r) {
+                    Some(rank) => {
+                        ours.push((rank, r.clone()));
+                        false
+                    }
+                    None => true,
+                });
+                ours.sort_by_key(|&(rank, _)| rank);
+                let moved = ours.len();
+                for (_, r) in ours.into_iter().rev() {
+                    ready.queue.push_front(r);
+                }
+                // The waiter takes one itself.
+                moved.saturating_sub(usize::from(self.here)).min(ready.idle)
             }
-            // The waiter takes one itself.
-            moved.saturating_sub(usize::from(self.here)).min(ready.idle)
         };
         self.promoted = true;
         wake_workers(wake);
@@ -2605,7 +2850,12 @@ impl Closed {
                 if pending.is_empty() {
                     break;
                 }
-                let take_over = asks || (alike && alike_cores_tail(mode, false, pending.len()));
+                let tail_fast = !cfg!(test)
+                    && mode == cores::TakeoverMode::Auto
+                    && pending.len() == 1
+                    && !on_slow_core();
+                let take_over = asks || tail_fast || (alike && alike_cores_tail(mode, false, pending.len()));
+                let want_req = if tail_fast { TAKEOVER_TAIL } else { TAKEOVER_SLOW };
                 if check_ready {
                     // The ranks are made before `READY` is taken, and the queue is
                     // looked through once under it ([`claim_ranked`]), not once per
@@ -2647,15 +2897,15 @@ impl Closed {
                     // meanwhile (its thread looks under its lock), then it is
                     // taken here.
                     if let Some(old) = asked.take_if(|a| !Arc::ptr_eq(a, &target)) {
-                        old.takeover.store(false, Release);
+                        old.takeover.store(TAKEOVER_NONE, Release);
                         if !old.done() && held(&old.inner).take_yielded() {
                             takeovers += 1;
                             run_inline(old);
                             continue;
                         }
                     }
-                    if !target.takeover.load(Relaxed) {
-                        target.takeover.store(true, Release);
+                    if target.takeover.load(Relaxed) != want_req {
+                        target.takeover.store(want_req, Release);
                     }
                     asked = Some(target.clone());
                 }
@@ -2668,7 +2918,7 @@ impl Closed {
                 }
                 if !target.done() {
                     let start = (threshold != 0).then(std::time::Instant::now);
-                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
+                    let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(2));
                     // A pending list not marked `required` (early priority off)
                     // can be handed back to `READY` at a chunk boundary
                     // (`handoff`, `yield_excess`): look there again at once
@@ -3916,9 +4166,9 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn translator_priority_defaults_above_normal_and_preserves_overrides() {
+    fn translator_priority_defaults_to_demand_and_preserves_overrides() {
         assert_eq!(priority_for(None), 1);
-        assert_eq!(PriorityMode::parse(None), PriorityMode::AboveNormal);
+        assert_eq!(PriorityMode::parse(None), PriorityMode::Demand);
         for asked in [Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
             assert_eq!(priority_for(asked), 1);
             assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
@@ -4407,17 +4657,15 @@ mod scheduler_tests {
         assert!(a.required.load(Acquire) && b.required.load(Acquire));
         assert!(!background.required.load(Acquire), "later lists keep their place");
         assert!(closed.priority.is_some() && SUBMITTING.load(Acquire) != 0);
-        if early_priority() {
-            // Already `required` at the close (`LARP_THIN_EARLY_PRIORITY`,
-            // default on): threads take them first wherever they are queued
-            // ([`take_ready`]), and the wait promotes them.
-            assert!(!closed.promoted);
+        // Promoted to the front of READY at close even when early_priority is on,
+        // in `work_key` order (largest-first when enabled, else submission order).
+        let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
+        if largest_first() {
+            assert!(pb < pa && pa < pg, "{pa} {pb} {pg}");
         } else {
-            // Ahead of the background list, in the submission's order.
-            let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
             assert!(pa < pb && pb < pg, "{pa} {pb} {pg}");
-            assert!(closed.promoted, "promoted once, at the close");
         }
+        assert!(closed.promoted, "promoted once, at the close");
         assert_eq!(*closed.wait(), [back_a as This, direct_ptr, back_b as This]);
         for rec in [&a, &b] {
             assert!(rec.done());
@@ -4500,17 +4748,13 @@ mod scheduler_tests {
         assert!(closed.priority.is_some());
         assert!(recs.iter().all(|(r, _)| r.required.load(Acquire)));
         assert!(!background.required.load(Acquire));
-        if early_priority() {
-            // `required` at the close already: the wait promotes them
-            // (see the test above).
-            assert!(!closed.promoted);
-        } else {
-            assert!(closed.promoted);
-            let places: Vec<usize> = recs.iter().map(|(r, _)| in_ready(r).unwrap()).collect();
-            let behind = in_ready(&background).unwrap();
-            assert!(places.windows(2).all(|w| w[0] < w[1]), "submission order: {places:?}");
-            assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
-        }
+        assert!(closed.promoted);
+        let mut expected_order: Vec<_> = recs.iter().map(|(r, _)| r.clone()).collect();
+        sort_pending(&mut expected_order, largest_first());
+        let places: Vec<usize> = expected_order.iter().map(|r| in_ready(r).unwrap()).collect();
+        let behind = in_ready(&background).unwrap();
+        assert!(places.windows(2).all(|w| w[0] < w[1]), "work_key order: {places:?}");
+        assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
         let made = closed.wait();
         let backs: Vec<This> = recs.iter().map(|&(_, b)| b as This).collect();
         assert_eq!(*made, backs[..]);
@@ -4735,7 +4979,7 @@ mod scheduler_tests {
 
         // Asked for, with fewer than TAKEOVER_MIN_CHUNKS left after the first.
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS - 1);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(rec.done());
         assert!(!held(&rec.inner).yielded);
@@ -4744,7 +4988,7 @@ mod scheduler_tests {
         // Asked for with enough left: given up after one chunk, still
         // scheduled so nobody queues it again.
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(!rec.done());
         assert_eq!(rec.translated.load(Acquire), 1);
@@ -4773,7 +5017,7 @@ mod scheduler_tests {
 
         // Given up: marked until someone takes it.
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(!rec.done() && rec.running_slow.load(Acquire));
         rec.wait(true);
@@ -4814,7 +5058,7 @@ mod scheduler_tests {
     fn a_thread_on_a_fast_core_keeps_an_asked_for_list() {
         let _fast = SlowCore::set(false);
         let (rec, back) = owned_recording(TAKEOVER_MIN_CHUNKS + 2);
-        rec.takeover.store(true, Release);
+        rec.takeover.store(TAKEOVER_SLOW, Release);
         assert!(rec.run(true).is_none());
         assert!(rec.done());
         assert!(!held(&rec.inner).yielded);
@@ -4835,7 +5079,7 @@ mod scheduler_tests {
                 let _slow = SlowCore::set(true);
                 // The thread of ours reaches a chunk boundary only once the
                 // submitter sleeps on the list and has asked for it.
-                while !r.takeover.load(Acquire) {
+                while r.takeover.load(Acquire) == TAKEOVER_NONE {
                     std::thread::yield_now();
                 }
                 assert!(r.run(true).is_none());
@@ -5119,6 +5363,31 @@ mod scheduler_tests {
         assert!(front.words.is_empty());
         assert_eq!(front.words.capacity(), 0);
         assert!(recording.remaining_work() > 0);
+    }
+
+    #[test]
+    fn backpressure_gate_and_required_generation_stay_exact() {
+        assert!(!backpressure_active(1, 100, 32));
+        assert!(!backpressure_active(0, 31, 32));
+        assert!(backpressure_active(0, 32, 32));
+        assert!(!backpressure_active(0, 100, 0));
+
+        // Verify `take_required_with_gen` skips empty scans until bumped, and finds
+        // newly marked recordings immediately (using local atomics so parallel tests
+        // never interfere).
+        let req_gen = AtomicU64::new(0);
+        let seen_gen = AtomicU64::new(0);
+        let bg = job(false);
+        let req = job(false);
+        let mut q = VecDeque::from([bg.clone(), req.clone()]);
+        assert!(take_required_with_gen(&mut q, true, &req_gen, &seen_gen).is_none());
+        req.required.store(true, Release);
+        req_gen.fetch_add(1, AcqRel);
+        assert_ne!(req_gen.load(Acquire), seen_gen.load(Acquire));
+        let picked = take_required_with_gen(&mut q, true, &req_gen, &seen_gen).unwrap();
+        assert!(Arc::ptr_eq(&picked, &req));
+        assert!(take_required_with_gen(&mut q, true, &req_gen, &seen_gen).is_none());
+        assert_eq!(req_gen.load(Acquire), seen_gen.load(Acquire));
     }
 }
 
