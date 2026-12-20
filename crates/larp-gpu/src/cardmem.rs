@@ -217,7 +217,7 @@ fn look() -> Look {
 
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    if sample_current(l.frame, l.at, frame, Instant::now()) {
         return;
     }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
@@ -272,10 +272,42 @@ pub(crate) fn last_budget() -> u64 {
 /// DXGI's non-local (shared PC memory) use at the last look, in bytes.
 static SHARED_USED: AtomicU64 = AtomicU64::new(0);
 
+// Submission, streaming and the mip worker repeatedly ask for the same
+// immutable figures. Keep the original expiry, including during loads.
+// Never cache placement accounting: it changes between calls.
+#[derive(Clone, Copy)]
+struct CachedFigures {
+    frame: u64,
+    at: Option<Instant>,
+    figures: Option<Figures>,
+}
+
+thread_local! {
+    static SAMPLE: std::cell::Cell<CachedFigures> = const {
+        std::cell::Cell::new(CachedFigures { frame: 0, at: None, figures: None })
+    };
+}
+
+fn sample_current(sample_frame: u64, at: Option<Instant>, frame: u64, now: Instant) -> bool {
+    sample_frame == frame && at.is_some_and(|at| now.duration_since(at) < HELD)
+}
+
+/// Reuse the mip worker's pressure check without initiating another
+/// driver query if a frame boundary passed before the allocator scan.
+pub(crate) fn sampled_figures(frame: u64) -> Option<Figures> {
+    let sample = SAMPLE.get();
+    sample.figures.filter(|_| sample_current(sample.frame, sample.at, frame, Instant::now()))
+}
+
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().figures
+    if let Some(f) = sampled_figures(crate::frame::current()) {
+        return Some(f);
+    }
+    let l = look();
+    SAMPLE.set(CachedFigures { frame: l.frame, at: l.at, figures: l.figures });
+    l.figures
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -1265,7 +1297,10 @@ impl Look {
     /// placed since the look and the copy heaps reserved since (`slabs`
     /// now, `crate::ownedslab::reserved`) counted (VODKA v0.8.0, GPL-3.0-or-later).
     fn room(&self, f: Figures, slabs: u64) -> u64 {
-        placement_room_since(f, self.placed, copy_upscaler(), copy_admit_reserve())
+        // Neither placement cap depends on upscalers on these larger
+        // cards. Avoid consulting their runtime state under LOOK.
+        let upscaler = f.budget < SHARE_UNDER && copy_upscaler();
+        placement_room_since(f, self.placed, upscaler, copy_admit_reserve())
             .saturating_sub(slabs.saturating_sub(self.slabs))
             .saturating_sub(self.first_load.headroom(f.budget, first_load_asked()))
     }
@@ -1438,7 +1473,7 @@ pub(crate) fn small_card_headroom() -> bool {
 /// from 72% of its budget, where the rollback lowers the slack it waits for
 /// (`crate::texheap::compaction_wanted`).
 pub(crate) fn compaction_threshold(f: Figures) -> u64 {
-    rollback_threshold(f, idle_rollback()).unwrap_or_else(|| compaction_threshold_for(f, upscaler_on()))
+    rollback_threshold(f, idle_rollback()).unwrap_or_else(|| compaction_threshold_for(f, f.budget < SHARE_UNDER && upscaler_on()))
 }
 
 /// [`compaction_threshold`] while an idle rollback runs (`rolling`): none
@@ -1602,8 +1637,7 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
 }
 
 fn placement_room() -> u64 {
-    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut look);
+    let look = look();
     look.figures.map_or(0, |f| look.room(f, crate::ownedslab::reserved()))
 }
 
@@ -1762,6 +1796,26 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_figure_reads_cannot_extend_a_frame_or_load_sample() {
+        let at = Instant::now();
+        assert!(!sample_current(7, None, 7, at));
+        assert!(sample_current(7, Some(at), 7, at + HELD / 2));
+        assert!(!sample_current(7, Some(at), 8, at));
+        assert!(!sample_current(7, Some(at), 7, at + HELD));
+    }
+
+    #[test]
+    fn skipping_large_card_upscaler_checks_preserves_placement_and_compaction() {
+        for budget in [SHARE_UNDER, 12 * GIB, 16 * GIB, 24 * GIB] {
+            let f = Figures { budget, system: budget, used: budget / 2 };
+            for reserve in [None, Some(0), Some(512 << 20)] {
+                assert_eq!(placement_room_since(f, 123, true, reserve), placement_room_since(f, 123, false, reserve));
+            }
+            assert_eq!(compaction_threshold_for(f, true), compaction_threshold_for(f, false));
+        }
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
