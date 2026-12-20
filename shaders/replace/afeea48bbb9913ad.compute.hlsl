@@ -67,7 +67,8 @@ RaytracingAccelerationStructure scene_q : register(t250, space1);
 // view from the heap. All offsets here are bounded by 0x7fffffc0 (including the
 // 16-bit base + 10-bit index scaled by 32), so adding the shift cannot wrap.
 ByteAddressBuffer view_shifts : register(t253, space1);
-uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); return off + s; }
+// All callers pass a heap slot already limited to 999999.
+uint shifted(uint slot, uint off) { return off + view_shifts.Load<uint>(slot * 4u); }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
@@ -138,7 +139,7 @@ void comp_main()
     uint _154 = _150.w;
     uint4 _157 = asuint(_52_m0[3u]);
     uint _159 = _157.y;
-    if (asuint(asfloat(heap_srv_raw(_107).Load<uint>(shifted(_107, (min((_137 | 4u), 2147483584u) >> 2u) * 4 + 0)))) > _117)
+    if (asuint(asfloat(heap_srv_raw(_107).Load<uint>(shifted(_107, _137 | 4u)))) > _117)
     {
         uint _166 = min(asuint(asfloat(_39.Load<uint>((_99 >> 2u) * 4 + 0))), 999999u);
         uint _178 = tableOffset(_89 + 128u);
@@ -148,7 +149,7 @@ void comp_main()
         float _219 = asfloat(screen_184.y);
         float _225 = asfloat(screen_184.z);
         float _231 = asfloat(screen_184.w);
-        float4 _234 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>(tableOffset(_147 + 1920u)))), 999999u))[min((asuint(asfloat(heap_srv_raw(_166).Load<uint>(shifted(_166, (min(_137, 2147483584u) >> 2u) * 4 + 0)))) + _117), 134217727u)];
+        float4 _234 = heap_rwbuf(min(asuint(asfloat(_39.Load<uint>(tableOffset(_147 + 1920u)))), 999999u))[min((asuint(asfloat(heap_srv_raw(_166).Load<uint>(shifted(_166, _137)))) + _117), 134217727u)];
         uint _236 = asuint(_234.x);
         uint _242 = ((_236 & 255u) << 4u) | (12u & (((_91 & 1u) | (6u & _111)) << 2u));
         uint _244 = (((_236 >> 8u) & 255u) << 4u) | (12u & (_91 << 1u));

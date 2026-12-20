@@ -530,68 +530,33 @@ void comp_main()
                 bool _775 = 1.0f < _770;
                 bool _776 = 1.0f < _772;
                 bool _777 = 1.0f < _774;
-                uint _807;
-                if (_775 ? false : (_776 ? false : (!_777)))
-                {
-                    _807 = 8u & _234;
-                }
-                else
-                {
-                    _807 = asuint(asfloat(uint2(_587, heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 160u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y);
-                }
+                // Both fallback paths use the same clamped grid distance.
                 uint _927;
                 uint _928;
-                if (_775 || (_776 || _777))
+                if (!_775 && !_776 && !_777 && 0.0f <= _772 && 0.0f <= _770 && 0.0f <= _774 && (8u & _234) != 0u)
                 {
-                    _927 = _807;
-                    _928 = _773;
+                    uint _834 = 1032u + shift_T4_380;
+                    float _865 = asfloat(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>((min((base_T5_1c0 + 160u), 2147483584u) >> 2u) * 4 + 0));
+                    uint _868 = 1052u + (_719 << 4u);
+                    uint _870 = _868 + shift_T4_380;
+                    float _877 = asfloat(heap_ByteAddressBuffer(view_T4_380).Load<uint>(_870));
+                    float _879 = 3.4641015529632568359375f * _865;
+                    float _882 = (_865 == 0.0f) ? 0.0f : _879;
+                    // A zero count denotes an unbounded ray. Preserve that sentinel
+                    // without dividing by zero or multiplying zero by infinity.
+                    uint count = heap_ByteAddressBuffer(view_T4_380).Load(_834);
+                    float _884 = 1.0f / float(max(1u, count));
+                    float _885 = _882 * _877;
+                    float _889 = ((_882 == 0.0f) || (_877 == 0.0f)) ? 0.0f : _885;
+                    float _890 = _889 * _884;
+                    _927 = _889 == 0.0f ? 0u : asuint(count == 0u ? _889 * asfloat(InfBits) : _890);
+                    _928 = asuint(_882);
                 }
                 else
                 {
-                    bool _810 = 0.0f <= _772;
-                    bool _811 = 0.0f <= _770;
-                    bool _812 = 0.0f <= _774;
-                    bool _813 = 0u != _807;
-                    uint _896;
-                    uint _897;
-                    if (_810 ? (_811 ? (_812 ? (!_813) : true) : true) : true)
-                    {
-                        _896 = _807;
-                        _897 = _773;
-                    }
-                    else
-                    {
-                        uint _834 = 1032u + shift_T4_380;
-                        float _865 = asfloat(heap_ByteAddressBuffer(view_T5_1c0).Load<uint>((min((base_T5_1c0 + 160u), 2147483584u) >> 2u) * 4 + 0));
-                        uint _868 = 1052u + (_719 << 4u);
-                        uint _870 = _868 + shift_T4_380;
-                        float _877 = asfloat(heap_ByteAddressBuffer(view_T4_380).Load<uint>(_870));
-                        float _879 = 3.4641015529632568359375f * _865;
-                        float _882 = (_865 == 0.0f) ? 0.0f : _879;
-                        // A zero count denotes an unbounded ray. Preserve that sentinel
-                        // without dividing by zero or multiplying zero by infinity.
-                        uint count = heap_ByteAddressBuffer(view_T4_380).Load(_834);
-                        float _884 = 1.0f / float(max(1u, count));
-                        float _885 = _882 * _877;
-                        float _889 = ((_882 == 0.0f) || (_877 == 0.0f)) ? 0.0f : _885;
-                        float _890 = _889 * _884;
-                        _896 = _889 == 0.0f ? 0u : asuint(count == 0u ? _889 * asfloat(InfBits) : _890);
-                        _897 = asuint(_882);
-                    }
-                    uint _4430;
-                    uint _4431;
-                    if (_810 && (_811 && (_812 && _813)))
-                    {
-                        _4430 = _896;
-                        _4431 = _897;
-                    }
-                    else
-                    {
-                        _4430 = asuint(asfloat(uint2(_587, heap_ByteAddressBuffer(view_T5_1c0).Load<uint>(((min((base_T5_1c0 + 160u), 2147483584u) >> 2u) + 1u) * 4 + 0))).y);
-                        _4431 = _897;
-                    }
-                    _927 = _4430;
-                    _928 = _4431;
+                    uint base = min(base_T5_1c0 + 160u, 2147483584u);
+                    _927 = heap_ByteAddressBuffer(view_T5_1c0).Load(base + 4u);
+                    _928 = _773;
                 }
                 float _929 = _658 * _658;
                 // The walks' iteration cap s32 = T5 +0x1c0 byte 0x78 (`s_buffer_load_dword` at 0x608), which the title sets to 0xFFFF.
