@@ -113,11 +113,9 @@ RWTexture2D<float4> heap_RWTexture2D_float4(uint i) { RWTexture2D<float4> r = Re
 Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 groupshared uint _72[512];
@@ -216,8 +214,7 @@ void comp_main()
 {
     uint4 _85 = asuint(_62_m0[1u]);
     uint _87 = gl_WorkGroupID.x + _85.w;
-    uint _90 = WaveReadLaneFirst(gl_LocalInvocationIndex);
-    uint _95 = (_90 & 4294967264u) + WaveGetLaneIndex();
+    uint _95 = WaveGetLaneIndex();
     uint _101 = _85.y;
     uint _109 = rt_table_offset(_101 + 128u);
     uint _133 = _85.x;
@@ -238,7 +235,7 @@ void comp_main()
         uint _202 = rt_view_shift(_191);
         uint _204 = (asuint(asfloat(heap_ByteAddressBuffer(_158).Load<uint>((min((_153 ? (_151 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0))) & 31u) << 3u;
         uint _205 = _204 + _202;
-        uint _220 = WaveReadLaneFirst(asuint(heap_RWBuffer_float4(min(table_lists.Load(rt_table_offset(_133 + 1920u)), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_192).Load<uint>((min(((_205 < _202) ? _204 : _205), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x));
+        uint _220 = asuint(heap_RWBuffer_float4(min(table_lists.Load(rt_table_offset(_133 + 1920u)), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_192).Load<uint>((min(((_205 < _202) ? _204 : _205), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x);
         _231 = (_220 >> 16u) & 65535u;
         _232 = ((_220 >> 8u) & 255u) << 4u;
         _233 = (_220 & 255u) << 4u;
@@ -260,17 +257,15 @@ void comp_main()
     float _270 = _267.y;
     float _271 = _267.z;
     float _272 = _267.w;
-    uint4 _273 = WaveActiveBallot(true);
-    uint _275 = firstbitlow(_273.x);
-    uint _276 = WaveReadLaneAt(_233, _275);
-    uint _277 = WaveReadLaneAt(_232, _275);
+    uint _276 = WaveReadLaneFirst(_233);
+    uint _277 = WaveReadLaneFirst(_232);
     uint _278 = _276 + (((_87 << 3u) & 8u) + (_95 % 8u));
     uint _279 = _277 + (((_87 << 1u) & 12u) + ((_95 / 8u) % 4u));
     float _280 = float(_278);
     uint _281 = asuint(_280);
     float _282 = float(_279);
     uint _283 = asuint(_282);
-    uint _284 = WaveReadLaneAt(_231, _275);
+    uint _284 = WaveReadLaneFirst(_231);
     if ((_280 < _268) && (_282 < _270))
     {
         uint _292 = rt_table_offset(_101 + 352u);
@@ -23648,6 +23643,5 @@ if (rq.Proceed())
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

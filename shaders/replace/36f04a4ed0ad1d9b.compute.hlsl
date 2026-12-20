@@ -175,11 +175,9 @@ Texture1D<float4> heap_Texture1D_float4(uint i) { Texture1D<float4> r = Resource
 Texture2D<float4> heap_Texture2D_float4(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
 groupshared uint _66[512];
@@ -209,10 +207,10 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _79 = asuint(_59_m0[3u]);
-    uint _84 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint4 _95 = asuint(_59_m0[1u]);
     uint _96 = _95.y;
-    uint _115 = ((gl_WorkGroupID.x + _79.x) << 5u) + (((_84 & 4294967264u) + WaveGetLaneIndex()) % 32u);
+    // Wave32: the popcount of the lower-lane mask is the lane index itself.
+    uint _115 = ((gl_WorkGroupID.x + _79.x) << 5u) + WaveGetLaneIndex();
     uint _124 = _95.x;
     uint _127 = _79.w;
     uint4 _131 = asuint(_59_m0[4u]);
@@ -561,7 +559,7 @@ void comp_main()
                             else
                             {
                                 uint _762 = uint((uint64_t(_127) | (uint64_t(_132 & 65535u) << 32ull)) >> 8ull);
-                                _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
+                                _66[WaveGetLaneIndex()] = 4294967295u;
                                 float _767 = asfloat(_633);
                                 bool _801 = ((((((0.0f <= _767) && (!(isnan(_503) || isnan(_503)))) && (!(isnan(_498) || isnan(_498)))) && (!(isnan(_519) || isnan(_519)))) && (!(isnan(_644) || isnan(_644)))) && (!(isnan(_639) || isnan(_639)))) && (!(isnan(_510) || isnan(_510)));
                                 if (_801)
@@ -1360,7 +1358,7 @@ void comp_main()
                                     uint64_t _1229 = (uint64_t(_79.y) | (uint64_t(_79.z & 65535u) << 32ull)) >> 8ull;
                                     uint _1230 = uint(_1229);
                                     uint _1232 = uint(_1229 >> 32ull);
-                                    uint _1234 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
+                                    uint _1234 = WaveGetLaneIndex();
                                     _66[_1234] = 4294967295u;
                                     float _1236 = asfloat(_633);
                                     bool _1257 = !(isnan(_1158) || isnan(_1158));
@@ -2867,7 +2865,7 @@ void comp_main()
                         }
                         else
                         {
-                            _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
+                            _66[WaveGetLaneIndex()] = 4294967295u;
                             float _3033 = asfloat(_633);
                             bool _3050 = (((0.0f <= _3033) && (!(isnan(_503) || isnan(_503)))) && (!(isnan(_498) || isnan(_498)))) && (!(isnan(_519) || isnan(_519)));
                             if (_3050)
@@ -3086,6 +3084,5 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }
