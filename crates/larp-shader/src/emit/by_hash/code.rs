@@ -216,6 +216,44 @@ const fn mesh_counts(vertices: u32, primitives: u32) -> [u32; 9] {
     ]
 }
 
+// Both counts are seven-bit fields plus one (1..=128), so the null allocation
+// and its degenerate export are unreachable.
+const fn mesh_counts_128(vertices: u32, primitives: u32, null_pair_lo: u32) -> [u32; 5] {
+    [
+        0xBE80_047E, // s_mov_b64 s[0:1], exec
+        0xBE80_0480 | (null_pair_lo << 16), // s_mov_b64 s[null:null+1], 0
+        0xBE84_04C1, // s_mov_b64 s[4:5], -1
+        0xBE86_0300 | vertices, // s_mov_b32 s6, vertices
+        0xBE87_0300 | primitives, // s_mov_b32 s7, primitives
+    ]
+}
+
+// Wave32 twin of `cascade_channel`, writing the updated flags to a separate
+// VGPR so the original flags register stays intact for the disjoint arm.
+// Uses VOP3 compares into s0 because vcc_lo stays live from 0x7bc to 0x13b0.
+const fn cascade_channel_w32(id: u32, flags_in: u32, flags_out: u32, x: u32, out: u32, tmp: u32) -> [u32; 28] {
+    let bit = 0x0206_00ff | (id << 9);
+    let mul = 0x0e00_00ff | (out << 17);
+    [
+        0xD548_0000 | tmp, bit, SET_IF_POSITIVE, // v_bfe_u32 tmp, mask, id, 1
+        0xD401_0000, 0x0002_0080 | (x << 9), // v_cmp_lt_f32 s0, 0, x
+        0xD501_0000 | tmp, 0x0002_0080 | (tmp << 9), // v_cndmask_b32 tmp, 0, tmp, s0
+        0xD76F_0000 | flags_out, 0x0401_0900 | (flags_in << 18) | tmp, // flags_out = flags_in | (tmp << 4)
+        0xD548_0000 | out, bit, ALWAYS_COPY,
+        0x3800_0100 | (out << 17) | (out << 9) | tmp, // out |= tmp
+        0xD4C5_0000, 0x0002_0080 | (out << 9), // v_cmp_ne_u32 s0, 0, out
+        0xD501_0000 | out, 0x0002_0080 | (x << 9), // v_cndmask_b32 out, 0, x, s0
+        0xBE80_037E, // s_mov_b32 s0, exec_lo
+        0x7DA4_009B | (id << 9), // v_cmpx_eq_u32 exec_lo, 27, id
+        mul | (x << 9), 0x437f_0000,
+        0x7E00_0F00 | (out << 17) | out, // v_cvt_u32_f32
+        0xD548_0000 | out, 0x0211_0900 | out, // v_bfe_u32 out, out, 4, 4
+        0x7E00_2300 | (out << 17) | out, // v_cvt_f32_ubyte0
+        mul | (out << 9), 0x3d88_8889,
+        0xBEFE_0300, // s_mov_b32 exec_lo, s0
+    ]
+}
+
 // Reject a primitive iff its largest unsigned ten-bit index is out of
 // range. All three index temporaries die here. Keep the original packed
 // word, invalid sentinel, export and enclosing lane mask.
@@ -433,6 +471,61 @@ const _: () = {
     // restores EXEC from s1, then v14 and VCC are overwritten.
     Code { len: 35712, fnv: 0xb6e6_48d7_6401_6f9a, every_host: false, from: 0x3f8, to: 0x5cc,
         words: &material_flags(35, 27, 14) },
+    // Same post-classification tree as `cascade_channel` in Wave32 (`exec_lo`),
+    // entered when `v27 & 0x80 == 0` and `v27 & 0x2400 == 0` (outer `s30` saved at 0x7e0),
+    // with `v38 == v26` on entry (0x5e8). Keeps `v27` intact for the disjoint arm at 0xa14,
+    // writes updated flags to `v42` (copied to `v27` at 0x104c) and channel to `v38` (read
+    // at 0x1120). `s0` is dead on entry and rewritten at 0xadc / 0x1074; `vcc_lo` stays
+    // untouched for 0x13b0. `v24` and `v25` are overwritten at 0x1044..0x1048; no external
+    // branch enters inside 0x7ec..0xa14.
+    Code { len: 35712, fnv: 0xb6e6_48d7_6401_6f9a, every_host: false, from: 0x7ec, to: 0xa14,
+        words: &cascade_channel_w32(35, 27, 42, 26, 38, 24) },
+
+    // Downtown Vice City mesh shaders (8 paired meshes): both vertex and primitive
+    // counts are seven-bit fields (`& 0x7f` / `bfe 7,7`) plus 1 (always 1..=128), so
+    // the null allocation and its degenerate export are unreachable. Replace the
+    // count check with direct scalar setup (removing 3 `v_readfirstlane`s and the dead
+    // null branch) and collapse the 3-way primitive index compare with `v_max3_u32`.
+    // 674e860f9713b8ce (s72=0x198+0x1b0, s74=0x1a4+0x1dcc, null mask s[2:3])
+    Code { len: 8256, fnv: 0xe24e_9a0b_e755_8999, every_host: false, from: 0x1e28, to: 0x1e90,
+        words: &mesh_counts_128(72, 74, 2) },
+    Code { len: 8256, fnv: 0xe24e_9a0b_e755_8999, every_host: false, from: 0x1f00, to: 0x1f1c,
+        words: &mesh_bounds(72, 10, 17, 18) },
+    // dbbc6ccc56963935 (s72=0x198+0x1b0, s74=0x1a4+0x221c, null mask s[2:3])
+    Code { len: 9344, fnv: 0x800a_232e_1ee0_e0e0, every_host: false, from: 0x2278, to: 0x22e0,
+        words: &mesh_counts_128(72, 74, 2) },
+    Code { len: 9344, fnv: 0x800a_232e_1ee0_e0e0, every_host: false, from: 0x2350, to: 0x236c,
+        words: &mesh_bounds(72, 10, 17, 18) },
+    // da22b2adfd4f76d3 (s76=0x13c+0x154, s78=0x148+0x9d8, null mask s[2:3])
+    Code { len: 3200, fnv: 0x341c_6a6c_dba8_3002, every_host: false, from: 0x0a34, to: 0x0a9c,
+        words: &mesh_counts_128(76, 78, 2) },
+    Code { len: 3200, fnv: 0x341c_6a6c_dba8_3002, every_host: false, from: 0x0b0c, to: 0x0b28,
+        words: &mesh_bounds(76, 33, 37, 60) },
+    // 3c067b199b10fea2 (s82=0x18c+0x1a4, s84=0x198+0xac8, null mask s[14:15])
+    Code { len: 3392, fnv: 0xb4d3_3e4d_b74a_1092, every_host: false, from: 0x0b24, to: 0x0b8c,
+        words: &mesh_counts_128(82, 84, 14) },
+    Code { len: 3392, fnv: 0xb4d3_3e4d_b74a_1092, every_host: false, from: 0x0c00, to: 0x0c1c,
+        words: &mesh_bounds(82, 20, 21, 32) },
+    // 0a2ea81ca59d6510 (s72=0x188+0x1a0, s74=0x194+0x1180, null mask s[2:3])
+    Code { len: 5120, fnv: 0x2394_a868_4b6d_c08e, every_host: false, from: 0x11dc, to: 0x1244,
+        words: &mesh_counts_128(72, 74, 2) },
+    Code { len: 5120, fnv: 0x2394_a868_4b6d_c08e, every_host: false, from: 0x12b4, to: 0x12d0,
+        words: &mesh_bounds(72, 10, 17, 18) },
+    // ba8d52f4ea1a1bac (s44=0x1b4+0x1c0, s46=0x1c4+0xa20, null mask s[2:3])
+    Code { len: 3200, fnv: 0x097f_e919_6880_ab95, every_host: false, from: 0x0a80, to: 0x0ae8,
+        words: &mesh_counts_128(44, 46, 2) },
+    Code { len: 3200, fnv: 0x097f_e919_6880_ab95, every_host: false, from: 0x0b58, to: 0x0b74,
+        words: &mesh_bounds(44, 2, 7, 16) },
+    // 99daf52a34e3b6a4 (s78=0x1d0+0x1e8, s80=0x1dc+0x16dc, null mask s[2:3])
+    Code { len: 6528, fnv: 0x2cbf_f27c_9df3_bed6, every_host: false, from: 0x1738, to: 0x17a0,
+        words: &mesh_counts_128(78, 80, 2) },
+    Code { len: 6528, fnv: 0x2cbf_f27c_9df3_bed6, every_host: false, from: 0x1810, to: 0x182c,
+        words: &mesh_bounds(78, 24, 25, 29) },
+    // 792314eae4f7da77 (s82=0x18c+0x1a4, s84=0x198+0xc0c, null mask s[14:15])
+    Code { len: 3776, fnv: 0x1a8b_3395_2a60_4777, every_host: false, from: 0x0c68, to: 0x0cd0,
+        words: &mesh_counts_128(82, 84, 14) },
+    Code { len: 3776, fnv: 0x1a8b_3395_2a60_4777, every_host: false, from: 0x0d44, to: 0x0d60,
+        words: &mesh_bounds(82, 16, 31, 39) },
 
     // The cascade switches otherwise need a wave vote for each case
     // across both halves. v44 is masked at 0x350, v34 at 0xb0b8 /
