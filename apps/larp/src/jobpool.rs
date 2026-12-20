@@ -238,18 +238,20 @@ fn sample(at: usize, element_size: u32) {
                 window.sample(count, in_use);
             }
             // Not made yet: look less often.
-            None if !seen => std::thread::sleep(Duration::from_millis(50)),
+            None if !seen => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             None => return,
         }
-        if last.elapsed() >= LINE_EVERY {
-            if seen {
-                tracing::info!("{}", window.text());
-            }
+        let now = Instant::now();
+        if now.duration_since(last) >= LINE_EVERY {
+            tracing::info!("{}", window.text());
             window = Window {
                 count: window.count,
                 ..Window::default()
             };
-            last = Instant::now();
+            last = now;
         }
         std::thread::sleep(SAMPLE_EVERY);
     }

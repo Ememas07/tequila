@@ -569,17 +569,16 @@ impl Section {
     /// Takes a place for a page: `wanted` if it is in the section and
     /// free, else the first free one. There is one for every page of the
     /// allocation, and none is given back.
-    fn take(&self, wanted: Option<usize>) -> usize {
+    fn take(&self, places: &mut Places, wanted: Option<usize>) -> usize {
         let n = self.2 / PAGE;
-        let mut places = self.3.lock().unwrap_or_else(|e| e.into_inner());
         if places.taken.is_empty() {
             places.taken = vec![0; n.div_ceil(64)];
         }
         let free = |places: &Places, i: usize| places.taken[i / 64] >> (i % 64) & 1 == 0;
-        let at = match wanted.filter(|&i| i < n && free(&places, i)) {
+        let at = match wanted.filter(|&i| i < n && free(places, i)) {
             Some(i) => i,
             None => {
-                while places.next < n && !free(&places, places.next) {
+                while places.next < n && !free(places, places.next) {
                     places.next += 1;
                 }
                 places.next.min(n.saturating_sub(1))
@@ -734,9 +733,26 @@ impl Physical {
     /// place taken from the address ([`Physical::wanted`]) the section
     /// follows the addresses, and memory that is consecutive for the
     /// title is consecutive in the section.
-    fn place(&mut self, page: usize, wanted: Option<usize>) {
-        if let Some(p) = self.pages.get_mut(&page) {
-            p.place.get_or_insert_with(|| p.section.take(wanted));
+    fn place(&mut self, pages: &[usize], wanted: Option<usize>) {
+        // Keep the section alive independently of the mutable page table.
+        // Take its bitmap lock once per run, never across a section change.
+        // Already placed pages (including duplicates) need no bitmap access.
+        let mut k = 0;
+        while k < pages.len() {
+            let Some(first) = self.pages.get(&pages[k]).filter(|p| p.place.is_none()) else {
+                k += 1;
+                continue;
+            };
+            let section = Arc::clone(&first.section);
+            let mut places = section.3.lock().unwrap_or_else(|e| e.into_inner());
+            while k < pages.len() {
+                let Some(p) = self.pages.get_mut(&pages[k]) else { break };
+                if !Arc::ptr_eq(&section, &p.section) {
+                    break;
+                }
+                p.place.get_or_insert_with(|| section.take(&mut places, wanted.map(|w| w + k)));
+                k += 1;
+            }
         }
     }
 
@@ -994,9 +1010,7 @@ fn map_pages(
     // Pages mapped for the first time take their places by their
     // addresses (`Physical::place`).
     let wanted = physical.wanted(base);
-    for (k, page) in pages.iter().enumerate() {
-        physical.place(*page, wanted.map(|w| w + k));
-    }
+    physical.place(pages, wanted);
     let mut i = 0;
     while i < n {
         let Some((section, index)) = physical.placed(pages[i]) else {
@@ -2193,6 +2207,20 @@ mod placeholder_tests {
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
         let committed = Box::new([AtomicU64::new(u64::MAX)]);
         Arc::new(Section(handle, committed, size, Mutex::default(), false))
+    }
+
+    #[test]
+    fn batch_places_preserve_offsets_duplicates_and_section_boundaries() {
+        let mut state = Physical::default();
+        let a = section(4);
+        let b = section(2);
+        for (id, section) in [(1, &a), (2, &a), (3, &b), (4, &a)] {
+            state.pages.insert(id, Page { section: section.clone(), place: None });
+        }
+        state.place(&[1, 1, 2, 99, 3, 4], Some(1));
+        assert_eq!([1, 2, 3, 4].map(|id| state.placed(id).unwrap().1), [1, 3, 0, 0]);
+        state.place(&[4, 3, 2, 1], None);
+        assert_eq!([1, 2, 3, 4].map(|id| state.placed(id).unwrap().1), [1, 3, 0, 0]);
     }
 
     #[test]

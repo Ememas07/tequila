@@ -12,7 +12,8 @@
 //! `LARP_CORES` says what is done:
 //! - `ccd` (default, also `auto`): on multi-CCD AMD hosts whose preferred L3
 //!   domain alone gives the console's fourteen processors (16-core 7950X3D /
-//!   9950X3D: the V-Cache CCD; 16-core 7950X / 9950X: the first CCD), the
+//!   9950X3D: the V-Cache CCD; 5950X / 7950X / 9950X: the first CCD
+//!   with fourteen allowed processors), the
 //!   title's threads and the layer's frame and audio workers share that one
 //!   L3 domain, as `fast` placed them in 0.3.0, so the producer/consumer
 //!   hand-offs of every frame never cross the Infinity Fabric and never wait
@@ -228,6 +229,10 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
 /// unioned and disable `fast` placement. Pick the lowest-numbered domain only
 /// when it can provide all console processors; otherwise preserve the union.
 fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    cache_mask_for_process(caches, fast, u64::MAX)
+}
+
+fn cache_mask_for_process(caches: &[(u64, u64)], fast: u64, allowed: u64) -> u64 {
     let largest = caches
         .iter()
         .filter(|(_, mask)| *mask & fast != 0)
@@ -244,13 +249,17 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
     masks.sort_unstable();
     masks.dedup();
     masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
-        && let Some(mask) = masks
-            .iter()
-            .copied()
-            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
-    {
-        return mask;
+    if masks.len() > 1 {
+        // Prefer a usable domain among equally large caches. Keep the full
+        // mask so select_cores can distinguish a clipped CCD from a small
+        // intact one. If none qualify, retain the original fallback.
+        for available in [allowed, u64::MAX] {
+            if let Some(mask) = masks.iter().copied().find(|mask| {
+                (mask & available).count_ones() >= CONSOLE_PROCESSORS as u32
+            }) {
+                return mask;
+            }
+        }
     }
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
@@ -274,7 +283,7 @@ fn shared_l3_mask(cores: &[(u8, u64)], caches: &[(u64, u64)], fast: u64) -> u64 
 /// span multiple CCDs; otherwise all of that class. Also return the L3
 /// coverage of the fast cores for background placement. `None` where the host
 /// does not describe its cores or has several processor groups.
-fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64, Vec<(u64, u64)>)> {
+fn better(cores: &[(u8, u64)], allowed: u64) -> Option<(u64, u64, u64, Vec<(u64, u64)>)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -286,7 +295,11 @@ fn better(cores: &[(u8, u64)]) -> Option<(u64, u64, u64, Vec<(u64, u64)>)> {
         .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .collect();
-    let under = largest_cache_mask(&caches, fast);
+    let under = if mode() == Mode::Ccd {
+        cache_mask_for_process(&caches, fast, allowed)
+    } else {
+        largest_cache_mask(&caches, fast)
+    };
     let preferred = if under & fast != 0 { under & fast } else { fast };
     // A second equal-class cache domain is not an efficiency core.
     let shared_l3 = shared_l3_mask(cores, &caches, fast);
@@ -618,7 +631,7 @@ fn chosen() -> Placement {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return Placement::default();
     }
-    let Some((better, fast, shared_l3, caches)) = better(&cores) else {
+    let Some((better, fast, shared_l3, caches)) = better(&cores, allowed as u64) else {
         unbound_topology(0);
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return Placement::default();
@@ -2294,6 +2307,36 @@ pub(crate) mod tests {
         let p = select_cores(&cores, fast, preferred, fast, Mode::Ccd);
         assert_eq!((p.bound, p.layer, p.offload), (Some(0xffff), None, Some(0xffff_0000)));
         assert_eq!(p.frame_threads, Some(16));
+    }
+
+    #[test]
+    fn ryzen_5950x_uses_second_equal_ccd_when_first_is_clipped() {
+        let cores = smt_cores(16);
+        let fast = fastest_mask(&cores).unwrap();
+        let caches = [(32 * MIB, 0xffff), (32 * MIB, 0xffff_0000)];
+        let allowed = fast & !7;
+        let preferred = super::cache_mask_for_process(&caches, fast, allowed);
+        let p = select_cores(&cores, allowed, preferred, fast, Mode::Ccd);
+        assert_eq!(p.bound, Some(0xffff_0000));
+        assert_eq!(p.offload, Some(0xfff8));
+        assert_eq!(AudioCores::Fast.mask(p), p.bound);
+        assert_eq!(super::cache_mask_for_process(&caches, fast, fast & !3), 0xffff);
+        let x3d = [(96 * MIB, 0xffff), caches[1]];
+        assert_eq!(super::cache_mask_for_process(&x3d, fast, allowed), 0xffff);
+    }
+
+    #[test]
+    fn alder_lake_12900k_keeps_frame_and_audio_on_p_cores() {
+        let mut cores = smt_cores(8);
+        cores.extend((16..24).map(|lp| (0, 1u64 << lp)));
+        let fast = fastest_mask(&cores).unwrap();
+        let all = 0xff_ffff;
+        let preferred = super::cache_mask_for_process(&[(30 * MIB, all)], fast, all);
+        let p = select_cores(&cores, all, preferred, fast, Mode::Ccd);
+        assert_eq!((p.bound, p.layer, p.offload), (Some(0xffff), None, None));
+        assert_eq!(AudioCores::Fast.mask(p), p.bound);
+        assert_eq!(AudioCores::Primary.mask(p), Some(0x5555));
+        assert_eq!(super::spare_cores(all, fast), 0xff_0000);
     }
 
     #[test]

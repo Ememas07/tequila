@@ -264,6 +264,9 @@ struct State {
     /// Last reserved slot per stream, for ordering concurrent dispatches.
     tail: Vec<Option<Arc<Slot>>>,
     results: VecDeque<Arc<Slot>>,
+    /// Published FIFO prefix observed under the queue lock. A slot cannot
+    /// revert to pending until it has left the queue and been recycled.
+    ready: usize,
     free: Vec<Arc<Slot>>,
     commands: u32,
     dequeued: u32,
@@ -541,6 +544,7 @@ pub extern "system" fn XApuConnect(
             queued: vec![0; streams],
             tail: vec![None; streams],
             results: VecDeque::with_capacity(streams * input.commands_per_stream as usize),
+            ready: 0,
             free: Vec::with_capacity(streams * input.commands_per_stream as usize),
             commands: 0,
             dequeued: 0,
@@ -1165,14 +1169,17 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     // SAFETY: a connection from `XApuConnect`.
     let connection = unsafe { &*handle };
     let mut state = lock(connection);
-    if !state.results.front().is_some_and(|s| s.is_done()) {
+    if state.ready != 0 {
+        state.ready -= 1;
+    } else if !state.results.front().is_some_and(|s| s.is_done()) {
         return PENDING_RESULTS;
     }
     let slot = state.results.pop_front().expect("checked front");
     if slot.signal {
         connection.shared.owed.fetch_sub(1, Ordering::AcqRel);
     }
-    // SAFETY: is_done acquired this slot's publication under the queue lock.
+    // SAFETY: this dequeue or an earlier count acquired publication under
+    // the same queue lock, which transfers visibility between consumers.
     let result = unsafe { slot.result.get().read() };
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
@@ -1192,12 +1199,15 @@ pub extern "system" fn XApuGetResultCount(handle: *mut Connection, total: *mut u
         return 0;
     }
     // SAFETY: a connection from `XApuConnect`.
-    let state = lock(unsafe { &*handle });
+    let mut state = lock(unsafe { &*handle });
     if !total.is_null() {
         // SAFETY: optional out parameter.
         unsafe { total.write(state.dequeued) };
     }
-    state.results.iter().take_while(|s| s.is_done()).count() as u32
+    while state.results.get(state.ready).is_some_and(|s| s.is_done()) {
+        state.ready += 1;
+    }
+    state.ready as u32
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1395,9 +1405,11 @@ fn auto_reset_wake_survives_out_of_order_completion_and_rearms_after_a_drain() {
         run(jobs.pop().unwrap());
         assert_eq!(wait(), WAIT_OBJECT_0);
         assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 3);
-        for _ in 0..3 {
+        for remaining in (0..3).rev() {
             let mut out = std::mem::MaybeUninit::uninit();
             assert_eq!(XApuDequeueResult(handle, out.as_mut_ptr()), S_OK);
+            assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), remaining);
+            assert_eq!(lock(connection).ready, remaining as usize);
         }
         assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
         assert_eq!(wait(), WAIT_TIMEOUT);

@@ -962,7 +962,8 @@ impl Xma {
     /// `busy` is the caller's list, kept between calls for its memory.
     /// Returns how many contexts are enabled.
     fn pump_partition(&self, busy: &mut Vec<u32>, worker: usize, workers: usize) -> u32 {
-        let start = Instant::now();
+        let start = (cfg!(feature = "diagnostics") || tracing::enabled!(tracing::Level::DEBUG))
+            .then(Instant::now);
         busy.clear();
         // Two workers own even and odd slots. A lone successful spawn owns both.
         let partition = match workers {
@@ -999,6 +1000,7 @@ impl Xma {
             });
             first = false;
         }
+        let Some(start) = start else { return active };
         let took = start.elapsed();
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
@@ -1354,26 +1356,49 @@ fn unpark_decoder_slot(threads: &[std::thread::Thread], index: u32) {
     }
 }
 
-/// Runs an XMA command; false for one this does not know.
-fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
+// Read each guest mask word once, visiting selected contexts in command
+// order. Ignore padding bits in the last word and missing payload words.
+fn selected_contexts(count: usize, word: impl Fn(usize) -> Option<u32>, mut visit: impl FnMut(u32)) {
+    for base in (0..count).step_by(32) {
+        let mut mask = word(base / 32).unwrap_or(0);
+        while mask != 0 {
+            let index = base + mask.trailing_zeros() as usize;
+            if index >= count {
+                break;
+            }
+            visit(index as u32);
+            mask &= mask - 1;
+        }
+    }
+}
+
+#[test]
+fn sparse_xma_mask_reads_each_word_once() {
+    let reads = std::cell::Cell::new(0);
+    let mut selected = Vec::new();
+    selected_contexts(66, |i| {
+        reads.set(reads.get() + 1);
+        [Some(0x8000_0001), None, Some(u32::MAX)][i]
+    }, |i| selected.push(i));
+    assert_eq!(reads.get(), 3);
+    assert_eq!(selected, [0, 31, 64, 65]);
+}
+
+/// Runs a recognized XMA command.
+fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) {
     let xma = xma();
     match command {
         ENABLE_XMA => xma.enable(word(0).unwrap_or(u32::MAX), wake_decoder_slot),
         DISABLE_XMA => xma.disable(word(0).unwrap_or(u32::MAX)),
         ENABLE_XMAS | DISABLE_XMAS => {
-            for i in 0..xma.slots.len() as u32 {
-                if word(i as usize / 32).unwrap_or(0) & (1 << (i % 32)) != 0 {
-                    match command {
-                        ENABLE_XMAS => xma.enable(i, wake_decoder_slot),
-                        _ => xma.disable(i),
-                    }
-                }
-            }
+            selected_contexts(xma.slots.len(), word, |i| match command {
+                ENABLE_XMAS => xma.enable(i, wake_decoder_slot),
+                _ => xma.disable(i),
+            });
         }
         ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
-        _ => return false,
+        _ => {}
     }
-    true
 }
 
 // The audio coprocessor.
@@ -1415,13 +1440,9 @@ impl State {
         self.since.elapsed().as_micros() as u64
     }
 
-    fn frame(&self) -> u32 {
-        (self.usec() * FRAMES_PER_SECOND / 1_000_000) as u32
-    }
-
     /// Queues a registered message; a full queue drops it and counts it in
     /// the next one that fits.
-    fn post(&mut self, kind: u32, data: &[u8]) {
+    fn post(&mut self, kind: u32, fill: impl FnOnce(&mut [u8; 16], u64)) {
         if self.mask & kind == 0 {
             return;
         }
@@ -1430,13 +1451,16 @@ impl State {
             tracing::trace!(kind, dropped = self.dropped, "audio coprocessor: message dropped");
             return;
         }
+        // Derive the completion frame and timestamp from the same clock
+        // sample, and do neither for unregistered or dropped messages.
+        let usec = self.usec();
         let mut message = Message {
             kind,
             dropped: std::mem::take(&mut self.dropped),
-            usec: self.usec() as u32,
+            usec: usec as u32,
             data: [0; 16],
         };
-        message.data[..data.len()].copy_from_slice(data);
+        fill(&mut message.data, usec);
         self.messages.push_back(message);
     }
 }
@@ -1488,7 +1512,7 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
     if !state.connected {
         return E_FAIL;
     }
-    state.post(DISCONNECTED, &[]);
+    state.post(DISCONNECTED, |_, _| {});
     state.connected = false;
     S_OK
 }
@@ -1522,30 +1546,29 @@ extern "system" fn submit(
     // which an XMA command does not touch, so it is not held across one:
     // the title's other calls on the object (its message reads) do not
     // wait behind a context's lock.
-    match command {
-        REGISTER_MESSAGES => {
-            state(this).mask |= word(0).unwrap_or(0);
-        }
-        UNREGISTER_MESSAGES => {
-            state(this).mask &= !word(0).unwrap_or(0);
-        }
-        LOAD_FLOWGRAPH => {
-            let flowgraph = word(1).unwrap_or(0);
-            state(this).post(FLOWGRAPH_COMPLETED, &flowgraph.to_le_bytes());
-        }
-        _ if xma_command(command, word) => {}
-        // shortcut: context updates and the other SHAPE units' commands are
-        // acknowledged but not carried out; add them when a title sends
-        // them (each kind is logged once above).
-        _ => {}
+    let control = matches!(command, REGISTER_MESSAGES | UNREGISTER_MESSAGES | LOAD_FLOWGRAPH);
+    if !control {
+        // Unknown SHAPE commands are still acknowledged.
+        xma_command(command, word);
     }
-    if id != 0 {
+    if control || id != 0 {
         let mut state = state(this);
-        let mut done = [0u8; 16];
-        done[..4].copy_from_slice(&command.to_le_bytes());
-        done[4..12].copy_from_slice(&id.to_le_bytes());
-        done[12..].copy_from_slice(&state.frame().to_le_bytes());
-        state.post(COMMAND_COMPLETED, &done);
+        match command {
+            REGISTER_MESSAGES => state.mask |= word(0).unwrap_or(0),
+            UNREGISTER_MESSAGES => state.mask &= !word(0).unwrap_or(0),
+            LOAD_FLOWGRAPH => state.post(FLOWGRAPH_COMPLETED, |data, _| {
+                data[..4].copy_from_slice(&word(1).unwrap_or(0).to_le_bytes());
+            }),
+            _ => {}
+        }
+        if id != 0 {
+            state.post(COMMAND_COMPLETED, |done, usec| {
+                let frame = (usec * FRAMES_PER_SECOND / 1_000_000) as u32;
+                done[..4].copy_from_slice(&command.to_le_bytes());
+                done[4..12].copy_from_slice(&id.to_le_bytes());
+                done[12..].copy_from_slice(&frame.to_le_bytes());
+            });
+        }
     }
     if notification != 0
         && !HEAP.read().unwrap_or_else(|e| e.into_inner()).notify(notification)
@@ -1620,6 +1643,31 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flowgraph_precedes_completion_and_overflow_is_reported_once() {
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        assert_eq!(connect(acp, 1, 2), S_OK);
+        let mask = FLOWGRAPH_COMPLETED | COMMAND_COMPLETED;
+        assert_eq!(submit(acp, REGISTER_MESSAGES, 0, 0, (&raw const mask).cast(), 0), S_OK);
+        let words = [0u32, 42];
+        let send = |id| submit(acp, LOAD_FLOWGRAPH, id, 0, words.as_ptr().cast(), 0);
+        assert_eq!(send(7), S_OK);
+        assert_eq!(send(8), S_OK);
+        let pop = || state(acp).messages.pop_front().unwrap();
+        let Message { kind, data, .. } = pop();
+        assert_eq!(kind, FLOWGRAPH_COMPLETED);
+        assert_eq!(&data[..4], &42u32.to_le_bytes());
+        let Message { kind, data, usec, .. } = pop();
+        assert_eq!(kind, COMMAND_COMPLETED);
+        assert_eq!(&data[4..12], &7u64.to_le_bytes());
+        let frame = (u64::from(usec) * FRAMES_PER_SECOND / 1_000_000) as u32;
+        assert_eq!(&data[12..], &frame.to_le_bytes());
+        assert_eq!(send(9), S_OK);
+        assert_eq!([pop().dropped, pop().dropped], [2, 0]);
+        release(acp);
+    }
 
     #[test]
     fn xma_priority_respects_the_master_switch_and_defaults_to_highest() {
