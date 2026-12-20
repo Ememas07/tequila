@@ -119,3 +119,29 @@ barriers. VRAM capacity alone does not identify the selected shadow pass.
 Check the settings log for `rt_directional_shadows held at Low` and
 `rt_local_shadows held at the title's own`. Requested tiers can differ
 from those actually used. Keep the same effective tiers for RR comparisons.
+
+## Indoor curtain and night vehicle flicker on RTX 5060 Ti 8 GB
+
+A confirmed fallback descriptor issue affects any adapter. When a mip
+handle changes backing texture, the registry increments its version and
+publishes the change. A fallback SRV made outside the staged table has no
+staged entry to move. The old per-list cache retried placeholders on
+publication but kept successfully made SRVs under the unchanged record key.
+The next bind could therefore keep sampling the prior texture. The fix
+checks the handle's version before reusing that slot. Earlier commands
+retain their descriptors. Streaming pressure may increase the number of
+exchanges, but the report does not establish that either draw used this path.
+
+For each scene, compare consecutive real frames at a fixed camera position.
+Check whether the texture changes on a stable silhouette or whether a light,
+reflection or shadow changes across several surfaces. To confirm the cache
+issue, identify a fallback SRV whose registry handle changes backing texture
+between two binds on the same command list. Check that the second bind gets
+a new descriptor and the first still references the original resource.
+
+Include the adapter selection line, driver version, and any
+`Blackwell 616-620:` messages. The NVIDIA workaround selects a variant of
+the tiled cascade shadow shader on affected Windows drivers. The known
+structured build can bypass it. A missing log line alone does not show a
+failure. Check the selected replacement and shadow mask before attributing
+curtain or vehicle flicker to that shader.
