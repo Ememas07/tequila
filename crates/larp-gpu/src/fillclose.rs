@@ -80,8 +80,24 @@ fn copy_fills<G>(
                 n += 1;
             }
             if n > 1 && let Some(_held) = readable(start, end - start) {
-                while copied < n && direct(fills[copied]) {
-                    copied += 1;
+                while copied < n {
+                    let (dst, src, mut bytes) = fills[copied];
+                    let mut next = copied + 1;
+                    // Only combine exact forward adjacency on both sides.
+                    // A failed read can have written a partial prefix, so
+                    // commit progress only after the entire copy succeeds.
+                    while next < n {
+                        let (to, from, len) = fills[next];
+                        if src + bytes != from || dst.checked_add(bytes) != Some(to) {
+                            break;
+                        }
+                        bytes += len;
+                        next += 1;
+                    }
+                    if !direct((dst, src, bytes)) {
+                        break;
+                    }
+                    copied = next;
                 }
             }
         }
@@ -412,6 +428,41 @@ mod tests {
                     assert_eq!(fallback, [13]);
                 } else {
                     assert_eq!(fallback.first().copied(), fault);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contiguous_runs_merge_only_after_proof_and_retry_from_the_first_failed_fill() {
+        let fills = [(100, 10, 4), (104, 14, 4), (108, 18, 2), (112, 20, 2), (114, 24, 2)];
+        for allow in [false, true] {
+            for fail in [false, true] {
+                let mut direct = Vec::new();
+                let mut mapped = Vec::new();
+                copy_fills(
+                    &fills,
+                    |start, bytes| {
+                        assert_eq!((start, bytes), (10, 16));
+                        allow.then_some(())
+                    },
+                    |fill| {
+                        direct.push(fill);
+                        !fail
+                    },
+                    |fill| mapped.push(fill),
+                );
+                if !allow {
+                    assert!(direct.is_empty());
+                } else if fail {
+                    assert_eq!(direct, [(100, 10, 10)]);
+                } else {
+                    assert_eq!(direct, [(100, 10, 10), fills[3], fills[4]]);
+                }
+                if fail || !allow {
+                    assert_eq!(mapped, fills);
+                } else {
+                    assert!(mapped.is_empty());
                 }
             }
         }

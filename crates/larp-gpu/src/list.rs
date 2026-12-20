@@ -1614,7 +1614,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     return;
                 }
             }
-            list.note_gpu_work();
+            // Pure UAV waits cannot modify a synchronized depth/twin pair.
+            // Aliasing barriers can change the resource occupying the memory.
+            list.note_gpu_commands(|| host.iter().all(|b| b.kind == 2 && b.flags == 0));
             list.bump_indirect_epoch();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -2373,8 +2375,30 @@ fn dsv_mip(desc: &windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW
     }
 }
 
+/// A small tiled clear also covers the entire mip when the rectangles
+/// are in bounds, pairwise disjoint and sum to its area. Bound the pair
+/// checks and leave unusual or malformed lists to the native clear.
+fn tiles_cover(boxes: &[windows::Win32::Foundation::RECT], width: u64, height: u32) -> bool {
+    if !(2..=16).contains(&boxes.len()) || width > i32::MAX as u64 || height > i32::MAX as u32 {
+        return false;
+    }
+    let mut remaining = width * u64::from(height);
+    for (i, r) in boxes.iter().enumerate() {
+        if r.left < 0 || r.top < 0 || r.right > width as i32 || r.bottom > height as i32
+            || r.left >= r.right || r.top >= r.bottom
+            || boxes[..i].iter().any(|s| {
+                r.left < s.right && s.left < r.right && r.top < s.bottom && s.top < r.bottom
+            })
+        {
+            return false;
+        }
+        remaining -= (r.right - r.left) as u64 * (r.bottom - r.top) as u64;
+    }
+    remaining == 0
+}
+
 /// `LARP_S3_FAST_CLEAR` (`crate::barriers::s3_fast_clear_enabled`): a
-/// clear's rectangles, or none where one of them covers the whole view of
+/// clear's rectangles, or none where they cover the whole view of
 /// mip `mip` of `texture` (`crate::barriers::clear_rects_cover`): a clear
 /// of the whole view clears the same texels, and the card fast-clears it.
 /// `kind`: 0 a render target view, 1 a depth view (counted).
@@ -2393,7 +2417,9 @@ fn whole_view_rects<'a>(
     let Some((width, height)) = crate::barriers::mip_extent(d.Width, d.Height, d.MipLevels, mip) else {
         return rects;
     };
-    if !crate::barriers::clear_rects_cover(boxes.iter().map(|r| [r.left, r.top, r.right, r.bottom]), width, height) {
+    if !crate::barriers::clear_rects_cover(boxes.iter().map(|r| [r.left, r.top, r.right, r.bottom]), width, height)
+        && !tiles_cover(boxes, width, height)
+    {
         return rects;
     }
     crate::barriers::S3_FAST_CLEARS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2412,12 +2438,13 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_copy(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
+    let texture = &copy.texture;
     // SAFETY: the title passes four floats (null is tolerated).
     let Some(color) = (unsafe { color.as_ref() }) else {
         return;
@@ -2441,11 +2468,12 @@ extern "system" fn clear_rtv(
     let desc = record.desc();
     let rects = whole_view_rects(texture, rects, desc.as_ref().and_then(rtv_mip), 0);
     let rtv = host.rtv(0, Some(texture), desc.as_ref());
-    list.note_gpu_work();
+    // A write use flushes barriers and invalidates the affected twin.
+    // A second note_gpu_work would also discard every unrelated proof.
+    list.uses(record.resource, &copy, RENDER_TARGET);
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -2467,12 +2495,13 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_copy(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
+    let texture = &copy.texture;
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
@@ -2491,14 +2520,13 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
-    uses(list, record.resource, DEPTH_WRITE);
+    list.uses(record.resource, &copy, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let desc = record.depth_desc();
     let rects = whole_view_rects(texture, rects, desc.as_ref().and_then(dsv_mip), 1);
     let dsv = host.dsv(texture, desc.as_ref());
-    list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
@@ -3879,6 +3907,24 @@ mod start_dedup_tests {
         let mut waits = vec![UAV_BARRIER, UAV_BARRIER];
         assert_eq!(dedup_uav_barriers(&mut waits), 1);
         assert!(waits.iter().all(global_uav));
+    }
+
+    #[test]
+    fn tiled_clears_require_every_texel_without_overlap_or_overflow() {
+        use windows::Win32::Foundation::RECT;
+        let tile = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let a = tile(0, 0, 4, 6);
+        let b = tile(4, 0, 8, 2);
+        let c = tile(4, 2, 8, 6);
+        assert!(tiles_cover(&[c, a, b], 8, 6));
+        assert!(!tiles_cover(&[a, b, c], 8, 7));
+        assert!(!tiles_cover(&[a, b, c], 7, 6));
+        // Overlap and hole cancel by area alone.
+        assert!(!tiles_cover(&[a, b, tile(3, 2, 7, 6)], 8, 6));
+        assert!(!tiles_cover(&[a, tile(i32::MIN, 0, 8, 6)], 8, 6));
+        assert!(!tiles_cover(&[a, b, c], u64::MAX, u32::MAX));
+        assert!(!tiles_cover(&[a, b, c, tile(0, 0, 0, 6)], 8, 6));
+        assert!(!tiles_cover(&[a; 17], 8, 6));
     }
 
     #[test]

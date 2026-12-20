@@ -908,7 +908,7 @@ pub(crate) struct State {
     /// creation on empty, trailing `end_at_write`, or compute-only lists.
     pending_replay: bool,
     /// A foreign pass (`after_foreign`, `twin_out` plane pass) may have left
-    /// non-null targets bound on the host list; cleared by `flush_replay`.
+    /// non-default OM state on the host list; cleared by `flush_replay`.
     dirty_targets: bool,
     /// The original count includes handles for which no view was found.
     target_count: usize,
@@ -1058,8 +1058,7 @@ pub(crate) struct State {
     /// Keep the previous index copy until it is replaced. While input_index
     /// stands, the address and size are exactly those of self.index.
     index_copy: Option<std::sync::Arc<crate::shadow::Shadow>>,
-    /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
-    /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
+    /// The most recent zero-GS rectangle expansion and its valid range.
     rect_indirect_cache: Option<RectIndirectCache>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
@@ -1141,15 +1140,45 @@ struct CachedSig(ID3D12CommandSignature);
 // SAFETY: D3D12 command signatures are immutable free-threaded COM interfaces.
 unsafe impl Send for CachedSig {}
 
-/// Cached zero-GS expanded indirect argument record on the current host list.
-struct RectIndirectCache {
-    list_id: u64,
+#[derive(Clone, Copy)]
+struct RectRange {
+    refresh: (u64, u64),
     epoch: u64,
+    shadow: u64,
     kind: u32,
     stride: u32,
     max: u32,
     arguments: u64,
-    count: Option<u64>,
+    count: Option<(u64, u64)>,
+}
+
+impl RectRange {
+    /// One expansion dispatch writes all records without a counter. A
+    /// counted expansion writes only a prefix, so reuse it only at the
+    /// same origin with the same GPU counter. No other shader charges or
+    /// writable outputs are involved in rectangle expansion.
+    fn first_record(&self, next: Self) -> Option<u64> {
+        if self.refresh != next.refresh || self.epoch != next.epoch || self.shadow != next.shadow
+            || self.kind != next.kind || self.stride != next.stride || self.count != next.count
+            || next.max == 0 || next.max > self.max
+        {
+            return None;
+        }
+        let delta = next.arguments.checked_sub(self.arguments)?;
+        if delta == 0 {
+            return Some(0);
+        }
+        let stride = u64::from(self.stride);
+        if self.count.is_some() || stride == 0 || !delta.is_multiple_of(stride) {
+            return None;
+        }
+        let first = delta / stride;
+        (first <= u64::from(self.max - next.max)).then_some(first)
+    }
+}
+
+struct RectIndirectCache {
+    range: RectRange,
     buffer: ID3D12Resource,
     offset: u64,
     dst_stride: u32,
@@ -1193,7 +1222,7 @@ struct VertexInput {
     /// recording off, another set records every slot again).
     slots: u32,
     /// What the host list's input assembler holds, as last set here
-    /// ([`Self::vertex_needs_set`], [`Self::index_needs_set`]): a draw that
+    /// ([`Self::vertex_changes`], [`Self::index_needs_set`]): a draw that
     /// records its inputs again (a new [`InputKey`], which
     /// the list's refresh epoch and the global stage count move many times a
     /// frame) but resolves them to the views already there skips the
@@ -1264,20 +1293,24 @@ impl VertexInput {
         }
     }
 
-    /// Whether `self.views[span]` must be set on host list `list`: false
-    /// when every slot of the span is known there with the same view. When
-    /// true, the mirror takes them as set (the caller sets them).
-    fn vertex_needs_set(&mut self, list: u64, span: std::ops::Range<usize>) -> bool {
+    /// Trim known edges even on an epoch change. Unknown slots (including
+    /// holes with zero views) must be sent. Keep one contiguous call.
+    fn vertex_changes(&mut self, list: u64, span: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
         self.host_on(list);
+        let mut changed = span.filter(|&i| {
+            self.host_known & (1 << i) == 0 || !vertex_view_eq(&self.host_views[i], &self.views[i])
+        });
+        let first = changed.next()?;
+        let span = first..changed.next_back().unwrap_or(first) + 1;
         let bits = span_bits(&span);
-        if self.host_known & bits == bits
-            && self.host_views[span.clone()].iter().zip(&self.views[span.clone()]).all(|(a, b)| vertex_view_eq(a, b))
-        {
-            return false;
-        }
-        self.host_views[span.clone()].copy_from_slice(&self.views[span]);
+        self.host_views[span.clone()].copy_from_slice(&self.views[span.clone()]);
         self.host_known |= bits;
-        true
+        Some(span)
+    }
+
+    #[cfg(test)]
+    fn vertex_needs_set(&mut self, list: u64, span: std::ops::Range<usize>) -> bool {
+        self.vertex_changes(list, span).is_some()
     }
 
     /// Whether index buffer `view` must be set on host list `list`; when
@@ -1323,7 +1356,7 @@ fn vertex_view_eq(a: &D3D12_VERTEX_BUFFER_VIEW, b: &D3D12_VERTEX_BUFFER_VIEW) ->
 }
 
 /// Whether input assembler sets that change nothing on the host list are
-/// skipped ([`VertexInput::vertex_needs_set`]): on unless `LARP_IA_DEDUP`
+/// skipped ([`VertexInput::vertex_changes`]): on unless `LARP_IA_DEDUP`
 /// says `0`, `off`, `false` or `no` (every recording sets them, as before).
 fn ia_dedup() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -6384,9 +6417,8 @@ impl Had {
 /// Known from the root signature's set on ([`Sent::begin`]). Whatever else
 /// sets root arguments on the list, a pass of the layer's, sets its own
 /// root signature for them, after which the next bind sets the pipeline's
-/// again (`State::host_compute_lost`, `State::set_again`). A dword written
-/// alone into a block of constants leaves the block not known
-/// ([`Sent::forget`]).
+/// again (`State::host_compute_lost`, `State::set_again`). A split dispatch
+/// patches a known block's group base or forgets the block.
 ///
 /// Surgical invalidation (VODKA v0.7.7 #3350, GPL-3.0-or-later): a write
 /// the list records after an argument was sent (indirect, texture or
@@ -6527,15 +6559,31 @@ impl Sent {
         }
     }
 
-    // Split dispatches normally start with USER_GROUP_BASE already zero.
-    // Require an exact shadow hit before omitting the first single-word set.
-    fn group_base_zero(&self, param: u32, word: u32) -> bool {
-        if let Some(fast) = self.fast.as_deref() {
-            return fast.compute_constant(param, Arg::Constants as u8, word) == Some(0);
+    fn group_base(&mut self, param: u32, word: u32) -> Option<&mut u32> {
+        if let Some(fast) = self.fast.as_deref_mut() {
+            return fast.compute_constant_mut(param, Arg::Constants as u8, word);
         }
-        param < 64 && self.had[1].get(param as usize).is_some_and(|h| {
-            h.generation == self.generation[1] && h.kind == Some(Arg::Constants) && h.words().get(word as usize) == Some(&0)
-        })
+        let h = self.had[1].get_mut(param as usize)?;
+        if param >= 64 || h.generation != self.generation[1] || h.kind != Some(Arg::Constants) {
+            return None;
+        }
+        h.words_mut().get_mut(word as usize)
+    }
+
+    fn group_base_zero(&mut self, param: u32, word: u32) -> bool {
+        self.group_base(param, word).is_some_and(|v| *v == 0)
+    }
+
+    // Dispatch and the single-DISPATCH indirect signature do not modify
+    // root arguments. Leave the last base in place. The next full bind
+    // supplies USER_GROUP_BASE = 0 and can combine it with other changes.
+    fn end_split(&mut self, param: u32, word: u32, last: u32, restore: impl FnOnce()) {
+        if let Some(base) = self.group_base(param, word) {
+            *base = last;
+        } else {
+            restore();
+            self.forget(true, param);
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
@@ -7706,7 +7754,7 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if !self.quad_hidden && rects_eq(&self.scissors, rects) {
+        if rects_eq(&self.scissors, rects) {
             return;
         }
         self.quad_hidden = false;
@@ -7758,6 +7806,48 @@ impl State {
         self.host_roots[1] = 0;
     }
 
+    /// A graphics draw replaces the PSO but leaves the compute root and
+    /// its arguments intact. Use the same shadows as title commands so a
+    /// cut, heap switch, foreign pass or title dispatch cannot fool us.
+    /// The clamp owns its PSO and signature for the device lifetime.
+    pub(crate) fn bind_rect_expansion(
+        &mut self,
+        list: &HostList,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        constants: &[u32; 6],
+        [src, count]: [u64; 2],
+        dst: u64,
+    ) {
+        if list.pass_state_left() {
+            self.mark_replay_needed(true);
+        }
+        let signature = root.as_raw() as usize;
+        let pipeline = pso.as_raw() as usize;
+        self.bind_cache[1].key = None;
+        let epochs = (list.id(), list.indirect_epoch(), list.texture_writes());
+        // SAFETY: the caller resolved the two SRVs and reserved the output.
+        // The rectangle branch never accesses u1. Supply a valid UAV from
+        // this list's scratch, retained even if a later reservation grows it.
+        unsafe {
+            if self.host_roots[1] != signature || self.sent.epochs[1].0 != epochs.0 {
+                list.list.SetComputeRootSignature(root);
+                self.host_roots[1] = signature;
+                self.sent.begin(true, epochs);
+                self.sent.set(list, true, 4, Arg::Uav, dst);
+            }
+            if self.host_pipeline != pipeline {
+                list.list.SetPipelineState(pso);
+                self.host_pipeline = pipeline;
+            }
+            // The clamp uses root signature 1.0 (volatile descriptors/data).
+            self.sent.constants(list, true, 0, constants);
+            self.sent.set(list, true, 1, Arg::Srv, src);
+            self.sent.set(list, true, 2, Arg::Srv, count);
+            self.sent.set(list, true, 3, Arg::Uav, dst);
+        }
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is marked to be
@@ -7798,7 +7888,7 @@ impl State {
         self.input_index = None;
         self.host_topology = None;
         self.pending_replay = true;
-        self.dirty_targets |= dirty_targets;
+        self.dirty_targets = dirty_targets;
     }
 
     /// Replays deferred graphics fixed-function state onto `list` just before
@@ -7808,6 +7898,12 @@ impl State {
             return;
         }
         self.pending_replay = false;
+        // A new or reset direct list has no targets. A foreign pass may
+        // have left any OM state, even if a compute command intervened.
+        let fresh = !self.dirty_targets;
+        if fresh && let Some(fast) = self.sent.fast_mut() {
+            fast.set_om_empty();
+        }
         if self.topology_set {
             self.apply_topology(list);
         }
@@ -7829,13 +7925,13 @@ impl State {
         if !self.scissors.is_empty() {
             crate::draw::scissors(list, &self.scissors);
         }
-        if let Some(factor) = self.blend {
+        if let Some(factor) = self.blend.filter(|v| !fresh || !f32_array_eq(v, &[1.0; 4])) {
             crate::draw::blend_factor(list, Some(&factor));
         }
-        if let Some(reference) = self.stencil {
+        if let Some(reference) = self.stencil.filter(|&v| !fresh || v != 0) {
             crate::draw::stencil_ref(list, reference);
         }
-        if let Some([min, max]) = self.depth_bounds {
+        if let Some([min, max]) = self.depth_bounds.filter(|v| !fresh || !f32_array_eq(v, &[0.0, 1.0])) {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -8040,9 +8136,6 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
-        if std::mem::take(&mut self.quad_hidden) {
-            crate::draw::scissors(list, &self.scissors);
-        }
         let (p, hide) = self.quad_pipeline_hiding(p);
         if !self.bind(list, p, false) {
             #[cfg(feature = "diagnostics")]
@@ -8054,7 +8147,9 @@ impl State {
             my_counter_shard().failed(path, PrepFailure::Geometry);
             return false;
         }
-        if hide {
+        // Consecutive hidden draws need neither a restore nor another
+        // empty scissor. A replay or changed scissor reset the shadow.
+        if hide && !self.quad_hidden {
             // The title's mask leaves at most one pixel of each quad and the
             // variant that applies it is still being made: the draw runs its
             // vertex stage (what it stores still lands) and draws no pixel,
@@ -8063,6 +8158,9 @@ impl State {
             let rects = [empty; 16];
             crate::draw::scissors(list, &rects[..self.scissors.len().clamp(1, 16)]);
             self.quad_hidden = true;
+        } else if !hide && self.quad_hidden {
+            crate::draw::scissors(list, &self.scissors);
+            self.quad_hidden = false;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -8172,7 +8270,7 @@ impl State {
             // (holes as zero views); else the span of the slots recorded
             // again, the slots between them as they are on the host list.
             if let Some(span) = vertex_span(fresh, slots, todo)
-                && (!ia_dedup() || vi.vertex_needs_set(list_id, span.clone()))
+                && let Some(span) = (if ia_dedup() { vi.vertex_changes(list_id, span) } else { Some(span) })
             {
                 let from = span.start as u32;
                 // SAFETY: an open list; the views name live host buffers.
@@ -10157,18 +10255,17 @@ impl State {
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
                 unsafe {
-                    let mut base = 0;
-                    while base < x {
+                    for part in 0..x.div_ceil(crate::indirect::PART) {
+                        let base = part * crate::indirect::PART;
                         if base != 0 || !self.sent.group_base_zero(param, dword) {
                             list.list.SetComputeRoot32BitConstant(param, base, dword);
                         }
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    let last = (x - 1) / crate::indirect::PART * crate::indirect::PART;
+                    self.sent.end_split(param, dword, last, || list.list.SetComputeRoot32BitConstant(param, 0, dword));
                 }
                 self.bind_cache[1].key = None;
-                self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
@@ -14826,23 +14923,28 @@ impl State {
             }
             let mut ran_compute = false;
             let resolved = if expand_rects {
-                let list_id = list.id();
-                let epoch = list.indirect_epoch();
-                let cached = self.rect_indirect_cache.as_ref().filter(|c| {
-                    c.list_id == list_id
-                        && c.epoch == epoch
-                        && c.kind == kind
-                        && c.stride == stride
-                        && c.max == max
-                        && c.arguments == arguments
-                        && c.count == count
-                });
-                if let Some(c) = cached {
-                    Some((Some(c.buffer.clone()), c.offset, DRAW, c.dst_stride))
+                let range = RectRange {
+                    refresh: list.refresh_key(),
+                    epoch: list.indirect_epoch(),
+                    shadow: args.id(),
+                    kind,
+                    stride,
+                    max,
+                    arguments,
+                    count: counter.as_ref().map(|(s, at)| (s.id(), *at)),
+                };
+                if let Some(c) = &self.rect_indirect_cache
+                    && let Some(first) = c.range.first_record(range)
+                {
+                    // The original buffer barrier already ordered this
+                    // range. Indexed records were packed to 16 bytes.
+                    let at = c.offset + first * u64::from(c.dst_stride);
+                    Some((Some(c.buffer.clone()), at, DRAW, c.dst_stride))
                 } else {
                     let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                     match crate::indirect::expand_rect_draw(
                         list,
+                        self,
                         (&args.buffer, offset),
                         count_arg,
                         kind,
@@ -14850,17 +14952,8 @@ impl State {
                         max,
                     ) {
                         Some((buf, off, dst_stride)) => {
-                            if max > 0 {
-                                ran_compute = true;
-                            }
                             self.rect_indirect_cache = Some(RectIndirectCache {
-                                list_id,
-                                epoch,
-                                kind,
-                                stride,
-                                max,
-                                arguments,
-                                count,
+                                range,
                                 buffer: buf.clone(),
                                 offset: off,
                                 dst_stride,
@@ -14908,7 +15001,8 @@ impl State {
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
-            // (A clamp, rect expansion, or check bound its own compute pipeline and root.)
+            // Rectangle expansion tracks its actual bindings in Sent.
+            // The split, guard and diagnostic check bypass that shadow.
             if ran_compute || checked {
                 self.host_compute_lost();
             }
@@ -15009,10 +15103,10 @@ impl State {
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                let last = (active_parts - 1) * crate::indirect::PART;
+                self.sent.end_split(param, dword, last, || list.list.SetComputeRoot32BitConstant(param, 0, dword));
             }
             self.bind_cache[1].key = None;
-            self.sent.forget(true, param);
         } else {
             unsafe {
                 list.list.ExecuteIndirect(
@@ -16272,6 +16366,55 @@ mod tests {
     }
 
     #[test]
+    fn rectangle_expansion_reuses_only_written_records_of_the_same_copies() {
+        let batch = RectRange {
+            refresh: (5, 1), epoch: 3, shadow: 7, kind: 1, stride: 20,
+            arguments: 0x1000, max: 8, count: None,
+        };
+        let tail = RectRange { arguments: 0x1000 + 6 * 20, max: 2, ..batch };
+        assert_eq!(batch.first_record(batch), Some(0));
+        assert_eq!(batch.first_record(tail), Some(6));
+        for miss in [
+            RectRange { max: 3, ..tail },
+            RectRange { max: 0, ..tail },
+            RectRange { arguments: 0xffc, ..tail },
+            RectRange { arguments: 0x1004, ..tail },
+            RectRange { arguments: u64::MAX, ..tail },
+            RectRange { refresh: (6, 1), ..tail },
+            RectRange { refresh: (5, 2), ..tail },
+            RectRange { epoch: 4, ..tail },
+            RectRange { shadow: 8, ..tail },
+            RectRange { kind: 0, ..tail },
+            RectRange { stride: 16, ..tail },
+            RectRange { count: Some((2, 4)), ..tail },
+        ] {
+            assert_eq!(batch.first_record(miss), None);
+        }
+        let counted = RectRange { count: Some((2, 4)), ..batch };
+        assert_eq!(counted.first_record(RectRange { max: 4, ..counted }), Some(0));
+        assert_eq!(counted.first_record(RectRange { count: counted.count, ..tail }), None);
+        assert_eq!(counted.first_record(RectRange { count: Some((3, 4)), ..counted }), None);
+        assert_eq!(counted.first_record(RectRange { count: Some((2, 8)), ..counted }), None);
+        assert_eq!(counted.first_record(batch), None);
+    }
+
+    #[test]
+    fn vertex_changes_trim_only_proven_equal_edges() {
+        let mut vi = VertexInput::default();
+        assert_eq!(vi.vertex_changes(1, 0..32), Some(0..32));
+        vi.views[31].BufferLocation = 512;
+        assert_eq!(vi.vertex_changes(1, 0..32), Some(31..32));
+        vi.views[4].StrideInBytes = 16;
+        vi.views[19].SizeInBytes = 12;
+        assert_eq!(vi.vertex_changes(1, 0..32), Some(4..20));
+        assert_eq!(vi.vertex_changes(1, 0..32), None);
+        assert_eq!(vi.vertex_changes(2, 7..9), Some(7..9));
+        assert_eq!(vi.vertex_changes(2, 6..10), Some(6..10));
+        vi.forget();
+        assert_eq!(vi.vertex_changes(2, 6..10), Some(6..10));
+    }
+
+    #[test]
     fn split_base_requires_a_known_compute_word_and_expires_on_replay() {
         for fast in [false, true] {
             let mut state = State::default();
@@ -16289,6 +16432,14 @@ mod tests {
                 assert!(!sent.group_base_zero(7, 2));
                 assert!(!sent.group_base_zero(64, 1));
             };
+            seed(&mut state.sent);
+            state.sent.end_split(7, 1, 65535, || panic!("known block"));
+            assert_eq!(state.sent.group_base(7, 1).copied(), Some(65535));
+            assert_eq!(state.sent.group_base(7, 0).copied(), Some(1));
+            let mut restored = false;
+            state.sent.end_split(7, 2, 65535, || restored = true);
+            assert!(restored);
+            assert!(state.sent.group_base(7, 1).is_none());
             seed(&mut state.sent);
             state.sent.forget(true, 7);
             assert!(!state.sent.group_base_zero(7, 1));
