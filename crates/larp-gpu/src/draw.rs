@@ -791,7 +791,7 @@ struct BindCache {
     refresh_on_rebind: bool,
     dirty_slots: u64,
     stages: [BindConstants; 2],
-    tables: smallvec::SmallVec<[PromotedTableSnapshot; 4]>,
+    tables: smallvec::SmallVec<[(u32, u64); 6]>,
 }
 
 #[derive(Default)]
@@ -816,13 +816,18 @@ impl BindConstants {
         }
         let mut changed = false;
         for &(i, slot, word) in &self.patches {
+            if self.slots != u64::MAX && dirty & Self::bit(u32::from(slot)) == 0 {
+                continue;
+            }
             let value = match roots.get(usize::from(slot)) {
                 Some(Root::Constants(words)) => words.get(word as usize).copied().unwrap_or(0),
                 _ => 0,
             };
             let old = &mut self.values[i as usize];
-            changed |= *old != value;
-            *old = value;
+            if *old != value {
+                changed = true;
+                *old = value;
+            }
         }
         changed
     }
@@ -853,8 +858,23 @@ impl BindCache {
         }
     }
 
+    // Transient refills already invalidate the bind key. Standing tables and
+    // promoted views can depend on the same persistent counter. Keep both
+    // versions if a write intervened so the next hit fails closed.
+    fn remember(&mut self, snapshots: &[PromotedTableSnapshot]) {
+        for snap in snapshots {
+            if snap.persistent {
+                let check = (snap.persistent_idx, snap.version);
+                // Bound the scan for unusually wide plans. Extra checks are safe.
+                if self.tables.spilled() || !self.tables.contains(&check) {
+                    self.tables.push(check);
+                }
+            }
+        }
+    }
+
     fn matches(&self, key: BindKey) -> bool {
-        self.key == Some(key) && persistent_tables_unchanged(&self.tables)
+        self.key == Some(key) && self.tables.iter().all(|&(idx, version)| crate::tablefill::writes(idx) == version)
     }
 
     fn eligible(stage: &crate::pipeline::host::Stage) -> bool {
@@ -8827,7 +8847,7 @@ impl State {
                 {
                     let entry = self.promoted_stage_cache.entry(set_idx, way_idx);
                     if fast_bind {
-                        self.bind_cache[ci].tables.extend_from_slice(&entry.tables[..usize::from(entry.table_count)]);
+                        self.bind_cache[ci].remember(&entry.tables[..usize::from(entry.table_count)]);
                     }
                     promoted_srv_shifts = entry.promoted_srv_shifts;
                     let srv_table_len = usize::from(entry.srv_table_len);
@@ -9234,7 +9254,7 @@ impl State {
                 );
                 fast_bind &= steady;
                 if fast_bind {
-                    self.bind_cache[ci].tables.extend_from_slice(&pending.tables[..usize::from(pending.table_count)]);
+                    self.bind_cache[ci].remember(&pending.tables[..usize::from(pending.table_count)]);
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -11290,6 +11310,9 @@ impl State {
     #[cfg(not(feature = "diagnostics"))]
     #[inline]
     fn mirror_samplers(&self, used: &[UsedResource], compute: bool, check_table: bool) {
+        // The stage plan can name many views in one non-sampler table.
+        // Cache only the base classification, never the sampler contents.
+        let mut view_table = None;
         let mut cached: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
         let roots = self.roots_ref(compute);
         let fast = fast_draw_bindings();
@@ -11300,9 +11323,13 @@ impl State {
             let (heap, host, resolved) = if let Some((heap, host, index)) = hit {
                 (heap, host, Some(index))
             } else {
+                if view_table == Some(table) {
+                    continue;
+                }
                 let key = if check_table { table } else { handle };
                 let Some((heap, index)) = self.heap_index(key) else { continue };
                 if check_table && !heap.samplers() {
+                    view_table = Some(table);
                     continue;
                 }
                 let Some(host) = heap.host() else { continue };
@@ -13681,7 +13708,7 @@ impl State {
             {
                 return false;
             }
-            self.bind_cache[ci].tables.push(snap);
+            self.bind_cache[ci].remember(std::slice::from_ref(&snap));
         }
         true
     }
@@ -14890,7 +14917,8 @@ impl State {
         };
         let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
-        if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
+        let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+        if !crate::indirect::aligned_offsets(offset, count_arg.map(|(_, at)| at)) {
             setup_failed("unaligned host argument or count offset");
             return false;
         }
@@ -14923,8 +14951,11 @@ impl State {
             // with `record_check` in diagnostics builds.
             exempt = Some(crate::indirect::Bound::Screen);
         }
-        let parts = based
-            .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Acquire the split signature before recording the clamp. A cache
+        // hit needs neither a thread-local lookup nor another COM reference.
+        let parts = based.filter(|_| {
+            exempt.is_none() && self.ensure_signature(DISPATCH, crate::indirect::PART_BYTES as u32)
+        });
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -14950,7 +14981,6 @@ impl State {
                     let at = c.offset + first * u64::from(c.dst_stride);
                     Some((Some(c.buffer.clone()), at, DRAW, c.dst_stride))
                 } else {
-                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                     match crate::indirect::expand_rect_draw(
                         list,
                         self,
@@ -14983,7 +15013,6 @@ impl State {
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
-                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
                 crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
                     .map(|(b, o)| {
@@ -15022,14 +15051,9 @@ impl State {
             setup_failed("no host signature");
             return false;
         }
-        let sig_kind = if parts.is_some() { DISPATCH } else { exec_kind };
-        let sig_stride = if parts.is_some() { crate::indirect::PART_BYTES as u32 } else { exec_stride };
-        if self.last_sig.2.is_none() || self.last_sig.0 != sig_kind || self.last_sig.1 != sig_stride {
-            let Some(sig) = host_signature_cloned(sig_kind, sig_stride) else {
-                setup_failed("no host signature");
-                return false;
-            };
-            self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
+        if parts.is_none() && !self.ensure_signature(exec_kind, exec_stride) {
+            setup_failed("no host signature");
+            return false;
         }
         let ran = match exec_kind {
             DRAW | INDEXED | MESH => self.prepare_with(
@@ -15123,8 +15147,8 @@ impl State {
                     max,
                     bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    count_arg.map(|(buffer, _)| buffer),
+                    count_arg.map_or(0, |(_, at)| at),
                 )
             }
         }
@@ -15275,26 +15299,27 @@ thread_local! {
     static HOST_SIGNATURES: std::cell::RefCell<HostSignatures> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Ensures the host command signature for `(kind, stride)` exists in this
-/// thread's cache without cloning its COM interface.
-fn has_host_signature(kind: u32, stride: u32) -> bool {
-    if HOST_SIGNATURES.with_borrow(|m| m.iter().any(|(k, _)| *k == (kind, stride))) {
-        return true;
+impl State {
+    fn ensure_signature(&mut self, kind: u32, stride: u32) -> bool {
+        if self.last_sig.0 == kind && self.last_sig.1 == stride && self.last_sig.2.is_some() {
+            return true;
+        }
+        let Some(sig) = host_signature_cloned(kind, stride) else { return false };
+        self.last_sig = (kind, stride, Some(CachedSig(sig)));
+        true
     }
-    let Some(signature) = host_signature_made(kind, stride) else {
-        return false;
-    };
-    HOST_SIGNATURES.with_borrow_mut(|m| m.push(((kind, stride), signature)));
-    true
 }
 
 /// Returns a cloned host command signature for `(kind, stride)` from the
 /// thread-local cache (creating once under the global lock on first sight).
 fn host_signature_cloned(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    if !has_host_signature(kind, stride) {
-        return None;
+    let cached = HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    if cached.is_some() {
+        return cached;
     }
-    HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()))
+    let signature = host_signature_made(kind, stride)?;
+    HOST_SIGNATURES.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    Some(signature)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
@@ -16542,6 +16567,28 @@ mod tests {
         state.bind_cache[0].key = Some(key);
         state.set_view(false, 0, 0x1000, 256);
         assert!(!state.bind_cache[0].matches(key));
+    }
+
+    #[test]
+    fn fast_bind_keeps_distinct_persistent_versions_across_stages() {
+        let mut cache = BindCache::default();
+        let snap = PromotedTableSnapshot { persistent: true, persistent_idx: 7, version: 3, ..Default::default() };
+        cache.remember(&[snap, PromotedTableSnapshot::default()]);
+        cache.remember(&[
+            PromotedTableSnapshot { slot: 2, ..snap },
+            PromotedTableSnapshot { version: 4, ..snap },
+            PromotedTableSnapshot { persistent_idx: 8, ..snap },
+        ]);
+        assert_eq!(&cache.tables[..], &[(7, 3), (7, 4), (8, 3)]);
+    }
+
+    #[test]
+    fn constant_patch_reads_only_dirty_slots() {
+        let mut stage = BindConstants {
+            param: 0, slots: 3, values: vec![1, 2], patches: vec![(0, 0, 0), (1, 1, 0)],
+        };
+        assert!(stage.patch(&[], 2));
+        assert_eq!(stage.values, [1, 0]);
     }
 
     #[test]

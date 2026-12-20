@@ -67,6 +67,10 @@ fn copy_fills<G>(
     mut mapped: impl FnMut(Fill),
 ) {
     while let Some(&(_, mut start, len)) = fills.first() {
+        if fills.len() == 1 {
+            mapped(fills[0]);
+            return;
+        }
         let mut n = 1;
         let mut copied = 0;
         if len != 0 && let Some(mut end) = start.checked_add(len) {
@@ -329,6 +333,14 @@ mod tests {
         let capacity = close.fills.capacity();
         close.run(true);
         assert_eq!(close.fills.capacity(), capacity);
+    }
+
+    #[test]
+    fn lone_fill_uses_one_mapped_read_without_a_range_proof() {
+        let fill = (32, 128, 16);
+        let mut copied = Vec::new();
+        copy_fills::<()>(&[fill], |_, _| unreachable!(), |_| unreachable!(), |f| copied.push(f));
+        assert_eq!(copied, [fill]);
     }
 
     #[test]
