@@ -134,9 +134,9 @@ float3 reconstruct_ray(float2 ndc, float2 cam16, float4 cam24, float3 cam40)
         mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z)));
 }
 
-uint pack_rgb9e5(float3 rgb)
+// Input already clamped by finite_radiance to the RGB9E5 range.
+uint pack_rgb9e5(float3 c)
 {
-    float3 c = min(max(rgb, 0.0f), 65408.0f);
     float maxC = max(1.52587891e-05f, max(c.x, max(c.y, c.z)));
     uint e = (asuint(maxC) + 125845504u) & 2139095040u;
     float bias = asfloat(e);
@@ -200,11 +200,11 @@ float3 safe_normalize(float3 v, float3 fallback)
 }
 
 // Radiance for an HDR target: a texel with any non-finite channel is written as 0, finite values are
-// clamped to [0, 65504] (bit-identical for in-range values).
-float3 finite_radiance(float3 c)
+// clamped to the destination range (65408 for RGB9E5, 65504 for half).
+float3 finite_radiance(float3 c, float limit = 65504.0f)
 {
     bool ok = all(isfinite(c));
-    return ok ? min(max(c, 0.0f), 65504.0f) : float3(0.0f, 0.0f, 0.0f);
+    return select(ok, min(max(c, 0.0f), limit), float3(0.0f, 0.0f, 0.0f));
 }
 
 struct CamBasis
@@ -314,8 +314,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // 128x128x8 blue noise volume.
     uint noiseIdx  = (pixX & 127u) | ((pixY << 7u) & 16256u) | ((frameIndex << 14u) & 114688u);
     uint3 noise = unpack_u8u32(asuint(noiseBuf[noiseIdx].x)).xyz;
-    float2 bnXY = ((float2(noise.xy) + 0.5f) * 0.00390625f) * 2.0f - 1.0f;
-    uint   bnZBits = asuint(((float)noise.z + 0.5f) * 0.00390625f);
+    // Byte centers are exact binary fractions: (2*n - 255)/256 and (2*n + 1)/512.
+    float2 bnXY = mad(float2(noise.xy), 0.0078125f, -0.99609375f);
+    uint   bnZBits = asuint(mad((float)noise.z, 0.00390625f, 0.001953125f));
 
     // Load GI grid dimensions.
     const uint giBias = srv_bias(shifts, 1u);
@@ -434,14 +435,16 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                     // Only choose a slot when the key beats the minimum.
                     // Weights are nonnegative. Ties go to the first slot.
                     float key = exp2(log2(u) / w);
-                    float minW = min(min(topWeight.x, topWeight.y), min(topWeight.z, topWeight.w));
+                    float minXY = min(topWeight.x, topWeight.y);
+                    float minW = min(minXY, min(topWeight.z, topWeight.w));
                     if (key > minW)
                     {
-                        uint minSlot = select(topWeight.x == minW, 0u,
-                                       select(topWeight.y == minW, 1u,
-                                       select(topWeight.z == minW, 2u, 3u)));
-                        topIdx    = select(uint4(0u, 1u, 2u, 3u) == minSlot, (int)probeIdx, topIdx);
-                        topWeight = select(uint4(0u, 1u, 2u, 3u) == minSlot, w,             topWeight);
+                        bool xy = minXY == minW;
+                        bool x = topWeight.x == minW;
+                        bool z = topWeight.z == minW;
+                        bool4 replaceSlot = bool4(x, and(xy, !x), and(!xy, z), !or(xy, z));
+                        topIdx    = select(replaceSlot, (int)probeIdx, topIdx);
+                        topWeight = select(replaceSlot, w,             topWeight);
                     }
                 }
 
@@ -654,8 +657,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float  tMask  = saturate(hfTex1 * gi1944.w);
     float3 hfTint = lerp(1.0f, tintC, tMask * (1.0f - tHeight));
 
-    float3 diffFinal = finite_radiance((diffIrr * hfTint) * expCur.y);
-    if ((tail & 2u) != 0u)
+    bool packed = (tail & 2u) != 0u;
+    float3 diffFinal = finite_radiance((diffIrr * hfTint) * expCur.y, select(packed, 65408.0f, 65504.0f));
+    if (packed)
     {
         RWTexture2D<float4> outDiffP = uavTab1_480;
         outDiffP[pix] = asfloat(pack_rgb9e5(diffFinal)).xxxx;
@@ -679,7 +683,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
 
     uint3 selProbeRaw = 0u;
-    if ((lobes != 0u) | isEvenPix)
+    if (or(lobes != 0u, isEvenPix))
     {
         selProbeRaw = probeBuf.Load3(raw_off(probeBase, asuint(selectedProbe) * 12u));
     }
@@ -777,7 +781,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             // Work in base-level texels. Both resolutions are powers of two,
             // so scaling the clamp limits instead of the coordinates is exact.
             float2 tileUV = octUV * 8.0f;
-            float inset0 = 0.5f * (float)(1u << (uint)mip0);
+            // Add mip0 (0..2) directly to the exponent of 0.5.
+            float inset0 = asfloat(mad((uint)mip0, 0x00800000u, 0x3f000000u));
             float2 uv0 = (tileXY + clamp(tileUV, inset0, 8.0f - inset0)) * invAtlasSize;
             float3 s0rgb = probeAtlasTex.SampleLevel(s0, uv0, mip0).xyz;
 
