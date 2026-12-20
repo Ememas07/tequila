@@ -867,6 +867,8 @@ pub(crate) struct PlacedFootprint {
 #[derive(Clone, Copy)]
 pub(crate) struct ReadbackRows {
     pub(crate) row: usize,
+    first_line: usize,
+    column: usize,
     rows: usize,
     slices: usize,
     slice_rows: usize,
@@ -878,14 +880,15 @@ impl ReadbackRows {
     pub(crate) fn offsets(self) -> impl Iterator<Item = (usize, usize)> {
         (0..self.slices).flat_map(move |slice| {
             (0..self.rows).map(move |line| {
-                let index = slice * self.slice_rows + line;
-                (index * self.host_pitch, index * self.title_pitch)
+                let index = self.first_line + slice * self.slice_rows + line;
+                (index * self.host_pitch + self.column, index * self.title_pitch + self.column)
             })
         })
     }
 
     pub(crate) fn span(self) -> usize {
-        ((self.slices - 1) * self.slice_rows + self.rows - 1) * self.title_pitch + self.row
+        (self.first_line + (self.slices - 1) * self.slice_rows + self.rows - 1) * self.title_pitch
+            + self.column + self.row
     }
 }
 
@@ -900,11 +903,13 @@ impl PlacedFootprint {
 
     /// For a read back through a host buffer: this footprint at offset 0
     /// with 256-byte pitched rows, its size and the rows to land.
-    pub(crate) fn host_rows(&self, region: Option<[u32; 6]>) -> Option<(PlacedFootprint, u64, ReadbackRows)> {
+    pub(crate) fn host_rows(&self, [x, y, z]: [u32; 3], [w, h, d]: [u32; 3]) -> Option<(PlacedFootprint, u64, ReadbackRows)> {
         let (element, block) = element(self.format)?;
-        let [x, y, z, right, bottom, back] = region.unwrap_or([0, 0, 0, self.width, self.height, self.depth]);
-        let (w, h, d) = (right.checked_sub(x)?, bottom.checked_sub(y)?, back.checked_sub(z)?);
-        if w == 0 || h == 0 || d == 0 || w > self.width || h > self.height || d > self.depth {
+        if w == 0 || h == 0 || d == 0 || z.checked_add(d)? > self.depth
+            || !u64::from(x).is_multiple_of(block) || !u64::from(y).is_multiple_of(block)
+            || u64::from(x.checked_add(w)?).div_ceil(block) > u64::from(self.width).div_ceil(block)
+            || u64::from(y.checked_add(h)?).div_ceil(block) > u64::from(self.height).div_ceil(block)
+        {
             return None;
         }
         let slice_rows = u64::from(self.height).div_ceil(block);
@@ -923,6 +928,8 @@ impl PlacedFootprint {
         u64::from(self.row_pitch).checked_mul(lines)?;
         let rows = ReadbackRows {
             row: (u64::from(w).div_ceil(block) * element) as usize,
+            first_line: (u64::from(z) * slice_rows + u64::from(y) / block) as usize,
+            column: (u64::from(x) / block * element) as usize,
             rows: u64::from(h).div_ceil(block) as usize,
             slices: d as usize,
             slice_rows: slice_rows as usize,
@@ -4495,7 +4502,7 @@ mod placed_mip_tests {
     #[test]
     fn boxed_readback_preserves_row_tails_and_slice_gaps() {
         let dst = PlacedFootprint { offset: 32, format: 28, width: 80, height: 4, depth: 3, row_pitch: 336 };
-        let (host, size, rows) = dst.host_rows(Some([9, 3, 1, 11, 5, 3])).unwrap();
+        let (host, size, rows) = dst.host_rows([0; 3], [2, 2, 2]).unwrap();
         assert_eq!((host.offset, host.row_pitch, size), (0, 512, 6144));
         assert_eq!(rows.row, 8);
         assert_eq!(rows.span(), 1688);
@@ -4511,15 +4518,38 @@ mod placed_mip_tests {
     }
 
     #[test]
+    fn smaller_mip_lands_only_at_the_requested_destination() {
+        let dst = PlacedFootprint { offset: 512, format: 28, width: 80, height: 4, depth: 3, row_pitch: 336 };
+        let (_, size, rows) = dst.host_rows([78, 2, 1], [2, 2, 2]).unwrap();
+        assert_eq!(rows.offsets().collect::<Vec<_>>(), [(3384, 2328), (3896, 2664), (5432, 3672), (5944, 4008)]);
+        assert_eq!(rows.span() as u64, dst.bytes().unwrap());
+        let mut title = vec![0xff; rows.span()];
+        let mut staging = vec![0; size as usize];
+        for (src, dst) in rows.offsets() {
+            staging[src..src + 8].fill(42);
+            title[dst..dst + rows.row].copy_from_slice(&staging[src..src + rows.row]);
+        }
+        assert_eq!(title.iter().filter(|&&b| b == 42).count(), 32);
+        assert!(!title.contains(&0));
+        for origin in [[79, 2, 1], [78, 3, 1], [78, 2, 2], [u32::MAX, 0, 0]] {
+            assert!(dst.host_rows(origin, [2, 2, 2]).is_none());
+        }
+    }
+
+    #[test]
     fn readback_uses_block_rows_and_checks_box_extents() {
         let dst = PlacedFootprint { offset: 0, format: 71, width: 16, height: 12, depth: 1, row_pitch: 48 };
-        let (_, _, full) = dst.host_rows(None).unwrap();
+        let (_, _, full) = dst.host_rows([0; 3], [16, 12, 1]).unwrap();
         assert_eq!((full.row, full.span()), (32, 128));
-        let (_, _, part) = dst.host_rows(Some([4, 0, 0, 12, 8, 1])).unwrap();
+        let (_, _, part) = dst.host_rows([0; 3], [8, 8, 1]).unwrap();
         assert_eq!((part.row, part.span()), (16, 64));
         assert_eq!(part.offsets().collect::<Vec<_>>(), [(0, 0), (256, 48)]);
-        assert!(dst.host_rows(Some([0, 0, 0, 20, 8, 1])).is_none());
-        assert!(dst.host_rows(Some([0, 0, 0, 4, 4, 0])).is_none());
+        assert!(dst.host_rows([0; 3], [20, 8, 1]).is_none());
+        assert!(dst.host_rows([0; 3], [4, 4, 0]).is_none());
+        let (_, _, shifted) = dst.host_rows([4, 4, 0], [8, 8, 1]).unwrap();
+        assert_eq!(shifted.offsets().collect::<Vec<_>>(), [(264, 56), (520, 104)]);
+        assert_eq!(shifted.span(), 120);
+        assert!(dst.host_rows([2, 4, 0], [8, 8, 1]).is_none());
     }
     use windows::Win32::Graphics::Direct3D12::*;
 
