@@ -1,4 +1,4 @@
-//! `LARP_SUBMIT_AHEAD` (on by default via [`DEFAULT_ON`]; `0`, `off`, `false`
+//! `LARP_SUBMIT_AHEAD` (off by default since 0.5.1, RT misses when a TLAS outran a detached BLAS; via [`DEFAULT_ON`]; `0`, `off`, `false`
 //! or `no` turns it off): offloads the title's queue submissions and
 //! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
 //! (`larp-submit-ahead`), preserving strict call order while letting the
@@ -80,7 +80,7 @@ use std::time::{Duration, Instant};
 /// then wait for their translation on the worker (`LARP_SUBMIT_AHEAD_WAIT`
 /// unset): the A/B-tested pair (`=1` with `=worker`) becomes the default
 /// when this is `true`. Explicit values win either way.
-const DEFAULT_ON: bool = true;
+const DEFAULT_ON: bool = false;
 
 /// How long `larp-submit-ahead` spins for the next call once its line runs
 /// dry, before it parks ([`Spin`]).
@@ -856,11 +856,11 @@ mod tests {
         }
     }
 
-    /// Submit ahead defaults on via [`DEFAULT_ON`]; explicit values win over
+    /// Submit ahead follows [`DEFAULT_ON`] (off); explicit values win over
     /// either default (`LARP_SUBMIT_AHEAD=0` restores synchronous submission).
     #[test]
     fn submit_ahead_default_is_one_constant_and_explicit_values_win() {
-        assert!(DEFAULT_ON, "promoted after DTVC A/B win; explicit =0 restores sync");
+        assert!(!DEFAULT_ON, "0.5.1: off, a TLAS could outrun a detached BLAS (RT misses); =1 opts in");
         for default in [false, true] {
             assert_eq!(switch(None, default), default);
             assert!(switch(Some("1"), default) && switch(Some(" yes "), default));
