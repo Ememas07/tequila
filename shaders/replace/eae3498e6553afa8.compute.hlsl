@@ -135,14 +135,13 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         if ((val & 1u) != 0u)
         {
             const uint flag8 = (flags >> 4u) & 16u;
-            const bool b10   = ((val >> 10u) & 1u) != 0u;
             const bool b11   = ((val >> 11u) & 1u) != 0u;
             const bool condX = ((val | flag8) & 528u) == 16u;
 
-            // Select one-hot bins directly, then shift into the upper bank.
-            const uint bit1Clear = b10 ? 64u : (condX ? 8u : 2u);
-            const uint bit1Set = b10 ? (condX ? 32u : 16u) : (condX ? 4u : 1u);
-            mask = ((val & 2u) == 0u ? bit1Clear : bit1Set) << (b11 ? 9u : 0u);
+            // Bin numbers in nibbles indexed by (bit10, bit1), low nibble first.
+            uint shift = ((val >> 7u) & 8u) | ((val & 2u) << 1u);
+            uint bin = ((condX ? 0x5623u : 0x4601u) >> shift) & 7u;
+            mask = 1u << (bin + (b11 ? 9u : 0u));
 
             if ((val & 8196u) != 0u)
             {
