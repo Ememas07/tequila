@@ -224,4 +224,5 @@ export default {
   "Import": "가져오기",
   "Settings exported to {0}": "설정을 {0}(으)로 내보냈습니다",
   "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "그래픽 설정 {0}개와 실행 옵션 {1}개를 가져왔습니다. 이전 설정은 백업되었습니다.",
+  "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset.": "Series S는 VRAM을 덜 사용해 60 FPS 달성이 쉽고, Series X는 더 높은 콘솔 프리셋을 사용합니다. PS5 Pro는 60 FPS에 맞춘 RTX 프리셋을 적용합니다.",
 } satisfies Record<string, string>

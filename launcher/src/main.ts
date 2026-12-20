@@ -1567,6 +1567,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta): string {
       field.choices.map(([v, l]) => ({ value: v, label: l })),
       dim.disabled,
     )
+    if (field.key === 'console') controlHtml = `<div class="console-pair">${controlHtml}${renderPs5ProPill()}</div>`
   } else if (field.control === 'select' && field.choices) {
     cellClass += ' wide'
     controlHtml = `
@@ -1695,7 +1696,6 @@ function renderShareSettings(): string {
       <div class="callout-actions">
         <button type="button" class="btn sm" data-action="export-settings"${disabled}>${icons.upload}<span>Export</span></button>
         <button type="button" class="btn sm primary" data-action="import-settings"${disabled}>${icons.download}<span>Import</span></button>
-        ${hasSettingsBackup ? `<button type="button" class="btn sm" id="restore-settings-backup" data-action="restore-settings-backup"${disabled}>Restore Previous</button>` : ''}
       </div>
     </div>`
 }

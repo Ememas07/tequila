@@ -224,4 +224,5 @@ export default {
   "Import": "İçe aktar",
   "Settings exported to {0}": "Ayarlar {0} konumuna aktarıldı",
   "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "{0} grafik ayarı ve {1} başlatma seçeneği içe aktarıldı. Önceki ayarlarınız yedeklendi.",
+  "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset.": "Series S daha az VRAM kullanır ve 60 FPS'ye daha kolay ulaşır; Series X daha yüksek konsol ön ayarları kullanır. PS5 Pro, 60 FPS için ayarlanmış bir RTX ön ayarı uygular.",
 } satisfies Record<string, string>

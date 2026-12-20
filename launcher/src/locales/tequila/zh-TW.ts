@@ -224,4 +224,5 @@ export default {
   "Import": "匯入",
   "Settings exported to {0}": "設定已匯出到 {0}",
   "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "已匯入 {0} 項畫面設定與 {1} 項啟動選項。先前的設定已備份。",
+  "Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset.": "Series S 佔用的視訊記憶體較少，更容易達到 60 FPS；Series X 使用更高的主機畫質預設。PS5 Pro 會套用針對 60 FPS 調校的 RTX 預設。",
 } satisfies Record<string, string>
