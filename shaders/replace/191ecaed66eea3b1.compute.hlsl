@@ -317,51 +317,64 @@ float eval_contact_step(
 [numthreads(256, 1, 1)]
 void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 {
-    // List words of the views (table, descriptor byte offset), each read once.
+    // stage_lists packs one dword per 32-byte descriptor in the scratch
+    // chunk. Group only consecutive entries, without reading any gaps.
     uint e_0_60  = list_word(0u, 0x60u);
     uint e_0_a0  = list_word(0u, 0xa0u);
-    uint e_0_120 = list_word(0u, 0x120u);
-    uint e_0_140 = list_word(0u, 0x140u);
+    uint2 list_0_120 = table_lists.Load2(((table_base(0u) + 0x120u) >> 5u) << 2u);
+    uint e_0_120 = list_0_120.x;
+    uint e_0_140 = list_0_120.y;
     uint e_0_1e0 = list_word(0u, 0x1e0u);
     uint e_0_220 = list_word(0u, 0x220u);
     uint e_0_260 = list_word(0u, 0x260u);
     uint e_0_2c0 = list_word(0u, 0x2c0u);
-    uint e_0_320 = list_word(0u, 0x320u);
-    uint e_0_340 = list_word(0u, 0x340u);
-    uint e_0_360 = list_word(0u, 0x360u);
-    uint e_0_380 = list_word(0u, 0x380u);
-    uint e_0_3c0 = list_word(0u, 0x3c0u);
-    uint e_0_3e0 = list_word(0u, 0x3e0u);
-    uint e_0_420 = list_word(0u, 0x420u);
-    uint e_0_440 = list_word(0u, 0x440u);
-    uint e_0_480 = list_word(0u, 0x480u);
-    uint e_0_4a0 = list_word(0u, 0x4a0u);
-    uint e_0_4c0 = list_word(0u, 0x4c0u);
-    uint e_0_4e0 = list_word(0u, 0x4e0u);
-    uint e_0_520 = list_word(0u, 0x520u);
-    uint e_0_540 = list_word(0u, 0x540u);
-    uint e_0_560 = list_word(0u, 0x560u);
+    uint4 list_0_320 = table_lists.Load4(((table_base(0u) + 0x320u) >> 5u) << 2u);
+    uint e_0_320 = list_0_320.x;
+    uint e_0_340 = list_0_320.y;
+    uint e_0_360 = list_0_320.z;
+    uint e_0_380 = list_0_320.w;
+    uint2 list_0_3c0 = table_lists.Load2(((table_base(0u) + 0x3c0u) >> 5u) << 2u);
+    uint e_0_3c0 = list_0_3c0.x;
+    uint e_0_3e0 = list_0_3c0.y;
+    uint2 list_0_420 = table_lists.Load2(((table_base(0u) + 0x420u) >> 5u) << 2u);
+    uint e_0_420 = list_0_420.x;
+    uint e_0_440 = list_0_420.y;
+    uint4 list_0_480 = table_lists.Load4(((table_base(0u) + 0x480u) >> 5u) << 2u);
+    uint e_0_480 = list_0_480.x;
+    uint e_0_4a0 = list_0_480.y;
+    uint e_0_4c0 = list_0_480.z;
+    uint e_0_4e0 = list_0_480.w;
+    uint3 list_0_520 = table_lists.Load3(((table_base(0u) + 0x520u) >> 5u) << 2u);
+    uint e_0_520 = list_0_520.x;
+    uint e_0_540 = list_0_520.y;
+    uint e_0_560 = list_0_520.z;
     uint e_0_5e0 = list_word(0u, 0x5e0u);
-    uint e_0_680 = list_word(0u, 0x680u);
-    uint e_0_6a0 = list_word(0u, 0x6a0u);
+    uint2 list_0_680 = table_lists.Load2(((table_base(0u) + 0x680u) >> 5u) << 2u);
+    uint e_0_680 = list_0_680.x;
+    uint e_0_6a0 = list_0_680.y;
     uint e_0_6e0 = list_word(0u, 0x6e0u);
-    uint e_0_720 = list_word(0u, 0x720u);
-    uint e_0_740 = list_word(0u, 0x740u);
-    uint e_0_760 = list_word(0u, 0x760u);
-    uint e_0_780 = list_word(0u, 0x780u);
-    uint e_0_7c0 = list_word(0u, 0x7c0u);
-    uint e_0_7e0 = list_word(0u, 0x7e0u);
-    uint e_0_840 = list_word(0u, 0x840u);
-    uint e_0_860 = list_word(0u, 0x860u);
-    uint e_0_880 = list_word(0u, 0x880u);
-    uint e_0_8a0 = list_word(0u, 0x8a0u);
-    uint e_1_0   = list_word(1u, 0x0u);
-    uint e_1_20  = list_word(1u, 0x20u);
+    uint4 list_0_720 = table_lists.Load4(((table_base(0u) + 0x720u) >> 5u) << 2u);
+    uint e_0_720 = list_0_720.x;
+    uint e_0_740 = list_0_720.y;
+    uint e_0_760 = list_0_720.z;
+    uint e_0_780 = list_0_720.w;
+    uint2 list_0_7c0 = table_lists.Load2(((table_base(0u) + 0x7c0u) >> 5u) << 2u);
+    uint e_0_7c0 = list_0_7c0.x;
+    uint e_0_7e0 = list_0_7c0.y;
+    uint4 list_0_840 = table_lists.Load4(((table_base(0u) + 0x840u) >> 5u) << 2u);
+    uint e_0_840 = list_0_840.x;
+    uint e_0_860 = list_0_840.y;
+    uint e_0_880 = list_0_840.z;
+    uint e_0_8a0 = list_0_840.w;
+    uint2 list_1_0 = table_lists.Load2((table_base(1u) >> 5u) << 2u);
+    uint e_1_0 = list_1_0.x;
+    uint e_1_20 = list_1_0.y;
     uint e_1_80  = list_word(1u, 0x80u);
-    uint e_1_c0  = list_word(1u, 0xc0u);
-    uint e_1_e0  = list_word(1u, 0xe0u);
-    uint e_1_100 = list_word(1u, 0x100u);
-    uint e_1_120 = list_word(1u, 0x120u);
+    uint4 list_1_c0 = table_lists.Load4(((table_base(1u) + 0xc0u) >> 5u) << 2u);
+    uint e_1_c0 = list_1_c0.x;
+    uint e_1_e0 = list_1_c0.y;
+    uint e_1_100 = list_1_c0.z;
+    uint e_1_120 = list_1_c0.w;
 
     uint sh_0_60  = view_shift(e_0_60);
     uint sh_0_120 = view_shift(e_0_120);
@@ -433,10 +446,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
     {
         bool enter_shadow = false;
         // ---- G-buffer loads & ray/normal reconstruction (0x0158..0x03dc) ----
-        float px_f = float(int(px));
-        float py_f = float(int(py));
-        uint  px_u = uint(px_f);
-        uint  py_u = uint(py_f);
+        // Eight tile bits plus four local bits fit exactly in FP32.
+        float px_f = float(px);
+        float py_f = float(py);
         float uv_x = mul_legacy(inv_w, fadd(0.5f, px_f));
         float uv_y = mul_legacy(inv_h, fadd(0.5f, py_f));
         float ndc_x = fmad(uv_x, 2.0f, -1.0f);
@@ -474,7 +486,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
         float s88_slope = view_float(raw_const(e_0_140, sh_0_140, 308u), 0u);
 
-        int3 pix_coord = int3(uint2(px_u, py_u), 0);
+        int3 pix_coord = int3(uint2(px, py), 0);
         float4 gb680 = tex(e_0_680).Load(pix_coord);
         float  gb3c0_w = tex(e_0_3c0).Load(pix_coord).w;
         float4 gb560 = tex(e_0_560).Load(pix_coord);
@@ -508,23 +520,21 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         float max_y_f = fadd(target_h, -1.0f);
         uint  max_x_i = uint(int(max_x_f));
         uint  max_y_i = uint(int(max_y_f));
-        float px_u_f = float(int(px_u));
-        float py_u_f = float(int(py_u));
 
-        uint dx_step = (px_u_f == max_x_f) ? 0xffffffffu : 1u;
-        uint dy_step = (py_u_f == max_y_f) ? 0xffffffffu : 1u;
+        uint dx_step = (px_f == max_x_f) ? 0xffffffffu : 1u;
+        uint dy_step = (py_f == max_y_f) ? 0xffffffffu : 1u;
         bool flip_geo_n = (dx_step != dy_step);
 
-        uint nx_x = med3_i32(dx_step + px_u, 0u, max_x_i);
-        uint nx_y = med3_i32(py_u, 0u, max_y_i);
-        uint ny_x = med3_i32(px_u, 0u, max_x_i);
-        uint ny_y = med3_i32(dy_step + py_u, 0u, max_y_i);
+        uint nx_x = med3_i32(dx_step + px, 0u, max_x_i);
+        uint nx_y = med3_i32(py, 0u, max_y_i);
+        uint ny_x = med3_i32(px, 0u, max_x_i);
+        uint ny_y = med3_i32(dy_step + py, 0u, max_y_i);
 
         float d_nx = tex(e_0_540).Load(int3(uint2(nx_x, nx_y), 0)).x;
         float d_ny = tex(e_0_540).Load(int3(uint2(ny_x, ny_y), 0)).x;
 
-        float ndc_x0 = fmad(fmul(fadd(px_u_f, 0.5f), 2.0f), inv_w, -1.0f);
-        float ndc_y0 = fmad(fneg(fmul(fadd(py_u_f, 0.5f), 2.0f)), inv_h, 1.0f);
+        float ndc_x0 = fmad(fmul(fadd(px_f, 0.5f), 2.0f), inv_w, -1.0f);
+        float ndc_y0 = fmad(fneg(fmul(fadd(py_f, 0.5f), 2.0f)), inv_h, 1.0f);
         float ndc_x1 = fmad(fmul(float(int(dx_step)), 2.0f), inv_w, ndc_x0);
         float ndc_y1 = fmad(fneg(fmul(float(int(dy_step)), 2.0f)), inv_h, ndc_y0);
 
@@ -632,7 +642,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
             else
             {
                 // Region A2: Overlay / wetness / hair decal normal blending (0x0a10..0x0fdc).
-                uint lin_idx = uint(fmad(target_w, float(py_u), float(px_u)));
+                uint lin_idx = uint(fmad(target_w, float(py), float(px)));
                 uint mask_bit = (1u << (lin_idx & 31u)) & typed_x(e_0_a0, lin_idx >> 5u);
                 float4 gb480 = tex(e_0_480).Load(pix_coord);
                 float4 gb740 = tex(e_0_740).Load(pix_coord);
@@ -852,8 +862,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                 }
 
                 // ---- Blue noise & per-entity shadow flags (0x1250..0x1390) ----
-                uint pix_ix = uint(int(px_f));
-                uint pix_iy = uint(int(py_f));
                 float3 lpos = float3(
                     mul_legacy(z_eval, lray_x),
                     mul_legacy(z_eval, lray_y),
@@ -861,7 +869,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                 bool has_sub_m0 = (0.0f < v38_sub);
                 uint frame_id = view_dword(raw_const(e_0_140, sh_0_140, 1520u), 0u);
-                float bn_raw = tex_array(e_0_5e0).Load(int4(uint3(pix_ix & 63u, pix_iy & 63u, 0u), 0)).x;
+                float bn_raw = tex_array(e_0_5e0).Load(int4(uint3(px & 63u, py & 63u, 0u), 0)).x;
                 float jitter = fract_(fmad(0.618034f, float(frame_id & 0x3fu), bn_raw));
                 float turn = fsub(jitter, trunc_(jitter));
                 float j_sin = sin_turns(turn);
@@ -934,7 +942,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         uint allow_c0 = 0xffffffffu;
                         if (view_dword(raw_const(e_0_140, sh_0_140, 1324u), 0u) != 0x3f800000u)
                         {
-                            uint bit_idx = uint(target_w) * pix_iy + pix_ix;
+                            uint bit_idx = uint(target_w) * py + px;
                             uint word = view_dword(raw_at(e_0_220, sh_0_220, (bit_idx >> 5u) * STRIDE_0_220), 0u);
                             allow_c0 = ((word & (1u << (bit_idx & 31u))) != 0u) ? 0xffffffffu : 0u;
                         }
@@ -1124,7 +1132,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
 
                     float pen_mask = 1.0f;
                     if ((stencil_y & 8u) == 0u)
-                        pen_mask = tex(e_0_760).Load(int3(uint2(pix_ix, pix_iy), 0)).x;
+                        pen_mask = tex(e_0_760).Load(int3(uint2(px, py), 0)).x;
 
                     float pcss_blend = 0.0f;
                     if (0.0f < pen_mask)
@@ -1284,8 +1292,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                         if (flag_s89 == 0u)
                         {
                             uint2 jitter_words = view_words2(raw_const(e_0_140, sh_0_140, 1532u));
-                            float jx_raw = fmul(0.333333343f, float(jitter_words.x + px_u));
-                            float jy_raw = fmul(0.333333343f, float(jitter_words.y + py_u));
+                            float jx_raw = fmul(0.333333343f, float(jitter_words.x + px));
+                            float jy_raw = fmul(0.333333343f, float(jitter_words.y + py));
                             float jx_f = fract_(jx_raw);
                             float jx_s = (jx_raw >= fneg(jx_raw)) ? jx_f : fneg(jx_f);
                             float jy_f = fract_(jy_raw);
@@ -1304,8 +1312,8 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             float sa = sin_turns(half_ang);
                             float ca = cos_turns(half_ang);
 
-                            float pxf = float(px_u);
-                            float pyf = float(py_u);
+                            float pxf = float(px);
+                            float pyf = float(py);
                             uint x_m = uint(fmad(-1.05f, ca, pxf)) >> 1u;
                             uint x_p = uint(fmad( 1.05f, ca, pxf)) >> 1u;
                             uint x_s = uint(fmad( 1.05f, sa, pxf)) >> 1u;
@@ -1322,7 +1330,7 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             uint hs0 = asuint(tex(e_0_6e0).Load(int3(uint2(x_m, y_s), 0)).x);
                             uint hs2 = asuint(tex(e_0_6e0).Load(int3(uint2(x_p, y_m), 0)).x);
                             uint hs3 = asuint(tex(e_0_6e0).Load(int3(uint2(x_m, y_m), 0)).x);
-                            uint hsc = asuint(tex(e_0_6e0).Load(int3(uint2(px_u >> 1u, py_u >> 1u), 0)).x);
+                            uint hsc = asuint(tex(e_0_6e0).Load(int3(uint2(px >> 1u, py >> 1u), 0)).x);
 
                             float z_a = abs(z_eval);
                             float w0 = (0.075f > abs(fmad(fneg(z_a), rcp_(abs(hd0)), 1.0f))) ? 1.0f : 0.0f;
