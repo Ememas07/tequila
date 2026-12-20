@@ -113,10 +113,10 @@ float distort(uint2 pixel, float4 size, float z, uint bias, float2 dx, float2 dy
         // The first pair is a product, the next two accumulate with FMad.
         offset = -0.0;
         [loop]
-        for (uint row = 2; row < 11; row += 3)
+        for (uint i = 0; i < 3; ++i)
         {
-            float2 scale = row == 2 ? a : (row == 5 ? b : c);
-            float2 pair = noisePair(pos, layer[row], layer[row + 1]);
+            float2 scale = i == 0 ? a : (i == 1 ? b : c);
+            float2 pair = noisePair(pos, layer[3 * i + 2], layer[3 * i + 3]);
             offset = mad(pair, scale, offset);
         }
     }
@@ -192,12 +192,11 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint dispatch = group.x + ud[1].z;
     uint tile = asuint(tiles[min(grid.x * grid.y + (dispatch >> 2), 134217727u)].x);
-    // Gray-code the low dispatch bits for the U path (00, 01, 11, 10).
-    uint2 quadrant = uint2((dispatch << 3) ^ (dispatch << 2), dispatch << 2) & 8;
+    uint quadrant = dispatch & 3;
     // The two waves own disjoint rows. The original LDS atomic just
     // assigned them in arrival order and did not communicate pixel data.
     uint2 pixel = uint2((tile & 65535) * 2, (tile >> 16) * 2)
-                + quadrant
+                + uint2((quadrant == 1 || quadrant == 2) ? 8 : 0, (dispatch << 2) & 8)
                 + uint2(lane & 7, lane >> 3);
 
     uint sceneBias = (ud[1].w & 3) << 2;
@@ -214,6 +213,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint slice = scene.Load(1520 + sceneBias) & 7;
     uint index = (slice << 14) | ((pixel.y & 127) << 7) | (pixel.x & 127);
     uint seed = asuint(jitter[index].x);
+    float2 rnd = mad(1.0 / 256, float2(seed & 255, (seed >> 8) & 255) + 0.5, -0.5);
 
     // Read the full quad before the mask can disable any of its lanes.
     float2 origin = QuadReadLaneAt(uv, 0);
@@ -227,8 +227,6 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         fade = distort(pixel, size, z, sceneBias, dx, dy, uv, blend);
     }
 
-    // Keep only the packed seed across distortion. Byte centers are exact multiples of 1/512.
-    float2 rnd = mad(1.0 / 256, float2(seed & 255, (seed >> 8) & 255), -127.5 / 256);
     float2 tap = mad(frame[156].w, size.zw * rnd, uv);
     float3 farLayer = farColor.SampleLevel(linearClamp, tap, 0).rgb;
     float4 old = color[pixel];

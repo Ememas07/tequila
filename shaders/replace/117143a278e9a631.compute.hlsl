@@ -215,9 +215,10 @@ float3 bentNormal(uint2 pixel, float2 invSize, uint frame, float scale, float bi
     uint index = (pixel.x & 127) | ((pixel.y & 127) << 7) | ((frame & 7) << 14);
     uint bits = asuint(noise.Load(index).x);
     float rotation = (bits & 255) + 0.5f;
-    // Independent taps are (2 * byte + {1, 513}) / 1024, exact in FP32.
-    float jitterByte = (bits >> 8) & 255;
-    float2 taps = mad(jitterByte, 1.0f / 512, float2(1, 513) / 1024);
+    // Fold the half-step into the binary scale. Both the jitter and
+    // its second tap are exact for all 256 byte values.
+    float jitter = (((bits >> 8) & 255) + 0.5f) / 512;
+    float2 taps = float2(jitter, jitter + 0.5f);
     float2 radii = mad(taps * taps, radius, 1.3f);
     float a = rotation * (TAU / 1024);
     Slice first = integrate(s, normal, float2(cos(a), sin(a)), radii);
@@ -270,9 +271,9 @@ void addNeighbor(inout Filter f, uint i, float pairZ, float threshold)
     }
 }
 
-float maxAbs(float2 v)
+float maxAbs(float4 v)
 {
-    return max(abs(v.x), abs(v.y));
+    return max(max(max(abs(v.x), abs(v.y)), abs(v.z)), abs(v.w));
 }
 
 float historyConfidence(uint2 xy, float2 prevScale, float2 screen, float z, float invZ, float threshold, Filter f)
@@ -281,17 +282,10 @@ float historyConfidence(uint2 xy, float2 prevScale, float2 screen, float z, floa
     int2 ij = int2(prev);
     if (any(ij < 0) || !all(screen > float2(ij)))
         return 1;
-    uint4 depths = asuint(abs(history.GatherRed(historySampler, prevScale * prev)));
-    // Absolute IEEE magnitudes sort as uint, with every NaN above
-    // infinity. A single ordered comparison rejects any invalid tap.
-    uint2 high = max(depths.xy, depths.zw);
-    float hi = asfloat(max(high.x, high.y));
-    if (!(threshold > hi))
+    float4 depths = abs(history.GatherRed(historySampler, prevScale * prev));
+    if (!all(threshold > depths))
         return 1;
-    // Both translations are monotone, so the endpoints suffice for
-    // each maximum absolute error.
-    uint2 low = min(depths.xy, depths.zw);
-    float2 delta = float2(asfloat(min(low.x, low.y)), hi) - z;
+    float4 delta = depths - z;
     float err = min(maxAbs(delta) * invZ, maxAbs(ao[16].w + delta) * invZ);
     if (!(err < 0.125f))
         return 1;

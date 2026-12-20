@@ -3274,6 +3274,12 @@ macro_rules! plain {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        fn plain_name(op: u64) -> &'static str {
+            match op {
+                $(n if n == Plain::$op as u64 => stringify!($op),)*
+                _ => "UNKNOWN",
+            }
+        }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
@@ -3778,6 +3784,31 @@ fn at_slice<T>(w: &[u64], from: usize, count: usize) -> &[T] {
     unsafe { std::slice::from_raw_parts(w[from..].as_ptr().cast::<T>(), count) }
 }
 
+fn op_name(op: u64) -> &'static str {
+    match op {
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER",
+        BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS",
+        SCISSORS => "SCISSORS",
+        BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
+        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
+        INDEX_BUFFER => "INDEX_BUFFER",
+        VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS",
+        CLEAR_RTV => "CLEAR_RTV",
+        CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE",
+        TABLE => "TABLE",
+        ROOT_VIEW => "ROOT_VIEW",
+        _ => plain_name(op),
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -3785,6 +3816,8 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     let (mut calls, mut closed) = (0u64, false);
     let mut counts = ChunkCounts::default();
     let mut skip = abandoned.load(Acquire);
+    let trace_op_us = trace_us().min(4_000);
+    let trace_ops = trace_op_us > 0;
     // Helper re-borrows `back` freshly per opcode so cold `super::*` calls
     // (such as `RESET`, `WAIT_*`, `WRITE*`, `CLOSE`) never alias an active recording borrow.
     let back_mut = || -> &mut Recorded {
@@ -3809,6 +3842,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if skip && op != CLOSE && op != RESET {
             continue;
         }
+        let op_t0 = trace_ops.then(std::time::Instant::now);
         let n = w.first().map_or(0, |&n| n as usize);
         match op {
             op if op == Plain::SET_PIPELINE as u64 => {
@@ -4063,6 +4097,19 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             }
             _ => {
                 let _ = run_plain(op, list, w);
+            }
+        }
+        if let Some(t0) = op_t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            if us >= trace_op_us {
+                tracing::info!(
+                    op,
+                    name = op_name(op),
+                    call = calls,
+                    n,
+                    ms = format_args!("{:.2}", us as f64 / 1000.0),
+                    "thin_op slow"
+                );
             }
         }
     }

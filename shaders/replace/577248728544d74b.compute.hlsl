@@ -117,8 +117,7 @@ static const float K_LUM_B  = asfloat(0x3d93a92au); // 0.0721
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-    const uint4 user = ud[1];
-    const uint sh = user.z;
+    const uint sh = ud[1].z;
     const uint lane = (WaveReadLaneFirst(gi) & 32u) | WaveGetLaneIndex();
     const uint x = (gid.x << 3) + (lane & 7u);
     const uint y = (gid.y << 3) + (lane >> 3);
@@ -198,8 +197,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 precise float inv = 1.0f / (a + a);
                 precise float t0 = legacy_mul(-bq - sq, inv);
                 precise float t1 = legacy_mul(sq - bq, inv);
-                precise float nearest = min(min(twoC, t0), t1);
-                Z = (0.0f > t0 && 0.0f > t1) ? twoC : nearest;
+                if (!((0.0f > t0) && (0.0f > t1)))
+                    Z = min(min(twoC, t0), t1);
             }
         }
 
@@ -327,7 +326,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 const uint flags = matFlags.Load(((rec >> 16) << 5) + 4u + ((sh >> 28) & 12u));
                 if ((flags & 0x8004u) == 4u)
                 {
-                    const uint slot = min(tables.Load(((user.x >> 5) << 2) + 92u), NULL_SLOT);
+                    const uint slot = min(tables.Load(((ud[1].x >> 5) << 2) + 92u), NULL_SLOT);
                     uint bits;
                     if (isB)
                     {

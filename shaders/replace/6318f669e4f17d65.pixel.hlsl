@@ -61,7 +61,7 @@ bool all_finite_rgb(float3 v)
 // HDR color: non-finite pixel -> 0; finite values capped at 65504 (negative values kept).
 float3 finite_hdr(float3 v)
 {
-    return select(all_finite_rgb(v), min(v, 65504.0f), 0.0f);
+    return all_finite_rgb(v) ? min(v, 65504.0f) : float3(0.0f, 0.0f, 0.0f);
 }
 
 // Bloom: non-finite (including +Inf) or negative texel -> 0; finite values capped at 65504.
@@ -70,7 +70,9 @@ float3 finite_hdr(float3 v)
 float3 finite_bloom(float3 v)
 {
     uint3 b = asuint(v);
-    return select(max(max(b.x, b.y), b.z) < 0x7f800000u, min(v, 65504.0f), 0.0f);
+    return max(max(b.x, b.y), b.z) < 0x7f800000u
+        ? min(v, 65504.0f)
+        : float3(0.0f, 0.0f, 0.0f);
 }
 
 // Auto-exposure blurred scene average: zero NaN and clamp negatives/Inf without collapsing +Inf
@@ -141,7 +143,7 @@ float radial_weight(float2 uv)
     float x = max(0.0f, radius(uv, c[37], c[39], c[40]));
     // Cap exponent so extreme radii cannot overflow exp2() to +Inf and poison rgb with NaN/Inf.
     bool inner = x < 1.0f;
-    float power = exp2(select(inner, -10.0f * x, min(mad(10.0f, x, -20.0f), 120.0f)));
+    float power = exp2(inner ? -10.0f * x : min(mad(10.0f, x, -20.0f), 120.0f));
     // Exactly at the boundary the outer contribution is zero.
     float outer = x > 1.0f ? power : 0.0f;
     float ramp = inner ? 1.0f - power : 0.998049974f + outer;
@@ -218,7 +220,7 @@ float local_exposure(float3 tc, float lum)
     float delta = 2.47393107f + center;
     float detail = mad(c[60].w, total - center, -2.47393107f - total);
     float outLocal = exp2(mad(delta > 0.0f ? c[60].z : c[60].y, delta, detail));
-    return select(is_finite_f(outLocal), min(outLocal, 65504.0f), 1.0f);
+    return is_finite_f(outLocal) ? min(outLocal, 65504.0f) : 1.0f;
 }
 
 float3 film_curve(float3 color)
