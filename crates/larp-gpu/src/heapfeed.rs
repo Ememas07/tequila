@@ -1357,7 +1357,13 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= small_max() {
+        // Buffer even whole transient pages when just the current cut
+        // remains. Keep large uploads on the single-copy path under GPU
+        // backlog. Eligibility is checked again under FEED at drain.
+        if coalesce_on() && (byte_len <= small_max()
+            || (byte_len <= MAX_SPAN_BYTES as usize && self.direct != 0 && parallel_direct()
+                && direct::post_cut() && direct::cut_now() <= crate::host::finished().saturating_add(1)))
+        {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
@@ -3848,8 +3854,8 @@ pub(crate) fn line(frames: f64) {
     let recovered = RECOVERED.swap(0, Ordering::Relaxed);
     if recovered != 0 {
         tracing::info!(
-            "LARP_HEAP_DIRECT: {:.1} of the queued ranges per frame recovered in place at drain",
-            n(recovered)
+            "LARP_HEAP_DIRECT: {:.1} of the queued ranges per frame ({:.3} MB) recovered in place at drain",
+            n(recovered), mb(RECOVERED_BYTES.swap(0, Ordering::Relaxed))
         );
     }
 }
@@ -3947,6 +3953,7 @@ fn take_queued_pieces<T>(
 /// The initial direct verdict is still counted by direct::line. Count
 /// recovered snapshots separately, without counting an announcement twice.
 static RECOVERED: AtomicU64 = AtomicU64::new(0);
+static RECOVERED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 // Only refine destinations within the *current* submission, once all
 // earlier readers have retired. Never use these smaller pages to infer
@@ -3997,17 +4004,54 @@ fn recover_snapshots(
     before - pending.len()
 }
 
+/// Rebuild Held from the rejected prefix as we go. A crossing write
+/// must propagate the exclusion to *all* its lines so a later snapshot
+/// can never pass a queued predecessor. No gap bridging on this path.
+fn recover_lines(
+    pending: &mut Vec<SmallWrite>,
+    held: &mut direct::Held,
+    mut eligible: impl FnMut(SmallWrite) -> bool,
+    mut replay: impl FnMut(SmallWrite),
+) -> usize {
+    held.clear();
+    let before = pending.len();
+    pending.retain(|&w| {
+        let from = w.at as usize;
+        let to = from + w.len as usize;
+        if held.holds(from, to) || !eligible(w) {
+            held.hold(from, to);
+            true
+        } else {
+            replay(w);
+            false
+        }
+    });
+    before - pending.len()
+}
+
 impl Feed {
     /// At a drain only, with both the submission lock and FEED held. A flight
     /// that blocked the original announcement may have completed while the
     /// title recorded more draws. Never wait for it or treat execute as done.
     /// No global FINISHED or epoch is advanced by this optimization.
     fn recover_direct(&mut self, number: u64, idle: bool) {
-        if !idle || self.direct == 0 || self.pending_small.is_empty() || direct::post_cut() {
+        if self.direct == 0 || self.pending_small.is_empty() || !parallel_direct() || direct::post_cut() {
             return;
         }
+        // The opt-in driver idle check has its own page reservations.
+        // Ordinary scratch only holds lines in pending_stripes, leaving
+        // COPY available for detecting staged destinations at either drain.
+        let finished = if heap_recover_enabled() {
+            if !idle {
+                return;
+            }
+            mark_staged(&mut self.staged, &self.queued, number);
+            None
+        } else {
+            let Some(finished) = direct::retired_through() else { return };
+            Some(finished)
+        };
         let heap = self.heap.as_ref().expect("mapped heap");
-        mark_staged(&mut self.staged, &self.queued, number);
         let eligible = |w: SmallWrite| {
             let from = heap.start + w.at as usize;
             !intersects_sorted(from, from + w.len as usize, &self.cards_own)
@@ -4016,7 +4060,9 @@ impl Feed {
         // A burst of adjacent draws need only synchronize with its older
         // CPU writers once, even if it contains thousands of snapshots.
         let mut synced = 0..0;
-        let recovered = recover_snapshots(&mut self.pending_small, &mut self.staged, number, eligible, |w| {
+        let mut bytes = 0;
+        let replay = |w: SmallWrite| {
+            bytes += u64::from(w.len);
             let len = w.len as usize;
             let at = w.at as usize;
             let dst = (self.direct + at) as *mut u8;
@@ -4033,11 +4079,19 @@ impl Feed {
             // As for the copy replaced, keep the destination protected
             // through this submission's completion, including before cut.
             direct::sent(std::iter::once((w.at, u64::from(w.len))), number);
-        });
+        };
+        let recovered = if let Some(done) = finished {
+            recover_lines(&mut self.pending_small, &mut self.pending_stripes, |w| {
+                eligible(w) && direct::unstaged(w.at as usize, w.at as usize + w.len as usize, done)
+            }, replay)
+        } else {
+            recover_snapshots(&mut self.pending_small, &mut self.staged, number, eligible, replay)
+        };
         if recovered != 0 {
             // As in mapped_fill, drain WC stores before releasing FEED.
             std::sync::atomic::fence(Ordering::SeqCst);
             RECOVERED.fetch_add(recovered as u64, Ordering::Relaxed);
+            RECOVERED_BYTES.fetch_add(bytes, Ordering::Relaxed);
             if self.pending_small.is_empty() {
                 self.scratch.clear();
                 self.reset_pending_bounds();
@@ -4067,9 +4121,7 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
     let (mut guard, held) = loop {
         let mut guard = feed();
         let held = FeedTimer::start();
-        if recover {
-            guard.recover_direct(number, idle);
-        }
+        guard.recover_direct(number, idle);
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
@@ -4378,6 +4430,63 @@ mod recovery_tests {
 
     fn write(at: usize, len: u32, scratch_off: u32) -> SmallWrite {
         SmallWrite { at: at as u64, len, scratch_off }
+    }
+
+    #[test]
+    fn cut_recovery_propagates_line_hazards_and_keeps_disjoint_neighbors() {
+        let mut held = direct::Held::new();
+        let mut pending = vec![write(63, 2, 0), write(127, 2, 2), write(191, 1, 4), write(192, 1, 5)];
+        held.hold(0, 256);
+        let mut replayed = Vec::new();
+        let count = recover_lines(&mut pending, &mut held, |w| w.at != 63, |w| replayed.push(w));
+        assert_eq!(count, 1);
+        assert_eq!(replayed, [write(192, 1, 5)]);
+        assert_eq!(pending, [write(63, 2, 0), write(127, 2, 2), write(191, 1, 4)]);
+        assert!(held.holds(0, 1) && held.holds(191, 192));
+        assert!(!held.holds(192, 193));
+    }
+
+    #[test]
+    fn cut_recovery_matches_serial_writes_with_deferred_staging_and_both_drains() {
+        const HEAP: usize = 1 << 20;
+        let mut expected = vec![0; HEAP];
+        let mut gpu = expected.clone();
+        let mut queued = Vec::<SmallWrite>::new();
+        let mut held = direct::Held::new();
+        let mut staged = direct::Held::new();
+        let mut seed = 31u32;
+        let mut replayed = 0;
+        for drain in 0..2 {
+            let mut pending = Vec::new();
+            for i in 0..1243 {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let len = 1 + seed as usize % 1024;
+                let at = (seed as usize >> 9) % (HEAP - len);
+                let w = write(at, len as u32, drain * 1243 + i);
+                expected[at..at + len].fill(w.scratch_off as u8);
+                held.hold(at, at + len);
+                pending.push(w);
+            }
+            replayed += recover_lines(&mut pending, &mut held, |w| {
+                let at = w.at as usize;
+                w.scratch_off % 17 != 0 && !staged.holds(at, at + w.len as usize)
+            }, |w| {
+                gpu[w.at as usize..][..w.len as usize].fill(w.scratch_off as u8);
+            });
+            for w in pending {
+                staged.hold(w.at as usize, w.at as usize + w.len as usize);
+                queued.push(w);
+            }
+        }
+        assert!(replayed > 1243 && !queued.is_empty());
+        // Adversarial ordering: the first drain's copies run after every
+        // second-drain CPU store. All bytes still match capture order.
+        for w in queued {
+            gpu[w.at as usize..][..w.len as usize].fill(w.scratch_off as u8);
+        }
+        assert!(gpu == expected);
     }
 
     #[test]

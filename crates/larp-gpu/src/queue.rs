@@ -153,10 +153,9 @@ const VALUE_WATCH: std::time::Duration = std::time::Duration::from_micros(100);
 ///
 /// `LARP_FAST_VALUE_WATCH=1` (`crate::perf_flags::fast_value_watch`, default
 /// off; ported from `larp-more-better v0.6.3`, GPL-3.0-or-later): while a
-/// queue stands, the memory is spin-polled for [`SPIN_BUDGET`] and then read
-/// every [`VALUE_WATCH`] on a high-resolution timer (`crate::frame`
-/// `sleep_coarse`) rather than `Sleep`, whose 100 us is a whole system tick
-/// (0.5-1 ms+) of cross-queue latency per met value.
+/// queue stands, spin-poll for [`SPIN_BUDGET`] before sleeping. Both modes
+/// check immediately on wake and use the high-resolution timer so a 100 us
+/// nap need not take a whole system tick.
 fn watch_values() {
     crate::host::frame_thread();
     let fast = crate::perf_flags::fast_value_watch();
@@ -177,10 +176,14 @@ fn watch_values() {
             WAIT_US.fetch_add(watched.wait_us, Ordering::Relaxed);
             continue;
         }
-        std::thread::sleep(VALUE_WATCH);
-        if STANDING.load(Ordering::Acquire) && value_met_now() {
-            value_met_hit();
-        }
+        watch_stand(
+            value_met_now,
+            || STANDING.load(Ordering::Acquire),
+            value_met_hit,
+            std::time::Duration::ZERO,
+            VALUE_WATCH,
+            crate::frame::sleep_coarse,
+        );
     }
 }
 
@@ -1892,6 +1895,29 @@ mod tests {
             std::thread::sleep,
         );
         (watched, start.elapsed(), hits.get())
+    }
+
+    #[test]
+    fn non_spinning_watch_checks_on_wake_and_sleeps_only_for_unmet_values() {
+        let done = std::cell::Cell::new(false);
+        let naps = std::cell::Cell::new(0);
+        for expected in [0, 2] {
+            done.set(false);
+            naps.set(0);
+            watch_stand(
+                || naps.get() == expected,
+                || !done.get(),
+                || done.set(true),
+                std::time::Duration::ZERO,
+                VALUE_WATCH,
+                |d| {
+                    assert_eq!(d, VALUE_WATCH);
+                    naps.set(naps.get() + 1);
+                    assert!(naps.get() <= expected);
+                },
+            );
+            assert_eq!(naps.get(), expected);
+        }
     }
 
     #[test]

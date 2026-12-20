@@ -421,6 +421,30 @@ pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
 
+/// A buffered post-cut snapshot gets a second chance at the next drain.
+/// Neither COPY nor DIRECT is a shader read set (bindless reads can name
+/// bytes unchanged for many cuts). Even perfectly disjoint marks are not
+/// sufficient until *every* cut through this point is finished. Once it
+/// is, COPY still excludes staging in either drain of the new submission.
+fn retired(cut: u64, executed: u64, finished: u64) -> bool {
+    cut == executed && cut <= finished
+}
+
+/// Under FEED and the submission lock. Reuse the same completion snapshot
+/// throughout the drain. No fence query or wait.
+pub(super) fn retired_through() -> Option<u64> {
+    let cut = CUT.load(Relaxed);
+    let finished = crate::host::finished();
+    retired(cut, EXECUTED.load(Acquire), finished).then_some(finished)
+}
+
+/// Validate a snapshot against all queued destinations including staging
+/// already taken by this submission's first drain. Scratch overlap is
+/// handled separately in capture order by the caller.
+pub(super) fn unstaged(from: usize, to: usize, finished: u64) -> bool {
+    MARKS.get().is_some_and(|m| m.check(from, to, finished, CUT.load(Relaxed)) == Verdict::InPlace)
+}
+
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
 pub(super) fn may(from: usize, to: usize) -> bool {
@@ -594,6 +618,27 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{COPY_SPAN, Held, Marks, PAGE, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn disjoint_marks_never_justify_an_open_or_unfinished_cut() {
+        let marks = Marks::new(3 * SPAN);
+        marks.sent([(0, (3 * SPAN) as u64)].into_iter(), 0);
+        marks.wrote(0, 64, 8);
+        // An indirect bind reads a line that has not been written for
+        // many submissions. Its stripes give no evidence of this read.
+        let range = (SPAN + 64, SPAN + 128);
+        assert_eq!(marks.check(range.0, range.1, 8, 9), Verdict::InPlace);
+        assert!(!super::retired(9, 8, 8));
+        assert!(!super::retired(9, 8, 9));
+        assert!(!super::retired(9, 9, 8));
+        assert!(super::retired(9, 9, 9));
+        // A prior drain of submission 10 still owns both boundary lines.
+        marks.queued(SPAN + 127, SPAN + 129, 9);
+        marks.sent([((SPAN + 127) as u64, 2)].into_iter(), 10);
+        assert_eq!(marks.check(range.0, range.1, 9, 9), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN + 191, SPAN + 192, 9, 9), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN + 192, SPAN + 193, 9, 9), Verdict::InPlace);
+    }
 
     #[test]
     fn held_stripes_cover_every_stripe_a_scratch_write_touches() {

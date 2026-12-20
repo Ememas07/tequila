@@ -1707,6 +1707,8 @@ struct Structures {
     /// Exactly the submitted immutable slab builds with a size slot. Pending
     /// writes and replay claims temporarily block reads without removing names.
     uncompacted: BTreeSet<u64>,
+    /// Newly submitted names only. Never keep a resource alive for the journal.
+    arrivals: Arrivals,
 }
 
 impl std::ops::Deref for Structures {
@@ -2513,7 +2515,7 @@ fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
 /// visibility changes atomic with removal. Drop the owners after MAP.
 fn gone_range(from: u64, last: u64) -> Vec<(u64, Displaced)> {
     let mut guard = map();
-    let Some(Structures { by_name, uncompacted }) = guard.as_mut() else { return Vec::new() };
+    let Some(Structures { by_name, uncompacted, .. }) = guard.as_mut() else { return Vec::new() };
     by_name.extract_if(from..=last, |_, _| true)
         .map(|(at, versions)| (at, displace(uncompacted, at, versions)))
         .collect()
@@ -2644,6 +2646,9 @@ impl Recordings {
                 change_uncompacted(&mut m.uncompacted, *dest, previous.as_deref(), Some(g));
                 if previous.as_ref().is_some_and(|p| p.top && p.allocation != g.allocation) {
                     unshow(*dest, &mut shown);
+                }
+                if !g.top && previous.as_ref().is_none_or(|p| p.top) {
+                    m.arrivals.note(BOTTOMS.load(Ordering::Relaxed) + 1, *dest, g.allocation);
                 }
                 old.extend(previous);
                 if changed {
@@ -2822,6 +2827,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
 /// beside each entry the pool offset of its copy, a cached GPU buffer holding both arrays,
 /// what a top level built from the table holds ([`Holds`]), and the copies' ranges.
 struct Live {
+    epoch: u64,
     /// Shared across recordings only if pending writers cannot change any entry.
     list: Option<u64>,
     table: Vec<u64>,
@@ -3027,7 +3033,7 @@ fn live_with(
     let entries = (table.len() / 2) as u32;
     let gpu = upload(table, offsets);
     #[cfg(not(feature = "diagnostics"))]
-    if gpu.is_some() && part.pending.is_empty() && tl_refit_every().is_none() {
+    if gpu.is_some() && part.pending.is_empty() && tl_refit_every().is_none() && !crate::submitahead::on() {
         part.table = Vec::new();
         part.offsets = Vec::new();
     }
@@ -3035,6 +3041,7 @@ fn live_with(
     // read holds them in its parts' holds.
     let ranges = std::mem::take(&mut part.holds.ranges);
     let live = Arc::new(Live {
+        epoch: at,
         list: scoped.then_some(list),
         #[cfg(feature = "diagnostics")]
         foreign_pending: part.foreign_pending,
@@ -3066,19 +3073,121 @@ fn live_with(
 /// The instances in a build call can use one immutable upload until the
 /// BLAS map changes. Keep the snapshot alive so its identity cannot be
 /// reused for a different table.
-fn instance_table<T>(
-    cached: &mut Option<(Arc<T>, [u64; 2])>,
+fn instance_table<T, U: Clone>(
+    cached: &mut Option<(Arc<T>, U)>,
     snapshot: &Arc<T>,
-    upload: impl FnOnce(&Arc<T>) -> Option<[u64; 2]>,
-) -> Option<[u64; 2]> {
+    upload: impl FnOnce(&Arc<T>) -> Option<U>,
+) -> Option<U> {
     if let Some((old, addresses)) = cached
         && Arc::ptr_eq(old, snapshot)
     {
-        return Some(*addresses);
+        return Some(addresses.clone());
     }
     let addresses = upload(snapshot)?;
-    *cached = Some((snapshot.clone(), addresses));
+    *cached = Some((snapshot.clone(), addresses.clone()));
     Some(addresses)
+}
+
+// A detached TLAS can finish translation before an earlier list even
+// *records* its BLAS. No pending row exists then. Keep the main indexed
+// table shared and immutable. Only a miss searches this small, private
+// sorted supplement, finalized once in list order before native execution.
+const LATE_CAP: usize = 512;
+
+#[derive(Default)]
+struct Arrivals(std::collections::VecDeque<(u64, u64, u64)>);
+
+impl Arrivals {
+    fn note(&mut self, epoch: u64, name: u64, allocation: u64) {
+        if self.0.len() == LATE_CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((epoch, name, allocation));
+    }
+
+    fn absent<'a, T>(
+        &self, epoch: u64, table: &[u64], map: &'a BTreeMap<u64, Versions<T>>,
+    ) -> Vec<(u64, &'a Arc<Generation<T>>)> {
+        let mut rows = Vec::new();
+        for &(at, name, allocation) in self.0.iter().rev() {
+            if at <= epoch {
+                break;
+            }
+            // A reserved row has its own identity and cancellation rules.
+            // Never let a recycled address bypass those via the supplement.
+            let i = table.as_chunks::<2>().0.partition_point(|row| row[0] < name);
+            if table.get(i * 2) == Some(&name) {
+                continue;
+            }
+            if let Some(g) = map.get(&name).and_then(|v| v.submitted.as_ref())
+                && g.allocation == allocation
+            {
+                rows.push((name, g));
+            }
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        rows.dedup_by_key(|r| r.0);
+        rows
+    }
+}
+
+#[derive(Clone)]
+struct InstanceUpload {
+    addresses: [u64; 3],
+    holds: Arc<Holds>,
+}
+
+fn instance_upload(list: &HostList, live: &Arc<Live>) -> Option<InstanceUpload> {
+    let [table, offsets] = upload_instance_table(list, live)?;
+    // Refits require the exact activity set certified at record time.
+    let enabled = crate::submitahead::on() && tl_refit_every().is_none();
+    let bytes = if enabled { 4 + 20 * LATE_CAP } else { 4 };
+    let (late, data) = list.scratch(bytes as u64)?;
+    // SAFETY: a private list scratch allocation. Zero rows until first submit.
+    unsafe { data.cast::<u32>().write_unaligned(0) };
+    let addresses = [table, offsets, late];
+    if !enabled {
+        return Some(InstanceUpload { addresses, holds: live.holds.clone() });
+    }
+    let data = data as usize;
+    let live = live.clone();
+    let holds = Arc::new(Holds { chunks: vec![live.holds.clone()], ..Holds::default() });
+    let owners = holds.clone();
+    list.defer_host(move || {
+        owners.late.get_or_init(|| {
+            if BOTTOMS.load(Ordering::Acquire) == live.epoch {
+                return Vec::new();
+            }
+            let guard = map_read();
+            let Some(m) = guard.as_ref() else { return Vec::new() };
+            let rows = m.arrivals.absent(live.epoch, &live.table, m);
+            let mut keep = Vec::with_capacity(rows.len());
+            for (name, g) in rows {
+                if g.top {
+                    continue;
+                }
+                let offset = g.range.as_ref().map_or(NONE, |r| r.at as u32);
+                // SAFETY: at most LATE_CAP rows, each name, GPU VA and pool
+                // offset take 20 bytes after the count. No GPU reader yet.
+                unsafe {
+                    let p = (data as *mut u8).add(4 + 20 * keep.len());
+                    p.cast::<[u64; 2]>().write_unaligned([name, g.gpu]);
+                    p.add(16).cast::<u32>().write_unaligned(offset);
+                }
+                keep.push(g.clone());
+            }
+            drop(guard);
+            if !keep.is_empty() {
+                // SAFETY: first dword of this recording's private slice.
+                unsafe { (data as *mut u32).write_unaligned(keep.len() as u32) };
+                #[cfg(target_arch = "x86_64")]
+                unsafe { std::arch::x86_64::_mm_sfence() };
+                C[C_LATE_ROWS].fetch_add(keep.len() as u64, Ordering::Relaxed);
+            }
+            keep
+        });
+    });
+    Some(InstanceUpload { addresses, holds })
 }
 
 /// An earlier list in the submission may have committed a first BLAS
@@ -3201,6 +3310,8 @@ fn upload_instance_table(list: &HostList, live: &Arc<Live>) -> Option<[u64; 2]> 
 /// (A range of the arena is the title's to hand out again, by its own order.)
 #[derive(Default)]
 struct Holds {
+    /// Private to a recording. Pins late BLAS resources through TLAS retirement.
+    late: OnceLock<Vec<Arc<Generation>>>,
     #[allow(dead_code)]
     buffers: Vec<ID3D12Resource>,
     #[allow(dead_code)]
@@ -4916,9 +5027,66 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 }
 
 impl Job {
+    /// Adjacent requests of one native batch see the same inputs. Never
+    /// carry this proof across a command, a post-build query or an allocation
+    /// change. A layout signature alone says nothing about input addresses.
+    fn repeats_update(&self, prior: &Job) -> bool {
+        if self.dest != prior.dest || self.flags & PERFORM_UPDATE == 0
+            || self.flags != prior.flags || self.top != prior.top || self.count != prior.count
+            || !self.posts.is_empty() || !prior.posts.is_empty() || self.scratch != prior.scratch
+            || self.flags & ALLOW_COMPACTION != 0
+        {
+            return false;
+        }
+        if self.top {
+            return self.instances == prior.instances;
+        }
+        self.transforms == prior.transforms && self.decodes == prior.decodes && self.positions == prior.positions
+            && self.geometries.len() == prior.geometries.len()
+            && self.geometries.iter().zip(&prior.geometries).all(|(a, b)| {
+                if a.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || b.Type != a.Type || a.Flags != b.Flags {
+                    return false;
+                }
+                // SAFETY: both geometry unions contain triangle descriptions.
+                let (x, y) = unsafe { (a.Anonymous.Triangles, b.Anonymous.Triangles) };
+                x.Transform3x4 == y.Transform3x4 && x.IndexFormat == y.IndexFormat && x.VertexFormat == y.VertexFormat
+                    && x.IndexCount == y.IndexCount && x.VertexCount == y.VertexCount && x.IndexBuffer == y.IndexBuffer
+                    && x.VertexBuffer.StartAddress == y.VertexBuffer.StartAddress
+                    && x.VertexBuffer.StrideInBytes == y.VertexBuffer.StrideInBytes
+            })
+    }
+
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
     }
+}
+
+#[test]
+fn repeat_update_checks_full_inputs_and_excludes_compaction_and_queries() {
+    let update = |top| job(256, Ok(Header { top, flags: PERFORM_UPDATE, count: 0, descs: 0 })).unwrap();
+    let mut a = update(true);
+    let mut b = update(true);
+    a.instances = Some((4096, 0));
+    assert!(!a.repeats_update(&b));
+    b.instances = a.instances;
+    assert!(a.repeats_update(&b));
+    b.posts.push(8);
+    assert!(!a.repeats_update(&b));
+    b.posts.clear();
+    a.flags |= ALLOW_COMPACTION;
+    b.flags = a.flags;
+    assert!(!a.repeats_update(&b));
+    let mut a = update(false);
+    let mut b = update(false);
+    let triangle = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        ..Default::default()
+    };
+    a.geometries.push(triangle);
+    b.geometries.push(triangle);
+    assert!(a.repeats_update(&b));
+    b.geometries[0].Anonymous.Triangles.IndexBuffer = 4096;
+    assert!(!a.repeats_update(&b));
 }
 
 /// Reject only this build, before changing any standing structure or instance array.
@@ -6948,7 +7116,7 @@ struct InstanceTable {
     out: ID3D12Resource,
     gpu: u64,
     tail: InstanceTail,
-    addresses: [u64; 2],
+    upload: InstanceUpload,
     live: Arc<Live>,
 }
 
@@ -6977,12 +7145,12 @@ impl InstanceTail {
 fn instance_table_for(
     l: &HostList,
     tables: &mut Vec<(usize, InstanceTable)>,
-    table_upload: &mut Option<(Arc<Live>, [u64; 2])>,
+    table_upload: &mut Option<(Arc<Live>, InstanceUpload)>,
     k: usize,
     count: u32,
 ) -> Option<usize> {
     let live = live(l.id());
-    let addresses = instance_table(table_upload, &live, |live| upload_instance_table(l, live))?;
+    let upload = instance_table(table_upload, &live, |live| instance_upload(l, live))?;
     let (out, gpu, tail) = if let Some((_, last)) = tables.last()
         && let Some((gpu, tail)) = last.tail.take(count)
     {
@@ -6997,7 +7165,7 @@ fn instance_table_for(
         l.hold(Box::new(pooled));
         (out, gpu, tail)
     };
-    tables.push((k, InstanceTable { out, gpu, tail, addresses, live }));
+    tables.push((k, InstanceTable { out, gpu, tail, upload, live }));
     Some(tables.len() - 1)
 }
 
@@ -7005,6 +7173,13 @@ fn instance_table_for(
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
+    if !rehydrate && jobs.len() > 1 && coalesce_build_barriers() {
+        jobs.dedup_by(|next, prior| {
+            next.repeats_update(prior) && matches!((&next.placement, &prior.placement),
+                (Placement::Block { resource: a, capacity: x, .. }, Placement::Block { resource: b, capacity: y, .. })
+                if a == b && x == y)
+        });
+    }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -7295,7 +7470,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let (holds, ranges) = instances.map_or((None, None), |t| {
-                (Some(t.live.holds.clone()), Some(t.live.ranges.clone()))
+                (Some(t.upload.holds.clone()), Some(t.live.ranges.clone()))
             });
             let instance_descs = instances.map_or(0, |t| t.gpu);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
@@ -7537,7 +7712,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let job = &jobs[*k];
         let (source, bias) = job.instances.unwrap();
         let array = job.array.as_ref().unwrap();
-        let addresses = table.addresses;
+        let addresses = table.upload.addresses;
         let (first, synchronize) = instances_prepared.push(array.at, passes);
         if first {
             ready.copies.instances.bind(l);
@@ -7554,16 +7729,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if bound_table != Some(addresses) {
                 l.list.SetComputeRootShaderResourceView(2, addresses[0]);
                 l.list.SetComputeRootShaderResourceView(3, addresses[1]);
+                l.list.SetComputeRootShaderResourceView(4, addresses[2]);
                 bound_table = Some(addresses);
             }
-            l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
+            l.list.SetComputeRootUnorderedAccessView(5, out_gpu);
             if first {
                 l.list.SetComputeRootUnorderedAccessView(
-                    5,
+                    6,
                     ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
                 );
             }
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
+            l.list.SetComputeRootUnorderedAccessView(7, array_gpu);
             match synchronize {
                 InstanceWait::None => {}
                 // The title may have produced the input descriptors by compute.
@@ -7681,7 +7857,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let copies_post = post.is_some() && descs.iter().any(|(_, k, slot)| {
             slot.is_some() && jobs[*k].posts.iter().any(|&dest| post_copied_on_card(dest))
         });
-        let defer = parallel_rt && pure_level && !copies_post;
+        // Every level change already emitted an inter-build wait. The
+        // final wait has the same producer and consumer scopes for mixed
+        // batches, including the last segment's scratch and position UAVs.
+        let defer = parallel_rt && (pure_level || coalesce) && !copies_post;
         if !defer {
             after.push(uav_barrier());
         }
@@ -9381,7 +9560,7 @@ struct RootShape {
 const DECODE_ROOT: RootShape = RootShape { constants: 5, srvs: 1, uavs: 1 };
 const POSITIONS_ROOT: RootShape = RootShape { constants: 4, srvs: 1, uavs: 1 };
 /// [`INSTANCES`]: the copies' offsets beside the table (t2), the instance array (u2).
-const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
+const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
@@ -9567,6 +9746,7 @@ ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
 RWByteAddressBuffer misses : register(u1);
 ByteAddressBuffer copies : register(t2);
+ByteAddressBuffer late : register(t3);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 // See instance_index.rs. Always compare the entire title address. An
@@ -9628,10 +9808,27 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (blas.x != 0u || blas.y != 0u) {
         uint2 found_gpu;
         uint lo = lookup(blas, found_gpu);
-        if (lo < entries) {
+        bool found = lo < entries;
+        if (found) {
             d3.zw = found_gpu;
             copy = copies.Load(4u * lo);
         } else {
+            uint n = late.Load(0);
+            uint a = 0u, b = n;
+            while (a < b) {
+                uint mid = (a + b) / 2u;
+                if (before(late.Load2(4u + 20u * mid), blas)) a = mid + 1u; else b = mid;
+            }
+            if (a < n) {
+                uint4 row = late.Load4(4u + 20u * a);
+                if (all(row.xy == blas)) {
+                    d3.zw = row.zw;
+                    copy = late.Load(20u + 20u * a);
+                    found = true;
+                }
+            }
+        }
+        if (!found) {
             uint missOffset = (d3.x >> 24u) == 0u ? 4u : 0u;
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -11343,18 +11540,42 @@ mod meshlet_bounds_tests {
         };
         let instances = pass(&host.device, "test instances", super::INSTANCES, &super::INSTANCES_ROOT)
             .expect("INSTANCES PSO");
+        let mut run_instances = |input: &[u8], constants: &[u32], len, srvs: &[u64], uavs: &[u64]| {
+            let mut padded = input.to_vec();
+            let mut roots = srvs.to_vec();
+            roots.push(padded.len() as u64);
+            padded.extend_from_slice(&0u32.to_le_bytes());
+            dispatch(&instances, &padded, constants, len, &roots, uavs, 1)
+        };
         if benchmark {
             // SAFETY: the queue lives for the test.
             let hz = unsafe { queue.GetTimestampFrequency() }.unwrap();
             super::instance_index::benchmark(hz, |input, constants, len, srvs, uavs| {
-                let bytes = dispatch(&instances, input, constants, len, srvs, uavs, 1);
+                let bytes = run_instances(input, constants, len, srvs, uavs);
                 (bytes, ticks.get())
             });
             return;
         }
         super::instance_index::check_dispatch(|input, constants, len, srvs, uavs| {
-            dispatch(&instances, input, constants, len, srvs, uavs, 1)
+            run_instances(input, constants, len, srvs, uavs)
         });
+        // Empty original table, one active late instance. Exercise both
+        // a title allocation (name == GPU VA) and a translated slab VA.
+        for gpu in [0x1234_5600u64, 0x2_0000_0400] {
+            let name = 0x1234_5600u64;
+            let mut input = vec![0u8; 80];
+            input[51] = 0xff;
+            input[56..64].copy_from_slice(&name.to_le_bytes());
+            input.extend(1u32.to_le_bytes());
+            input.extend(name.to_le_bytes());
+            input.extend(gpu.to_le_bytes());
+            input.extend(128u32.to_le_bytes());
+            let result = dispatch(&instances, &input, &[1, 0, 0, 0], 96, &[0, 64, 64, 80], &[0, 64, 80], 1);
+            assert_eq!(result[51], 0xff);
+            assert_eq!(&result[56..64], &gpu.to_le_bytes());
+            assert_eq!(&result[64..72], &[0xee; 8], "neither miss counter incremented");
+            assert_eq!(&result[80..84], &128u32.to_le_bytes());
+        }
         let paired = pass(&host.device, "test paired copies", &paired_triangles(), &TRIANGLES_ROOT)
             .expect("paired TRIANGLES PSO");
         let mut input = [0u8; 96];
@@ -12819,6 +13040,47 @@ mod cpu_overhaul_tests {
         assert!(slots.shows(1, 2, &shown));
         shown.generation = Some(versions.record(structure(&resource, 256, true)));
         assert!(!slots.shows(1, 2, &shown));
+    }
+
+    #[test]
+    fn detached_tlas_sees_first_submissions_recorded_late_in_reverse_order() {
+        // Snapshot first, before the detached BLAS translators have even
+        // entered MAP. Only one name has a reserved row.
+        let table = [512, 0x8000];
+        let mut map = std::collections::BTreeMap::<u64, Versions<u64>>::new();
+        let mut arrivals = super::Arrivals::default();
+        let mut writes = Vec::new();
+        for name in [1024, 768, 512, 256] {
+            let v = map.entry(name).or_insert_with(Versions::new);
+            writes.push((name, v.record_on(name * 16, false, name)));
+        }
+        assert!(arrivals.absent(10, &table, &map).is_empty());
+        // A later refit has translated but must not get ahead of the
+        // first submitted build. One list is cancelled altogether.
+        let later = map.get_mut(&256).unwrap().record_on(99, false, 99);
+        for (name, g) in writes {
+            let v = map.get_mut(&name).unwrap();
+            if name == 1024 {
+                v.take_pending(&g);
+                continue;
+            }
+            v.submit(&g, false).unwrap();
+            arrivals.note(11, name, g.allocation);
+        }
+        let rows = arrivals.absent(10, &table, &map);
+        assert_eq!(rows.iter().map(|(name, g)| (*name, g.data)).collect::<Vec<_>>(), [(256, 4096), (768, 12288)]);
+        let active_misses = [256, 512, 768].into_iter().filter(|name| {
+            table[0] != *name && rows.binary_search_by_key(name, |r| r.0).is_err()
+        }).count();
+        assert_eq!(active_misses, 0);
+        let owner = rows[0].1.clone();
+        assert!(arrivals.absent(11, &table, &map).is_empty());
+        let v = map.get_mut(&256).unwrap();
+        v.submit(&later, false).unwrap();
+        let replacement = v.record_on(4096, true, 101);
+        v.submit(&replacement, false).unwrap();
+        assert_eq!(arrivals.absent(10, &table, &map).len(), 1, "a recycled name cannot revive the old row");
+        assert_eq!(owner.data, 4096, "the first submission keeps its owner for replay");
     }
 
     #[test]
