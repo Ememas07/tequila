@@ -730,7 +730,7 @@ fn spare_idle(f: crate::cardmem::Figures, tight: bool, level: u32, recovering: b
         Some((0, 0))
     } else if level >= 1 || f.used >= f.target() {
         Some((1_000, 30))
-    } else if tight || crate::texheap::compact_budget(f.budget) {
+    } else if tight || crate::texheap::compact_budget(f.budget) || f.trim_cold() {
         Some((3_000, 90))
     } else {
         None
@@ -752,6 +752,11 @@ pub(crate) fn sweep() {
     for slabs in card {
         if let Ok(mut locked) = slabs.try_lock() {
             gone.extend(locked.take_idle(idle));
+        }
+        // Pace the additional preventive sweep even with all size bins
+        // enabled. The existing small-card and pressure sweeps stay full.
+        if ms == 3_000 && f.budget > 12 << 30 && gone.len() == 2 {
+            break;
         }
     }
     // The heaps go after the locks: a release may call into the driver.
@@ -1795,6 +1800,10 @@ mod tests {
             let f = crate::cardmem::Figures { budget, system: budget, used: 0 };
             let policy = |used, level, recovery| spare_idle(crate::cardmem::Figures { used, ..f }, false, level, recovery);
             assert_eq!(policy(0, 0, false), (budget <= 12 << 30).then_some((3_000, 90)));
+            assert_eq!(policy(f.target() / 5 * 4, 0, false), Some((3_000, 90)));
+            if budget > 12 << 30 {
+                assert_eq!(policy(f.target() / 5 * 4 - 1, 0, false), None);
+            }
             assert_eq!(policy(0, 1, false), Some((1_000, 30)));
             assert_eq!(policy(f.target(), 0, false), Some((1_000, 30)));
             assert_eq!(policy(budget + 1, 0, false), Some((0, 0)));

@@ -131,6 +131,12 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
+    /// Start returning cold caches on larger cards before the placement
+    /// cap. Keep the constrained-card policies and zero-budget fallback.
+    pub(crate) fn trim_cold(&self) -> bool {
+        self.budget > 12 << 30 && self.used >= self.target() / 5 * 4
+    }
+
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
     pub(crate) fn over_budget(&self) -> bool {
         self.budget != 0 && self.used > self.budget
@@ -697,10 +703,24 @@ static SPILL_TRIM_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::At
 /// Trims the guard started since the start, for the summary.
 static SPILL_TRIMS: AtomicU64 = AtomicU64::new(0);
 
+/// The device is fixed for the run. Avoid GetDesc1 on every pressure
+/// sample and inside the mip store's write lock. Retry unknown sizes.
+pub(crate) fn dedicated_bytes() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&bytes) = SIZE.get() {
+        return bytes;
+    }
+    let bytes = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if bytes != 0 {
+        let _ = SIZE.set(bytes);
+    }
+    bytes
+}
+
 /// One frame's look for the guard (from [`pressure_tick`]).
 fn check_wddm_spill_guard(card: Option<Figures>) {
     let Some(figures) = card else { return };
-    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let dedicated = dedicated_bytes();
     if !spill_guard_eligible(dedicated) {
         SPILL_SPARES.store(false, Relaxed);
         return;
@@ -906,13 +926,14 @@ pub(crate) fn pressure_tick(frame: u64) {
     let recovering = step_recovery(recovery, card);
     check_wddm_spill_guard(card);
     reclaim_tick();
-    rollback_tick(card);
+    let texture_heaps = crate::texheap::bytes().unwrap_or_default();
+    rollback_tick(card, texture_heaps);
     let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let delta = seen.sample(budget_total, space_total);
     let refused = delta.budget.saturating_add(delta.space);
     // Without a usable budget, keep the pool size and count real refusals.
     let next_budget = pressure_figures(card).and_then(|f| {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), elastic_target(f, recovering), delta.budget)
+        crate::pager::elastic_tick(f.used, texture_heap_room(texture_heaps), elastic_target(f, recovering), delta.budget)
     });
     let card_floor = pressure_figures(card).map(|f| f.pressure_floor());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
@@ -942,10 +963,8 @@ pub(crate) fn pressure_tick(frame: u64) {
 /// less one heap (the allocator keeps one empty): room under the card's
 /// target for the elastic budget (`crate::pager`).
 /// (LarpCity PR #5691.)
-fn texture_heap_room() -> u64 {
-    crate::texheap::bytes().map_or(0, |[heaps, taken]| {
-        heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
-    })
+fn texture_heap_room([heaps, taken]: [u64; 2]) -> u64 {
+    heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
 }
 
 /// Frames between two [`summary`] lines (about half a minute at 30).
@@ -1002,6 +1021,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let no_pool = f.used.saturating_sub(named);
     let rt = crate::rt::memory();
     let (slab_live, slab_kept) = crate::ownedslab::stats();
+    let [_, direct_kept, _, direct_live] = crate::directslab::stats();
+    let copies = a.pools[Pool::Copies as usize][crate::hostmem::Place::Card as usize];
+    // The logical owned/uploaded counts overlap the slabs. Only subtract
+    // physical card heaps when reporting what lies outside both allocators.
+    let outside_slabs = copies.saturating_sub(slab_kept).saturating_sub(direct_kept);
     // `[cycles, objects, bytes, fallbacks, failures]` of the spilled-VRAM
     // recovery ([`reclaim_tick`]).
     let reclaim = crate::residency::reclaim_counts();
@@ -1018,6 +1042,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         pc_ram_free_mb,
         pc_commit_free_mb,
         free_in_layer_heaps_mb = free,
+        streamed_heap_free_mb = mb(a.streamed_free),
+        other_heap_free_mb = mb(a.free[crate::hostmem::Place::Card as usize].saturating_sub(a.streamed_free)),
         card_mb = mb(f.used),
         peak_card_mb = mb(interval.peak_used),
         budget_mb = mb(f.budget),
@@ -1030,6 +1056,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         heaps_mb = mb(heaps),
         taken_mb = mb(taken),
         kept_mb = mb(crate::mips::kept_bytes()),
+        cold_kept_dropped_mb = mb(crate::mips::cold_dropped_bytes()),
         moved,
         moved_mb = mb(moved_bytes),
         dropped,
@@ -1052,6 +1079,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // and the heaps' bytes. Never add these to the class gauges.
         copies_slab_live_mb = mb(slab_live),
         copies_slab_kept_mb = mb(slab_kept),
+        copies_direct_live_mb = mb(direct_live),
+        copies_direct_kept_mb = mb(direct_kept),
+        copies_outside_slabs_mb = mb(outside_slabs),
+        copies_owned_mb = mb(crate::shadow::owned_copies()[1]),
+        copies_uploaded_mb = mb(crate::shadow::uploaded_copies()[1]),
+        copies_mapped_windows_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
@@ -1424,7 +1457,7 @@ fn rollback_threshold(f: Figures, rolling: bool) -> Option<u64> {
 // emissives have streamed in, or a heavy scene's after Photo Mode, an
 // elevator or a scene change ("FreeH" 867 MB in a steady run on a 16 GB
 // card). When the stranded space stays past a floor by the card's size for
-// [`ROLLBACK_IDLE_MS`], the compaction's calm slices (at most 8 MiB and 12
+// [`ROLLBACK_IDLE_MS`] (less near target), the calm slices (at most 8 MiB and 12
 // textures a look, never a new heap) move the textures of the sparsest heaps
 // into fuller ones; each emptied heap goes back after the fence of the last
 // list that names its textures. Paced: at most [`ROLLBACK_BLOCKS_PER_SECOND`]
@@ -1435,6 +1468,9 @@ fn rollback_threshold(f: Figures, rolling: bool) -> Option<u64> {
 
 /// How long the stranded space stays past its floor before a rollback.
 const ROLLBACK_IDLE_MS: u64 = 8_000;
+/// Give the worker a head start on larger cards nearing the target.
+/// Still wait out short bursts and stop on renewed heap growth.
+const ROLLBACK_WARM_MS: u64 = 3_000;
 /// The most heap bytes, in blocks, a rollback gives back each second.
 const ROLLBACK_BLOCKS_PER_SECOND: u64 = 2;
 /// A rollback that gave nothing back for this long rests.
@@ -1491,7 +1527,7 @@ impl Rollback {
     /// Whether the compaction may give heaps back now, for the texture heaps'
     /// bytes `heaps`, `taken` of them, a card of `budget` and the allocator's
     /// `block`.
-    fn step(&mut self, now: u64, budget: u64, heaps: u64, taken: u64, block: u64) -> bool {
+    fn step(&mut self, now: u64, budget: u64, heaps: u64, taken: u64, block: u64, idle_ms: u64) -> bool {
         if self.second.is_some() {
             if heaps > self.last_heaps {
                 // A heap was made: the title wants the room. Never trade one
@@ -1510,7 +1546,7 @@ impl Rollback {
             return false;
         }
         let since = *self.above_since.get_or_insert(now);
-        if now.saturating_sub(since) < ROLLBACK_IDLE_MS {
+        if self.second.is_none() && now.saturating_sub(since) < idle_ms {
             return false;
         }
         let Some((start, at_start)) = self.second else {
@@ -1540,11 +1576,11 @@ pub(crate) fn idle_rollback() -> bool {
     ROLLING_BACK.load(Relaxed)
 }
 
-fn rollback_tick(card: Option<Figures>) {
+fn rollback_tick(card: Option<Figures>, [heaps, taken]: [u64; 2]) {
     let Ok(mut r) = ROLLBACK.try_lock() else { return };
-    let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     let budget = pressure_figures(card).map_or(0, |f| f.budget);
-    let on = r.step(crate::host::now_ms(), budget, heaps, taken, crate::texheap::block());
+    let delay = if card.is_some_and(|f| f.trim_cold()) { ROLLBACK_WARM_MS } else { ROLLBACK_IDLE_MS };
+    let on = r.step(crate::host::now_ms(), budget, heaps, taken, crate::texheap::block(), delay);
     if on != ROLLING_BACK.swap(on, Relaxed) {
         tracing::debug!(
             on,
@@ -1577,7 +1613,7 @@ fn placement_room() -> u64 {
 /// nothing else (about 2.5 GiB on a 12 to 16 GB card), and the shared copies
 /// alias one another, so a card with room keeps a host copy of its own for
 /// each resource. `LARP_ALIAS_SHARE=1` (or `on`, `true`, `yes`) or `0` (or
-/// `off`, `false`, `no`) says it for the run, whatever the card. Restored
+/// `off`, `false`, `no`) chooses it only on eligible cards. Restored
 /// from VODKA v0.7.7 (`cardmem.rs`, `share_pool`), GPL-3.0-or-later.
 ///
 /// Until the first figures there are this says no without settling; after
@@ -1586,11 +1622,26 @@ fn placement_room() -> u64 {
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| share_asked(std::env::var("LARP_ALIAS_SHARE").ok().as_deref()));
-    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
+    match SHARE_POOL.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| share_by_budget(f.budget))),
-    })
+        None => pressure_figures(figures()).is_some_and(|f| {
+            *SHARE_POOL.get_or_init(|| alias_allowed(f, dedicated_bytes(), *ASKED))
+        }),
+    }
+}
+
+static SHARE_POOL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Only a settled decision may bypass registration. Until the device
+/// reports a budget, early members may still be needed on a small card.
+pub(crate) fn alias_disabled() -> bool {
+    SHARE_POOL.get() == Some(&false)
+}
+
+// A launch cap or another process's allocations can put a large card
+// below the threshold. Never use those to opt it into overlapping heaps.
+fn alias_allowed(f: Figures, dedicated: u64, asked: Option<bool>) -> bool {
+    asked != Some(false) && f.budget != 0 && share_by_budget(f.budget.max(f.system).max(dedicated))
 }
 
 /// [`share_pool`]'s reading of `LARP_ALIAS_SHARE`: `Some` only when it says
@@ -2144,7 +2195,14 @@ mod tests {
     }
 
     #[test]
-    fn alias_sharing_defaults_on_only_under_ten_gib_and_explicit_values_win() {
+    fn alias_sharing_requires_a_small_card_and_budget_even_when_requested() {
+        let small = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        assert!(alias_allowed(small, 8 * GIB, None));
+        assert!(!alias_allowed(small, 8 * GIB, Some(false)));
+        assert!(!alias_allowed(small, SHARE_UNDER, Some(true)));
+        assert!(!alias_allowed(small, 16 * GIB, None));
+        assert!(!alias_allowed(Figures { system: SHARE_UNDER, ..small }, 0, Some(true)));
+        assert!(!alias_allowed(Figures { budget: 0, ..small }, 0, None));
         for unset in [None, Some(""), Some("maybe")] {
             assert_eq!(share_asked(unset), None, "{unset:?}");
         }
@@ -2483,9 +2541,22 @@ mod tests {
     fn hold(r: &mut Rollback, from: u64, to: u64, budget: u64, heaps: u64, taken: u64, block: u64) -> bool {
         let mut on = false;
         for now in (from..=to).step_by(100) {
-            on = r.step(now, budget, heaps, taken, block);
+            on = r.step(now, budget, heaps, taken, block, ROLLBACK_IDLE_MS);
         }
         on
+    }
+
+    #[test]
+    fn a_warm_rollback_still_waits_for_slack_and_rests_on_growth() {
+        let mut r = Rollback::default();
+        let (budget, block, taken) = (15 * GIB, 64 * MIB, 3 * GIB);
+        let heaps = taken + 640 * MIB;
+        assert!(!r.step(0, budget, heaps, taken, block, ROLLBACK_WARM_MS));
+        assert!(!r.step(2_999, budget, heaps, taken, block, ROLLBACK_WARM_MS));
+        assert!(r.step(3_000, budget, heaps, taken, block, ROLLBACK_WARM_MS));
+        assert!(r.step(3_100, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
+        assert!(!r.step(3_200, budget, heaps + block, taken, block, ROLLBACK_WARM_MS));
+        assert_eq!(r.rest_until, 3_200 + ROLLBACK_REST_MS);
     }
 
     #[test]
@@ -2510,22 +2581,22 @@ mod tests {
         let mut heaps = taken + 640 * MIB;
         let mut r = Rollback::default();
         assert!(!hold(&mut r, 0, ROLLBACK_IDLE_MS - 100, budget, heaps, taken, block));
-        assert!(r.step(ROLLBACK_IDLE_MS, budget, heaps, taken, block));
+        assert!(r.step(ROLLBACK_IDLE_MS, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
         assert_eq!(r.starts, 1);
         // Two blocks within one second pause it until the next.
         let mut now = ROLLBACK_IDLE_MS + 100;
         heaps -= block;
-        assert!(r.step(now, budget, heaps, taken, block));
+        assert!(r.step(now, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
         now += 100;
         heaps -= block;
-        assert!(!r.step(now, budget, heaps, taken, block), "two blocks in a second are the most");
-        assert!(!r.step(now + 500, budget, heaps, taken, block));
+        assert!(!r.step(now, budget, heaps, taken, block, ROLLBACK_IDLE_MS), "two blocks in a second are the most");
+        assert!(!r.step(now + 500, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
         now = ROLLBACK_IDLE_MS + 1_000;
-        assert!(r.step(now, budget, heaps, taken, block), "a new second goes on");
+        assert!(r.step(now, budget, heaps, taken, block, ROLLBACK_IDLE_MS), "a new second goes on");
         // Down to the floor: ended, the reserve kept, the bytes counted.
         heaps -= 4 * block;
         assert!(heaps - taken < rollback_floor(budget, block));
-        assert!(!r.step(now + 100, budget, heaps, taken, block));
+        assert!(!r.step(now + 100, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
         assert_eq!(r.released, 6 * block);
         assert!(r.above_since.is_none() && r.second.is_none());
         // Back to steady: the reserve stays, however long.
@@ -2541,9 +2612,9 @@ mod tests {
         let high = taken + GIB;
         let mut r = Rollback::default();
         assert!(!hold(&mut r, 0, 7_000, budget, high, taken, block));
-        assert!(!r.step(7_100, budget, taken + 100 * MIB, taken, block));
+        assert!(!r.step(7_100, budget, taken + 100 * MIB, taken, block, ROLLBACK_IDLE_MS));
         assert!(!hold(&mut r, 7_200, 7_200 + ROLLBACK_IDLE_MS - 100, budget, high, taken, block));
-        assert!(r.step(7_200 + ROLLBACK_IDLE_MS, budget, high, taken, block));
+        assert!(r.step(7_200 + ROLLBACK_IDLE_MS, budget, high, taken, block, ROLLBACK_IDLE_MS));
     }
 
     /// A heap made while a rollback runs (the title wants the room again) or
@@ -2555,17 +2626,17 @@ mod tests {
         let mut r = Rollback::default();
         assert!(hold(&mut r, 0, ROLLBACK_IDLE_MS, budget, heaps, taken, block));
         let now = ROLLBACK_IDLE_MS + 100;
-        assert!(!r.step(now, budget, heaps + block, taken, block));
+        assert!(!r.step(now, budget, heaps + block, taken, block, ROLLBACK_IDLE_MS));
         assert_eq!(r.rest_until, now + ROLLBACK_REST_MS);
         assert!(!hold(&mut r, now, now + ROLLBACK_REST_MS - 100, budget, heaps, taken, block));
         let back = now + ROLLBACK_REST_MS;
         assert!(!hold(&mut r, back, back + ROLLBACK_IDLE_MS - 100, budget, heaps, taken, block));
         let start = back + ROLLBACK_IDLE_MS;
-        assert!(r.step(start, budget, heaps, taken, block));
+        assert!(r.step(start, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
         assert_eq!(r.starts, 2);
         // Nothing given back for the futile time: rests.
         assert!(hold(&mut r, start + 100, start + ROLLBACK_FUTILE_MS - 100, budget, heaps, taken, block));
-        assert!(!r.step(start + ROLLBACK_FUTILE_MS, budget, heaps, taken, block));
+        assert!(!r.step(start + ROLLBACK_FUTILE_MS, budget, heaps, taken, block, ROLLBACK_IDLE_MS));
         assert_eq!(r.rest_until, start + ROLLBACK_FUTILE_MS + ROLLBACK_REST_MS);
     }
 
