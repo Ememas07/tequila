@@ -17,7 +17,7 @@
 //!
 //! So the push waits: [`defer`] (from the detour of `desc_view_pool_free`,
 //! on the title's thread) queues the slot, and it is pushed ([`send`], and
-//! at each later free) when [`FRAMES`] frames have begun since and every
+//! at each later free, via the return worker) when [`FRAMES`] frames have begun since and every
 //! submission started by then has finished ([`wait_frames`]: one more than
 //! the swap chain's buffers, at least four). The frames counted are the
 //! title's submit thread's (`crate::frame::current`: the frame-begin items it
@@ -67,11 +67,13 @@
 //!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
-//! thread.
+//! thread. A dedicated return thread drains finished batches so that
+//! registry callbacks and pool pushes need no time on the submit worker.
+//! Limit enforcement and worker startup failure retain synchronous returns.
 
 use smallvec::SmallVec;
 use std::collections::VecDeque;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, TryLockError};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 /// Frames the submit thread must have begun since a free before its stamp
@@ -153,11 +155,13 @@ struct Queue {
     len: usize,
     // Number of stamped batches at the front.
     stamped: usize,
+    // One wake covers every completed batch until the worker detaches them.
+    scheduled: bool,
 }
 
 impl Queue {
     const fn new() -> Self {
-        Self { entries: VecDeque::new(), len: 0, stamped: 0 }
+        Self { entries: VecDeque::new(), len: 0, stamped: 0, scheduled: false }
     }
 
     fn push(&mut self, slot: u64, frame: u64) {
@@ -166,11 +170,25 @@ impl Queue {
         {
             last.slots.push_back(slot);
         } else {
-            let mut slots = VecDeque::with_capacity(128);
+            let mut slots = VecDeque::with_capacity(1024);
             slots.push_back(slot);
             self.entries.push_back(Batch { slots, frame, stamp: 0 });
         }
         self.len += 1;
+    }
+
+    fn stamp(&mut self, frame: u64, started: u64, wait: u64) {
+        while let Some(batch) = self.entries.get_mut(self.stamped) {
+            if frame < batch.frame.saturating_add(wait) {
+                break;
+            }
+            batch.stamp = started.saturating_add(1);
+            self.stamped += 1;
+        }
+    }
+
+    fn completed(&self, finished: u64) -> bool {
+        self.stamped != 0 && self.entries[0].stamp <= finished
     }
 
     fn drain_ready(
@@ -182,13 +200,7 @@ impl Queue {
         wait: u64,
     ) -> (Ready, u64, u64) {
         if can_stamp {
-            while let Some(batch) = self.entries.get_mut(self.stamped) {
-                if frame < batch.frame.saturating_add(wait) {
-                    break;
-                }
-                batch.stamp = started.saturating_add(1);
-                self.stamped += 1;
-            }
+            self.stamp(frame, started, wait);
         }
         let mut ready = Ready::new();
         let mut early = 0;
@@ -217,6 +229,8 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+static RETURNER: OnceLock<bool> = OnceLock::new();
+static WAKE: Condvar = Condvar::new();
 /// Lock-free mirror of `!QUEUE.entries.is_empty()` so [`send`] skips locking
 /// `QUEUE` when idle.
 static HAS_WAITING: AtomicBool = AtomicBool::new(false);
@@ -299,10 +313,22 @@ impl Holds {
 
     fn release(&self, ready: impl IntoIterator<Item = u64>) {
         let mut removed = 0;
+        let mut pending: Option<(&AtomicU64, u64)> = None;
+        let clear = |word: &AtomicU64, mask: u64| (word.fetch_and(!mask, Release) & mask).count_ones() as usize;
         for slot in ready {
             if let Some((word, mask)) = self.bit(slot, false) {
-                removed += usize::from(word.fetch_and(!mask, Release) & mask != 0);
+                if let Some((prev, bits)) = &mut pending {
+                    if std::ptr::eq(*prev, word) {
+                        *bits |= mask;
+                        continue;
+                    }
+                    removed += clear(prev, *bits);
+                }
+                pending = Some((word, mask));
             }
+        }
+        if let Some((word, bits)) = pending {
+            removed += clear(word, bits);
         }
         // No slot can be reused until its push after this call.
         self.count.fetch_sub(removed, Release);
@@ -327,7 +353,68 @@ pub(crate) fn waits(slot: u64) -> bool {
 
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
+    if push != 0 {
+        RETURNER.get_or_init(|| {
+            match std::thread::Builder::new().name("larp-slot-return".into()).spawn(return_worker) {
+                Ok(_) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "slot returns will run synchronously");
+                    false
+                }
+            }
+        });
+    }
     PUSH.store(push, Relaxed);
+}
+
+fn return_worker() {
+    loop {
+        let push;
+        let (ready, early, waited) = {
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            q = WAKE.wait_while(q, |queue| !queue.scheduled).unwrap_or_else(|e| e.into_inner());
+            q.scheduled = false;
+            push = PUSH.load(Relaxed);
+            if push == 0 {
+                continue;
+            }
+            q.detach(crate::frame::current(), crate::host::finished())
+        };
+        finish_send(push, ready, early, waited);
+    }
+}
+
+impl Queue {
+    fn schedule_or_detach(&mut self, frame: u64, finished: u64) -> Option<(Ready, u64, u64)> {
+        let worker = (RETURNER.get() == Some(&true)).then_some(&WAKE);
+        if self.schedule(finished, worker) {
+            return None;
+        }
+        Some(self.detach(frame, finished))
+    }
+
+    fn detach(&mut self, frame: u64, finished: u64) -> (Ready, u64, u64) {
+        let out = self.drain_ready(frame, 0, finished, false, 0);
+        if self.len == 0 {
+            HAS_WAITING.store(false, Release);
+        }
+        out
+    }
+
+    // Keep scheduled slots in the same FIFO (and counted against LIMIT).
+    // The predicate survives notifications during callbacks or startup.
+    fn schedule(&mut self, finished: u64, worker: Option<&Condvar>) -> bool {
+        if self.len > LIMIT {
+            return false;
+        }
+        if self.scheduled || !self.completed(finished) {
+            return true;
+        }
+        let Some(worker) = worker else { return false };
+        self.scheduled = true;
+        worker.notify_one();
+        true
+    }
 }
 
 fn clear_record(slot: u64, holds: Option<&Holds>) {
@@ -349,7 +436,7 @@ fn clear_record(slot: u64, holds: Option<&Holds>) {
 /// The title freed the view slot at `slot` (its record's address), and the
 /// layer has been told: the record reads as no view from here on, and the
 /// slot goes back to the title's pool when no list in flight can name it
-/// (module comment). The slots that can go back now do.
+/// (module comment). Schedule a return if the fence has advanced.
 pub fn defer(slot: u64) {
     clear_record(slot, track_holds().then_some(&WAITING));
     if cfg!(feature = "diagnostics") {
@@ -369,26 +456,18 @@ pub fn defer(slot: u64) {
         }
         // Frees never stamp. Skip swap-chain and submit state, and only
         // read the fence for stamped batches or forced returns.
-        if push == 0 || (q.stamped == 0 && q.len <= LIMIT) {
+        if push == 0 || ((q.scheduled || q.stamped == 0) && q.len <= LIMIT) {
             return;
         }
         let finished = crate::host::finished();
-        if q.len <= LIMIT && q.entries[0].stamp > finished {
-            return;
-        }
-        let out = q.drain_ready(frame, 0, finished, false, 0);
-        if q.len == 0 {
-            HAS_WAITING.store(false, Release);
-        }
+        let Some(out) = q.schedule_or_detach(frame, finished) else { return };
         out
     };
     finish_send(push, ready, early, waited_frames);
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
+/// Stamp eligible batches once a submission and schedule finished returns.
+/// Holds end outside the queue lock because callbacks can take registry locks.
 pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
     if push == 0 || !HAS_WAITING.load(Acquire) {
@@ -396,17 +475,22 @@ pub(crate) fn send() {
     }
     let wait = wait_frames();
     let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        // A busy producer can only delay a stamp to a later submission.
+        let mut q = match QUEUE.try_lock() {
+            Ok(q) => q,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return,
+        };
         if q.entries.is_empty() {
             HAS_WAITING.store(false, Release);
             return;
         }
         let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.drain_ready(frame, started, finished, may_stamp(), wait);
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
+        if may_stamp() {
+            q.stamp(frame, crate::host::started(), wait);
         }
+        let finished = crate::host::finished();
+        let Some(out) = q.schedule_or_detach(frame, finished) else { return };
         out
     };
     finish_send(push, ready, early, waited_frames);
@@ -557,6 +641,58 @@ mod tests {
 
     /// The wait under triple buffering.
     const W: u64 = frames_for(3);
+
+    #[test]
+    fn worker_wake_covers_multiple_batches_and_never_stamps_new_frees() {
+        let mut q = Queue::new();
+        for slot in 1..=3_000 {
+            q.push(slot, 1);
+        }
+        let wake = Condvar::new();
+        assert!(q.schedule(100, Some(&wake)));
+        assert!(!q.scheduled);
+        q.stamp(1 + W, 100, W);
+        assert!(q.schedule(100, Some(&wake)));
+        assert!(!q.scheduled);
+        assert!(!q.schedule(101, None), "no worker requires synchronous fallback");
+        assert!(q.schedule(101, Some(&wake)));
+        assert!(q.scheduled);
+        q.push(3_001, 1 + W);
+        assert!(q.schedule(101, None), "a wake is already pending");
+        let (ready, early, waited) = q.take_ready(1 + W, 101, 101, false, W);
+        assert_eq!((early, waited), (0, 3_000 * W));
+        assert!(ready.into_iter().eq(1..=3_000));
+        assert_eq!(q.len, 1);
+        assert_eq!(q.stamped, 0);
+        assert_eq!(q.entries[0].slots[0], 3_001);
+    }
+
+    #[test]
+    fn pending_worker_does_not_disable_emergency_returns() {
+        let mut q = Queue::new();
+        q.scheduled = true;
+        for slot in 0..=LIMIT as u64 {
+            q.push(slot, 1);
+        }
+        assert!(!q.schedule(0, None));
+        let (ready, early, _) = q.take_ready(1, 0, 0, false, W);
+        assert_eq!(ready, [0]);
+        assert_eq!(early, 1);
+        assert_eq!(q.len, LIMIT);
+    }
+
+    #[test]
+    fn grouped_mask_clears_only_registered_bits_across_word_boundaries() {
+        let holds = Holds::default();
+        for i in 0..130 {
+            holds.register(i * 32);
+        }
+        holds.release([0, 32, 32, 63 * 32, 64 * 32, 65 * 32, 129 * 32, 130 * 32, 0]);
+        assert_eq!(holds.count.load(Acquire), 124);
+        for i in 0..130 {
+            assert_eq!(holds.contains(i * 32), ![0, 1, 63, 64, 65, 129].contains(&i));
+        }
+    }
 
     #[test]
     fn wait_frames_follow_the_swap_chain_buffers() {
