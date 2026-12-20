@@ -796,9 +796,14 @@ impl Drop for DetileQueued {
     }
 }
 
+/// `LARP_THIN_EARLY_PRIORITY` (default on; `0`/`off`/`false`/`no` turns it
+/// off). Off since "Restore Tequila 0.2 smoothness defaults" (7a6c7134); back
+/// on with [`largest_first`]: a fast drive in 0.5 test5 went from 52 hitches
+/// over 65 ms in ~1 min 45 s to 2 in ~55 s, 99th percentile from 84-133 ms
+/// to 30-40 ms (2026-12-19, i5-14600KF; RAM headroom also differed).
 fn early_priority() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref()))
 }
 
 /// `LARP_THIN_WAIT_HELP` (default on; `0`/`off`/`false`/`no` turns it off):
@@ -2173,9 +2178,11 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
+/// `LARP_THIN_LARGEST_FIRST` (default on, as in Tequila 0.2/0.3; `0`/`off`/
+/// `false`/`no` turns it off). See [`early_priority`].
 fn largest_first() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref()))
+    *ENABLED.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref()))
 }
 
 /// `LARP_BURST_PROMOTE` (default on; `0`/`off`/`false`/`no` turns it off):
@@ -3927,7 +3934,8 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn early_priority_and_largest_first_default_off_with_opt_in() {
+    fn opt_in_and_default_on_flags_parse() {
+        // `early_priority` and `largest_first` read `default_on_flag`.
         assert!(!opt_in_flag(None));
         for asked in ["1", "on", "ON", "true", "Yes"] {
             assert!(opt_in_flag(Some(asked)));
@@ -4399,10 +4407,17 @@ mod scheduler_tests {
         assert!(a.required.load(Acquire) && b.required.load(Acquire));
         assert!(!background.required.load(Acquire), "later lists keep their place");
         assert!(closed.priority.is_some() && SUBMITTING.load(Acquire) != 0);
-        // Ahead of the background list, in the submission's order.
-        let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
-        assert!(pa < pb && pb < pg, "{pa} {pb} {pg}");
-        assert!(closed.promoted, "promoted once, at the close");
+        if early_priority() {
+            // Already `required` at the close (`LARP_THIN_EARLY_PRIORITY`,
+            // default on): threads take them first wherever they are queued
+            // ([`take_ready`]), and the wait promotes them.
+            assert!(!closed.promoted);
+        } else {
+            // Ahead of the background list, in the submission's order.
+            let (pa, pb, pg) = (in_ready(&a).unwrap(), in_ready(&b).unwrap(), in_ready(&background).unwrap());
+            assert!(pa < pb && pb < pg, "{pa} {pb} {pg}");
+            assert!(closed.promoted, "promoted once, at the close");
+        }
         assert_eq!(*closed.wait(), [back_a as This, direct_ptr, back_b as This]);
         for rec in [&a, &b] {
             assert!(rec.done());
@@ -4482,13 +4497,20 @@ mod scheduler_tests {
         let mut fronts: Vec<_> = recs.iter().map(|(r, _)| front_of(r)).collect();
         let ptrs: Vec<This> = fronts.iter_mut().map(|f| (&raw mut **f).cast_const().cast()).collect();
         let closed = close(&ptrs, false);
-        assert!(closed.promoted && closed.priority.is_some());
+        assert!(closed.priority.is_some());
         assert!(recs.iter().all(|(r, _)| r.required.load(Acquire)));
         assert!(!background.required.load(Acquire));
-        let places: Vec<usize> = recs.iter().map(|(r, _)| in_ready(r).unwrap()).collect();
-        let behind = in_ready(&background).unwrap();
-        assert!(places.windows(2).all(|w| w[0] < w[1]), "submission order: {places:?}");
-        assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
+        if early_priority() {
+            // `required` at the close already: the wait promotes them
+            // (see the test above).
+            assert!(!closed.promoted);
+        } else {
+            assert!(closed.promoted);
+            let places: Vec<usize> = recs.iter().map(|(r, _)| in_ready(r).unwrap()).collect();
+            let behind = in_ready(&background).unwrap();
+            assert!(places.windows(2).all(|w| w[0] < w[1]), "submission order: {places:?}");
+            assert!(places.iter().all(|&p| p < behind), "all ahead of the later list");
+        }
         let made = closed.wait();
         let backs: Vec<This> = recs.iter().map(|&(_, b)| b as This).collect();
         assert_eq!(*made, backs[..]);
