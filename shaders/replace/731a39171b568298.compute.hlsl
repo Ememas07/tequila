@@ -35,7 +35,7 @@ SamplerState pointClamp  : register(s2);
 float ramp(float x, float span)
 {
     float inv = rcp(span);
-    return saturate(select(x == 0, 0.0, x * select(isinf(inv), abs(inv), inv)));
+    return saturate(select(x == 0, 0.0, x * select(isinf(inv), asfloat(0x7f800000u), inv)));
 }
 
 // The translation uses the first three lanes of each quad for both
@@ -192,11 +192,12 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint dispatch = group.x + ud[1].z;
     uint tile = asuint(tiles[min(grid.x * grid.y + (dispatch >> 2), 134217727u)].x);
-    uint quadrant = dispatch & 3;
+    // U traversal places quadrants 1 and 2 on the right (bit 0 XOR bit 1).
+    uint quadrantX = ((dispatch << 3) ^ (dispatch << 2)) & 8;
     // The two waves own disjoint rows. The original LDS atomic just
     // assigned them in arrival order and did not communicate pixel data.
     uint2 pixel = uint2((tile & 65535) * 2, (tile >> 16) * 2)
-                + uint2((quadrant == 1 || quadrant == 2) ? 8 : 0, (dispatch << 2) & 8)
+                + uint2(quadrantX, (dispatch << 2) & 8)
                 + uint2(lane & 7, lane >> 3);
 
     uint sceneBias = (ud[1].w & 3) << 2;
@@ -213,12 +214,12 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
     uint slice = scene.Load(1520 + sceneBias) & 7;
     uint index = (slice << 14) | ((pixel.y & 127) << 7) | (pixel.x & 127);
     uint seed = asuint(jitter[index].x);
-    float2 rnd = mad(1.0 / 256, float2(seed & 255, (seed >> 8) & 255) + 0.5, -0.5);
 
-    // Read the full quad before the mask can disable any of its lanes.
-    float2 origin = QuadReadLaneAt(uv, 0);
-    float2 dx = QuadReadLaneAt(uv, 1) - origin;
-    float2 dy = QuadReadLaneAt(uv, 2) - origin;
+    // Consecutive four-lane quads fit in one eight-pixel row, so UV.y
+    // is identical across the quad. Read X before masking any lanes.
+    float originX = QuadReadLaneAt(uv.x, 0);
+    float2 dx = float2(QuadReadLaneAt(uv.x, 1) - originX, 0);
+    float2 dy = float2(QuadReadLaneAt(uv.x, 2) - originX, 0);
     float z = 0;
     if (visible)
     {
@@ -227,6 +228,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
         fade = distort(pixel, size, z, sceneBias, dx, dy, uv, blend);
     }
 
+    // Keep the seed packed through distortion. (byte + 0.5) / 256 - 0.5
+    // is exactly (byte - 127.5) / 256 for every byte.
+    float2 rnd = mad(1.0 / 256, float2(seed & 255, (seed >> 8) & 255), -127.5 / 256);
     float2 tap = mad(frame[156].w, size.zw * rnd, uv);
     float3 farLayer = farColor.SampleLevel(linearClamp, tap, 0).rgb;
     float4 old = color[pixel];
