@@ -1052,6 +1052,7 @@ const C_SCRATCH_SHORT: usize = 50;
 const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
+#[cfg(feature = "diagnostics")]
 const C_UPDATE_RESIZED: usize = 52;
 /// Compaction requests made as full-size clones for NVIDIA under Wine.
 const C_COMPACT_WHOLE: usize = 53;
@@ -1070,7 +1071,10 @@ const C_TOP_BATCHES: usize = C_PREBUILD_ZERO + Refusal::ALL.len();
 const C_BUILD_BARRIERS: usize = C_TOP_BATCHES + 1;
 /// Prebuilt compaction copies recorded ahead of top-level builds ([`compact_prebuilt`]).
 const C_PREBUILT_COPIES: usize = C_BUILD_BARRIERS + 1;
-static C: [AtomicU64; C_PREBUILT_COPIES + 1] = [const { AtomicU64::new(0) }; C_PREBUILT_COPIES + 1];
+const C_LATE_ROWS: usize = C_PREBUILT_COPIES + 1;
+const C_UNRESOLVED_ROWS: usize = C_LATE_ROWS + 1;
+const C_COMPACT_UNSTABLE: usize = C_UNRESOLVED_ROWS + 1;
+static C: [AtomicU64; C_COMPACT_UNSTABLE + 1] = [const { AtomicU64::new(0) }; C_COMPACT_UNSTABLE + 1];
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -1293,6 +1297,7 @@ impl Structure {
     }
 
     /// Its newest update's compacted size, written, is not its full build's.
+    #[cfg(feature = "diagnostics")]
     fn resized(&self) -> bool {
         let written = |slot: &Option<(Arc<PostBuild>, u32)>| slot.as_ref().map(Self::qword).filter(|&n| n != 0);
         matches!((written(&self.updated), written(&self.compacted)), (Some(update), Some(build)) if update != build)
@@ -1343,6 +1348,9 @@ struct Generation<T = Structure> {
     allocation: u64,
     build: u64,
     list: u64,
+    // Nonzero only after the producer is no longer replayable. A fresh
+    // recording (including an in-place refit) always starts with zero.
+    final_size: AtomicU64,
     data: T,
 }
 
@@ -1475,18 +1483,18 @@ impl SizeSlot {
     }
 }
 
+fn stable_copy<T>(versions: &Versions<T>, access: Option<&CopyAccess>) -> bool {
+    versions.standing().is_some() && access.is_none_or(|a| a.writers.is_empty())
+}
+
 fn copy_plan<T>(
-    versions: &Versions<T>,
-    access: Option<&CopyAccess>,
+    stable: Option<&T>,
     size: u64,
     compact_requested: bool,
     keep_whole: bool,
     query: impl FnOnce(&T) -> Option<u64>,
 ) -> CopyPlan {
-    let stable = versions.submitted.as_ref().filter(|_| {
-        versions.pending.is_empty() && access.is_none_or(|a| a.writers.is_empty())
-    });
-    let compact = stable.filter(|_| compact_requested && !keep_whole).and_then(|g| query(&g.data));
+    let compact = stable.filter(|_| compact_requested && !keep_whole).and_then(query);
     CopyPlan { compact, size: compact.unwrap_or(size), keep_query: stable.is_some() }
 }
 
@@ -1620,7 +1628,7 @@ impl<T> Versions<T> {
     fn record_on(&mut self, data: T, replacement: bool, list: u64) -> Arc<Generation<T>> {
         let build = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
         let allocation = self.latest().filter(|_| !replacement).map_or(build, |g| g.allocation);
-        let g = Arc::new(Generation { allocation, build, list, data });
+        let g = Arc::new(Generation { allocation, build, list, final_size: AtomicU64::new(0), data });
         self.pending.push(g.clone());
         g
     }
@@ -1670,7 +1678,7 @@ impl<T> Versions<T> {
             return None;
         }
         let build = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
-        self.submitted.replace(Arc::new(Generation { allocation: build, build, list: 0, data }))
+        self.submitted.replace(Arc::new(Generation { allocation: build, build, list: 0, final_size: AtomicU64::new(0), data }))
     }
 
     /// Claim the newest completion under MAP, atomically with the slot swap.
@@ -1913,7 +1921,8 @@ mod generation_tests {
         let source = v.record_on(std::cell::Cell::new(256), false, 1);
         v.submit(&source, false).unwrap();
         assert_eq!(access.read(&v, 2), Some(CopySource::Pinned));
-        let plan = copy_plan(&v, Some(&access), 4096, true, false, |_| panic!("query can still change"));
+        let stable = super::stable_copy(&v, Some(&access)).then_some(&source.data);
+        let plan = copy_plan(stable, 4096, true, false, |_| panic!("query can still change"));
         assert_eq!(plan.compact, None);
         assert_eq!(plan.size, 4096);
         assert!(!plan.keep_query);
@@ -1923,10 +1932,11 @@ mod generation_tests {
 
         // Once the producer is reset the final query is safe to consume.
         access.writers.clear();
-        let plan = copy_plan(&v, Some(&access), 4096, true, false, |n| Some(n.get()));
+        let stable = super::stable_copy(&v, Some(&access)).then_some(&source.data);
+        let plan = copy_plan(stable, 4096, true, false, |n| Some(n.get()));
         assert_eq!(plan.compact, Some(2048));
         assert_eq!(plan.size, 2048);
-        let clone = copy_plan(&v, Some(&access), 4096, false, false, |_| panic!("clone"));
+        let clone = copy_plan(stable, 4096, false, false, |_| panic!("clone"));
         assert!(clone.keep_query);
         assert_eq!(clone.size, 4096);
     }
@@ -2328,6 +2338,8 @@ struct LivePart {
     table: Vec<u64>,
     offsets: Vec<u32>,
     holds: Holds,
+    /// (row, build) reserved for a foreign first build. Only in list-scoped parts.
+    pending: Vec<(usize, u64)>,
     #[cfg(feature = "diagnostics")]
     foreign_pending: Vec<u64>,
 }
@@ -2350,12 +2362,22 @@ impl LivePart {
                 let submitted = versions.submitted.as_ref().and_then(|g| bottom(g));
                 part.scoped = versions.pending.iter().any(|g| bottom(g) != submitted);
             }
-            let Some(s) = versions.for_list(list).filter(|g| !g.top) else {
-                #[cfg(feature = "diagnostics")]
-                if versions.pending.iter().any(|g| g.list != list && !g.top) {
+            let s = match versions.for_list(list) {
+                Some(g) if !g.top => g,
+                Some(_) => continue,
+                None => {
+                    let Some(g) = versions.pending.last().filter(|g| !g.top) else { continue };
+                    #[cfg(feature = "diagnostics")]
                     part.foreign_pending.push(a);
+                    // Reserve the sorted row and pin its exact resources like
+                    // every other row. Never predict the active set of a refit.
+                    if tl_refit_every().is_some() {
+                        continue;
+                    }
+                    debug_assert!(part.scoped && g.list != list);
+                    part.pending.push((part.offsets.len(), g.build));
+                    g
                 }
-                continue;
             };
             part.table.push(a);
             part.table.push(s.gpu);
@@ -2441,6 +2463,8 @@ fn assemble_parts(kept: &BTreeMap<u64, Arc<LiveChunk>>, fresh: Vec<(u64, LivePar
 
 impl LivePart {
     fn append_part(&mut self, part: LivePart) {
+        let base = self.offsets.len();
+        self.pending.extend(part.pending.into_iter().map(|(row, build)| (base + row, build)));
         self.table.extend_from_slice(&part.table);
         self.offsets.extend_from_slice(&part.offsets);
         #[cfg(feature = "diagnostics")]
@@ -2798,6 +2822,8 @@ struct Live {
     #[cfg(feature = "diagnostics")]
     foreign_pending: Vec<u64>,
     entries: u32,
+    pending: Vec<(usize, u64)>,
+    resolved: std::sync::Once,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
@@ -2966,10 +2992,10 @@ fn live_with(
     if let Some(live) = cache.read().unwrap_or_else(|e| e.into_inner()).get(current, list) {
         return live;
     }
-    let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
     // Parts of LIVE_CHUNKS replaced, dropped with no lock held.
     let mut let_go: Vec<Arc<LiveChunk>> = Vec::new();
     let (at, mut part) = {
+        let kept = cache.read().unwrap_or_else(|e| e.into_inner());
         let m = map_read();
         let at = BOTTOMS.load(Ordering::Acquire);
         if let Some(live) = kept.get(at, list) {
@@ -2992,7 +3018,7 @@ fn live_with(
     let entries = (table.len() / 2) as u32;
     let gpu = upload(table, offsets);
     #[cfg(not(feature = "diagnostics"))]
-    if gpu.is_some() {
+    if gpu.is_some() && part.pending.is_empty() && tl_refit_every().is_none() {
         part.table = Vec::new();
         part.offsets = Vec::new();
     }
@@ -3006,11 +3032,21 @@ fn live_with(
         table: part.table,
         offsets: part.offsets,
         entries,
+        pending: part.pending,
+        resolved: std::sync::Once::new(),
         gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(part.holds),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
+    // Building the index, allocating a mapped slab and copying to it can
+    // run concurrently with readers. If another worker won, use its
+    // snapshot. put rejects an older epoch after a concurrent publication.
+    let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(winner) = kept.get(at, list) {
+        drop(kept);
+        return winner;
+    }
     let old = kept.put(at, live.list, live.clone());
     drop(kept);
     drop(old);
@@ -3024,7 +3060,7 @@ fn live_with(
 fn instance_table<T>(
     cached: &mut Option<(Arc<T>, [u64; 2])>,
     snapshot: &Arc<T>,
-    upload: impl FnOnce(&T) -> Option<[u64; 2]>,
+    upload: impl FnOnce(&Arc<T>) -> Option<[u64; 2]>,
 ) -> Option<[u64; 2]> {
     if let Some((old, addresses)) = cached
         && Arc::ptr_eq(old, snapshot)
@@ -3036,11 +3072,79 @@ fn instance_table<T>(
     Some(addresses)
 }
 
-fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
+/// An earlier list in the submission may have committed a first BLAS
+/// since recording. Retain exactly those rows. Replace an unresolved row
+/// with a duplicate of its predecessor (zero at the beginning): this
+/// preserves the sort, row indices, offsets and the immutable hash index.
+/// A stale index hit still has to pass the full name comparison in INSTANCES.
+fn resolve_rows(
+    table: &[u64], offsets: &[u32], pending: &[(usize, u64)],
+    mut submitted: impl FnMut(u64, u64) -> bool,
+    mut replace: impl FnMut(usize, [u64; 2], u32),
+) -> usize {
+    let mut unresolved = 0;
+    let mut previous = None;
+    for &(row, build) in pending {
+        if submitted(table[2 * row], build) {
+            continue;
+        }
+        let before = match previous {
+            Some((next, before)) if next == row => before,
+            _ => row.checked_sub(1),
+        };
+        let (pair, offset) = before.map_or(([0, 0], NONE), |i| {
+            ([table[2 * i], table[2 * i + 1]], offsets[i])
+        });
+        replace(row, pair, offset);
+        previous = Some((row + 1, before));
+        unresolved += 1;
+    }
+    unresolved
+}
+
+/// Only the recording that owns this scoped snapshot can consume it.
+/// Its first submission finishes the upload before native execution. A
+/// replay must never rewrite bytes a previous execution might still read.
+fn defer_rows(list: &HostList, live: &Arc<Live>, table: usize, offsets: usize) {
+    if live.pending.is_empty() {
+        return;
+    }
+    debug_assert_eq!(live.list, Some(list.id()));
+    let live = live.clone();
+    let local = std::sync::Once::new();
+    list.defer_host(move || {
+        // Scratch fallback slices are private to each upload, whereas the
+        // slab slice may be bound by several batches of this recording.
+        let once = if live.gpu.is_some() { &live.resolved } else { &local };
+        once.call_once(|| {
+            let guard = map_read();
+            let missed = resolve_rows(&live.table, &live.offsets, &live.pending, |name, build| {
+                guard.as_ref().and_then(|m| m.get(&name)).and_then(|v| v.submitted.as_ref())
+                    .is_some_and(|g| g.build == build)
+            }, |row, pair, offset| {
+                // SAFETY: these disjoint upload slices are held by the
+                // recording and every row is in bounds. No GPU reader yet.
+                unsafe {
+                    (table as *mut [u64; 2]).add(row).write_unaligned(pair);
+                    (offsets as *mut u32).add(row).write_unaligned(offset);
+                }
+            });
+            drop(guard);
+            #[cfg(target_arch = "x86_64")]
+            unsafe { std::arch::x86_64::_mm_sfence() };
+            C[C_LATE_ROWS].fetch_add((live.pending.len() - missed) as u64, Ordering::Relaxed);
+            C[C_UNRESOLVED_ROWS].fetch_add(missed as u64, Ordering::Relaxed);
+        });
+    });
+}
+
+fn upload_instance_table(list: &HostList, live: &Arc<Live>) -> Option<[u64; 2]> {
     if let Some(gpu) = &live.gpu
         && let Some(res) = &gpu.slab.resource
     {
         list.keep(res);
+        let cpu = |at: u64| gpu.slab.data as usize + (at - gpu.slab.gpu) as usize;
+        defer_rows(list, live, cpu(gpu.table_gpu), cpu(gpu.offsets_gpu));
         return Some([gpu.table_gpu, gpu.offsets_gpu]);
     }
     // Fallback when LiveSlab allocation failed: pack into per-list upload scratch.
@@ -3053,6 +3157,7 @@ fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
         std::ptr::copy_nonoverlapping(live.table.as_ptr(), data.cast(), live.table.len());
         std::ptr::copy_nonoverlapping(live.offsets.as_ptr(), data.add(offsets_at).cast(), live.offsets.len());
     }
+    defer_rows(list, live, data as usize, data as usize + offsets_at);
     Some([gpu, gpu + offsets_at as u64])
 }
 
@@ -3528,6 +3633,33 @@ impl Slabs {
             .filter(|(_, b)| b.pool == pool && b.dedicated.is_none() && b.len - b.used >= len)
             .find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
     }
+
+    /// Charge a successful reservation while the same guard owns its free list.
+    fn charge(&mut self, (id, at): (u64, u64), len: u64, title: bool) -> Lease {
+        let b = self.by_id.get_mut(&id).expect("reserved slab");
+        b.used += len;
+        self.leases += 1;
+        self.leased += len;
+        if title {
+            self.title += len;
+        }
+        Lease { slab: id, title, at, len, resource: b.resource.clone(), gpu: b.gpu + at }
+    }
+
+    /// Drain a short run of warm compaction requests under one lock. Stop
+    /// before growth, a dedicated allocation or a spare remap.
+    fn compact_run(
+        &mut self,
+        requests: &[(u64, u64, u64, bool)],
+        taken: &mut Vec<(u64, u64, u64, Arc<Lease>)>,
+        shared_max: u64,
+    ) {
+        for &(name, build, size, title) in requests.iter().take(16) {
+            let Some(len) = size.max(1).checked_next_multiple_of(256).filter(|&n| n <= shared_max) else { break };
+            let Some(room) = self.find_room(SlabPool::Compact, len) else { break };
+            taken.push((name, build, size, Arc::new(self.charge(room, len, title))));
+        }
+    }
 }
 
 // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
@@ -3565,7 +3697,7 @@ fn retire_spares(slabs: Vec<Slab>, mut buffers: Vec<ID3D12Resource>) {
 
 /// Retires every spare slab, every idle transient buffer
 /// ([`take_transient_uav`]) and every build scratch no recording holds
-/// ([`pooled_scratch`]) now: the number of buffers let go. For memory
+/// ([`recording_scratch`]) now: the number of buffers let go. For memory
 /// pressure (`crate::cardmem` spills); the periodic sweep calls it only while
 /// the card's use is near its target ([`trim_live_tables`]).
 pub(crate) fn trim_spare_slabs() -> usize {
@@ -3698,21 +3830,13 @@ impl Lease {
                 found = Some((id, at));
             }
         }
-        let (id, at) = found?;
-        let b = s.by_id.get_mut(&id)?;
-        b.used += len;
-        let (resource, gpu) = (b.resource.clone(), b.gpu + at);
-        s.leases += 1;
-        s.leased += len;
-        if title {
-            s.title += len;
-        }
+        let lease = s.charge(found?, len, title);
         drop(s);
         if let Some(b) = unused {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
             crate::host::retire(b.resource);
         }
-        Some(Lease { slab: id, title, at, len, resource, gpu })
+        Some(lease)
     }
 }
 
@@ -4203,6 +4327,23 @@ struct Slots {
     built: HashMap<u64, Shown>,
 }
 
+impl Slots {
+    /// Same VA is insufficient: a rebuild can switch the BLAS holds
+    /// without moving the TLAS. An uninitialized view is not an empty TLAS.
+    fn shows(&self, handle: u64, title: u64, next: &Shown) -> bool {
+        self.by_handle.get(&handle).is_some_and(|(name, now)| {
+            *name == title && now.as_ref().is_some_and(|s| {
+                s.gpu == next.gpu && s.resource == next.resource
+                    && match (&s.generation, &next.generation) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            })
+        })
+    }
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Slots {}
 
@@ -4239,7 +4380,7 @@ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// one. What the slot keeps; `None` before [`Ready`] is made (the slot is made null, and made
 /// again at the first bind of a program that reads it).
 pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
-    let mut guard = heap_slots_mut();
+    let mut guard = heap_slots();
     let s = guard.get_or_insert_with(Slots::default);
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
@@ -4250,6 +4391,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
+        SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
         let old = s.by_handle.insert(handle, (title, None));
         drop(guard);
         if let Some((_, Some(old))) = old {
@@ -4266,13 +4408,28 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
         },
     };
     let host = host()?;
-    // SAFETY: a slot of our heap; a structure view names no resource.
-    unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+    let write = || {
+        // SAFETY: descriptor::host holds the destination slot's writer
+        // lock. Even a repeated view must initialize the supplied CPU slot.
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+    };
+    let (resource, old) = if s.shows(handle, title, &shown) {
+        // No registry mutation, epoch churn or retirement on a remirror.
+        drop(guard);
+        write();
+        (shown.resource, None)
+    } else {
+        // A retarget and the corresponding ownership change must remain
+        // indivisible to slot_owners and to fenced Remake callbacks.
+        write();
+        SLOTS_EPOCH.fetch_add(1, Ordering::Relaxed);
+        let resource = shown.resource.clone();
+        let old = s.by_handle.insert(handle, (title, Some(shown)));
+        drop(guard);
+        (resource, old)
+    };
     crate::shows::wrote(at, None, "as a structure's view");
-    let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    let old = s.by_handle.insert(handle, (title, Some(shown)));
-    drop(guard);
     if let Some((_, Some(old))) = old {
         crate::host::retire(old);
     }
@@ -4979,14 +5136,25 @@ fn worthwhile(size: u64, len: u64) -> bool {
     size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len - len.div_ceil(10))
 }
 
-fn candidate<'a>(v: &'a Versions, active: Option<&CopyAccess>) -> Option<(&'a Arc<Lease>, u64)> {
+fn candidate<'a>(v: &'a Versions, active: Option<&CopyAccess>) -> Option<&'a Arc<Generation>> {
     let g = v.standing()?;
-    let lease = g.lease.as_ref()?;
     if !uncompacted(g) || active.is_some_and(|a| !a.can_compact()) {
         return None;
     }
+    Some(g)
+}
+
+/// Only for a retained stable producer (candidate or stable_copy). Its
+/// query will never be written again. Read the mapped bytes outside both
+/// registry locks and carry the answer through allocation and revalidation.
+fn final_size(g: &Generation) -> Option<u64> {
+    let cached = g.final_size.load(Ordering::Relaxed);
+    if cached != 0 {
+        return Some(cached);
+    }
     let size = g.compacted_size()?;
-    worthwhile(size, lease.len).then_some((lease, size))
+    g.final_size.store(size, Ordering::Relaxed);
+    Some(size)
 }
 
 struct Compaction {
@@ -5121,7 +5289,7 @@ static DRAINED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Bound the walk as well as the copy count. Continue after the last name
 /// inspected so a large stable map or a failing allocation cannot starve
-/// later entries. Only scalar values escape this first inspection.
+/// later entries. Retained immutable generations permit unlocked size reads.
 /// A candidate over the byte allowance ends the walk there, and the next
 /// walk starts at it, so a paced copy is the first one taken next frame.
 fn candidates(most: usize, bytes: CompactBytes, frame: u64) -> Vec<(u64, u64, u64, bool)> {
@@ -5131,6 +5299,10 @@ fn candidates(most: usize, bytes: CompactBytes, frame: u64) -> Vec<(u64, u64, u6
         return found;
     }
     let mut spent = 0u64;
+    // Do not pin the entire backlog during a burst. Reserve before
+    // taking either lock and resume at the next uninspected name.
+    let batch = most.clamp(64, 1024);
+    let mut sources = Vec::with_capacity(batch);
     let Some(guard) = compaction_map() else {
         DRAINED_FRAME.store(frame, Ordering::Relaxed);
         return found;
@@ -5141,17 +5313,36 @@ fn candidates(most: usize, bytes: CompactBytes, frame: u64) -> Vec<(u64, u64, u6
     let mut next = start;
     let names = &m.uncompacted;
     let limit = most.max(1024);
+    let mut drained = names.len() <= limit;
     for &name in names.range(start..).chain(names.range(..start)).take(limit) {
         next = name.wrapping_add(1);
         let v = &m[&name];
-        if let Some((old, size)) = candidate(v, active.get(&name)) {
+        if let Some(g) = candidate(v, active.get(&name)) {
+            let size = g.final_size.load(Ordering::Relaxed);
+            if size == 0 || g.lease.as_ref().is_some_and(|l| worthwhile(size, l.len)) {
+                sources.push((name, g.clone()));
+                if sources.len() == batch {
+                    drained = false;
+                    break;
+                }
+            }
+        }
+    }
+    drop(active);
+    drop(guard);
+    for (name, g) in sources {
+        let old = g.lease.as_ref().expect("candidate holds a lease");
+        if let Some(size) = final_size(&g).filter(|&n| worthwhile(n, old.len)) {
             if !bytes.admits(spent, size) {
                 next = name;
+                drained = true;
                 break;
             }
             spent += size;
-            found.push((name, v.build, size, old.title));
+            found.push((name, g.build, size, old.title));
             if found.len() == most {
+                next = name.wrapping_add(1);
+                drained = false;
                 break;
             }
         }
@@ -5159,7 +5350,7 @@ fn candidates(most: usize, bytes: CompactBytes, frame: u64) -> Vec<(u64, u64, u6
     NEXT.store(next, Ordering::Relaxed);
     // A byte-limited walk also stops here: its next candidate only fits
     // next frame. The cursor still gives that copy first chance then.
-    if names.len() <= limit && found.len() < most {
+    if drained {
         DRAINED_FRAME.store(frame, Ordering::Relaxed);
     }
     found
@@ -5178,8 +5369,10 @@ fn claim_compactions(
     let mut active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     for &(name, from_build, size, ref new) in taken {
         let Some(v) = m.get(&name).filter(|v| v.build == from_build) else { continue };
-        let Some((old, now)) = candidate(v, active.get(&name)) else { continue };
-        if now != size || size > new.len || old.title != new.title {
+        let Some(g) = candidate(v, active.get(&name)) else { continue };
+        let Some(old) = g.lease.as_ref() else { continue };
+        if g.final_size.load(Ordering::Relaxed) != size || !worthwhile(size, old.len)
+            || size > new.len || old.title != new.title {
             continue;
         }
         let disjoint = disjoint_copy(old.gpu, old.len, new.gpu, new.len);
@@ -5256,7 +5449,16 @@ fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     found.sort_unstable_by_key(|c| std::cmp::Reverse(c.2));
     let count = found.len();
     let mut taken = Vec::with_capacity(count);
-    for (name, build, size, title) in found {
+    let shared_max = if count == 0 { 0 } else { slab_own(slab_size(tight_vram())) };
+    while taken.len() < count {
+        let start = taken.len();
+        if found[start].2 <= shared_max {
+            slabs().compact_run(&found[start..], &mut taken, shared_max);
+            if taken.len() != start {
+                continue;
+            }
+        }
+        let (name, build, size, title) = found[start];
         // May allocate a new slab. Never hold MAP or COPY_ACCESS here.
         let Some(new) = Lease::take_in(SlabPool::Compact, size, title) else {
             ABANDONED.fetch_add(1, Ordering::Relaxed);
@@ -5342,21 +5544,26 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     // Size against a retained generation, then guarantee its execution order
     // under MAP and COPY_ACCESS before encoding either native copy.
     // Never hold MAP over the title's arena entries ([`placed`]).
-    let sized = map_read().as_ref().and_then(|m| m.get(&source)).map(|versions| {
+    let snapshot = map_read().as_ref().and_then(|m| m.get(&source)).map(|versions| {
         let from = versions.latest().unwrap().clone();
         let access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        (from, stable_copy(versions, access.get(&source)))
+    });
+    let sized = snapshot.map(|(from, stable)| {
         let keep_whole = ready.rt_host.keep_whole(from.updatable);
         let plan = copy_plan(
-            versions,
-            access.get(&source),
+            stable.then_some(from.as_ref()),
             from.size,
             mode == COMPACT && from.compactable,
             keep_whole,
-            Structure::compacted_size,
+            final_size,
         );
         let reason = (mode == COMPACT && plan.compact.is_none()).then(|| from.clone_reason(keep_whole));
         if let Some(why) = reason {
             C[why].fetch_add(1, Ordering::Relaxed);
+            if why == C_COMPACT_UNREAD && !stable {
+                C[C_COMPACT_UNSTABLE].fetch_add(1, Ordering::Relaxed);
+            }
         }
         (plan, from, reason)
     });
@@ -5436,7 +5643,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 discard_previous(dest, previous.as_ref());
                 return;
             };
-            if compact.is_some() && src.compacted_size() != compact {
+            if compact.is_some_and(|size| src.final_size.load(Ordering::Relaxed) != size) {
                 drop(guard);
                 discard_previous(dest, previous.as_ref());
                 return;
@@ -5988,7 +6195,7 @@ mod compaction_tests {
             assert_eq!(slot.index, 3);
             assert_eq!(slot.query, !whole);
             assert_eq!(reported, if whole { 4096 } else { 0 });
-            let plan = copy_plan(&versions, None, 4096, true, keep_whole, |n| {
+            let plan = copy_plan(Some(&source.data), 4096, true, keep_whole, |n| {
                 assert!(!whole, "a full-size clone must not sample a compacted size");
                 Some(*n)
             });
@@ -6677,9 +6884,6 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
             // (the source is the generation this list sees, [`current_for_list`])
-            if b.updating && m.get(&b.dest).and_then(|v| v.for_list(into.list)).is_some_and(|s| s.resized()) {
-                C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
-            }
             let (compacted, updated, prev_compactable) = if b.updating {
                 let prev = m.get(&b.dest).and_then(|v| v.for_list(into.list));
                 (prev.and_then(|s| s.compacted.clone()), slot, prev.is_some_and(|s| s.compactable))
@@ -7020,6 +7224,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 flags &= !PERFORM_UPDATE;
             }
             let updating = flags & PERFORM_UPDATE != 0;
+            // Diagnostics only. Never touch the mapped query under MAP.
+            #[cfg(feature = "diagnostics")]
+            if updating && previous.as_ref().is_some_and(|s| s.resized()) {
+                C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
+            }
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
             }
@@ -7043,12 +7252,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 if job.count > 0 && instances.is_none() {
                     Refusal::NoCopy.count();
                     discard_previous(job.dest, previous.as_ref());
+                    access.release(job.dest);
                     continue;
                 }
                 // Even an empty TLAS may be bound before a later nonempty build.
                 job.array = instance_array(job.dest, u64::from(job.count) * 4);
                 if job.array.is_none() {
                     discard_previous(job.dest, previous.as_ref());
+                    access.release(job.dest);
                     continue;
                 }
             }
@@ -7094,16 +7305,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             };
             let Some((resource, gpu, lease, span, capacity)) = placed else {
                 discard_previous(job.dest, previous.as_ref());
+                access.release(job.dest);
                 continue;
             };
             if updating && !previous.as_ref().is_some_and(|s| s.gpu == gpu) {
                 discard_previous(job.dest, previous.as_ref());
+                access.release(job.dest);
                 continue;
             }
             let standing = previous.as_ref().map(|s| s.size);
             let Some(size) = build_write_size(flags, info.ResultDataMaxSizeInBytes, standing, capacity) else {
                 C[C_LARGER].fetch_add(1, Ordering::Relaxed);
                 discard_previous(job.dest, previous.as_ref());
+                access.release(job.dest);
                 continue;
             };
             // A bottom level's copy: in its own range again where its structure is built in
@@ -7250,7 +7464,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // allocation may fail where the original exact allocation fits.
         let make = |bytes| buffer(bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch");
         let pooled = (parallel_rt && parallel_builds() && scratch_len <= PARALLEL_SCRATCH_LIMIT)
-            .then(|| pooled_scratch(&SCRATCH_POOL, scratch_len, make)).flatten().map(ScratchLease::Shared);
+            .then(|| recording_scratch(&SCRATCH_POOL, l.id(), scratch_len, make)).flatten().map(ScratchLease::Shared);
         let Some(scratch) = pooled.or_else(|| {
             take_transient_uav(scratch_len, false, "ray tracing scratch").map(ScratchLease::Pooled)
         }) else {
@@ -7263,7 +7477,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     let parallel = if private_scratch.is_none() && descs.len() > 1 && parallel_builds() && !ordered_disjoint(build_memory) {
         let allocate = |bytes| {
-            pooled_scratch(&SCRATCH_POOL, bytes, |size| {
+            recording_scratch(&SCRATCH_POOL, l.id(), bytes, |size| {
                 buffer(size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing parallel scratch")
             })
         };
@@ -7693,24 +7907,34 @@ fn pack_level_scratch<'a>(builds: impl Iterator<Item = (bool, &'a mut BuildMemor
 
 const PARALLEL_SCRATCH_LIMIT: u64 = 16 << 20;
 
-/// Only the pool and the recording may hold these Arcs. A resource
-/// becomes eligible again after HostList releases the recording. The
-/// final UAV barrier above orders all scratch writes. No device calls
-/// or resource releases happen while holding the pool mutex.
-type ScratchPool<T> = Mutex<Vec<(u64, Arc<T>)>>;
+/// Each slot holds (capacity, resource, recording id). A later batch of
+/// the same native list is ordered by the previous batch's final UAV
+/// barrier or post_build_wait. Reset assigns a fresh id. Other recordings
+/// must prove exclusive ownership, including across replay.
+type ScratchPool<T> = Mutex<Vec<(u64, Arc<T>, u64)>>;
 static SCRATCH_POOL: ScratchPool<ID3D12Resource> = Mutex::new(Vec::new());
 const SCRATCH_SLOTS: usize = 8;
 const SCRATCH_POOL_BYTES: u64 = 32 << 20;
 
+#[cfg(test)]
 fn pooled_scratch<T>(pool: &ScratchPool<T>, bytes: u64, make: impl FnOnce(u64) -> Option<T>) -> Option<Arc<T>> {
+    recording_scratch(pool, 0, bytes, make)
+}
+
+fn recording_scratch<T>(pool: &ScratchPool<T>, list: u64, bytes: u64, make: impl FnOnce(u64) -> Option<T>) -> Option<Arc<T>> {
     if !(1..=PARALLEL_SCRATCH_LIMIT).contains(&bytes) {
         return None;
     }
     {
         let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
-        // Sorted by size. get_mut proves no recording owns this slot.
-        for (size, resource) in slots.iter_mut() {
+        // Prefer a slot already pinned by this recording, leaving idle
+        // ones free for another worker. Zero means no recording identity.
+        if list != 0 && let Some((_, resource, _)) = slots.iter().find(|(n, _, id)| *id == list && *n >= bytes) {
+            return Some(resource.clone());
+        }
+        for (size, resource, owner) in slots.iter_mut() {
             if *size >= bytes && Arc::get_mut(resource).is_some() {
+                *owner = list;
                 return Some(resource.clone());
             }
         }
@@ -7723,30 +7947,30 @@ fn pooled_scratch<T>(pool: &ScratchPool<T>, bytes: u64, make: impl FnOnce(u64) -
     let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
     let mut total = slots.iter().map(|s| s.0).sum::<u64>() + size;
     while slots.len() >= SCRATCH_SLOTS || total > SCRATCH_POOL_BYTES {
-        let Some(i) = slots.iter_mut().position(|(n, r)| *n < size && Arc::get_mut(r).is_some()) else { break };
-        let (n, old) = slots.remove(i);
+        let Some(i) = slots.iter_mut().position(|(n, r, _)| *n < size && Arc::get_mut(r).is_some()) else { break };
+        let (n, old, _) = slots.remove(i);
         total -= n;
         displaced.push(old);
     }
     if slots.len() < SCRATCH_SLOTS && total <= SCRATCH_POOL_BYTES {
         let at = slots.partition_point(|s| s.0 < size);
-        slots.insert(at, (size, resource.clone()));
+        slots.insert(at, (size, resource.clone(), list));
     }
     // A saturated pool never waits on a flight. Overflow is list-local.
     Some(resource)
 }
 
 /// Takes every slot of `pool` no recording holds (the same `get_mut` proof
-/// [`pooled_scratch`] reuses a slot on): the buffers, to be retired with no
+/// [`recording_scratch`] reuses a slot on): the buffers, to be retired with no
 /// lock held, and their bytes. Slots a recording holds stay in the pool.
 fn drain_idle_scratch<T>(pool: &ScratchPool<T>) -> (Vec<T>, u64) {
-    let idle: Vec<(u64, Arc<T>)> = {
+    let idle: Vec<(u64, Arc<T>, u64)> = {
         let mut slots = pool.lock().unwrap_or_else(|e| e.into_inner());
-        slots.extract_if(.., |(_, r)| Arc::get_mut(r).is_some()).collect()
+        slots.extract_if(.., |(_, r, _)| Arc::get_mut(r).is_some()).collect()
     };
     let bytes = idle.iter().map(|s| s.0).sum();
     // (out of the pool, each Arc is the only one)
-    (idle.into_iter().filter_map(|(_, r)| Arc::into_inner(r)).collect(), bytes)
+    (idle.into_iter().filter_map(|(_, r, _)| Arc::into_inner(r)).collect(), bytes)
 }
 
 /// When every build of one level aliases the same title scratch, leave the
@@ -8068,6 +8292,25 @@ mod build_batch_tests {
 
     fn build(need: u64) -> BuildMemory {
         BuildMemory { scratch: TitleAddress(0x8000), need, size: 256 }
+    }
+
+    #[test]
+    fn scratch_is_reused_across_batches_only_in_the_same_recording() {
+        let pool = super::ScratchPool::default();
+        let first = super::recording_scratch(&pool, 10, 120_000, Some).unwrap();
+        let other = super::recording_scratch(&pool, 20, 4096, Some).unwrap();
+        assert!(!Arc::ptr_eq(&first, &other));
+        drop(other);
+        let replay = super::recording_scratch(&pool, 10, 4096, |_| panic!("same recording")).unwrap();
+        assert!(Arc::ptr_eq(&first, &replay));
+        drop(first);
+        assert_eq!(super::drain_idle_scratch(&pool).1, 65536);
+        assert!(super::recording_scratch(&pool, 11, 4096, |_| None).is_none());
+        assert!(super::recording_scratch(&pool, 10, 140_000, |_| None).is_none());
+        drop(replay);
+        let reset = super::recording_scratch(&pool, 11, 4096, |_| panic!("now idle")).unwrap();
+        assert_eq!(*reset, 131072);
+        assert!(super::recording_scratch(&pool, 10, 4096, |_| None).is_none());
     }
 
     #[test]
@@ -8933,7 +9176,7 @@ fn count_instances(described: &[[u32; 16]], live: &Live) {
                 hi = mid;
             }
         }
-        if lo < offsets.len() && table[2 * lo] == bottom {
+        if lo < offsets.len() && table[2 * lo] == bottom && live.foreign_pending.binary_search(&bottom).is_err() {
             if offsets[lo] != NONE {
                 with += 1;
             } else {
@@ -10241,15 +10484,19 @@ pub(crate) fn completeness(frames: f64) {
         per(c[C_UPDATE_WITHOUT]),
     );
     if gaps == 0 {
-        tracing::info!("{line}");
+        tracing::info!(
+            late_blas_rows = c[C_LATE_ROWS], unresolved_blas_rows = c[C_UNRESOLVED_ROWS],
+            compact_unread_clones = c[C_COMPACT_UNREAD], compact_unstable = c[C_COMPACT_UNSTABLE], "{line}"
+        );
     } else {
         // The per-frame rates can round a single gap to 0.00. Report raw
         // interval counts too so an active miss is distinguishable from a
         // masked instance, a refused build or an allocation failure.
         tracing::warn!(
             active_misses = active, masked_misses = masked, refused,
+            late_blas_rows = c[C_LATE_ROWS], unresolved_blas_rows = c[C_UNRESOLVED_ROWS],
             no_memory = c[C_NO_MEMORY], no_list = c[C_NO_LIST],
-            compact_unread_clones = c[C_COMPACT_UNREAD], "{line}"
+            compact_unread_clones = c[C_COMPACT_UNREAD], compact_unstable = c[C_COMPACT_UNSTABLE], "{line}"
         );
     }
 }
@@ -11493,6 +11740,24 @@ mod prebuilt_tests {
     }
 
     #[test]
+    fn a_failed_job_releases_only_its_own_claim_in_a_mixed_batch() {
+        let name = NAME + 0x800;
+        let mut jobs = ListAccess::new(41);
+        let mut compact = ListAccess::new(42);
+        {
+            let mut active = COPY_ACCESS.lock().unwrap();
+            assert!(jobs.write(&mut active, name));
+            assert!(jobs.write(&mut active, name));
+            assert!(jobs.write(&mut active, name + 1));
+        }
+        jobs.release(name);
+        assert!(!compact.compact(&mut COPY_ACCESS.lock().unwrap(), name));
+        jobs.release(name);
+        assert!(compact.compact(&mut COPY_ACCESS.lock().unwrap(), name));
+        assert!(!compact.compact(&mut COPY_ACCESS.lock().unwrap(), name + 1));
+    }
+
+    #[test]
     fn a_writer_claim_blocks_the_start() {
         let name = NAME + 1;
         let mut writer = ListAccess::new(3);
@@ -11723,6 +11988,42 @@ mod prebuilt_tests {
     }
 
     #[test]
+    fn live_upload_releases_the_cache_and_preserves_a_concurrent_winner() {
+        with_slabs(|_| {
+            let cache = RwLock::new(LiveCache::new());
+            let mut winner = None;
+            let result = live_with(123, &cache, |_, _| {
+                assert!(cache.try_write().is_ok());
+                winner = Some(live_with(123, &cache, |_, _| None));
+                None
+            });
+            assert!(Arc::ptr_eq(&result, &winner.unwrap()));
+        });
+    }
+
+    #[test]
+    fn warm_compact_run_stops_at_growth_and_accounts_for_each_lease() {
+        with_slabs(|device| {
+            trim_spare_slabs();
+            let seed = Lease::take_with(SlabPool::Compact, 256, false, |n, _| warp_buffer_of(device, n)).unwrap();
+            let shared = slab_own(slab_size(tight_vram()));
+            let mut taken = Vec::new();
+            let requests = [(1, 5, 511, true), (2, 6, 256, false), (3, 7, shared + 1, false)];
+            slabs().compact_run(&requests, &mut taken, shared);
+            assert_eq!(taken.len(), 2);
+            assert_eq!(taken[0].3.slab, seed.slab);
+            assert_eq!((taken[0].3.at, taken[1].3.at), (256, 768));
+            assert_eq!((memory().leased, memory().title_in_slabs), (1024, 512));
+            drop(taken);
+            assert_eq!((memory().leased, memory().title_in_slabs), (256, 0));
+            let mut taken = Vec::new();
+            slabs().compact_run(&[(1, 2, 1, false); 20], &mut taken, shared);
+            assert_eq!(taken.len(), 16);
+            assert_eq!(taken[0].3.at, 256);
+        });
+    }
+
+    #[test]
     fn oversized_staging_reuses_whole_buffers_and_skips_compaction() {
         with_slabs(|device| {
             trim_spare_slabs();
@@ -11835,6 +12136,30 @@ mod prebuilt_tests {
             assert!(s.spill_query(unread, true, |_| panic!()).is_none());
             s.compactable = false;
             assert_eq!(s.clone_reason(false), C_COMPACT_UNFLAGGED);
+        });
+    }
+
+    #[test]
+    fn stable_queries_follow_generations_and_never_read_a_replayable_writer() {
+        with_slabs(|device| {
+            let old = lease(device, 1024, false);
+            let mut v = Versions::<Structure>::new();
+            let first = v.record_on(source(old.clone()), false, 4);
+            assert!(candidate(&v, None).is_none());
+            v.submit(&first, false).unwrap();
+            let mut access = CopyAccess::default();
+            assert!(access.write(4));
+            assert!(candidate(&v, Some(&access)).is_none());
+            assert!(!stable_copy(&v, Some(&access)));
+            assert_eq!(first.final_size.load(Ordering::Relaxed), 0);
+            access.writers.clear();
+            assert_eq!(final_size(candidate(&v, Some(&access)).unwrap()), Some(512));
+            assert_eq!(first.final_size.load(Ordering::Relaxed), 512);
+            let second = v.record_on(source(old), false, 6);
+            assert!(!stable_copy(&v, None));
+            v.submit(&second, false).unwrap();
+            assert_eq!(second.allocation, first.allocation);
+            assert_eq!(second.final_size.load(Ordering::Relaxed), 0);
         });
     }
 
@@ -12192,7 +12517,7 @@ mod cpu_overhaul_tests {
         // A second title appends without deduplicating against the first.
         let mut w: Versions<u32> = Versions::new();
         let c = w.record_on(3u32, false, 1);
-        let published = Arc::new(super::Generation { allocation: 0, build: 0, list: 0, data: 9u32 });
+        let published = Arc::new(super::Generation { allocation: 0, build: 0, list: 0, final_size: 0.into(), data: 9u32 });
         readers_into(&w, Some(&published), &mut held);
         assert_eq!(held.len(), 4);
         assert!(Arc::ptr_eq(&held[2], &c));
@@ -12442,6 +12767,94 @@ mod cpu_overhaul_tests {
         let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
         for at in [overtaken, twice, fresh, 0x7A5E_0000_9000, 0x7A5E_0000_A000] {
             assert!(!active.contains_key(&at), "claims of {at:#x} left");
+        }
+    }
+
+    #[test]
+    fn repeated_show_requires_the_same_owner_even_when_the_va_matches() {
+        let Some(device) = warp_device() else { return };
+        let resource = warp_buffer(&device).unwrap();
+        let mut versions = Versions::<Structure>::new();
+        let mut shown = super::Shown { resource: resource.clone(), gpu: 256, generation: None };
+        let mut slots = super::Slots::default();
+        slots.by_handle.insert(1, (2, None));
+        assert!(!slots.shows(1, 2, &shown));
+        slots.by_handle.insert(1, (2, Some(shown.clone())));
+        assert!(slots.shows(1, 2, &shown));
+        assert!(!slots.shows(1, 3, &shown));
+        shown.generation = Some(versions.record(structure(&resource, 256, true)));
+        assert!(!slots.shows(1, 2, &shown));
+        slots.by_handle.insert(1, (2, Some(shown.clone())));
+        assert!(slots.shows(1, 2, &shown));
+        shown.generation = Some(versions.record(structure(&resource, 256, true)));
+        assert!(!slots.shows(1, 2, &shown));
+    }
+
+    #[test]
+    fn late_rows_resolve_only_the_exact_submitted_build_and_preserve_sorted_lookup() {
+        let mut v = Versions::<i32>::new();
+        let stale = v.record_on(1, false, 8);
+        v.take_pending(&stale);
+        let live = v.record_on(2, true, 9);
+        let mut names = Vec::new();
+        let mut offsets = Vec::new();
+        for i in 1..=7 {
+            names.extend([i * 256, i * 512]);
+            offsets.push(i as u32 * 4);
+        }
+        let pending = [(0, stale.build), (1, stale.build), (3, live.build), (4, stale.build),
+            (5, stale.build), (6, live.build)];
+        let resolve = |v: &Versions<i32>| {
+            let mut result = names.clone();
+            let mut copies = offsets.clone();
+            let missed = super::resolve_rows(&names, &offsets, &pending,
+                |_, build| v.submitted.as_ref().is_some_and(|g| g.build == build),
+                |row, pair, offset| {
+                    result[2 * row..2 * row + 2].copy_from_slice(&pair);
+                    copies[row] = offset;
+                });
+            (result, copies, missed)
+        };
+        assert_eq!(resolve(&v).2, 6, "nothing submitted");
+        v.submit(&live, false).unwrap();
+        let (result, copies, missed) = resolve(&v);
+        assert_eq!(missed, 4);
+        assert_eq!(copies, [super::NONE, super::NONE, 12, 16, 16, 16, 28]);
+        for (row, index) in [0, 0, 3, 4, 4, 4, 7].into_iter().enumerate() {
+            assert_eq!(&result[2 * row..2 * row + 2], &[index * 256, index * 512]);
+        }
+        let replacement = v.record_on(3, true, 10);
+        v.submit(&replacement, false).unwrap();
+        assert_eq!(resolve(&v).2, 6, "a recycled address cannot revive a row");
+    }
+
+    #[test]
+    fn volatile_buckets_rebase_pending_rows_and_pin_their_owners() {
+        let Some(device) = warp_device() else { return };
+        let r = warp_buffer(&device).unwrap();
+        let mut map = BTreeMap::<u64, Versions<Structure>>::new();
+        for (addr, list) in [(256, 1), (512, 2), (1 << 22, 3), (2 << 22, 4)] {
+            let v = map.entry(addr).or_insert_with(Versions::new);
+            let g = v.record_on(structure(&r, addr, false), false, list);
+            if list == 1 || list == 3 {
+                v.submit(&g, false).unwrap();
+            }
+        }
+        let mut chunks = super::LiveChunks::new();
+        for id in [10, 2, 4] {
+            let part = super::live_chunked_in(&mut chunks, &map, &mut Vec::new(),
+                |entries| super::LivePart::collect(entries, id, 0));
+            assert!(part.scoped);
+            if super::tl_refit_every().is_some() {
+                assert!(part.pending.is_empty());
+                continue;
+            }
+            assert_eq!(part.offsets.len(), 4);
+            assert_eq!(part.holds.chunks.len(), 3);
+            let expected = [(1, 512), (3, 2 << 22)].into_iter()
+                .filter(|(_, a)| map[a].list != id)
+                .map(|(row, a)| (row, map[&a].build)).collect::<Vec<_>>();
+            assert_eq!(part.pending, expected);
         }
     }
 
