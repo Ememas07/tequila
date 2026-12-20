@@ -470,6 +470,18 @@ mod tests {
     }
 
     #[test]
+    fn p11_only_inherits_its_waiting_consumers_cost_until_release() {
+        assert_eq!(p11_producer_weight(5_000, 9_000, false), 9_000);
+        assert_eq!(p11_producer_weight(5_000, 9_000, true), 5_000);
+        assert_eq!(p11_producer_weight(9_000, 5_000, false), 9_000);
+        let mut out = [0; 3];
+        // Only the producer is now ready. B stays blocked at zero weight.
+        let tasks = [(1, 7_000, 0), (2, p11_producer_weight(2_000, 8_000, false), 1), (3, 0, 2)];
+        assert_eq!(lpt_schedule_wave(&tasks, LptMode::Dynamic, 1, &mut out), 1);
+        assert_eq!(out, [2, 1, 3]);
+    }
+
+    #[test]
     fn bounded_wave_matches_stable_heavy_sort_across_the_full_ring() {
         let tasks: Vec<_> = (0..128).map(|i| (i, ((i * 13) % 17) as u32 * 500, i as u8)).collect();
         for limit in [0, 1, 4, 7, 128] {
@@ -500,8 +512,11 @@ mod tests {
         }
         assert!(ema <= 4_050 && ema >= 4_000);
 
-        // Extreme spike is clamped to 50 ms before blending.
-        assert_eq!(ema_blend(8_000, u32::MAX), 29_000);
+        // A clipped wall-time sample uses ordinary smoothing. One hitch
+        // must not make an 8 ms phase outrank a sustained 15 ms phase.
+        for spike in [78_800, 220_700, 279_600, u32::MAX] {
+            assert_eq!(ema_blend(8_000, spike), 13_250);
+        }
         assert_eq!(ema_blend(2_000, 3_999), 2_249);
         let burst = ema_blend(400, 8_000);
         assert!(burst >= DYN_HEAVY_US);
@@ -3173,14 +3188,15 @@ fn lpt_dynamic_pop_enabled() -> bool {
 
 /// Track a sudden heavy phase on its next occurrence. Only accelerate
 /// upward steps of at least 2x and 1.2 ms. Keep the 7/8 filter for
-/// ordinary jitter and decay, including after a scope view disappears.
+/// ordinary jitter, decay and clipped samples. A long deschedule or a
+/// pipeline wait is wall time, not evidence of twice the recording work.
 /// Cold start (`old == 0`) seeds directly with the clamped sample.
 #[inline]
 fn ema_blend(old: u32, dt_us: u32) -> u32 {
     let clamped = dt_us.min(LPT_EMA_CLAMP_US);
     if old == 0 {
         clamped
-    } else if clamped >= DYN_HEAVY_US && clamped.saturating_sub(old) >= old.max(LPT_HEAVY_US) {
+    } else if dt_us <= LPT_EMA_CLAMP_US && clamped >= DYN_HEAVY_US && clamped.saturating_sub(old) >= old.max(LPT_HEAVY_US) {
         old.midpoint(clamped)
     } else {
         ((old as u64 * 7 + clamped as u64) >> 3) as u32
@@ -3311,6 +3327,42 @@ fn lpt_resolve_weight(
             u32::from(lpt_phase_weight(pid, fn_rva)) * 100
         }
     }
+}
+
+/// A split P11 A releases B on entry, after passing the title semaphore.
+/// Once A becomes runnable, account for the longer of the two parallel
+/// parts until B is released. Never hoist a blocked A or add their times.
+#[inline]
+fn p11_producer_weight(a: u32, b: u32, released: bool) -> u32 {
+    if released { a } else { a.max(b) }
+}
+
+#[inline]
+fn recording_weight(kind: PhaseSeedKind, use_ema: bool, pid: u32, fn_rva: usize) -> u32 {
+    let ema = if use_ema {
+        LPT_EMA_US[lpt_ema_slot(kind, fn_rva, pid)].load(Ordering::Relaxed)
+    } else {
+        0
+    };
+    let weight = if ema != 0 {
+        ema
+    } else {
+        lpt_resolve_weight(
+            0,
+            kind,
+            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
+            pid,
+            fn_rva,
+        )
+    };
+    if kind != PhaseSeedKind::P11A {
+        return weight;
+    }
+    let b = if use_ema { LPT_EMA_US[EMA_P11_B].load(Ordering::Relaxed) } else { 0 };
+    let b = lpt_resolve_weight(b, PhaseSeedKind::P11B, false, false, true, pid, fn_rva);
+    p11_producer_weight(weight, b, P11_READY_FAST.load(Ordering::Acquire))
 }
 
 #[inline]
@@ -3476,24 +3528,10 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
                                 } else {
                                     let fn_rva = fn_ptr.wrapping_sub(base);
                                     let kind = phase_seed_kind(phase);
-                                    let ema = if use_ema {
-                                        let slot = lpt_ema_slot(kind, fn_rva, pid);
-                                        LPT_EMA_US[slot].load(Ordering::Relaxed)
-                                    } else {
-                                        0
-                                    };
                                     if a1_first && kind == PhaseSeedKind::LightA {
                                         a1 = Some(ptr);
                                     }
-                                    lpt_resolve_weight(
-                                        ema,
-                                        kind,
-                                        split_3way,
-                                        split_4way,
-                                        p11_split,
-                                        pid,
-                                        fn_rva,
-                                    )
+                                    recording_weight(kind, use_ema, pid, fn_rva)
                                 }
                             } else {
                                 0
@@ -3628,22 +3666,7 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
         let pid = ((phase + 0x1C) as *const u32).read();
         let fn_rva = fn_ptr.wrapping_sub(base);
         let kind = phase_seed_kind(phase);
-        if use_ema {
-            let slot = lpt_ema_slot(kind, fn_rva, pid);
-            let ema = LPT_EMA_US[slot].load(Ordering::Relaxed);
-            if ema != 0 {
-                return (ready, hoistable, ema);
-            }
-        }
-        let w = lpt_resolve_weight(
-            0,
-            kind,
-            SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire),
-            pid,
-            fn_rva,
-        );
+        let w = recording_weight(kind, use_ema, pid, fn_rva);
         (ready, hoistable, w)
     }
 }
