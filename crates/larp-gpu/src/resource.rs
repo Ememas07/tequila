@@ -1276,6 +1276,8 @@ struct Resource {
     heap: HeapProperties,
     heap_flags: u32,
     backing: Backing,
+    // Stable for the backing's lifetime, including the heap reference it owns.
+    address: *mut u8,
     /// Textures also live on the host GPU (decision 0007); buffers do not
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
@@ -1509,8 +1511,7 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: LazyLock<RwLock<FastMap<u64, usize>>> = LazyLock::new(RwLock::default);
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1543,7 +1544,7 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
         return None;
     }
     // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
     let other = *targets.get(&(r.data() as u64))? as This;
     same_shape(&resource(other).desc, &r.desc).then_some(other)
 }
@@ -1601,7 +1602,7 @@ pub(crate) fn cast_at(
     let read = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let written = {
         // Under the table's lock: a texture leaves it before it is freed.
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
         let written = *targets.get(&address)? as This;
         let w = &resource(written).desc;
         if !crate::formatviews::pair(w.format, format) {
@@ -2701,8 +2702,15 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    #[inline]
     fn data(&self) -> *mut u8 {
-        match self.backing {
+        self.address
+    }
+}
+
+impl Backing {
+    fn data(&self) -> *mut u8 {
+        match *self {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
             // SAFETY: placement checked the range lies inside the heap.
             Backing::Placed { heap, offset } => unsafe {
@@ -2744,7 +2752,7 @@ fn hand_out_resource(
         textures().insert(at);
         if !fills(&desc) {
             TARGETS_AT
-                .lock()
+                .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
             object_changed(resource.data() as u64);
@@ -2774,6 +2782,7 @@ fn new_resource(
         desc,
         heap,
         heap_flags,
+        address: backing.data(),
         backing,
         host: Hosted {
             made: std::sync::OnceLock::new(),
@@ -2800,7 +2809,7 @@ impl Drop for Resource {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
@@ -2813,7 +2822,7 @@ impl Drop for Resource {
                 && self.desc.dimension != BUFFER
                 && !self.host.placed.load(std::sync::atomic::Ordering::Relaxed)
             {
-                let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+                let mut addressed = ADDRESSED.write().unwrap_or_else(|e| e.into_inner());
                 if let Some(objects) = addressed.get_mut(&(at as u64)) {
                     let this = std::ptr::from_ref::<Resource>(self) as usize;
                     objects.retain(|&o| o != this);
@@ -3070,7 +3079,7 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        ADDRESSED.write().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -3127,8 +3136,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
 /// Texture objects the title created at an address of its own
 /// ([`create_at_address`]), by address while they live. A texture leaves
 /// the table before it is freed.
-static ADDRESSED: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static ADDRESSED: LazyLock<RwLock<FastMap<u64, Vec<usize>>>> = LazyLock::new(RwLock::default);
 
 /// A title texture whose memory starts at an address ([`textures_at`]).
 pub(crate) struct AtAddress {
@@ -3156,7 +3164,7 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     };
     let mut found: Vec<_> = placed_at(address).into_iter().filter_map(|p| Some(at(p.get()?, true))).collect();
     // Under the table's lock: a texture leaves it before it is freed.
-    let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+    let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
     found.extend(addressed.get(&address).into_iter().flatten().map(|&r| at(r as This, false)));
     drop(addressed);
     found.retain(|t| fills(&t.desc));
@@ -3169,11 +3177,11 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
-    if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
+    if TARGETS_AT.read().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }
     ADDRESSED
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .contains_key(&address)
         .then_some(ObjectAt::Created)
@@ -3233,7 +3241,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         }
     }
     {
-        let addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let addressed = ADDRESSED.read().unwrap_or_else(|e| e.into_inner());
         for &o in addressed.get(&address).into_iter().flatten().filter(|&&o| Some(o as This) != viewed) {
             let _ = write!(out, "; object {}", one(o as This));
         }
@@ -3369,15 +3377,14 @@ impl PlacedTable {
         self.by_address.get_mut(address)
     }
 
-    fn contains_key(&self, address: &u64) -> bool {
-        self.by_address.contains_key(address)
-    }
-
-    fn or_default(&mut self, address: u64) -> &mut Descriptions {
-        self.by_address.entry(address).or_insert_with(|| {
+    fn descriptions(&mut self, address: u64) -> (&mut Descriptions, bool) {
+        let mut first = false;
+        let entries = self.by_address.entry(address).or_insert_with(|| {
+            first = true;
             self.ordered.insert(address);
             Descriptions::default()
-        })
+        });
+        (entries, first)
     }
 
     fn remove(&mut self, address: &u64) -> Option<Descriptions> {
@@ -3873,8 +3880,7 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<Arc<Placed>> {
         .get(&address).and_then(|v| v.get(desc)).cloned();
     let entry = found.unwrap_or_else(|| {
         let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-        let first = !map.contains_key(&address);
-        let by_desc = map.or_default(address);
+        let (by_desc, first) = map.descriptions(address);
         let entry = by_desc.entry(*desc).or_default().clone();
         drop(map);
         if first {
@@ -3934,7 +3940,7 @@ pub(crate) fn forget_placed(address: u64) {
 /// A table entry at `address` for which no texture is made (none is read).
 #[cfg(test)]
 pub(crate) fn place_unmade(address: u64, desc: [u32; 14]) {
-    PLACED_TEXTURES.write().unwrap().or_default(address).insert(desc, Arc::new(Placed::default()));
+    PLACED_TEXTURES.write().unwrap().descriptions(address).0.insert(desc, Arc::new(Placed::default()));
 }
 
 /// The warm pool hands a freed block's address out again first, and the
@@ -3986,9 +3992,9 @@ fn unmapped_range_takes_unmade_entries_and_held_ones() {
     {
         let mut map = PLACED_TEXTURES.write().unwrap();
         for (i, at) in [base, base + 0x1000, base + 0x2000].into_iter().enumerate() {
-            map.or_default(at).insert(desc(4 + i as u32), Arc::new(Placed::default()));
+            map.descriptions(at).0.insert(desc(4 + i as u32), Arc::new(Placed::default()));
         }
-        map.or_default(base + 0x1000).insert(desc(64), held.clone());
+        map.descriptions(base + 0x1000).0.insert(desc(64), held.clone());
     }
     let evicted = placed_unmapped_take(base + 0x1000, 0x1000);
     // The unused one to retire; the held one only out of the table.
@@ -4051,9 +4057,11 @@ fn unmap_takes_held_entries_and_refuses_their_cached_answers() {
 fn placed_table_keeps_its_addresses_in_order() {
     let mut t = PlacedTable::default();
     for at in [30, 10, 20] {
-        t.or_default(at);
+        assert!(t.descriptions(at).1);
     }
-    t.or_default(10).insert([1; 14], Arc::new(Placed::default()));
+    let (entries, first) = t.descriptions(10);
+    assert!(!first);
+    entries.insert([1; 14], Arc::new(Placed::default()));
     assert_eq!(t.within(10, 30), [10, 20]);
     assert_eq!(t.within(0, u64::MAX), [10, 20, 30]);
     assert!(t.within(20, 20).is_empty() && t.within(30, 10).is_empty());
@@ -4061,7 +4069,7 @@ fn placed_table_keeps_its_addresses_in_order() {
     assert!(t.remove(&20).is_none());
     assert_eq!(t.within(0, 40), [10, 30]);
     assert_eq!(t.values().map(|d| d.len()).sum::<usize>(), 1);
-    assert!(t.contains_key(&10) && !t.contains_key(&20));
+    assert!(t.get(&10).is_some() && t.get(&20).is_none());
 }
 
 fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
@@ -4092,7 +4100,7 @@ fn make_placed(address: u64, desc: &[u32; 14]) -> Option<This> {
     // that object's events put there: so does this texture's host copy.
     if fills(&d) {
         let covered = ADDRESSED
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&address)
             .into_iter()
@@ -4270,13 +4278,13 @@ extern "system" fn gpu_address(this: This) -> u64 {
     #[cfg(feature = "diagnostics")]
     if at >> 40 != 0 && !matches!(r.backing, Backing::Handle(_)) {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
-        let backing = match r.backing {
-            Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
-            Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
-            Backing::Address(_) => "at a title address".into(),
-            Backing::Handle(_) => "at a loaded handle".into(),
-        };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
+            let backing = match r.backing {
+                Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
+                Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
+                Backing::Address(_) => "at a title address".into(),
+                Backing::Handle(_) => "at a loaded handle".into(),
+            };
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
         });
     }
