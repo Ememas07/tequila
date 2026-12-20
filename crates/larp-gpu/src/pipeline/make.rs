@@ -496,6 +496,9 @@ pub(crate) struct Pending {
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    /// SHARED owns the variant, which in turn owns its base. Remember the
+    /// reverse link without a cycle or a registry lookup on the first draw.
+    quad: OnceLock<std::sync::Weak<Pending>>,
     /// A budgeted wait's grace ran out for it (`crate::viking_drop::over`):
     /// never budget-drop it again (`ready` waits in full), so a one-time draw
     /// unknown to [`Pending::lasting`] is lost at most for its grace (#335).
@@ -566,6 +569,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
             base: None,
+            quad: OnceLock::new(),
             dropped_once: AtomicBool::new(false),
             shadow: AtomicU8::new(UNKNOWN),
             cold: AtomicU8::new(COLD_UNTRACKED),
@@ -596,6 +600,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             evidence: DropEvidence::default(),
             base: Some(base.clone()),
+            quad: OnceLock::new(),
             dropped_once: AtomicBool::new(false),
             shadow: AtomicU8::new(UNKNOWN),
             cold: AtomicU8::new(COLD_UNTRACKED),
@@ -1161,9 +1166,53 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+/// A title object's local bind target. Only successful, non-evictable
+/// results can bypass the shared request, history and cold-book paths.
+pub(super) struct Binding {
+    cached: AtomicPtr<HostPipeline>,
+    pending: Arc<Pending>,
+}
+
+impl Binding {
+    pub(super) fn new(pending: Arc<Pending>) -> Self {
+        Self { cached: AtomicPtr::new(std::ptr::null_mut()), pending }
+    }
+
+    pub(super) fn pending(&self) -> &Arc<Pending> {
+        &self.pending
+    }
+
+    pub(super) fn quad(&self) -> Self {
+        Self::new(shared_quad(&self.pending))
+    }
+
+    #[inline]
+    pub(super) fn ready(&self) -> Option<&HostPipeline> {
+        // SAFETY: resolve only publishes a borrow from our own Pending's
+        // boxed slot when eviction is permanently disabled. The Arc keeps
+        // that slot alive for the lifetime of this borrow. Racing first
+        // binds publish the same immutable address.
+        match unsafe { self.cached.load(Ordering::Acquire).as_ref() } {
+            Some(host) => Some(host),
+            None => self.resolve(),
+        }
+    }
+
+    #[inline(never)]
+    fn resolve(&self) -> Option<&HostPipeline> {
+        let host = ready(&self.pending)?;
+        if super::created::cold::enabled() {
+            cold_touch(&self.pending);
+        } else {
+            self.cached.store(std::ptr::from_ref(host).cast_mut(), Ordering::Release);
+        }
+        Some(host)
+    }
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
@@ -1176,9 +1225,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     super::created::note_quad(&base.key);
                 }
             }
-        }
-        if made.is_some() {
-            cold_touch(p);
         }
         return made.as_ref();
     }
@@ -1201,9 +1247,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     wait_until_ready(p, frame);
     let result = p.made.get();
-    if matches!(result, Some(Some(_))) {
-        cold_touch(p);
-    }
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
         // A queue snapshot cannot distinguish a missing base draw from a
@@ -1241,9 +1284,15 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
     // drawn whole for the frames until the variant is made in the
     // background, instead of the title thread waiting seconds for a
     // compile (`LARP_QUAD_VARIANT_WAIT_BOUNDED`).
-    let optional_quad = p.base.is_some() && !p.lasting() && !p.culls() && !wait_all_graphics();
-    if p.culls() {
+    let culls = p.culls();
+    let optional_quad = p.base.is_some() && !culls && !p.lasting() && !wait_all_graphics();
+    if culls {
         wait_for(p, frame);
+    } else if optional_quad && !quad_variant_waits() {
+        // Already requested. A quad never consumes the base effect budget.
+        if p.made.get().is_none() {
+            QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        }
     } else if p.evicted.load(Ordering::Relaxed) && !optional_quad {
         // Let go as cold and drawn again: its blob is on disk, made again in
         // milliseconds. Never left out (it was drawn before, and is wanted).
@@ -1264,12 +1313,6 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
                 p.dropped_once.store(true, Ordering::Relaxed);
                 VIKING_GRACE_OVER.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    } else if optional_quad && !quad_variant_waits() {
-        // Already requested. Neither the slow path nor the watchdog-free
-        // frame budget should claim this compile on the title thread.
-        if p.made.get().is_none() {
-            QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         }
     } else if optional_quad && quad_variant_wait_bounded() {
         if !waits_for_all() || !p.is_async_geometry() {
@@ -2142,6 +2185,16 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
+fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
+    if let Some(q) = base.quad.get().and_then(std::sync::Weak::upgrade) {
+        return q;
+    }
+    let q = shared(Pending::quad_of(base));
+    // Concurrent creators converge on the same SHARED entry.
+    let _ = base.quad.set(Arc::downgrade(&q));
+    q
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
@@ -2330,7 +2383,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     if lazy && !p.computes()
         && (prior_quads().contains(p.key()) || (reported && p.shaders.iter().any(|s| s.stage == "mesh")))
     {
-        let q = shared(Pending::quad_of(&p));
+        let q = shared_quad(&p);
         q.mark_preload_drawn();
         queue(&q);
     }
@@ -2513,7 +2566,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
             queue(&p);
             queued += 1;
             if variant || (reported && p.shaders.iter().any(|s| s.stage == "mesh")) {
-                let q = shared(Pending::quad_of(&p));
+                let q = shared_quad(&p);
                 if lazy || reported || drawn_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
@@ -4527,7 +4580,9 @@ fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool) -> Option<s
                 let mut job = job;
                 job.prepare();
                 worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
-                cold_preloaded(&job.p, |p| matches!(p.made.get(), Some(Some(_))));
+                if super::created::cold::enabled() {
+                    cold_preloaded(&job.p, |p| matches!(p.made.get(), Some(Some(_))));
+                }
                 // End any priority donation before periodic cache maintenance.
                 drop(job);
                 // Check for memory pressure on workers every 128
@@ -4687,7 +4742,9 @@ static COLD: Mutex<Option<ColdBook>> = Mutex::new(None);
 /// A title thread never waits for a sweep: busy, a later bind puts it in
 /// the book.
 fn cold_register(p: &Arc<Pending>) {
-    cold_register_as(p, false);
+    if super::created::cold::enabled() {
+        cold_register_as(p, false);
+    }
 }
 
 /// [`cold_register`]; `wait`: for the book's lock (a worker's preload, with
@@ -5952,6 +6009,36 @@ mod tests {
     }
 
     #[test]
+    fn refused_bind_records_first_request_without_caching_a_host() {
+        let p = Arc::new(Pending::new(vec![test_shader("compute", "aa019efc022798de")], None));
+        assert!(p.made.set(None).is_ok());
+        let binding = Binding::new(p.clone());
+        assert!(binding.ready().is_none());
+        let first = p.asked.load(Ordering::Relaxed);
+        assert_ne!(first, u64::MAX);
+        assert!(binding.ready().is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), first);
+        assert!(binding.cached.load(Ordering::Relaxed).is_null());
+        assert_eq!(p.cold.load(Ordering::Relaxed), COLD_UNTRACKED);
+    }
+
+    #[test]
+    fn first_quad_bind_reuses_the_linked_preload() {
+        let base = shared(Pending::new(
+            vec![test_shader("vertex", "39091efc022798df")],
+            Some(Arc::new(GraphicsState::default())),
+        ));
+        let prior = shared_quad(&base);
+        prior.mark_preload_drawn();
+        let binding = Binding::new(base);
+        let linked = binding.pending().quad.get().unwrap().upgrade().unwrap();
+        assert!(Arc::ptr_eq(&prior, &linked));
+        let live = binding.quad();
+        assert!(Arc::ptr_eq(&prior, live.pending()));
+        assert_eq!(live.pending().preload_tier(), TIER_DRAWN);
+    }
+
+    #[test]
     fn independently_reconstructed_graphics_share_base_and_quad() {
         let build = || shared(Pending::new(
             vec![test_shader("vertex", "39091efc022798de")],
@@ -7012,7 +7099,7 @@ mod wave6h_tests {
         let culls = Arc::new(Pending::new(vec![cull], None));
         for p in [&compute, &preload, &culls] {
             assert!(cold_pinned(p));
-            cold_register(p);
+            cold_register_as(p, false);
             assert_eq!(p.cold.load(Ordering::Relaxed), COLD_PINNED);
             // A pinned bind costs one load.
             cold_touch(p);
