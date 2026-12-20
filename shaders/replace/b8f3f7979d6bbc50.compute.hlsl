@@ -174,30 +174,28 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
 
     // 0xfc-0x130: a thread inside both and below the count reads its word, element 2 s9 + gid of table 0
     // +0x780's typed buffer; it alone is live after 0x130 (the others are never in EXEC again).
-    bool live = false;
     uint word = 0u;
     if (in_x && in_y && gid < count)
     {
         word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
-        live = true;
     }
 
     // 0x138-0x280: its classes, at most two, as a mask.
     uint mask = 0u;
-    if (live && (word & 1u) != 0u)
+    if ((word & 1u) != 0u)
     {
         // Same one-hot selection as the count pass: bit 11 shifts either bank by nine.
         bool b10 = (word & 1024u) != 0u;
         bool b11 = (word & 2048u) != 0u;
-        bool b13 = (word & 8192u) != 0u;
         bool a = ((word | ((k.x >> 4u) & 16u)) & 528u) == 16u;
         uint clear = b10 ? 64u : (a ? 8u : 2u);
         uint set = b10 ? (a ? 32u : 16u) : (a ? 4u : 1u);
         mask = ((word & 2u) == 0u ? clear : set) << (b11 ? 9u : 0u);
         if ((word & 0x2004u) != 0u)             // 0x190, 0x1b0, 0x240
         {
-            uint c1 = (((word >> 6u) & 1u) | 18u) + (b13 ? 2u : 0u);                      // 0x244-0x254
-            mask |= 1u << c1;                   // 0x278, 0x280
+            // Bit 6 selects the lane within the pair, bit 13 selects the pair.
+            uint secondary = (word & 64u) != 0u ? 2u : 1u;
+            mask |= secondary << ((word & 8192u) != 0u ? 20u : 18u);
         }
     }
 
@@ -212,11 +210,12 @@ void main(uint3 group_id : SV_GroupID, uint index : SV_GroupIndex)
         uint bit = active & (0u - active);
         active ^= bit;
         uint c = firstbitlow(bit);
-        bool member = (mask & bit) != 0u;
+        uint match = mask & bit;
+        bool member = match != 0u;
         uint lanes = WaveActiveBallot(member).x;
         uint rank = countbits(lanes & lower_lanes);
-        below.x = select(member && c < 16u, rank, below.x);
-        below.y = select(member && c >= 16u, rank, below.y);
+        below.x = select((match & 0xffffu) != 0u, rank, below.x);
+        below.y = select(match >= 0x10000u, rank, below.y);
         if (lane == 0u)
             counts[c * 33u + host_wave] = countbits(lanes);
     }
