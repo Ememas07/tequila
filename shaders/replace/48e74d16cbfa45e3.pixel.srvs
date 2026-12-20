@@ -1,0 +1,6 @@
+# Packed byte biases in ud[4].x (dword 16): t128..t131 use bits 0..7.
+shift 16
+128 0 24 2048
+129 1 4 288
+130 0 44 180
+131 1 0 340
