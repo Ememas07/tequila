@@ -215,4 +215,13 @@ export default {
   "vram: size the kept-mip cache from your card's VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.": "vram: dimensiona o cache de mips pelo orçamento de VRAM da sua placa, com folga para driver, RT e swap chain. full: também permite pedir mips mais nítidos antes quando os quadros estão lentos. Sem mudança de viés de mip nem de nitidez.",
   "−1 Level": "−1 nível",
   "−2 Levels": "−2 níveis",
+  "Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.": "Qual Xbox o jogo emula. O Series S exige menos da GPU. PS5 Pro aplica um preset RTX ajustado para 60 FPS.",
+  "Restore previous settings": "Restaurar configurações anteriores",
+  "Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.": "Gráficos RTX ajustados para 60 FPS com DLSS Qualidade e Ray Reconstruction. Suas configurações atuais são salvas antes.",
+  "Share settings": "Compartilhar configurações",
+  "Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.": "Salve suas configurações gráficas e de inicialização em um arquivo, ou carregue as de um amigo. Resolução, HDR e pastas ficam em cada PC. Suas configurações atuais são salvas antes de uma importação.",
+  "Export": "Exportar",
+  "Import": "Importar",
+  "Settings exported to {0}": "Configurações exportadas para {0}",
+  "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "{0} configurações gráficas e {1} opções de inicialização importadas. Suas configurações anteriores foram salvas.",
 } satisfies Record<string, string>

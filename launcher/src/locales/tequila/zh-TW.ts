@@ -215,4 +215,13 @@ export default {
   "vram: size the kept-mip cache from your card's VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.": "vram：根據顯示卡的 VRAM 預算決定保留的 mip 快取大小，為驅動程式、RT 和交換鏈留出餘裕。full：在影格率低時也允許遊戲更早請求更清晰的 mip。不改變 Mip bias 或銳利度。",
   "−1 Level": "−1 級",
   "−2 Levels": "−2 級",
+  "Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.": "遊戲以哪款 Xbox 執行。Series S 對 GPU 的要求較低。PS5 Pro 會套用針對 60 FPS 調校的 RTX 預設。",
+  "Restore previous settings": "還原先前的設定",
+  "Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.": "針對 60 FPS 調校的 RTX 畫面，使用 DLSS 品質與 Ray Reconstruction。會先儲存你目前的設定。",
+  "Share settings": "分享設定",
+  "Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.": "將你的畫面與啟動選項儲存成一個檔案，或載入朋友的設定。解析度、HDR 與資料夾會保留在各自的電腦上。匯入前會備份你目前的設定。",
+  "Export": "匯出",
+  "Import": "匯入",
+  "Settings exported to {0}": "設定已匯出到 {0}",
+  "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "已匯入 {0} 項畫面設定與 {1} 項啟動選項。先前的設定已備份。",
 } satisfies Record<string, string>

@@ -215,4 +215,13 @@ export default {
   "vram: size the kept-mip cache from your card's VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.": "vram: يحدد حجم ذاكرة mip المحتفظ بها حسب ميزانية VRAM لبطاقتك، مع ترك هامش للتعريف و RT وسلسلة التبديل. full: يسمح أيضًا للعبة بطلب mip أوضح مبكرًا عندما تكون الإطارات بطيئة. لا يغيّر Mip bias أو الحدة.",
   "−1 Level": "−1 مستوى",
   "−2 Levels": "−2 مستوى",
+  "Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.": "جهاز Xbox الذي تعمل اللعبة كأنها عليه. Series S أخف على المعالج الرسومي. يطبّق PS5 Pro إعدادًا مسبقًا لـ RTX مضبوطًا على 60 إطارًا.",
+  "Restore previous settings": "استعادة الإعدادات السابقة",
+  "Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.": "رسوميات RTX مضبوطة على 60 إطارًا مع DLSS بالجودة وRay Reconstruction. تُحفظ إعداداتك الحالية أولًا.",
+  "Share settings": "مشاركة الإعدادات",
+  "Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.": "احفظ إعدادات الرسوميات والتشغيل في ملف واحد، أو حمّل إعدادات صديق. تبقى الدقة وHDR والمجلدات على كل جهاز. تُنسخ إعداداتك الحالية احتياطيًا قبل الاستيراد.",
+  "Export": "تصدير",
+  "Import": "استيراد",
+  "Settings exported to {0}": "تم تصدير الإعدادات إلى {0}",
+  "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "تم استيراد {0} من إعدادات الرسوميات و{1} من خيارات التشغيل. نُسخت إعداداتك السابقة احتياطيًا.",
 } satisfies Record<string, string>

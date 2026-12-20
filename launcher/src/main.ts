@@ -2,7 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { open } from '@tauri-apps/plugin-dialog'
+import { open, save } from '@tauri-apps/plugin-dialog'
 import tequilaLogoUrl from './assets/tequila-logo.png'
 import cinemaStageUrl from './assets/cinema-stage.jpg'
 import { initLiquidGlass } from './liquid-glass'
@@ -167,6 +167,7 @@ let modReplace: string | undefined
 let settingsRequest = 0
 let hasSettingsBackup = false
 let presetBusy = false
+let ps5PresetValues: Values | null = null
 let configQueue: Promise<void> = Promise.resolve()
 let settingsQueue: Promise<boolean> = Promise.resolve(true)
 let pendingSettingWrites: Values = {}
@@ -893,7 +894,7 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-action="install-dlss-fg"]')) {
     btn.disabled = isBusyProcess() || runtimeBusy || updateInstalling || !config.paths.larpExe
   }
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.ps5-pro-preset button')) {
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.share-settings button, .ps5-pill, .ps5-undo')) {
     btn.disabled = presetDisabled()
   }
 }
@@ -1258,11 +1259,11 @@ function renderQuickGraphicsInner(): string {
     <div class="quick-grid">
       ${row(
         'Console profile',
-        'Which Xbox the game runs as. Series S asks less of the GPU.',
+        'Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.',
         renderSegmentedHtml('option', 'console', config.launch.console, [
           { value: 'series-s', label: 'Series S' },
           { value: 'series-x', label: 'Series X' },
-        ]),
+        ]) + renderPs5ProPill(),
       )}
       ${row('Resolution', 'Size of the game window.', renderResolutionSelectHtml('quick-resolution'))}
       ${row(
@@ -1665,21 +1666,35 @@ function presetDisabled(): boolean {
   return !config.paths.dataDir || isBusyProcess() || presetBusy
 }
 
-function renderPs5ProPreset(): string {
+function ps5ProActive(): boolean {
+  if (!ps5PresetValues) return false
+  const preset = Object.entries(ps5PresetValues)
+  return preset.length > 0 && preset.every(([key, value]) => values[key] === value)
+}
+
+function renderPs5ProPill(): string {
+  const disabled = presetDisabled() ? ' disabled' : ''
+  const active = ps5ProActive()
+  const undo = hasSettingsBackup
+    ? `<button type="button" class="ps5-undo" data-action="restore-settings-backup" title="Restore previous settings" aria-label="Restore previous settings"${disabled}>${icons.revert}</button>`
+    : ''
+  return `<span class="ps5-sep" aria-hidden="true"></span><button type="button" class="ps5-pill" data-action="apply-ps5-pro-preset" aria-pressed="${active}" title="Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first."${disabled}><span class="ps5-pill-glyph">${icons.spark}</span><span class="ps5-pill-text">PS5 Pro</span></button>${undo}`
+}
+
+function renderShareSettings(): string {
   const disabled = presetDisabled() ? ' disabled' : ''
   return `
-    <div class="callout ps5-pro-preset" role="note">
+    <div class="callout share-settings" role="note">
       <div class="callout-body">
-        <span class="callout-icon">${icons.spark}</span>
+        <span class="callout-icon">${icons.upload}</span>
         <p class="callout-text">
-          <strong>PS5 Pro Preset</strong><br>
-          Balanced RTX graphics targeting 60 FPS with DLSS Quality and Ray Reconstruction.
-          Ultra BVH and vehicle textures, High GI, reflections, water and lighting, with tuned shadows and volumetrics.<br>
-          Replaces settings.ini and automatically saves the previous version to settings-old.ini. Check your resolution after applying.
+          <strong>Share settings</strong><br>
+          Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.
         </p>
       </div>
       <div class="callout-actions">
-        <button type="button" class="btn sm primary" id="apply-ps5-pro-preset" data-action="apply-ps5-pro-preset"${disabled}>Apply PS5 Pro Preset</button>
+        <button type="button" class="btn sm" data-action="export-settings"${disabled}>${icons.upload}<span>Export</span></button>
+        <button type="button" class="btn sm primary" data-action="import-settings"${disabled}>${icons.download}<span>Import</span></button>
         ${hasSettingsBackup ? `<button type="button" class="btn sm" id="restore-settings-backup" data-action="restore-settings-backup"${disabled}>Restore Previous</button>` : ''}
       </div>
     </div>`
@@ -2315,7 +2330,7 @@ function drawSettingsTabContent(): void {
 
   if (settingsTab === 'graphics') {
     host.innerHTML = `
-      ${renderPs5ProPreset()}
+      ${renderShareSettings()}
       <div class="flat-rows">${graphicsTabFields.map(renderFieldByKey).join('')}</div>
       <div class="adv-section">
         <h3 class="adv-section-title">Post-Processing &amp; Screen Effects</h3>
@@ -3551,7 +3566,7 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'restore_settin
   if (presetDisabled()) return
   const dataDir = config.paths.dataDir
   const applying = command === 'apply_ps5_pro_preset'
-  const focusId = document.querySelector<HTMLButtonElement>('.ps5-pro-preset button:focus')?.id
+  const focusId = document.querySelector<HTMLButtonElement>('.share-settings button:focus')?.id
   presetBusy = true
   updateChrome()
   void flushSettingWrites()
@@ -3567,8 +3582,66 @@ async function replaceSettings(command: 'apply_ps5_pro_preset' | 'restore_settin
   updateChrome()
   refreshSettingsViewPreservingFocus()
   if (focusId && document.activeElement === document.body) {
-    (el(focusId) ?? el('apply-ps5-pro-preset'))?.focus({ preventScroll: true })
+    el(focusId)?.focus({ preventScroll: true })
   }
+}
+
+type ImportedSettings = { config: Config; values: Values; launchCount: number; settingsCount: number; tequila: string }
+
+async function loadPs5PresetValues(): Promise<void> {
+  if (ps5PresetValues) return
+  try {
+    ps5PresetValues = await invoke<Values>('ps5_pro_preset_values')
+    updateQuickGraphics()
+  } catch {
+    ps5PresetValues = null
+  }
+}
+
+async function exportSettings(): Promise<void> {
+  if (presetDisabled()) return
+  const date = new Date().toISOString().slice(0, 10)
+  const path = await save({
+    title: 'Export settings',
+    defaultPath: `tequila-settings-${date}.json`,
+    filters: [{ name: 'Tequila settings', extensions: ['json'] }],
+  })
+  if (!path) return
+  await flushSettingWrites()
+  await configQueue.catch(() => undefined)
+  try {
+    await invoke<void>('export_settings', { path, dataDir: config.paths.dataDir, launch: config.launch })
+    setNotice(`Settings exported to ${path}`)
+  } catch (error) {
+    setNotice(error, true)
+  }
+}
+
+async function importSettings(): Promise<void> {
+  if (presetDisabled()) return
+  const chosen = await open({
+    title: 'Import settings',
+    multiple: false,
+    directory: false,
+    filters: [{ name: 'Tequila settings', extensions: ['json'] }],
+  })
+  if (typeof chosen !== 'string') return
+  const dataDir = config.paths.dataDir
+  presetBusy = true
+  updateChrome()
+  void flushSettingWrites()
+  await configQueue.catch(() => undefined)
+  await queueSettingsWrite(async previousSaved => {
+    if (!previousSaved) return
+    const result = await invoke<ImportedSettings>('import_settings', { path: chosen, dataDir, config })
+    config.launch = result.config.launch
+    values = result.values
+    hasSettingsBackup = true
+    setNotice(`Imported ${result.settingsCount} graphics settings and ${result.launchCount} launch options. Your previous settings were backed up.`)
+  })
+  presetBusy = false
+  updateChrome()
+  refreshSettingsViewPreservingFocus()
 }
 
 function applyBestPreset(): void {
@@ -4162,6 +4235,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       break
     case 'restore-settings-backup':
       await replaceSettings('restore_settings_backup')
+      break
+    case 'export-settings':
+      await exportSettings()
+      break
+    case 'import-settings':
+      await importSettings()
       break
     case 'install-dlss-fg': {
       const stack = dlssFgStackState()
@@ -5142,6 +5221,7 @@ async function main(): Promise<void> {
   void refreshReady()
   void refreshSettings()
   void refreshBindings()
+  void loadPs5PresetValues()
   if (config.paths.larpExe) {
     void refreshRuntimes(false)
   }

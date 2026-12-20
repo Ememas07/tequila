@@ -353,6 +353,40 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
     Ok(parse(&after))
 }
 
+/// Keys a settings file may carry between PCs: every key the launcher
+/// writes, except the ones set at launch.
+pub fn shareable_keys() -> impl Iterator<Item = &'static str> {
+    SETTINGS.iter().filter(|def| !def.ini_only() && !def.at_launch()).map(|def| def.key)
+}
+
+/// Whether `value` is one of `key`'s choices (or `default`).
+pub fn valid_choice(key: &str, value: &str) -> bool {
+    SETTINGS
+        .iter()
+        .find(|def| def.key == key && !def.ini_only() && !def.at_launch())
+        .is_some_and(|def| value == DEFAULT || def.choices.iter().any(|choice| choice.text == value))
+}
+
+/// Saves the current settings.ini to settings-old.ini, then applies `changes`
+/// like [`save`] (other lines of the file are kept).
+pub fn save_with_backup(data_dir: &Path, changes: &Values) -> Result<Values> {
+    let current = path(data_dir);
+    let before = match fs::read(&current) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).with_context(|| format!("Reading {}", current.display())),
+    };
+    let after = rewrite(&String::from_utf8_lossy(&before), changes)?;
+    atomic_write(&backup_path(data_dir), &before)?;
+    atomic_write(&current, after.as_bytes())?;
+    Ok(parse(&after))
+}
+
+/// The values the PS5 Pro preset writes on this PC, as `load` reads them back.
+pub fn ps5_pro_preset_values() -> Result<Values> {
+    Ok(parse(&rewrite("", &ps5_pro_values_for(detect_gpu()))?))
+}
+
 pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
     apply_ps5_pro_preset_for(data_dir, detect_gpu())
 }

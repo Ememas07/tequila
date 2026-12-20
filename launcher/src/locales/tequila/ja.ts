@@ -215,4 +215,13 @@ export default {
   "vram: size the kept-mip cache from your card's VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.": "vram: 保持するmipキャッシュのサイズをカードのVRAM予算から決め、ドライバー、RT、スワップチェーン用の余裕を残します。full: フレームが遅いときにタイトルがより鮮明なmipを早めに要求することも許可します。Mip bias やシャープネスは変わりません。",
   "−1 Level": "−1 レベル",
   "−2 Levels": "−2 レベル",
+  "Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.": "ゲームがどの Xbox として動作するか。Series S は GPU 負荷が低めです。PS5 Pro は 60 FPS 向けに調整した RTX プリセットを適用します。",
+  "Restore previous settings": "以前の設定に戻す",
+  "Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.": "DLSS 品質と Ray Reconstruction で 60 FPS 向けに調整した RTX グラフィック。現在の設定は先に保存されます。",
+  "Share settings": "設定を共有",
+  "Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.": "グラフィック設定と起動オプションを 1 つのファイルに保存するか、友人の設定を読み込みます。解像度、HDR、フォルダーは各 PC に残ります。インポート前に現在の設定はバックアップされます。",
+  "Export": "エクスポート",
+  "Import": "インポート",
+  "Settings exported to {0}": "設定を {0} にエクスポートしました",
+  "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "グラフィック設定 {0} 件と起動オプション {1} 件をインポートしました。以前の設定はバックアップされています。",
 } satisfies Record<string, string>

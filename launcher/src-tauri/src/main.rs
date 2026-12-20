@@ -25,6 +25,7 @@ mod process {
 mod runtimes;
 mod saves;
 mod settings;
+mod share;
 mod support;
 mod updater;
 
@@ -107,6 +108,28 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))
+}
+
+#[tauri::command]
+fn ps5_pro_preset_values() -> Reply<Values> {
+    reply(settings::ps5_pro_preset_values())
+}
+
+#[tauri::command]
+fn export_settings(state: State<'_, Launcher>, path: PathBuf, data_dir: PathBuf, launch: LaunchOptions) -> Reply<()> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| share::export(&path, &dir, &launch)))
+}
+
+#[tauri::command]
+fn import_settings(
+    state: State<'_, Launcher>,
+    path: PathBuf,
+    data_dir: PathBuf,
+    config: Config,
+) -> Reply<share::Imported> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| share::import(&state.base, &path, &dir, config)))
 }
 
 #[tauri::command]
@@ -610,6 +633,9 @@ fn main() {
             save_config,
             load_settings,
             save_settings,
+            export_settings,
+            ps5_pro_preset_values,
+            import_settings,
             has_settings_backup,
             apply_ps5_pro_preset,
             restore_settings_backup,

@@ -215,4 +215,13 @@ export default {
   "vram: size the kept-mip cache from your card's VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.": "vram: tutulan mip önbelleğini kartın VRAM bütçesine göre boyutlandırır, sürücü, RT ve swap chain için pay bırakır. full: kareler yavaşken oyunun daha keskin mip'leri daha erken istemesine de izin verir. Mip bias veya keskinlik değişmez.",
   "−1 Level": "−1 Seviye",
   "−2 Levels": "−2 Seviye",
+  "Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.": "Oyunun taklit ettiği Xbox. Series S GPU'dan daha az ister. PS5 Pro, 60 FPS için ayarlanmış bir RTX ön ayarı uygular.",
+  "Restore previous settings": "Önceki ayarları geri yükle",
+  "Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.": "DLSS Kalite ve Ray Reconstruction ile 60 FPS için ayarlanmış RTX grafikleri. Mevcut ayarlarınız önce kaydedilir.",
+  "Share settings": "Ayarları paylaş",
+  "Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.": "Grafik ve başlatma seçeneklerinizi tek bir dosyaya kaydedin veya bir arkadaşınızınkini yükleyin. Çözünürlük, HDR ve klasörler her PC'de kalır. Mevcut ayarlarınız içe aktarmadan önce yedeklenir.",
+  "Export": "Dışa aktar",
+  "Import": "İçe aktar",
+  "Settings exported to {0}": "Ayarlar {0} konumuna aktarıldı",
+  "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "{0} grafik ayarı ve {1} başlatma seçeneği içe aktarıldı. Önceki ayarlarınız yedeklendi.",
 } satisfies Record<string, string>

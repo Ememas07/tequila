@@ -215,4 +215,13 @@ export default {
   "vram: size the kept-mip cache from your card's VRAM budget, with headroom for driver, RT and swap chain. full: also lets the title request sharper mips sooner when frames are slow. No mip bias or sharpness change.": "vram: 유지하는 mip 캐시 크기를 그래픽 카드의 VRAM 예산에 맞추고, 드라이버, RT, 스왑 체인용 여유를 남깁니다. full: 프레임이 느릴 때 타이틀이 더 선명한 mip을 더 일찍 요청하도록 허용합니다. Mip bias나 선명도는 바뀌지 않습니다.",
   "−1 Level": "−1 단계",
   "−2 Levels": "−2 단계",
+  "Which Xbox the game runs as. Series S asks less of the GPU. PS5 Pro applies a tuned 60 FPS RTX preset.": "게임이 어떤 Xbox로 실행되는지 선택합니다. Series S는 GPU 부담이 적습니다. PS5 Pro는 60 FPS에 맞춘 RTX 프리셋을 적용합니다.",
+  "Restore previous settings": "이전 설정 복원",
+  "Tuned RTX graphics for 60 FPS with DLSS Quality and Ray Reconstruction. Your current settings are saved first.": "DLSS 품질과 Ray Reconstruction으로 60 FPS에 맞춘 RTX 그래픽. 현재 설정은 먼저 저장됩니다.",
+  "Share settings": "설정 공유",
+  "Save your graphics and launch options to one file, or load a friend's. Resolution, HDR and folders stay on each PC. Your current settings are backed up before an import.": "그래픽 및 실행 옵션을 하나의 파일로 저장하거나 친구의 설정을 불러옵니다. 해상도, HDR, 폴더는 각 PC에 그대로 남습니다. 가져오기 전에 현재 설정이 백업됩니다.",
+  "Export": "내보내기",
+  "Import": "가져오기",
+  "Settings exported to {0}": "설정을 {0}(으)로 내보냈습니다",
+  "Imported {0} graphics settings and {1} launch options. Your previous settings were backed up.": "그래픽 설정 {0}개와 실행 옵션 {1}개를 가져왔습니다. 이전 설정은 백업되었습니다.",
 } satisfies Record<string, string>
