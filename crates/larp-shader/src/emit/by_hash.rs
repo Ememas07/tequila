@@ -1664,6 +1664,10 @@ mod wave32_patch_tests {
             (3200, 0x097f_e919_6880_ab95),
             (6528, 0x2cbf_f27c_9df3_bed6),
             (3776, 0x1a8b_3395_2a60_4777),
+            (5312, 0x6c2e_8c1e_6b79_6062),
+            (6400, 0x07ac_afcb_4c3f_5d18),
+            (6528, 0xe2e9_6157_7632_74c1),
+            (4416, 0xe857_bbed_be05_ccb1),
         ] {
             let mut end = 0;
             let mut rules: Vec<_> = CODE.iter().filter(|r| (r.len, r.fnv) == (len, fnv)).collect();
@@ -1762,6 +1766,9 @@ mod wave32_patch_tests {
             (3200, 0x097f_e919_6880_ab95, 0x0a80, "s[2:3]", "s44", "s46"),
             (6528, 0x2cbf_f27c_9df3_bed6, 0x1738, "s[2:3]", "s78", "s80"),
             (3776, 0x1a8b_3395_2a60_4777, 0x0c68, "s[14:15]", "s82", "s84"),
+            (5312, 0x6c2e_8c1e_6b79_6062, 0x12a4, "s[2:3]", "s72", "s74"),
+            (6400, 0x07ac_afcb_4c3f_5d18, 0x16f0, "s[2:3]", "s72", "s74"),
+            (6528, 0xe2e9_6157_7632_74c1, 0x1738, "s[2:3]", "s78", "s80"),
         ] {
             let rule = CODE.iter().find(|r| (r.len, r.fnv, r.from) == (len, fnv, from)).unwrap();
             let bytes: Vec<_> = rule.words.iter().copied().chain([0xbf81_0000])
