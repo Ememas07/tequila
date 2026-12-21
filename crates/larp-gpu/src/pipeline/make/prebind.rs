@@ -64,10 +64,18 @@ fn exercise(
     };
     // A request may have arrived during setup. Close even an empty list.
     if eligible(pending) {
-        let start = Instant::now();
-        // SAFETY: an open direct list and a live PSO of its device.
-        unsafe { scratch.list.SetPipelineState(&p.pso) };
-        *elapsed = Some(start.elapsed());
+        // This is the PSO's first bind, so it takes the same turn as a title
+        // list's (`FirstBind`). The time is the call's own, without the wait.
+        let bind = || {
+            let start = Instant::now();
+            // SAFETY: an open direct list and a live PSO of its device.
+            unsafe { scratch.list.SetPipelineState(&p.pso) };
+            start.elapsed()
+        };
+        *elapsed = Some(match &p.bind_hooks.bind_trace {
+            Some(trace) => trace.first_bind.run(p.pso.as_raw() as usize, bind),
+            None => bind(),
+        });
     }
     // SAFETY: exactly one close per open. SetPipelineState returns void,
     // so count a successful warm only if Close also succeeded.
@@ -165,7 +173,7 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
         tracing::warn!(error = ?error, key = %pending.key(), "PSO prebind: disabling after failure");
     }
     if let Some(time) = elapsed {
-        if success && let Some(trace) = p.bind_trace.as_deref_mut() {
+        if success && let Some(trace) = p.bind_hooks.bind_trace.as_mut() {
             trace.prewarmed = true;
         }
         if time >= SLOW {
@@ -175,7 +183,7 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
                 kind = if p.compute { "compute" } else { "graphics" },
                 pso = format_args!("{:p}", p.pso.as_raw()),
                 key = %pending.key(),
-                blob = p.bind_trace.as_deref().map(|trace| trace.blob.as_str()),
+                blob = p.bind_trace.as_ref().map(|trace| trace.blob.as_str()),
                 shaders = %p.name,
                 "PSO prebind: slow SetPipelineState"
             );
