@@ -366,20 +366,24 @@ impl Holds {
     }
 
     fn release(&self, ready: impl IntoIterator<Item = u64>) {
-        let mut pending: Option<(&AtomicU64, u64)> = None;
+        // Only bits 5..11 select a bit within one bitmap word. Preserve
+        // the low alignment bits and the entire region key when grouping.
+        const BIT_MASK: u64 = 63 << 5;
+        let mut pending: Option<(u64, &AtomicU64, u64)> = None;
         for slot in ready {
+            let key = slot & !BIT_MASK;
+            if let Some((prev, _, bits)) = &mut pending && *prev == key {
+                *bits |= 1 << ((slot & BIT_MASK) >> 5);
+                continue;
+            }
             if let Some((word, mask)) = self.bit(slot, false) {
-                if let Some((prev, bits)) = &mut pending {
-                    if std::ptr::eq(*prev, word) {
-                        *bits |= mask;
-                        continue;
-                    }
-                    prev.fetch_and(!*bits, Release);
+                if let Some((_, prev, bits)) = pending {
+                    prev.fetch_and(!bits, Release);
                 }
-                pending = Some((word, mask));
+                pending = Some((key, word, mask));
             }
         }
-        if let Some((word, bits)) = pending {
+        if let Some((_, word, bits)) = pending {
             word.fetch_and(!bits, Release);
         }
     }
@@ -739,6 +743,19 @@ mod tests {
         assert_eq!(next, [1000; 6]);
         assert_eq!((early, waited), (0, 6000 * W));
         assert_eq!(q.waiting.load(Acquire), 0);
+    }
+
+    #[test]
+    fn grouped_release_keeps_alignment_and_region_in_word_key() {
+        let holds = Holds::default();
+        let region = 1 << 24;
+        for base in [0, 1, region] {
+            holds.register(base);
+            holds.register(base + 32);
+        }
+        holds.release([0, 33, region]);
+        assert_eq!(holds.count(), 3);
+        assert!(holds.contains(32) && holds.contains(1) && holds.contains(region + 32));
     }
 
     #[test]

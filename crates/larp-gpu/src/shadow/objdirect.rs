@@ -140,6 +140,21 @@ impl Direct {
 /// (count, bytes), then earlier snapshots superseded before the take.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+// Exclusive reasons at the last failed reservation, in priority order.
+const PENDING_SEND: usize = 0;
+const POST_CUT: usize = 1;
+const COPY_BUSY: usize = 2;
+const DIRECT_BUSY: usize = 3;
+const RECOVERED: usize = 4;
+static BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Give large closes one short opportunity to observe progress outside
+/// both locks. No fence query, scheduler yield or wait for the GPU. A
+/// locked retry must still validate the marks, including a concurrent take.
+fn retry_large(len: u64, reason: usize, retried: bool) -> bool {
+    len >= 256 * 1024 && reason != PENDING_SEND && !retried
+}
+
 fn snapshot() -> (u64, u64, bool) {
     let cut = crate::heapfeed::direct_cut();
     let post_cut = crate::heapfeed::post_cut();
@@ -183,12 +198,27 @@ pub(super) fn first(shadow: &Arc<Shadow>) -> Option<Write<'_>> {
 /// allocation. A take, a close or GPU progress may have intervened.
 pub(super) fn close(shadow: &Arc<Shadow>, direct: &Direct) {
     let mut made = None;
+    let mut retried = false;
     loop {
-        let (mut sends, writing) = match reserve(shadow, direct, crate::bufobj::Sent::Close) {
-            Ok(write) => return write.finish(),
+        let (mut sends, writing, reason) = match reserve(shadow, direct, crate::bufobj::Sent::Close) {
+            Ok(write) => {
+                if retried {
+                    BYTES[RECOVERED].fetch_add(shadow.len, Relaxed);
+                }
+                return write.finish();
+            }
             Err(held) => held,
         };
-        let piece = if direct.pending() {
+        if retry_large(shadow.len, reason, retried) {
+            drop(writing);
+            drop(sends);
+            retried = true;
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            continue;
+        }
+        let piece = if reason == PENDING_SEND {
             None
         } else {
             match sends.staging.cut_from(shadow.len, &mut made) {
@@ -205,6 +235,7 @@ pub(super) fn close(shadow: &Arc<Shadow>, direct: &Direct) {
         };
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(shadow.len, Relaxed);
+        BYTES[reason].fetch_add(shadow.len, Relaxed);
         return stage(shadow, direct, sends, writing, piece, crate::bufobj::Sent::Close);
     }
 }
@@ -253,7 +284,7 @@ fn stage(
 
 fn reserve<'a>(
     shadow: &'a Arc<Shadow>, direct: &'a Direct, why: crate::bufobj::Sent,
-) -> Result<Write<'a>, (MutexGuard<'static, Sends>, MutexGuard<'a, Staged>)> {
+) -> Result<Write<'a>, (MutexGuard<'static, Sends>, MutexGuard<'a, Staged>, usize)> {
     let object = shadow.uploaded.as_deref().expect("direct buffer object");
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,9 +296,10 @@ fn reserve<'a>(
             continue;
         };
         let mut cancelled = None;
+        let mut last = (0, 0, false);
         if direct.pending() {
             if !direct.replace_now(&writing, snapshot()) {
-                return Err((sends, writing));
+                return Err((sends, writing, PENDING_SEND));
             }
             // Exactly one pending send per mapped object. Preserve the
             // order of every other send and drop the buffer unlocked.
@@ -277,8 +309,18 @@ fn reserve<'a>(
             super::OWNED_WAITING.store(!sends.sends.is_empty(), std::sync::atomic::Ordering::Release);
             coalesced(shadow.len);
             cancelled = Some(send);
-        } else if !direct.reserve_now(snapshot) {
-            return Err((sends, writing));
+        } else if !direct.reserve_now(|| {
+            last = snapshot();
+            last
+        }) {
+            let reason = if last.2 {
+                POST_CUT
+            } else if direct.marks[0].load(Relaxed) > last.0 {
+                COPY_BUSY
+            } else {
+                DIRECT_BUSY
+            };
+            return Err((sends, writing, reason));
         }
         let epoch = crate::heapfeed::direct_write_enter(1);
         drop(sends);
@@ -400,10 +442,12 @@ pub(crate) fn line(frames: f64) {
     check::line();
     let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let all = c[0] + c[2];
+    let mb = BYTES.each_ref().map(|b| b.swap(0, Relaxed) as f64 / 1e6 / frames);
     tracing::info!(
         "buffer objects written in place at their closes (LARP_OBJECT_DIRECT) per frame: {:.1} ({:.2} MB); queued \
          instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place; \
-         superseded before submission {:.1} ({:.2} MB)",
+         superseded before submission {:.1} ({:.2} MB); queued MB by guard: pending {:.2}, post-cut {:.2}, \
+         copy {:.2}, direct {:.2}; direct after large retry {:.2} MB",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
@@ -411,12 +455,23 @@ pub(crate) fn line(frames: f64) {
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
         c[4] as f64 / frames,
         c[5] as f64 / 1e6 / frames,
+        mb[PENDING_SEND], mb[POST_CUT], mb[COPY_BUSY], mb[DIRECT_BUSY], mb[RECOVERED],
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_retry_is_bounded_and_never_delays_pending_coalescing() {
+        assert!(!retry_large(256 * 1024 - 1, POST_CUT, false));
+        assert!(!retry_large(1 << 20, PENDING_SEND, false));
+        for reason in [POST_CUT, COPY_BUSY, DIRECT_BUSY] {
+            assert!(retry_large(256 * 1024, reason, false));
+            assert!(!retry_large(1 << 20, reason, true));
+        }
+    }
 
     #[test]
     fn replacement_needs_the_untaken_snapshot_and_all_prior_work_retired() {

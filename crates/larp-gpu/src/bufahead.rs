@@ -199,15 +199,12 @@ impl NotedTable {
     }
 
     fn covering(&self, address: u64) -> Option<(u64, u64, Instant, State)> {
-        // An exact start cannot be beaten by another shard.
-        if let Some(n) = self.shard(address).lock().unwrap_or_else(|e| e.into_inner()).get(&address)
-            && n.end > address
-        {
-            return Some((address, n.end, n.first, n.state));
-        }
+        // Search the exact start's shard first, including predecessors on
+        // a miss. A subrange lookup need only lock each shard once.
+        let first = Self::shard_ix(address);
         let mut best: Option<(u64, u64, Instant, State)> = None;
-        for shard in &self.0 {
-            let candidate = shard
+        for index in (first..self.0.len()).chain(0..first) {
+            let candidate = self.0[index]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -219,6 +216,9 @@ impl NotedTable {
             if let Some(c) = candidate
                 && best.is_none_or(|b| c.0 > b.0)
             {
+                if c.0 == address {
+                    return Some(c);
+                }
                 best = Some(c);
             }
         }
