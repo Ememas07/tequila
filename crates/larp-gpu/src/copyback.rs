@@ -425,8 +425,13 @@ pub(crate) fn behind<'a>(
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
     // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
+    // One pair per submit thread. Take the vectors through recording so
+    // reentrant work cannot see borrowed pointers or replay old brackets.
+    thread_local! {
+        static BRACKETS: std::cell::Cell<[Vec<crate::barriers::Texture>; 2]> =
+            const { std::cell::Cell::new([Vec::new(), Vec::new()]) };
+    }
+    let [mut to, mut from] = BRACKETS.take();
     for copy in unique_sources(&kept) {
         let before = to.len();
         crate::barriers::append_scoped_bracket(copy, crate::barriers::ACCESS_COPY_SOURCE, &mut to, &mut from);
@@ -443,6 +448,11 @@ pub(crate) fn behind<'a>(
         buffers::record(list, &kept);
     });
     tail.finish_mark();
+    if to.capacity().max(from.capacity()) <= 256 {
+        to.clear();
+        from.clear();
+        BRACKETS.set([to, from]);
+    }
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
