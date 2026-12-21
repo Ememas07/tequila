@@ -222,6 +222,7 @@ impl Window {
 /// The 5 s lines, on a thread of ours, for as long as the run (or until
 /// the pool is not the object the table says: then one warning).
 fn sample(at: usize, element_size: u32) {
+    let _policy = larp_core::thread_policy::apply_background_thread("larp jobpool");
     let mut window = Window::default();
     let mut seen = false;
     let mut last = Instant::now();

@@ -1569,14 +1569,16 @@ static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`larp_gpu::reflex`).
-extern "system" fn ingame_ticking(state: usize) -> usize {
+extern "system" fn ingame_ticking<const PLACE: bool>(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     #[cfg(feature = "diagnostics")]
     let timing = GuestTiming::begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::entered();
-    larp_core::thread_policy::enter_critical_tick_thread();
+    if PLACE {
+        larp_core::thread_policy::enter_critical_tick_thread();
+    }
     larp_hle::reflex::tick_begin();
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::calling();
@@ -1588,7 +1590,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(feature = "diagnostics")]
     larp_gpu::ticks::returned();
     larp_hle::reflex::tick_end();
-    larp_core::thread_policy::exit_critical_tick_thread();
+    if PLACE {
+        larp_core::thread_policy::exit_critical_tick_thread();
+    }
     #[cfg(feature = "diagnostics")]
     timing.finish("ingame_tick", calling, returned);
     result
@@ -1602,12 +1606,14 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// (`larp_gpu::reflex`), a change of upscaler not yet taken asks for the
 /// title's frame reset (`larp_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
-extern "system" fn frame_token_posting(token: u64) -> u64 {
+extern "system" fn frame_token_posting<const PLACE: bool>(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     #[cfg(feature = "diagnostics")]
     let timing = GuestTiming::begin();
-    larp_core::thread_policy::enter_critical_render_thread();
+    if PLACE {
+        larp_core::thread_policy::enter_critical_render_thread();
+    }
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     #[cfg(feature = "diagnostics")]
@@ -1629,9 +1635,16 @@ pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
     const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
+    // Mode is process-wide and immutable. Only explicit Off can bypass
+    // role tracking regardless of topology or changes of driver thread.
+    let (tick, post) = if larp_core::thread_policy::mode() == larp_core::thread_policy::SmtPolicyMode::Off {
+        (ingame_ticking::<false> as *const (), frame_token_posting::<false> as *const ())
+    } else {
+        (ingame_ticking::<true> as *const (), frame_token_posting::<true> as *const ())
+    };
     let places = [
-        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
-        ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
+        ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), tick as usize, &INGAME_TICK, NO_TICK),
+        ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), post as usize, &POST_FRAME_TOKEN, NO_POST),
     ];
     for (name, function, replacement, original, without) in places {
         let Some(f) = function else {
@@ -1670,6 +1683,7 @@ const SYSDEP_WAKE_ENTRY: [u8; 16] =
 /// `WaitForSingleObject(event, INFINITE)` thunk), with the worker slot in `rsi`.
 const SYSDEP_WAIT: usize = 0x221_C3B9;
 const SYSDEP_WAIT_OLD: [u8; 9] = [0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+#[cfg(test)]
 const SYSDEP_WAIT_THUNK: usize = 0x17_84D0;
 /// A worker slot: 0x40 bytes, its awake word at +0x10, its event at +0x18.
 const SYSDEP_SLOT_STRIDE: usize = 0x40;
@@ -1678,7 +1692,6 @@ const SYSDEP_SLOT_AWAKE: usize = 0x10;
 /// backstop (the title's own wait has none).
 const SYSDEP_WAIT_TIMEOUT_MS: u32 = 50;
 
-static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
 static SYSDEP_FUTEX_READY: AtomicBool = AtomicBool::new(false);
 
@@ -1717,7 +1730,7 @@ unsafe fn sysdep_awake<'a>(slots: usize, i: usize) -> &'a std::sync::atomic::Ato
 /// its kernel event. With `LARP_SYSDEP_EXACT_WAKE` exactly `count` minus
 /// those awake are claimed (`crate::thread_policy::wake_exact`).
 extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
-    if !job_futex_enabled() || !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
+    if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
         // SAFETY: the function as it was, stored by the detour.
         let original: extern "system" fn(usize, i32) =
             unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
@@ -1735,16 +1748,33 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         if slots == 0 {
             return;
         }
-        if crate::thread_policy::exact_wake_enabled()
-            && crate::thread_policy::wake_exact(
+        if crate::thread_policy::exact_wake_enabled() {
+            if count == 1 {
+                // Same publication fence and first-sleeper order as wake_exact.
+                // One awake worker satisfies the request. If none is awake,
+                // a lost CAS on slot zero also means demand was covered.
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for i in 0..n {
+                    if sysdep_awake(slots, i).load(Ordering::SeqCst) != 0 {
+                        return;
+                    }
+                }
+                let first = sysdep_awake(slots, 0);
+                if first.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
+                    WakeByAddressSingle((first as *const std::sync::atomic::AtomicU32).cast());
+                }
+                return;
+            }
+            if crate::thread_policy::wake_exact(
                 n,
                 count,
                 |i| sysdep_awake(slots, i),
                 |i| WakeByAddressSingle((sysdep_awake(slots, i) as *const std::sync::atomic::AtomicU32).cast()),
             )
             .is_some()
-        {
-            return;
+            {
+                return;
+            }
         }
         if count > n as i32 {
             count = n as i32;
@@ -1775,30 +1805,19 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
 /// awake word (`crate::thread_policy::sysdep_spin_iters`, by render phase),
 /// a last look at the linked pool, then `WaitOnAddress` on it.
 extern "system" fn sysdep_worker_wait(slot: usize) {
-    if !job_futex_enabled() {
-        let base = SYSDEP_BASE.load(Ordering::Relaxed);
-        // SAFETY: the slot's event (+0x18) and the title's wait thunk, as the
-        // replaced instructions called it.
-        unsafe {
-            let event = ((slot + 0x18) as *const usize).read();
-            let wait: extern "system" fn(usize) = std::mem::transmute(base + SYSDEP_WAIT_THUNK);
-            wait(event);
-        }
-        return;
-    }
+    // The wait stub is installed only when the immutable futex switch is on.
     // SAFETY: `slot` is the waiting worker's own slot.
     unsafe {
         let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const std::sync::atomic::AtomicU32);
+        // A producer may already have claimed us before we reach the stub.
+        if awake.load(Ordering::Acquire) != 0 {
+            return;
+        }
         for _ in 0..crate::thread_policy::sysdep_spin_iters() {
+            std::hint::spin_loop();
             if awake.load(Ordering::Acquire) != 0 {
                 return;
             }
-            std::hint::spin_loop();
-        }
-        // The render phase has a zero spin budget. An already claimed
-        // worker can skip the linked-pool fence, queue walk and kernel call.
-        if awake.load(Ordering::Acquire) != 0 {
-            return;
         }
         if crate::thread_policy::linked_recheck_enabled() {
             if crate::thread_policy::linked_job_waiting(slot) {
@@ -1846,7 +1865,6 @@ pub fn sysdep_futex(blake3_hex: &str, base: usize) {
         tracing::info!("SysDependency futex: off (LARP_JOB_FUTEX=0)");
         return;
     }
-    SYSDEP_BASE.store(base, Ordering::Release);
     let stub = sysdep_wait_stub(sysdep_worker_wait as *const () as usize);
     // SAFETY: the retail image (its hash) mapped at `base`, before any title
     // thread runs; both the detour and the stub compare their bytes first.
@@ -4667,6 +4685,17 @@ mod wave6i_tests {
         // Ask for 2 with four awake: nobody more.
         sysdep_wake_workers(&raw const pool as usize, 2);
         assert_eq!(slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).sum::<u32>(), 4);
+        // A single request must notice an awake worker even at the tail.
+        for slot in &slots {
+            slot.awake.store(0, Ordering::SeqCst);
+        }
+        slots[4].awake.store(1, Ordering::SeqCst);
+        sysdep_wake_workers(&raw const pool as usize, 1);
+        assert_eq!(slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).sum::<u32>(), 1);
+        slots[4].awake.store(0, Ordering::SeqCst);
+        sysdep_wake_workers(&raw const pool as usize, 1);
+        assert_eq!(slots[0].awake.load(Ordering::SeqCst), 1);
+        assert_eq!(slots.iter().map(|s| s.awake.load(Ordering::SeqCst)).sum::<u32>(), 1);
         SYSDEP_FUTEX_READY.store(false, Ordering::Release);
     }
 

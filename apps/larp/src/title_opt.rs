@@ -103,13 +103,13 @@ unsafe extern "win64" fn scan(scheduler: *mut u8) -> u64 {
                             }
                             break;
                         }
-                        Err(actual) => {
+                        Err(_) => {
                             #[cfg(test)]
                             CAS_RETRIES.fetch_add(1, Ordering::Relaxed);
-                            // Match the job pop hook. Only contested retries
-                            // pause, never a successful pop or empty scan.
+                            // Other consumers can advance again during PAUSE.
+                            // Refresh before touching another slot or retrying CAS.
                             std::hint::spin_loop();
-                            cursor = actual;
+                            cursor = read.load(Ordering::Relaxed);
                         }
                     }
                 } else if (sequence.wrapping_sub(next) as i32) < 0 {
