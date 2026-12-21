@@ -43,14 +43,20 @@ struct CacheLine<T>(T);
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: CacheLine<AtomicUsize> = CacheLine(AtomicUsize::new(0));
 
-/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// The backing of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-type BlockMap = HashMap<usize, Layout, std::hash::BuildHasherDefault<BlockHasher>>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Block {
+    Heap(Layout),
+    GuestSlab,
+}
+
+type BlockMap = HashMap<usize, Block, std::hash::BuildHasherDefault<BlockHasher>>;
 static REGISTRY: [CacheLine<Mutex<BlockMap>>; 32] =
     [const { CacheLine(Mutex::new(BlockMap::with_hasher(std::hash::BuildHasherDefault::new()))) }; 32];
 
-// Only host allocator addresses can be inserted. Mix aligned pointers with
+// Only host allocation addresses can be inserted. Mix aligned pointers with
 // the SplitMix64 finalizer so both bucket and tag bits vary within a shard.
 // The map still compares the full user address, including its low bits.
 #[derive(Default)]
@@ -84,7 +90,7 @@ fn registry_for(user: usize) -> &'static Mutex<BlockMap> {
     &REGISTRY[mixed & (REGISTRY.len() - 1)].0
 }
 
-/// Records `user`'s layout in `registry`, reserving room for the entry
+/// Records `user`'s backing in `registry`, reserving room for the entry
 /// first, under the same lock acquisition: `false` (nothing recorded) when
 /// the reserve fails. Reserving fallibly matters because this runs inside
 /// `XMemAllocDefault`, an `extern "system"` allocator: an infallible
@@ -93,7 +99,7 @@ fn registry_for(user: usize) -> &'static Mutex<BlockMap> {
 fn register_block(
     registry: &Mutex<BlockMap>,
     user: usize,
-    layout: Layout,
+    block: Block,
     reserve: impl FnOnce(&mut BlockMap) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,7 +108,7 @@ fn register_block(
     }
     // Cannot allocate: the reserve above made room for this entry while
     // holding this same lock.
-    registry.insert(user, layout);
+    registry.insert(user, block);
     true
 }
 
@@ -332,6 +338,10 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+    // Fixed coherent heaps retain write-watch and ordinary pages.
+    if constrained && kind & MEM_COMMIT != 0 {
+        larp_core::large_pages::record_guest_commit(size, 0, None);
+    }
     if on_demand {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
     }
@@ -392,7 +402,7 @@ pub extern "system" fn XMemVirtualQuery(
 // from 2), then the memory type, then bit 33: a 32-bit address.
 const ALIGNMENT_SHIFT: u64 = 24;
 const ALLOC_32BIT: u64 = 1 << 33;
-/// Our block header: the block's size and alignment, just below the
+/// Our heap block header: the block's size and alignment, just below the
 /// pointer handed out.
 const HEADER: usize = 2 * size_of::<usize>();
 
@@ -471,9 +481,11 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
-    alloc_default(size, attributes, |user, layout| {
-        register_block(registry_for(user), user, layout, |registry| registry.try_reserve(1))
-    })
+    alloc_default(size, attributes, larp_core::large_pages::try_guest_slab, register_default)
+}
+
+fn register_default(user: usize, block: Block) -> bool {
+    register_block(registry_for(user), user, block, |registry| registry.try_reserve(1))
 }
 
 /// Allocates one non-32-bit block and records it through `register`
@@ -482,11 +494,33 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
 fn alloc_default(
     size: usize,
     attributes: u64,
-    register: impl FnOnce(usize, Layout) -> bool,
+    try_slab: impl FnOnce(usize) -> Result<(std::ptr::NonNull<u8>, usize), larp_core::large_pages::GuestPageFallback>,
+    register: impl FnOnce(usize, Block) -> bool,
 ) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    use larp_core::large_pages::{DEFAULT_LARGE_PAGE_BYTES, record_guest_commit};
+
+    // Only independently backed, whole-release blocks are eligible. Slabs
+    // need no prefix, since the registry identifies their exact base.
+    let fallback = if size >= DEFAULT_LARGE_PAGE_BYTES && layout.align() <= DEFAULT_LARGE_PAGE_BYTES {
+        match try_slab(size) {
+            Ok((ptr, rounded)) => {
+                if !register(ptr.as_ptr() as usize, Block::GuestSlab) {
+                    // SAFETY: registration failed, so we still own this entire slab.
+                    unsafe { larp_core::large_pages::free_virtual_alloc_large(ptr) };
+                    return std::ptr::null_mut();
+                }
+                record_guest_commit(0, rounded, None);
+                return ptr.as_ptr().cast();
+            }
+            Err(reason) => Some(reason),
+        }
+    } else {
+        None
+    };
+
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -506,11 +540,14 @@ fn alloc_default(
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
     }
-    if !register(user as usize, layout) {
+    if !register(user as usize, Block::Heap(layout)) {
         // SAFETY: `block` came from `alloc(layout)` above and was never
         // published.
         unsafe { dealloc(block, layout) };
         return std::ptr::null_mut();
+    }
+    if fallback.is_some() {
+        record_guest_commit(layout.size(), 0, fallback);
     }
     user.cast()
 }
@@ -540,13 +577,18 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // A plausible but altered header could select the wrong base. Only
     // the exact pointer registered at allocation can claim the layout.
     let user = address as usize;
-    let layout = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
-    let Some(layout) = layout else {
+    let block = registry_for(user).lock().unwrap_or_else(|e| e.into_inner()).remove(&user);
+    let Some(block) = block else {
         tracing::warn!("xmem: ignoring free of unknown block {address:p}");
         return;
     };
     // SAFETY: removing the live entry claims this allocation exactly once.
-    unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) };
+    match block {
+        Block::Heap(layout) => unsafe { dealloc(address.cast::<u8>().sub(layout.align()), layout) },
+        Block::GuestSlab => unsafe {
+            larp_core::large_pages::free_virtual_alloc_large(std::ptr::NonNull::new_unchecked(address.cast()));
+        },
+    }
 }
 
 /// A retail console has no tools memory.
@@ -2637,6 +2679,85 @@ mod default_allocator_tests {
     // After a free the heap may immediately reuse that address in another test.
     static ALLOC_TEST: Mutex<()> = Mutex::new(());
 
+    use larp_core::large_pages::{DEFAULT_LARGE_PAGE_BYTES, GuestPageFallback};
+
+    #[test]
+    fn guest_large_pages_live_probe_and_release() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        let block = XMemAllocDefault(size, 0);
+        assert!(!block.is_null());
+        // SAFETY: the allocation holds the entire requested payload.
+        unsafe {
+            let user = block.cast::<u8>();
+            user.add(size - 1).write(0xa5);
+            assert_eq!(user.add(size - 1).read(), 0xa5);
+        }
+        let registry = registry_for(block as usize);
+        let large = registry.lock().unwrap().get(&(block as usize)) == Some(&Block::GuestSlab);
+        println!("guest slab: {}", if large { "2 MiB pages" } else { "standard fallback" });
+        if large {
+            assert!((block as usize).is_multiple_of(DEFAULT_LARGE_PAGE_BYTES));
+        }
+        XMemFreeDefault(block, 0);
+        assert!(!registry.lock().unwrap().contains_key(&(block as usize)));
+        if std::env::var("LARP_GUEST_LARGE_PAGES").as_deref() == Ok("0") {
+            assert!(!large);
+        }
+    }
+
+    #[test]
+    fn guest_large_pages_fall_back_to_the_regular_allocator() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        let layout = layout(size, 0).unwrap();
+        let block = alloc_default(
+            size,
+            0,
+            |bytes| {
+                assert_eq!(bytes, size);
+                Err(GuestPageFallback::PrivilegeUnavailable(1300))
+            },
+            register_default,
+        );
+        assert!(!block.is_null());
+        assert!((block as usize).is_multiple_of(layout.align()));
+        // SAFETY: the block owns size bytes and the header directly before it.
+        unsafe {
+            let user = block.cast::<u8>();
+            assert_eq!(user.sub(HEADER).cast::<usize>().read(), layout.size());
+            user.write(0xa5);
+            user.add(size - 1).write(0x5a);
+            assert_eq!(user.read(), 0xa5);
+            assert_eq!(user.add(size - 1).read(), 0x5a);
+        }
+        XMemFreeDefault(block, 0);
+    }
+
+    #[test]
+    fn guest_slab_registry_releases_only_the_exact_base() {
+        let _guard = ALLOC_TEST.lock().unwrap();
+        let size = DEFAULT_LARGE_PAGE_BYTES;
+        // Exercise whole-reservation release even without lock-memory privilege.
+        let block = alloc_default(
+            size,
+            0,
+            |bytes| {
+                // SAFETY: fresh whole reservation with the same release contract as a slab.
+                let ptr = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                Ok((std::ptr::NonNull::new(ptr.cast()).unwrap(), bytes))
+            },
+            register_default,
+        );
+        assert!(!block.is_null());
+        let registry = registry_for(block as usize);
+        XMemFreeDefault(block.wrapping_byte_add(16), 0);
+        assert_eq!(registry.lock().unwrap().get(&(block as usize)), Some(&Block::GuestSlab));
+        XMemFreeDefault(block, 0);
+        assert!(!registry.lock().unwrap().contains_key(&(block as usize)));
+        XMemFreeDefault(block, 0);
+    }
+
     #[test]
     fn a_free_that_names_no_live_block_frees_nothing() {
         let _guard = ALLOC_TEST.lock().unwrap();
@@ -2732,17 +2853,17 @@ mod default_allocator_tests {
     fn a_failed_registry_reserve_records_nothing() {
         let registry = Mutex::new(BlockMap::default());
         let layout = layout(1000, 0).expect("a plain block's layout");
-        let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
+        let failed = register_block(&registry, 42, Block::Heap(layout), |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");
         assert!(registry.lock().unwrap().is_empty(), "nothing is recorded on failure");
-        let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
+        let recorded = register_block(&registry, 42, Block::Heap(layout), |map| map.try_reserve(1));
         assert!(recorded);
-        assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+        assert_eq!(registry.lock().unwrap().get(&42), Some(&Block::Heap(layout)));
     }
 
     #[test]
     fn an_allocation_whose_registration_fails_is_null() {
-        let block = alloc_default(1000, 0, |_, _| false);
+        let block = alloc_default(1000, 0, |_| panic!("small block requested a slab"), |_, _| false);
         assert!(block.is_null());
     }
 }

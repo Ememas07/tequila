@@ -17,7 +17,7 @@
 // +0x80 where that cell's c is above 255; it counts where the relative difference of its depth to the pixel's
 // (with the dwords at +8 of table 1 +0's constants) is below a bound made from the normal. The lane stores the
 // weighted means of value and class the same way (0x2464). The lanes whose cell value at +0xa0 is above 10 and
-// whose class is 0 (0x21ec, 0x221c, 0x2240) store instead the square root of the sum of their value and the values
+// whose class is 0 (0x21ec, 0x221c, 0x2240) store instead the square root of the mean of their value and the values
 // of eight lanes of the wave at dx, dy = +-2 (below, "The eight reads"). The constants' names are not read; the
 // arithmetic and the addresses are the console's.
 //
@@ -1244,7 +1244,7 @@ void comp_main()
         value = asfloat(xch[up + left]) + value;
         value = asfloat(xch[down + right]) + value;
         value = asfloat(xch[down + left]) + value;
-        value = asfloat(xch[up + right]) + value;
+        value = (asfloat(xch[up + right]) + value) * (1.0f / 9.0f);
     }
     uint packed = (uint(mad(63.0f, sqrt(value), 0.5f)) << 2u) | classBits;
     heap_RWTexture2D_float4(min(tl_1_288, 999999u))[uint2(_328 + _279, _327 + _78)] = asfloat(packed).xxxx;

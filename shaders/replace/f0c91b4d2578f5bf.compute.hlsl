@@ -521,7 +521,8 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
         {
             Nwet = decode_oct24(gb1.xyz);
         }
-        float3 baseAlb = (gbSpec.xyz * gbSpec.xyz) * (2.0f - gbSpec.xyz);
+        float3 specSq  = gbSpec.xyz * gbSpec.xyz;
+        float3 baseAlb = specSq * (2.0f - specSq);
         float  rough0  = 1.0f - gbNorm.x;
         auxInvY = 1.0f - gbAux.y;
 
