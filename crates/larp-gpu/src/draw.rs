@@ -2695,10 +2695,10 @@ impl PromotedStageCache {
         let first = if fast_draw_bindings() { usize::from(set.mru) } else { 0 };
         for way_idx in [first, first ^ 1] {
             let entry = &set.ways[way_idx];
-            if live(entry)
-                && entry.stage_ptr == stage_ptr
+            if entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
+                && live(entry)
                 && entry.matches_tables(roots, table_slots)
             {
                 set.mru = way_idx as u8;
@@ -3763,6 +3763,7 @@ const TABLE_SHAPE: u32 = crate::tablefill::INDEX | 3 << crate::tablefill::CLASS_
 
 static TRANSIENT_TABLE_HITS: AtomicU64 = AtomicU64::new(0);
 static TRANSIENT_TABLE_MISSES: AtomicU64 = AtomicU64::new(0);
+static TRANSIENT_TABLE_BACKOFFS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 enum TransientMode {
@@ -3845,6 +3846,10 @@ struct TableEpoch {
 
 #[derive(Default)]
 struct TransientTableCache {
+    // Keep the sampling schedule across list resets, never the validity
+    // of the entries. Short lists can also be part of a long miss streak.
+    misses: u16,
+    skip: u16,
     epoch: Option<TableEpoch>,
     scope: Option<(u64, StagedScope)>,
     generation: u32,
@@ -3852,6 +3857,32 @@ struct TransientTableCache {
 }
 
 impl TransientTableCache {
+    const SAMPLE: u16 = (TRANSIENT_SETS * 2) as u16;
+    const BACKOFF: u16 = 4096;
+
+    #[inline]
+    fn should_probe(&mut self) -> bool {
+        if self.skip == 0 {
+            return true;
+        }
+        self.skip -= 1;
+        false
+    }
+
+    // Only actual lookups count. Retest in consecutive bursts so a cold
+    // cache has time to populate before we look for repeated records.
+    #[inline]
+    fn missed(&mut self) -> bool {
+        self.misses += 1;
+        if self.misses < Self::SAMPLE {
+            return false;
+        }
+        self.misses = 0;
+        self.skip = Self::BACKOFF;
+        self.invalidate();
+        true
+    }
+
     fn begin(&mut self, part: u64, scope: StagedScope, epoch: TableEpoch) {
         if self.epoch != Some(epoch) {
             self.invalidate();
@@ -3899,6 +3930,7 @@ impl TransientTableCache {
                 && b.records.iter().zip(records).all(|(a, b)| records_eq_nonzero(a, b))
             {
                 set.mru = i;
+                self.misses = 0;
                 return Some(b);
             }
         }
@@ -4723,8 +4755,9 @@ pub(crate) fn presented(drawn: u64) -> bool {
         if FRAMES.fetch_add(1, Ordering::Relaxed) % 120 == 119 {
             let hits = TRANSIENT_TABLE_HITS.swap(0, Ordering::Relaxed);
             let misses = TRANSIENT_TABLE_MISSES.swap(0, Ordering::Relaxed);
+            let backoffs = TRANSIENT_TABLE_BACKOFFS.swap(0, Ordering::Relaxed);
             let rate = 100.0 * hits as f64 / (hits + misses).max(1) as f64;
-            tracing::info!("transient tables: hits={hits} misses={misses} repeat={rate:.2}%");
+            tracing::info!("transient tables: hits={hits} misses={misses} repeat={rate:.2}% backoffs={backoffs}");
         }
     }
     WORLD.presented(drawn)
@@ -7556,13 +7589,20 @@ impl State {
         let roots = if compute { &mut self.compute } else { &mut self.graphics };
         let cache = &mut self.bind_cache[usize::from(compute)];
         if let Some(Root::Constants(words)) = roots.get_mut(slot as usize) {
-            if words.get(start..end) == Some(values) {
-                return;
+            if let [value] = values && let Some(word) = words.get_mut(start) {
+                if *word == *value {
+                    return;
+                }
+                *word = *value;
+            } else {
+                if words.get(start..end) == Some(values) {
+                    return;
+                }
+                if words.len() < end {
+                    words.resize(end, 0);
+                }
+                words[start..end].copy_from_slice(values);
             }
-            if words.len() < end {
-                words.resize(end, 0);
-            }
-            words[start..end].copy_from_slice(values);
             cache.dirty_slots |= BindConstants::bit(slot);
         } else {
             cache.key = None;
@@ -8474,9 +8514,12 @@ impl State {
             set_pipeline();
         }
         self.host_pipeline = pso.as_raw() as usize;
-        if self.noted_pipelines.insert(self.host_pipeline) {
-            list.used_pipeline(&p.name);
+        // First use records the name and takes the hold together. Both
+        // sets are cleared together when the host list changes.
+        if !self.noted_pipelines.insert(self.host_pipeline) {
+            return;
         }
+        list.used_pipeline(&p.name);
         // The title may release the pipeline before it submits the list.
         match unk {
             Some(unk) => self.keep_unk(list, self.host_pipeline, Some(unk)),
@@ -8573,8 +8616,9 @@ impl State {
                 }
             }
             let cache = &mut self.bind_cache[ci];
-            let dirty = std::mem::take(&mut cache.dirty_slots);
+            let dirty = cache.dirty_slots;
             if dirty != 0 {
+                cache.dirty_slots = 0;
                 let roots = if compute { &self.compute } else { &self.graphics };
                 for stage in &mut cache.stages[..p.stages.len()] {
                     if stage.patch(roots, dirty) {
@@ -13227,6 +13271,7 @@ impl State {
             if !matches!(mode, TransientMode::Off) && all_in_heap && scope.moved == now.moved
                 && count <= TRANSIENT_MAX_SLOTS && (1..=TRANSIENT_MAX_ENTRIES).contains(&built.entries.len())
                 && let Some((base, slots)) = staged_here
+                && self.transient_tables.should_probe()
             {
                 self.transient_tables.begin(self.part, scope, TableEpoch {
                     frame: crate::frame::current(),
@@ -13251,16 +13296,17 @@ impl State {
                             })
                         });
                     }
-                } else {
+                } else if !self.transient_tables.missed() {
                     insert = Some((hash, (base, slots)));
+                } else if matches!(mode, TransientMode::Probe) {
+                    TRANSIENT_TABLE_BACKOFFS.fetch_add(1, Ordering::Relaxed);
                 }
-            }
-            // Include ineligible builds in the denominator. Probe follows
-            // the normal build path even when it finds an exact match.
-            if matches!(mode, TransientMode::Probe) {
-                let counter = if hit { &TRANSIENT_TABLE_HITS } else { &TRANSIENT_TABLE_MISSES };
-                counter.fetch_add(1, Ordering::Relaxed);
-                hit = false;
+                // Report only sampled lookups. Probe always builds normally.
+                if matches!(mode, TransientMode::Probe) {
+                    let counter = if hit { &TRANSIENT_TABLE_HITS } else { &TRANSIENT_TABLE_MISSES };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    hit = false;
+                }
             }
         }
         if !stands && !hit {
@@ -16871,7 +16917,25 @@ mod tests {
         assert!(state.try_table_slots(|_| None).is_none());
         state.transient_tables.sync(0, scope);
         assert!(!hits(&mut state.transient_tables));
-        prime(&mut state.transient_tables);
+        let cache = &mut state.transient_tables;
+        prime(cache);
+        for _ in 1..TransientTableCache::SAMPLE {
+            assert!(!cache.missed());
+        }
+        assert!(hits(cache));
+        assert_eq!(cache.misses, 0);
+        for i in 1..=TransientTableCache::SAMPLE {
+            assert!(cache.should_probe());
+            assert_eq!(cache.missed(), i == TransientTableCache::SAMPLE);
+        }
+        for _ in 0..TransientTableCache::BACKOFF {
+            assert!(!cache.should_probe());
+        }
+        assert!(cache.should_probe());
+        cache.sync(0, scope);
+        assert!(!hits(cache));
+        prime(cache);
+        assert!(hits(cache));
         state.transient_tables.generation = u32::MAX;
         state.transient_tables.sync(1, scope);
         assert!(state.transient_tables.sets.is_empty());

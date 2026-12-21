@@ -475,7 +475,7 @@ fn min_stride(kind: u32) -> Option<u32> {
 /// Check both the title's resource-relative offsets and the host offsets
 /// after resolving aliases. Their buffer starts need not coincide.
 pub(crate) fn aligned_offsets(src: u64, count: Option<u64>) -> bool {
-    src.is_multiple_of(4) && count.is_none_or(|off| off.is_multiple_of(4))
+    (src | count.unwrap_or(0)).is_multiple_of(4)
 }
 
 /// Shared by ordinary indirect execution and the scratch passes.
@@ -485,7 +485,7 @@ fn record_bytes(
     count_offset: Option<u64>,
 ) -> Option<u64> {
     let min = min_stride(kind)?;
-    if stride < min || !stride.is_multiple_of(4) || !aligned_offsets(src_offset, count_offset) {
+    if stride < min || !aligned_offsets(src_offset | u64::from(stride), count_offset) {
         return None;
     }
     Some(u64::from(stride) * u64::from(records))
@@ -543,6 +543,18 @@ pub(crate) fn records(
     count: Option<Buffer>,
 ) -> Option<Records> {
     let bytes = record_bytes(spec, arguments.offset, count.map(|b| b.offset))?;
+    // For a shared range, checking the farther end proves both addresses
+    // fit. Equal bases alone aren't enough: aliases may have different widths.
+    if let Some(b) = count && b.base == arguments.base && b.width == arguments.width {
+        let end = arguments.offset.checked_add(bytes)?.max(b.offset.checked_add(4)?);
+        Buffer { offset: 0, ..arguments }.address(end)?;
+        return Some(Records {
+            buffer_start: arguments.base,
+            address: arguments.base + arguments.offset,
+            bytes,
+            counter: Some(b.base + b.offset),
+        });
+    }
     Some(Records {
         buffer_start: arguments.base,
         address: arguments.address(bytes)?,
@@ -1508,6 +1520,19 @@ mod guarded_tests {
             assert!(guarded(h), "{h}");
         }
         assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn indirect_shared_range_checks_the_farther_end_and_narrow_aliases() {
+        let spec = (0, 16, 1);
+        let args = Buffer { base: 0x1000, width: 20, offset: 0 };
+        let count = Buffer { offset: 16, ..args };
+        assert_eq!(records(spec, args, Some(count)).unwrap().counter, Some(0x1010));
+        assert!(records(spec, args, Some(Buffer { width: 19, ..count })).is_none());
+        assert!(records(spec, args, Some(Buffer { offset: u64::MAX - 3, ..count })).is_none());
+        let high = Buffer { base: u64::MAX - 19, ..args };
+        assert!(records(spec, high, Some(Buffer { offset: 16, ..high })).is_none());
+        assert!(records(spec, high, Some(Buffer { offset: 12, ..high })).is_some());
     }
 
     #[test]
