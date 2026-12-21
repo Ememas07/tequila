@@ -88,6 +88,15 @@ uint4 lightRow(ByteAddressBuffer lights, uint address)
     return address >= limit ? row.xxxx : row;
 }
 
+// Keep the translated zero guards and operation order, including for depth zero.
+uint volumeSlice(precise float depth, precise float invRange, precise float scale, precise float bias)
+{
+    precise float normalized = depth == 0.0f ? 0.0f : depth * invRange;
+    precise float logDepth = log2(mad(saturate(normalized), bias, 1.0f));
+    precise float slice = scale == 0.0f ? 0.0f : scale * logDepth;
+    return uint(int(slice));
+}
+
 [numthreads(32, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
@@ -95,7 +104,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     precise float v392 = 0.0f;
     precise float v479 = 0.0f;
     precise float v673 = 0.0f, v674 = 0.0f, v675 = 0.0f, v676 = 0.0f, v677 = 0.0f, v678 = 0.0f, v679 = 0.0f, v680 = 0.0f;
-    precise float v681 = 0.0f, v682 = 0.0f, v683 = 0.0f, v684 = 0.0f, v686 = 0.0f, v687 = 0.0f, v688 = 0.0f, v689 = 0.0f, v690 = 0.0f, v691 = 0.0f, v692 = 0.0f, v693 = 0.0f;
+    precise float v681 = 0.0f, v682 = 0.0f, v683 = 0.0f, v684 = 0.0f, v686 = 0.0f, v687 = 0.0f, v688 = 0.0f, v689 = 0.0f, v690 = 0.0f, v691 = 0.0f, v693 = 0.0f;
     precise float v694 = 0.0f, v695 = 0.0f, v696 = 0.0f, v698 = 0.0f, v699 = 0.0f;
     precise float v752 = 0.0f, v753 = 0.0f, v754 = 0.0f;
     precise float v940 = 0.0f, v941 = 0.0f;
@@ -165,16 +174,16 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     precise float v4346 = 0.0f;
     precise float v4390 = 0.0f, v4402 = 0.0f, v4414 = 0.0f, v4415 = 0.0f, v4416 = 0.0f, v4417 = 0.0f, v4418 = 0.0f, v4419 = 0.0f;
     precise float v4420 = 0.0f, v4421 = 0.0f, v4422 = 0.0f, v4423 = 0.0f, v4424 = 0.0f, v4426 = 0.0f, v4427 = 0.0f, v4428 = 0.0f, v4429 = 0.0f, v4430 = 0.0f, v4431 = 0.0f, v4432 = 0.0f;
-    precise float v4433 = 0.0f, v4434 = 0.0f, v4435 = 0.0f, v4436 = 0.0f, v4437 = 0.0f, v4438 = 0.0f;
+    precise float v4433 = 0.0f, v4434 = 0.0f, v4435 = 0.0f, v4436 = 0.0f, v4437 = 0.0f;
     precise float v4577 = 0.0f;
     precise float v4578 = 0.0f, v4579 = 0.0f, v4580 = 0.0f, v4581 = 0.0f, v4582 = 0.0f, v4583 = 0.0f, v4584 = 0.0f, v4585 = 0.0f;
     precise float v4617 = 0.0f, v4618 = 0.0f, v4619 = 0.0f;
     uint v393 = 0u;
     uint v480 = 0u;
-    uint v671 = 0u, v672 = 0u, v685 = 0u, v697 = 0u;
+    uint v671 = 0u, v685 = 0u, v697 = 0u;
     uint v1576 = 0u, v1577 = 0u, v1581 = 0u;
-    uint v1582 = 0u, v1655 = 0u;
-    uint v1678 = 0u, v1686 = 0u, v1709 = 0u;
+    uint v1582 = 0u;
+    uint v1678 = 0u, v1709 = 0u;
     uint v1898 = 0u;
     uint v1899 = 0u, v1900 = 0u;
     uint v2572 = 0u, v2587 = 0u;
@@ -207,41 +216,16 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint4 v19 = asuint(cb128[151u]);
     uint v20 = v19.x;
     uint v21 = v19.y;
-    uint v25 = WaveReadLaneFirst(v4.z);
-    uint v26 = v25 >> 4u;
-    uint v27 = v26 & 12u;
-    uint v28 = 40u + v27;
-    precise float4 v29 = float4(WaveReadLaneFirst(cameraData.Load<float3>(v28)), 0.0f);
-    precise float v30 = v29.x;
-    precise float v31 = v29.y;
-    precise float v32 = v29.z;
-    uint v33 = 68u + v27;
-    precise float4 v34 = float4(WaveReadLaneFirst(cameraData.Load<float2>(v33)), 0.0f, 0.0f);
-    precise float v35 = v34.x;
-    precise float v36 = v34.y;
-    uint v39 = v25 & 3u;
-    uint v40 = v39 << 2u;
-    uint v41 = 900u + v40;
-    uint4 v42 = uint4(WaveReadLaneFirst(sceneData.Load2(v41)), 0u, 0u);
-    uint v43 = v42.x;
-    uint v44 = v42.y;
-    uint v45 = 16u + v27;
-    precise float4 v46 = float4(WaveReadLaneFirst(cameraData.Load<float3>(v45)), 0.0f);
-    precise float v47 = v46.x;
-    precise float v48 = v46.y;
-    precise float v49 = v46.z;
-    uint v50 = 28u + v27;
-    precise float4 v51 = float4(WaveReadLaneFirst(cameraData.Load<float3>(v50)), 0.0f);
-    precise float v52 = v51.x;
-    precise float v53 = v51.y;
-    precise float v54 = v51.z;
-    uint v55 = v20 * v21;
-    uint v56 = v55 * 7u;
-    uint v57 = v43 + 4294967295u;
-    uint v58 = v56 + v6;
-    uint v59 = v44 + 4294967295u;
-    uint v62 = min(v58, 134217727u);
+    uint v25 = v4.z; // Root constants are already wave-uniform.
+    uint v27 = (v25 >> 4u) & 12u;
+    uint v40 = (v25 & 3u) << 2u;
+    uint v62 = min(v20 * v21 * 7u + v6, 134217727u);
     precise float4 v63 = srv34.Load(v62);
+    precise float3 cameraZ = cameraData.Load<float3>(40u + v27);
+    precise float2 cameraSize = cameraData.Load<float2>(68u + v27);
+    uint2 sceneSize = sceneData.Load2(900u + v40);
+    precise float3 cameraX = cameraData.Load<float3>(16u + v27);
+    precise float3 cameraY = cameraData.Load<float3>(28u + v27);
     precise float v64 = WaveReadLaneFirst(v63.x);
     uint v65 = asuint(v64);
     uint v66 = v65 << 3u;
@@ -294,7 +278,13 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     precise float4 v117 = srv10.Load(int3(v92, v97, 0u));
     precise float v118 = v117.y;
     precise float4 v119 = srv10.Load(int3(v95, v97, 0u));
-    uint v120 = v109 ? v78 : v111;
+    precise float2 v34 = WaveReadLaneFirst(cameraSize);
+    precise float v35 = v34.x;
+    precise float v36 = v34.y;
+    uint2 v42 = WaveReadLaneFirst(sceneSize);
+    uint v57 = v42.x - 1u;
+    uint v59 = v42.y - 1u;
+    uint v120 = v111; // v109 excludes both cases that select v84.
     precise float v121 = float(v113);
     precise float v122 = v119.y;
     precise float v123 = max(0.0f, v93);
@@ -317,6 +307,18 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint v140 = min(v57, v137);
     uint v141 = min(v59, v138);
     uint4 v144 = srv32.Load(int3(v140, v141, 0u));
+    precise float3 v29 = WaveReadLaneFirst(cameraZ);
+    precise float v30 = v29.x;
+    precise float v31 = v29.y;
+    precise float v32 = v29.z;
+    precise float3 v46 = WaveReadLaneFirst(cameraX);
+    precise float v47 = v46.x;
+    precise float v48 = v46.y;
+    precise float v49 = v46.z;
+    precise float3 v51 = WaveReadLaneFirst(cameraY);
+    precise float v52 = v51.x;
+    precise float v53 = v51.y;
+    precise float v54 = v51.z;
     uint v145 = v144.x;
     precise float v146 = max(v131, v116);
     precise float v147 = max(v146, v114);
@@ -592,6 +594,20 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     precise float v491 = v489.w;
     bool v492 = v490 < 1.0f;
     bool v493 = v492 && v488;
+    // Only tile maxima write slices. Each step starts at the previous end,
+    // including when the interval was empty or the march exits immediately.
+    precise float invRange = 0.0f, sliceScale = 0.0f, sliceBias = 0.0f;
+    uint sliceIndex = 0u;
+    if (v484)
+    {
+        precise float rangeData = skyData.Load<float>(576u + v278);
+        precise float2 sliceData = skyData.Load<float2>(592u + v278);
+        invRange = 1.0f / WaveReadLaneFirst(rangeData);
+        precise float2 params = WaveReadLaneFirst(sliceData);
+        sliceScale = 68.0f * params.x;
+        sliceBias = params.y;
+        sliceIndex = volumeSlice(0.0f, invRange, sliceScale, sliceBias);
+    }
     if (v493)
     {
         // block 495
@@ -766,7 +782,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         precise float v668 = v666 * v596;
         precise float v669 = v666 * v597;
         v671 = 0u;
-        v672 = 0u;
         v673 = 0.0f;
         v674 = 0.0f;
         v675 = 0.0f;
@@ -786,7 +801,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         v689 = 1.0f;
         v690 = 1.0f;
         v691 = 1.0f;
-        v692 = 0.0f;
         v693 = 0.0f;
         v694 = 1.0f;
         v695 = 1.0f;
@@ -1767,11 +1781,13 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     uint v1520 = v25 & 12u;
                     bool v1521 = isinf(-4.0f);
                     uint v1522 = 148u + v1520;
-                    precise float4 v1523 = float4(WaveReadLaneFirst(skyData.Load<float2>(v1522)), 0.0f, 0.0f);
+                    precise float2 raw1523 = skyData.Load<float2>(v1522);
+                    uint v1526 = 160u + v1520;
+                    precise float2 raw1527 = skyData.Load<float2>(v1526);
+                    precise float4 v1523 = float4(WaveReadLaneFirst(raw1523), 0.0f, 0.0f);
                     precise float v1524 = v1523.x;
                     precise float v1525 = v1523.y;
-                    uint v1526 = 160u + v1520;
-                    precise float4 v1527 = float4(WaveReadLaneFirst(skyData.Load<float2>(v1526)), 0.0f, 0.0f);
+                    precise float4 v1527 = float4(WaveReadLaneFirst(raw1527), 0.0f, 0.0f);
                     precise float v1528 = v1527.x;
                     precise float v1529 = v1527.y;
                     precise float v1530 = mad(v1524, v709, v1528);
@@ -1950,37 +1966,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     // block 1648
                     uint v1650 = firstbitlow(v1646);
                     uint v1651 = firstbithigh(v1646);
-                    bool v1652 = v1650 > v1651;
-                    if (v1652)
+                    // Nonzero 32-bit mask: low <= high <= 31. Both loops take at most
+                    // 32 steps, so the paired srv2 indices are bounded by 2047.
                     {
-                        // block 2165
-                        v2168 = v1613;
-                        v2169 = v1614;
-                        v2170 = v1615;
-                        v2171 = v859;
-                        v2172 = v858;
-                        v2173 = v857;
-                        v2174 = v1322;
-                        v2175 = v1323;
-                        v2176 = v1324;
-                        v2177 = v1610;
-                        v2178 = v1607;
-                        v2179 = v1606;
-                        v2180 = v1626;
-                        v2181 = v1624;
-                        v2182 = v1625;
-                        v2183 = v1622;
-                        v2184 = v1621;
-                        v2185 = v1619;
-                        v2186 = v1627;
-                        v2187 = 0.0f;
-                        v2188 = v1623;
-                        v2189 = v1623;
-                    }
-                    else
-                    {
-                        // block 1653
-                        v1655 = 0u;
                         v1656 = v1613;
                         v1657 = v1614;
                         v1658 = v1615;
@@ -2041,7 +2029,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             else
                             {
                                 // block 1684
-                                v1686 = 0u;
                                 v1687 = v1656;
                                 v1688 = v1657;
                                 v1689 = v1658;
@@ -2074,13 +2061,11 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     uint v1713 = v1712 << 1u;
                                     uint v1714 = v1712 * 9u;
                                     uint v1715 = v1713 | 1u;
-                                    uint v1720 = min(v1713, 134217727u);
-                                    precise float4 v1721 = srv2.Load(v1720);
+                                    precise float4 v1721 = srv2.Load(v1713);
                                     precise float v1722 = v1721.x;
                                     precise float v1723 = v1721.y;
                                     precise float v1724 = v1721.z;
-                                    uint v1725 = min(v1715, 134217727u);
-                                    precise float4 v1726 = srv2.Load(v1725);
+                                    precise float4 v1726 = srv2.Load(v1715);
                                     precise float v1727 = v1726.x;
                                     precise float v1728 = v1726.y;
                                     precise float v1729 = v1726.z;
@@ -2183,9 +2168,8 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                         v1900 = v1888;
                                     }
                                     // block 1897
-                                    uint v1901 = v1711 & 31u;
-                                    uint v1902 = 1u << v1901;
-                                    uint v1903 = v1902 ^ v1709;
+                                    // Clear exactly the bit selected by firstbitlow, preserving light order.
+                                    uint v1903 = v1709 & (v1709 - 1u);
                                     precise float v1904 = asfloat(v1900);
                                     precise float v1905 = -v1904;
                                     precise float v1906 = mad(v1781, v1905, v1781);
@@ -2432,7 +2416,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     v2127 = v1687 + v2092;
                                     v2128 = v2095 + v1707;
                                     v2129 = mad(v2120, v1957, v1706);
-                                    bool v2130 = v1709 == v1902;
+                                    bool v2130 = v1903 == 0u;
                                     if (v2130)
                                     {
                                         break;
@@ -2440,40 +2424,30 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     else
                                     {
                                         // block 2131
-                                        uint v2132 = v1686 + 1u;
-                                        bool v2133 = v2132 < 4096u;
-                                        if (v2133)
-                                        {
-                                            v1686 = v2132;
-                                            v1687 = v2127;
-                                            v1688 = v2126;
-                                            v1689 = v2125;
-                                            v1690 = v2085;
-                                            v1691 = v2086;
-                                            v1692 = v2087;
-                                            v1693 = v2088;
-                                            v1694 = v2089;
-                                            v1695 = v2090;
-                                            v1696 = v2112;
-                                            v1697 = v2113;
-                                            v1698 = v2116;
-                                            v1699 = v2124;
-                                            v1700 = v2091;
-                                            v1701 = v2122;
-                                            v1702 = v2121;
-                                            v1703 = v2117;
-                                            v1704 = v2118;
-                                            v1705 = v2119;
-                                            v1706 = v2129;
-                                            v1707 = v2128;
-                                            v1708 = v2123;
-                                            v1709 = v1903;
-                                            continue;
-                                        }
-                                        else
-                                        {
-                                            return;
-                                        }
+                                        v1687 = v2127;
+                                        v1688 = v2126;
+                                        v1689 = v2125;
+                                        v1690 = v2085;
+                                        v1691 = v2086;
+                                        v1692 = v2087;
+                                        v1693 = v2088;
+                                        v1694 = v2089;
+                                        v1695 = v2090;
+                                        v1696 = v2112;
+                                        v1697 = v2113;
+                                        v1698 = v2116;
+                                        v1699 = v2124;
+                                        v1700 = v2091;
+                                        v1701 = v2122;
+                                        v1702 = v2121;
+                                        v1703 = v2117;
+                                        v1704 = v2118;
+                                        v1705 = v2119;
+                                        v1706 = v2129;
+                                        v1707 = v2128;
+                                        v1708 = v2123;
+                                        v1709 = v1903;
+                                        continue;
                                     }
                                 }
                                 // block 2134
@@ -2510,40 +2484,30 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                             else
                             {
                                 // block 2161
-                                uint v2162 = v1655 + 1u;
-                                bool v2163 = v2162 < 4096u;
-                                if (v2163)
-                                {
-                                    v1655 = v2162;
-                                    v1656 = v2137;
-                                    v1657 = v2138;
-                                    v1658 = v2139;
-                                    v1659 = v2140;
-                                    v1660 = v2141;
-                                    v1661 = v2142;
-                                    v1662 = v2143;
-                                    v1663 = v2144;
-                                    v1664 = v2145;
-                                    v1665 = v2146;
-                                    v1666 = v2147;
-                                    v1667 = v2148;
-                                    v1668 = v2149;
-                                    v1669 = v2150;
-                                    v1670 = v2151;
-                                    v1671 = v2152;
-                                    v1672 = v2153;
-                                    v1673 = v2154;
-                                    v1674 = v2155;
-                                    v1675 = v2156;
-                                    v1676 = v2157;
-                                    v1677 = v2158;
-                                    v1678 = v2159;
-                                    continue;
-                                }
-                                else
-                                {
-                                    return;
-                                }
+                                v1656 = v2137;
+                                v1657 = v2138;
+                                v1658 = v2139;
+                                v1659 = v2140;
+                                v1660 = v2141;
+                                v1661 = v2142;
+                                v1662 = v2143;
+                                v1663 = v2144;
+                                v1664 = v2145;
+                                v1665 = v2146;
+                                v1666 = v2147;
+                                v1667 = v2148;
+                                v1668 = v2149;
+                                v1669 = v2150;
+                                v1670 = v2151;
+                                v1671 = v2152;
+                                v1672 = v2153;
+                                v1673 = v2154;
+                                v1674 = v2155;
+                                v1675 = v2156;
+                                v1676 = v2157;
+                                v1677 = v2158;
+                                v1678 = v2159;
+                                continue;
                             }
                         }
                         // block 2164
@@ -3947,16 +3911,19 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             precise float v3254 = log2(v3247);
             precise float v3255 = mad(v521, v3249, v2481);
             uint v3256 = 1024u + v3246;
-            precise float4 v3257 = float4(WaveReadLaneFirst(skyData.Load<float2>(v3256)), 0.0f, 0.0f);
-            precise float v3258 = v3257.x;
-            precise float v3259 = v3257.y;
+            uint v3265 = 1996u + v3246;
+            precise float3 raw3266 = skyData.Load<float3>(v3265);
+            precise float2 raw3257 = skyData.Load<float2>(v3256);
             uint v3260 = v25 >> 2u;
             uint v3261 = v3260 & 12u;
             uint v3262 = 8u + v3261;
-            precise float4 v3263 = float4(WaveReadLaneFirst(exposureData.Load<float>(v3262)), 0.0f, 0.0f, 0.0f);
+            precise float raw3263 = exposureData.Load<float>(v3262);
+            precise float4 v3257 = float4(WaveReadLaneFirst(raw3257), 0.0f, 0.0f);
+            precise float v3258 = v3257.x;
+            precise float v3259 = v3257.y;
+            precise float4 v3263 = float4(WaveReadLaneFirst(raw3263), 0.0f, 0.0f, 0.0f);
             precise float v3264 = v3263.x;
-            uint v3265 = 1996u + v3246;
-            precise float4 v3266 = float4(WaveReadLaneFirst(skyData.Load<float3>(v3265)), 0.0f);
+            precise float4 v3266 = float4(WaveReadLaneFirst(raw3266), 0.0f);
             precise float v3267 = v3266.x;
             precise float v3268 = v3266.y;
             precise float v3269 = v3266.z;
@@ -3975,12 +3942,19 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             uint v3282 = v25 >> 28u;
             uint v3283 = v3282 & 12u;
             uint v3284 = 144u + v3283;
-            precise float4 v3285 = WaveReadLaneFirst(materialData.Load<float4>(v3284));
+            precise float4 v3290 = srv26.SampleLevel(smp0, v3271, 0.0f);
+            precise float4 raw3285 = materialData.Load<float4>(v3284);
+            uint v3300 = v25 >> 26u;
+            uint v3301 = v3300 & 12u;
+            uint v3302 = 328u + v3301;
+            precise float3 raw3303 = frameData.Load<float3>(v3302);
+            uint v3336 = 240u + v3283;
+            precise float raw3337 = materialData.Load<float>(v3336);
+            precise float4 v3285 = WaveReadLaneFirst(raw3285);
             precise float v3286 = v3285.x;
             precise float v3287 = v3285.y;
             precise float v3288 = v3285.z;
             precise float v3289 = v3285.w;
-            precise float4 v3290 = srv26.SampleLevel(smp0, v3271, 0.0f);
             precise float v3291 = v3290.x;
             precise float v3292 = v3290.y;
             precise float v3293 = v3290.z;
@@ -3990,10 +3964,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             precise float v3297 = v3294.z;
             precise float4 v3298 = cb128[134u];
             precise float v3299 = v3298.w;
-            uint v3300 = v25 >> 26u;
-            uint v3301 = v3300 & 12u;
-            uint v3302 = 328u + v3301;
-            precise float4 v3303 = float4(WaveReadLaneFirst(frameData.Load<float3>(v3302)), 0.0f);
+            precise float4 v3303 = float4(WaveReadLaneFirst(raw3303), 0.0f);
             precise float v3304 = v3303.x;
             precise float v3305 = v3303.y;
             precise float v3306 = v3303.z;
@@ -4026,8 +3997,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             precise float v3333 = mad(v3259, v706, 1.0f);
             precise float v3334 = mad(v3328, v3316, v3329);
             precise float v3335 = v3330 * v2202;
-            uint v3336 = 240u + v3283;
-            precise float4 v3337 = float4(WaveReadLaneFirst(materialData.Load<float>(v3336)), 0.0f, 0.0f, 0.0f);
+            precise float4 v3337 = float4(WaveReadLaneFirst(raw3337), 0.0f, 0.0f, 0.0f);
             precise float v3338 = v3337.x;
             precise float v3339 = v3332 * v3332;
             precise float v3340 = log2(v3333);
@@ -4052,10 +4022,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             if (v3358)
             {
                 // block 3360
-                precise float4 v3361 = float4(WaveReadLaneFirst(exposureData.Load<float>(v3261)), 0.0f, 0.0f, 0.0f);
-                precise float v3362 = v3361.x;
+                precise float raw3361 = exposureData.Load<float>(v3261);
                 uint v3363 = 1012u + v3246;
-                uint4 v3364 = uint4(WaveReadLaneFirst(skyData.Load(v3363)), 0u, 0u, 0u);
+                uint raw3364 = skyData.Load(v3363);
+                precise float4 v3361 = float4(WaveReadLaneFirst(raw3361), 0.0f, 0.0f, 0.0f);
+                precise float v3362 = v3361.x;
+                uint4 v3364 = uint4(WaveReadLaneFirst(raw3364), 0u, 0u, 0u);
                 uint v3365 = v3364.x;
                 precise float v3366 = float(v3365);
                 precise float v3367 = 1.0f / v3366;
@@ -4365,6 +4337,15 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                 {
                                     // Fixed cascade rows are local to each active channel.
                                     // block 3729
+                                    // Finish interpolation before loading the next pair of rows.
+                                    precise float4 v3564 = cb128[188u];
+                                    precise float v3565 = v3564.x;
+                                    precise float v3566 = v3564.z;
+                                    precise float v3567 = v3564.w;
+                                    precise float v3731 = mad(v3684, v3567, v3566);
+                                    precise float v3732 = saturate(v3731);
+                                    precise float v3738 = v3565 * v3720;
+                                    precise float v3739 = saturate(v3738);
                                     precise float4 v3556 = cb128[186u];
                                     precise float v3557 = v3556.x;
                                     precise float v3558 = v3556.y;
@@ -4373,10 +4354,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3561 = v3560.x;
                                     precise float v3562 = v3560.y;
                                     precise float v3563 = v3560.w;
-                                    precise float4 v3564 = cb128[188u];
-                                    precise float v3565 = v3564.x;
-                                    precise float v3566 = v3564.z;
-                                    precise float v3567 = v3564.w;
+                                    precise float v3579 = v3563 - v3559;
+                                    precise float v3737 = mad(v3579, v3732, v3559);
+                                    precise float v3578 = v3561 - v3557;
+                                    precise float v3741 = mad(v3578, v3732, v3557);
+                                    precise float v3576 = v3562 - v3558;
+                                    precise float v3735 = mad(v3576, v3732, v3558);
                                     precise float4 v3568 = cb128[189u];
                                     precise float v3569 = v3568.x;
                                     precise float v3570 = v3568.y;
@@ -4385,22 +4368,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3573 = v3572.x;
                                     precise float v3574 = v3572.y;
                                     precise float v3575 = v3572.w;
-                                    precise float v3576 = v3562 - v3558;
                                     precise float v3577 = v3575 - v3571;
-                                    precise float v3578 = v3561 - v3557;
-                                    precise float v3579 = v3563 - v3559;
-                                    precise float v3730 = v3570 * v3727;
-                                    precise float v3731 = mad(v3684, v3567, v3566);
-                                    precise float v3732 = saturate(v3731);
-                                    precise float v3733 = v3569 * v3724;
                                     precise float v3734 = mad(v3577, v3720, v3571);
-                                    precise float v3735 = mad(v3576, v3732, v3558);
+                                    precise float v3730 = v3570 * v3727;
                                     precise float v3736 = mad(v3574, v3726, v3730);
-                                    precise float v3737 = mad(v3579, v3732, v3559);
-                                    precise float v3738 = v3565 * v3720;
-                                    precise float v3739 = saturate(v3738);
+                                    precise float v3733 = v3569 * v3724;
                                     precise float v3740 = mad(v3573, v3725, v3733);
-                                    precise float v3741 = mad(v3578, v3732, v3557);
                                     precise float v3742 = mad(v3736, v3735, v3734);
                                     precise float v3743 = v3737 * v3739;
                                     precise float v3744 = mad(v3740, v3741, v3742);
@@ -4427,6 +4400,15 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                 else
                                 {
                                     // block 3760
+                                    // Finish interpolation before loading the next pair of rows.
+                                    precise float4 v3589 = cb128[195u];
+                                    precise float v3590 = v3589.x;
+                                    precise float v3591 = v3589.z;
+                                    precise float v3592 = v3589.w;
+                                    precise float v3762 = mad(v3684, v3592, v3591);
+                                    precise float v3763 = saturate(v3762);
+                                    precise float v3769 = v3590 * v3721;
+                                    precise float v3770 = saturate(v3769);
                                     precise float4 v3581 = cb128[193u];
                                     precise float v3582 = v3581.x;
                                     precise float v3583 = v3581.y;
@@ -4435,10 +4417,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3586 = v3585.x;
                                     precise float v3587 = v3585.y;
                                     precise float v3588 = v3585.w;
-                                    precise float4 v3589 = cb128[195u];
-                                    precise float v3590 = v3589.x;
-                                    precise float v3591 = v3589.z;
-                                    precise float v3592 = v3589.w;
+                                    precise float v3604 = v3588 - v3584;
+                                    precise float v3768 = mad(v3604, v3763, v3584);
+                                    precise float v3603 = v3586 - v3582;
+                                    precise float v3772 = mad(v3603, v3763, v3582);
+                                    precise float v3601 = v3587 - v3583;
+                                    precise float v3766 = mad(v3601, v3763, v3583);
                                     precise float4 v3593 = cb128[196u];
                                     precise float v3594 = v3593.x;
                                     precise float v3595 = v3593.y;
@@ -4447,22 +4431,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3598 = v3597.x;
                                     precise float v3599 = v3597.y;
                                     precise float v3600 = v3597.w;
-                                    precise float v3601 = v3587 - v3583;
                                     precise float v3602 = v3600 - v3596;
-                                    precise float v3603 = v3586 - v3582;
-                                    precise float v3604 = v3588 - v3584;
-                                    precise float v3761 = v3595 * v3727;
-                                    precise float v3762 = mad(v3684, v3592, v3591);
-                                    precise float v3763 = saturate(v3762);
-                                    precise float v3764 = v3594 * v3724;
                                     precise float v3765 = mad(v3602, v3721, v3596);
-                                    precise float v3766 = mad(v3601, v3763, v3583);
+                                    precise float v3761 = v3595 * v3727;
                                     precise float v3767 = mad(v3599, v3726, v3761);
-                                    precise float v3768 = mad(v3604, v3763, v3584);
-                                    precise float v3769 = v3590 * v3721;
-                                    precise float v3770 = saturate(v3769);
+                                    precise float v3764 = v3594 * v3724;
                                     precise float v3771 = mad(v3598, v3725, v3764);
-                                    precise float v3772 = mad(v3603, v3763, v3582);
                                     precise float v3773 = mad(v3767, v3766, v3765);
                                     precise float v3774 = v3768 * v3770;
                                     precise float v3775 = mad(v3771, v3772, v3773);
@@ -4489,6 +4463,15 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                 else
                                 {
                                     // block 3791
+                                    // Finish interpolation before loading the next pair of rows.
+                                    precise float4 v3613 = cb128[202u];
+                                    precise float v3614 = v3613.x;
+                                    precise float v3615 = v3613.z;
+                                    precise float v3616 = v3613.w;
+                                    precise float v3793 = mad(v3684, v3616, v3615);
+                                    precise float v3794 = saturate(v3793);
+                                    precise float v3800 = v3614 * v3722;
+                                    precise float v3801 = saturate(v3800);
                                     precise float4 v3605 = cb128[200u];
                                     precise float v3606 = v3605.x;
                                     precise float v3607 = v3605.y;
@@ -4497,10 +4480,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3610 = v3609.x;
                                     precise float v3611 = v3609.y;
                                     precise float v3612 = v3609.w;
-                                    precise float4 v3613 = cb128[202u];
-                                    precise float v3614 = v3613.x;
-                                    precise float v3615 = v3613.z;
-                                    precise float v3616 = v3613.w;
+                                    precise float v3628 = v3612 - v3608;
+                                    precise float v3799 = mad(v3628, v3794, v3608);
+                                    precise float v3627 = v3610 - v3606;
+                                    precise float v3803 = mad(v3627, v3794, v3606);
+                                    precise float v3625 = v3611 - v3607;
+                                    precise float v3797 = mad(v3625, v3794, v3607);
                                     precise float4 v3617 = cb128[203u];
                                     precise float v3618 = v3617.x;
                                     precise float v3619 = v3617.y;
@@ -4509,22 +4494,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3622 = v3621.x;
                                     precise float v3623 = v3621.y;
                                     precise float v3624 = v3621.w;
-                                    precise float v3625 = v3611 - v3607;
                                     precise float v3626 = v3624 - v3620;
-                                    precise float v3627 = v3610 - v3606;
-                                    precise float v3628 = v3612 - v3608;
-                                    precise float v3792 = v3619 * v3727;
-                                    precise float v3793 = mad(v3684, v3616, v3615);
-                                    precise float v3794 = saturate(v3793);
-                                    precise float v3795 = v3618 * v3724;
                                     precise float v3796 = mad(v3626, v3722, v3620);
-                                    precise float v3797 = mad(v3625, v3794, v3607);
+                                    precise float v3792 = v3619 * v3727;
                                     precise float v3798 = mad(v3623, v3726, v3792);
-                                    precise float v3799 = mad(v3628, v3794, v3608);
-                                    precise float v3800 = v3614 * v3722;
-                                    precise float v3801 = saturate(v3800);
+                                    precise float v3795 = v3618 * v3724;
                                     precise float v3802 = mad(v3622, v3725, v3795);
-                                    precise float v3803 = mad(v3627, v3794, v3606);
                                     precise float v3804 = mad(v3798, v3797, v3796);
                                     precise float v3805 = v3799 * v3801;
                                     precise float v3806 = mad(v3802, v3803, v3804);
@@ -4551,6 +4526,15 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                 else
                                 {
                                     // block 3822
+                                    // Finish interpolation before loading the next pair of rows.
+                                    precise float4 v3637 = cb128[209u];
+                                    precise float v3638 = v3637.x;
+                                    precise float v3639 = v3637.z;
+                                    precise float v3640 = v3637.w;
+                                    precise float v3824 = mad(v3684, v3640, v3639);
+                                    precise float v3825 = saturate(v3824);
+                                    precise float v3832 = v3638 * v3723;
+                                    precise float v3833 = saturate(v3832);
                                     precise float4 v3629 = cb128[207u];
                                     precise float v3630 = v3629.x;
                                     precise float v3631 = v3629.y;
@@ -4559,10 +4543,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3634 = v3633.x;
                                     precise float v3635 = v3633.y;
                                     precise float v3636 = v3633.w;
-                                    precise float4 v3637 = cb128[209u];
-                                    precise float v3638 = v3637.x;
-                                    precise float v3639 = v3637.z;
-                                    precise float v3640 = v3637.w;
+                                    precise float v3652 = v3636 - v3632;
+                                    precise float v3831 = mad(v3652, v3825, v3632);
+                                    precise float v3651 = v3634 - v3630;
+                                    precise float v3834 = mad(v3651, v3825, v3630);
+                                    precise float v3649 = v3635 - v3631;
+                                    precise float v3827 = mad(v3649, v3825, v3631);
                                     precise float4 v3641 = cb128[210u];
                                     precise float v3642 = v3641.x;
                                     precise float v3643 = v3641.y;
@@ -4571,22 +4557,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                     precise float v3646 = v3645.x;
                                     precise float v3647 = v3645.y;
                                     precise float v3648 = v3645.w;
-                                    precise float v3649 = v3635 - v3631;
                                     precise float v3650 = v3648 - v3644;
-                                    precise float v3651 = v3634 - v3630;
-                                    precise float v3652 = v3636 - v3632;
-                                    precise float v3823 = v3643 * v3727;
-                                    precise float v3824 = mad(v3684, v3640, v3639);
-                                    precise float v3825 = saturate(v3824);
-                                    precise float v3826 = v3642 * v3724;
-                                    precise float v3827 = mad(v3649, v3825, v3631);
                                     precise float v3828 = mad(v3650, v3723, v3644);
+                                    precise float v3823 = v3643 * v3727;
                                     precise float v3829 = mad(v3647, v3726, v3823);
+                                    precise float v3826 = v3642 * v3724;
                                     precise float v3830 = mad(v3646, v3725, v3826);
-                                    precise float v3831 = mad(v3652, v3825, v3632);
-                                    precise float v3832 = v3638 * v3723;
-                                    precise float v3833 = saturate(v3832);
-                                    precise float v3834 = mad(v3651, v3825, v3630);
                                     precise float v3835 = mad(v3829, v3827, v3828);
                                     precise float v3836 = v3831 * v3833;
                                     precise float v3837 = mad(v3830, v3834, v3835);
@@ -5189,34 +5165,9 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             if (v484)
             {
                 // block 4348
-                uint v4349 = v25 & 12u;
-                uint v4350 = 576u + v4349;
-                precise float4 v4351 = float4(WaveReadLaneFirst(skyData.Load<float>(v4350)), 0.0f, 0.0f, 0.0f);
-                precise float v4352 = v4351.x;
-                uint v4353 = 592u + v4349;
-                precise float4 v4354 = float4(WaveReadLaneFirst(skyData.Load<float2>(v4353)), 0.0f, 0.0f);
-                precise float v4355 = v4354.x;
-                precise float v4356 = v4354.y;
-                precise float v4357 = 1.0f / v4352;
-                precise float v4358 = 68.0f * v4355;
-                precise float v4359 = v692 * v4357;
-                bool v4360 = v692 == 0.0f;
-                precise float v4361 = v4360 ? 0.0f : v4359;
-                precise float v4362 = saturate(v4361);
-                precise float v4363 = v4142 * v4357;
-                precise float v4364 = v4245 ? 0.0f : v4363;
-                precise float v4365 = saturate(v4364);
-                precise float v4366 = mad(v4362, v4356, 1.0f);
-                precise float v4367 = mad(v4365, v4356, 1.0f);
-                precise float v4368 = log2(v4366);
-                precise float v4369 = log2(v4367);
-                precise float v4370 = v4358 * v4368;
-                bool v4371 = v4358 == 0.0f;
-                precise float v4372 = v4371 ? 0.0f : v4370;
-                precise float v4373 = v4358 * v4369;
-                precise float v4374 = v4371 ? 0.0f : v4373;
-                uint v4375 = uint(int(v4372));
-                uint v4376 = uint(int(v4374));
+                uint v4375 = sliceIndex;
+                uint v4376 = volumeSlice(v4142, invRange, sliceScale, sliceBias);
+                sliceIndex = v4376;
                 bool v4377 = int(v4375) < int(v4376);
                 if (v4377)
                 {
@@ -5269,19 +5220,16 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             bool v4393 = v490 >= v4251;
             bool v4394 = v4142 > v441;
             precise float v4395 = max(v673, v4153);
-            uint v4396 = v672 + 1u;
             bool v4397 = 0.0f < v1439;
             bool v4398 = 0.0f > v1439;
             bool v4399 = v4397 || v4398;
             bool v4400 = v4142 > v446;
-            bool v4401 = int(v4396) > int(9999u);
             v4402 = v4400 ? v673 : v4395;
             bool v4403 = v4392 && v4391;
             bool v4404 = v4393 && v4403;
             bool v4405 = v4394 || v4404;
             bool v4406 = v4399 || v4405;
-            bool v4407 = v4401 || v4406;
-            if (v4407)
+            if (v4406)
             {
                 break;
             }
@@ -5294,7 +5242,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 if (v4411)
                 {
                     v671 = v4410;
-                    v672 = v4396;
                     v673 = v4402;
                     v674 = v4230;
                     v675 = v4239;
@@ -5314,7 +5261,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                     v689 = v4233;
                     v690 = v4243;
                     v691 = v4251;
-                    v692 = v4142;
                     v693 = v1439;
                     v694 = v4197;
                     v695 = v4198;
@@ -5355,7 +5301,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         v4435 = v4199;
         v4436 = v4142;
         v4437 = v4390;
-        v4438 = v4142;
     }
     else
     {
@@ -5384,46 +5329,17 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         v4435 = 1.0f;
         v4436 = v261;
         v4437 = 0.0f;
-        v4438 = 0.0f;
     }
     // block 4413
     if (v484)
     {
         // block 4440
-        uint v4442 = v25;
-        uint v4443 = v4442 & 12u;
-        uint v4444 = 576u + v4443;
-        precise float4 v4445 = float4(WaveReadLaneFirst(skyData.Load<float>(v4444)), 0.0f, 0.0f, 0.0f);
-        precise float v4446 = v4445.x;
-        uint v4447 = 592u + v4443;
-        precise float4 v4448 = float4(WaveReadLaneFirst(skyData.Load<float2>(v4447)), 0.0f, 0.0f);
-        precise float v4449 = v4448.x;
-        precise float v4450 = v4448.y;
-        precise float v4451 = 1.0f / v4446;
-        precise float v4452 = v4438 * v4451;
-        bool v4453 = v4438 == 0.0f;
-        precise float v4454 = v4453 ? 0.0f : v4452;
-        precise float v4455 = saturate(v4454);
-        precise float v4456 = mad(v4455, v4450, 1.0f);
-        precise float v4457 = 68.0f * v4449;
-        precise float v4458 = log2(v4456);
-        precise float v4459 = v4457 * v4458;
-        bool v4460 = v4457 == 0.0f;
-        precise float v4461 = v4460 ? 0.0f : v4459;
-        uint v4462 = uint(int(v4461));
+        uint v4462 = sliceIndex;
         bool v4463 = int(68u) > int(v4462);
         if (v4463)
         {
             // block 4465
-            precise float v4466 = v441 * v4451;
-            bool v4467 = v441 == 0.0f;
-            precise float v4468 = v4467 ? 0.0f : v4466;
-            precise float v4469 = saturate(v4468);
-            precise float v4470 = mad(v4469, v4450, 1.0f);
-            precise float v4471 = log2(v4470);
-            precise float v4472 = v4457 * v4471;
-            precise float v4473 = v4460 ? 0.0f : v4472;
-            uint v4474 = uint(int(v4473));
+            uint v4474 = volumeSlice(v441, invRange, sliceScale, sliceBias);
             v4476 = 0u;
             v4477 = v4462;
             [loop] while (true)
@@ -5516,11 +5432,13 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         precise float v4534 = mad(v4436, v155, v4530);
         precise float v4535 = mad(v4436, v156, v4531);
         uint v4536 = 1772u + v40;
-        precise float4 v4537 = float4(WaveReadLaneFirst(sceneData.Load<float2>(v4536)), 0.0f, 0.0f);
+        precise float2 raw4537 = sceneData.Load<float2>(v4536);
+        uint v4540 = 1760u + v40;
+        precise float2 raw4541 = sceneData.Load<float2>(v4540);
+        precise float4 v4537 = float4(WaveReadLaneFirst(raw4537), 0.0f, 0.0f);
         precise float v4538 = v4537.x;
         precise float v4539 = v4537.y;
-        uint v4540 = 1760u + v40;
-        precise float4 v4541 = float4(WaveReadLaneFirst(sceneData.Load<float2>(v4540)), 0.0f, 0.0f);
+        precise float4 v4541 = float4(WaveReadLaneFirst(raw4541), 0.0f, 0.0f);
         precise float v4542 = v4541.x;
         precise float v4543 = v4541.y;
         precise float v4544 = mad(v4542, v4534, v4538);
