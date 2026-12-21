@@ -126,7 +126,7 @@ float3 gradient(float3 low, float3 mid, float3 high, float blend, float2 ramps, 
     return result;
 }
 
-float3 spatial_gain(float2 uv, float3 rgb, float3 meterV, float3 meterH)
+float3 spatial_gain(float2 uv, float3 meterV, float3 meterH)
 {
     float2 vr = saturate(float2(c[41].w + saturate(c[44].y * uv.y),
         saturate(c[44].x * saturate(uv.y - c[42].w)) - c[43].w));
@@ -135,8 +135,12 @@ float3 spatial_gain(float2 uv, float3 rgb, float3 meterV, float3 meterH)
     float3 vHigh = gradient_stop(c[43].xyz, c[45].x, meterV.z);
     float3 v = gradient(vLow, vMid, vHigh, c[49].z, vr, uv.y);
 
+    // Keep scene and layer out of the vertical gradient, then overlap both reads with the horizontal ramp.
+    float3 source = scene.Sample(s1, uv).rgb;
+    float4 over = layer.SampleLevel(s2, uv, 0);
     float2 hr = saturate(float2(c[46].x + saturate(c[48].z * uv.x),
         saturate(c[48].y * saturate(uv.x - c[47].x)) - c[48].x));
+    float3 rgb = mad(1.0f - over.a, source, over.rgb);
     float3 hLow = gradient_stop(c[45].yzw, c[48].w, meterH.x);
     float3 hMid = gradient_stop(c[46].yzw, c[49].x, meterH.y);
     float3 hHigh = gradient_stop(c[47].yzw, c[49].y, meterH.z);
@@ -222,12 +226,12 @@ float exposure(float3 tc, float baseEV, float gain, float lum)
 float local_exposure(float3 tc, float lum)
 {
     float2 bounds = meter.Load(int3(4, 0, 0)).yz;
+    float avg = localAverage.Sample(s1, tc.xy).x;
     float2 limits = log2(max(1.0e-8f, 1.0e-8f + bounds));
     float logLum = log2(max(1.0e-8f, 1.0e-8f + lum));
     float zScale = 0.96875f * rcp(max(1.0e-8f, limits.y - limits.x));
     float z = mad(logLum, zScale, mad(-zScale, limits.x, 0.015625f));
     float2 grid = localGrid.Sample(s1, float3(tc.xy, z)).xy;
-    float avg = localAverage.Sample(s1, tc.xy).x;
     // Positive floats sort as uint. Subtraction wraps values below the floor
     // out of [0.001, +Inf], also rejecting both signs of NaN and all negatives.
     const uint floorBits = asuint(0.001f);
@@ -276,10 +280,11 @@ float grade_weight(float z, float4 range, float bias)
 
 float3 grade(float3 color, float2 uv, uint biases)
 {
+    uint off = srv_bias(biases, 0);
+    int gradeCount = asint(grades.Load(off));
     float3 coords = mad(0.0692640767f, log2(0.00310505205f + color), 0.592205286f);
     float3 rgb = baseGrade.SampleLevel(s1, coords, 0).rgb;
-    uint off = srv_bias(biases, 0);
-    if (asint(grades.Load(off)) > 0)
+    if (gradeCount > 0)
     {
         float z = 0.0f;
         [branch] if (c[0].z != 0.0f)
@@ -287,16 +292,16 @@ float3 grade(float3 color, float2 uv, uint biases)
             float d = depth.SampleLevel(s0, uv, 0).x;
             z = c[0].z * rcp((c[0].w + 1.0f) - d);
         }
+        coords = mad(0.969696999f, rgb, 0.0151515156f);
+        float3 first = gradeA.SampleLevel(s1, coords, 0).rgb;
+        float3 mask = gradeMask.Sample(s1, uv).rgb;
         float4 a = asfloat(grades.Load4(off + 16));
         float4 b = asfloat(grades.Load4(off + 32));
         float2 tail = asfloat(grades.Load2(off + 48));
         float wa = grade_weight(z, a, b.x);
         float wb = grade_weight(z, float4(b.yzw, tail.x), tail.y);
 
-        float3 mask = gradeMask.Sample(s1, uv).rgb;
         float strength = mad(0.0722f, mask.b, mad(0.2126f, mask.r, 0.7152f * mask.g));
-        coords = mad(0.969696999f, rgb, 0.0151515156f);
-        float3 first = gradeA.SampleLevel(s1, coords, 0).rgb;
         rgb = mad(first - rgb, wa, rgb);
         coords = mad(0.969696999f, rgb, 0.0151515156f);
         float3 second = gradeB.SampleLevel(s1, coords, 0).rgb;
@@ -312,12 +317,14 @@ float3 grade(float3 color, float2 uv, uint biases)
 
 float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter, uint biases)
 {
+    // Bloom is independent of the meter and local grid lookup.
+    float2 uv = mad(camera[4].xy * c[4].y, jitter, tc.xy);
+    float3 bloomSample = bloom.Sample(s2, uv).rgb;
     float local = 1.0f;
     if (asuint(c[60].x) != 0u)
         local = local_exposure(tc, lum);
 
-    float2 uv = mad(camera[4].xy * c[4].y, jitter, tc.xy);
-    float3 glow = finite_bloom(bloom.Sample(s2, uv).rgb);
+    float3 glow = finite_bloom(bloomSample);
     float3 x = max(0.0f, mad(c[4].x, gain * glow, local * color) * tc.z);
     // FMax with zero leaves +Inf as the only non-finite possibility.
     // Signed ordering also accepts -0 without changing its bits.
@@ -377,21 +384,16 @@ float3 low_light(float3 rgb, float lum)
 float4 main(noperspective float4 pos : SV_Position,
             linear float4 tc : TEXCOORD0, linear float baseEV : TEXCOORD1) : SV_Target0
 {
-    // Hoist uniform buffer and meter loads ahead of dependent ALU to overlap with scene/layer fetches.
-    uint biases = ud[2].w;
-    float gain = asfloat(scale.Load(srv_bias(biases, 2)));
-    uint slice = frame.Load(1520u + srv_bias(biases, 1)) & 31u;
     float3 meterV = meter.Load(int3(2, 0, 0)).xyz;
     float3 meterH = meter.Load(int3(3, 0, 0)).xyz;
 
     float2 uv = tc.xy;
-    uint2 pixel = uint2(pos.xy) & 63u;
-    float3 source = scene.Sample(s1, uv).rgb;
-    float4 over = layer.SampleLevel(s2, uv, 0);
-    float3 rgb = spatial_gain(uv, mad(1.0f - over.a, source, over.rgb), meterV, meterH);
+    float3 rgb = spatial_gain(uv, meterV, meterH);
 
-    // Keep the dither sample out of both spatial gradients.
-    float dither = mad(noise.Load(int4(pixel, slice, 0)).x, 2.0f, -1.0f);
+    // Overlap the two uniform reads with radial work without carrying them through the gradients.
+    uint biases = ud[2].w;
+    float gain = asfloat(scale.Load(srv_bias(biases, 2)));
+    uint slice = frame.Load(1520u + srv_bias(biases, 1)) & 31u;
     float4 radialTint = c[38];
     bool radial = asuint(radialTint.w) != 0u;
     float weight = radial ? radial_weight(uv) : 0.0f;
@@ -407,6 +409,8 @@ float4 main(noperspective float4 pos : SV_Position,
     if (radial)
         rgb = mad(mad(radialTint.rgb, rgb, -rgb), weight, rgb);
 
+    uint2 pixel = uint2(pos.xy) & 63u;
+    float dither = mad(noise.Load(int4(pixel, slice, 0)).x, 2.0f, -1.0f);
     // Raster positions are nonnegative. The two paths use the same noise
     // texel for bloom jitter and final dither, including the frame mask.
     bool graded = asuint(c[81].y) != 0u;
