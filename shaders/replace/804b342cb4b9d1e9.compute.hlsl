@@ -1,5 +1,5 @@
-// 804b342cb4b9d1e9, compute: screen-space contact shadow pass (checkerboard 16x8 tiles)
-// Unbundled-safe SM 6.6 replacement (native [numthreads(64,1,1)], no [WaveSize(32)], 0 t252, 1 heap handle).
+// 804b342cb4b9d1e9, compute: screen-space contact shadow pass (checkerboard 16x16 tiles, 128 threads/group)
+// Unbundled-safe SM 6.6 replacement (native [numthreads(128,1,1)], no [WaveSize(32)], 0 t252, 1 heap handle).
 //
 // Optimizations vs translated DXIL (13,951 IR insts, 446 blocks, 102 samples, 27 raw loads,
 // 68 tex loads, 3,171 selects, 1,267 phis, 163 branches, 172 wave ops, 6 heap handles, peak_live=97):
@@ -138,7 +138,7 @@ float contact_shadow_march(
     return vis;
 }
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void main(uint3 groupId : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
     uint v1 = groupIndex;
