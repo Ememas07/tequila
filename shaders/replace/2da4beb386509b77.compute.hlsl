@@ -37,14 +37,14 @@ struct Tap {
     float z;
 };
 
-Tap weigh(float3 rgb, float z, float limit, float e)
+Tap weigh(float3 rgb, float z, float limit, float e, bool valid = true)
 {
     Tap t;
     float lum = mad(0.0721, rgb.b, mad(0.2125, rgb.r, 0.7154 * rgb.g));
     float inv = 1.0 / mad(lum, e, 1.0);
     t.inv = inv;
     t.mask = (((limit == 0) | (z < limit)) & any(abs(rgb) > 0)) ? 1.0 : 0.0;
-    t.weight = t.mask ? inv : 0.0;
+    t.weight = (valid & (t.mask != 0)) ? inv : 0.0;
     t.product = float4(scaleRGB(t.weight, rgb), t.weight);
     t.z = max(0.0, ((t.weight == 0) | (z == 0)) ? 0.0 : t.weight * z);
     return t;
@@ -71,24 +71,22 @@ void addTap(float3 c, float depth, float limit, float e, float inputScale,
     z = max(t.z, z);
 }
 
-// Mask both shuffle inputs. An out-of-bounds row contributes zero even
-// when its horizontal neighbor was in bounds.
-void reduceLevel(uint level, uint id, uint2 p, float2 uv, bool valid,
+// Mask the weight before forming the horizontal product and depth.
+// The row still needs its own mask when the horizontal neighbor is valid.
+void reduceLevel(uint level, uint id, uint lane, uint2 p, float threshold, bool valid,
                  float e, float outputScale, inout float3 rgb, inout float z)
 {
     uint stepX = 1u << (2 * level - 2);
-    uint lane = WaveGetLaneIndex();
-    float threshold = limits.SampleLevel(filterState, uv, level).x;
-    Tap t = weigh(rgb, z, threshold, e);
-    float4 neighbor = WaveReadLaneAt(valid ? t.product : 0, lane ^ stepX);
-    float otherZ = WaveReadLaneAt(valid ? t.z : 0, lane ^ stepX);
+    Tap t = weigh(rgb, z, threshold, e, valid);
+    float4 neighbor = WaveReadLaneAt(t.product, lane ^ stepX);
+    float otherZ = WaveReadLaneAt(t.z, lane ^ stepX);
     float4 row = select(valid, accumulate(t, rgb, neighbor), 0.0);
-    float rowZ = valid ? max(t.z, otherZ) : 0;
-    float4 bottom;
-    float bottomZ;
+    float rowZ = select(valid, max(t.z, otherZ), 0.0);
     if (level < 3) {
-        bottom = WaveReadLaneAt(row, lane ^ (stepX * 2));
-        bottomZ = WaveReadLaneAt(rowZ, lane ^ (stepX * 2));
+        float4 bottom = WaveReadLaneAt(row, lane ^ (stepX * 2));
+        float bottomZ = WaveReadLaneAt(rowZ, lane ^ (stepX * 2));
+        rgb = resolve(row + bottom);
+        z = max(rowZ, bottomZ);
     } else {
         // Only the first lane of each 64-thread tile consumes this row.
         // Write all five values together to avoid reusing a scratch slot.
@@ -98,12 +96,12 @@ void reduceLevel(uint level, uint id, uint2 p, float2 uv, bool valid,
             lowerDepth[tile] = valid ? rowZ : asfloat(id);
         }
         GroupMemoryBarrierWithGroupSync();
-        bottom = lowerRow[tile];
-        bottomZ = lowerDepth[tile];
     }
-    rgb = resolve(row + bottom);
-    z = max(rowZ, bottomZ);
     if (valid && (id & (4 * stepX - 1)) == 0) {
+        if (level == 3) {
+            rgb = resolve(row + lowerRow[id >> 6]);
+            z = max(rowZ, lowerDepth[id >> 6]);
+        }
         float4 color = float4(scaleRGB(outputScale, rgb), 1);
         if (level == 1) mip2[p >> 1] = color;
         if (level == 2) mip3[p >> 2] = color;
@@ -117,6 +115,10 @@ void reduceLevel(uint level, uint id, uint2 p, float2 uv, bool valid,
 [numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
 {
+    float e = 0;
+    if (useExposure) e = exposure.Load(int3(0, 0, 0)).x;
+    float2 scale = asfloat(scales.Load2((ud[1].z & 3) * 4));
+
     if (index == 0) nextLane = 0;
     GroupMemoryBarrierWithGroupSync();
     uint base = 0;
@@ -133,10 +135,6 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     uint2 p = group.xy * 16 + uint2(bits & 15, bits >> 16);
     bool valid = all(p < extent);
     float2 uv = select(valid, (float2(p * 2) + 1) * invSize, 0.0);
-    float e = 0;
-    if (useExposure) e = exposure.Load(int3(0, 0, 0)).x;
-    float2 scale = asfloat(scales.Load2((ud[1].z & 3) * 4));
-
     float4 r = source.GatherRed(filterState, uv).wzxy;
     float4 g = source.GatherGreen(filterState, uv).wzxy;
     float4 b = source.GatherBlue(filterState, uv).wzxy;
@@ -163,19 +161,30 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float3 rgb = resolve(sums);
     if (valid) mip1[p] = float4(scaleRGB(scale.y, rgb), 1);
 
-    reduceLevel(1, id, p, uv, valid, e, scale.y, rgb, z);
-    reduceLevel(2, id, p, uv, valid, e, scale.y, rgb, z);
-    reduceLevel(3, id, p, uv, valid, e, scale.y, rgb, z);
-    AllMemoryBarrierWithGroupSync();
+    // Issue each subsequent limit fetch before the preceding wave reduction.
+    float limit1 = limits.SampleLevel(filterState, uv, 1).x;
+    float limit2 = limits.SampleLevel(filterState, uv, 2).x;
+    reduceLevel(1, id, lane, p, limit1, valid, e, scale.y, rgb, z);
+    float limit3 = limits.SampleLevel(filterState, uv, 3).x;
+    reduceLevel(2, id, lane, p, limit2, valid, e, scale.y, rgb, z);
+    reduceLevel(3, id, lane, p, limit3, valid, e, scale.y, rgb, z);
+    // Only the shared tile data needs synchronization. All mip UAVs are write-only.
+    GroupMemoryBarrierWithGroupSync();
 
     // The first quad samples mip 4 at its original UVs. Preserve the
     // translation's inactive register values on a clipped last quad.
     if (id < 4) {
         float4 tile = tiles[id];
         Tap t = weigh(tile.rgb, tile.w, limits.SampleLevel(filterState, uv, 4).x, e);
-        float4 fallback = float4(e, 0, asfloat(nibbles), 0);
+        // For id < 4 only bits 0 and 16 survive Morton separation.
+        // Rebuild both intermediate masks here to shorten their live ranges.
+        uint x = id & 1;
+        uint y = id & 2;
+        uint quadNibbles = x | (y * 0xa000);
+        uint quadPairs = x | (y * 0xc000);
+        float4 fallback = float4(e, 0, asfloat(quadNibbles), 0);
         float4 other = QuadReadAcrossX(valid ? t.product : fallback);
-        float4 row = valid ? accumulate(t, tile.rgb, other) : float4(fallback.rgb, asfloat(pairs));
+        float4 row = valid ? accumulate(t, tile.rgb, other) : float4(fallback.rgb, asfloat(quadPairs));
         float4 bottom = QuadReadAcrossY(row);
         if (id == 0 && valid)
             mip5[group.xy] = float4(scaleRGB(scale.y, resolve(bottom + row)), 1);
