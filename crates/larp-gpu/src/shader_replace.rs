@@ -7,6 +7,9 @@
 //! `LARP_SHADER_REPLACE_SKIP=<hex>,<hex>,...` skips individual replacement
 //! shader hashes at runtime (leaving their translation in place).
 //!
+//! Ordered, consecutive `.tsrvs` registers starting at t0 share one root
+//! table by default. `LARP_REPLACE_TSRV_BUNDLE=0` keeps a table per SRV.
+//!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
 //! folder (a distribution's layout) and `..\..\shader-replace` from it (the
@@ -339,6 +342,26 @@ impl File {
         self.tuavs.iter().any(|u| u.3 & 0x7f == 11)
     }
 
+    /// HostShader counts bundled entries from the end and derives the range
+    /// from its endpoints. Only take a whole, ordered t0..tN sidecar. Keep
+    /// the registers intact for PSV0 checks and register-indexed raw biases.
+    fn tsrv_bundle(&self, enabled: bool) -> u8 {
+        if enabled && self.tsrvs.len() >= 2
+            && self.tsrvs.iter().enumerate().all(|(i, t)| usize::from(t.0) == i)
+        {
+            u8::try_from(self.tsrvs.len()).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn install_tables(&self, host: &mut HostShader, bundle: bool) {
+        host.promoted_table_srvs.clone_from(&self.tsrvs);
+        host.promoted_bundle = self.tsrv_bundle(bundle);
+        // Both host root builders already group all table UAVs into one range.
+        host.promoted_table_uavs.clone_from(&self.tuavs);
+    }
+
     fn validate_contract(&self) -> Result<(), String> {
         let stem = self.path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
@@ -621,6 +644,13 @@ struct Replacements {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
 
+fn bundle_tsrvs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::flag_on_default_on(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref())
+    })
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -804,6 +834,10 @@ impl Replacements {
             for &(t_reg, slot, entry, shape) in &file.tsrvs {
                 hash.update(&[t_reg, slot, shape]);
                 hash.update(&entry.to_le_bytes());
+            }
+            // Only change the pipeline warm manifest when the root layout changes.
+            if file.tsrv_bundle(bundle_tsrvs()) != 0 {
+                hash.update(b"tsrv bundle");
             }
             hash.update(&[u8::from(file.tsrv_shift_dword.is_some())]);
             hash.update(&file.tsrv_shift_dword.unwrap_or(0).to_le_bytes());
@@ -1820,11 +1854,8 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             with.root_srvs.push(larp_shader::emit::SLOT_TABLES);
         }
         with.promoted_srvs.clear();
-        with.promoted_table_srvs.clear();
     }
-    with.promoted_bundle = 0;
     with.promoted_samplers.clear();
-    with.promoted_table_uavs.clear();
     if had_abi_opt {
         with.packed_shifts = false;
         if with.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
@@ -1890,10 +1921,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         }
         with.promoted_srvs.push((t_reg, table_slot, entry, max_bytes));
     }
-    for &(t_reg, table_slot, entry, shape) in &file.tsrvs {
-        with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
-    }
-    with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    file.install_tables(&mut with, bundle_tsrvs());
     if let Some(b) = undeclared(&with, &file.bindings) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -2547,6 +2575,76 @@ mod tests {
             tuavs: Vec::new(),
             tuav_shift_dword: None,
             interface: None,
+        }
+    }
+
+    #[test]
+    fn replacement_tsrvs_share_one_root_parameter_on_compute_and_graphics() {
+        let mut file = test_file(1);
+        let text = (0..27).map(|t| format!("{t} 1 {} tex2d\n", 30 - t)).collect::<String>();
+        file.tsrvs = super::tsrvs_of(&text).unwrap().1;
+        for stage in [larp_shader::HwStage::Cs, larp_shader::HwStage::Ps] {
+            let mut host = crate::pipeline::cs_canon::shader(stage, 0);
+            file.install_tables(&mut host, crate::perf_flags::flag_on_default_on(None));
+            assert_eq!(host.table_srv_split(), (&[][..], file.tsrvs.as_slice()));
+            assert_eq!(host.bundle_range(), Some((0, 27)));
+            assert_eq!(host.root_dwords(), 1);
+
+            file.install_tables(&mut host, crate::perf_flags::flag_on_default_on(Some("0")));
+            assert_eq!(host.table_srv_split(), (file.tsrvs.as_slice(), &[][..]));
+            assert_eq!(host.bundle_range(), None);
+            assert_eq!(host.root_dwords(), 27);
+        }
+    }
+
+    #[test]
+    fn replacement_tsrv_bundle_switch_matches_the_process_setting() {
+        let mut file = test_file(1);
+        file.tsrvs = super::tsrvs_of("0 0 5 tex2d\n1 2 3 bufu").unwrap().1;
+        let enabled = crate::perf_flags::flag_on_default_on(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref());
+        assert_eq!(file.tsrv_bundle(super::bundle_tsrvs()), if enabled { 2 } else { 0 });
+    }
+
+    #[test]
+    fn replacement_tsrvs_require_a_complete_ordered_range() {
+        let mut file = test_file(1);
+        let mut host = crate::pipeline::cs_canon::shader(larp_shader::HwStage::Cs, 0);
+        for regs in [vec![], vec![0], vec![1, 2], vec![0, 2], vec![0, 2, 1, 3], (0..=255).collect()] {
+            file.tsrvs = regs.iter().map(|&t| (t, 0, u32::from(t), 2)).collect();
+            host.promoted_bundle = 2; // Discard the translation's layout even with no sidecar.
+            file.install_tables(&mut host, true);
+            assert_eq!(host.promoted_bundle, 0);
+            assert_eq!(host.table_srv_split().0, file.tsrvs);
+            assert_eq!(host.root_dwords(), regs.len() as u32);
+        }
+    }
+
+    #[test]
+    fn replacement_bundle_preserves_raw_bias_fields_and_psv_bindings() {
+        use crate::pipeline::host::BundlePlan;
+        let mut file = test_file(1);
+        (file.tsrv_shift_dword, file.tsrvs) =
+            super::tsrvs_of("shift 7\n0 1 5 raw\n1 0 9 tex2du\n2 2 6 raw").unwrap();
+        file.tuavs = super::tuavs_of("0 2 8 rawu\n1 0 7 buf").unwrap().1;
+        file.validate_shifts().unwrap();
+        assert_eq!(file.raw_uav_shift_base(), 3);
+        let mut host = crate::pipeline::cs_canon::shader(larp_shader::HwStage::Cs, 0);
+        file.install_tables(&mut host, true);
+        assert_eq!(host.root_dwords(), 2); // One SRV and one UAV table.
+        assert_eq!(host.promoted_table_uavs, file.tuavs);
+        let (first, count) = host.bundle_range().unwrap();
+        let plan = BundlePlan::srvs(4, first, count, host.table_srv_split().1);
+        assert_eq!((plan.param, plan.count), (4, 3));
+        assert_eq!(plan.entries, [(0, 15, 1, 5, 11), (1, 0xff, 0, 9, 0x82), (2, 13, 2, 6, 11)]);
+
+        let binding = |kind, reg, shape| super::Binding {
+            kind, space: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+            lower: reg, upper: reg, resource_kind: Some(shape),
+        };
+        let valid = [binding(4, 0, 11), binding(3, 1, 2), binding(4, 2, 11), binding(7, 0, 11), binding(6, 1, 10)];
+        assert!(super::undeclared(&host, &valid).is_none());
+        for wrong in [binding(4, 1, 11), binding(3, 1, 10), binding(4, 3, 11)] {
+            assert!(super::undeclared(&host, &[wrong]).is_some());
         }
     }
 

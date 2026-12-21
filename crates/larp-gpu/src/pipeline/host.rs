@@ -648,6 +648,25 @@ pub(crate) struct BundlePlan {
     pub(crate) entries: Vec<(u8, u8, u8, u32, u8)>,
 }
 
+fn table_srv_shift(reg: u8, shape: u8) -> u8 {
+    if shape == 11 { 15u8.saturating_sub(reg) } else { 0xFF }
+}
+
+impl BundlePlan {
+    /// Descriptor offsets are relative to the range. Raw bias fields always
+    /// use the original space2 register, just as for individual tables.
+    pub(crate) fn srvs(param: u32, first: u8, count: u8, views: &[(u8, u8, u32, u8)]) -> Self {
+        Self {
+            param,
+            count,
+            entries: views
+                .iter()
+                .map(|&(reg, slot, entry, shape)| (reg - first, table_srv_shift(reg, shape), slot, entry, shape))
+                .collect(),
+        }
+    }
+}
+
 /// The range flags of promoted table SRVs of `shapes` (DXIL shapes, the
 /// integer bit masked off): the views' data is static while a table is set
 /// unless a stage of the pipeline stores, and the bounds checks of raw and
@@ -1502,11 +1521,7 @@ impl HostPipeline {
                     OffsetInDescriptorsFromTableStart: 0,
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                let shift_idx = if encoded_shape == 11 {
-                    15u8.saturating_sub(t_reg)
-                } else {
-                    0xFF
-                };
+                let shift_idx = table_srv_shift(t_reg, encoded_shape);
                 stage
                     .promoted_table_srvs
                     .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
@@ -1532,21 +1547,7 @@ impl HostPipeline {
                     OffsetInDescriptorsFromTableStart: 0,
                 }));
                 let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                stage.promoted_bundle = Some(BundlePlan {
-                    param: params.len() as u32,
-                    count,
-                    entries: bundled
-                        .iter()
-                        .map(|&(t_reg, table_slot, entry, encoded_shape)| {
-                            let shift_idx = if encoded_shape == 11 {
-                                15u8.saturating_sub(t_reg)
-                            } else {
-                                0xFF
-                            };
-                            (t_reg - first_reg, shift_idx, table_slot, entry, encoded_shape)
-                        })
-                        .collect(),
-                });
+                stage.promoted_bundle = Some(BundlePlan::srvs(params.len() as u32, first_reg, count, bundled));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
