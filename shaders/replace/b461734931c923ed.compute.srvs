@@ -1,0 +1,6 @@
+# t register, table, entry, accessible bytes
+shift 8
+128 0 8 608
+129 0 9 1760
+130 1 2 56
+131 0 6 16
