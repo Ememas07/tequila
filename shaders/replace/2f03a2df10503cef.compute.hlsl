@@ -79,7 +79,8 @@ void markVoxels(uint base, float3 p, float3 ray)
 float ramp(float v, float scale)
 {
     float delta = v - 0.02;
-    return saturate(delta == 0 ? 0 : scale * delta);
+    // Saturate maps NaN to zero. Either sign of zero gives the same mask tests.
+    return saturate(scale * delta);
 }
 
 uint classify(uint base, float2 uv, float2 pos, float4 z, uint4 f, uint4 mat, bool4 special)
@@ -88,6 +89,7 @@ uint classify(uint base, float2 uv, float2 pos, float4 z, uint4 f, uint4 mat, bo
     float4 g = surface.GatherGreen(gatherSampler, uv);
     float blend = 0;
     uint3 params = scene.Load3(base + 524);
+    uint rampParam = scene.Load(base + 504);
     if ((f.x & 72) == 0 && (params.z & 4096) != 0)
     {
         float2 scale = f16tof32(uint2(params.x >> 16, params.x));
@@ -97,18 +99,19 @@ uint classify(uint base, float2 uv, float2 pos, float4 z, uint4 f, uint4 mat, bo
         float weight = saturate((sampleGB.x - 0.1) * asfloat(0x3f8e38e4));
         blend = (f.x & 7) == 4 ? weight * sampleGB.y : weight;
     }
-    float inv = rcp(asfloat(0x3ef7c491) - f16tof32(scene.Load(base + 504) >> 16));
-    inv = select(isinf(inv), abs(inv), inv);
+    // The constant lies strictly between adjacent half values, so the reciprocal cannot overflow.
+    float inv = rcp(asfloat(0x3ef7c491) - f16tof32(rampParam >> 16));
     uint mask = (any(mat) ? 32 : 0) | (any(special) ? 16 : 0);
     [unroll] for (uint i = 0; i < 4; ++i)
     {
         float v = g[i];
         float a = saturate(v);
-        bool adjust = and(!(f[i] & 8), or(!(f[i] & 64), (f[i] & 71) == 67));
+        bool adjust = or((f[i] & 72) == 0, (f[i] & 79) == 67);
         float b = mad(-saturate(mad(-10.0, a, 1.0)), max(saturate(-v), blend), a);
         float before = ramp(a, inv);
         float after = select(adjust, ramp(saturate(b), inv), before);
-        float neg = saturate(-select(adjust, clamp(b, -1.0, 1.0), v));
+        // Keep the lower bound for NaN. Positive values saturate to zero after negation.
+        float neg = saturate(-select(adjust, max(b, -1.0), v));
         float strength = saturate((neg - 0.02) * asfloat(0x3f829cbc));
         bool valid = z[i] > 0 && !special[i];
         mask |= and(valid, after > 0.02) ? 1 : 0;
@@ -125,7 +128,7 @@ float reduceMax(float4 v)
 struct Tile
 {
     float3 range;
-    uint nearest, farthest, present, common, occupied, mask;
+    uint nearest, farthest, flagsPacked;
 };
 groupshared Tile halves[2];
 groupshared uint nextLane;
@@ -198,9 +201,10 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     Tile t;
     t.nearest = WaveActiveMin(min(min(low.x, low.y), min(low.z, low.w)));
     t.farthest = WaveActiveMax(max(max(high.x, high.y), max(high.z, high.w)));
-    t.present = WaveActiveBitOr(present);
-    t.common = WaveActiveBitAnd(sharedClasses);
-    t.occupied = WaveActiveAnyTrue(!all(z == 0));
+    // OR the region mask [0:5], occupancy [6], present classes [8:11] and
+    // missing classes [12:17] together. Complementing the last field recovers AND.
+    uint tileFlags = (present << 8) | ((~sharedClasses & 63u) << 12) |
+                     (!all(z == 0) ? 64u : 0u);
 
     float3 r0 = asfloat(camera.Load3(cam + 16));
     float3 r1 = asfloat(camera.Load3(cam + 28));
@@ -209,7 +213,7 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     float3 ray = mad(float3(r0.x, r1.x, r2.x), ndc.x,
                      mad(ndc.y, float3(r0.y, r1.y, r2.y), float3(r0.z, r1.z, r2.z)));
     float3 pos = ray * (((xy.x ^ xy.y) & 1) ? lo : hi);
-    t.mask = WaveActiveBitOr(classify(base, uv, pos.xy, z, f, mat, special));
+    t.flagsPacked = WaveActiveBitOr(tileFlags | classify(base, uv, pos.xy, z, f, mat, special));
 
     // Keep the console's five XOR stages within each 32-lane half on both wave widths.
     float3 range = float3(lo, hi, reduceMax(select(z == 0, 0.0.xxxx, distanceZ)));
@@ -225,15 +229,16 @@ void main(uint3 group : SV_GroupID, uint index : SV_GroupIndex)
     if (id == 0)
     {
         Tile a = halves[0], b = halves[1];
-        uint both = a.common & b.common;
-        uint code = WaveReadLaneFirst((both & 32) ? 2u : both & 15);
+        uint combined = a.flagsPacked | b.flagsPacked;
+        uint both = ~combined >> 12;
+        uint code = (both & 32) ? 2u : both & 15;
         uint coord = (min(a.nearest, b.nearest) << 16) | (max(a.farthest, b.farthest) & 65535);
-        float farZ = (a.occupied | b.occupied) ? max(b.range.z, a.range.z) : asfloat(camera.Load(cam + 56));
+        float farZ = (combined & 64) ? max(b.range.z, a.range.z) : asfloat(camera.Load(cam + 56));
         tileRange[group.xy] = float4(min(b.range.x, a.range.x), max(b.range.y, a.range.y), 0, 0);
         tileFar[group.xy] = farZ;
         tileCoords[group.xy] = asfloat(coord);
-        tileClasses[group.xy] = asfloat((((a.present | b.present) & 15) << 4) + code);
-        InterlockedOr(regionMask[(xy >> 4) & 0x7ffffff], a.mask | b.mask);
+        tileClasses[group.xy] = asfloat(((combined >> 4) & 0xf0u) | code);
+        InterlockedOr(regionMask[(xy >> 4) & 0x7ffffff], combined & 63u);
     }
 
     // Keep the voxel traversal after the tile work so the gathered values are dead.
