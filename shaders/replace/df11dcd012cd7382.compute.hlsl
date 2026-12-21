@@ -1,6 +1,6 @@
 // df11dcd012cd7382, CS_TAA2_Resolve. One 8x8 tile per two Wave32s.
-// Single-barrier 10x10 depth+colour preload (centre first so wave votes
-// share the halo sync), contiguous float4 colour LDS (2408 B unchanged),
+// Single-barrier 10x10 depth+colour preload with wave-local flicker votes,
+// contiguous float4 colour LDS (2400 B total),
 // exact half-angle CIE LCH H-K reduction, pipelined 5-tap Catmull-Rom
 // history with single-RCP weights, single-RCP variance clip and collapsed
 // blend, branchless mask unpack, low branch count, and primary UAV stores
@@ -43,8 +43,6 @@ SamplerState s1 : register(s1, space0);
 groupshared float  tileDepth[100];
 groupshared float4 tileColour[100];
 groupshared float  tileLight[100];
-// One flicker vote per host wave: bit 0 slow, bit 1 non-sky.
-groupshared uint   waveVotes[2];
 
 static const float LIMIT = asfloat(0x7f7fffffu);
 static const float NINTH = asfloat(0x3de38e39u);
@@ -120,8 +118,7 @@ float3 rgb_to_ycocg(float3 c)
 
 float preload(uint tid, uint2 lane, int2 origin, float gain, float tone, bool useLight)
 {
-    // Load each lane's centre first so its depth is available for the
-    // group vote before the single halo barrier. Only threads 0..35 loop back.
+    // Retain centre depth in a register. Only threads 0..35 loop back.
     float centre = 0.0f;
     uint2 xy = lane + 1u;
     bool halo = false;
@@ -182,19 +179,20 @@ float2 motion(int2 p)
     return ((abs(v.x) > 0.01f) | (abs(v.y) > 0.01f)) ? v : float2(0.0f, 0.0f);
 }
 
-float4 neighbourhood(uint start, out float3 mean, out float3 sigma)
+float4 neighbourhood(uint start, float w0, out float3 mean, out float3 sigma)
 {
     float4 first = tileColour[start];
     float3 low = min(LIMIT, first.xyz);
     float3 high = max(-LIMIT, first.xyz);
     float3 sum = first.xyz;
     float3 square = sum * sum;
-    float w0 = params[6].w;
+    float total = w0;
     float4 filtered = w0 * first;
-    [loop]
+    [unroll]
     for (uint row = 7u; row < 9u; ++row)
     {
         float4 weights = params[row];
+        total += weights.x + weights.y + weights.z + weights.w;
         [unroll]
         for (uint j = 0u; j < 4u; ++j)
         {
@@ -209,9 +207,6 @@ float4 neighbourhood(uint start, out float3 mean, out float3 sigma)
     }
     mean = NINTH * sum;
     sigma = sqrt(abs(mad(NINTH, square, -(mean * mean))));
-    float4 w7 = params[7];
-    float4 w8 = params[8];
-    float total = w0 + (w7.x + w7.y + w7.z + w7.w) + (w8.x + w8.y + w8.z + w8.w);
     filtered *= 1.0f / max(1.0f, total);
     return float4(median3(filtered.xyz, low, high), filtered.a);
 }
@@ -445,7 +440,6 @@ float pack_rgb9e5(float3 rgb)
 void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 {
     uint index = (WaveReadLaneFirst(tid) & 32u) | WaveGetLaneIndex();
-    uint wave = index >> 5u;
     uint2 lane = uint2(index & 7u, index >> 3u);
     int2 origin = int2(group.xy << 3u);
     int2 pixel = origin + int2(lane);
@@ -473,12 +467,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float centreSpeed = saturate(rawCentreSpeed);
     float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
 
-    // Publish both flicker votes alongside the halo for a single group barrier.
-    uint vote = WaveActiveBitOr((!(centreSpeed >= 1.0f) ? 1u : 0u)
-                              | (centre != 0.0f ? 2u : 0u));
-    if (WaveIsFirstLane()) waveVotes[wave] = vote;
     GroupMemoryBarrierWithGroupSync();
-    uint votes = vote | waveVotes[wave ^ 1u];
 
     uint start = lane.x + lane.y * 10u;
     float best;
@@ -500,12 +489,13 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float reproj = reprojection(uv, prev, depth, camOff.xyz, linearDepth, deltaUV);
     float width = clip_width(uv, src, reactive, active, speed, reproj, deltaUV, linearDepth, tpX, asuint(params[5].w), edge);
 
-    float4 bp = params[9];
     float bg = saturate(mad(-10.0f, speed, 1.0f)) * saturate(mad(asfloat(0xc3f9ffffu), depth, 1.0f));
-    float limitBase = mad(bg, bp.y - bp.x, bp.x);
     float reprojFade = saturate(mad(reproj, -2.0f, 1.0f));
 
-    bool useFlicker = useLight & (votes == 3u);
+    // The translated shader votes independently in each host wave. The
+    // slow and non-sky predicates may be satisfied by different lanes.
+    bool useFlicker = useLight & WaveActiveAnyTrue(!(centreSpeed >= 1.0f))
+                               & WaveActiveAnyTrue(centre != 0.0f);
     float3 samples = 0.0f;
     [branch]
     if (useFlicker)
@@ -530,8 +520,11 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     }
 
     float3 mean, sigma;
-    float4 filtered = neighbourhood(start, mean, sigma);
+    float4 fp = params[6];
+    float4 filtered = neighbourhood(start, fp.w, mean, sigma);
 
+    float4 bp = params[9];
+    float limitBase = mad(bg, bp.y - bp.x, bp.x);
     float3 diff = histMapped - filtered.xyz;
     float weight = mad(-0.5f * reactive.x, saturate(sqrt(dot(diff, diff)) * (4.0f * abs(toneSample))), 1.0f);
     float cVal = weight * trust;
@@ -539,7 +532,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float acc = mad(clamp(conf, 0.0f, 0.95f), samples.x - samples.y, samples.y);
     float flickVal = saturate(flickNext) * acc;
 
-    float4 fp = params[6];
     uint filterFlag = asuint(fp.x);
     float3 yc = blend_history(histMapped, mean, sigma, filtered.xyz, inBounds, bp, filterFlag,
                               limitBase, reprojFade, width, conf, flickVal);
