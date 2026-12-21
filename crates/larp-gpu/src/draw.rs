@@ -1162,6 +1162,9 @@ pub(crate) struct State {
     index_copy: Option<MemoCopy>,
     /// The most recent zero-GS rectangle expansion and its valid range.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// Host list on which `Wait::WindowMask` has already drained prior compute
+    /// writes with no intervening compute dispatch (`#4360`).
+    window_mask_synced: Option<u64>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -7350,6 +7353,7 @@ impl State {
             input_index,
             index_copy,
             rect_indirect_cache,
+            window_mask_synced,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -7472,6 +7476,7 @@ impl State {
         *input_index = None;
         *index_copy = None;
         *rect_indirect_cache = None;
+        *window_mask_synced = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         clear_nonempty!(kept_ptrs);
@@ -8233,6 +8238,7 @@ impl State {
         self.sent.reset();
         self.bind_cache.iter_mut().for_each(|c| c.key = None);
         self.rect_indirect_cache = None;
+        self.window_mask_synced = None;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -10529,6 +10535,7 @@ impl State {
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         self.rect_indirect_cache = None;
+        self.window_mask_synced = None;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -15061,8 +15068,24 @@ fn window_fence_enabled() -> bool {
     })
 }
 
-/// Emits the `Wait::WindowMask` global barrier directly until `barriers.rs`
-/// carries that variant.
+/// Returns whether `Wait::WindowMask` must be recorded for `list_id` and, when
+/// so, marks `synced` for that host list until the next compute dispatch or cut.
+#[inline]
+fn take_window_mask_wait<'a>(
+    synced: &mut Option<u64>,
+    list_id: u64,
+    stages: impl Iterator<Item = (&'a str, &'a str)>,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    if *synced != Some(list_id) && needs_window_mask_wait(stages, enabled) {
+        *synced = Some(list_id);
+        true
+    } else {
+        false
+    }
+}
+
+/// Emits the `Wait::WindowMask` global barrier.
 fn record_window_mask_wait(list: &HostList) {
     crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
 }
@@ -15532,7 +15555,11 @@ impl State {
         });
         // Ahead of the refresh, any rectangle expansion and the fetch. It
         // advances `indirect_epoch`, so nothing cached from before it is reused.
-        if needs_window_mask_wait(
+        // Consecutive distant-window draws on the same host list with no
+        // intervening compute dispatch share one `Wait::WindowMask` drain.
+        if take_window_mask_wait(
+            &mut self.window_mask_synced,
+            list.id(),
             p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())),
             window_fence_enabled,
         ) {
@@ -15624,6 +15651,7 @@ impl State {
             // Rectangle expansion tracks its actual bindings in Sent.
             // The split, guard and diagnostic check bypass that shadow.
             if ran_compute || checked {
+                self.window_mask_synced = None;
                 self.host_compute_lost();
             }
             (clamped, at, exec_kind, exec_stride)
@@ -15666,6 +15694,7 @@ impl State {
             self.rect_indirect_cache = None;
         }
         if kind == DISPATCH {
+            self.window_mask_synced = None;
             // As a direct dispatch: one that stores no image keeps the
             // list's depth/twin proofs (`LARP_STORE_PROVENANCE`).
             list.note_gpu_commands(|| dispatch_preserves_twin(p));
@@ -20280,6 +20309,23 @@ mod promoted_stage_cache_tests {
         for stages in others {
             assert!(!needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}")));
         }
+    }
+
+    #[test]
+    fn window_mask_wait_dedups_consecutive_draws_and_rearms_on_cut_or_replay() {
+        let mut state = State::default();
+        let target = [("vertex", "1111111111111111"), ("pixel", WINDOW_MASK_PIXEL)];
+        assert!(take_window_mask_wait(&mut state.window_mask_synced, 42, target.into_iter(), || true));
+        // Second draw on the same host list with no compute dispatch in between skips the barrier.
+        assert!(!take_window_mask_wait(&mut state.window_mask_synced, 42, target.into_iter(), || panic!("already synced")));
+        // Cutting onto a new host list re-arms the barrier.
+        assert!(take_window_mask_wait(&mut state.window_mask_synced, 43, target.into_iter(), || true));
+        assert!(!take_window_mask_wait(&mut state.window_mask_synced, 43, target.into_iter(), || panic!("already synced")));
+        // Foreign passes / list replay and clear re-arm it too.
+        state.mark_replay_needed(true);
+        assert!(take_window_mask_wait(&mut state.window_mask_synced, 43, target.into_iter(), || true));
+        state.clear();
+        assert!(take_window_mask_wait(&mut state.window_mask_synced, 43, target.into_iter(), || true));
     }
 
     #[test]
