@@ -13,9 +13,10 @@
 //! `LARP_SEND_AS_PREPARED_PARTS` allows two to four groups. The default three
 //! target a quarter, a quarter and a half of the batch's preparation weight;
 //! four send an eighth first so the queue starts on a call sooner.
-//! `LARP_SEND_AS_PREPARED_MAX_INFLIGHT` optionally keeps batches whole at
-//! the given number of outstanding queue signals. Unset or zero lets the
-//! weight and dependency checks decide, even with work on the GPU.
+//! `LARP_SEND_AS_PREPARED_MAX_INFLIGHT` keeps batches whole at the given number
+//! of outstanding queue signals. Defaults to `1` so busy GPU queues stay whole
+//! instead of fragmenting into tiny submissions; set `0` to opt into
+//! depth-independent splitting on busy queues.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
@@ -49,6 +50,8 @@ fn parse_min_weight(asked: Option<&str>) -> u64 {
 /// even when the rest of the call is much heavier.
 const MIN_SLIVER_WEIGHT: u64 = 8;
 
+const DEFAULT_MAX_INFLIGHT: u64 = 1;
+
 fn split_max_inflight() -> u64 {
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
@@ -57,7 +60,7 @@ fn split_max_inflight() -> u64 {
 }
 
 fn parse_max_inflight(asked: Option<&str>) -> u64 {
-    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(DEFAULT_MAX_INFLIGHT)
 }
 
 // Queue depth is a scheduling hint only. Completion can overtake our
@@ -687,7 +690,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         return false;
     }
     let planning = Instant::now();
-    let submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let submitted = Some(super::SubmissionGuard::lock(&host.submitted));
     let plan = plan_with(lists, threshold);
     add(PLAN_US, planning.elapsed().as_micros() as u64);
     let bounds = match plan.cuts {
@@ -850,7 +853,7 @@ pub(crate) fn execute_ahead(
         return;
     }
     let planning = Instant::now();
-    let submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+    let submitted = Some(super::SubmissionGuard::lock(&host.submitted));
     let mut rest = taken.as_slice();
     let plan = with_scratch(|scratch| plan_hosts(counts, threshold, scratch, |_, count| {
         let (group, tail) = rest.split_at(count);
@@ -1161,17 +1164,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_gate_feeds_a_busy_queue_without_probing_the_fence() {
+    fn default_gate_keeps_busy_queue_whole_and_allows_opt_in_zero() {
         let lists = [(); 40].map(|_| Summary { weight: 8, ..Summary::default() });
-        for setting in [None, Some("0"), Some("junk")] {
-            assert!(should_split(14, parse_max_inflight(setting), || unreachable!()));
-            assert_eq!(cut_bounds_with(&lists, 3, 128, || false), Cuts::Split(vec![0, 10, 20, 40]));
+        for setting in [None, Some(""), Some("junk")] {
+            let default = parse_max_inflight(setting);
+            assert_eq!(default, 1);
+            assert!(should_split(0, default, || unreachable!()));
+            assert!(should_split(14, default, || 14));
+            assert!(!should_split(14, default, || 13));
+            assert!(!should_split(14, default, || 0));
         }
+        assert_eq!(parse_max_inflight(Some("0")), 0);
+        assert!(should_split(14, parse_max_inflight(Some("0")), || unreachable!()));
+        assert_eq!(cut_bounds_with(&lists, 3, 128, || false), Cuts::Split(vec![0, 10, 20, 40]));
         assert!(!should_split(14, parse_max_inflight(Some(" 2 ")), || 10));
     }
 
     #[test]
-    #[ignore = "requires an isolated D3D12 device and default send-as-prepared settings"]
+    #[ignore = "requires an isolated D3D12 device and LARP_SEND_AS_PREPARED_MAX_INFLIGHT=0"]
     fn native_detached_groups_signal_before_preparing_the_next_group() {
         use crate::host;
         use crate::queues::GRAPHICS;
