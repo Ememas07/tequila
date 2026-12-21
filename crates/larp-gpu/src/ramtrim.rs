@@ -1,9 +1,10 @@
 ﻿//! Bounded background trimmer of the driver shader cache's resident pages
-//! (`LARP_RAM_TRIM`, default on; `0`/`off`/`false`/`no` turns it off).
+//! (`LARP_RAM_TRIM`, default off; `1`/`on`/`true`/`yes` turns it on).
 //!
-//! Ported from larp-more-better v0.6.3 `crates/larp-gpu/src/ramtrim.rs`
-//! (GPL-3.0-or-later), on by default here and with the walk split out of the
-//! Win32 calls so it can be tested.
+//! Ported from larp-more-better v0.8.0 `crates/larp-gpu/src/ramtrim.rs`
+//! (GPL-3.0-or-later), off by default to avoid periodic `VirtualQuery` /
+//! `VirtualUnlock` sweeps over mapped DXCache views on systems with ample RAM,
+//! and with the walk split out of the Win32 calls so it can be tested.
 //!
 //! NVIDIA's D3D12 shader cache (`*.nvph` under `NVIDIA\DXCache`, and the
 //! `D3DSCache` / `GLCache` / AMD `DXCache` stores) stays mapped as clean,
@@ -39,18 +40,18 @@ const PASS_INTERVAL: Duration = Duration::from_secs(15);
 /// Available physical memory under which passes run back to back.
 const LOW_RAM_MB: u64 = 4096;
 
-/// `LARP_RAM_TRIM`: on unless `0`, `off`, `false` or `no`.
+/// `LARP_RAM_TRIM`: off unless `1`, `on`, `true` or `yes`.
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_enabled(std::env::var("LARP_RAM_TRIM").ok().as_deref());
-        tracing::info!(on, "perf: driver shader-cache working-set trimmer (LARP_RAM_TRIM, default on)");
+        tracing::info!(on, "perf: driver shader-cache working-set trimmer (LARP_RAM_TRIM, default off)");
         on
     })
 }
 
 fn parse_enabled(raw: Option<&str>) -> bool {
-    crate::perf_flags::flag_on_default_on(raw)
+    raw.map(str::trim).is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on)))
 }
 
 /// Whether `path` (a mapped file's NT path) is one of the drivers' shader
@@ -288,12 +289,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn trimmer_is_on_unless_turned_off() {
-        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("on"), Some("TRUE"), Some("yes"), Some("2")] {
-            assert!(parse_enabled(on), "{on:?}");
+    fn trimmer_is_off_unless_asked_for() {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some(" 0 "),
+            Some("off"),
+            Some("OFF"),
+            Some("false"),
+            Some("no"),
+            Some("No"),
+            Some("2"),
+        ] {
+            assert!(!parse_enabled(off), "{off:?}");
         }
-        for off in ["0", " 0 ", "off", "OFF", "false", "no", "No"] {
-            assert!(!parse_enabled(Some(off)), "{off:?}");
+        for on in ["1", " 1 ", "on", "ON", "TRUE", "true", "yes", "Yes"] {
+            assert!(parse_enabled(Some(on)), "{on:?}");
         }
     }
 
