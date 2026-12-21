@@ -1072,6 +1072,13 @@ impl Texture {
     }
 }
 
+/// A read-only layout already in place has no writes to order. Discards,
+/// other flags and depth-twin transfers still need the full entry.
+#[inline]
+fn is_noop_rar_texture(before_layout: u32, after_layout: u32, flags: u32, has_transfer: bool) -> bool {
+    flags == 0 && !has_transfer && before_layout == after_layout && twin_read_only_layout(before_layout)
+}
+
 /// Queue-specific UAV / COMMON enhanced-barrier layout values that may touch a
 /// depth texture's colour twin alongside generic `UNORDERED_ACCESS` / `COMMON`.
 fn layout_touches_twin(layout: u32) -> bool {
@@ -1414,6 +1421,11 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let twin_actions = twin.as_ref().map(|_| twin_barrier_actions(r.layout[0], r.layout[1], r.flags));
+        if is_noop_rar_texture(before.0, after.0, r.flags, twin_actions.is_some_and(|(_, copy)| copy.is_some())) {
+            return;
+        }
         let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
@@ -1422,9 +1434,8 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        if let Some(twin) = twin {
-            let [from, to] = r.layout;
-            let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
+        if let Some((twin, (emit_global, copy))) = twin.zip(twin_actions) {
+            let to = r.layout[1];
             // A lazy depth plane twin is made before shaders can write it:
             // here, where the title takes the depth texture into unordered
             // access, ahead of the copy into the twins, a scoped wait's
@@ -5642,6 +5653,19 @@ mod tests {
         assert_eq!((t.sync[1], t.access[1], t.layout[1], t.sub, t.flags, t.resource), after);
         // It no longer qualifies: a second pass in the call would not end into it.
         assert_eq!(plane_pass_exit_entry(&[t], t.resource), None);
+    }
+
+    #[test]
+    fn only_unchanged_read_layouts_without_flags_or_transfers_are_noops() {
+        for layout in [1, 5, 6, 7, 9, 11, 19, 21, 22, 25, 27, 28] {
+            assert!(is_noop_rar_texture(layout, layout, 0, false));
+            assert!(!is_noop_rar_texture(layout, layout, 1, false));
+            assert!(!is_noop_rar_texture(layout, layout, 0, true));
+        }
+        for layout in [0, 2, 3, 4, 8, 10, 18, 20, 23, 24, 26, 29, LAYOUT_UNDEFINED] {
+            assert!(!is_noop_rar_texture(layout, layout, 0, false));
+        }
+        assert!(!is_noop_rar_texture(LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, 0, false));
     }
 
     #[test]

@@ -5982,27 +5982,27 @@ pub(crate) fn try_find(address: u64, len: u64) -> Result<Option<Arc<Shadow>>, Up
     Ok(try_found(address, len)?.map(Found::shared))
 }
 
-/// Like [`find`], also returning the valid address span `(from, until, end)`
+/// Like [`try_found`], also returning the valid address span `(from, until, end)`
 /// over which the same registered non-object buffer answers any query
 /// `[a, a + l)` with `from <= a < until` and `a + l <= end` until `stage::seq()`
 /// changes (`buffers_mut()`). Used by `draw::Memo`'s range-based MRU cache so
 /// consecutive indirect draws / vertex / index / CBV reads at different offsets
 /// inside the same buffer avoid repeating `BUFFERS.read()` + `BTreeMap` walks.
 #[track_caller]
-pub(crate) fn try_find_with_span(
+pub(crate) fn try_found_with_span(
     address: u64,
     len: u64,
-) -> Result<Option<(Arc<Shadow>, u64, u64, u64)>, UploadUnavailable> {
+) -> Result<Option<(Found, u64, u64, u64)>, UploadUnavailable> {
     let Some(end) = address.checked_add(len.max(1)) else { return Ok(None) };
     if crate::pieces::holds(address, len) {
         return Ok(crate::pieces::answer(address)
-            .map(|s| (s, address, address.saturating_add(1), end)));
+            .map(|s| (Found::Shared(s), address, address.saturating_add(1), end)));
     }
     #[cfg(feature = "diagnostics")]
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    if let Some(hit) = kept(address, end, |k| (Arc::clone(&k.copy), k.from, k.until, k.end)) {
+    if let Some(hit) = kept(address, end, |k| (Found::Kept(std::rc::Rc::clone(&k.copy)), k.from, k.until, k.end)) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
         return Ok(Some(hit));
@@ -6017,15 +6017,15 @@ pub(crate) fn try_find_with_span(
             // mirrors keep the table walk that proves nested-range bounds.
             RadixOutcome::Hit(copy) if copy.uploaded.is_some() => {
                 finish_shared_hit(&copy);
-                return Ok(Some((copy, span.0, span.1, span.2)));
+                return Ok(Some((Found::Shared(copy), span.0, span.1, span.2)));
             }
             RadixOutcome::Miss => {
-                return Ok(missed_after_radix(address, end, len).map(|s| (s, span.0, span.1, span.2)));
+                return Ok(missed_after_radix(address, end, len).map(|s| (Found::Shared(s), span.0, span.1, span.2)));
             }
             _ => {}
         }
     }
-    Ok(lookup(address, len, end, Some(&mut span))?.map(|s| (s, span.0, span.1, span.2)))
+    Ok(lookup(address, len, end, Some(&mut span))?.map(|s| (Found::Shared(s), span.0, span.1, span.2)))
 }
 
 // Avoid writing the cache line on every ordinary hit. Only the first

@@ -1829,7 +1829,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, None, 256)).is_none());
+        assert!(prepare(super::title_scratch(0, None, 256).map(|(range, _)| range)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -4949,6 +4949,8 @@ struct Job {
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
     scratch: Option<(u64, u64)>,
+    /// Resource validated alongside the title GPU address, before any redirection.
+    scratch_buffer: Option<ID3D12Resource>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -5016,10 +5018,11 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let scratch_need = job.scratch_size(standing.is_some());
             let at = scratches[i as usize];
             let next = next_scratch(&ordered_scratches, at, &mut after);
-            let Some(scratch) = title_scratch(at, next, scratch_need) else { continue };
+            let Some((scratch, buffer)) = title_scratch(at, next, scratch_need) else { continue };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = Some(scratch);
+            job.scratch_buffer = buffer;
             jobs.push(job);
         }
     }
@@ -5181,7 +5184,7 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, next: Option<u64>, need: u64) -> Option<(u64, u64)> {
+fn title_scratch(at: u64, next: Option<u64>, need: u64) -> Option<((u64, u64), Option<ID3D12Resource>)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -5200,8 +5203,9 @@ fn title_scratch(at: u64, next: Option<u64>, need: u64) -> Option<(u64, u64)> {
     let left = copy.left(at);
     let range = next.map_or(left, |end| (end - at).min(left));
     let scratch = checked_title_scratch(copy.gpu(at), range, need)?;
+    let buffer = narrow_rt_barriers_on().then(|| copy.buffer.clone());
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some(scratch)
+    Some((scratch, buffer))
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -6065,6 +6069,7 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
         placement: Placement::Slab,
         reuse_slab: false,
         scratch: None,
+        scratch_buffer: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
         described: Vec::new(),
@@ -7455,6 +7460,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // build has scratch and a destination.
     let mut table_upload = None;
     let coalesce = coalesce_build_barriers();
+    let narrow = narrow_rt_barriers_on();
     let mut instance_budget = if coalesce {
         jobs.iter().filter(|j| j.instances.is_some()).map(|j| instance_bytes(j.count)).sum()
     } else {
@@ -7502,7 +7508,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             writes,
             scratch_len: &mut scratch_len,
             build_memory,
-            build_resources: (!coalesce).then_some(build_resources),
+            build_resources: (!coalesce && !narrow).then_some(build_resources),
             slots: &mut slots,
             recording: &mut recording,
             descs,
@@ -7991,7 +7997,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         // Whether any build's scratch is the title's (its resource is not
         // known here, so an inter-build barrier then stays global).
-        let title_scratch = !coalesce && build_memory.iter().any(|m| matches!(m.scratch, BuildScratch::TitleAddress(_)));
+        let title_scratch = !narrow && !coalesce && build_memory.iter().any(|m| matches!(m.scratch, BuildScratch::TitleAddress(_)));
         // Most title batches advance through separate result and scratch
         // arenas. Prove that case in one pass without building two trees.
         let ranges = descs.iter().zip(build_memory.iter()).map(|((d, k, _), m)| {
@@ -8012,7 +8018,32 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             build_memory.swap(0, first);
         }
         let mut batch = (descs.len() > 1 && !independent).then(BuildBatch::default);
-        for ((desc, k, slot), memory) in descs.iter_mut().zip(build_memory.iter()) {
+        // Publication appends a generation for each accepted descriptor. Only
+        // TLAS descriptors can be reordered, and those always require a full
+        // wait because their BLAS reads are not enumerated here.
+        let segment_barriers = |range: std::ops::Range<usize>, include_pool: bool| {
+            if !narrow {
+                return None;
+            }
+            let resources = range.flat_map(|i| {
+                let (desc, k, slot) = &descs[i];
+                let job = &jobs[*k];
+                let dest = recording.writes.get(i)
+                    .filter(|(_, g)| !job.top && g.gpu == desc.DestAccelerationStructureData)
+                    .map(|(_, g)| &g.resource);
+                let scratch = match build_memory[i].scratch {
+                    BuildScratch::TitleAddress(_) => job.scratch_buffer.as_ref(),
+                    BuildScratch::LayerOffset(_) => scratch,
+                };
+                let query = slot.is_some_and(|s| s.query).then(|| post.as_ref().map(|p| &p.resource));
+                [dest, scratch].into_iter().chain(query)
+            });
+            let pool = (include_pool && !writes.is_empty()).then_some(Some(&ready.copies._pool));
+            narrow_rt_resources(resources.chain(pool), |r| r.as_raw() as usize)
+        };
+        let mut segment_start = 0;
+        for (i, ((desc, k, slot), memory)) in descs.iter().zip(build_memory.iter()).enumerate() {
+            let mut desc = *desc;
             desc.ScratchAccelerationStructureData = memory.scratch.address(base);
             if batch.as_mut().is_some_and(|batch| {
                 batch.push(
@@ -8026,19 +8057,23 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // A TLAS may read any BLAS. Order the entire preceding
                 // segment once, including scratch reused by the next one.
                 C[C_BUILD_BARRIERS].fetch_add(1, Ordering::Relaxed);
-                if coalesce && parallel_rt {
+                if let Some(resources) = segment_barriers(segment_start..i, false) {
+                    let barriers: smallvec::SmallVec<[_; 8]> = resources.into_iter().map(resource_uav_barrier).collect();
+                    l4.ResourceBarrier(&barriers);
+                } else if coalesce && parallel_rt {
                     order_build_segment(l);
-                } else if coalesce {
+                } else if coalesce || narrow {
                     l4.ResourceBarrier(&[uav_barrier()]);
                 } else {
                     l4.ResourceBarrier(&build_barriers(build_resources, scratch, title_scratch));
                 }
+                segment_start = i;
             }
             let info = slot.filter(|s| s.query).map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s.index),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            l4.BuildRaytracingAccelerationStructure(&desc, info.as_ref().map(std::slice::from_ref));
         }
         // Also order the shared position/instance pool, counters, title scratch
         // and later title writes to inputs read here, including on rehydrate.
@@ -8054,7 +8089,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // batches, including the last segment's scratch and position UAVs.
         let defer = parallel_rt && (pure_level || coalesce) && !copies_post;
         if !defer {
-            after.push(uav_barrier());
+            if let Some(resources) = segment_barriers(segment_start..descs.len(), true) {
+                after.extend(resources.into_iter().map(resource_uav_barrier));
+            } else {
+                after.push(uav_barrier());
+            }
         }
         post_ready = !post_transition_skippable(rt_lean_barriers(), copies_post);
         if let Some(p) = post.as_ref().filter(|_| post_ready) {
@@ -9821,6 +9860,50 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
         },
     }
+}
+
+const NARROW_RT_CAP: usize = 64;
+
+fn narrow_rt_barriers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_on(
+        &ON,
+        "LARP_V2_NARROW_RT_BARRIERS",
+        "per-resource UAV barriers between and after ray-tracing builds",
+    )
+}
+
+/// Borrow each distinct resource in first-use order. A missing resource,
+/// an empty segment or more than 64 distinct writes requires a full wait.
+/// Most segments share a scratch buffer and a single result allocation.
+fn narrow_rt_resources<T: Copy>(
+    resources: impl IntoIterator<Item = Option<T>>,
+    key: impl Fn(T) -> usize,
+) -> Option<smallvec::SmallVec<[T; 8]>> {
+    let mut picked = smallvec::SmallVec::<[T; 8]>::new();
+    for resource in resources {
+        let resource = resource?;
+        let id = key(resource);
+        if !picked.iter().any(|&r| key(r) == id) {
+            if picked.len() == NARROW_RT_CAP {
+                return None;
+            }
+            picked.push(resource);
+        }
+    }
+    (!picked.is_empty()).then_some(picked)
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_rt_barriers_require_a_complete_bounded_set_of_writes() {
+    let pick = |items: Vec<Option<usize>>| narrow_rt_resources(items, |k| k);
+    assert!(pick(vec![]).is_none());
+    assert!(pick(vec![Some(1), None, Some(2)]).is_none());
+    assert_eq!(&pick(vec![Some(7), Some(3), Some(7)]).unwrap()[..], &[7, 3]);
+    let twice = (0..NARROW_RT_CAP).flat_map(|i| [Some(i), Some(i)]);
+    assert_eq!(pick(twice.collect()).unwrap().len(), NARROW_RT_CAP);
+    assert!(pick((0..=NARROW_RT_CAP).map(Some).collect()).is_none());
 }
 
 /// A UAV barrier scoped to one resource (`pResource` set), so only that

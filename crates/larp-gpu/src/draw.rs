@@ -26,7 +26,8 @@ use crate::host::HostList;
 use crate::list::v2_bind;
 use crate::object::This;
 use crate::pipeline::host::{HostPipeline, RectMode};
-use crate::shadow::UploadUnavailable;
+use crate::shadow::{Shadow, UploadUnavailable};
+use std::sync::Arc;
 use crate::tablefill::Described;
 
 mod water;
@@ -1077,7 +1078,7 @@ pub(crate) struct State {
     input_index: Option<InputKey>,
     /// Keep the previous index copy until it is replaced. While input_index
     /// stands, the address and size are exactly those of self.index.
-    index_copy: Option<std::sync::Arc<crate::shadow::Shadow>>,
+    index_copy: Option<MemoCopy>,
     /// The most recent zero-GS rectangle expansion and its valid range.
     rect_indirect_cache: Option<RectIndirectCache>,
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
@@ -1216,7 +1217,7 @@ type InputKey = ((u64, u64), u64, u64);
 
 /// A host copy a vertex buffer slot was recorded from: the copy, the address
 /// and the bytes asked.
-type VertexShadow = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+type VertexShadow = (MemoCopy, u64, u64);
 
 /// The host list's vertex buffers as recorded, slot by slot. While the
 /// [`InputKey`] stands, a draw re-resolves only the slots its pipeline
@@ -1463,9 +1464,46 @@ const MEMO_SLOTS: usize = 64;
 /// without hashing or touching `shadow::BUFFERS`.
 const MEMO_RANGES: usize = 16;
 
+/// The permanent fed copy can outlive both a memo slot and the list. Only
+/// borrow it if the resolver chose that allocation, since a nested buffer
+/// can take precedence at the same address. Cloning this answer for vertex,
+/// index or indirect state then copies just the reference.
+#[derive(Clone)]
+enum MemoCopy {
+    Fed(&'static Arc<Shadow>),
+    Shared(Arc<Shadow>),
+}
+
+impl MemoCopy {
+    fn resolved(found: crate::shadow::Found, address: u64, len: u64) -> Self {
+        static BORROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let crate::shadow::Found::Kept(copy) = &found
+            && crate::perf_flags::env_bool_default_on(&BORROW, "LARP_DRAW_BORROW_FED", "borrow validated fed copies in draw lists")
+            && let Some(fed) = crate::heapfeed::copy_holding(address, len.max(1))
+            && Arc::ptr_eq(copy, fed)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::RESOLVED_FED, 1);
+            return Self::Fed(fed);
+        }
+        Self::Shared(found.shared())
+    }
+}
+
+impl std::ops::Deref for MemoCopy {
+    type Target = Arc<Shadow>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Fed(copy) => copy,
+            Self::Shared(copy) => copy,
+        }
+    }
+}
+
 /// The host copies `crate::shadow::find` gave a list's draws, by span
 /// ([`Memo::range_bounds`]/[`Memo::range_shadows`]) and by exact `(address, length)`
-/// ([`Memo::slots`]); bytes of the fed heap are answered ahead of both ([`Memo::find_ref`]).
+/// ([`Memo::slots`]). Both caches may borrow a validated fed copy.
 /// An answer stands while no change was told (`crate::descriptor::stage::seq`:
 /// every change of what `find` answers for an address is told, `crate::shadow`),
 /// in the frame it was given in. Emptied when the count moves or the frame
@@ -1476,9 +1514,9 @@ struct Memo {
     /// Hot flat Structure-of-Arrays `(from, until, entry_end)` bounds scanned
     /// linearly without loading `Arc<Shadow>` pointers until a hit.
     range_bounds: [(u64, u64, u64); MEMO_RANGES],
-    range_shadows: [Option<std::sync::Arc<crate::shadow::Shadow>>; MEMO_RANGES],
+    range_shadows: [Option<MemoCopy>; MEMO_RANGES],
     range_count: usize,
-    slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+    slots: Vec<Option<(u64, u64, MemoCopy)>>,
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes and the frame the answers were given at.
@@ -1503,33 +1541,16 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept, borrowed without cloning the `Arc`.
     #[track_caller]
-    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Lookup<&std::sync::Arc<crate::shadow::Shadow>> {
+    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Lookup<&Arc<Shadow>> {
+        Ok(self.find_copy(address, len, asker)?.map(std::ops::Deref::deref))
+    }
+
+    #[track_caller]
+    fn find_copy(&mut self, address: u64, len: u64, asker: Asker) -> Lookup<&MemoCopy> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
-        // Bytes of the fed heap: its one copy, which every title buffer in
-        // the heap answers with and no change replaces
-        // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
-        if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-            #[cfg(feature = "diagnostics")]
-            {
-                drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the fed heap",
-                    address,
-                    len,
-                    stamp,
-                    None,
-                    Some((fed, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
-            }
-            return Ok(Some(fed));
-        }
         let Some(end) = address.checked_add(len.max(1)) else {
             return Ok(None);
         };
@@ -1611,10 +1632,11 @@ impl Memo {
             },
             1,
         );
-        let Some((found, from, until, entry_end)) = crate::shadow::try_find_with_span(address, len)? else {
+        let Some((found, from, until, entry_end)) = crate::shadow::try_found_with_span(address, len)? else {
             return Ok(None);
         };
-        // If `try_find_with_span` returned a real buffer span (more than this single byte),
+        let found = MemoCopy::resolved(found, address, len);
+        // If `try_found_with_span` returned a real buffer span (more than this single byte),
         // insert at front of the MRU range array so subsequent offsets in the same buffer hit O(1).
         if until > address.saturating_add(1) {
             let limit = self.range_count.min(MEMO_RANGES - 1);
@@ -1639,9 +1661,9 @@ impl Memo {
     /// The copy `crate::shadow::find(address, len)` gives now: kept, or
     /// found and kept.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<MemoCopy> {
         // Index and indirect inputs already drop the draw on either miss.
-        self.find_ref(address, len, asker).ok().flatten().cloned()
+        self.find_copy(address, len, asker).ok().flatten().cloned()
     }
 }
 
@@ -8332,7 +8354,7 @@ impl State {
                     vi.resolved |= bit;
                     continue;
                 }
-                let Ok(shadow) = self.memo.find_ref(v.address, u64::from(v.size), Asker::Vertex) else {
+                let Ok(shadow) = self.memo.find_copy(v.address, u64::from(v.size), Asker::Vertex) else {
                     // Views changed above are not on the host list yet: the
                     // next draw records every slot.
                     vi.epoch = None;
