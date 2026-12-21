@@ -1,4 +1,0 @@
-# Dword 14 is unused by the translated draw. USER_ZERO stays at 15.
-# t register, table, entry, byte extent
-shift 14
-128 0 24 2048

@@ -1,6 +1,0 @@
-# Root byte biases in the low fields of ud[4].z.
-shift 18
-128 0 55 1968
-129 0 50 864
-130 1 6 16
-131 0 28 284

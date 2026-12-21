@@ -7,8 +7,8 @@
 //! `LARP_SHADER_REPLACE_SKIP=<hex>,<hex>,...` skips individual replacement
 //! shader hashes at runtime (leaving their translation in place).
 //!
-//! Ordered, consecutive `.tsrvs` registers starting at t0 share one root
-//! table by default. `LARP_REPLACE_TSRV_BUNDLE=0` keeps a table per SRV.
+//! Ordered, consecutive `.tsrvs` registers starting at t0 can share one root
+//! table when opted in via `LARP_REPLACE_TSRV_BUNDLE=1` (default off).
 //!
 //! The folder ([`folder`]) is `LARP_SHADER_REPLACE=<folder>` when that is
 //! set, else the first that exists of `shader-replace` in the executable's
@@ -643,11 +643,15 @@ struct Replacements {
 /// The usable files of the folder, or why the folder was not read.
 static FOLDER: OnceLock<Result<Replacements, String>> = OnceLock::new();
 
+fn parse_bundle_tsrvs(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+}
+
 fn bundle_tsrvs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        crate::perf_flags::flag_on_default_on(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref())
-    })
+    *ON.get_or_init(|| parse_bundle_tsrvs(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref()))
 }
 
 /// Programs replaced; files refused (when the folder was read, or at a
@@ -2584,12 +2588,12 @@ mod tests {
         file.tsrvs = super::tsrvs_of(&text).unwrap().1;
         for stage in [larp_shader::HwStage::Cs, larp_shader::HwStage::Ps] {
             let mut host = crate::pipeline::cs_canon::shader(stage, 0);
-            file.install_tables(&mut host, crate::perf_flags::flag_on_default_on(None));
+            file.install_tables(&mut host, super::parse_bundle_tsrvs(Some("1")));
             assert_eq!(host.table_srv_split(), (&[][..], file.tsrvs.as_slice()));
             assert_eq!(host.bundle_range(), Some((0, 27)));
             assert_eq!(host.root_dwords(), 1);
 
-            file.install_tables(&mut host, crate::perf_flags::flag_on_default_on(Some("0")));
+            file.install_tables(&mut host, super::parse_bundle_tsrvs(None));
             assert_eq!(host.table_srv_split(), (file.tsrvs.as_slice(), &[][..]));
             assert_eq!(host.bundle_range(), None);
             assert_eq!(host.root_dwords(), 27);
@@ -2600,7 +2604,7 @@ mod tests {
     fn replacement_tsrv_bundle_switch_matches_the_process_setting() {
         let mut file = test_file(1);
         file.tsrvs = super::tsrvs_of("0 0 5 tex2d\n1 2 3 bufu").unwrap().1;
-        let enabled = crate::perf_flags::flag_on_default_on(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref());
+        let enabled = super::parse_bundle_tsrvs(std::env::var("LARP_REPLACE_TSRV_BUNDLE").ok().as_deref());
         assert_eq!(file.tsrv_bundle(super::bundle_tsrvs()), if enabled { 2 } else { 0 });
     }
 
