@@ -7,39 +7,53 @@ use crate::{Console, Unimplemented};
 #[path = "gi_ultra.rs"]
 mod gi_ultra;
 
-// Match title_opt's opt-ins (including the legacy CAS alias). Verification
-// alone does not enable the cache. Skip even the installer's log and stores
-// when no optimization was requested.
+// Match title_opt's defaults and explicit switches. Verification alone does not
+// enable the cache, and turning off all four bit-exact defaults skips install.
 fn title_opt_requested(mut get: impl FnMut(&str) -> Option<String>) -> bool {
     let mut flag = |key: &str| match get(key)?.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" | "yes" => Some(true),
         "0" | "false" | "off" | "no" => Some(false),
         _ => None,
     };
-    flag("LARP_CAS_TO_LOCK_ADD").or_else(|| flag("LARP_RAGE_REFCOUNT_PATCH")) == Some(true)
-        || [
-            "LARP_PSO_CACHE",
-            "LARP_DIV4_PATCH",
-            "LARP_FAST_TANF",
-            "LARP_FAST_SCAN_4DA9EC0",
-            "LARP_RT_COLLECTOR_PREFETCH",
-            "LARP_FAST_SCAN_4D9D9F0",
-        ]
-        .iter()
-        .any(|key| flag(key) == Some(true))
+    let cas_on = flag("LARP_CAS_TO_LOCK_ADD")
+        .or_else(|| flag("LARP_RAGE_REFCOUNT_PATCH"))
+        .unwrap_or(true);
+    let default_on = [
+        "LARP_PSO_CACHE",
+        "LARP_DIV4_PATCH",
+        "LARP_FAST_SCAN_4DA9EC0",
+    ]
+    .iter()
+    .any(|key| flag(key).unwrap_or(true));
+    let opt_in = [
+        "LARP_FAST_TANF",
+        "LARP_RT_COLLECTOR_PREFETCH",
+        "LARP_FAST_SCAN_4D9D9F0",
+    ]
+    .iter()
+    .any(|key| flag(key) == Some(true));
+    cas_on || default_on || opt_in
 }
 
 #[test]
-fn title_optimizations_require_an_explicit_switch() {
+fn title_optimizations_default_on_for_bit_exact_levers_and_respect_opt_outs() {
     let requested = |vars: &[(&str, &str)]| {
         title_opt_requested(|key| vars.iter().find(|(name, _)| *name == key).map(|(_, v)| v.to_string()))
     };
-    assert!(!requested(&[]));
-    assert!(!requested(&[("LARP_PSO_CACHE_VERIFY", "1"), ("LARP_PSO_CACHE", "auto")]));
-    assert!(!requested(&[("LARP_CAS_TO_LOCK_ADD", "off"), ("LARP_RAGE_REFCOUNT_PATCH", "1")]));
-    assert!(requested(&[("LARP_RAGE_REFCOUNT_PATCH", "1")]));
-    assert!(requested(&[("LARP_PSO_CACHE", "1")]));
-    assert!(requested(&[("LARP_FAST_SCAN_4D9D9F0", " YES ")]));
+    let all_defaults_off = [
+        ("LARP_CAS_TO_LOCK_ADD", "0"),
+        ("LARP_PSO_CACHE", "0"),
+        ("LARP_DIV4_PATCH", "0"),
+        ("LARP_FAST_SCAN_4DA9EC0", "0"),
+    ];
+    assert!(requested(&[]));
+    assert!(!requested(&all_defaults_off));
+    let mut with_verify_only = all_defaults_off.to_vec();
+    with_verify_only.push(("LARP_PSO_CACHE_VERIFY", "1"));
+    assert!(!requested(&with_verify_only));
+    let mut with_opt_in = all_defaults_off.to_vec();
+    with_opt_in.push(("LARP_FAST_SCAN_4D9D9F0", " YES "));
+    assert!(requested(&with_opt_in));
 }
 
 // VODKA v0.7.7 1e913fe (skuzadev, GPL-3.0-or-later). TerminateProcess

@@ -202,12 +202,22 @@ pub(crate) fn maybe_shed_dxil() -> bool {
     }
     shed_dxil_as(true)
 }
+static POST_WARMUP: OnceLock<fn()> = OnceLock::new();
+
+/// Registers a callback invoked once after pipeline warmup completes.
+pub fn set_post_warmup(f: fn()) {
+    let _ = POST_WARMUP.set(f);
+}
+
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
 /// Only sheds a slot when the disk entry contains the held bytes.
 pub(crate) fn shed_dxil() {
     shed_dxil_as(false);
+    if let Some(f) = POST_WARMUP.get() {
+        f();
+    }
 }
 /// [`shed_dxil`]; `periodic` ([`maybe_shed_dxil`]) logs at debug, not info.
 fn shed_dxil_as(periodic: bool) -> bool {
