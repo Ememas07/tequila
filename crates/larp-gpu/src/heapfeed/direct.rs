@@ -70,14 +70,14 @@
 //! older releases the runtime has none, and the heap is fed through the copy
 //! queue whatever the switch says).
 //!
-//! Local adaptation: announcements travel the single-lock feed path while in
-//! use (never the shard path), so every queue, mark and cut meets under the
-//! feed's lock exactly as above. The write-combining drain after bytes land
-//! uses an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence); other
-//! architectures keep the `SeqCst` fence.
+//! With LARP_HEAP_DIRECT_SHARDED, each range takes all its 64 KiB
+//! stripes from low to high. A reservation names the drain that takes
+//! it. Writers publish through their own counters before observing CUT.
+//! The locked path remains available for diagnostics and page recovery.
+//! Both paths drain write-combined stores before releasing the writer.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a `DIRECT` stripe: the heap's title range is cut into stripes of
 /// this size from address 0. Its size is the margin of the in-flight guess
@@ -151,7 +151,7 @@ enum Verdict {
 /// One generation of a page's `COPY` mark: the newest submission whose cut
 /// took a copy into `lines` (or [`PENDING`]).
 ///
-/// Both fields are accessed together under FEED. Atomics allow sharing
+/// Both fields are accessed together under FEED or the stripe lock. Atomics allow sharing
 /// through MARKS, not independent publication of the mask and submission.
 struct CopyGen {
     submission: AtomicU64,
@@ -539,9 +539,263 @@ pub(super) fn in_use() -> bool {
     MARKS.get().is_some()
 }
 
+/// Whether writes in place are decided on the shards' path:
+/// on unless `LARP_HEAP_DIRECT_SHARDED=0`. Read once.
+pub(super) fn sharded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if super::check_on() {
+        return false;
+    }
+    super::outside_lock() && super::parallel_direct() && !super::page_recovery()
+        && *ON.get_or_init(|| sharded_setting(std::env::var("LARP_HEAP_DIRECT_SHARDED").ok().as_deref()))
+}
+
+fn sharded_setting(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+
+// Sharded writers have their own epoch. Object-direct closes share EPOCH
+// with the feed lock path and can advance it twice at one cut.
+#[repr(align(64))]
+struct Lane {
+    writing: [AtomicUsize; 2],
+    counts: [AtomicU64; 6],
+}
+
+impl Lane {
+    /// Enters the epoch. Until the guard goes, a cut that ends this epoch
+    /// waits; one that ended it before has its number in place already.
+    fn enter(&self, epoch: &AtomicU64) -> Writing<'_> {
+        loop {
+            if let Some(entered) = self.enter_as(epoch, epoch.load(SeqCst)) {
+                return entered;
+            }
+        }
+    }
+
+    /// `None` if the epoch is no longer `now`, as read before. Counted under
+    /// it all the same, a writer could pass that cut's execute and still be
+    /// writing at the next cut, which waits for the other parity.
+    fn enter_as(&self, epoch: &AtomicU64, now: u64) -> Option<Writing<'_>> {
+        let writing = &self.writing[(now & 1) as usize];
+        writing.fetch_add(1, SeqCst);
+        let entered = Writing(writing);
+        (epoch.load(SeqCst) == now).then_some(entered)
+    }
+
+    fn count(&self, verdict: Verdict, bytes: usize) {
+        let at = 2 * verdict as usize;
+        self.counts[at].fetch_add(1, Relaxed);
+        self.counts[at + 1].fetch_add(bytes as u64, Relaxed);
+    }
+}
+
+/// A writer in its epoch. Its bytes are drained to the card before it leaves.
+struct Writing<'a>(&'a AtomicUsize);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        drain();
+        super::WRITER_WAITERS.finish(self.0, crate::fence::wake_address);
+    }
+}
+
+
+// A writer locks its entire range in ascending address order. The current
+// take and the next can reserve the very same lines independently. Retired
+// copies still use CopyPage's full generation history, including both drains.
+#[derive(Default)]
+struct Reservations {
+    pending: [[u64; SPAN / PAGE]; 2],
+}
+
+pub(super) struct Locked<'a> {
+    first: usize,
+    from: usize,
+    to: usize,
+    stripes: smallvec::SmallVec<[MutexGuard<'a, Reservations>; 4]>,
+}
+
+impl Locked<'_> {
+    fn pending(&self) -> bool {
+        stripes_of(self.from, self.to, PAGE).any(|p| {
+            let pending = &self.stripes[p / (SPAN / PAGE) - self.first].pending;
+            let i = p % (SPAN / PAGE);
+            (pending[0][i] | pending[1][i]) & lines(p, self.from, self.to) != 0
+        })
+    }
+
+    pub(super) fn queue(&mut self, generation: usize) {
+        for p in stripes_of(self.from, self.to, PAGE) {
+            let stripe = &mut self.stripes[p / (SPAN / PAGE) - self.first];
+            stripe.pending[generation & 1][p % (SPAN / PAGE)] |= lines(p, self.from, self.to);
+        }
+    }
+
+    fn release(&mut self, generation: usize) {
+        for p in stripes_of(self.from, self.to, PAGE) {
+            let stripe = &mut self.stripes[p / (SPAN / PAGE) - self.first];
+            stripe.pending[generation & 1][p % (SPAN / PAGE)] &= !lines(p, self.from, self.to);
+        }
+    }
+}
+
+struct Sharded {
+    map: usize,
+    stripes: Box<[Mutex<Reservations>]>,
+    lanes: [Lane; super::MAX_SHARDS],
+    epoch: AtomicU64,
+}
+
+impl Sharded {
+    fn new(len: usize, map: usize) -> Self {
+        Self {
+            map,
+            stripes: (0..len.div_ceil(SPAN)).map(|_| Mutex::new(Reservations::default())).collect(),
+            lanes: std::array::from_fn(|_| Lane {
+                writing: [const { AtomicUsize::new(0) }; 2],
+                counts: [const { AtomicU64::new(0) }; 6],
+            }),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self, from: usize, to: usize) -> Locked<'_> {
+        let stripes = self.stripes[stripes_of(from, to, SPAN)].iter()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner())).collect();
+        Locked { first: from / SPAN, from, to, stripes }
+    }
+
+    fn wait(&self) {
+        let parity = self.epoch.fetch_add(1, SeqCst) as usize & 1;
+        for lane in &self.lanes {
+            let count = &lane.writing[parity];
+            if count.load(SeqCst) != 0 {
+                super::WRITER_WAITERS.wait(count);
+            }
+        }
+    }
+}
+
+static SHARDED: OnceLock<Sharded> = OnceLock::new();
+
+pub(super) fn place<R>(
+    index: usize, (from, to): (usize, usize),
+    write: impl FnOnce(*mut u8) -> R, queue: impl FnOnce(&mut Locked<'_>) -> R,
+) -> R {
+    let state = SHARDED.get().expect("published mapped heap");
+    let marks = MARKS.get().unwrap();
+    let mut locked = state.lock(from, to);
+    let lane = &state.lanes[index];
+    let writing = lane.enter(&state.epoch);
+    let cut = CUT.load(Acquire);
+    let verdict = if EXECUTED.load(Acquire) != cut {
+        Verdict::InFlight
+    } else if locked.pending() {
+        Verdict::CopyPending
+    } else {
+        marks.check(from, to, finished(), cut)
+    };
+    lane.count(verdict, to - from);
+    if verdict == Verdict::InPlace {
+        marks.wrote(from, to, cut);
+        return write((state.map + from) as *mut u8);
+    }
+    drop(writing);
+    queue(&mut locked)
+}
+
+pub(super) fn wait_sharded() {
+    if let Some(state) = SHARDED.get() {
+        state.wait();
+    }
+}
+
+/// Under FEED. The object writer epoch can advance independently of
+/// this drain, so do not move it here.
+pub(super) fn wait_locked_writes() {
+    wait_written(EPOCH.load(Acquire));
+}
+
+/// Retry one snapshot in capture order. Keep any busy middle for the
+/// copy queue. The reservation and the stripe locks exclude a concurrent
+/// direct write until the replay's stores have drained and been marked.
+pub(super) fn replay_sharded(
+    from: usize, src: &[u8], held: &Held, done: u64, number: u64, generation: usize,
+) -> Option<std::ops::Range<usize>> {
+    let state = SHARDED.get().unwrap();
+    let marks = MARKS.get().unwrap();
+    let to = from + src.len();
+    let mut locked = state.lock(from, to);
+    let busy = marks.conflict_span(from, to, done, CUT.load(Acquire), held);
+    let middle = busy.clone().unwrap_or(to..to);
+    if middle == (from..to) {
+        return busy;
+    }
+    for range in [from..middle.start, middle.end..to] {
+        if !range.is_empty() {
+            // SAFETY: clipped at capture to the mapping, exclusively
+            // reserved, and disjoint from all still-live GPU copies.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(range.start - from), (state.map + range.start) as *mut u8, range.len(),
+                );
+            }
+            for p in stripes_of(range.start, range.end, PAGE) {
+                marks.copy[p].recovered(lines(p, range.start, range.end), number, done);
+            }
+        }
+    }
+    drain();
+    locked.release(generation);
+    if let Some(range) = &busy {
+        locked.from = range.start;
+        locked.to = range.end;
+        locked.queue(generation);
+    }
+    busy
+}
+
+/// Advance only after staging. Failed cuts reserve the next take before
+/// any successfully staged neighbor can release the same cache line.
+pub(super) fn finish_sharded(
+    queued: impl Iterator<Item = (u64, u64)>, lost: &[(u64, u64)],
+    retried: &[(u64, u64)], number: u64, generation: usize,
+) {
+    let state = SHARDED.get().unwrap();
+    let marks = MARKS.get().unwrap();
+    let done = finished();
+    for &(at, len) in lost {
+        state.lock(at as usize, (at + len) as usize).queue(generation ^ 1);
+    }
+    for (at, len) in queued {
+        let (from, to) = (at as usize, (at + len) as usize);
+        let mut locked = state.lock(from, to);
+        for p in stripes_of(from, to, PAGE) {
+            let page = &marks.copy[p];
+            let mask = lines(p, from, to);
+            if page.newest.submission.load(Relaxed) == PENDING {
+                // The initial staged fill is the only unnumbered CopyPage.
+                page.sent(mask, number);
+            } else {
+                page.recovered(mask, number, done);
+            }
+        }
+        locked.release(generation);
+    }
+    for &(at, len) in lost.iter().chain(retried) {
+        state.lock(at as usize, (at + len) as usize).release(generation);
+    }
+}
+
 /// The heap's `heap_len` bytes went up whole by a queued copy (the first
 /// fill): every stripe waits for its cut.
-pub(super) fn start(heap_len: usize) {
+pub(super) fn start(heap_len: usize, map: usize) {
+    if sharded() {
+        let _ = SHARDED.set(Sharded::new(heap_len, map));
+    }
     let _ = MARKS.set(Marks::new(heap_len));
 }
 
@@ -647,6 +901,11 @@ pub(super) fn writing(n: usize) -> u64 {
 /// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
 /// fence elsewhere.
 pub(super) fn written(epoch: u64, n: usize) {
+    drain();
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+}
+
+fn drain() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
     // touched.
@@ -655,7 +914,6 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -665,7 +923,7 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
-    CUT.fetch_max(number, Relaxed);
+    CUT.fetch_max(number, Release);
     EPOCH.fetch_add(1, Relaxed)
 }
 
@@ -729,6 +987,13 @@ pub(super) fn wait_written(epoch: u64) {
 
 /// The meter's line (`heapfeed::line`), when in use.
 pub(super) fn line(frames: f64) {
+    if let Some(state) = SHARDED.get() {
+        for lane in &state.lanes {
+            for (total, count) in COUNTS.iter().zip(&lane.counts) {
+                total.fetch_add(count.swap(0, Relaxed), Relaxed);
+            }
+        }
+    }
     let c: [u64; 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if MARKS.get().is_none() {
         return;
@@ -1563,5 +1828,69 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+}
+
+#[cfg(test)]
+mod sharded_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_shards_default_on_and_allow_the_locked_path() {
+        assert!(sharded_setting(None));
+        for off in ["0", "off", " FALSE ", "No"] {
+            assert!(!sharded_setting(Some(off)));
+        }
+        assert!(sharded_setting(Some("1")));
+    }
+
+    #[test]
+    fn one_busy_line_blocks_the_whole_announcement_and_survives_the_earlier_take() {
+        let state = Sharded::new(3 * SPAN, 0);
+        state.lock(SPAN + 1, SPAN + 2).queue(0);
+        let mut both = state.lock(SPAN - 32, SPAN + 2);
+        assert!(both.pending());
+        assert!(state.stripes[0].try_lock().is_err());
+        assert!(state.stripes[1].try_lock().is_err());
+        assert!(state.stripes[2].try_lock().is_ok());
+        both.queue(1);
+        both.release(0);
+        drop(both);
+        assert!(state.lock(SPAN - 1, SPAN).pending());
+        assert!(state.lock(SPAN + 16, SPAN + 32).pending());
+        assert!(!state.lock(SPAN + COPY_SPAN, SPAN + COPY_SPAN + 1).pending());
+        state.lock(SPAN - 32, SPAN + 2).release(1);
+        assert!(!state.lock(0, 3 * SPAN).pending());
+    }
+
+    #[test]
+    fn failed_staging_moves_only_lost_lines_to_the_next_drain() {
+        let state = Sharded::new(SPAN, 0);
+        state.lock(0, PAGE).queue(0);
+        state.lock(1, 16).queue(1);
+        state.lock(PAGE - 1, PAGE).queue(1);
+        state.lock(0, PAGE).release(0);
+        assert!(state.lock(0, 1).pending());
+        assert!(state.lock(PAGE - 1, PAGE).pending());
+        assert!(!state.lock(COPY_SPAN, PAGE - COPY_SPAN).pending());
+    }
+
+    #[test]
+    fn stale_epoch_entry_retries_and_cut_waits_only_for_the_old_lanes() {
+        let state = Sharded::new(SPAN, 0);
+        let writer = state.lanes[1].enter(&state.epoch);
+        std::thread::scope(|scope| {
+            let cut = scope.spawn(|| state.wait());
+            while state.epoch.load(SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            assert!(state.lanes[2].enter_as(&state.epoch, 0).is_none());
+            assert_eq!(state.lanes[2].writing[0].load(SeqCst), 0);
+            let later = state.lanes[0].enter(&state.epoch);
+            assert!(!cut.is_finished());
+            drop(writer);
+            cut.join().unwrap();
+            drop(later);
+        });
     }
 }
