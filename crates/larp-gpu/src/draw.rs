@@ -2173,6 +2173,7 @@ fn bundle_slots<'a>(count: u8, inline: &'a mut BundleSlots, wide: &'a mut Vec<u3
     if count <= inline.len() {
         &mut inline[..count]
     } else {
+        wide.clear();
         wide.resize(count, u32::MAX);
         wide
     }
@@ -2496,11 +2497,20 @@ impl PromotedStageEntry {
     #[inline]
     fn matches_tables(&self, roots: &[Root], table_slots: &[SlotTable]) -> bool {
         for snap in &self.tables[..usize::from(self.table_count)] {
-            let Some(now) = snapshot_table_slot(roots, table_slots, snap.slot) else {
+            // Reject changed bindings before loading a persistent write counter.
+            let i = usize::from(snap.slot);
+            if !matches!(roots.get(i), Some(&Root::Table(addr)) if addr == snap.table_addr) {
                 return false;
-            };
-            if now != *snap {
+            }
+            let Some(st) = table_slots.get(i) else { return false };
+            if st.table != snap.table_addr {
                 return false;
+            }
+            match st.described {
+                Described::Transient(_) if !snap.persistent => {}
+                Described::Persistent(idx) if snap.persistent && idx == snap.persistent_idx
+                    && crate::tablefill::writes(idx) == snap.version => {}
+                _ => return false,
             }
         }
         true
@@ -2701,7 +2711,9 @@ impl PromotedStageCache {
                 && live(entry)
                 && entry.matches_tables(roots, table_slots)
             {
-                set.mru = way_idx as u8;
+                if set.mru != way_idx as u8 {
+                    set.mru = way_idx as u8;
+                }
                 return Some((set_idx, way_idx));
             }
         }
@@ -2741,16 +2753,20 @@ impl PromotedStageCache {
         let live = |entry: &PromotedStageEntry| {
             entry.persistent_gen == persistent_gen && (!entry.uses_transient || entry.transient_gen == transient_gen)
         };
-        let matching = set.ways.iter().position(|entry| {
-            live(entry)
-                && entry.stage_ptr == stage_ptr
+        let mut vacant = None;
+        let matching = set.ways.iter().enumerate().position(|(i, entry)| {
+            if !live(entry) {
+                vacant.get_or_insert(i);
+                return false;
+            }
+            entry.stage_ptr == stage_ptr
                 && entry.pso_raw == pso_raw
                 && entry.compute == compute
                 && entry.table_count == pending.table_count
                 && entry.tables[..tables.len()] == *tables
         });
         let way_idx = matching
-            .or_else(|| set.ways.iter().position(|entry| !live(entry)))
+            .or(vacant)
             .unwrap_or_else(|| usize::from(set.mru ^ 1));
         let dst = &mut set.ways[way_idx];
         dst.persistent_gen = persistent_gen;
@@ -6585,9 +6601,12 @@ impl Sent {
             let param = pending.trailing_zeros();
             pending &= pending - 1;
             if let Some((kind, value)) = self.pending(compute, param) {
+                // The cached value is already current. Only the host needs
+                // a forced replay, so don't probe and update the slot again.
+                self.dirty[bp] &= !(1u64 << param);
                 // SAFETY: visited only contains views and tables set on this
                 // open list under this signature and held through execution.
-                unsafe { self.set(list, compute, param, kind, value) };
+                unsafe { Self::emit(list, compute, param, kind, value) };
             }
         }
     }
@@ -6674,12 +6693,20 @@ impl Sent {
     #[inline]
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         use crate::tablefill::{N, add};
-        let table = kind == Arg::Table;
         if !self.update(compute, param, kind, value) {
-            add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
+            add(if kind == Arg::Table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
-        add(if table { N::RootTables } else { N::RootViews }, 1);
+        // SAFETY: same requirements as set.
+        unsafe { Self::emit(list, compute, param, kind, value) };
+    }
+
+    /// # Safety
+    /// As for Self::set, with the cache already updated.
+    #[inline]
+    unsafe fn emit(list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        use crate::tablefill::{N, add};
+        add(if kind == Arg::Table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
         // SAFETY: the caller's.
         unsafe {
@@ -8763,7 +8790,7 @@ impl State {
         let promoted_cache_on = promoted_stage_cache_enabled() && !crate::shows::stale_any();
         #[cfg(not(feature = "diagnostics"))]
         let promoted_cache_on = promoted_stage_cache_enabled();
-        let pso_raw = p.pso.as_raw() as usize;
+        let pso_raw = pso;
         let mut writes_buffers = false;
         for (stage_i, stage) in p.stages.iter().enumerate() {
             if fast_bind {
@@ -8850,7 +8877,11 @@ impl State {
             } else {
                 None
             };
-            self.sent.sync_epochs(compute, epochs(), || p.static_data_params);
+            // The list cannot change mid-bind. Only static parameters
+            // need to observe writes between stages.
+            if p.static_data_params != 0 {
+                self.sent.sync_epochs(compute, epochs(), || p.static_data_params);
+            }
             let has_promoted_views = !stage.promoted_table_srvs.is_empty()
                 || stage.promoted_bundle.is_some()
                 || !stage.promoted_table_uavs.is_empty()
@@ -9276,7 +9307,9 @@ impl State {
                     }
                 }
             }
-            if let Some(pending) = &pending_cache {
+            if let Some(pending) = &pending_cache && !pending.all_steady {
+                fast_bind = false;
+            } else if let Some(pending) = &pending_cache {
                 // Resolving arguments can refresh buffers, write textures or
                 // publish new descriptors. Recheck the list and stage before
                 // certifying these addresses for either cache.
@@ -9358,8 +9391,10 @@ impl State {
         {
             return false;
         }
-        self.sent.sync_epochs(compute, epochs(), || p.static_data_params);
-        self.sent.finish(list, compute);
+        if p.static_data_params != 0 {
+            self.sent.sync_epochs(compute, epochs(), || p.static_data_params);
+            self.sent.finish(list, compute);
+        }
         if fast_bind && snapshot == Some(key(self)) {
             self.bind_cache[ci].key = snapshot;
             self.bind_cache[ci].dirty_slots = 0;
@@ -12182,7 +12217,13 @@ impl State {
             pending = Some((scope, idx));
         }
         let mut inline: BundleSlots = [u32::MAX; BUNDLE_INLINE];
-        let mut wide = Vec::new();
+        // Bundle resolution precedes user data assembly. Share its scratch
+        // for sparse spans, keeping the common inline case local.
+        let mut wide = if usize::from(bundle.count) > BUNDLE_INLINE {
+            std::mem::take(&mut self.scratch.values)
+        } else {
+            Vec::new()
+        };
         let slots = bundle_slots(bundle.count, &mut inline, &mut wide);
         // Cache only the bundle's contribution, never shifts from earlier roots.
         let mut shifts = 0;
@@ -12236,6 +12277,9 @@ impl State {
                 Some(first)
             })?
         };
+        if usize::from(bundle.count) > BUNDLE_INLINE {
+            self.scratch.values = wide;
+        }
         if *steady_out && let Some((scope, idx)) = pending && self.bundle_scope(list, heap_key) == Some(scope) {
             self.bundle_records.insert(idx, bundle, records, first, shifts);
         }
@@ -19923,6 +19967,19 @@ mod promoted_stage_cache_tests {
         assert_eq!(state.bundle_cache.copies.len(), 1);
         assert_eq!(state.bundle_cache.pool, [3, 9]);
         assert_eq!(holds, [9]);
+    }
+
+    #[test]
+    fn wide_bundle_scratch_drops_previous_slots_without_reallocating() {
+        let mut inline = [u32::MAX; BUNDLE_INLINE];
+        let mut wide = vec![7; 255];
+        let ptr = wide.as_ptr();
+        for count in [49, 255, 50] {
+            let slots = bundle_slots(count, &mut inline, &mut wide);
+            assert_eq!(slots.as_ptr(), ptr);
+            assert_eq!(slots, vec![u32::MAX; usize::from(count)]);
+            slots.fill(42);
+        }
     }
 
     #[test]

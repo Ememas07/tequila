@@ -3253,40 +3253,41 @@ fn execute_indirect_back(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    // Unsupported signatures only need the source for the drop warning.
-    let counter_resource = if args.len() == 1 { count } else { std::ptr::null() };
-    let (source, counter) = indirect_buffers(arguments, offset, counter_resource, count_offset, crate::resource::buffer_bytes);
-    if let [[kind, ..]] = args {
-        const DISPATCH: u32 = 2;
-        const DISPATCH_SINGLE: u32 = 105;
-        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        let spec = (kind, stride, max);
-        let records = source
-            .filter(|_| count.is_null() || counter.is_some())
-            .and_then(|src| crate::indirect::records(spec, src, counter));
-        // A valid zero-count command reads no argument records and cannot
-        // affect a query. In particular, offset == width needs no shadow.
-        if max == 0 && records.is_some() {
-            return;
+    let [[kind, ..]] = args else {
+        // Unsupported signatures only need the source for the drop warning.
+        let (source, _) = indirect_buffers(arguments, offset, std::ptr::null(), 0, crate::resource::buffer_bytes);
+        return dropped_indirect(signature, stride, args, max, source, offset, !count.is_null());
+    };
+    let (source, counter) = indirect_buffers(arguments, offset, count, count_offset, crate::resource::buffer_bytes);
+    const DISPATCH: u32 = 2;
+    const DISPATCH_SINGLE: u32 = 105;
+    let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+    let spec = (kind, stride, max);
+    let records = source
+        .filter(|_| count.is_null() || counter.is_some())
+        .and_then(|src| crate::indirect::records(spec, src, counter));
+    // A valid zero-count command reads no argument records and cannot
+    // affect a query. In particular, offset == width needs no shadow.
+    if max == 0 && records.is_some() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if records.is_none() {
+        crate::pipeline::note_why(format!(
+            "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
+            source.map(|b| b.width),
+            counter.map(|b| b.width),
+        ));
+    }
+    let mut ran = false;
+    with_back_state(back, |list, s| {
+        ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
+        if kind != DISPATCH {
+            s.queried(list, ran);
         }
-        #[cfg(feature = "diagnostics")]
-        if records.is_none() {
-            crate::pipeline::note_why(format!(
-                "invalid indirect buffers: kind {kind}, stride {stride}, max {max}, offset {offset}, width {:?}, count offset {count_offset}, count width {:?}",
-                source.map(|b| b.width),
-                counter.map(|b| b.width),
-            ));
-        }
-        let mut ran = false;
-        with_back_state(back, |list, s| {
-            ran = records.is_some_and(|r| s.execute_indirect(list, spec, r));
-            if kind != DISPATCH {
-                s.queried(list, ran);
-            }
-        });
-        if ran {
-            return;
-        }
+    });
+    if ran {
+        return;
     }
     dropped_indirect(signature, stride, args, max, source, offset, !count.is_null());
 }

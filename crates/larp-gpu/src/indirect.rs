@@ -542,10 +542,19 @@ pub(crate) fn records(
     arguments: Buffer,
     count: Option<Buffer>,
 ) -> Option<Records> {
-    let bytes = record_bytes(spec, arguments.offset, count.map(|b| b.offset))?;
+    let Some(b) = count else {
+        let bytes = record_bytes(spec, arguments.offset, None)?;
+        return Some(Records {
+            buffer_start: arguments.base,
+            address: arguments.address(bytes)?,
+            bytes,
+            counter: None,
+        });
+    };
+    let bytes = record_bytes(spec, arguments.offset, Some(b.offset))?;
     // For a shared range, checking the farther end proves both addresses
     // fit. Equal bases alone aren't enough: aliases may have different widths.
-    if let Some(b) = count && b.base == arguments.base && b.width == arguments.width {
+    if b.base == arguments.base && b.width == arguments.width {
         let end = arguments.offset.checked_add(bytes)?.max(b.offset.checked_add(4)?);
         Buffer { offset: 0, ..arguments }.address(end)?;
         return Some(Records {
@@ -559,10 +568,7 @@ pub(crate) fn records(
         buffer_start: arguments.base,
         address: arguments.address(bytes)?,
         bytes,
-        counter: match count {
-            Some(b) => Some(b.address(4)?),
-            None => None,
-        },
+        counter: Some(b.address(4)?),
     })
 }
 
