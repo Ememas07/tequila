@@ -2045,6 +2045,13 @@ fn presents_landed(last: u64) {
 
 /// For the frame-rate line: [`PresentsAhead`].
 fn presents_ahead_line() {
+    let paced_waits = PACED_WAITS.swap(0, Ordering::Relaxed);
+    if paced_waits > 0 {
+        tracing::debug!(
+            paced_waits,
+            "present pacer: waits capping non-Reflex presents in flight"
+        );
+    }
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
     if p.presents == 0 {
@@ -18395,7 +18402,29 @@ impl HostList {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         let deferred = self.deferred();
-        for step in &deferred.copies {
+        const STEP_PREFETCH_AHEAD: usize = 6;
+        let steps = deferred.copies.as_slice();
+        let mut pf_idx = 0usize;
+        let mut pf_armed = 0usize;
+        let prefetch_steps = |pf_idx: &mut usize, pf_armed: &mut usize, min_idx: usize| {
+            *pf_idx = (*pf_idx).max(min_idx);
+            while *pf_armed < STEP_PREFETCH_AHEAD && *pf_idx < steps.len() {
+                match steps[*pf_idx] {
+                    Step::Fill(_, src, len, _) | Step::HostRead(src, len, _) => {
+                        crate::safecopy::prefetch_range(src as *const u8, len);
+                        *pf_armed += 1;
+                    }
+                    _ => {}
+                }
+                *pf_idx += 1;
+            }
+        };
+        prefetch_steps(&mut pf_idx, &mut pf_armed, 0);
+        for (step_idx, step) in steps.iter().enumerate() {
+            if matches!(step, Step::Fill(..) | Step::HostRead(..)) {
+                pf_armed = pf_armed.saturating_sub(1);
+                prefetch_steps(&mut pf_idx, &mut pf_armed, step_idx + 1);
+            }
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -19476,9 +19505,12 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 }
 
 const BUFFERS: u32 = 3;
+const MIN_BUFFERS: u32 = 2;
+
+static PACED_WAITS: AtomicU64 = AtomicU64::new(0);
 
 fn plain_buffers(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(BUFFERS.into()).clamp(2, 4) as u32
+    raw.and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(BUFFERS.into()).clamp(MIN_BUFFERS as i64, 4) as u32
 }
 
 fn buffers() -> u32 {
@@ -19487,6 +19519,45 @@ fn buffers() -> u32 {
     } else {
         static COUNT: OnceLock<u32> = OnceLock::new();
         *COUNT.get_or_init(|| plain_buffers(std::env::var("LARP_SWAP_BUFFERS").ok().as_deref()))
+    }
+}
+
+fn paced_in_flight_with(
+    streamline: bool,
+    fg_off: bool,
+    reflex_frame: u64,
+    ask: impl FnOnce() -> u32,
+) -> Option<usize> {
+    if streamline || !fg_off || reflex_frame != 0 {
+        return None;
+    }
+    let asked = ask();
+    (asked > MIN_BUFFERS).then(|| (asked - MIN_BUFFERS) as usize)
+}
+
+fn paced_in_flight(streamline: bool, xefg: bool) -> Option<usize> {
+    let fg_off = !xefg && crate::dlssfg::generated_each() == 0;
+    paced_in_flight_with(streamline, fg_off, crate::reflex::presenting_frame(), buffers)
+}
+
+fn excess_flight(
+    flights: &mut std::collections::VecDeque<u64>,
+    finished: u64,
+    most: usize,
+) -> Option<u64> {
+    while flights.front().is_some_and(|&f| f <= finished) {
+        flights.pop_front();
+    }
+    if most == 0 || flights.len() < most {
+        return None;
+    }
+    flights.pop_front()
+}
+
+fn pace_presents(flights: &mut std::collections::VecDeque<u64>, most: usize) {
+    while let Some(oldest) = excess_flight(flights, FINISHED.load(Ordering::Acquire), most) {
+        PACED_WAITS.fetch_add(1, Ordering::Relaxed);
+        relay_wait(WHY_SYNC, |_| FINISHED.load(Ordering::Acquire) >= oldest);
     }
 }
 
@@ -19715,8 +19786,17 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// In-flight presents tracked while host pacing is active (Reflex and
+    /// frame generation off).
+    paced: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        METER_REPORTS.finish(METER_REPORT_FLUSH);
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -19949,13 +20029,12 @@ impl Meter {
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
-    fn intervals_line(&mut self) {
+    fn intervals_line(mut times: Vec<u32>) {
         static REPORT_RT: OnceLock<bool> = OnceLock::new();
         if *REPORT_RT.get_or_init(|| crate::renderopt::enabled("LARP_FRAME_BENCH")) {
             let (redirected_builds, paired_copies) = crate::rt::build_activity();
             tracing::info!(redirected_builds, paired_copies, "cumulative ray tracing activity since startup");
         }
-        let mut times = std::mem::take(&mut self.intervals);
         frame_times_out(&times);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -19980,8 +20059,6 @@ impl Meter {
                 times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
         }
-        times.clear();
-        self.intervals = times;
     }
 
     /// Counts a presented frame.
@@ -20297,170 +20374,61 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
-            self.intervals_line();
-            crate::submitahead::line(std::mem::take(&mut self.submit_ahead_frames) as f64);
-            crate::reflex::line();
+            let intervals = std::mem::take(&mut self.intervals);
+            let submit_ahead_frames = std::mem::take(&mut self.submit_ahead_frames);
+            let small_taken: [f64; 2] = std::array::from_fn(|i| {
+                crate::shadow::SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames
+            });
+            let merge_settles: [f64; 4] = std::array::from_fn(|i| {
+                crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames
+            });
+            let heap_pass_why = [0, 1, 2, 3, 4]
+                .map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let freed_slots = [0, 1]
+                .map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             #[cfg(feature = "diagnostics")]
-            crate::descriptor::makings_line();
+            let copy_stats_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             #[cfg(feature = "diagnostics")]
-            tracing::debug!(
-                "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
-                slow[0] as f64 / frames,
-                slow[1] as f64 / 1e3 / frames,
-                slow[2] as f64 / 1e3
-            );
-            {
-                use crate::shadow::SMALL;
-                let taken: [f64; 2] = std::array::from_fn(|i| SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let merge: [f64; 4] =
-                    std::array::from_fn(|i| crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                tracing::debug!(
-                    "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
-                     PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
-                     settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
-                     write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
-                     copies in the card's memory {:.2}",
-                    SMALL[0].load(Ordering::Relaxed),
-                    taken[0],
-                    taken[1],
-                    merge[0],
-                    merge[1],
-                    merge[2],
-                    merge[3],
-                );
-            }
-            {
-                let per_frame = |i: usize| card[i] as f64 / frames;
-                tracing::debug!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
-                     {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
-                     ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
-                    card[7],
-                    card[8] >> 20,
-                    card[9] >> 20,
-                    per_frame(0) / 1e6,
-                    per_frame(1),
-                    per_frame(2),
-                    per_frame(3),
-                    per_frame(4) / 1e6,
-                    per_frame(5),
-                    per_frame(6) / 1e3
-                );
-            }
-            crate::made::log(frames);
-            crate::allocators::log(frames);
-            {
-                let why = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                let freed = [0, 1].map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
-                // The sweep is a diagnostics build's (`crate::draw`'s pass).
+            self.plots.taken(&TAKEN_BY_LINES);
+            let report = MeterReport {
+                intervals,
+                submit_ahead_frames,
+                frames,
+                fps,
+                ms,
+                cpu,
+                copy_ms,
+                copy_mb,
+                gpu,
+                back_ms,
+                back_mb,
+                draws,
+                dropped,
+                indirect,
+                picked,
+                picked_ms,
+                picked_views,
+                picked_copies,
+                twin_to_depth,
+                twin_to_colour,
+                planes,
+                card,
+                small_taken,
+                merge_settles,
+                heap_pass_why,
+                freed_slots,
                 #[cfg(feature = "diagnostics")]
-                let sweep = {
-                    let found = [0, 1, 2, 3, 4].map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
-                    format!(
-                        "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
-                         whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
-                         with another copy, {} reading another range of the same copy",
-                        why[4], found[0], found[1], found[2], found[3], found[4],
-                    )
-                };
-                #[cfg(not(feature = "diagnostics"))]
-                let sweep = "no sweep in this build";
-                tracing::debug!(
-                    "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
-                     view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
-                     {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
-                     written)",
-                    why[0],
-                    why[1],
-                    why[2],
-                    why[3],
-                    freed[0],
-                    freed[1],
-                );
-            }
-            tracing::debug!(
-                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
-                placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
-                refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
-            );
-            tracing::debug!(
-                "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
-                 {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
-                 one; per frame: twin copies {twin_to_depth:.1} into depth textures and {twin_to_colour:.1} into twins, \
-                 depth planes drawn from their twins {planes:.1}; depth planes not given back to a twin, so far: {}; \
-                 pairs with a plane pass proved behind the pass (LARP_TWIN_OPT), so far: {}, their copies left out: {}; \
-                 plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}; pairs with a plane pass \
-                 proved behind the copy into their twins (LARP_TWIN_SKIP_CLEAN), so far: {}; twin copies left out as \
-                 no unordered view of the twin was made (LARP_TWIN_ASKED_GATE), so far: {} in, {} out; plane passes \
-                 drawn from the title's view heap (LARP_PLANE_MAIN_HEAP), so far: {}, from their own: {};                  barrier calls left out by batching twin transitions (LARP_TWIN_BATCH_BARRIERS), so far: {}; title                  barrier calls naming a twin queued with the pending batch (LARP_TWIN_COALESCE), so far: {}",
-                crate::resource::TWINS[0].load(Ordering::Relaxed),
-                crate::resource::TWINS[1].load(Ordering::Relaxed),
-                crate::resource::PLANES[1].load(Ordering::Relaxed),
-                TWIN_OPT_PROVED[0].load(Ordering::Relaxed),
-                TWIN_OPT_PROVED[1].load(Ordering::Relaxed),
-                TWIN_FAST_FOLDED.load(Ordering::Relaxed),
-                TWIN_SKIP_CLEAN_PROVED.load(Ordering::Relaxed),
-                TWIN_GATED[0].load(Ordering::Relaxed),
-                TWIN_GATED[1].load(Ordering::Relaxed),
-                PLANE_PASS_HEAPS[0].load(Ordering::Relaxed),
-                PLANE_PASS_HEAPS[1].load(Ordering::Relaxed),
-                TWIN_BATCHED.load(Ordering::Relaxed),
-                crate::barriers::TWIN_CALLS_QUEUED.load(Ordering::Relaxed),
-                du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
-                du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
-                du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
-                du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
-            );
-            tracing::debug!(
-                "list upload buffers (LARP_UPLOAD_POOL), so far: {} taken from the pool, {} made for it, {} given \
-                 back, {} let go; {:.1} MB in the pool",
-                UPLOAD_POOL.stats[0].load(Ordering::Relaxed),
-                UPLOAD_POOL.stats[1].load(Ordering::Relaxed),
-                UPLOAD_POOL.stats[2].load(Ordering::Relaxed),
-                UPLOAD_POOL.stats[3].load(Ordering::Relaxed),
-                UPLOAD_POOL.bytes.load(Ordering::Relaxed) as f64 / 1e6,
-            );
-            tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
-                 on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
-                 {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
-                making = crate::pipeline::making(),
-            );
-            tracing::debug!(
-                "so far: title barrier calls joined to a pending batch whose globals cover theirs {}, legacy UAV                  barriers left out or joined to the enhanced batch {} (LARP_LIST_START_DEDUP); clears of whole                  render target views {} and depth views {} for covering rectangles (LARP_S3_FAST_CLEAR); texture-then-global                  barrier calls joined {} (LARP_COALESCE_MIXED_BARRIERS); empty state-only thin lists never translated {};                  discarded alias-pool textures zeroed {} (LARP_DISCARD_ZERO)",
-                crate::barriers::LIST_START_DEDUPED[0].load(Ordering::Relaxed),
-                crate::barriers::LIST_START_DEDUPED[1].load(Ordering::Relaxed),
-                crate::barriers::S3_FAST_CLEARS[0].load(Ordering::Relaxed),
-                crate::barriers::S3_FAST_CLEARS[1].load(Ordering::Relaxed),
-                crate::barriers::MIXED_COALESCED.load(Ordering::Relaxed),
-                crate::list::empty_lists_elided(),
-                crate::barriers::DISCARD_ZEROED.load(Ordering::Relaxed),
-            );
-            crate::cardzones::report();
-            #[cfg(not(feature = "diagnostics"))]
-            crate::rt::completeness(frames);
-            crate::queue::forced_report(frames);
-            crate::mip_bias::report();
-            if let Some(report) = ON_EVERY_REPORT.get() {
-                report();
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
-                let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                for report in reports {
-                    report();
-                }
-                self.plots.taken(&TAKEN_BY_LINES);
-                for (why, n) in drops.iter().take(40) {
-                    tracing::debug!(
-                        "draws dropped without a host pipeline: {:.1} a frame, {why}",
-                        *n as f64 / frames
-                    );
-                }
+                copy_stats_frames,
+                #[cfg(feature = "diagnostics")]
+                slow,
+                #[cfg(feature = "diagnostics")]
+                drops,
+            };
+            if async_meter() {
+                METER_REPORTS.send(Box::new(move |lost, aborted| report.emit(lost, aborted)));
+            } else {
+                static NEVER_ABORTED: AtomicBool = AtomicBool::new(false);
+                report.emit(0, &NEVER_ABORTED);
             }
         }
         if self.caption.is_none() {
@@ -20794,6 +20762,12 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
+                let streamline = !xefg && crate::streamline::active();
+                let paced = paced_in_flight(streamline, xefg);
+                match paced {
+                    Some(most) => pace_presents(&mut p.paced, most),
+                    None => p.paced.clear(),
+                }
                 #[cfg(windows)]
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
@@ -20804,7 +20778,7 @@ impl Host {
                     p.hwnd,
                     &p.swap_chain,
                     flags,
-                    xefg || (crate::streamline::active() && crate::dlssfg::dlss_wanted()),
+                    xefg || (streamline && crate::dlssfg::dlss_wanted()),
                 );
                 let sync_interval = vblanks::effective_sync(base_sync, held);
                 let present_t0 = std::time::Instant::now();
@@ -20816,6 +20790,9 @@ impl Host {
                 vblanks::drain_swap_chain(&p.swap_chain, held);
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
+                    if paced.is_some() {
+                        p.paced.push_back(flown);
+                    }
                 }
             }
             p.meter.frame(p.hwnd);
@@ -20981,6 +20958,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                paced: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
             })
@@ -25383,6 +25361,572 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+}
+
+/// Move the 5-second frame-meter report onto a dedicated background thread so
+/// `Present` never waits on telemetry formatting, callbacks, DXGI queries, or
+/// stderr/file flushes (`LARP_ASYNC_METER`, default ON; `=0|off|false|no`
+/// disables).
+fn parse_async_meter(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    })
+}
+
+fn async_meter() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_async_meter(std::env::var("LARP_ASYNC_METER").ok().as_deref()))
+}
+
+type ReportJob = Box<dyn FnOnce(u64, &AtomicBool) + Send + 'static>;
+
+struct ReporterState {
+    queue: std::collections::VecDeque<ReportJob>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    active: bool,
+    draining: bool,
+    spawn_failed: bool,
+}
+
+impl ReporterState {
+    const fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            worker: None,
+            active: false,
+            draining: false,
+            spawn_failed: false,
+        }
+    }
+}
+
+struct Reporter {
+    state: Mutex<ReporterState>,
+    wake: std::sync::Condvar,
+    aborted: AtomicBool,
+    lost: AtomicU64,
+}
+
+static METER_REPORTS: Reporter = Reporter::new();
+
+const METER_REPORT_THREAD: &str = "larp-meter-report";
+const METER_REPORT_ROOM: usize = 4;
+const METER_REPORT_FLUSH: std::time::Duration = std::time::Duration::from_millis(250);
+const METER_REPORT_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+
+impl Reporter {
+    const fn new() -> Self {
+        Reporter {
+            state: Mutex::new(ReporterState::new()),
+            wake: std::sync::Condvar::new(),
+            aborted: AtomicBool::new(false),
+            lost: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ReporterState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn send(&'static self, job: ReportJob) {
+        let mut state = match self.state.try_lock() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.lost.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        };
+        if state.draining || state.spawn_failed || state.queue.len() >= METER_REPORT_ROOM {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if state.worker.is_none() {
+            match std::thread::Builder::new()
+                .name(METER_REPORT_THREAD.into())
+                .spawn(move || self.work())
+            {
+                Ok(h) => state.worker = Some(h),
+                Err(_) => {
+                    state.spawn_failed = true;
+                    self.lost.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+        }
+        state.queue.push_back(job);
+        self.wake.notify_one();
+    }
+
+    fn work(&self) {
+        #[cfg(windows)]
+        let _thread = ReportThread::enter();
+        while let Some(job) = self.next() {
+            job(self.lost.swap(0, Ordering::Relaxed), &self.aborted);
+            let mut state = self.lock();
+            state.active = false;
+            self.wake.notify_all();
+        }
+    }
+
+    fn next(&self) -> Option<ReportJob> {
+        let mut state = self.lock();
+        loop {
+            if self.aborted.load(Ordering::SeqCst) {
+                return None;
+            }
+            if let Some(job) = state.queue.pop_front() {
+                state.active = true;
+                return Some(job);
+            }
+            if state.draining {
+                return None;
+            }
+            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish(&self, within: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let handle = {
+            let mut state = self.lock();
+            state.draining = true;
+            self.wake.notify_all();
+            loop {
+                if state.queue.is_empty() && !state.active {
+                    break state.worker.take();
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    self.aborted.store(true, Ordering::SeqCst);
+                    self.wake.notify_all();
+                    return false;
+                }
+                state = self
+                    .wake
+                    .wait_timeout(state, METER_REPORT_POLL.min(left))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        };
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn finish_then(&self, within: std::time::Duration, summary: impl FnOnce()) {
+        if self.finish(within) {
+            summary();
+        }
+    }
+}
+
+fn lost_reports_line(lost: u64) {
+    if lost > 0 {
+        tracing::warn!(
+            "frame meter: {lost} reports dropped since the last one written (the report thread was behind)"
+        );
+    }
+}
+
+#[cfg(windows)]
+struct ReportThread {
+    uninit: Option<unsafe extern "system" fn()>,
+}
+
+#[cfg(windows)]
+impl ReportThread {
+    fn enter() -> Self {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        type CoInit = unsafe extern "system" fn(*const std::ffi::c_void, u32) -> i32;
+        type CoUninit = unsafe extern "system" fn();
+        const COINIT_MULTITHREADED: u32 = 0;
+        // SAFETY: priority hint on our dedicated report thread.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        // SAFETY: ole32 loaded from System32; NUL-terminated export names.
+        let uninit = unsafe {
+            let dll: Vec<u16> = "ole32.dll".encode_utf16().chain([0]).collect();
+            let module = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if module.is_null() {
+                None
+            } else {
+                let init = GetProcAddress(module, c"CoInitializeEx".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, CoInit>(f));
+                let uninit = GetProcAddress(module, c"CoUninitialize".as_ptr().cast())
+                    .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, CoUninit>(f));
+                match (init, uninit) {
+                    (Some(init), Some(uninit)) if init(std::ptr::null(), COINIT_MULTITHREADED) >= 0 => {
+                        Some(uninit)
+                    }
+                    _ => None,
+                }
+            }
+        };
+        ReportThread { uninit }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ReportThread {
+    fn drop(&mut self) {
+        if let Some(uninit) = self.uninit {
+            // SAFETY: paired with successful `CoInitializeEx` on this same thread.
+            unsafe { uninit() };
+        }
+    }
+}
+
+struct MeterReport {
+    intervals: Vec<u32>,
+    submit_ahead_frames: u64,
+    frames: f64,
+    fps: f64,
+    ms: f64,
+    cpu: f64,
+    copy_ms: f64,
+    copy_mb: f64,
+    gpu: f64,
+    back_ms: f64,
+    back_mb: f64,
+    draws: f64,
+    dropped: f64,
+    indirect: f64,
+    picked: f64,
+    picked_ms: f64,
+    picked_views: f64,
+    picked_copies: f64,
+    twin_to_depth: f64,
+    twin_to_colour: f64,
+    planes: f64,
+    card: [u64; 10],
+    small_taken: [f64; 2],
+    merge_settles: [f64; 4],
+    heap_pass_why: [f64; 5],
+    freed_slots: [f64; 2],
+    #[cfg(feature = "diagnostics")]
+    copy_stats_frames: f64,
+    #[cfg(feature = "diagnostics")]
+    slow: [u64; 3],
+    #[cfg(feature = "diagnostics")]
+    drops: Vec<(String, u64)>,
+}
+
+impl MeterReport {
+    #[inline(never)]
+    fn emit(self, lost: u64, aborted: &AtomicBool) {
+        if aborted.load(Ordering::SeqCst) {
+            return;
+        }
+        lost_reports_line(lost);
+        let frames = self.frames;
+        Meter::intervals_line(self.intervals);
+        crate::submitahead::line(self.submit_ahead_frames as f64);
+        crate::reflex::line();
+        #[cfg(feature = "diagnostics")]
+        crate::descriptor::makings_line();
+        #[cfg(feature = "diagnostics")]
+        tracing::debug!(
+            "write-watch askings of a millisecond or more: {:.1} a frame, {:.1} ms a frame; the longest asking {:.1} ms",
+            self.slow[0] as f64 / frames,
+            self.slow[1] as f64 / 1e3 / frames,
+            self.slow[2] as f64 / 1e3
+        );
+        {
+            use crate::shadow::SMALL;
+            let taken = self.small_taken;
+            let merge = self.merge_settles;
+            tracing::debug!(
+                "small title buffers' copies (under the least size of a copy in the card's memory) alive: {} in the \
+                 PC's memory; per frame: {:.0} asked for in the card's memory, {:.0} in the PC's memory only; \
+                 settles asked by the merge of title bytes under flights' writes, per frame, by why: not \
+                 write-watched {:.2}, the journal could not say {:.2}, no snapshot {:.2}, too many changed runs for \
+                 copies in the card's memory {:.2}",
+                SMALL[0].load(Ordering::Relaxed),
+                taken[0],
+                taken[1],
+                merge[0],
+                merge[1],
+                merge[2],
+                merge[3],
+            );
+        }
+        {
+            let per_frame = |i: usize| self.card[i] as f64 / frames;
+            tracing::debug!(
+                "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                 {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
+                 ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
+                self.card[7],
+                self.card[8] >> 20,
+                self.card[9] >> 20,
+                per_frame(0) / 1e6,
+                per_frame(1),
+                per_frame(2),
+                per_frame(3),
+                per_frame(4) / 1e6,
+                per_frame(5),
+                per_frame(6) / 1e3
+            );
+        }
+        crate::made::log(frames);
+        crate::allocators::log(frames);
+        {
+            let why = self.heap_pass_why;
+            let freed = self.freed_slots;
+            // The sweep is a diagnostics build's (`crate::draw`'s pass).
+            #[cfg(feature = "diagnostics")]
+            let sweep = {
+                let found = [0, 1, 2, 3, 4]
+                    .map(|i| crate::draw::HEAP_SWEEP_FOUND[i].load(Ordering::Relaxed));
+                format!(
+                    "{:.0} as the sweep's share; slots the sweep found changed that none of those had named, so far: {} \
+                     whose view had ended, {} whose memory has no copy any more, {} with a copy where there was none, {} \
+                     with another copy, {} reading another range of the same copy",
+                    why[4], found[0], found[1], found[2], found[3], found[4],
+                )
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let sweep = "no sweep in this build";
+            tracing::debug!(
+                "buffer views picked by index, looked at per frame by what named them: {:.0} written, {:.0} whose \
+                 view a release ended, {:.0} whose memory's host copies changed, {:.0} in a pass over all of them, \
+                 {sweep}; view slots the title freed per frame: {:.0}, {:.0} of them holding a buffer view (named as \
+                 written)",
+                why[0],
+                why[1],
+                why[2],
+                why[3],
+                freed[0],
+                freed[1],
+            );
+        }
+        tracing::debug!(
+            "heap buffer views picked by index per frame: {:.1} passes, {:.1} ms, {:.0} \
+             buffer views looked at, {:.0} host copies refreshed; texture slots written so far: {placed} \
+             placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+            self.picked,
+            self.picked_ms,
+            self.picked_views,
+            self.picked_copies,
+            placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
+            objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
+            refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+        );
+        tracing::debug!(
+            "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \
+             {du2} times, unordered views refused {du3} times; depth twins: {} alive, {} depth textures left without \
+             one; per frame: twin copies {:.1} into depth textures and {:.1} into twins, \
+             depth planes drawn from their twins {:.1}; depth planes not given back to a twin, so far: {}; \
+             pairs with a plane pass proved behind the pass (LARP_TWIN_OPT), so far: {}, their copies left out: {}; \
+             plane passes ended in the depth-write layout (LARP_TWIN_FAST), so far: {}; pairs with a plane pass \
+             proved behind the copy into their twins (LARP_TWIN_SKIP_CLEAN), so far: {}; twin copies left out as \
+             no unordered view of the twin was made (LARP_TWIN_ASKED_GATE), so far: {} in, {} out; plane passes \
+             drawn from the title's view heap (LARP_PLANE_MAIN_HEAP), so far: {}, from their own: {};                  barrier calls left out by batching twin transitions (LARP_TWIN_BATCH_BARRIERS), so far: {}; title                  barrier calls naming a twin queued with the pending batch (LARP_TWIN_COALESCE), so far: {}",
+            crate::resource::TWINS[0].load(Ordering::Relaxed),
+            crate::resource::TWINS[1].load(Ordering::Relaxed),
+            self.twin_to_depth,
+            self.twin_to_colour,
+            self.planes,
+            crate::resource::PLANES[1].load(Ordering::Relaxed),
+            TWIN_OPT_PROVED[0].load(Ordering::Relaxed),
+            TWIN_OPT_PROVED[1].load(Ordering::Relaxed),
+            TWIN_FAST_FOLDED.load(Ordering::Relaxed),
+            TWIN_SKIP_CLEAN_PROVED.load(Ordering::Relaxed),
+            TWIN_GATED[0].load(Ordering::Relaxed),
+            TWIN_GATED[1].load(Ordering::Relaxed),
+            PLANE_PASS_HEAPS[0].load(Ordering::Relaxed),
+            PLANE_PASS_HEAPS[1].load(Ordering::Relaxed),
+            TWIN_BATCHED.load(Ordering::Relaxed),
+            crate::barriers::TWIN_CALLS_QUEUED.load(Ordering::Relaxed),
+            du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
+            du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
+            du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
+            du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
+        );
+        tracing::debug!(
+            "list upload buffers (LARP_UPLOAD_POOL), so far: {} taken from the pool, {} made for it, {} given \
+             back, {} let go; {:.1} MB in the pool",
+            UPLOAD_POOL.stats[0].load(Ordering::Relaxed),
+            UPLOAD_POOL.stats[1].load(Ordering::Relaxed),
+            UPLOAD_POOL.stats[2].load(Ordering::Relaxed),
+            UPLOAD_POOL.stats[3].load(Ordering::Relaxed),
+            UPLOAD_POOL.bytes.load(Ordering::Relaxed) as f64 / 1e6,
+        );
+        tracing::info!(
+            "{:.1} fps, {:.1} ms/frame ({:.1} ms preparing: copies {:.1} ms {:.1} MB; {:.1} ms \
+             on the GPU; {:.1} ms copying back {:.1} MB), {:.0} draws/frame; dropped per frame: \
+             {:.0} without a host pipeline ({making} being made), {:.0} indirect executions",
+            self.fps,
+            self.ms,
+            self.cpu,
+            self.copy_ms,
+            self.copy_mb,
+            self.gpu,
+            self.back_ms,
+            self.back_mb,
+            self.draws,
+            self.dropped,
+            self.indirect,
+            making = crate::pipeline::making(),
+        );
+        tracing::debug!(
+            "so far: title barrier calls joined to a pending batch whose globals cover theirs {}, legacy UAV                  barriers left out or joined to the enhanced batch {} (LARP_LIST_START_DEDUP); clears of whole                  render target views {} and depth views {} for covering rectangles (LARP_S3_FAST_CLEAR); texture-then-global                  barrier calls joined {} (LARP_COALESCE_MIXED_BARRIERS); empty state-only thin lists never translated {};                  discarded alias-pool textures zeroed {} (LARP_DISCARD_ZERO)",
+            crate::barriers::LIST_START_DEDUPED[0].load(Ordering::Relaxed),
+            crate::barriers::LIST_START_DEDUPED[1].load(Ordering::Relaxed),
+            crate::barriers::S3_FAST_CLEARS[0].load(Ordering::Relaxed),
+            crate::barriers::S3_FAST_CLEARS[1].load(Ordering::Relaxed),
+            crate::barriers::MIXED_COALESCED.load(Ordering::Relaxed),
+            crate::list::empty_lists_elided(),
+            crate::barriers::DISCARD_ZEROED.load(Ordering::Relaxed),
+        );
+        if aborted.load(Ordering::SeqCst) {
+            return;
+        }
+        crate::cardzones::report();
+        #[cfg(not(feature = "diagnostics"))]
+        crate::rt::completeness(frames);
+        crate::queue::forced_report(frames);
+        crate::mip_bias::report();
+        if let Some(report) = ON_EVERY_REPORT.get() {
+            report();
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::log(self.copy_stats_frames);
+            let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for report in reports {
+                report();
+            }
+            for (why, n) in self.drops.iter().take(40) {
+                tracing::debug!(
+                    "draws dropped without a host pipeline: {:.1} a frame, {why}",
+                    *n as f64 / frames
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pace_presents_tests {
+    use super::{BUFFERS, MIN_BUFFERS, excess_flight, paced_in_flight_with, plain_buffers};
+    use std::collections::VecDeque;
+
+    #[test]
+    fn plain_buffers_stay_between_two_and_four() {
+        assert_eq!(plain_buffers(None), BUFFERS);
+        assert_eq!(plain_buffers(Some("bad")), BUFFERS);
+        assert_eq!(plain_buffers(Some("0")), MIN_BUFFERS);
+        assert_eq!(plain_buffers(Some("2")), MIN_BUFFERS);
+        assert_eq!(plain_buffers(Some(" 3 ")), 3);
+        assert_eq!(plain_buffers(Some("9")), 4);
+    }
+
+    #[test]
+    fn a_present_waits_only_for_flights_past_the_cap() {
+        let mut flights = VecDeque::from([5, 7]);
+        assert_eq!(excess_flight(&mut flights, 4, 1), Some(5));
+        assert_eq!(flights, [7]);
+        assert_eq!(excess_flight(&mut flights, 7, 1), None);
+        assert!(flights.is_empty());
+        let mut two = VecDeque::from([10, 11]);
+        assert_eq!(excess_flight(&mut two, 9, 2), Some(10));
+        assert_eq!(excess_flight(&mut two, 9, 2), None);
+        let mut none = VecDeque::from([1, 2, 3]);
+        assert_eq!(excess_flight(&mut none, 0, 0), None);
+        assert_eq!(none.len(), 3);
+    }
+
+    #[test]
+    fn streamline_and_reflex_skip_host_pacing_and_default_caps_to_one() {
+        let mut asked = false;
+        assert_eq!(
+            paced_in_flight_with(true, true, 0, || {
+                asked = true;
+                3
+            }),
+            None
+        );
+        assert!(!asked, "Streamline must skip host pacing without querying buffers");
+        assert_eq!(paced_in_flight_with(false, false, 0, || 3), None);
+        assert_eq!(paced_in_flight_with(false, true, 42, || 3), None);
+        assert_eq!(
+            paced_in_flight_with(false, true, 0, || {
+                asked = true;
+                3
+            }),
+            Some(1)
+        );
+        assert!(asked);
+        assert_eq!(paced_in_flight_with(false, true, 0, || 2), None);
+        assert_eq!(paced_in_flight_with(false, true, 0, || 4), Some(2));
+    }
+}
+
+#[cfg(test)]
+mod async_meter_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn async_meter_is_on_by_default_and_respects_opt_out() {
+        assert!(parse_async_meter(None));
+        assert!(parse_async_meter(Some("")));
+        assert!(parse_async_meter(Some("1")));
+        assert!(parse_async_meter(Some("on")));
+        assert!(parse_async_meter(Some("true")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!parse_async_meter(Some(off)));
+        }
+    }
+
+    #[test]
+    fn reporter_drains_in_order_and_joins_cleanly() {
+        let r: &'static Reporter = Box::leak(Box::new(Reporter::new()));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for tag in 0..3u32 {
+            let s = Arc::clone(&seen);
+            r.send(Box::new(move |lost, _aborted| {
+                s.lock().unwrap().push((tag, lost));
+            }));
+        }
+        let summary_ran = Arc::new(AtomicBool::new(false));
+        let sr = Arc::clone(&summary_ran);
+        r.finish_then(Duration::from_secs(2), move || {
+            sr.store(true, Ordering::SeqCst);
+        });
+        assert!(summary_ran.load(Ordering::SeqCst));
+        assert!(r.lock().worker.is_none(), "JoinHandle must be joined on clean drain");
+        assert_eq!(*seen.lock().unwrap(), vec![(0, 0), (1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn reporter_bounds_wedged_job_and_never_hangs_shutdown() {
+        let r: &'static Reporter = Box::leak(Box::new(Reporter::new()));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        r.send(Box::new(move |_lost, _aborted| {
+            let _ = entered_tx.send(());
+            let _ = rx.recv();
+        }));
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let summary_ran = Arc::new(AtomicBool::new(false));
+        let sr = Arc::clone(&summary_ran);
+        r.finish_then(Duration::from_millis(25), move || {
+            sr.store(true, Ordering::SeqCst);
+        });
+        assert!(!summary_ran.load(Ordering::SeqCst), "wedged reporter must skip summary");
+        assert!(r.aborted.load(Ordering::SeqCst));
+        let _ = tx.send(());
     }
 }
 

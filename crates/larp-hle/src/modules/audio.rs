@@ -63,6 +63,7 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    locked: bool,
     /// Pinned packet ranges. Also serializes short writes to this allocation
     /// with pin registration and with each other, even for aliased rings.
     inputs: Mutex<Vec<Range<usize>>>,
@@ -70,6 +71,9 @@ struct Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
+        if self.locked {
+            unlock_audio_pages(self.host as *mut u8, self.size);
+        }
         // SAFETY: heap_alloc owns this allocation. Unmapping drops the heap's
         // Arc, but the storage survives until the last frame copy ends.
         unsafe { std::alloc::dealloc(self.host as *mut u8, self.layout) };
@@ -211,6 +215,96 @@ impl Heap {
     }
 }
 
+fn env_switch_on_value(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Whether APU heap blocks stay in the process's working set
+/// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
+/// heap; when a long session has paged most of larp's committed memory out,
+/// a burst of new voices (a camera move) waits on those pages and the mixer
+/// misses its deadline, which is heard as crackle. Locking the heap keeps
+/// those pages resident. Off until asked; at most 1 GiB is locked.
+fn audio_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_switch_on_value(std::env::var("LARP_AUDIO_LOCK").ok().as_deref()))
+}
+
+/// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
+static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const AUDIO_LOCK_CAP: usize = 1 << 30;
+
+/// Holds a newly allocated APU heap block in the working set; false if the
+/// switch is off, the cap is full, or Windows refused.
+fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+    if !audio_lock() || size == 0 {
+        return false;
+    }
+    let held = AUDIO_LOCKED.load(Ordering::Relaxed);
+    if held.saturating_add(size) > AUDIO_LOCK_CAP {
+        tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+        };
+        // Grow the working-set quota so VirtualLock can keep these pages.
+        // SAFETY: pseudo-handle for this process.
+        let process = unsafe { GetCurrentProcess() };
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: this process, and two outputs for its working-set quota.
+        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+        if got {
+            let need = size.saturating_mul(2).max(64 << 20);
+            let min = min.saturating_add(need);
+            let max = max.max(min).saturating_add(need);
+            // SAFETY: this process; the sizes are the current quota plus the block.
+            unsafe { SetProcessWorkingSetSize(process, min, max) };
+        }
+        // SAFETY: a heap block we just allocated, of `size` bytes.
+        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if ok {
+            AUDIO_LOCKED.fetch_add(size, Ordering::Relaxed);
+            if size >= 1 << 20 {
+                tracing::info!(
+                    mb = size >> 20,
+                    "audio heap kept in the working set (LARP_AUDIO_LOCK)"
+                );
+            }
+        } else {
+            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
+        }
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ptr;
+        false
+    }
+}
+
+fn unlock_audio_pages(ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
+        unsafe { VirtualUnlock(ptr.cast(), size) };
+        AUDIO_LOCKED.fetch_sub(size, Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, size);
+    }
+}
+
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     let layout = Layout::from_size_align(size.max(1), align.max(16)).ok()?;
@@ -219,16 +313,18 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
     // Large allocations must not block the mixer's mapping lookups.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     if ptr.is_null() {
-        heap.give_back(apu, apu + bytes);
+        HEAP.write().unwrap_or_else(|e| e.into_inner()).give_back(apu, apu + bytes);
         return None;
     }
+    let locked = lock_audio_pages(ptr, size);
+    let mut heap = HEAP.write().unwrap_or_else(|e| e.into_inner());
     let block = Arc::new(Block {
         host: ptr as usize,
         size,
         apu,
         layout,
+        locked,
         inputs: Mutex::new(Vec::new()),
     });
     heap.blocks.insert(block.host, block);
@@ -1396,7 +1492,11 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) {
                 _ => xma.disable(i),
             });
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            #[cfg(windows)]
+            scheduling::mixer_read();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0));
+        }
         _ => {}
     }
 }
@@ -1622,7 +1722,16 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
     S_OK
 }
 
+#[cfg(windows)]
+#[path = "audio/device.rs"]
+mod device;
+#[cfg(windows)]
+#[path = "audio/scheduling.rs"]
+pub(super) mod scheduling;
+
 pub(crate) fn module() -> HleModule {
+    #[cfg(windows)]
+    device::install();
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],
@@ -2052,5 +2161,20 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn audio_lock_is_off_until_asked() {
+        assert!(!env_switch_on_value(None));
+        assert!(!env_switch_on_value(Some("")));
+        assert!(!env_switch_on_value(Some("0")));
+        assert!(!env_switch_on_value(Some("off")));
+        assert!(!env_switch_on_value(Some("false")));
+        assert!(!env_switch_on_value(Some("no")));
+        assert!(env_switch_on_value(Some("1")));
+        assert!(env_switch_on_value(Some(" on ")));
+        assert!(env_switch_on_value(Some("TRUE")));
+        assert!(env_switch_on_value(Some("yes")));
+        assert!(!lock_audio_pages(std::ptr::null_mut(), 0));
     }
 }
