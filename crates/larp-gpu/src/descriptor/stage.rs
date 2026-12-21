@@ -1335,6 +1335,34 @@ fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
+/// Whether lookahead prefetching during table builds is enabled
+/// (`LARP_STAND_PREFETCH`, default on; `0`/`off`/`false`/`no` disables).
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn stand_prefetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_STAND_PREFETCH"))
+}
+
+/// The same indexed entries as the quick path, without making a page or
+/// following an entry's revocable view pointer. Frame sets have no entry.
+#[cfg(target_arch = "x86_64")]
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks both indices and acquires a published,
+        // permanently owned page. The hint addresses the 64-byte Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
+}
+
 /// Whether the entry key `key` answers for records of `generation`.
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
@@ -3806,8 +3834,116 @@ mod w5a_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(in crate::descriptor) fn run_isolated_with(
+        test: &str,
+        configure: impl FnOnce(&mut std::process::Command),
+    ) -> bool {
+        const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        fn drain_pipe<R: Read + Send + 'static>(mut pipe: R) -> std::thread::JoinHandle<Vec<u8>> {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let _ = pipe.read_to_end(&mut out);
+                out
+            })
+        }
+
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        configure(&mut cmd);
+        let mut child = cmd.spawn().expect("isolated descriptor test subprocess started");
+        let read_stdout = drain_pipe(child.stdout.take().expect("piped child stdout"));
+        let read_stderr = drain_pipe(child.stderr.take().expect("piped child stderr"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(None);
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(err);
+                }
+            }
+        };
+        let stdout_bytes = read_stdout.join().unwrap_or_default();
+        let stderr_bytes = read_stderr.join().unwrap_or_default();
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        match status {
+            Ok(Some(status)) => assert!(
+                status.success() && (stdout.contains("1 passed;") || stderr.contains("1 passed;")),
+                "isolated descriptor test subprocess failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ),
+            Ok(None) => panic!("isolated descriptor test subprocess timed out\nstdout:\n{stdout}\nstderr:\n{stderr}"),
+            Err(err) => panic!("isolated descriptor test subprocess wait failed: {err}"),
+        }
+        true
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn prefetch_skips_missing_pages_and_out_of_range_indices() {
+        if run_isolated_with("descriptor::stage::tests::prefetch_skips_missing_pages_and_out_of_range_indices", |_| {}) {
+            return;
+        }
+        let last = (PAGE * PAGES - 1) as u32;
+        let mut record = Record { i: last, generation: 5, carried: [0; 5] };
+        assert!(TABLE.made(last).is_none());
+        prefetch_entry(&record);
+        prefetch_entry(&Record { i: last + 1, ..record });
+        prefetch_entry(&Record { i: u32::MAX, ..record });
+        assert!(TABLE.made(last).is_none());
+        let entry = TABLE.entry(last).unwrap();
+        prefetch_entry(&record);
+        assert_eq!(entry.key.load(Relaxed), 0);
+        for kind in [PLACED, MIP] {
+            record.generation = kind << KIND_SHIFT;
+            record.carried = entry_words(&record, last, 1);
+            prefetch_entry(&record);
+            assert!(PLACED_TABLE.made(last).is_none());
+            record.carried = entry_words(&record, u32::MAX, 1);
+            prefetch_entry(&record);
+        }
+        record.carried = entry_words(&record, last, 1);
+        let placed = PLACED_TABLE.entry(last).unwrap();
+        prefetch_entry(&record);
+        assert_eq!(placed.generation.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn stand_prefetch_defaults_on_and_honors_disable() {
+        let test = "descriptor::stage::tests::stand_prefetch_defaults_on_and_honors_disable";
+        if run_isolated_with(test, |cmd| {
+            cmd.env_remove("LARP_STAND_PREFETCH");
+            cmd.env("TEST_EXPECT_PREFETCH", "1");
+        }) {
+            run_isolated_with(test, |cmd| {
+                cmd.env("LARP_STAND_PREFETCH", "0");
+                cmd.env("TEST_EXPECT_PREFETCH", "0");
+            });
+            return;
+        }
+        let expect = std::env::var("TEST_EXPECT_PREFETCH").is_ok_and(|v| v == "1");
+        assert_eq!(stand_prefetch(), expect);
+    }
 
     #[test]
     fn exited_workers_return_unused_blocks_once_and_live_workers_keep_theirs() {
