@@ -9,12 +9,12 @@
 //! yields `&array[index]` instead, and the image's `_tls_index` (which CRT
 //! code does read, and adds to the array pointer) is set to 0.
 //!
-//! Optional staged transactional optimizations (both **default OFF** `0`):
-//! - `LARP_TLS_ELIDE=1`: elides provably dead MSVC `__dyn_tls_on_demand_init`
+//! Optional staged transactional optimizations (both **default ON**; `=0` opts out):
+//! - `LARP_TLS_ELIDE`: elides provably dead MSVC `__dyn_tls_on_demand_init`
 //!   guards (requiring both GPR and arithmetic `EFLAGS` liveness proofs and
 //!   matching CRT `__dyn_tls_init` in the image's TLS callback table). The
 //!   verified callback then initializes both title-main and worker threads.
-//! - `LARP_TLS_KEEP_INDEX=1`: keeps `_tls_index` at the OS-assigned `index`
+//! - `LARP_TLS_KEEP_INDEX`: keeps `_tls_index` at the OS-assigned `index`
 //!   when all executable sections pass verification. Unproven sites retain
 //!   thunks. A rejected section restores the zero-index plan for the image.
 
@@ -57,16 +57,28 @@ static TITLE_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Verified CRT `__dyn_tls_init` callback RVA (`u32::MAX`: none / elision inactive).
 static DYN_TLS_INIT_TARGET_RVA: AtomicU32 = AtomicU32::new(u32::MAX);
 
-/// Whether `LARP_TLS_ELIDE` is enabled (opt-in, default OFF; `=1` enables).
-pub(crate) fn elide_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_default_off("LARP_TLS_ELIDE"))
+/// Default-ON env parser (enabled unless explicitly set to `0`/`false`/`off`/`no`).
+fn env_default_on(name: &str) -> bool {
+    env_default_on_value(std::env::var(name).ok().as_deref())
 }
 
-/// Whether `LARP_TLS_KEEP_INDEX` is enabled (opt-in, default OFF; `=1` enables).
+fn env_default_on_value(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+/// Whether `LARP_TLS_ELIDE` is enabled (default ON; `=0` disables).
+pub(crate) fn elide_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_default_on("LARP_TLS_ELIDE"))
+}
+
+/// Whether `LARP_TLS_KEEP_INDEX` is enabled (default ON; `=0` disables).
 pub(crate) fn keep_index_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| env_default_off("LARP_TLS_KEEP_INDEX"))
+    *ON.get_or_init(|| env_default_on("LARP_TLS_KEEP_INDEX"))
 }
 
 /// Default-OFF env parser (disabled unless explicitly set to `1`/`true`/`on`/`yes`).
@@ -87,7 +99,7 @@ pub(crate) fn legacy_47118ed_enabled() -> bool {
     *ON.get_or_init(|| env_default_off("LARP_TLS_LEGACY_47118ED"))
 }
 
-/// The verified CRT `__dyn_tls_init` callback RVA recorded when `LARP_TLS_ELIDE=1`
+/// The verified CRT `__dyn_tls_init` callback RVA recorded when `LARP_TLS_ELIDE`
 /// actively elided guards; `None` when elision is off or no matching callback exists.
 pub(crate) fn dyn_tls_init_target_rva() -> Option<u32> {
     let rva = DYN_TLS_INIT_TARGET_RVA.load(Ordering::Acquire);
@@ -438,7 +450,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
         return Ok(patched);
     }
 
-    // Staged two-phase transactional path when either `LARP_TLS_ELIDE=1` or `LARP_TLS_KEEP_INDEX=1`.
+    // Staged two-phase transactional path when either `LARP_TLS_ELIDE` or `LARP_TLS_KEEP_INDEX` is enabled.
     let legacy_47118ed = legacy_47118ed_enabled();
     let tls_idx_rva = (index_at as usize).wrapping_sub(base);
     let (pdata_funcs, chained_pdata) = read_pdata_funcs(base, info);
@@ -3440,6 +3452,43 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_opt_flags_default_on_and_support_opt_out() {
+        for enabled in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("on"),
+            Some("true"),
+            Some("yes"),
+            Some("auto"),
+        ] {
+            assert!(
+                env_default_on_value(enabled),
+                "expected default-on env parser to enable for {enabled:?}"
+            );
+        }
+        for disabled in [
+            Some("0"),
+            Some(" 0 "),
+            Some("off"),
+            Some("OFF"),
+            Some("false"),
+            Some("no"),
+        ] {
+            assert!(
+                !env_default_on_value(disabled),
+                "expected default-on env parser to disable for {disabled:?}"
+            );
+        }
+        if std::env::var_os("LARP_TLS_ELIDE").is_none() {
+            assert!(elide_enabled());
+        }
+        if std::env::var_os("LARP_TLS_KEEP_INDEX").is_none() {
+            assert!(keep_index_enabled());
+        }
+    }
 
     #[test]
     fn dirty_page_runs_skip_unchanged_pages() {
