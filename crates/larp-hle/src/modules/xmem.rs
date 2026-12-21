@@ -46,11 +46,36 @@ static TRANSFERRED: CacheLine<AtomicUsize> = CacheLine(AtomicUsize::new(0));
 /// The layout of every live `XMemAllocDefault` block, by the user pointer
 /// handed out: the trusted record a free is checked against (the header
 /// below the pointer is the title's to corrupt and proves nothing).
-type RegistryShard = LazyLock<Mutex<HashMap<usize, Layout>>>;
-static REGISTRY: [CacheLine<RegistryShard>; 32] =
-    [const { CacheLine(LazyLock::new(|| Mutex::new(HashMap::new()))) }; 32];
+type BlockMap = HashMap<usize, Layout, std::hash::BuildHasherDefault<BlockHasher>>;
+static REGISTRY: [CacheLine<Mutex<BlockMap>>; 32] =
+    [const { CacheLine(Mutex::new(BlockMap::with_hasher(std::hash::BuildHasherDefault::new()))) }; 32];
 
-fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
+// Only host allocator addresses can be inserted. Mix aligned pointers with
+// the SplitMix64 finalizer so both bucket and tag bits vary within a shard.
+// The map still compares the full user address, including its low bits.
+#[derive(Default)]
+struct BlockHasher(u64);
+
+impl std::hash::Hasher for BlockHasher {
+    fn write_usize(&mut self, address: usize) {
+        self.0 = address as u64;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.wrapping_mul(257).wrapping_add(u64::from(byte));
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let x = self.0;
+        let x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
+fn registry_for(user: usize) -> &'static Mutex<BlockMap> {
     // Fold high bits too. At 2 MiB strides the low 19 bits never change.
     let mut mixed = user >> 4; // minimum alignment is 16 bytes
     mixed ^= mixed >> 20;
@@ -66,10 +91,10 @@ fn registry_for(user: usize) -> &'static Mutex<HashMap<usize, Layout>> {
 /// `insert` that had to grow the map under memory pressure would abort
 /// across that boundary instead of letting the caller return null.
 fn register_block(
-    registry: &Mutex<HashMap<usize, Layout>>,
+    registry: &Mutex<BlockMap>,
     user: usize,
     layout: Layout,
-    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+    reserve: impl FnOnce(&mut BlockMap) -> Result<(), std::collections::TryReserveError>,
 ) -> bool {
     let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
     if reserve(&mut registry).is_err() {
@@ -2638,6 +2663,27 @@ mod default_allocator_tests {
     }
 
     #[test]
+    fn aligned_blocks_in_one_shard_spread_across_buckets_and_tags() {
+        use std::hash::BuildHasher;
+        let map = BlockMap::default();
+        for shift in [4, 12, 16, 21] {
+            let mut buckets = [false; 128];
+            let mut tags = [false; 128];
+            for i in 1usize..=32768 {
+                let address = i << shift;
+                if std::ptr::eq(registry_for(address), registry_for(0)) {
+                    let hash = map.hasher().hash_one(address);
+                    buckets[hash as usize & 127] = true;
+                    tags[(hash >> 57) as usize] = true;
+                }
+            }
+            for bits in [buckets, tags] {
+                assert!(bits.into_iter().filter(|&used| used).count() >= 120, "stride 2^{shift}");
+            }
+        }
+    }
+
+    #[test]
     fn registry_shards_mix_aligned_addresses_and_support_cross_thread_frees() {
         let _guard = ALLOC_TEST.lock().unwrap();
         for shift in [4, 6, 12, 14, 16, 21] {
@@ -2677,7 +2723,7 @@ mod default_allocator_tests {
 
     #[test]
     fn a_failed_registry_reserve_records_nothing() {
-        let registry = Mutex::new(HashMap::new());
+        let registry = Mutex::new(BlockMap::default());
         let layout = layout(1000, 0).expect("a plain block's layout");
         let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
         assert!(!failed, "an impossible reserve fails");

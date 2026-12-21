@@ -219,8 +219,20 @@ unsafe fn live_u32(addr: usize) -> u32 {
     unsafe { (*(addr as *const AtomicU32)).load(Relaxed) }
 }
 
-fn queued_from(cursors: impl IntoIterator<Item = (u32, u32)>) -> u32 {
-    cursors.into_iter().map(|(push, pop)| push.wrapping_sub(pop)).filter(|&d| d <= 2048).sum()
+const MAX_WORKERS: u32 = 64;
+
+fn queued_from(cursors: impl IntoIterator<Item = (u32, u32)>, limit: u32) -> u32 {
+    let mut queued = 0;
+    for (push, pop) in cursors {
+        let depth = push.wrapping_sub(pop);
+        if depth <= 2048 {
+            queued += depth;
+            if queued >= limit {
+                return limit;
+            }
+        }
+    }
+    queued
 }
 
 impl PoolState {
@@ -258,16 +270,20 @@ fn state(i: usize, force: bool) -> Option<PoolState> {
         let index = ((p + 0x10) as *const u32).read_volatile();
         let n = ((p + 0x14) as *const u32).read_volatile();
         let levels = ((p + 0x18) as *const i32).read_volatile();
-        if workers == 0 || queues == 0 || index as usize != i || !(1..=64).contains(&n) || !(0..16).contains(&levels) {
+        if workers == 0 || queues == 0 || index as usize != i || !(1..=MAX_WORKERS).contains(&n) || !(0..16).contains(&levels) {
             return None;
         }
         // Pools 2 and 3 can only be spill destinations. Their own queue
         // depths never enter the main thread's wake policy.
         let queued = if i < 2 {
-            queued_from((0..=levels as usize).map(|l| {
+            // Pool 0 can also fill one linked pool. Beyond that even an
+            // entirely idle pair is covered, so skip the remaining levels.
+            let limit = if i == 0 { n + MAX_WORKERS } else { n };
+            let cursors = (0..=levels as usize).map(|l| {
                 let q = queues + l * 0x6008;
                 (live_u32(q), live_u32(q + 4))
-            }))
+            });
+            queued_from(cursors, limit)
         } else {
             0
         };
@@ -729,13 +745,30 @@ mod tests {
 
     #[test]
     fn queued_counts_only_plausible_ring_distances() {
-        assert_eq!(queued_from([]), 0);
-        assert_eq!(queued_from([(5, 2), (10, 10)]), 3);
+        assert_eq!(queued_from([], u32::MAX), 0);
+        assert_eq!(queued_from([(5, 2), (10, 10)], u32::MAX), 3);
         // Cursors wrap as u32: push past u32::MAX still counts 3.
-        assert_eq!(queued_from([(1, u32::MAX - 1)]), 3);
+        assert_eq!(queued_from([(1, u32::MAX - 1)], u32::MAX), 3);
         // A torn read (pop ahead of push) is a huge distance and is dropped.
-        assert_eq!(queued_from([(2, 5), (2048, 0)]), 2048);
-        assert_eq!(queued_from([(2049, 0)]), 0);
+        assert_eq!(queued_from([(2, 5), (2048, 0)], u32::MAX), 2048);
+        assert_eq!(queued_from([(2049, 0)], u32::MAX), 0);
+    }
+
+    #[test]
+    fn saturated_queues_skip_later_levels_and_cover_linked_workers() {
+        let cursors = [(2, 5), (8, 0), (80, 0)];
+        for limit in [8, 8 + MAX_WORKERS] {
+            let mut levels = cursors.into_iter().chain(std::iter::once_with(|| panic!("extra scan")));
+            assert_eq!(queued_from(&mut levels, limit), limit);
+            if limit == 8 {
+                assert_eq!(levels.next(), Some((80, 0)));
+            }
+        }
+        for busy in 0..=8 {
+            let spill = (busy + queued_from(cursors, 8 + MAX_WORKERS)).saturating_sub(8);
+            let linked = PoolState { n: MAX_WORKERS, busy: 0, queued: 0 };
+            assert_eq!(linked.target(Mode::Queued, spill), MAX_WORKERS);
+        }
     }
 
     #[test]
