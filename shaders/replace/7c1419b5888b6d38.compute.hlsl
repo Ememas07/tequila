@@ -18,6 +18,12 @@
 //   coalesced exposureData[0,8], guarded t_992/t_1152 on p_6148 != 0 and t_2848+log2/exp2 on p_6376 != 0.
 // - Removed dead _1647 and provably-zero _1634 loop phis, moved loop-exit check above froxel fetch,
 //   pipelined post-march RMW UAV loads, and simplified provably bit-exact v_mul_lit/v_mul_nz/max forms.
+// - Ada Round 3: overlapped raw SRV/tile/camera/sky setup bursts (sunk nounwind WaveReadLaneFirst barriers),
+//   coalesced cameraData+48..60 and exposureData[0..8], hoisted skyData[148/160] + detail lut75 (0 loop
+//   rawBufferLoad / 0 loop UMin), moved sun-shadow ahead of 5x3D/height/cloud/detail + overlapped t_640
+//   start/end with t_1600, packed px coords & _1632 flag, dropped uniform shadow/slice phis, replaced
+//   Henyey-Greenstein 1/exp2(log2*1.5) with rsqrt^3 and 4th-root with sqrt(sqrt), overlapped Burst 1/2/3
+//   texture fetches, and simplified provably exact med3/b_2650/k_3863/v_mul_legacy forms.
 
 static const uint codeWords[33] = {
     0u, 2u, 1u, 3u, 0u, 0u, 0u, 1056964608u,
@@ -260,13 +266,21 @@ void comp_main()
     uint _242 = cbMedium[150u].w;
     float2 _253 = asfloat(cbMedium[151u].xy);
 
-    uint2 raw_t0_288_900 = WaveReadLaneFirst(sceneData.Load2(900u + sceneBias));
-    uint _378 = raw_t0_288_900.x + 4294967295u;
-    uint _381 = raw_t0_288_900.y + 4294967295u;
+    // Issue all independent dispatch-uniform setup loads back-to-back before WaveReadLaneFirst barriers.
+    uint2 raw_t0_288_900_raw = sceneData.Load2(900u + sceneBias);
+    uint _387_raw = asuint(t_t1_32.Load(min((((asuint(_253.x) * asuint(_253.y)) << 2u) + (gl_WorkGroupID.x + groupBase)), 134217727u)).x);
+    float4 rt1_16_raw = asfloat(cameraData.Load4(16u + camBias));
+    float4 rt1_32_raw = asfloat(cameraData.Load4(32u + camBias));
+    float4 rt1_48_raw = asfloat(cameraData.Load4(48u + camBias));
+    float2 rt1_68_raw = asfloat(cameraData.Load2(68u + camBias));
+    float4 rt0_592_raw = asfloat(skyData.Load4(592u + skyBias));
+    uint3 exp012_raw = exposureData.Load3(expBias);
 
-    uint _387 = WaveReadLaneFirst(asuint(t_t1_32.Load(min((((asuint(_253.x) * asuint(_253.y)) << 2u) + (gl_WorkGroupID.x + groupBase)), 134217727u)).x));
+    // Sink WaveReadLaneFirst(_387_raw) just before pixel-coord derivation and 3x3 cell loads.
+    uint _387 = WaveReadLaneFirst(_387_raw);
     uint _396 = (((_387 >> 8u) & 255u) << 2u) + gl_LocalInvocationID.y;
     uint _397 = ((_387 << 3u) & 2040u) + gl_LocalInvocationID.x;
+    uint px_packed = _397 | (_396 << 16u);
     uint _398 = _396 << 1u;
     uint _404 = _397 << 1u;
 
@@ -299,7 +313,6 @@ void comp_main()
             : ((cdx == 0u) ? _456 : ((cdx == 1u) ? _464 : _470)));
 
     float _402 = _399.y;
-    uint _403 = asuint(_402);
     uint _448 = uint(_399.x);
     bool _450 = 2u == _448;
     bool _451 = 3u == _448;
@@ -322,11 +335,15 @@ void comp_main()
     cell_max = max(cell_max, _470.y);
     bool _576 = _402 == cell_max;
 
-    // Vectorized loads from raw_t1_64 offsets 16..48 (9 dwords -> 3 loads) and 68..72 (2 dwords -> 1 load).
-    float4 rt1_16 = WaveReadLaneFirst(asfloat(cameraData.Load4(16u + camBias)));
-    float4 rt1_32 = WaveReadLaneFirst(asfloat(cameraData.Load4(32u + camBias)));
-    float rt1_48 = WaveReadLaneFirst(asfloat(cameraData.Load(48u + camBias)));
-    float2 rt1_68 = WaveReadLaneFirst(asfloat(cameraData.Load2(68u + camBias)));
+    // Resolve WaveReadLaneFirst values after the 3x3 cell loads have already returned.
+    uint2 raw_t0_288_900 = WaveReadLaneFirst(raw_t0_288_900_raw);
+    uint _378 = raw_t0_288_900.x + 4294967295u;
+    uint _381 = raw_t0_288_900.y + 4294967295u;
+    float4 rt1_16 = WaveReadLaneFirst(rt1_16_raw);
+    float4 rt1_32 = WaveReadLaneFirst(rt1_32_raw);
+    float rt1_48 = WaveReadLaneFirst(rt1_48_raw.x);
+    float rt1_56 = WaveReadLaneFirst(rt1_48_raw.z);
+    float2 rt1_68 = WaveReadLaneFirst(rt1_68_raw);
 
     float _519 = rt1_68.y * _501;
     float _520 = rt1_68.x * _518;
@@ -364,11 +381,13 @@ void comp_main()
         _675 = 0u;
     }
 
-    float4 rt0_592 = WaveReadLaneFirst(asfloat(skyData.Load4(592u + skyBias)));
+    float4 rt0_592 = WaveReadLaneFirst(rt0_592_raw);
     float _748 = rt0_592.x;
     float _757 = rt0_592.y;
     float _766 = rt0_592.z;
     float _775 = rt0_592.w;
+    // Resolve exposureData[0..8] into Ada URs ONCE before branching (0 VGPRs held live across loop).
+    uint3 exp012 = WaveReadLaneFirst(exp012_raw);
 
     float _696 = _578 * _578;
     bool _697 = _578 == 0.0f;
@@ -440,7 +459,6 @@ void comp_main()
     bool _1044 = (0.0f < _1039) ? (!(0.0f < _1041)) : true;
     uint _1089;
     uint _1090;
-    float rt1_56 = 0.0f;
     if (_1044)
     {
         _1089 = _1022;
@@ -448,7 +466,6 @@ void comp_main()
     }
     else
     {
-        rt1_56 = asfloat(cameraData.Load(56u + camBias));
         bool _1070 = rt1_56 < _402;
         float _1076 = v_min(_402, _1039);
         _1089 = _1070 ? asuint(v_min(_1076, _1041)) : _1022;
@@ -467,6 +484,7 @@ void comp_main()
     float _1191 = v_min(_1181, asfloat(_1118));
     uint _1193 = uint(int(asfloat(cbMedium[75u].x)));
     uint _1232 = _1193 & 1073741823u;
+    // _397/_396 are packed in px_packed across the march loop to free 3 VGPRs (_397,_396,_418,_419 -> 1).
     float _1249 = t_t1_192.Load(int3(uint2(uint(v_mul_legacy(_1145.x, _518)), uint(v_mul_legacy(_1145.y, _501))), 0u)).x;
     // Integer conversion can only produce +0 for zero, so a positive scale needs no zero fixup.
     float _1250 = float(int(lut75(_1232)));
@@ -482,7 +500,7 @@ void comp_main()
     }
     else
     {
-        uint _1279 = asuint(t_t1_256.Load(int3(uint2(_397, _396), 0u)).x);
+        uint _1279 = asuint(t_t1_256.Load(int3(uint2(px_packed & 65535u, px_packed >> 16u), 0u)).x);
         _1283 = _1279;
         _1284 = uint(4294967295u != _1279);
     }
@@ -517,12 +535,17 @@ void comp_main()
     uint _7946;
     bool _9036;
 
-    // Shared slice-write parameters (hoisted for both march and post-march slice loops).
+    // Shared slice-write parameters (hoisted uniformly as URs; eliminates have_slice_params VGPR).
     float p_7825 = 0.0f;
     float p_7835 = 0.0f;
     bool p_7852 = false;
-    bool have_slice_params = false;
     uint last_slice = 0u;
+    if (_576)
+    {
+        p_7825 = v_mul_lit(_748, 68.0f);
+        p_7835 = 1.0f / WaveReadLaneFirst(asfloat(skyData.Load(576u + skyBias)));
+        p_7852 = p_7825 == 0.0f;
+    }
 
     if (_1286 ? (!_1313) : true)
     {
@@ -584,7 +607,29 @@ void comp_main()
         float _1468 = _1464.w;
         float _1490 = asfloat(cbAtmo[6u].w);
         float _1491 = asfloat((!(_1420 >= 0.0f)) ? _1437 : _1439);
-        float3 _1500 = t_1088.SampleLevel(samp0, float2(asfloat(_1444 ? 1054867456u : 1058013184u), saturate(v_mul_lit(_1491, 2.86478900909423828125f))), 0.0f).xyz;
+        // Issue t_1088 early so it overlaps with the raw SRV burst below.
+        float3 _1500 = t_1088.SampleLevel(samp0, float2(asfloat(_1444 ? 1054867456u : 1058013184u), saturate(_1491 * 2.86478900909423828125f)), 0.0f).xyz;
+
+        // Overlap all remaining loop-invariant raw SRV reads before any WaveReadLaneFirst barrier.
+        uint raw_sky_1012_r = skyData.Load(1012u + skyBias);
+        float2 raw_sky_1024_r = asfloat(skyData.Load2(1024u + skyBias));
+        float3 raw_sky_1996_r = asfloat(skyData.Load3(1996u + skyBias));
+        float raw_light_240_r = asfloat(lightData.Load(240u + lightBias));
+        float3 raw_light_144_r = asfloat(lightData.Load3(144u + lightBias));
+        float raw_scene_1224_r = asfloat(sceneData.Load(1224u + sceneBias));
+        float raw_scene_1756_r = asfloat(sceneData.Load(1756u + sceneBias));
+        float2 raw_sky_148_r = asfloat(skyData.Load2(148u + skyBias));
+        float2 raw_sky_160_r = asfloat(skyData.Load2(160u + skyBias));
+
+        bool k_3863 = cbShadow[3u].w == 0u;
+        float3 raw_sun_r = 0.0f.xxx;
+        uint raw_k88_r = 0u;
+        if (!k_3863)
+        {
+            raw_sun_r = asfloat(shadowData.Load3(272u + shadowBias));
+            raw_k88_r = sceneData.Load(1324u + sceneBias);
+        }
+
         float _1507 = _1465 * _1465;
         float _1510 = _1490 * _1490;
         float _1511 = 1.0f + _1507;
@@ -593,19 +638,20 @@ void comp_main()
         float _1514 = (-0.0f) - _1427;
         float _1517 = 2.0f + _1510;
         float _1518 = 1.0f - _1510;
-        float _1520 = log2(mad(_1465, _1514, _1511));
         float _1524 = v_mul_lit(_1518, 0.119366206228733062744140625f);
-        float _1528 = log2(mad(_1514, _1490, _1512));
         float _1530 = (-0.52359879016876220703125f) + asfloat((!((-0.0f) >= _1419)) ? _1437 : _1439);
         float _1536 = 1.0f / _1517;
-        float _1541 = saturate(v_mul_lit(_1530, 1.90985929965972900390625f));
+        float _1541 = saturate(_1530 * 1.90985929965972900390625f);
         float _1551 = v_mul_legacy(_1524, _1536);
-        float _1552 = 1.0f / exp2(_1520 * 1.5f);
+        // Henyey-Greenstein d^(-1.5) via rsqrt(d)^3 (1 SFU vs log2+exp2+fdiv = 3 SFUs, max rel err 7e-7).
+        float hg_r0 = rsqrt(mad(_1465, _1514, _1511));
+        float _1552 = (hg_r0 * hg_r0) * hg_r0;
         float _1557 = v_mul_legacy(_1551, _1431);
-        float _1559 = 1.0f / exp2(_1528 * 1.5f);
+        float hg_r1 = rsqrt(mad(_1514, _1490, _1512));
+        float _1559 = (hg_r1 * hg_r1) * hg_r1;
         float _1562 = _1431 * 0.0596831031143665313720703125f;
         float _1567 = v_mul_legacy(_1513, _1552);
-        float _1571 = v_mul_lit(_1567, 0.079577468335628509521484375f);
+        float _1571 = _1567 * 0.079577468335628509521484375f;
         float _1576 = v_mul_legacy(_1557, _1559);
         float _1581 = v_mul_legacy(_1466, _1571);
         float _1582 = _1444 ? _1364.x : _1364.y;
@@ -619,22 +665,30 @@ void comp_main()
         float inv_k130 = 1.0f / asfloat(cbMedium[138u].z);
         float2 k_6944_6945 = asfloat(cbMedium[141u].zw);
         float k_7083_h = (k_6944_6945.x == (-1.0f)) ? 0.0f : (1.0f / (1.0f - k_6944_6945.y));
-        // p_1703, p_1744, p_1908 computed at use to minimize live VGPRs across the loop.
-        bool k_3863 = cbShadow[3u].w == 0u;
+        float p_1744 = asfloat(cbAtmo[5u].x) - _956;
+        bool p_1744_ge = p_1744 >= 0.0500000007450580596923828125f;
 
-        float p_6462 = 1.0f / float(WaveReadLaneFirst(skyData.Load(1012u + skyBias)));
+        // Hoist detail-noise _75 LUT entries (dispatch-uniform; eliminates all 6 UMin clamps in loop).
+        uint det_lut_base = cbMedium[31u].z * 3u;
+        float det_lut0 = asfloat(lut75((det_lut_base + 4u) & 1073741823u));
+        float det_lut1 = asfloat(lut75((det_lut_base + 5u) & 1073741823u));
+        float det_lut2 = asfloat(lut75((det_lut_base + 6u) & 1073741823u));
+        float det_lut3 = asfloat(lut75((det_lut_base + 7u) & 1073741823u));
+        float det_lut4 = asfloat(lut75((det_lut_base + 8u) & 1073741823u));
+        float det_lut5 = asfloat(lut75((det_lut_base + 9u) & 1073741823u));
 
-
-        // Hoist sun-shadow loop-invariant parameters (only computed when !k_3863).
-        float k_3999 = 0.0f;
-        float k_4118 = 0.0f;
-        bool k_4116 = false;
+        // Direct uniform shadow constants (zero VGPR phis across loop).
+        float k_3999_u = asfloat(cbShadow[23u].z);
+        float k_4118 = 0.5f - (k_3999_u + k_3999_u);
+        bool k_4116 = cbShadow[28u].y != 0u;
         bool k88_one = false;
+
+        // Hoist sun-shadow loop-invariant per-lane step curve (only computed when !k_3863).
         float s_step_slope = 0.0f;
         float s_step_base = 0.0f;
         if (!k_3863)
         {
-            float3 sun_raw = WaveReadLaneFirst(asfloat(shadowData.Load3(272u + shadowBias)));
+            float3 sun_raw = WaveReadLaneFirst(raw_sun_r);
             float sun_x = (-0.0f) - sun_raw.x;
             float sun_y = (-0.0f) - sun_raw.y;
             float sun_z = (-0.0f) - sun_raw.z;
@@ -644,47 +698,38 @@ void comp_main()
             float k_4016 = asfloat(cbMedium[178u].y) + (-2.0f);
             s_step_slope = mad((-0.0f) - ang_n, k_4016, -1.0f);
             s_step_base = mad(ang_n, k_4016, 2.0f);
-            k_3999 = asfloat(cbShadow[23u].z);
-            k_4118 = 0.5f - (k_3999 + k_3999);
-            k_4116 = cbShadow[28u].y != 0u;
-            k88_one = WaveReadLaneFirst(sceneData.Load(1324u + sceneBias)) == 1065353216u;
+            k88_one = WaveReadLaneFirst(raw_k88_r) == 1065353216u;
         }
 
-        // Hoist cloud/height-shadow invariant values.
-        float k_11 = WaveReadLaneFirst(asfloat(sceneData.Load(1756u + sceneBias)));
+        // Resolve remaining WaveReadLaneFirst values into Ada UR registers (0 rawBufferLoad in loop).
+        float p_6462 = 1.0f / float(WaveReadLaneFirst(raw_sky_1012_r));
+        float k_11 = WaveReadLaneFirst(raw_scene_1756_r);
         float inv_2472 = 1.0f / (1.0000000116860974230803549289703e-07f + asfloat(cbMedium[167u].w));
         float p_2893 = asfloat(cbMedium[171u].xy).x;
         float p_3029 = fix_inf_abs(1.0f / ((-0.0f) - p_2893));
 
-
-
-
-
-        // Hoist rwtex3d handles and slice-index conversion constants when _576.
-        if (_576)
-        {
-            p_7825 = v_mul_lit(_748, 68.0f);
-            p_7835 = 1.0f / asfloat(skyData.Load(576u + skyBias));
-            p_7852 = p_7825 == 0.0f;
-            have_slice_params = true;
-            float z0_log = log2(mad(0.0f, _757, 1.0f));
-            last_slice = uint(int((p_7852 || (z0_log == 0.0f)) ? 0.0f : (p_7825 * z0_log)));
-        }
-
-        // Hoist loop-invariant dispatch-uniform raw SRV values into Ada UR registers (WaveReadLaneFirst).
-        // Eliminates all 9 rawBufferLoad + 12 waveReadLaneFirst instructions from the inner march loop body.
-        float2 rt0_256_1024 = WaveReadLaneFirst(asfloat(skyData.Load2(1024u + skyBias)));
-        float3 rt0_256_1996 = WaveReadLaneFirst(asfloat(skyData.Load3(1996u + skyBias)));
+        float2 rt0_256_1024 = WaveReadLaneFirst(raw_sky_1024_r);
+        float3 rt0_256_1996 = WaveReadLaneFirst(raw_sky_1996_r);
         float p_6131 = rt0_256_1024.x;
         float k_114 = rt0_256_1024.y;
         float p_6175 = rt0_256_1996.z;
-        uint3 exp012 = WaveReadLaneFirst(exposureData.Load3(expBias));
         float p_6437 = asfloat(exp012.x);
         float p_6148 = asfloat(exp012.z);
-        float p_6376 = WaveReadLaneFirst(asfloat(lightData.Load(240u + lightBias)));
-        float3 rt0_352_144 = WaveReadLaneFirst(asfloat(lightData.Load3(144u + lightBias)));
-        float p_7186 = WaveReadLaneFirst(asfloat(sceneData.Load(1224u + sceneBias)));
+        float p_6148_sh = p_6148 * 0.886227548122406005859375f;
+        float p_6376 = WaveReadLaneFirst(raw_light_240_r);
+        float3 k_6587_raw = asfloat(cbMedium[69u].xyz);
+        float3 k_6587_p = float3(
+            v_mul_legacy(p_6376, k_6587_raw.x),
+            v_mul_legacy(p_6376, k_6587_raw.y),
+            v_mul_legacy(p_6376, k_6587_raw.z));
+        float3 rt0_352_144 = WaveReadLaneFirst(raw_light_144_r);
+        float p_7186 = WaveReadLaneFirst(raw_scene_1224_r);
         bool p_7243 = (asuint(p_7186) & 2147483647u) > 2139095040u;
+        bool p_7186_pos = p_7186 > 0.0f;
+        float2 rt0_148_u = WaveReadLaneFirst(raw_sky_148_r);
+        float2 rt0_160_u = WaveReadLaneFirst(raw_sky_160_r);
+        float3 k_3129_u = asfloat(cbMedium[52u].xyz);
+        float k_3129_max = v_max(v_max(k_3129_u.x, k_3129_u.y), k_3129_u.z);
 
         uint _1599;
         uint _1603;
@@ -702,8 +747,7 @@ void comp_main()
         uint _1617;
         uint _1619;
         uint _1621;
-        uint _1633;
-        uint _1635 = 0u;
+        bool b_1635 = false;
         uint _1637;
         uint _1639;
         uint _1641;
@@ -711,7 +755,8 @@ void comp_main()
         bool _9038;
 
         // Note: redundant float counter _1600 eliminated; float(_1599) is bit-exact for 0..10000.
-        uint _1598 = 0u;
+        // Pack 1-bit _1632 flag into bit 31 of _1598 (counter is 0..10000, uses bits 0..13) to drop 1 loop phi.
+        uint _1598_packed = 0u;
         uint _1602 = 0u;
         uint _1604 = 0u;
         uint _1606 = 0u;
@@ -726,7 +771,6 @@ void comp_main()
         uint _1627 = 1065353216u;
         uint _1629 = 1065353216u;
         uint _1631 = _675;
-        uint _1632 = 0u;
         uint _1636 = 1065353216u;
         uint _1638 = 1065353216u;
         uint _1640 = 1065353216u;
@@ -742,20 +786,222 @@ void comp_main()
             uint _1669 = asuint(_1668);
             float _1670 = mad(_1668, _1262, _1649);
             float _1677 = v_min(_1670, _1191);
+
+            // Compute sun shadow FIRST (before 5x 3D volume / height / cloud / detail blocks) so none
+            // of those ~23 VGPRs stay live across the inner shadow cascade raymarch loop.
+            float3 _6081 = 1.0f.xxx;
+            bool sun_is_3268 = false;
+            if (!k_3863)
+            {
+                if (_1467 > _1670)
+                {
+                    float s_1678 = mad(_1677, _578, 0.0f - _738);
+                    float s_1679 = mad(_1677, _577, 0.0f - _737);
+                    float s_1680 = mad(_1677, _579, 0.0f - _739);
+                    float s_3620 = _737 + s_1679;
+                    float s_3621 = _738 + s_1678;
+                    float s_3622 = _739 + s_1680;
+                    float3 r0 = asfloat(cbShadow[0u].xyz);
+                    float3 r1 = asfloat(cbShadow[1u].xyz);
+                    float3 r2 = asfloat(cbShadow[2u].xyz);
+                    float3 q_base = float3(
+                        mad(r2.x, s_3622, mad(r1.x, s_3621, v_mul_legacy(r0.x, s_3620))),
+                        mad(r2.y, s_3622, mad(r1.y, s_3621, v_mul_legacy(r0.y, s_3620))),
+                        mad(r2.z, s_3622, mad(r1.z, s_3621, v_mul_legacy(r0.z, s_3620))));
+                    float _4087 = (-16.0f) + _1649;
+                    float _4142 = max(1.0f, round(mad(s_step_slope, saturate(_4087 * 0.071428574621677398681640625f), s_step_base)));
+
+                    uint c_base_id;
+                    float3 c_base_p;
+                    float c_base_edge;
+                    pick_shadow_cascade(q_base, k_4118, k88_one, k_4116, c_base_id, c_base_p, c_base_edge);
+                    float _4500 = c_base_p.z;
+                    float _4504 = 0.5f + c_base_p.x;
+                    float _4508 = ((0.5f + float(int(c_base_id))) + c_base_p.y) * 0.25f;
+
+                    if (1.0f < _4142)
+                    {
+                        float _4558 = 1.0f / _4142;
+                        float _4561 = _737 + mad(_1649, _577, 0.0f - _737);
+                        float _4563 = _738 + mad(_1649, _578, 0.0f - _738);
+                        float _4582 = _739 + mad(_1649, _579, 0.0f - _739);
+                        float3 q0 = float3(
+                            mad(r2.x, _4582, mad(r1.x, _4563, v_mul_legacy(r0.x, _4561))),
+                            mad(r2.y, _4582, mad(r1.y, _4563, v_mul_legacy(r0.y, _4561))),
+                            mad(r2.z, _4582, mad(r1.z, _4563, v_mul_legacy(r0.z, _4561))));
+                        float _4554 = _1668 + _1649;
+                        float _4564 = _737 + mad(_4554, _577, 0.0f - _737);
+                        float _4565 = _738 + mad(_4554, _578, 0.0f - _738);
+                        float _4583 = _739 + mad(_4554, _579, 0.0f - _739);
+                        float3 q1 = float3(
+                            mad(r2.x, _4583, mad(r1.x, _4565, v_mul_legacy(r0.x, _4564))),
+                            mad(r2.y, _4583, mad(r1.y, _4565, v_mul_legacy(r0.y, _4564))),
+                            mad(r2.z, _4583, mad(r1.z, _4565, v_mul_legacy(r0.z, _4564))));
+                        float3 dq = q1 - q0;
+                        float _4588 = _1262 * _4558;
+                        float _4629 = ((-1.0f) + _1262) + _4142;
+                        float _4638 = v_mul_legacy(_4629, _4558);
+                        float3 qs = mad(_4588, dq, q0);
+                        float3 qe = mad(_4638, dq, q0);
+
+                        uint cid_s;
+                        float3 ps;
+                        float es;
+                        pick_shadow_cascade(qs, k_4118, k88_one, k_4116, cid_s, ps, es);
+                        float _5303 = ps.z;
+                        if ((!(1.0f < _5303)) && (!(0.0f > _5303)) && (abs(es) <= 0.5f))
+                        {
+                            // The 4096 guarded iterations test next_f = 2..4097 exactly.
+                            // A larger bound (including +Inf) always times out before any store.
+                            float _5408 = (-1.0f) + _4142;
+                            if (_5408 > 4097.0f)
+                            {
+                                _9038 = false;
+                                break;
+                            }
+                            // Only a valid start needs the end cascade.
+                            uint cid_e;
+                            float3 pe;
+                            pick_shadow_cascade_noedge(qe, k_4118, k88_one, k_4116, cid_e, pe);
+
+                            float _5016 = (0.5f + float(int(cid_s))) + ps.y;
+                            float _5020 = 0.5f + ps.x;
+                            float _5035 = _5016 * 0.25f;
+                            float _5328 = (0.5f + float(int(cid_e))) + pe.y;
+                            float _5331 = 0.5f + pe.x;
+                            float _5334 = _5328 * 0.25f;
+
+                            // Overlap t_1600 with both start and end t_640 fetches (frees _5331/_5334/pe.z
+                            // before the cascade-crossing loop executes!).
+                            float t1600_d = t_1600.SampleLevel(samp5, float2(_4504, _4508), 0.0f).x;
+                            float sh_start = t_640.SampleCmpLevelZero(samp6, float2(_5020, _5035), _5303);
+                            float sh_end = t_640.SampleCmpLevelZero(samp6, float2(_5331, _5334), pe.z);
+                            float3 _5393 = 1.0f.xxx;
+                            if (t1600_d < _4500)
+                            {
+                                _5393 = t_1344.SampleLevel(samp0, float2(_4504, _4508), 0.0f).xyz;
+                            }
+                            float shadow_sum = sh_start + sh_end;
+                            if (1.0f < _5408)
+                            {
+                                // Bounded above by 4097, so the reciprocal is normal and nonzero.
+                                float inv_5408 = 1.0f / _5408;
+                                float step_f = 1.0f;
+                                if (cid_s == cid_e)
+                                {
+                                    float du = _5331 - _5020;
+                                    float dv_raw = _5328 - _5016;
+                                    float dv = dv_raw * 0.25f;
+                                    float dz = pe.z - _5303;
+                                    for (;;)
+                                    {
+                                        float t = step_f * inv_5408;
+                                        float next_f = 1.0f + step_f;
+                                        shadow_sum = t_640.SampleCmpLevelZero(samp6, float2(mad(t, du, _5020), mad(dv, t, _5035)), mad(t, dz, _5303)) + shadow_sum;
+                                        if (next_f >= _5408)
+                                        {
+                                            break;
+                                        }
+                                        step_f = next_f;
+                                    }
+                                }
+                                else
+                                {
+                                    // 1 < _4142 <= 4098 guarantees _4558 is strictly positive, finite, and nonzero.
+                                    float span_t = (_4629 - _1262) * _4558;
+                                    float3 step_q = dq * span_t;
+                                    for (;;)
+                                    {
+                                        float t = step_f * inv_5408;
+                                        float3 qi = mad(t, step_q, qs);
+                                        uint ci;
+                                        float3 pi;
+                                        pick_shadow_cascade_noedge(qi, k_4118, k88_one, k_4116, ci, pi);
+                                        float next_f = 1.0f + step_f;
+                                        float v_raw = (0.5f + float(int(ci))) + pi.y;
+                                        shadow_sum = t_640.SampleCmpLevelZero(samp6, float2(0.5f + pi.x, v_raw * 0.25f), pi.z) + shadow_sum;
+                                        if (next_f >= _5408)
+                                        {
+                                            break;
+                                        }
+                                        step_f = next_f;
+                                    }
+                                }
+                            }
+                            float _5921 = shadow_sum * _4558;
+                            _6081 = _5921 * _5393;
+                        }
+                        else
+                        {
+                            sun_is_3268 = true;
+                        }
+                    }
+                    else
+                    {
+                        if ((!(0.0f > _4500)) && (!(1.0f < _4500)) && (abs(c_base_edge) <= 0.5f))
+                        {
+                            float2 _5994 = t_2144.SampleLevel(samp5, float2(_4504, _4508), 0.0f).xy;
+                            if (_4500 <= _5994.y)
+                            {
+                                float t1600_d = t_1600.SampleLevel(samp5, float2(_4504, _4508), 0.0f).x;
+                                float _6058 = 1.0f;
+                                if (_4500 >= _5994.x)
+                                {
+                                    _6058 = t_640.SampleCmpLevelZero(samp6, float2(_4504, _4508), _4500);
+                                }
+                                float3 _6037 = 1.0f.xxx;
+                                if (t1600_d < _4500)
+                                {
+                                    _6037 = t_1344.SampleLevel(samp0, float2(_4504, _4508), 0.0f).xyz;
+                                }
+                                _6081 = _6058 * _6037;
+                            }
+                            else
+                            {
+                                _6081 = 0.0f.xxx;
+                            }
+                        }
+                        else
+                        {
+                            sun_is_3268 = true;
+                        }
+                    }
+                }
+                else
+                {
+                    sun_is_3268 = true;
+                }
+            }
+
             float _1678 = mad(_1677, _578, 0.0f - _738);
             float _1679 = mad(_1677, _577, 0.0f - _737);
             float _1680 = mad(_1677, _579, 0.0f - _739);
             float _1681 = _1678 - _775;
             float _1682 = _1679 - _766;
             float _1683 = _822 + _1680;
-            float _1686 = v_mul_lit(_1678, 0.001000000047497451305389404296875f);
-            float _1690 = v_mul_lit(_1679, 0.001000000047497451305389404296875f);
+            float _1686 = _1678 * 0.001000000047497451305389404296875f;
+            float _1690 = _1679 * 0.001000000047497451305389404296875f;
             float _1695 = mad(0.001000000047497451305389404296875f, _1680, _956);
             float _1705 = sqrt(mad(_1683, _1683, mad(_1682, _1682, _1681 * _1681)));
             float _1707 = sqrt(mad(_1695, _1695, mad(_1690, _1690, _1686 * _1686)));
             float _1708 = _1705 - _822;
             float _1715 = saturate(v_mul_legacy(_1708 - _802, _804));
-            uint _1716 = asuint(_1715);
+
+            float _1855 = sqrt(v_mul_legacy(_1183, _1677));
+            float3 uvw = float3(_518, _501, _1855);
+            float2 k_2698 = asfloat(cbMedium[132u].zw);
+            float p_2686 = asfloat(cbMedium[63u].x);
+            float _2667 = saturate(v_mul_legacy((-0.0f) - _1708, inv_802) + 1.0f);
+            float _2714 = mad(k_2698.y, _2667, _1678);
+            float _2715 = mad(k_2698.x, _2667, _1679);
+
+            // Burst 1: overlap all 5 3D volume fetches with independent cloud-map fetch t_1024.
+            float3 _1866 = t_2784.SampleLevel(samp1, uvw, 0.0f).xyz;
+            float3 _1872 = t_1280.SampleLevel(samp1, uvw, 0.0f).xyz;
+            float3 _1881 = t_2560.SampleLevel(samp1, uvw, 0.0f).xyz;
+            float3 _1887 = t_2944.SampleLevel(samp1, uvw, 0.0f).xyz;
+            float3 _1893 = t_2656.SampleLevel(samp1, uvw, 0.0f).xyz;
+            float _2722 = t_1024.SampleLevel(samp2, float2(mad(_2715, p_2686, 0.5f), mad(_2714, p_2686, 0.5f)), 0.0f).x;
 
             float _1856;
             float _1861;
@@ -764,15 +1010,16 @@ void comp_main()
             {
                 float _1718 = _1707 - _956;
                 float _1720 = 1.0f / _1707;
-                float _1724 = v_mul_legacy(_1686, _1720);
-                float p_1744 = asfloat(cbAtmo[5u].x) - _956;
                 float _1746 = min(_1718, 0.0500000007450580596923828125f);
-                float _1760 = v_mul_legacy(_1690, _1720);
-                float _1764 = v_mul_legacy(_1695, _1720);
-                float _1765 = _956 + ((((asuint(_1718) & 2147483647u) > 2139095040u) || ((asuint(p_1744) & 2147483647u) > 2139095040u)) ? min(_1746, p_1744) : max(_1746, min(max(_1718, 0.0500000007450580596923828125f), p_1744)));
-                _1878 = v_mul_legacy(_1765, _1764);
-                _1861 = v_mul_legacy(_1765, _1760);
-                _1856 = v_mul_legacy(_1765, _1724);
+                float _1765 = _956 + (p_1744_ge
+                    ? min(p_1744, max(0.0500000007450580596923828125f, _1718))
+                    : ((((asuint(_1718) & 2147483647u) > 2139095040u) || ((asuint(p_1744) & 2147483647u) > 2139095040u))
+                        ? min(_1746, p_1744)
+                        : max(_1746, min(max(_1718, 0.0500000007450580596923828125f), p_1744))));
+                float s_scale = v_mul_legacy(_1765, _1720);
+                _1878 = v_mul_legacy(_1695, s_scale);
+                _1861 = v_mul_legacy(_1690, s_scale);
+                _1856 = v_mul_legacy(_1686, s_scale);
             }
             else
             {
@@ -780,14 +1027,6 @@ void comp_main()
                 _1861 = _1690;
                 _1856 = _1686;
             }
-
-            float _1855 = sqrt(v_mul_legacy(_1183, _1677));
-            float3 uvw = float3(_518, _501, _1855);
-            float3 _1866 = t_2784.SampleLevel(samp1, uvw, 0.0f).xyz;
-            float3 _1872 = t_1280.SampleLevel(samp1, uvw, 0.0f).xyz;
-            float3 _1881 = t_2560.SampleLevel(samp1, uvw, 0.0f).xyz;
-            float3 _1887 = t_2944.SampleLevel(samp1, uvw, 0.0f).xyz;
-            float3 _1893 = t_2656.SampleLevel(samp1, uvw, 0.0f).xyz;
 
             float _1879 = mad(_1385, _1878, mad(_1383, _1861, v_mul_legacy(_1384, _1856)));
             float _1898 = (-0.0f) - _1879;
@@ -817,7 +1056,7 @@ void comp_main()
                 _2093 = mad(v_mul_legacy(1.0f - k_1935.y, (-1.0f) + _1984), _2069, 1.0f);
             }
 
-            float _2105 = v_mul_lit(mad((k_1935.x - 1.0f), saturate(_2093), 1.0f), 9.9999997473787516355514526367188e-05f);
+            float _2105 = mad((k_1935.x - 1.0f), saturate(_2093), 1.0f) * 9.9999997473787516355514526367188e-05f;
             float2 p_1948 = asfloat(cbMedium[12u].xy);
             float4 p_2158 = asfloat(cbMedium[162u]);
             float _2163 = mad(p_1948.y - p_1948.x, saturate(mad(_1705, k_1963.y, k_1963.z)), p_1948.x);
@@ -846,7 +1085,7 @@ void comp_main()
             float _2647;
             float _2648;
             float _2649;
-            float _2650;
+            bool b_2650;
             float _2651;
             float _2652;
             float _2653;
@@ -882,9 +1121,9 @@ void comp_main()
                 float _2483 = _2479.z;
                 float _2486 = _2482 - asfloat(cbMedium[179u].x);
                 float _2494 = saturate(v_mul_legacy(_2479.x - _2406, inv_2472));
-                float _2497 = (_1680 < _2486) ? 0.0f : 1.0f;
+                b_2650 = !(_1680 < _2486);
                 float _2503 = v_mul_legacy(_2494, _2483);
-                _1635 = (rt1_56 < _1649) ? (((0.0f < _2482) && (_2406 < _2482)) ? 1065353216u : 0u) : 0u;
+                b_1635 = (rt1_56 < _1649) && (0.0f < _2482) && (_2406 < _2482);
                 if (0.0f < _2503)
                 {
                     float3 _2531 = asfloat(cbMedium[39u].xyz);
@@ -899,7 +1138,6 @@ void comp_main()
                     _2647 = mad(_2578.y, _2503, _2241);
                     _2648 = mad(_2578.x, _2503, _2246);
                     _2649 = _2596;
-                    _2650 = _2497;
                     _2651 = _2591;
                     _2652 = _2586;
                     _2653 = v_mul_legacy(_2531.z, _2618);
@@ -915,7 +1153,6 @@ void comp_main()
                     _2647 = _2241;
                     _2648 = _2246;
                     _2649 = 0.0f;
-                    _2650 = _2497;
                     _2651 = 0.0f;
                     _2652 = 0.0f;
                     _2653 = 0.0f;
@@ -928,12 +1165,12 @@ void comp_main()
             }
             else
             {
-                _1635 = 0u;
+                b_1635 = false;
                 _2646 = _2236;
                 _2647 = _2241;
                 _2648 = _2246;
                 _2649 = 0.0f;
-                _2650 = 1.0f;
+                b_2650 = true;
                 _2651 = 0.0f;
                 _2652 = 0.0f;
                 _2653 = 0.0f;
@@ -943,13 +1180,6 @@ void comp_main()
                 _2657 = 0.0f;
                 _2658 = 0.0f;
             }
-
-            float2 k_2698 = asfloat(cbMedium[132u].zw);
-            float p_2686 = asfloat(cbMedium[63u].x);
-            float _2667 = saturate(v_mul_legacy((-0.0f) - _1708, inv_802) + 1.0f);
-            float _2714 = mad(k_2698.y, _2667, _1678);
-            float _2715 = mad(k_2698.x, _2667, _1679);
-            float _2722 = t_1024.SampleLevel(samp2, float2(mad(_2715, p_2686, 0.5f), mad(_2714, p_2686, 0.5f)), 0.0f).x;
 
             float2 p_2863 = asfloat(cbMedium[46u].xy);
             float _3063 = 0.0f;
@@ -973,10 +1203,8 @@ void comp_main()
                 // _2868 > 0 can only occur when _2722 != 0 (otherwise _2840 is 0).
                 if ((0.0f < _2868) && (!(p_2893 <= 0.0f)))
                 {
-                    float2 rt0_148 = asfloat(skyData.Load2(148u + skyBias));
-                    float2 rt0_160 = asfloat(skyData.Load2(160u + skyBias));
-                    float _2946 = mad(rt0_148.x, _1679, rt0_160.x);
-                    float _2947 = mad(rt0_148.y, _1678, rt0_160.y);
+                    float _2946 = mad(rt0_148_u.x, _1679, rt0_160_u.x);
+                    float _2947 = mad(rt0_148_u.y, _1678, rt0_160_u.y);
                     float _2961 = (-0.5f) + max(abs((-0.5f) + _2946), abs((-0.5f) + _2947));
                     float _2966 = saturate(_2961 * -4.0f);
                     if (0.0f < _2966)
@@ -997,20 +1225,17 @@ void comp_main()
             }
 
             float3 k_3112 = asfloat(cbMedium[40u].xyz);
-            float3 k_3129 = asfloat(cbMedium[52u].xyz);
             float3 k_3146 = asfloat(cbMedium[58u].xyz);
             float k_3183_bias = asfloat(cbMedium[165u].x);
             float k_3183_scale = asfloat(cbMedium[164u].w);
             float k_3099 = asfloat(cbMedium[32u].w);
             float2 p_2139 = asfloat(cbMedium[72u].xy);
-            float _3170 = v_mul_legacy(k_3129.x, _3063);
-            float _3175 = v_mul_legacy(k_3129.y, _3063);
-            float _3180 = v_mul_legacy(k_3129.z, _3063);
             float _3183 = saturate(mad(_1677, k_3183_scale, k_3183_bias));
-            float _3185 = mad(k_3129.x, _3063, _2652);
-            float _3188 = mad(k_3129.y, _3063, _2651);
-            float _3191 = mad(k_3129.z, _3063, _2649);
-            float _3207 = v_max(v_max(_3170, _3175), _3180);
+            float _3185 = mad(k_3129_u.x, _3063, _2652);
+            float _3188 = mad(k_3129_u.y, _3063, _2651);
+            float _3191 = mad(k_3129_u.z, _3063, _2649);
+            // _3063 >= +0.0f always, so max(k*s) == max(k)*s (bit-exact, kills 2 v_mul_legacy + 2 v_max).
+            float _3207 = v_mul_legacy(k_3129_max, _3063);
             float _3209 = mad(k_3146.x, _3063, _2648);
             float _3212 = mad(k_3146.y, _3063, _2647);
             float _3215 = mad(k_3146.z, _3063, _2646);
@@ -1056,6 +1281,12 @@ void comp_main()
                 _6620 = _3242;
             }
 
+            // Finish exact deferred _3268 fill for sun-shadow fallback paths.
+            if (sun_is_3268)
+            {
+                _6081 = _3268.xxx;
+            }
+
             float2 p_3088 = asfloat(cbMedium[31u].xy);
             float _3306 = saturate(mad(p_3088.x, _1649, p_3088.y));
             float _3614 = _3215;
@@ -1071,8 +1302,7 @@ void comp_main()
                 {
                     float _3318 = 1.0f / _3312;
                     float2 _3342 = asfloat(cbMedium[30u].zw);
-                    uint2 detail_params = cbMedium[31u].zw;
-                    float _3358 = asfloat(detail_params.y);
+                    float _3358 = asfloat(cbMedium[31u].w);
                     float3 _3371 = asfloat(cbMedium[32u].xyz);
                     float _3378 = v_mul_legacy(_3342.x, _1679);
                     float _3382 = v_mul_legacy(_3342.x, _1678);
@@ -1087,16 +1317,8 @@ void comp_main()
                     float _3481 = (-0.0f) - v_mul_legacy(_3358, _3402);
                     float _3493 = (-0.0f) - v_mul_legacy(_3358, _3415);
                     float _3504 = (-0.0f) - v_mul_legacy(_3358, _3425);
-                    uint lut_base = detail_params.x * 3u;
-                    float lut0 = asfloat(lut75((lut_base + 4u) & 1073741823u));
-                    float lut1 = asfloat(lut75((lut_base + 5u) & 1073741823u));
-                    float lut2 = asfloat(lut75((lut_base + 6u) & 1073741823u));
-                    float lut3 = asfloat(lut75((lut_base + 7u) & 1073741823u));
-                    float lut4 = asfloat(lut75((lut_base + 8u) & 1073741823u));
-                    float lut5 = asfloat(lut75((lut_base + 9u) & 1073741823u));
-                    Texture3D<float4> t_det = t_1376;
-                    float _3556 = t_det.SampleLevel(samp4, float3(mad(lut0, _3397, mad(_3378, 4.0f, _3481)), mad(lut1, _3397, mad(_3382, 4.0f, _3493)), mad(lut2, _3397, mad(_3388, 4.0f, _3504))), 0.0f).x;
-                    float _3561 = t_det.SampleLevel(samp4, float3(mad(lut3, _3397, mad(_3378, 4.0f, _3444)), mad(lut4, _3397, mad(_3382, 4.0f, _3484)), mad(lut5, _3397, mad(_3388, 4.0f, _3496))), 0.0f).x - _3556;
+                    float _3556 = t_1376.SampleLevel(samp4, float3(mad(det_lut0, _3397, mad(_3378, 4.0f, _3481)), mad(det_lut1, _3397, mad(_3382, 4.0f, _3493)), mad(det_lut2, _3397, mad(_3388, 4.0f, _3504))), 0.0f).x;
+                    float _3561 = t_1376.SampleLevel(samp4, float3(mad(det_lut3, _3397, mad(_3378, 4.0f, _3444)), mad(det_lut4, _3397, mad(_3382, 4.0f, _3484)), mad(det_lut5, _3397, mad(_3388, 4.0f, _3496))), 0.0f).x - _3556;
                     float _3568 = saturate(v_mul_legacy(mad(_3358, _3561, _3556 - _3308), _3318));
                     float _3571 = _3568 * _3568;
                     float _3573 = mad(-2.0f, _3568, 3.0f);
@@ -1121,19 +1343,45 @@ void comp_main()
             float _3722 = k_3696.w + mad(k_3696.z, _3622, mad(k_3696.y, _3621, v_mul_legacy(k_3696.x, _3620)));
             float _3723 = mad(_3720, 2.0f, -1.0f);
             float _3725 = mad(_3721, 2.0f, -1.0f);
-            float _3772;
-            float3 _3773_xyz;
-            if ((abs(_3723) > 1.0f) || (abs(_3725) > 1.0f))
+            float _3772 = 1.0f;
+            float3 _3773_xyz = 0.0f.xxx;
+            bool in_csh = !((abs(_3723) > 1.0f) || (abs(_3725) > 1.0f));
+            if (in_csh)
             {
-                _3772 = 1.0f;
-                _3773_xyz = 0.0f.xxx;
-            }
-            else
-            {
+                // Issue t_2048 and retire _3723/_3725 immediately into scalar _3772 (-1 VGPR).
                 _3773_xyz = t_2048.SampleLevel(samp0, float2(_3720, _3721), 1.0f).xyz;
                 float _3764 = (-0.89999997615814208984375f) + max(abs(_3723), abs(_3725));
-                _3772 = saturate(v_mul_lit(_3764, 10.0f));
+                _3772 = saturate(_3764 * 10.0f);
             }
+
+            // Compute HG rsqrt^3 BEFORE Burst 2A (retires _3617.._3619 and _6620 -> single scalar _6678: -3 VGPRs!).
+            float2 k_6602 = asfloat(cbMedium[148u].zw);
+            float k_6614 = asfloat(cbMedium[161u].z);
+            float4 p_2158_w = asfloat(cbMedium[162u]);
+            float _6615 = mad(k_6602.x, v_max(v_max(_3619, _3618), _3617), -1.0f);
+            float _6619 = saturate(_6615 * -2.0f);
+            float _6625 = v_mul_legacy(_6619, _6620);
+            float _6628 = mad((-0.0f) - _6625, _6625, 1.0f);
+            // Henyey-Greenstein d^(-1.5) via rsqrt(d)^3 (1 SFU vs log2+exp2+fdiv = 3 SFUs).
+            float hg_r2 = rsqrt(mad(_1514, _6625, mad(_6625, _6625, 1.0f)));
+            float _6635 = (hg_r2 * hg_r2) * hg_r2;
+            float _6662 = v_mul_legacy(_6628, _6635);
+            float _6678 = _6662 * 0.079577468335628509521484375f;
+
+            // Burst 2A: overlap t_992 + t_1152 with t_2048 already in flight (only 9 fetch floats live).
+            float3 _6226 = 0.0f.xxx;
+            float3 _6232 = 0.0f.xxx;
+            if (p_6148 != 0.0f)
+            {
+                float _6221 = mad(p_6175, _3620, rt0_256_1996.x);
+                float _6222 = mad(p_6175, _3621, rt0_256_1996.y);
+                _6226 = t_992.SampleLevel(samp0, float3(_6221, _6222, 0.0f), 0.0f).xyz;
+                _6232 = t_1152.SampleLevel(samp0, float3(_6221, _6222, 0.0f), 0.0f).xyz;
+            }
+
+            // Compute _7041 (frees _3620.._3622 -> 1 scalar) and cloud-shadow fade ALU while Burst 2A returns.
+            float4 k_6877 = asfloat(cbMedium[140u]);
+            float _7041 = mad(k_6877.w - k_6877.z, saturate(mad(sqrt(mad(_3622, _3622, mad(_3620, _3620, _3621 * _3621))), k_6877.x, k_6877.y)), k_6877.z);
             float _3784 = max_zero(mad(_3773_xyz.y, _3722, (-0.0f) - _3773_xyz.x));
             float _3792 = v_min(_3773_xyz.z, _3784);
             float2 k_3819 = asfloat(cbMedium[68u].yz);
@@ -1142,224 +1390,42 @@ void comp_main()
             float _3862 = saturate(mad(_1649, k_3833.x, k_3833.y));
             float _3870 = v_mul_legacy(_3862, _3268);
             float _3873 = mad(k_3819.y - _3860, _3772, _3860);
+            float _6260 = k_3863 ? _3870 : mad(_1468, _6081.z - _3870, _3870);
+            float _6400 = k_3863 ? _3870 : mad(_1468, _6081.y - _3870, _3870);
+            float _6401 = k_3863 ? _3870 : mad(_1468, _6081.x - _3870, _3870);
 
-            float3 _6081;
-            if (k_3863)
-            {
-                _6081 = _3870.xxx;
-            }
-            else if (_1467 > _1670)
-            {
-                float3 r0 = asfloat(cbShadow[0u].xyz);
-                float3 r1 = asfloat(cbShadow[1u].xyz);
-                float3 r2 = asfloat(cbShadow[2u].xyz);
-                float3 q_base = float3(
-                    mad(r2.x, _3622, mad(r1.x, _3621, v_mul_legacy(r0.x, _3620))),
-                    mad(r2.y, _3622, mad(r1.y, _3621, v_mul_legacy(r0.y, _3620))),
-                    mad(r2.z, _3622, mad(r1.z, _3621, v_mul_legacy(r0.z, _3620))));
-                float _4087 = (-16.0f) + _1649;
-                float _4142 = max(1.0f, round(mad(s_step_slope, saturate(_4087 * 0.071428574621677398681640625f), s_step_base)));
-
-                uint c_base_id;
-                float3 c_base_p;
-                float c_base_edge;
-                pick_shadow_cascade(q_base, k_4118, k88_one, k_4116, c_base_id, c_base_p, c_base_edge);
-                float _4500 = c_base_p.z;
-                float _4504 = 0.5f + c_base_p.x;
-                float _4508 = ((0.5f + float(int(c_base_id))) + c_base_p.y) * 0.25f;
-
-                if (1.0f < _4142)
-                {
-                    float _4558 = 1.0f / _4142;
-                    float _4561 = _737 + mad(_1649, _577, 0.0f - _737);
-                    float _4563 = _738 + mad(_1649, _578, 0.0f - _738);
-                    float _4582 = _739 + mad(_1649, _579, 0.0f - _739);
-                    float3 q0 = float3(
-                        mad(r2.x, _4582, mad(r1.x, _4563, v_mul_legacy(r0.x, _4561))),
-                        mad(r2.y, _4582, mad(r1.y, _4563, v_mul_legacy(r0.y, _4561))),
-                        mad(r2.z, _4582, mad(r1.z, _4563, v_mul_legacy(r0.z, _4561))));
-                    float _4554 = _1668 + _1649;
-                    float _4564 = _737 + mad(_4554, _577, 0.0f - _737);
-                    float _4565 = _738 + mad(_4554, _578, 0.0f - _738);
-                    float _4583 = _739 + mad(_4554, _579, 0.0f - _739);
-                    float3 q1 = float3(
-                        mad(r2.x, _4583, mad(r1.x, _4565, v_mul_legacy(r0.x, _4564))),
-                        mad(r2.y, _4583, mad(r1.y, _4565, v_mul_legacy(r0.y, _4564))),
-                        mad(r2.z, _4583, mad(r1.z, _4565, v_mul_legacy(r0.z, _4564))));
-                    float3 dq = q1 - q0;
-                    float _4588 = v_mul_legacy(_1262, _4558);
-                    float _4629 = ((-1.0f) + _1262) + _4142;
-                    float _4638 = v_mul_legacy(_4629, _4558);
-                    float3 qs = mad(_4588, dq, q0);
-                    float3 qe = mad(_4638, dq, q0);
-
-                    uint cid_s;
-                    float3 ps;
-                    float es;
-                    pick_shadow_cascade(qs, k_4118, k88_one, k_4116, cid_s, ps, es);
-                    float _5303 = ps.z;
-                    if ((!(1.0f < _5303)) && (!(0.0f > _5303)) && (abs(es) <= 0.5f))
-                    {
-                        // The 4096 guarded iterations test next_f = 2..4097 exactly.
-                        // A larger bound (including +Inf) always times out before any store.
-                        float _5408 = (-1.0f) + _4142;
-                        if (_5408 > 4097.0f)
-                        {
-                            _9038 = false;
-                            break;
-                        }
-                        // Only a valid start needs the end cascade.
-                        uint cid_e;
-                        float3 pe;
-                        pick_shadow_cascade_noedge(qe, k_4118, k88_one, k_4116, cid_e, pe);
-
-                        float3 _5393 = 1.0f.xxx;
-                        if (t_1600.SampleLevel(samp5, float2(_4504, _4508), 0.0f).x < _4500)
-                        {
-                            _5393 = t_1344.SampleLevel(samp0, float2(_4504, _4508), 0.0f).xyz;
-                        }
-                        float _5016 = (0.5f + float(int(cid_s))) + ps.y;
-                        float _5020 = 0.5f + ps.x;
-                        float _5035 = _5016 * 0.25f;
-                        float _5328 = (0.5f + float(int(cid_e))) + pe.y;
-                        float _5331 = 0.5f + pe.x;
-                        float _5334 = _5328 * 0.25f;
-                        float shadow_sum = t_640.SampleCmpLevelZero(samp6, float2(_5020, _5035), _5303);
-                        if (1.0f < _5408)
-                        {
-                            // Bounded above by 4097, so the reciprocal is normal and nonzero.
-                            float inv_5408 = 1.0f / _5408;
-                            float step_f = 1.0f;
-                            if (cid_s == cid_e)
-                            {
-                                float du = _5331 - _5020;
-                                float dv_raw = _5328 - _5016;
-                                float dv = dv_raw * 0.25f;
-                                float dz = pe.z - _5303;
-                                for (;;)
-                                {
-                                    float t = step_f * inv_5408;
-                                    float next_f = 1.0f + step_f;
-                                    shadow_sum = t_640.SampleCmpLevelZero(samp6, float2(mad(t, du, _5020), mad(dv, t, _5035)), mad(t, dz, _5303)) + shadow_sum;
-                                    if (next_f >= _5408)
-                                    {
-                                        break;
-                                    }
-                                    step_f = next_f;
-                                }
-                            }
-                            else
-                            {
-                                float span_t = v_mul_legacy(_4629 - _1262, _4558);
-                                float3 step_q = float3(
-                                    v_mul_legacy(dq.x, span_t),
-                                    v_mul_legacy(dq.y, span_t),
-                                    v_mul_legacy(dq.z, span_t));
-                                for (;;)
-                                {
-                                    float t = step_f * inv_5408;
-                                    float3 qi = mad(t, step_q, qs);
-                                    uint ci;
-                                    float3 pi;
-                                    pick_shadow_cascade_noedge(qi, k_4118, k88_one, k_4116, ci, pi);
-                                    float next_f = 1.0f + step_f;
-                                    float v_raw = (0.5f + float(int(ci))) + pi.y;
-                                    shadow_sum = t_640.SampleCmpLevelZero(samp6, float2(0.5f + pi.x, v_raw * 0.25f), pi.z) + shadow_sum;
-                                    if (next_f >= _5408)
-                                    {
-                                        break;
-                                    }
-                                    step_f = next_f;
-                                }
-                            }
-                        }
-                        float _5914 = t_640.SampleCmpLevelZero(samp6, float2(_5331, _5334), pe.z) + shadow_sum;
-                        float _5921 = v_mul_legacy(_5914, _4558);
-                        _6081 = float3(
-                            v_mul_legacy(_5921, _5393.x),
-                            v_mul_legacy(_5921, _5393.y),
-                            v_mul_legacy(_5921, _5393.z));
-                    }
-                    else
-                    {
-                        _6081 = _3268.xxx;
-                    }
-                }
-                else
-                {
-                    if ((!(0.0f > _4500)) && (!(1.0f < _4500)) && (abs(c_base_edge) <= 0.5f))
-                    {
-                        float2 _5994 = t_2144.SampleLevel(samp5, float2(_4504, _4508), 0.0f).xy;
-                        if (_4500 <= _5994.y)
-                        {
-                            float3 _6037 = 1.0f.xxx;
-                            if (t_1600.SampleLevel(samp5, float2(_4504, _4508), 0.0f).x < _4500)
-                            {
-                                _6037 = t_1344.SampleLevel(samp0, float2(_4504, _4508), 0.0f).xyz;
-                            }
-                            if (_4500 >= _5994.x)
-                            {
-                                float _6058 = t_640.SampleCmpLevelZero(samp6, float2(_4504, _4508), _4500);
-                                _6081 = float3(
-                                    v_mul_legacy(_6058, _6037.x),
-                                    v_mul_legacy(_6058, _6037.y),
-                                    v_mul_legacy(_6058, _6037.z));
-                            }
-                            else
-                            {
-                                _6081 = _6037;
-                            }
-                        }
-                        else
-                        {
-                            _6081 = 0.0f.xxx;
-                        }
-                    }
-                    else
-                    {
-                        _6081 = _3268.xxx;
-                    }
-                }
-            }
-            else
-            {
-                _6081 = _3268.xxx;
-            }
-
-            float _6119 = _6081.x - _3870;
-            float _6121 = _6081.y - _3870;
-            float _6123 = _6081.z - _3870;
-            float _6223 = log2(mad(k_114, _1670, 1.0f));
-            float _6259 = v_mul_legacy(p_6131, _6223);
-            float _6260 = mad(_1468, _6123, _3870);
-
+            // Consume t_992 + t_1152 immediately (frees _6226/_6232 -> 3 floats; folds 6 v_mul_legacy -> 3 fmuls).
             float _6336 = 0.0f;
             float _6382 = 0.0f;
             float _6383 = 0.0f;
             if (p_6148 != 0.0f)
             {
-                float _6221 = mad(p_6175, _3620, rt0_256_1996.x);
-                float _6222 = mad(p_6175, _3621, rt0_256_1996.y);
-                float3 _6226 = t_992.SampleLevel(samp0, float3(_6221, _6222, 0.0f), 0.0f).xyz;
-                float3 _6232 = t_1152.SampleLevel(samp0, float3(_6221, _6222, 0.0f), 0.0f).xyz;
                 float k_6291 = asfloat(cbMedium[134u].w);
                 float _6303 = saturate(v_mul_legacy(k_6291, _1680));
-                float _6297 = _6232.y * 0.886227548122406005859375f;
-                float _6306 = (_6226.y - _6232.y) * 0.886227548122406005859375f;
-                float _6309 = _6232.x * 0.886227548122406005859375f;
-                float _6312 = (_6226.x - _6232.x) * 0.886227548122406005859375f;
-                float _6320 = (_6226.z - _6232.z) * 0.886227548122406005859375f;
-                float _6331 = _6232.z * 0.886227548122406005859375f;
-                _6336 = mad(v_mul_legacy(p_6148, _6306), _6303, v_mul_legacy(p_6148, _6297));
-                _6382 = mad(v_mul_legacy(p_6148, _6312), _6303, v_mul_legacy(p_6148, _6309));
-                _6383 = mad(v_mul_legacy(p_6148, _6320), _6303, v_mul_legacy(p_6148, _6331));
+                _6336 = p_6148_sh * mad(_6226.y - _6232.y, _6303, _6232.y);
+                _6382 = p_6148_sh * mad(_6226.x - _6232.x, _6303, _6232.x);
+                _6383 = p_6148_sh * mad(_6226.z - _6232.z, _6303, _6232.z);
             }
+
+            // Burst 2B: overlap t_2528 + t_1088 (only 6 fetch floats live), consume immediately to retire
+            // _6336.._6383, _6259, _6477, _6696, _3292, _3298, _3304, _1715 before Burst 2C.
+            float _6223 = log2(mad(k_114, _1670, 1.0f));
+            float _6259 = v_mul_legacy(p_6131, _6223);
+            float3 _6477 = 0.0f.xxx;
+            if (1.0f > _6259)
+            {
+                _6477 = t_2528.SampleLevel(samp0, float3(_518, _501, max_zero(_6259 - p_6462)), 0.0f).xyz;
+            }
+            float3 _6696 = 0.0f.xxx;
+            if (0.0f < _3292)
+            {
+                _6696 = t_1088.SampleLevel(samp0, float2(_3298 * 0.3125f, _1541), 0.0f).xyz;
+            }
+
             float _6380 = v_mul_legacy(_6336, _3862);
             float _6390 = v_mul_legacy(_6382, _3862);
             float _6395 = v_mul_legacy(_6383, _3862);
             float _6399 = sqrt(mad(_6395, _6395, mad(_6390, _6390, _6380 * _6380)));
-            float _6400 = mad(_1468, _6121, _3870);
-            float _6401 = mad(_1468, _6119, _3870);
 
             float _6541;
             float _6542;
@@ -1367,8 +1433,7 @@ void comp_main()
             if (1.0f > _6259)
             {
                 float p_6506 = (-0.0f) - p_6437;
-                float _6475 = saturate(v_mul_lit((-0.949999988079071044921875f) + _6259, 19.999996185302734375f));
-                float3 _6477 = t_2528.SampleLevel(samp0, float3(_518, _501, max_zero(_6259 - p_6462)), 0.0f).xyz;
+                float _6475 = saturate(((-0.949999988079071044921875f) + _6259) * 19.999996185302734375f);
                 float _6497 = max_zero(_6477.z * 0.886227548122406005859375f);
                 float _6501 = max_zero(_6477.y * 0.886227548122406005859375f);
                 float _6505 = max_zero(_6477.x * 0.886227548122406005859375f);
@@ -1386,58 +1451,25 @@ void comp_main()
                 _6543 = _6395;
             }
 
-            float2 k_6602 = asfloat(cbMedium[148u].zw);
-            float k_6614 = asfloat(cbMedium[161u].z);
-            float4 p_2158_w = asfloat(cbMedium[162u]);
-            float _6615 = mad(k_6602.x, v_max(v_max(_3619, _3618), _3617), -1.0f);
-            float _6619 = saturate(_6615 * -2.0f);
-            float _6625 = v_mul_legacy(_6619, _6620);
-            float _6628 = mad((-0.0f) - _6625, _6625, 1.0f);
-            float _6630 = log2(mad(_1514, _6625, mad(_6625, _6625, 1.0f)));
-            float _6635 = 1.0f / exp2(_6630 * 1.5f);
-            float _6641 = v_mul_legacy(k_6614, _2650);
-            float _6647 = v_mul_legacy(_6641, _6542);
-            float _6652 = v_mul_legacy(_6641, _6541);
-            float _6657 = v_mul_legacy(_6641, _6543);
-            float _6662 = v_mul_legacy(_6628, _6635);
-            float _6663 = v_mul_legacy(p_2158_w.w, _6652);
-            float _6668 = v_mul_legacy(p_2158_w.w, _6657);
-            float _6672 = v_mul_legacy(p_2158_w.w, _6647);
-            float _6678 = v_mul_lit(_6662, 0.079577468335628509521484375f);
-
-            float _6718;
-            float _6719;
-            float _6720;
+            float _6718 = 0.0f;
+            float _6719 = 0.0f;
+            float _6720 = 0.0f;
             if (0.0f < _3292)
             {
-                float _6693 = v_mul_lit(_3298, 0.3125f);
-                float3 _6696 = t_1088.SampleLevel(samp0, float2(_6693, _1541), 0.0f).xyz;
                 _6718 = v_mul_legacy(_6696.z, _3292);
                 _6719 = v_mul_legacy(_6696.x, _3292);
                 _6720 = v_mul_legacy(_6696.y, _3292);
             }
-            else
-            {
-                _6718 = 0.0f;
-                _6719 = 0.0f;
-                _6720 = 0.0f;
-            }
 
-            float _6971_in;
-            float _6973_in;
-            float _6975_in;
+            float _6971_in = _6719;
+            float _6973_in = _6720;
+            float _6975_in = _6718;
             if (0.0f < _3304)
             {
-                float _6749 = saturate(v_mul_lit(_1715, 1.25f));
+                float _6749 = saturate(_1715 * 1.25f);
                 _6971_in = mad(v_mul_legacy(_1595, _3304), _6749, _6719);
                 _6973_in = mad(v_mul_legacy(_1591, _3304), _6749, _6720);
                 _6975_in = mad(v_mul_legacy(_1587, _3304), _6749, _6718);
-            }
-            else
-            {
-                _6971_in = _6719;
-                _6973_in = _6720;
-                _6975_in = _6718;
             }
 
             float _6965 = saturate((_3873 + (-0.5f)) * 2.0f);
@@ -1445,41 +1477,20 @@ void comp_main()
             float _6973 = mad(_6965, _6973_in, _6678);
             float _6975 = mad(_6965, _6975_in, _6678);
 
-            float _7010 = 0.0f;
-            float _7015 = 0.0f;
-            float _7025 = 0.0f;
+            // Burst 2C: overlap t_2848 + t_2112 (only 6 fetch floats live), run falloff ALU while returning.
+            float3 _6267 = 0.0f.xxx;
             if (p_6376 != 0.0f)
             {
-                float _6254 = log2(_1680 * 0.00012500000593718141317367553710938f);
-                float3 _6267 = t_2848.SampleLevel(samp0, exp2(_6254 * 0.25f), 0.0f).xyz;
-                float3 k_6587 = asfloat(cbMedium[69u].xyz);
-                float _6985 = v_mul_legacy(p_6376, v_mul_legacy(v_mul_legacy(k_6587.x, _3873), _6267.x));
-                float _6800 = v_mul_legacy(p_6376, v_mul_legacy(v_mul_legacy(k_6587.y, _3873), _6267.y));
-                float _7008 = v_mul_legacy(p_6376, v_mul_legacy(v_mul_legacy(k_6587.z, _3873), _6267.z));
-                _7010 = v_mul_legacy(_6985, _6971);
-                _7015 = v_mul_legacy(_6800, _6973);
-                _7025 = v_mul_legacy(_7008, _6975);
+                // x^(1/4) via sqrt(sqrt(x)): removes fmul and improves precision (max rel err 1.2e-7).
+                _6267 = t_2848.SampleLevel(samp0, sqrt(sqrt(_1680 * 0.00012500000593718141317367553710938f)), 0.0f).xyz;
             }
-            float _6981 = mad(0.5f, 1.0f - _3873, _3873);
-            float _6996 = v_mul_legacy(v_mul_legacy(_6981, _1581), _6399);
-            float _7115 = _7010 + v_mul_legacy(rt0_352_144.x, _6996);
-            float _7151 = _7015 + v_mul_legacy(rt0_352_144.y, _6996);
-            float _7152 = _7025 + v_mul_legacy(rt0_352_144.z, _6996);
-
-            float3 k_6826 = asfloat(cbMedium[136u].xyz);
-            float3 k_6921 = asfloat(cbMedium[137u].yzw);
             float4 k_6856 = asfloat(cbMedium[139u]);
-            float4 k_6877 = asfloat(cbMedium[140u]);
-            float k_7030 = k_6877.w - k_6877.z;
-            float3 k_6959 = asfloat(cbMedium[180u].yzw);
             float _6894 = k_6602.y + (1.0f + log2(v_mul_legacy(_1680, inv_k130)));
             float3 _6902 = t_2112.SampleLevel(samp3, float2(mad(k_6856.z, _1679, k_6856.x), mad(k_6856.w, _1678, k_6856.y)), max_zero(_6894)).xyz;
+
+            float3 k_6921 = asfloat(cbMedium[137u].yzw);
             float _6999 = log2(saturate(1.0f - mad(k_6921.y, _1680, k_6921.x)));
             float _7036 = exp2(v_mul_legacy(k_6921.z, _6999));
-            float _7041 = mad(k_7030, saturate(mad(sqrt(mad(_3622, _3622, mad(_3620, _3620, _3621 * _3621))), k_6877.x, k_6877.y)), k_6877.z);
-            float _7066 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.x, _6902.x, k_6959.x)), _7041);
-            float _7070 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.y, _6902.y, k_6959.y)), _7041);
-            float _7074 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.z, _6902.z, k_6959.z)), _7041);
             float _7117 = 1.0f;
             if (k_6944_6945.x != (-1.0f))
             {
@@ -1489,29 +1500,88 @@ void comp_main()
                 float _7091 = saturate(v_mul_legacy(mad(k_6944_6945.x, sqrt(mad(_7076, _7076, _7075 * _7075)), (-0.0f) - k_6944_6945.y), k_7083_h));
                 _7117 = mad(_7091 * _7091, mad(-2.0f, _7091, 3.0f), 9.9999997473787516355514526367188e-05f);
             }
+            float _6981 = mad(0.5f, 1.0f - _3873, _3873);
+            float _6996 = v_mul_legacy(v_mul_legacy(_6981, _1581), _6399);
+
+            float _7010 = 0.0f;
+            float _7015 = 0.0f;
+            float _7025 = 0.0f;
+            if (p_6376 != 0.0f)
+            {
+                float _6985 = v_mul_legacy(v_mul_legacy(k_6587_p.x, _3873), _6267.x);
+                float _6800 = v_mul_legacy(v_mul_legacy(k_6587_p.y, _3873), _6267.y);
+                float _7008 = v_mul_legacy(v_mul_legacy(k_6587_p.z, _3873), _6267.z);
+                _7010 = v_mul_legacy(_6985, _6971);
+                _7015 = v_mul_legacy(_6800, _6973);
+                _7025 = v_mul_legacy(_7008, _6975);
+            }
+            float _7115 = _7010 + v_mul_legacy(rt0_352_144.x, _6996);
+            float _7151 = _7015 + v_mul_legacy(rt0_352_144.y, _6996);
+            float _7152 = _7025 + v_mul_legacy(rt0_352_144.z, _6996);
+
+            float3 k_6826 = asfloat(cbMedium[136u].xyz);
+            float3 k_6959 = asfloat(cbMedium[180u].yzw);
+            float _7066 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.x, _6902.x, k_6959.x)), _7041);
+            float _7070 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.y, _6902.y, k_6959.y)), _7041);
+            float _7074 = v_mul_legacy(v_mul_legacy(_7036, mad(k_6826.z, _6902.z, k_6959.z)), _7041);
             float _7122 = v_mul_legacy(_7070, _7117);
             float _7127 = v_mul_legacy(_7066, _7117);
             float _7131 = v_mul_legacy(_7074, _7117);
 
-            float _7141 = saturate(v_mul_lit((-0.25f) + _3873, 1.33333337306976318359375f));
-            float _7142 = k_3863 ? _3268 : 1.0f;
-            float _7177 = mad(v_mul_legacy(_7122, _2650), _7142, _6663);
-            float _7195 = mad(v_mul_legacy(_7127, _2650), _7142, _6672);
-            float _7203 = mad(v_mul_legacy(_7131, _2650), _7142, _6668);
+            float _7141 = saturate((-0.25f + _3873) * 1.33333337306976318359375f);
             float _7192 = v_mul_legacy(v_mul_legacy(_2232, _6401), _7141);
             float _7199 = v_mul_legacy(v_mul_legacy(_2224, _6400), _7141);
             float _7207 = v_mul_legacy(v_mul_legacy(_2228, _6260), _7141);
-            float _7235 = min(_7192, 0.0f);
-            float _7245 = (((asuint(_7192) & 2147483647u) > 2139095040u) || p_7243) ? min(_7235, p_7186) : max(_7235, min(max(_7192, 0.0f), p_7186));
-            float _7246 = min(_7199, 0.0f);
-            float _7254 = (((asuint(_7199) & 2147483647u) > 2139095040u) || p_7243) ? min(_7246, p_7186) : max(_7246, min(max(_7199, 0.0f), p_7186));
-            float _7255 = min(_7207, 0.0f);
-            float _7263 = (((asuint(_7207) & 2147483647u) > 2139095040u) || p_7243) ? min(_7255, p_7186) : max(_7255, min(max(_7207, 0.0f), p_7186));
+            float _7245, _7254, _7263;
+            if (p_7186_pos)
+            {
+                _7245 = min(p_7186, max(0.0f, _7192));
+                _7254 = min(p_7186, max(0.0f, _7199));
+                _7263 = min(p_7186, max(0.0f, _7207));
+            }
+            else
+            {
+                float _7235 = min(_7192, 0.0f);
+                _7245 = (((asuint(_7192) & 2147483647u) > 2139095040u) || p_7243) ? min(_7235, p_7186) : max(_7235, min(max(_7192, 0.0f), p_7186));
+                float _7246 = min(_7199, 0.0f);
+                _7254 = (((asuint(_7199) & 2147483647u) > 2139095040u) || p_7243) ? min(_7246, p_7186) : max(_7246, min(max(_7199, 0.0f), p_7186));
+                float _7255 = min(_7207, 0.0f);
+                _7263 = (((asuint(_7207) & 2147483647u) > 2139095040u) || p_7243) ? min(_7255, p_7186) : max(_7255, min(max(_7207, 0.0f), p_7186));
+            }
+
+            // Branchless boolean factor for b_2650 (0.0f/1.0f) and uniform k_3863 (_7142 == 1.0f when !k_3863):
+            // eliminates 10x v_mul_legacy with zero extra inner divergent branches.
+            float _6647 = v_mul_legacy(k_6614, _6542);
+            float _6652 = v_mul_legacy(k_6614, _6541);
+            float _6657 = v_mul_legacy(k_6614, _6543);
+            float _6663 = v_mul_legacy(p_2158_w.w, _6652);
+            float _6668 = v_mul_legacy(p_2158_w.w, _6657);
+            float _6672 = v_mul_legacy(p_2158_w.w, _6647);
+            float s7127 = k_3863 ? v_mul_legacy(_7127, _3268) : _7127;
+            float s7122 = k_3863 ? v_mul_legacy(_7122, _3268) : _7122;
+            float s7131 = k_3863 ? v_mul_legacy(_7131, _3268) : _7131;
+            float s7245 = k_3863 ? v_mul_legacy(_7245, _3268) : _7245;
+            float s7254 = k_3863 ? v_mul_legacy(_7254, _3268) : _7254;
+            float s7263 = k_3863 ? v_mul_legacy(_7263, _3268) : _7263;
+            float _7177 = s7122 + _6663;
+            float _7195 = s7127 + _6672;
+            float _7203 = s7131 + _6668;
+            float _7280 = b_2650 ? mad(1.0f, s7245, mad(mad(_7115, _6401, s7127) + _6647, _6542, v_mul_legacy(_7195, _2184))) : 0.0f;
+            float _7282 = b_2650 ? mad(1.0f, s7254, mad(mad(_7151, _6400, s7122) + _6652, _6541, v_mul_legacy(_7177, _2179))) : 0.0f;
+            float _7283 = b_2650 ? mad(1.0f, s7263, mad(mad(_7152, _6260, s7131) + _6657, _6543, v_mul_legacy(_7203, _2189))) : 0.0f;
+
             float _7271 = _1668 + _1649;
             _1609 = asuint(_7271);
-            float _7280 = mad(v_mul_legacy(_7245, _2650), _7142, mad(mad(mad(_7115, _6401, v_mul_legacy(_7142, _7127)), _2650, _6647), _6542, v_mul_legacy(_7195, _2184)));
-            float _7282 = mad(v_mul_legacy(_7254, _2650), _7142, mad(mad(mad(_7151, _6400, v_mul_legacy(_7142, _7122)), _2650, _6652), _6541, v_mul_legacy(_7177, _2179)));
-            float _7283 = mad(v_mul_legacy(_7263, _2650), _7142, mad(mad(mad(_7152, _6260, v_mul_legacy(_7142, _7131)), _2650, _6657), _6543, v_mul_legacy(_7203, _2189)));
+            // Consume _6541..6543 and _2184/_2179/_2189 early so all 6 die before Beer-Lambert and slice writes.
+            if (!(_7271 > _1249))
+            {
+                float _7298 = max(max(_6542 + _2184, _6541 + _2179), _6543 + _2189);
+                _1611 = asuint(max(asfloat(_1610), _7298));
+            }
+            else
+            {
+                _1611 = _1610;
+            }
 
             // Hoist the 3 reciprocals above the _7265 branch (cuts 6 fdivs -> 3 fdivs per step).
             float _7309 = max(9.9999999747524270787835121154785e-07f, _3616);
@@ -1521,7 +1591,10 @@ void comp_main()
             float inv_7317 = 1.0f / _7317;
             float inv_7325 = 1.0f / _7325;
 
+            uint _1598 = _1598_packed & 2147483647u;
+            uint _1632 = _1598_packed >> 31u;
             float _7265 = asfloat(_1283);
+            uint _1633;
             if ((_1649 < _7265) ? (!(_7265 < _7271)) : true)
             {
                 _1617 = _1616;
@@ -1534,10 +1607,11 @@ void comp_main()
             }
             else
             {
+                // Strictly finite negative nonzero _7332 (_1649 < _7265 < _7271): exp2(a*b) is bit-exact.
                 float _7332 = (_7265 - _1649) * -1.44269502162933349609375f;
-                float _7348 = exp2(v_mul_legacy(_7332, _3616));
-                float _7349 = exp2(v_mul_legacy(_7332, _3615));
-                float _7350 = exp2(v_mul_legacy(_7332, _3614));
+                float _7348 = exp2(_7332 * _3616);
+                float _7349 = exp2(_7332 * _3615);
+                float _7350 = exp2(_7332 * _3614);
                 float _7357 = v_mul_legacy(1.0f - _7348, _7280);
                 float _7370 = v_mul_legacy(1.0f - _7349, _7282);
                 float _7380 = v_mul_legacy(1.0f - _7350, _7283);
@@ -1553,10 +1627,11 @@ void comp_main()
                 _1641 = asuint(_7349 * _7398);
             }
 
+            // _1668 is strictly positive finite >= 0.01f (bounded by finite max distance _1191): exp2(a*b) is exact.
             float _7416 = _1668 * -1.44269502162933349609375f;
-            float _7432 = exp2(v_mul_legacy(_7416, _3616));
-            float _7434 = exp2(v_mul_legacy(_7416, _3615));
-            float _7433 = exp2(v_mul_legacy(_7416, _3614));
+            float _7432 = exp2(_7416 * _3616);
+            float _7434 = exp2(_7416 * _3615);
+            float _7433 = exp2(_7416 * _3614);
             float _7443 = v_mul_legacy(1.0f - _7432, _7280);
             float _7454 = v_mul_legacy(1.0f - _7434, _7282);
             float _7448 = v_mul_legacy(1.0f - _7433, _7283);
@@ -1594,11 +1669,13 @@ void comp_main()
                 last_slice = _7861;
                 if (int(_7860) < int(_7861))
                 {
+                    uint _418_l = div3_small(px_packed & 65535u);
+                    uint _419_l = div3_small(px_packed >> 16u);
                     uint _7865 = _7860;
                     for (;;)
                     {
-                        rw_t1_384[uint3(_418, _419, _7865)] = float4(_7478, _7486, _7510, 0.0f);
-                        rw_t1_352[uint3(_418, _419, _7865)] = float4(_7483, _7530, _7538, 1.0f);
+                        rw_t1_384[uint3(_418_l, _419_l, _7865)] = float4(_7478, _7486, _7510, 0.0f);
+                        rw_t1_352[uint3(_418_l, _419_l, _7865)] = float4(_7483, _7530, _7538, 1.0f);
                         _7865 = 1u + _7865;
                         if (_7865 == _7861)
                         {
@@ -1609,17 +1686,7 @@ void comp_main()
             }
 
             _1599 = _1598 + 1u;
-            if (!(_7271 > _1249))
-            {
-                float _7298 = max(max(_6542 + _2184, _6541 + _2179), _6543 + _2189);
-                _1611 = asuint(max(asfloat(_1610), _7298));
-            }
-            else
-            {
-                _1611 = _1610;
-            }
-            float _7912 = asfloat(_1635);
-            bool _7921 = (_7271 > _1191) ? false : (((0.0f < _7912) || (0.0f > _7912)) ? false : (!(int(_1599) > int(9999u))));
+            bool _7921 = (_7271 > _1191) ? false : (b_1635 ? false : (!(int(_1599) > int(9999u))));
             if ((_1311 >= _7483) ? ((_1311 >= _7530) ? ((_1311 >= _7538) ? false : _7921) : _7921) : _7921)
             {
                 // Froxel step-size fetch runs only when another march step will follow.
@@ -1642,6 +1709,9 @@ void comp_main()
                     float k_7759 = (-0.0f) - asfloat(cbMedium[157u].x);
                     float _7673 = v_mul_legacy(k_7587.w, log2(mad(k_7587.z, _7271, 1.0f)));
                     uint _7727 = uint(int(min(k_7663, floor(v_mul_legacy(k_7636, _7673)))));
+                    // Burst 3: issue t_1120 and t_1696 back-to-back before the exp2 ALU runs.
+                    float t1120_x = t_1120.SampleLevel(samp0, float3(_518, _501, _7673), 0.0f).x;
+                    float t1696_x = t_1696.Load(int4(uint3(k_7667_i, k_7665_i, _7727), 0u)).x;
                     float _7701 = asfloat(_1642);
                     float _7728 = 1.0f - max(max(_7483, _7530), _7538);
                     float _7741 = v_mul_legacy(k_7625, float(int(_7727)));
@@ -1649,10 +1719,10 @@ void comp_main()
                     float _7756 = (-1.0f) + exp2(v_mul_legacy(k_7615, _7741));
                     float _7757 = mad(saturate(v_mul_legacy(k_7587.y, _7749)), mad(mad(_7516, k_7680, 1.0f), _1400, -0.100000001490116119384765625f), 0.100000001490116119384765625f);
                     float _7760 = mad(_7756, k_7759, _7271);
-                    float _7768 = saturate(mad((-0.0f) - saturate(1.0f - _7701), _7516, t_1120.SampleLevel(samp0, float3(_518, _501, _7673), 0.0f).x));
+                    float _7768 = saturate(mad((-0.0f) - saturate(1.0f - _7701), _7516, t1120_x));
                     float _7769 = mad(0.100000001490116119384765625f, _7728, 1.0f);
                     float _7770 = mad(k_7558, _7768, 1.0f);
-                    float _7778 = t_1696.Load(int4(uint3(k_7667_i, k_7665_i, _7727), 0u)).x - max_zero(_7760);
+                    float _7778 = t1696_x - max_zero(_7760);
                     _1643 = asuint(max_zero(_7701 - _7768));
                     _7798 = asuint(v_min(v_mul_legacy(_7770, _7757), v_mul_legacy(_7769, _7778)));
                 }
@@ -1662,7 +1732,7 @@ void comp_main()
                     _7798 = _1669;
                 }
                 _1646 = asuint(max(0.100000001490116119384765625f, asfloat(_7798)));
-                _1598 = _1599;
+                _1598_packed = _1599 | (_1633 << 31u);
                 _1602 = _1603;
                 _1604 = _1605;
                 _1606 = _1607;
@@ -1677,7 +1747,6 @@ void comp_main()
                 _1627 = _1628;
                 _1629 = _1630;
                 _1631 = _1609;
-                _1632 = _1633;
                 _1636 = _1637;
                 _1638 = _1639;
                 _1640 = _1641;
@@ -1687,6 +1756,7 @@ void comp_main()
             }
             else
             {
+                _7939 = _1633;
                 _9038 = true;
                 break;
             }
@@ -1707,8 +1777,7 @@ void comp_main()
             _7936 = _1626;
             _7937 = _1628;
             _7938 = _1630;
-            _7939 = _1633;
-            _7940 = _1635;
+            _7940 = b_1635 ? 1065353216u : 0u;
             _7941 = _1637;
             _7942 = _1639;
             _7943 = _1609;
@@ -1751,17 +1820,11 @@ void comp_main()
 
     if (_576)
     {
-        if (!have_slice_params)
-        {
-            p_7825 = v_mul_lit(_748, 68.0f);
-            p_7835 = 1.0f / asfloat(skyData.Load(576u + skyBias));
-            p_7852 = p_7825 == 0.0f;
-            float z0_log = log2(mad(0.0f, _757, 1.0f));
-            last_slice = uint(int((p_7852 || (z0_log == 0.0f)) ? 0.0f : (p_7825 * z0_log)));
-        }
         uint _7988 = last_slice;
         if (int(68u) > int(_7988))
         {
+            uint _418_p = div3_small(px_packed & 65535u);
+            uint _419_p = div3_small(px_packed >> 16u);
             float _7996 = log2(mad(saturate(v_mul_legacy(_1191, p_7835)), _757, 1.0f));
             uint _8001 = uint(int((p_7852 || (_7996 == 0.0f)) ? 0.0f : (p_7825 * _7996)));
             float4 s_col = float4(asfloat(_7926), asfloat(_7927), asfloat(_7928), 0.0f);
@@ -1769,8 +1832,8 @@ void comp_main()
             uint _8004 = _7988;
             for (;;)
             {
-                rw_t1_384[uint3(_418, _419, _8004)] = s_col;
-                rw_t1_352[uint3(_418, _419, _8004)] = float4(s_tr, (int(_8004) > int(_8001)) ? 0.0f : 1.0f);
+                rw_t1_384[uint3(_418_p, _419_p, _8004)] = s_col;
+                rw_t1_352[uint3(_418_p, _419_p, _8004)] = float4(s_tr, (int(_8004) > int(_8001)) ? 0.0f : 1.0f);
                 _8004 = 1u + _8004;
                 if (68u == _8004)
                 {
@@ -1798,6 +1861,7 @@ void comp_main()
 
     float2 cbv_2576 = asfloat(cbMedium[161u].xy);
 
+    float _8592 = asfloat(exp012.y);
     uint _8349;
     uint _8350;
     uint _8351;
@@ -1807,7 +1871,7 @@ void comp_main()
     uint _8355;
     uint _8356;
     uint _8357;
-    if ((0.0f < asfloat(_7940)) ? (!(asfloat(cameraData.Load(56u + camBias)) < _8148)) : true)
+    if ((0.0f < asfloat(_7940)) ? (!(rt1_56 < _8148)) : true)
     {
         _8349 = asuint(_8116);
         _8350 = asuint(_8134);
@@ -1824,7 +1888,7 @@ void comp_main()
         float2 rt0_288_1760 = asfloat(sceneData.Load2(1760u + sceneBias));
         float2 rt0_288_1772 = asfloat(sceneData.Load2(1772u + sceneBias));
         float3 _8240 = t_608.SampleLevel(samp0, float2(mad(rt0_288_1760.x, mad(_8148, _577, 0.0f - _737), rt0_288_1772.x), mad(rt0_288_1760.y, mad(_8148, _578, 0.0f - _738), rt0_288_1772.y)), 0.0f).xyz;
-        float _8276 = asfloat(exposureData.Load(8u + expBias));
+        float _8276 = asfloat(exp012.z);
         float _8287 = max(0.0500000007450580596923828125f, saturate(mad(_8148, cbv_2576.x, cbv_2576.y)));
         float _8292 = v_mul_legacy(_8276, _8240.x);
         float _8297 = v_mul_legacy(_8276, _8240.y);
@@ -1857,7 +1921,6 @@ void comp_main()
     float _8454 = asfloat(_8354);
     bool _8456 = 0.0f < _8454;
     float _8479 = _8456 ? v_mul_legacy(asfloat(_8355), 1.0f / _8454) : asfloat(_8355);
-    float _8592 = asfloat(exposureData.Load(4u + expBias));
     float _8593 = (_8456 || (0.0f > _8454)) ? _8479 : ((_8366 > _1285) ? v_min(_8366, _402) : _402);
 
     float4 _8531 = asfloat(cbCam[26u]);
@@ -1884,7 +1947,7 @@ void comp_main()
     float _8751 = _8361 ? saturate(_8142) : asfloat(_8349);
     float _8756 = _8361 ? saturate(_8136) : asfloat(_8350);
 
-    uint2 px = uint2(_397, _396);
+    uint2 px = uint2(px_packed & 65535u, px_packed >> 16u);
     float4 rmw0 = rw_t1_576[px];
     float4 _8844 = rw_t1_416[px];
 
