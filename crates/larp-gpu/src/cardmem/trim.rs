@@ -247,11 +247,11 @@ fn periodic_due(next: &mut Instant, now: Instant) -> bool {
 }
 
 fn cold_mips_due(f: super::Figures, tier: Tier, dedicated: impl FnOnce() -> u64) -> bool {
-    // A 16 GiB adapter can lose several GiB of DXGI budget under load.
-    // Don't switch off cold relief precisely when that crosses 12 GiB.
-    // Preserve smaller cards, unknown budgets and explicit lower caps.
+    // A 12 or 16 GiB adapter can lose DXGI budget under load. Don't switch
+    // off cold relief precisely when that crosses 10 GiB. Preserve smaller
+    // cards, unknown budgets and explicit lower caps.
     f.trim_cold()
-        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > 12 << 30)
+        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > 10 << 30)
 }
 
 fn live_tick(at_once: bool, periodic: bool, tiered: bool, state: &mut State, said: &mut Said) {
@@ -351,16 +351,19 @@ mod tests {
 
     #[test]
     fn critical_dxgi_cut_on_a_large_card_keeps_cold_relief() {
-        let f = super::super::Figures { budget: 11 * GIB, system: 11 * GIB, used: 10 * GIB };
+        let f = super::super::Figures { budget: 9 * GIB, system: 9 * GIB, used: 8 * GIB + (512 << 20) };
         let tier = rules::tier(&Load { used: f.used, budget: f.budget }, Tier::Calm);
         assert_eq!(tier, Tier::Critical);
+        assert!(cold_mips_due(f, tier, || 12 * GIB));
         assert!(cold_mips_due(f, tier, || 16 * GIB));
-        for dedicated in [0, 8 * GIB, 12 * GIB] {
+        for dedicated in [0, 8 * GIB, 10 * GIB] {
             assert!(!cold_mips_due(f, tier, || dedicated));
         }
         assert!(!cold_mips_due(f, Tier::Warm, || 16 * GIB));
         assert!(!cold_mips_due(super::super::Figures { system: 15 * GIB, ..f }, tier, || 16 * GIB));
         assert!(!cold_mips_due(super::super::Figures { budget: 0, system: 0, ..f }, tier, || 16 * GIB));
+        let mid = super::super::Figures { budget: 11 * GIB, system: 11 * GIB, used: 9 * GIB };
+        assert!(cold_mips_due(mid, Tier::Warm, || panic!("12 GB card above 80% is already eligible")));
         let large = super::super::Figures { budget: 15 * GIB, system: 15 * GIB, used: 12 * GIB };
         assert!(cold_mips_due(large, Tier::Warm, || panic!("already eligible")));
     }

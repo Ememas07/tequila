@@ -144,18 +144,32 @@ unsafe impl Sync for Allocator {}
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
 // Adapted from larp-more-better v0.8.0 (GPL-3.0-or-later). Keep half the
-// room below target, excluding spares already charged to the card. Small
-// cards avoid churn below target and shed even the reserve after a second
-// idle when over budget. This policy is independent of alias sharing.
-fn empty_limits(card: Option<crate::cardmem::Figures>, large: bool, block: u64, kept: u64) -> Option<(u64, u64)> {
+// room below target on >= 20 GiB cards, excluding spares already charged to
+// the card. On 8-16 GB cards keep a bounded warm cushion below target so
+// preventive compaction and idle rollback actually return emptied heaps to
+// D3D12, tightening to two blocks past 80% / target / recovery and shedding
+// even the reserve after a second idle when over budget.
+fn empty_limits(
+    card: Option<crate::cardmem::Figures>,
+    large: bool,
+    block: u64,
+    kept: u64,
+    reclaiming: bool,
+) -> Option<(u64, u64)> {
     let least = 2 * block;
     let Some(f) = card.filter(|f| f.budget != 0) else { return Some((least, u64::MAX)) };
-    if !large && f.used < f.target() {
-        return None;
-    }
     let room = f.target().saturating_sub(f.used.saturating_sub(kept));
-    let idle_ms = if !large && f.used > f.budget { 1_000 } else { u64::MAX };
-    Some(((room / 2).clamp(least, 1 << 30), idle_ms))
+    if large {
+        return Some(((room / 2).clamp(least, 1 << 30), u64::MAX));
+    }
+    if f.used > f.budget {
+        return Some((least, 1_000));
+    }
+    if f.used >= f.target() || reclaiming {
+        return Some((least, u64::MAX));
+    }
+    let cap = if f.trim_cold() { least } else { 4 * block };
+    Some(((room / 4).clamp(least, cap), u64::MAX))
 }
 
 fn trim_empty(allocator: &Allocator) {
@@ -165,7 +179,8 @@ fn trim_empty(allocator: &Allocator) {
         return;
     }
     let large = crate::cardmem::dedicated_bytes() >= 19_968 << 20;
-    if let Some((most, idle_ms)) = empty_limits(crate::cardmem::figures(), large, allocator.block, kept)
+    let reclaiming = crate::cardmem::idle_rollback() || crate::cardmem::recovering();
+    if let Some((most, idle_ms)) = empty_limits(crate::cardmem::figures(), large, allocator.block, kept, reclaiming)
         && (kept > most || idle_ms != u64::MAX)
     {
         // SAFETY: serialized by the shim, which rechecks emptiness under the pool lock.
@@ -537,14 +552,21 @@ mod tests {
         let b = BLOCK_COMPACT;
         let budget = 8 << 30;
         let card = |used| crate::cardmem::Figures { budget, system: budget, used };
-        let limits = |used, large, kept| empty_limits(Some(card(used)), large, b, kept);
+        let limits = |used, large, kept, reclaiming| empty_limits(Some(card(used)), large, b, kept, reclaiming);
         let target = card(0).target();
-        assert_eq!(empty_limits(None, false, b, 0), Some((2 * b, u64::MAX)));
-        assert_eq!(limits(target - 1, false, 0), None);
-        assert_eq!(limits(target, false, 8 * b), Some((4 * b, u64::MAX)));
-        assert_eq!(limits(budget + 1, false, b), Some((2 * b, 1_000)));
-        assert_eq!(limits(budget + 1, true, b), Some((2 * b, u64::MAX)));
-        assert_eq!(limits(0, true, 0), Some((1 << 30, u64::MAX)));
+        assert_eq!(empty_limits(None, false, b, 0, false), Some((2 * b, u64::MAX)));
+        // Calm below target on 8-16 GB caps warm spare cushion to 4 blocks, shrinking to 2 near target or reclaiming.
+        assert_eq!(limits(target - 1, false, 0, false), Some((2 * b, u64::MAX)));
+        assert_eq!(limits(target / 2, false, 8 * b, false), Some((4 * b, u64::MAX)));
+        assert_eq!(limits(target / 2, false, 8 * b, true), Some((2 * b, u64::MAX)));
+        assert_eq!(limits(target, false, 8 * b, false), Some((2 * b, u64::MAX)));
+        assert_eq!(limits(budget + 1, false, b, false), Some((2 * b, 1_000)));
+        assert_eq!(limits(budget + 1, true, b, false), Some((2 * b, u64::MAX)));
+        assert_eq!(limits(0, true, 0, false), Some((1 << 30, u64::MAX)));
+        // 12 GB card above 80% target (trim_cold) tightens spare cushion down to 2 blocks before hitting target.
+        let card12 = crate::cardmem::Figures { budget: 11 << 30, system: 11 << 30, used: 9 << 30 };
+        assert!(card12.trim_cold());
+        assert_eq!(empty_limits(Some(card12), false, b, 8 * b, false), Some((2 * b, u64::MAX)));
     }
 
     #[test]

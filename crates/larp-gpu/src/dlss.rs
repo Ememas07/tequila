@@ -2847,7 +2847,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         if idle_sr.is_none()
                             && keep != Some(false)
                             && !handed_off_sr
-                            && room != SrRoom::Pressed
+                            && (keep == Some(true) || room == SrRoom::Resident)
                             && made
                             && crate::enabled_by_default("LARP_RR_PREWARM_SR")
                         {

@@ -3676,7 +3676,7 @@ const KEPT_ROOMY_STEP: u64 = 128 << 20;
 /// two steps keeps `previous`.
 fn roomy_kept_limit(f: crate::cardmem::Figures, kept: u64, previous: u64, reserve: u64) -> u64 {
     let base = kept_limit(f);
-    if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
+    if f.budget == 0 || crate::texheap::compact_budget(f.budget) {
         return base;
     }
     let room = f
@@ -4149,7 +4149,7 @@ fn sparse_heaps() -> Option<SparseHeaps> {
     let card_over = compaction_pressure(figures, always || recovery)?;
     let level = crate::cardmem::pressure_level();
     let cutoff = sparse_cutoff(mode, budget, card_over || level > 0, recovery, crate::frame::current());
-    let idle = mode == CompactionMode::Worker && budget > 12 << 30 && budget <= 16 << 30
+    let idle = mode == CompactionMode::Worker && budget >= 10 << 30 && budget <= 16 << 30
         && !card_over && level == 0 && !recovery && crate::cardmem::idle_rollback();
     let (ids, free) = crate::texheap::sparse(cutoff, COMPACT_HEAPS, idle)?;
     if ids.is_empty() || free == 0 {
@@ -6894,9 +6894,11 @@ mod kept_limit_tests {
         assert_eq!(roomy_kept_limit(rise, 0, previous, 0), previous);
         let fall = at(3 * GIB + reserve - KEPT_ROOMY_STEP, 0);
         assert_eq!(roomy_kept_limit(fall, 0, previous, 0), previous - KEPT_ROOMY_STEP);
-        // Tight budgets keep their own small limit.
+        // Tight and compact (<= 12 GiB) budgets stay at their fixed base limit.
         let small = card(6 * GIB, 0).unwrap();
         assert_eq!(roomy_kept_limit(small, 0, 0, 0), super::kept_limit(small));
+        let mid12 = card(11 * GIB, 0).unwrap();
+        assert_eq!(roomy_kept_limit(mid12, 0, 0, 0), 512 << 20);
     }
 
     #[test]

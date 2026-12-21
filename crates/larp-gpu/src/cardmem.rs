@@ -146,10 +146,11 @@ impl Figures {
         target_for(self.budget, fg_headroom(generated))
     }
 
-    /// Start returning cold caches on larger cards before the placement
-    /// cap. Keep the constrained-card policies and zero-budget fallback.
+    /// Start returning cold caches on cards above the tight <= 10 GiB tier
+    /// (12 GB and larger) before the placement cap. Keep constrained-card
+    /// policies and the zero-budget fallback intact.
     pub(crate) fn trim_cold(&self) -> bool {
-        self.budget > 12 << 30 && self.used >= self.target() / 5 * 4
+        self.budget != 0 && !crate::texheap::tight_texture_budget(self.budget) && self.used >= self.target() / 5 * 4
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -1620,11 +1621,14 @@ const ROLLBACK_FUTILE_MS: u64 = 5_000;
 const ROLLBACK_REST_MS: u64 = 15_000;
 
 /// The stranded space a card keeps as its warm reserve: 128 MiB under
-/// [`SHARE_UNDER`] (8 to 10 GB cards), 320 MiB through 16 GiB, 384 MiB on
-/// larger ones, and never under three of the allocator's blocks.
+/// [`SHARE_UNDER`] (8 to 10 GB cards), 192 MiB through 12 GiB (6 compact
+/// 32 MiB blocks), 320 MiB through 16 GiB, 384 MiB on larger ones, and
+/// never under three of the allocator's blocks.
 fn rollback_floor(budget: u64, block: u64) -> u64 {
     let floor = if budget < SHARE_UNDER {
         128 << 20
+    } else if budget <= 12 << 30 {
+        192 << 20
     } else if budget <= 16 << 30 {
         320 << 20
     } else {
@@ -2961,7 +2965,9 @@ mod tests {
     fn rollback_floors_follow_the_card_and_keep_three_blocks() {
         assert_eq!(rollback_floor(EIGHT_GB_BUDGET, 32 * MIB), 128 * MIB);
         assert_eq!(rollback_floor(SHARE_UNDER - 1, 32 * MIB), 128 * MIB);
-        assert_eq!(rollback_floor(SHARE_UNDER, 32 * MIB), 320 * MIB);
+        assert_eq!(rollback_floor(SHARE_UNDER, 32 * MIB), 192 * MIB);
+        assert_eq!(rollback_floor(11 * GIB, 32 * MIB), 192 * MIB);
+        assert_eq!(rollback_floor(12 * GIB, 32 * MIB), 192 * MIB);
         assert_eq!(rollback_floor(15 * GIB, 64 * MIB), 320 * MIB);
         assert_eq!(rollback_floor(16 * GIB, 128 * MIB), 384 * MIB);
         assert_eq!(rollback_floor(22 * GIB, 128 * MIB), 384 * MIB);
