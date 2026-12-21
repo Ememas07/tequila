@@ -58,6 +58,10 @@ fn bump_region_epochs(start: usize, end: usize) {
     let shift = region_shift();
     let first = start >> shift;
     let last = (end - 1) >> shift;
+    if first == last {
+        REGION_EPOCHS[first & (REGION_BUCKETS - 1)].fetch_add(1, Ordering::Release);
+        return;
+    }
     let count = last - first + 1;
     if count >= REGION_BUCKETS {
         for slot in &REGION_EPOCHS {
@@ -79,6 +83,10 @@ pub(crate) fn region_epoch(start: usize, end: usize) -> u64 {
     let shift = region_shift();
     let first = start >> shift;
     let last = (end - 1) >> shift;
+    if first == last {
+        // The first hash step multiplies zero, leaving just this epoch.
+        return REGION_EPOCHS[first & (REGION_BUCKETS - 1)].load(Ordering::Acquire);
+    }
     let count = last - first + 1;
     let mut hash = 0u64;
     if count >= REGION_BUCKETS {
