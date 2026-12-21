@@ -1697,7 +1697,6 @@ pub(crate) enum Wait {
     /// Before an indirect draw of the distant windows' emissive mask
     /// (`PS_DistantWindowEmissivesDeferred`, `LARP_WINDOW_FENCE`): its
     /// culling dispatch wrote both the arguments and what the shaders read.
-    #[allow(dead_code)]
     WindowMask,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]

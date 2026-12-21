@@ -11913,6 +11913,7 @@ impl State {
     /// refresh or take a fresh card snapshot first. Writes to the same
     /// buffer do not change the descriptor. Direct-only slots have a separate key.
     /// (Ported from VODKA v0.7.7, GPL-3.0-or-later.)
+    #[cfg(test)]
     #[inline]
     fn table_raw_slot(
         &mut self,
@@ -15063,21 +15064,7 @@ fn window_fence_enabled() -> bool {
 /// Emits the `Wait::WindowMask` global barrier directly until `barriers.rs`
 /// carries that variant.
 fn record_window_mask_wait(list: &HostList) {
-    list.note_gpu_barrier_work();
-    list.bump_indirect_epoch();
-    let global = D3D12_GLOBAL_BARRIER {
-        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-        SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_ALL_SHADING,
-        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-    };
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-    };
-    // SAFETY: an open list; `group` and `global` live for the call.
-    unsafe { list.list7.Barrier(&[group]) };
+    crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
 }
 
 impl State {
