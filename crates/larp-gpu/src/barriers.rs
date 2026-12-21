@@ -677,7 +677,7 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
 
 /// Explicit LARP_TWIN_FAST still selects the broad fast path or disables
 /// folding. By default fold only a whole pass going directly into a known
-/// read or depth-test layout, retaining the full producer sync.
+/// read or depth-test layout.
 fn twin_fast() -> Option<bool> {
     static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_TWIN_FAST").ok().map(|v| {
@@ -689,7 +689,9 @@ fn automatic_plane_exit(t: &Texture) -> bool {
     let allowed = match t.layout[1] {
         LAYOUT_DEPTH_STENCIL_READ => ACCESS_DEPTH_STENCIL_READ,
         LAYOUT_DEPTH_STENCIL_WRITE => ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE,
-        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | LAYOUT_COPY_SOURCE => texture_access_mask(t.layout[1]),
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => LAYOUTS[1],
+        LAYOUT_SHADER_RESOURCE | 21 | LAYOUT_COPY_SOURCE | 22 => texture_access_mask(t.layout[1]),
+        LAYOUT_RESOLVE_SOURCE => ACCESS_RESOLVE_SOURCE,
         _ => return false,
     };
     !t.ordering_boundary() && t.access[0] == ACCESS_COMMON && !t.sync.contains(&SYNC_NONE)
@@ -731,8 +733,10 @@ fn plane_pass_exit_entry(textures: &[Texture], resource: *mut core::ffi::c_void)
 /// shaders' unordered access, which is the twins') the call's global
 /// barrier for the twins orders, and the pass's first barrier waited for
 /// all earlier work before the pass began.
-fn fold_plane_pass_exit(texture: &mut Texture) {
-    texture.sync[0] = SYNC_DEPTH_STENCIL;
+fn fold_plane_pass_exit(texture: &mut Texture, isolated: bool) {
+    // Entry already waited for ALL. For an isolated pass, only the
+    // depth writes remain. Keep the wider default for other native work.
+    texture.sync[0] = if isolated { SYNC_DEPTH_STENCIL } else { SYNC_ALL };
     texture.access[0] = ACCESS_DEPTH_STENCIL_WRITE;
     texture.layout[0] = LAYOUT_DEPTH_STENCIL_WRITE;
 }
@@ -1478,6 +1482,16 @@ impl Read {
                 });
             }
             if let Some(into_twin) = copy {
+                // An explicit full two-plane rectangle is the same pass
+                // as WHOLE. Canonicalize both sides only when the host
+                // accepts ranged passes and no split/flags need preserving.
+                if !into_twin && twin.through.is_some() && r.sub != WHOLE
+                    && full_plane_pass(self.copies[at].shape(), r) && partial_planes_enabled()
+                {
+                    self.twins.push((false, at, twin, WHOLE));
+                    self.push_texture(at, resource, &TextureRecord { sub: WHOLE, ..*r }, depth_unordered);
+                    return;
+                }
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }
@@ -1496,7 +1510,7 @@ impl Read {
             match shape[2] {
                 1 if batch && twin.through.is_none() && !twin.has_plane() => Some(shape),
                 // The host's whole-pair tracker never covers partial
-                // stencil requests. They can share one buffer round trip.
+                // two-plane requests. Batch only identical plane sets.
                 2 if stencil && twin.through.is_some() => Some(shape),
                 _ => None,
             }
@@ -1788,10 +1802,21 @@ fn copyback_groups(textures: &[Texture], buffers: &[Buffer], emit: impl FnOnce(&
     });
 }
 
-/// Host::submit appends only buffer compares after copyback, then ends
-/// this ExecuteCommandLists scope. Restore the title layout, but there
-/// is no next texture consumer to synchronize or invalidate caches for.
-/// This applies only to the tail, never to uploads or in-list brackets.
+/// Keep ALL before the copy (the preceding SyncAfter is unknown), but
+/// publish only the accesses possible in the source layout. In particular
+/// a render target or copy destination doesn't need an all-access flush.
+/// Leave shared, undefined and unknown layouts alone.
+fn prepare_copyback(sources: &mut [Texture]) {
+    for t in sources {
+        if t.access[0] == ACCESS_COMMON && t.sync[0] == SYNC_ALL {
+            t.access[0] = resting_scope(t.layout[0], true).1;
+        }
+    }
+}
+
+/// Only independent buffer work follows the texture copies before the
+/// end of ExecuteCommandLists. Restore the title layout without waiting
+/// for that work or invalidating caches for a later texture consumer.
 fn finish_copyback(returns: &mut [Texture]) {
     for t in returns {
         debug_assert_eq!((t.sync[0], t.access[0], t.layout[0]), (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE));
@@ -1800,24 +1825,25 @@ fn finish_copyback(returns: &mut [Texture]) {
     }
 }
 
-/// One dependency point, all staging copies, then only the texture
-/// returns. Buffer sources have no layout to restore. The submission's
-/// last fence still covers all the copies on both queue types.
+/// One dependency point for both kinds of staging. Restore textures
+/// immediately after their last read, before independent buffer copies
+/// can extend the return's SYNC_COPY wait. Both still share the last fence.
 pub(crate) fn record_copyback<'a>(
     list: &ID3D12GraphicsCommandList,
     to: &mut [Texture],
     from: &mut [Texture],
     sources: impl Iterator<Item = &'a ID3D12Resource>,
-    copies: impl FnOnce(),
+    texture_copies: impl FnOnce(),
 ) {
     let buffers: smallvec::SmallVec<[_; 8]> = sources.map(|s| copyback_source(s.as_raw())).collect();
     if buffers.is_empty() && to.is_empty() && from.is_empty() {
-        return copies();
+        return texture_copies();
     }
     let list7 = match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => list7,
         Err(e) => crate::host::fail(format_args!("a copyback list is no ID3D12GraphicsCommandList7 ({e})")),
     };
+    prepare_copyback(to);
     finish_copyback(from);
     // SAFETY: the submission owns this open list.
     if !to.is_empty() && crate::queues::async_compute()
@@ -1832,7 +1858,7 @@ pub(crate) fn record_copyback<'a>(
         // are held by the copy work throughout recording and execution.
         unsafe { list7.Barrier(groups) };
     });
-    copies();
+    texture_copies();
     if !from.is_empty() {
         record(&list7, &[], from);
     }
@@ -3216,7 +3242,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.twin_copied.clear();
             read.twin_copied.resize(read.twins.len(), false);
         }
-        for (indices, sub) in read.twin_runs(false, batch, stencil) {
+        let outs = read.twin_runs(false, batch, stencil);
+        let single_pass = outs.len() == 1 && read.twin_waits.is_empty() && zero.is_empty();
+        for (indices, sub) in outs {
             let (_, at, twin, _) = &read.twins[indices.start];
             let depth = &read.copies[*at];
             let exit = (!list.compute && sub == WHOLE && twin.plane_if_made().is_some())
@@ -3231,12 +3259,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if out.left_written
                 && let Some(entry) = exit
             {
-                fold_plane_pass_exit(&mut read.textures[entry]);
-                if twin_fast().is_none() {
-                    // Also cover the title's original before stages and
-                    // intervening work on other twins in this same call.
-                    read.textures[entry].sync[0] = SYNC_ALL;
-                }
+                fold_plane_pass_exit(&mut read.textures[entry], single_pass || twin_fast() == Some(true));
             }
             if track_copied {
                 read.twin_copied[indices].fill(out.colour_copied);
@@ -3498,6 +3521,11 @@ fn ledger_access(r: &TextureRecord) -> bool {
         let allowed = match r.layout[i] {
             LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => LAYOUTS[1],
             LAYOUT_DEPTH_STENCIL_READ => ACCESS_DEPTH_STENCIL_READ,
+            // A validated write invalidates its rectangle in step(), never
+            // proves it. Preserve independent mips and slices of the pair.
+            LAYOUT_DEPTH_STENCIL_WRITE => ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ,
+            LAYOUT_COPY_DEST | 23 | 29 => ACCESS_COPY_DEST,
+            LAYOUT_RESOLVE_DEST => ACCESS_RESOLVE_DEST,
             LAYOUT_RESOLVE_SOURCE => ACCESS_RESOLVE_SOURCE,
             LAYOUT_SHADING_RATE_SOURCE => 0x10000,
             l if unordered_layout(l) || twin_read_only_layout(l) => texture_access_mask(l),
@@ -3536,6 +3564,13 @@ fn depth_plane_only([mips, slices, planes]: [u32; 3], sub: [u32; 6]) -> bool {
     planes == 2 && sub != WHOLE && direct_range([mips, slices, 1], sub).is_some()
 }
 
+fn full_plane_pass([mips, slices, planes]: [u32; 3], r: &TextureRecord) -> bool {
+    planes == 2 && mips != 0 && slices != 0 && r.sub == [0, mips, 0, slices, 0, 2]
+        && mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)).is_some()
+        && r.flags == 0 && !r.access.contains(&ACCESS_NO_ACCESS)
+        && r.sync.iter().all(|s| *s != SYNC_NONE && s & SYNC_SPLIT == 0)
+}
+
 // For a two-plane texture twin_in only uploads stencil. Match the
 // mip/slice selection in record_twin_copy, including flat plane indices.
 // A depth-only twin_out can report success for a draw alone. It must
@@ -3544,6 +3579,13 @@ fn ledger_range(shape: [u32; 3], sub: [u32; 6], through: bool, plane: bool) -> O
     if !through {
         return if plane { None } else { direct_range(shape, sub) };
     }
+    let [m, n, s, k, p, q] = plane_copy_range(shape, sub)?;
+    (p + q == 2).then_some([m, n, s, k, 1, 1])
+}
+
+// Preserve both planes for copy planning. Only the ledger projects a
+// two-plane request onto stencil. Validate before comparing rectangles.
+fn plane_copy_range(shape: [u32; 3], sub: [u32; 6]) -> Option<[u32; 6]> {
     let [mips, slices, planes] = shape;
     let stride = mips.checked_mul(slices)?;
     if planes != 2 || stride == 0 || stride.checked_mul(2).is_none() {
@@ -3551,12 +3593,12 @@ fn ledger_range(shape: [u32; 3], sub: [u32; 6], through: bool, plane: bool) -> O
     }
     let [m, n, s, k, p, q] = sub;
     if sub == WHOLE {
-        Some([0, mips, 0, slices, 1, 1])
+        Some([0, mips, 0, slices, 0, 2])
     } else if n == 0 {
-        (m / stride == 1).then(|| [m % mips, 1, (m - stride) / mips, 1, 1, 1])
+        (m / stride < 2).then(|| [m % mips, 1, m % stride / mips, 1, m / stride, 1])
     } else {
-        (matches!((p, q), (1, 1) | (0, 2)) && m.checked_add(n)? <= mips && k > 0 && s.checked_add(k)? <= slices)
-            .then_some([m, n, s, k, 1, 1])
+        (matches!((p, q), (0, 1) | (1, 1) | (0, 2)) && m.checked_add(n)? <= mips
+            && k > 0 && s.checked_add(k)? <= slices).then_some(sub)
     }
 }
 
@@ -3575,16 +3617,23 @@ fn join_direct_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32;
     Some(if joined == [0, shape[0], 0, shape[1], 0, 1] { WHOLE } else { joined })
 }
 
-fn join_stencil_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
-    let stencil = |sub: [u32; 6]| {
-        if sub == WHOLE || (sub[1] != 0 && sub[4..] != [1, 1]) {
-            return None;
-        }
-        ledger_range(shape, sub, true, false)
-    };
-    // Even when every mip and slice is selected, keep the explicit
-    // stencil plane. WHOLE would also run a depth draw on the way out.
-    let (a, b) = (stencil(a)?, stencil(b)?);
+fn join_plane_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
+    // No shader, title barrier or other copy runs between these two.
+    // Identical whole exits otherwise repeat even the full depth pass.
+    // Never widen a partial request to WHOLE (different host range gate).
+    if a == WHOLE || b == WHOLE {
+        return (a == b).then_some(WHOLE);
+    }
+    let (a, b) = (plane_copy_range(shape, a)?, plane_copy_range(shape, b)?);
+    if a[4..] != b[4..] {
+        return None;
+    }
+    if range_contains(a, b) {
+        return Some(a);
+    }
+    if range_contains(b, a) {
+        return Some(b);
+    }
     adjacent_ranges(a, b).or_else(|| adjacent_ranges(b, a))
 }
 
@@ -3608,7 +3657,7 @@ fn twin_runs<T>(
                 break;
             }
             let Some(shape) = copy_shape(at, &prior.2, twin) else { break };
-            let join = if shape[2] == 2 { join_stencil_copies } else { join_direct_copies };
+            let join = if shape[2] == 2 { join_plane_copies } else { join_direct_copies };
             let Some(joined) = join(shape, *left, sub) else { break };
             start = prev.start;
             sub = joined;
@@ -5336,6 +5385,25 @@ mod tests {
     }
 
     #[test]
+    fn copyback_limits_producer_access_without_shortening_sync() {
+        for (layout, access) in [
+            (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET),
+            (LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE | ACCESS_DEPTH_STENCIL_READ),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS),
+            (26, ACCESS_UNORDERED_ACCESS), (27, ACCESS_SHADER_RESOURCE), (29, ACCESS_COPY_DEST),
+            (31, ACCESS_COMMON), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS),
+        ] {
+            let [mut to, _] = bracket_range(std::ptr::dangling_mut(), FIRST, layout, ACCESS_COPY_SOURCE).unwrap();
+            if layout != LAYOUT_UNDEFINED {
+                to.access[0] = ACCESS_COMMON;
+            }
+            let mut sources = [to];
+            prepare_copyback(&mut sources);
+            assert!(same_texture_barrier(&sources[0], &Texture { access: [access, ACCESS_COPY_SOURCE], ..to }));
+        }
+    }
+
+    #[test]
     fn copyback_terminal_return_keeps_layout_and_does_not_block_following_stages() {
         let resource = std::ptr::dangling_mut();
         for layout in [LAYOUT_RENDER_TARGET, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, 26, 27, 29] {
@@ -5497,6 +5565,18 @@ mod tests {
         t.sync = [SYNC_COPY, SYNC_DEPTH_STENCIL];
         t.access = [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_READ];
         assert!(automatic_plane_exit(&t));
+        for (layout, access) in [
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_DEPTH_STENCIL_READ | ACCESS_SHADER_RESOURCE),
+            (21, ACCESS_SHADER_RESOURCE), (22, ACCESS_COPY_SOURCE), (LAYOUT_RESOLVE_SOURCE, ACCESS_RESOLVE_SOURCE),
+        ] {
+            let mut exit = Texture { layout: [LAYOUT_COMMON, layout], access: [ACCESS_COMMON, access],
+                sync: [SYNC_ALL; 2], ..t };
+            assert!(automatic_plane_exit(&exit));
+            fold_plane_pass_exit(&mut exit, false);
+            assert_eq!(exit.sync, [SYNC_ALL; 2]);
+            assert_eq!(exit.layout, [LAYOUT_DEPTH_STENCIL_WRITE, layout]);
+            assert_eq!(exit.access, [ACCESS_DEPTH_STENCIL_WRITE, access]);
+        }
         for invalid in [
             Texture { access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], ..t },
             Texture { layout: [LAYOUT_COMMON; 2], ..t },
@@ -5554,7 +5634,7 @@ mod tests {
         t.access[1] = ACCESS_SHADER_RESOURCE;
         t.sync[1] = SYNC_PIXEL_SHADING;
         let after = (t.sync[1], t.access[1], t.layout[1], t.sub, t.flags, t.resource);
-        fold_plane_pass_exit(&mut t);
+        fold_plane_pass_exit(&mut t, true);
         // The before side of the pass's own exit barrier (`depth_written`).
         assert_eq!(t.sync[0], SYNC_DEPTH_STENCIL);
         assert_eq!(t.access[0], ACCESS_DEPTH_STENCIL_WRITE);
@@ -6889,6 +6969,69 @@ mod wave4_tests {
     }
 
     #[test]
+    fn full_plane_exit_needs_every_mip_slice_and_plane_and_an_unsplit_transition() {
+        let shape = [2, 3, 2];
+        let r = TextureRecord {
+            layout: [UAV, SRV], sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            resource: DEPTH, sub: [0, 2, 0, 3, 0, 2], flags: 0, _pad: 0,
+        };
+        assert!(full_plane_pass(shape, &r));
+        for sub in [FIRST, [0, 1, 0, 3, 0, 2], [0, 2, 0, 2, 0, 2], [0, 2, 0, 3, 0, 1], [0, 2, 0, 3, 1, 1]] {
+            assert!(!full_plane_pass(shape, &TextureRecord { sub, ..r }));
+        }
+        assert!(!full_plane_pass(shape, &TextureRecord { sync: [SYNC_ALL, SYNC_SPLIT], ..r }));
+        assert!(!full_plane_pass(shape, &TextureRecord { flags: BARRIER_FLAG_DISCARD, ..r }));
+    }
+
+    #[test]
+    fn plane_runs_batch_depth_and_paired_passes_without_extra_subresources() {
+        let shape = [3, 2, 2];
+        let mut ranges = vec![WHOLE];
+        for (p, q) in [(0, 1), (1, 1), (0, 2)] {
+            let all = [0, 3, 0, 2, p, q];
+            let copies = [0, 1, 2, 3, 4, 5].map(|i| (false, 0, (), [i % 3, 1, i / 3, 1, p, q]));
+            assert_eq!(twin_runs(&copies, false, &[], |_, _, _| Some(shape)).as_slice(), &[(0..6, all)]);
+            ranges.extend(copies.map(|c| c.3));
+            ranges.extend([all, [0, 2, 0, 1, p, q], [1, 2, 1, 1, p, q]]);
+        }
+        ranges.extend((0..12).map(|i| [i, 0, 0, 0, 0, 0]));
+        for &a in &ranges {
+            for &b in &ranges {
+                if let Some(joined) = join_plane_copies(shape, a, b) {
+                    assert_eq!(joined == WHOLE, a == WHOLE && b == WHOLE);
+                    for i in 0..12 {
+                        let includes = |sub| subresource_in_range(shape, sub, i);
+                        assert_eq!(includes(joined), includes(a) || includes(b), "{a:?}, {b:?} -> {joined:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(join_plane_copies(shape, WHOLE, WHOLE), Some(WHOLE));
+        assert_eq!(join_plane_copies(shape, FIRST, FIRST), Some([0, 1, 0, 1, 0, 1]));
+    }
+
+    #[test]
+    fn scoped_writes_evict_only_their_own_validated_range() {
+        for (layout, access) in [(DSW, ACCESS_DEPTH_STENCIL_WRITE), (LAYOUT_COPY_DEST, ACCESS_COPY_DEST),
+            (LAYOUT_RESOLVE_DEST, ACCESS_RESOLVE_DEST)] {
+            let r = TextureRecord {
+                layout: [SRV, layout], sync: [SYNC_ALL; 2], access: [ACCESS_SHADER_RESOURCE, access],
+                resource: DEPTH, sub: MIP1, flags: 0, _pad: 0,
+            };
+            assert!(ledger_access(&r));
+            assert!(!ledger_access(&TextureRecord { access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS], ..r }));
+            let mut ledger = TwinLedger::default();
+            let all = [0, 2, 0, 1, 0, 1];
+            let first = [0, 1, 0, 1, 0, 1];
+            call(&mut ledger, &[(DEPTH, UAV, SRV, all, 0, true)]);
+            call(&mut ledger, &[(DEPTH, SRV, layout, MIP1, 0, ledger_access(&r))]);
+            assert_eq!(call(&mut ledger, &[(DEPTH, SRV, UAV, first, 0, true),
+                (DEPTH, layout, UAV, MIP1, 0, true)]), [true, false]);
+        }
+    }
+
+    #[test]
     fn stencil_batches_keep_plane_identity_holes_and_copy_results() {
         let shape = [3, 2, 2];
         let flat = |i| [i, 0, 0, 0, 0, 0];
@@ -6896,11 +7039,14 @@ mod wave4_tests {
             assert_eq!(depth_plane_only(shape, flat(i)), i < 6);
         }
         assert!(depth_plane_only(shape, [0, 3, 0, 2, 0, 1]));
-        for bad in [WHOLE, [0, 3, 0, 2, 0, 2], [0, 3, 0, 2, 1, 1], [0, 3, 0, 3, 0, 1]] {
+        for bad in [WHOLE, [0, 3, 0, 2, 0, 2], [0, 3, 0, 3, 1, 1], [0, 3, 0, 3, 0, 1]] {
             assert!(!depth_plane_only(shape, bad));
-            assert!(join_stencil_copies(shape, bad, flat(6)).is_none());
+            assert!(join_plane_copies(shape, bad, flat(6)).is_none());
         }
         let all = [0, 3, 0, 2, 1, 1];
+        assert!(!depth_plane_only(shape, all));
+        assert_eq!(join_plane_copies(shape, all, flat(6)), Some(all));
+        assert_eq!(join_plane_copies(shape, flat(6), all), Some(all));
         for into in [true, false] {
             let copies = [6, 7, 8, 9, 10, 11].map(|i| (into, 0, (), flat(i)));
             let (direct, stencil) = batch_twins(copies.len(), true, &[]);
@@ -6912,9 +7058,9 @@ mod wave4_tests {
                 assert_eq!(runs.as_slice(), &[(0..1, flat(6)), (2..3, flat(8)), (3..6, [0, 3, 1, 1, 1, 1])]);
             }
         }
-        assert!(join_stencil_copies(shape, flat(5), flat(6)).is_none());
-        assert!(join_stencil_copies(shape, [0, 1, 0, 1, 0, 2], flat(7)).is_none());
-        assert_eq!(join_stencil_copies(shape, flat(7), flat(6)), Some([0, 2, 0, 1, 1, 1]));
+        assert!(join_plane_copies(shape, flat(5), flat(6)).is_none());
+        assert!(join_plane_copies(shape, [0, 1, 0, 1, 0, 2], flat(7)).is_none());
+        assert_eq!(join_plane_copies(shape, flat(7), flat(6)), Some([0, 2, 0, 1, 1, 1]));
     }
 
     #[test]

@@ -441,12 +441,12 @@ pub(crate) fn behind<'a>(
     }
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
-    // The source dependencies share one Barrier call. No barrier or
-    // layout return between the two kinds of staging copy.
+    // Publish both kinds of sources together. Finish the texture
+    // brackets before staging independent card-buffer intervals.
     crate::barriers::record_copyback(list, &mut to, &mut from, buffer_copies.iter().map(readbacks::Back::source), || {
-        readbacks::record(list, &buffer_copies);
         buffers::record(list, &kept);
     });
+    readbacks::record(list, &buffer_copies);
     tail.finish_mark();
     if to.capacity().max(from.capacity()) <= 256 {
         to.clear();
