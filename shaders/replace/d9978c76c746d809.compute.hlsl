@@ -58,7 +58,8 @@ RWTexture2D<float4> u7 : register(u7, space2);
 RWTexture2D<float4> u8 : register(u8, space2);
 
 groupshared uint lds[512];
-static const int offsets[158] = {
+// Offsets are always fetched in aligned pairs. Pairs 56..78 are identical.
+static const int offsets[114] = {
     -1082064896, 108, 0, 0, 1, 0, 1, 1, 0, 1,
     -1, -2, 1, -2, -2, -1, -1, -1, 0, -1,
     1, -1, 2, -1, -1, 0, 0, 0, 1, 0,
@@ -70,12 +71,19 @@ static const int offsets[158] = {
     0, -2, 2, -2, -2, 0, 2, 0, -2, 2,
     0, 2, 2, 2, -1, -2, 1, -2, -2, -1,
     2, -1, -2, 1, 2, 1, -1, 2, 1, 2,
-    -1082064896, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816,
-    -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816,
-    -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816,
-    -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816,
-    -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816, -1080098816,
+    -1082064896, -1080098816, -1080098816, -1080098816,
 };
+
+uint2 offsetPair(uint index)
+{
+    return uint2(offsets[index * 2u], offsets[index * 2u + 1u]);
+}
+
+// The original byte address is (index + 1) << 3, including uint wrap.
+uint2 sampleOffset(uint index)
+{
+    return offsetPair(min((index + 1u) & 0x1fffffffu, 56u));
+}
 
 // Each console mask is exactly zero or one. Accept the depth test,
 // the far-side exception (including unordered depth), or three dark channels.
@@ -97,30 +105,16 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     uint v7 = lane.x;
     uint v8 = lane.y;
     uint v11 = min(v6, 134217727u);
-    float4 v12 = WaveReadLaneFirst(t24.Load(v11));
-    float v13 = v12.x;
-    uint v14 = asuint(v13);
-    uint4 v17 = b0[2u];
-    uint v18 = v17.x;
+    // Start the tile and uniform reads together before the first broadcast.
+    float tile = t24.Load(v11).x;
+    uint v18 = b0[2u].x;
     uint v19 = v18 & 12u;
-    uint v20 = 16u + v19;
-    float4 v21 = WaveReadLaneFirst(t129.Load<float4>(v20));
-    float v22 = v21.x;
-    float v23 = v21.y;
-    float v24 = v21.z;
-    uint v25 = 28u + v19;
-    float4 v26 = WaveReadLaneFirst(t129.Load<float4>(v25));
-    float v27 = v21.w;
-    float v28 = v26.y;
-    float v29 = v26.z;
-    uint v30 = 40u + v19;
-    float3 v31 = WaveReadLaneFirst(t129.Load<float3>(v30));
-    float v32 = v26.w;
-    float v33 = v31.y;
-    float v34 = v31.z;
-    uint v35 = 56u + v19;
-    float v36 = WaveReadLaneFirst(t129.Load<float>(v35));
-    float v37 = v36.x;
+    float4 row0 = t129.Load<float4>(16u + v19);
+    float3 row1 = t129.Load<float3>(32u + v19);
+    float2 row2 = t129.Load<float2>(44u + v19);
+    float limitRaw = t129.Load<float>(56u + v19);
+    float3 exposureRaw = t128.Load<float3>((v18 & 3u) << 2u);
+    uint v14 = asuint(WaveReadLaneFirst(tile));
     float4 v40 = b128[27u];
     float v41 = v40.x;
     float v42 = v40.y;
@@ -128,29 +122,19 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     float v44 = v40.w;
     uint v45 = v14 >> 16u;
     uint v46 = v14 & 65535u;
-    uint v47 = v45 << 3u;
-    uint v48 = v47 + v7;
-    uint v49 = v46 << 3u;
-    uint v50 = v49 + v8;
-    uint v51 = v7 & 1u;
-    uint v52 = v50 << 1u;
-    uint v53 = v48 >> 1u;
-    uint v54 = v50 >> 1u;
-    uint v55 = v52 & 2u;
-    uint v56 = v55 | v51;
-    float4 v59 = t6.Load(int3(v53, v54, 0u));
-    float v60 = v59.x;
-    uint v61 = v56 << 3u;
-    uint v62 = v61 + 8u;
-    uint v63 = v62 >> 2u;
-    uint v65 = uint(offsets[v63]);
-    uint v66 = v61 + 12u;
-    uint v67 = v66 >> 2u;
-    uint v69 = uint(offsets[v67]);
-    uint v70 = v48 & 4294967294u;
-    uint v71 = v70 + v65;
-    uint v72 = v50 & 4294967294u;
-    uint v73 = v72 + v69;
+    uint v202 = v45 << 2u;
+    uint v203 = v46 << 2u;
+    uint v365 = v7 >> 1u;
+    uint v367 = v8 >> 1u;
+    uint v53 = v202 + v365;
+    uint v54 = v203 + v367;
+    // Pairs 1..4 follow Gray code order (00, 10, 11, 01).
+    uint v69 = v8 & 1u;
+    uint v65 = (v7 & 1u) ^ v69;
+    uint v56 = (v69 << 1u) | (v7 & 1u);
+    uint v71 = (v53 << 1u) | v65;
+    uint v73 = (v54 << 1u) | v69;
+    float v60 = t6.Load(int3(v53, v54, 0u)).x;
     float v74 = float(int(v71));
     float4 v77 = t26.Load(int3(v71, v73, 0u));
     float v78 = v77.x;
@@ -161,6 +145,18 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     float v83 = v42 * v81;
     float v84 = mad(v82, 2.0f, -1.0f);
     float v85 = mad(v83, -2.0f, 1.0f);
+    float4 v21 = WaveReadLaneFirst(row0);
+    float3 v26 = WaveReadLaneFirst(row1);
+    float2 v31 = WaveReadLaneFirst(row2);
+    float v22 = v21.x;
+    float v23 = v21.y;
+    float v24 = v21.z;
+    float v27 = v21.w;
+    float v28 = v26.x;
+    float v29 = v26.y;
+    float v32 = v26.z;
+    float v33 = v31.x;
+    float v34 = v31.y;
     float v86 = mad(v85, v28, v29);
     float v87 = mad(v85, v23, v24);
     float v88 = mad(v85, v33, v34);
@@ -169,8 +165,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     float v91 = mad(v32, v84, v88);
     float v92 = v89 * v89;
     uint v93 = uint(v60);
-    uint v94 = v8 << 3u;
-    uint v95 = v94 + v7;
     float v96 = mad(v90, v90, v92);
     float v97 = mad(v91, v91, v96);
     float v98 = max(v97, asfloat(0x00800000u));
@@ -178,24 +172,17 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     float v100 = v99 * v90;
     float v101 = v99 * v89;
     float v102 = v99 * v91;
-    // v95 is the linear thread index (0..63), so v95 < 0xffffffc0 always
-    // exits the LDS fill after one iteration, before the back-edge guard.
+    // The 8x8 group fills one LDS entry per lane.
     float4 v199 = b128[28u];
     float v200 = v199.z;
     float v201 = v199.w;
-    uint v202 = v45 << 2u;
-    uint v203 = v46 << 2u;
-    uint v204 = v202 + 4294967294u;
-    uint v205 = v203 + 4294967294u;
-    uint4 v206 = b0[2u];
-    uint v207 = v206.x;
-    uint v208 = v207 & 3u;
-    uint v209 = v208 << 2u;
-    float3 exposure = WaveReadLaneFirst(t128.Load<float3>(v209));
-    uint v212 = v95;
+    uint v204 = v202 - 2u;
+    uint v205 = v203 - 2u;
+    float v37 = WaveReadLaneFirst(limitRaw);
+    float3 exposure = WaveReadLaneFirst(exposureRaw);
     uint v213 = v65;
-    uint v214 = 7u & v212;
-    uint v215 = v212 >> 3u;
+    uint v214 = v7;
+    uint v215 = v8;
     uint v216 = v204 + v214;
     uint v217 = v205 + v215;
     uint v218 = v216 | v217;
@@ -349,13 +336,13 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     float4 v362 = b128[79u];
     float v363 = v362.z;
     float v364 = v362.w;
-    uint v365 = uint(int(v7) >> 1u);
     uint v366 = uint(v357);
-    uint v367 = uint(int(v8) >> 1u);
     uint v368 = v366 & 1u;
     precise bool v369 = v56 == v93;
-    uint v370 = v368 << 3u;
-    uint v371 = v368 * 17u;
+    // Candidates 0..16 select one of two 17-pair blocks starting at 5.
+    // Candidates 17..24 select one of two 8-pair blocks starting at 39.
+    uint firstBase = 5u + 17u * v368;
+    uint tailBase = 39u - 17u + 8u * v368;
     precise float v372 = -0.0f - v363;
     precise bool v373 = v37 < v78;
     bool v374 = v369 || v358;
@@ -453,40 +440,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
     v406 = 0.0f;
     v407 = 0.0f;
     [loop] while (true) {
-        precise bool v408 = v377 > 16u;
-        uint v433;
-        if (v408) {
-            uint v421 = v377 + v370;
-            uint v422 = v421 << 1u;
-            uint v423 = v422 - 34u;
-            uint v425 = uint(v423);
-            uint v427 = 0u;
-            uint v428 = v425 | v427;
-            uint v429 = v428 << 2u;
-            uint v430 = uint(v429);
-            uint v431 = v430 + 18048u;
-            v433 = v431;
-        } else {
-            uint v410 = v377 + v371;
-            uint v411 = v410 << 1u;
-            uint v413 = uint(v411);
-            uint v415 = 0u;
-            uint v416 = v413 | v415;
-            uint v417 = v416 << 2u;
-            uint v418 = uint(v417);
-            uint v419 = v418 + 17776u;
-            v433 = v419;
-        }
-        uint v434 = v433 - 17736u;
-        uint v435 = v434 >> 2u;
-        precise bool v436 = v435 > 157u;
-        uint v437 = v436 ? 157u : v435;
-        uint v439 = uint(offsets[v437]);
-        uint v440 = v433 + 4294949564u;
-        uint v441 = v440 >> 2u;
-        precise bool v442 = v441 > 157u;
-        uint v443 = v442 ? 157u : v441;
-        uint v445 = uint(offsets[v443]);
+        uint2 pair377 = offsetPair(v377 + (v377 < 17u ? firstBase : tailBase));
+        uint v439 = pair377.x;
+        uint v445 = pair377.y;
         uint v446 = v439 + v53;
         uint v447 = v445 + v54;
         uint v448 = v447 | v446;
@@ -578,24 +534,11 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 uint v476 = uint(lds[v474]);
                 float v477 = asfloat(v476);
                 uint v478 = uint(v477);
-                uint v479 = v478 << 1u;
                 uint v480 = v446 << 1u;
                 uint v482 = v71 - v480;
-                uint v483 = uint(v479);
-                uint v485 = 0u;
-                uint v486 = v483 | v485;
-                uint v487 = v486 << 2u;
-                uint v488 = uint(v487);
-                uint v489 = v488 + 8u;
-                uint v490 = v489 >> 2u;
-                precise bool v491 = v490 > 157u;
-                uint v492 = v491 ? 157u : v490;
-                uint v494 = uint(offsets[v492]);
-                uint v495 = v488 + 12u;
-                uint v496 = v495 >> 2u;
-                precise bool v497 = v496 > 157u;
-                uint v498 = v497 ? 157u : v496;
-                uint v500 = uint(offsets[v498]);
+                uint2 pair478 = sampleOffset(v478);
+                uint v494 = pair478.x;
+                uint v500 = pair478.y;
                 uint v501 = v467 + 288u;
                 uint v502 = v501 >> 2u;
                 uint v504 = uint(lds[v502]);
@@ -989,41 +932,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 break;
             }
         }
-        precise bool v726 = v715 < 17u;
-        uint v752;
-        if (v726) {
-            uint v741 = v715 + v371;
-            uint v742 = v741 << 1u;
-            uint v744 = uint(v742);
-            uint v746 = 0u;
-            uint v747 = v744 | v746;
-            uint v748 = v747 << 2u;
-            uint v749 = uint(v748);
-            uint v750 = v749 + 17776u;
-            v752 = v750;
-        } else {
-            uint v728 = v370 + v377;
-            uint v729 = v728 | 1u;
-            uint v730 = v729 << 1u;
-            uint v731 = v730 - 34u;
-            uint v733 = uint(v731);
-            uint v735 = 0u;
-            uint v736 = v733 | v735;
-            uint v737 = v736 << 2u;
-            uint v738 = uint(v737);
-            uint v739 = v738 + 18048u;
-            v752 = v739;
-        }
-        uint v753 = v752 - 17736u;
-        uint v754 = v753 >> 2u;
-        precise bool v755 = v754 > 157u;
-        uint v756 = v755 ? 157u : v754;
-        uint v758 = uint(offsets[v756]);
-        uint v759 = v752 + 4294949564u;
-        uint v760 = v759 >> 2u;
-        precise bool v761 = v760 > 157u;
-        uint v762 = v761 ? 157u : v760;
-        uint v764 = uint(offsets[v762]);
+        uint2 pair715 = offsetPair(v715 + (v715 < 17u ? firstBase : tailBase));
+        uint v758 = pair715.x;
+        uint v764 = pair715.y;
         uint v765 = v758 + v53;
         uint v766 = v764 + v54;
         uint v767 = v766 | v765;
@@ -1115,24 +1026,11 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 uint v795 = uint(lds[v793]);
                 float v796 = asfloat(v795);
                 uint v797 = uint(v796);
-                uint v798 = v797 << 1u;
                 uint v799 = v765 << 1u;
                 uint v801 = v71 - v799;
-                uint v802 = uint(v798);
-                uint v804 = 0u;
-                uint v805 = v802 | v804;
-                uint v806 = v805 << 2u;
-                uint v807 = uint(v806);
-                uint v808 = v807 + 8u;
-                uint v809 = v808 >> 2u;
-                precise bool v810 = v809 > 157u;
-                uint v811 = v810 ? 157u : v809;
-                uint v813 = uint(offsets[v811]);
-                uint v814 = v807 + 12u;
-                uint v815 = v814 >> 2u;
-                precise bool v816 = v815 > 157u;
-                uint v817 = v816 ? 157u : v815;
-                uint v819 = uint(offsets[v817]);
+                uint2 pair797 = sampleOffset(v797);
+                uint v813 = pair797.x;
+                uint v819 = pair797.y;
                 uint v820 = v786 + 288u;
                 uint v821 = v820 >> 2u;
                 uint v823 = uint(lds[v821]);
@@ -3647,9 +3545,11 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 uint v3118 = v3117 >> 2u;
                 uint v3119 = v3118 & 12u;
                 uint v3120 = 600u + v3119;
-                float2 v3121 = WaveReadLaneFirst(t130.Load<float2>(v3120));
-                float v3122 = v3121.x;
-                float v3123 = v3121.y;
+                uint v3149 = v3117 >> 4u;
+                uint v3150 = v3149 & 12u;
+                uint v3151 = 1520u + v3150;
+                float2 raw3121 = t130.Load<float2>(v3120);
+                uint raw3152 = t131.Load(v3151);
                 uint v3124 = 63u & v3110;
                 uint v3125 = 63u & v3111;
                 uint4 v3126 = asuint(b128[71u]);
@@ -3670,15 +3570,15 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 float v3141 = v3140.x;
                 float4 v3142 = t15.Load(int4(v3125, v3124, 0u, 0u));
                 float v3143 = v3142.x;
+                float2 v3121 = WaveReadLaneFirst(raw3121);
+                float v3122 = v3121.x;
+                float v3123 = v3121.y;
                 float v3144 = v3104 - v3115;
                 precise float v3145 = -0.0f - v3123;
                 float v3146 = v3145 - v3114;
                 precise float v3147 = -0.0f - v3122;
                 float v3148 = v3147 - v3113;
-                uint v3149 = v3117 >> 4u;
-                uint v3150 = v3149 & 12u;
-                uint v3151 = 1520u + v3150;
-                uint v3152 = WaveReadLaneFirst(t131.Load(v3151));
+                uint v3152 = WaveReadLaneFirst(raw3152);
                 uint v3153 = v3152.x;
                 float4 v3154 = b128[42u];
                 float v3155 = v3154.x;
@@ -3937,26 +3837,14 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 uint v3384 = v3383 >> 6u;
                 uint v3385 = v3384 & 12u;
                 uint v3386 = 72u + v3385;
-                float3 v3387 = WaveReadLaneFirst(t132.Load<float3>(v3386));
-                float v3388 = v3387.x;
-                float v3389 = v3387.y;
-                float v3390 = v3387.z;
                 uint v3391 = 1240u + v3150;
-                float4 v3392 = WaveReadLaneFirst(t131.Load<float4>(v3391));
-                float v3393 = v3392.x;
-                float v3394 = v3392.y;
-                float v3395 = v3392.z;
-                uint v3396 = 1252u + v3150;
-                float2 v3397 = WaveReadLaneFirst(t131.Load<float2>(v3396));
-                float v3398 = v3392.w;
-                float v3399 = v3397.y;
+                uint v3402 = 1264u + v3150;
+                float3 raw3387 = t132.Load<float3>(v3386);
+                float4 raw3392 = t131.Load<float4>(v3391);
+                float raw3399 = t131.Load<float>(1256u + v3150);
+                float3 raw3403 = t131.Load<float3>(v3402);
                 float v3400 = log2(v3369);
                 precise float v3401 = 1.5f * v3366;
-                uint v3402 = 1264u + v3150;
-                float3 v3403 = WaveReadLaneFirst(t131.Load<float3>(v3402));
-                float v3404 = v3403.x;
-                float v3405 = v3403.y;
-                float v3406 = v3403.z;
                 float v3407 = v3338 * v3253;
                 float v3408 = v3339 * v3253;
                 float v3409 = log2(v3365);
@@ -3971,14 +3859,28 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 precise float v3418 = 1.5f * v3409;
                 float v3419 = exp2(v3414);
                 float v3420 = v3372 * v3253;
-                float v3421 = v3389 * v3336;
-                float v3422 = v3390 * v3336;
-                float v3423 = exp2(v3410);
-                float v3424 = v3388 * v3336;
                 float4 v3425 = t16.SampleLevel(s3, v3419, 0.0f);
                 float v3426 = v3425.x;
                 float v3427 = v3425.y;
                 float v3428 = v3425.z;
+                float3 v3387 = WaveReadLaneFirst(raw3387);
+                float v3388 = v3387.x;
+                float v3389 = v3387.y;
+                float v3390 = v3387.z;
+                float4 v3392 = WaveReadLaneFirst(raw3392);
+                float v3393 = v3392.x;
+                float v3394 = v3392.y;
+                float v3395 = v3392.z;
+                float v3398 = v3392.w;
+                float v3399 = WaveReadLaneFirst(raw3399);
+                float3 v3403 = WaveReadLaneFirst(raw3403);
+                float v3404 = v3403.x;
+                float v3405 = v3403.y;
+                float v3406 = v3403.z;
+                float v3421 = v3389 * v3336;
+                float v3422 = v3390 * v3336;
+                float v3423 = exp2(v3410);
+                float v3424 = v3388 * v3336;
                 float v3429 = exp2(v3401);
                 float v3430 = exp2(v3418);
                 precise float v3431 = 1.0f / v3415;
@@ -4379,13 +4281,12 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                 float v4052;
                 if (v3767) {
                     uint v3770 = 264u + v3672;
-                    float4 v3771 = WaveReadLaneFirst(t130.Load<float4>(v3770));
-                    float v3772 = v3771.x;
-                    float v3773 = v3771.y;
-                    float v3774 = v3771.z;
-                    float v3775 = v3771.w;
                     uint v3776 = 1996u + v3672;
-                    float3 v3777 = WaveReadLaneFirst(t130.Load<float3>(v3776));
+                    uint v3788 = 236u + v3672;
+                    float4 raw3771 = t130.Load<float4>(v3770);
+                    float3 raw3777 = t130.Load<float3>(v3776);
+                    float3 raw3789 = t130.Load<float3>(v3788);
+                    float3 v3777 = WaveReadLaneFirst(raw3777);
                     float v3778 = v3777.x;
                     float v3779 = v3777.y;
                     float v3780 = v3777.z;
@@ -4395,11 +4296,6 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                     float v3784 = log2(v3783);
                     float v3786 = exposure.z;
                     float v3787 = v3786.x;
-                    uint v3788 = 236u + v3672;
-                    float3 v3789 = WaveReadLaneFirst(t130.Load<float3>(v3788));
-                    float v3790 = v3789.x;
-                    float v3791 = v3789.y;
-                    float v3792 = v3789.z;
                     float v3793 = max(asfloat(0x3a83126fu), v3766);
                     float v3794 = mad(v3780, v3663, v3778);
                     float v3795 = mad(v3780, v3665, v3779);
@@ -4444,6 +4340,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                     precise float v3834 = -0.0f - v3796;
                     float v3835 = mad(v3834, v3796, 1.0f);
                     float v3836 = exp2(v3833);
+                    float3 v3789 = WaveReadLaneFirst(raw3789);
+                    float v3790 = v3789.x;
+                    float v3791 = v3789.y;
+                    float v3792 = v3789.z;
                     float v3837 = asfloat(0x3f82fc67u) * v3792;
                     float v3838 = asfloat(0x3f82fc67u) * v3791;
                     float v3839 = asfloat(0x3f82fc67u) * v3790;
@@ -4460,24 +4360,22 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                     uint v3850 = v3849 >> 6u;
                     uint v3851 = v3850 & 12u;
                     uint v3852 = 84u + v3851;
-                    float v3853 = WaveReadLaneFirst(t132.Load<float>(v3852));
-                    float v3854 = v3853.x;
                     uint v3855 = v3849 >> 8u;
                     uint v3856 = v3855 & 12u;
                     uint v3857 = 272u + v3856;
-                    float3 v3858 = WaveReadLaneFirst(t133.Load<float3>(v3857));
-                    float v3859 = v3858.x;
-                    float v3860 = v3858.y;
-                    float v3861 = v3858.z;
                     uint v3862 = 300u + v3856;
-                    float3 v3863 = WaveReadLaneFirst(t133.Load<float3>(v3862));
-                    float v3864 = v3863.x;
-                    float v3865 = v3863.y;
-                    float v3866 = v3863.z;
+                    float raw3853 = t132.Load<float>(v3852);
+                    float3 raw3858 = t133.Load<float3>(v3857);
+                    float3 raw3863 = t133.Load<float3>(v3862);
                     float v3867 = v3796 * v3796;
                     float v3868 = mad(v3797, v3835, v3867);
                     float v3869 = 1.0f - v3766;
                     float v3870 = sqrt(v3868);
+                    float4 v3771 = WaveReadLaneFirst(raw3771);
+                    float v3772 = v3771.x;
+                    float v3773 = v3771.y;
+                    float v3774 = v3771.z;
+                    float v3775 = v3771.w;
                     float v3871 = v3775 * v3869;
                     float v3872 = asfloat(0x3f62dfcfu) * v3800;
                     float v3873 = asfloat(0x3f62dfcfu) * v3801;
@@ -4493,6 +4391,16 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                     float v3883 = mad(v3838, v3812, v3877);
                     float v3884 = v3792 * v3840;
                     precise float v3885 = -0.0f - v3648;
+                    float v3853 = WaveReadLaneFirst(raw3853);
+                    float v3854 = v3853.x;
+                    float3 v3858 = WaveReadLaneFirst(raw3858);
+                    float v3859 = v3858.x;
+                    float v3860 = v3858.y;
+                    float v3861 = v3858.z;
+                    float3 v3863 = WaveReadLaneFirst(raw3863);
+                    float v3864 = v3863.x;
+                    float v3865 = v3863.y;
+                    float v3866 = v3863.z;
                     float v3886 = v3885 - v3860;
                     float v3887 = mad(v3839, v3803, v3881);
                     float v3888 = mad(v3839, v3813, v3882);
