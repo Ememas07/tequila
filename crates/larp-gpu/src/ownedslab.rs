@@ -826,8 +826,12 @@ pub(crate) fn sweep(current: Option<crate::cardmem::Figures>) {
             break;
         }
     }
-    // The heaps go after the locks: a release may call into the driver.
-    drop(gone);
+    // Only detached, empty heaps cross threads. Keep their capacity
+    // charged and leave lease returns and zeroing synchronous.
+    for slab in gone {
+        let bytes = slab.capacity;
+        crate::heaps::release_later(slab, bytes);
+    }
 }
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).

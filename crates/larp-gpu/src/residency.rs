@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
+use windows::Win32::Foundation::{CloseHandle, E_NOINTERFACE, E_NOTIMPL, ERROR_TIMEOUT, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -181,10 +181,39 @@ static PAGING_BACKOFF: AtomicBool = AtomicBool::new(false);
 /// none known ([`note_room`]). Lock-free: [`enqueue`] runs on title threads.
 static ROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
+// LMB v0.8.0. A burst can need many private paging fences, but the
+// free pool need not keep that high-water mark for the rest of the run.
+const MAX_FREE_FENCES: usize = 64;
+
+struct PagingEvent(Option<HANDLE>);
+
+impl Drop for PagingEvent {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: thread-owned event handle; closing it removes our handle
+            // table entry while the kernel keeps the KEVENT alive if any fence
+            // wait still references it.
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+fn push_capped<T>(pool: &mut Vec<T>, item: T, cap: usize) -> Option<T> {
+    if pool.len() < cap {
+        pool.push(item);
+        None
+    } else {
+        Some(item)
+    }
+}
+
 thread_local! {
-    // An auto-reset event per waiting thread, kept open for late signals.
-    // SAFETY: an unnamed event.
-    static PAGING_EVENT: Option<HANDLE> = unsafe { CreateEventW(None, false, false, None) }.ok();
+    static PAGING_EVENT: PagingEvent = PagingEvent(
+        // SAFETY: unnamed auto-reset event closed on thread exit by `PagingEvent::drop`.
+        unsafe { CreateEventW(None, false, false, None) }.ok(),
+    );
 }
 
 /// The card's room under its target (`crate::cardmem::Figures::target`);
@@ -221,7 +250,7 @@ struct PagingFence {
 }
 
 type Pageables = SmallVec<[Option<ID3D12Pageable>; 1]>;
-type Retired = SmallVec<[Pageables; 4]>;
+type Retired = SmallVec<[(Pageables, Option<PagingFence>); 4]>;
 type WaitedQueues = SmallVec<[usize; 2]>;
 
 /// Keep the entire enqueue alive until its single fence signals. Record a wait only
@@ -261,6 +290,30 @@ static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Unsignalled fences from refused enqueues are immediately reusable.
+/// Drop any overflow only after unlocking the publication table.
+fn recycle_fence(fence: PagingFence) {
+    let excess = push_capped(&mut paging().free, fence, MAX_FREE_FENCES);
+    drop(excess);
+}
+
+// LMB skips relief on large adapters (20 GB class and above). The local
+// spill trim never waits for the driver or holds the paging lock.
+const LARGE_CARD_VRAM: u64 = 19_968 << 20;
+
+fn enqueue_with_retry<T, E>(
+    mut enqueue: impl FnMut(D3D12_RESIDENCY_FLAGS) -> Result<T, E>,
+    dedicated: impl FnOnce() -> u64,
+    relieve: impl FnOnce(),
+) -> Result<T, E> {
+    let first = enqueue(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET);
+    if first.is_ok() || dedicated() >= LARGE_CARD_VRAM {
+        return first;
+    }
+    relieve();
+    enqueue(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET)
 }
 
 /// A resource created with CREATE_NOT_RESIDENT must be enqueued before
@@ -320,18 +373,15 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     let objects: Pageables = smallvec::smallvec![Some(pageable)];
     // SAFETY: a live pageable of the device and a fence of ours, used by
     // this enqueue alone; the paging queue signals `value` once it is resident.
-    // Over the budget the runtime refuses at once instead of evicting the
-    // frame's targets; the caller then creates the texture resident.
-    let asked = unsafe {
-        paging_device.EnqueueMakeResident(
-            D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET,
-            &objects,
-            &f.fence,
-            value,
-        )
-    };
+    // Both attempts deny overbudget paging. Never evict active targets to
+    // admit a new texture. A second refusal keeps the resident fallback.
+    let asked = enqueue_with_retry(
+        |flags| unsafe { paging_device.EnqueueMakeResident(flags, &objects, &f.fence, value) },
+        crate::cardmem::dedicated_bytes,
+        || { let _ = crate::cardmem::trim_spill_now(); },
+    );
     if let Err(e) = asked {
-        paging().free.push(f);
+        recycle_fence(f);
         ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
@@ -403,13 +453,13 @@ impl Pending {
 
 // Move the references out so their last Release cannot enter the driver
 // while another worker needs the paging lock.
-fn retire(p: &mut Paging, index: usize) -> Pageables {
+fn retire(p: &mut Paging, index: usize) -> (Pageables, Option<PagingFence>) {
     let done = p.pending.swap_remove(index);
     for key in done.keys() {
         PENDING_KEYS.remove(key);
     }
-    p.free.push(PagingFence { fence: done.fence, value: done.value });
-    done.objects
+    let fence = PagingFence { fence: done.fence, value: done.value };
+    (done.objects, push_capped(&mut p.free, fence, MAX_FREE_FENCES))
 }
 
 /// Takes the entries whose fence came out of the table, their fences back
@@ -669,7 +719,7 @@ fn wait_until(
 ) -> windows::core::Result<()> {
     let mut done = completed();
     if done < value && Instant::now() < deadline {
-        let mut event = PAGING_EVENT.with(|event| *event).filter(|&event| register(event).is_ok());
+        let mut event = PAGING_EVENT.with(|event| event.0).filter(|&event| register(event).is_ok());
         let mut spins = 32;
         while done < value {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1092,18 +1142,18 @@ fn reclaim_batch(
             (count, true)
         }
         EvictReclaimResult::SyncFallback => {
-            paging().free.push(pf);
+            recycle_fence(pf);
             RECLAIM_COUNTS[3].fetch_add(count as u64, Ordering::Relaxed);
             (count, true)
         }
         EvictReclaimResult::EvictFailed(e) => {
-            paging().free.push(pf);
+            recycle_fence(pf);
             RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
             tracing::debug!(error = %e, bytes, "residency reclaim: Evict failed");
             (0, false)
         }
         EvictReclaimResult::FailedAfterEvict(e) => {
-            paging().free.push(pf);
+            recycle_fence(pf);
             RECLAIM_COUNTS[4].fetch_add(count as u64, Ordering::Relaxed);
             tracing::error!(error = %e, bytes, "residency reclaim: MakeResident fallback failed after Evict");
             (0, false)
@@ -1302,6 +1352,36 @@ mod tests {
     fn waits_are_bounded_short_for_title_slots_and_longer_for_submissions() {
         assert_eq!(SETTLE_WAIT, Duration::from_millis(50));
         assert_eq!(GATE_WAIT, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn free_paging_fences_return_overflow_for_off_lock_release() {
+        let mut pool = Vec::new();
+        for i in 0..super::MAX_FREE_FENCES {
+            assert_eq!(super::push_capped(&mut pool, i, super::MAX_FREE_FENCES), None);
+        }
+        assert_eq!(super::push_capped(&mut pool, 99, super::MAX_FREE_FENCES), Some(99));
+        assert_eq!(pool.len(), 64);
+    }
+
+    #[test]
+    fn texture_admission_retries_once_after_relief_without_allowing_overbudget() {
+        use std::cell::Cell;
+        for (size, succeeds_on, calls) in [
+            (8 << 30, 1, 1), (8 << 30, 2, 2), (8 << 30, 3, 2), (super::LARGE_CARD_VRAM, 2, 1),
+        ] {
+            let mut attempts = 0;
+            let relieved = Cell::new(false);
+            let result = super::enqueue_with_retry(|flags| {
+                assert_eq!(flags, super::D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET);
+                assert_eq!(relieved.get(), attempts == 1);
+                attempts += 1;
+                if attempts == succeeds_on { Ok(()) } else { Err(attempts) }
+            }, || size, || assert!(!relieved.replace(true)));
+            assert_eq!(attempts, calls);
+            assert_eq!(relieved.get(), calls == 2);
+            assert_eq!(result.is_ok(), succeeds_on <= calls);
+        }
     }
 
     #[test]

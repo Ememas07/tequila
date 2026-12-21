@@ -24,7 +24,7 @@
 //!   `_mm_sfence()` for write-combined memory) before handover so D3D12's
 //!   zero-initialized buffer invariant holds identically.
 //! - Completely empty `4 MiB` slabs (`live == 0 && retiring == 0`) are dropped
-//!   immediately outside the pool lock, returning VRAM to WDDM.
+//!   outside the pool lock by the bounded heap release worker.
 //! - A slice is leased by handles ([`DirectLease`]): the copy's own, and one
 //!   per host descriptor that views it ([`pin_view`], VODKA v0.8.0). The
 //!   slice retires only when the last handle goes, so a descriptor slot the
@@ -63,6 +63,38 @@ const MAX_PAYLOAD: u64 = MAX_SLICE - crate::descriptor::host::VIEW_SLACK;
 
 // memory.rs builds page-wide views with resource and copy bases both at zero.
 const _: () = assert!(MAX_SLICE < crate::pager::PAGE as u64);
+
+// LMB v0.8.0. Dedicated memory controls direct slabs independently of
+// the smaller alias-pool sharing threshold.
+const UNDER_16_GIB: u64 = 16 << 30;
+
+/// Growth slack above `2 * live_slice_bytes` allowed for `directslab` backing slabs (`32 MiB`).
+const SLAB_GROWTH_SLACK: u64 = 32 << 20;
+/// Lower/upper bounds on total `directslab` backing VRAM (`1/16` of card budget, clamped `64..=256 MiB`).
+const SLAB_CAP_MIN: u64 = 64 << 20;
+const SLAB_CAP_MAX: u64 = 256 << 20;
+
+fn slab_cap(card_budget: u64) -> u64 {
+    if card_budget == 0 {
+        SLAB_CAP_MAX
+    } else {
+        (card_budget / 16).clamp(SLAB_CAP_MIN, SLAB_CAP_MAX)
+    }
+}
+
+/// Budget and fragmentation gate for creating a fresh `4 MiB` `GPU_UPLOAD` slab.
+/// Refusing a new slab falls back to `ownedslab` / committed buffers tracked by `cardmem`.
+fn may_grow_slab(live_slice_bytes: u64, slab_bytes: u64, card_budget: u64, over_budget: bool) -> bool {
+    let next = slab_bytes.saturating_add(SLAB_SIZE);
+    if over_budget || next > slab_cap(card_budget) {
+        return false;
+    }
+    next <= live_slice_bytes.saturating_mul(2).saturating_add(SLAB_GROWTH_SLACK)
+}
+
+fn under_16_gib(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < UNDER_16_GIB
+}
 
 /// Lifetime-separated pool tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,7 +467,7 @@ fn slice_len(len: u64) -> Option<u64> {
 /// the cap or if the host does not expose CPU-visible VRAM (`GPU_UPLOAD`).
 pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAlloc> {
     let alloc_len = eligible_slice(len, readback)?;
-    if !enabled() || !crate::cardmem::share_pool() {
+    if !enabled() || !under_16_gib(crate::cardmem::dedicated_bytes()) {
         return None;
     }
     let host = crate::host::host()?;
@@ -449,6 +481,35 @@ fn eligible_slice(len: u64, readback: bool) -> Option<u64> {
     (!readback).then(|| slice_len(len)).flatten()
 }
 
+// Pending creation is charged too. Failure and a concurrent winner both
+// roll back the reservation. Drain of the published slab returns the bytes.
+struct SlabReservation;
+
+impl SlabReservation {
+    fn try_new(budget: u64, over: bool) -> Option<Self> {
+        STATS[1].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+            may_grow_slab(STATS[3].load(Ordering::Relaxed), bytes, budget, over).then(|| bytes + SLAB_SIZE)
+        }).ok()?;
+        Some(Self)
+    }
+
+    fn commit(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for SlabReservation {
+    fn drop(&mut self) {
+        STATS[1].fetch_sub(SLAB_SIZE, Ordering::Relaxed);
+    }
+}
+
+fn release_slabs(slabs: Vec<Slab>) {
+    for slab in slabs {
+        crate::heaps::release_later(slab, SLAB_SIZE);
+    }
+}
+
 fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Option<DirectAlloc> {
     let finished = crate::host::finished();
     let fullest = crate::cardmem::pressure_level() >= 1;
@@ -458,11 +519,17 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
         pool.drain_retired(finished, &mut dropped);
         pool.try_take(alloc_len, fullest)
     };
-    drop(dropped);
+    release_slabs(dropped);
 
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
         None => {
+            // Admission only applies to growth. Reuse stays available under
+            // pressure. Reserve across both pools before the driver call.
+            let figures = crate::cardmem::sweep_figures();
+            let budget = figures.map_or(0, |f| f.budget);
+            let over = figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
+            let reservation = SlabReservation::try_new(budget, over)?;
             // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
             let (buf, data) = host
                 .card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)
@@ -479,7 +546,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
             // than pin 4 MiB with a single live slice (VODKA v0.8.0).
             if let Some(hit) = pool.try_take(alloc_len, fullest) {
                 drop(pool);
-                drop(buf);
+                crate::heaps::release_later(buf, SLAB_SIZE);
                 hit
             } else {
                 let slab_id = pool.next_id;
@@ -501,7 +568,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
                     },
                 );
                 STATS[0].fetch_add(1, Ordering::Relaxed);
-                STATS[1].fetch_add(SLAB_SIZE, Ordering::Relaxed);
+                reservation.commit();
                 (slab_id, 0, ret_buf, data, base_gpu, false)
             }
         }
@@ -553,7 +620,7 @@ pub(crate) fn reclaim() {
             pool.drain_retired(finished, &mut dropped);
         }
     }
-    drop(dropped);
+    release_slabs(dropped);
 }
 
 #[cfg(test)]
@@ -745,6 +812,37 @@ mod tests {
             );
             out.Unmap(0, None);
         }
+    }
+
+    #[test]
+    fn direct_slabs_require_known_physical_memory_below_16_gib() {
+        assert!(!under_16_gib(0));
+        assert!(under_16_gib(8 << 30));
+        assert!(under_16_gib(12 << 30));
+        assert!(under_16_gib(UNDER_16_GIB - 1));
+        assert!(!under_16_gib(UNDER_16_GIB));
+        assert!(!under_16_gib(24 << 30));
+    }
+
+    #[test]
+    fn may_grow_slab_caps_total_vram_and_blocks_over_budget_growth() {
+        let gib = 1u64 << 30;
+        assert_eq!(slab_cap(0), SLAB_CAP_MAX);
+        assert_eq!(slab_cap(8 * gib), 256 << 20);
+        assert_eq!(slab_cap(16 * gib), 256 << 20);
+        assert_eq!(slab_cap(512 << 20), SLAB_CAP_MIN);
+
+        // Fresh pool under budget is allowed up to SLAB_GROWTH_SLACK.
+        assert!(may_grow_slab(0, 0, 12 * gib, false));
+        assert!(may_grow_slab(0, SLAB_GROWTH_SLACK - SLAB_SIZE, 12 * gib, false));
+        // Past 2 * live + slack is refused (prevents fragmentation/leak runaway).
+        assert!(!may_grow_slab(0, SLAB_GROWTH_SLACK, 12 * gib, false));
+        assert!(may_grow_slab(16 << 20, 60 << 20, 12 * gib, false));
+        assert!(!may_grow_slab(16 << 20, 64 << 20, 12 * gib, false));
+        // Over budget always refuses new 4 MiB slabs.
+        assert!(!may_grow_slab(64 << 20, 4 << 20, 12 * gib, true));
+        // Hard cap stops growth even with huge live slice bytes.
+        assert!(!may_grow_slab(512 << 20, SLAB_CAP_MAX, 16 * gib, false));
     }
 
     fn finish_submission(host: &crate::host::Host) {

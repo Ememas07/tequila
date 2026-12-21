@@ -110,6 +110,10 @@ use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
+// The NR runtime also includes this policy module privately.
+#[path = "vendor.rs"]
+mod vendor;
+
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
@@ -292,7 +296,7 @@ fn make_ready() -> Option<Ready> {
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
         device,
-        rt_host: RtHost::detect(crate::host::on_wine(), larp_shader::emit::host_nvidia()),
+        rt_host: RtHost::detect(host),
         oversized_spare_cap: oversized_spare_cap_for(host.adapter_memory()),
         decode,
         positions,
@@ -883,10 +887,17 @@ fn trim_transients() -> u64 {
 impl Drop for PooledUav {
     fn drop(&mut self) {
         let Some(resource) = self.resource.take() else { return };
-        if self.poolable {
-            // Released outside the pool's lock.
+        let excess = if self.poolable {
             let limit = TRANSIENT_LIMIT.load(Ordering::Relaxed);
-            drop(give_spare(transient_spares(self.srv), SpareUav { resource, cap: self.cap, since: crate::frame::current() }, limit));
+            let spare = SpareUav { resource, cap: self.cap, since: crate::frame::current() };
+            give_spare(transient_spares(self.srv), spare, limit)
+        } else {
+            Some(resource)
+        };
+        if let Some(resource) = excess {
+            // The recording has released the buffer. Offer one-shot and
+            // excess buffers after unlocking, at D3D12 allocation granularity.
+            crate::heaps::release_later(resource, self.cap.next_multiple_of(64 << 10));
         }
     }
 }
@@ -1113,7 +1124,7 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
-/// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
+/// Most private scratch bytes used in one call, including full TLAS builds.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 static REDIRECTED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static PAIRED_COPIES: AtomicU64 = AtomicU64::new(0);
@@ -1390,8 +1401,12 @@ impl CopyAccess {
         true
     }
 
+    fn can_land(&self) -> bool {
+        self.writers.is_empty() && self.readers == 0
+    }
+
     fn can_compact(&self) -> bool {
-        self.writers.is_empty() && self.compacting == 0
+        self.can_land() && self.compacting == 0
     }
 
     fn compact(&mut self) -> bool {
@@ -1443,18 +1458,24 @@ struct CopyPlan {
 struct RtHost {
     wine: bool,
     nvidia: bool,
-    /// Copy immutable prebuilt bottom levels to their compacted size
-    /// (`LARP_RT_COMPACT_PREBUILT`: `1` on, `0` off; default native NVIDIA
-    /// only, VODKA v0.7.7: Clancy reported device loss on the RX 9000
-    /// series during prebuilt copies).
+    /// Immutable prebuilt BLAS copies default to native NVIDIA before Blackwell.
     compact_prebuilt_rt: bool,
 }
 
 impl RtHost {
-    fn detect(wine: bool, nvidia: bool) -> Self {
+    fn detect(host: &crate::host::Host) -> Self {
+        let wine = crate::host::on_wine();
+        let nvidia = larp_shader::emit::host_nvidia();
+        let adapter = host.nr_adapter();
+        let name = adapter.as_ref().map(|d| String::from_utf16_lossy(&d.Description)).unwrap_or_default();
         let setting = std::env::var("LARP_RT_COMPACT_PREBUILT").ok();
-        let compact_prebuilt_rt = compact_prebuilt_for(nvidia, wine, setting.as_deref());
-        tracing::info!(compact_prebuilt_rt, "host ray tracing: prebuilt BLAS compaction (LARP_RT_COMPACT_PREBUILT)");
+        let compact_prebuilt_rt = vendor::compact_prebuilt_for(
+            nvidia, wine, name.trim_end_matches('\0'), setting.as_deref(),
+        );
+        if compact_prebuilt_rt && adapter.is_some_and(|d| d.VendorId == 0x1002 && matches!(d.DeviceId, 0x7550 | 0x7590)) {
+            tracing::warn!("LARP_RT_COMPACT_PREBUILT=1 can cause device loss on RDNA 4");
+        }
+        tracing::info!(compact_prebuilt_rt, full_tlas = vendor::full_tlas_builds(), "host ray tracing: build policy");
         Self { wine, nvidia, compact_prebuilt_rt }
     }
 
@@ -1829,7 +1850,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(prepare(super::title_scratch(0, None, 256).map(|(range, _)| range)).is_none());
+        assert!(super::title_scratch(0, None, 256, true).is_none());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -2605,7 +2626,10 @@ struct Recordings {
 impl Recordings {
     fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) {
         let old = m.get(&at);
-        let changed = old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
+        // A pending first build's identity can change without moving its
+        // backing. Refresh even list-scoped cached rows in that case (#3699).
+        let changed = (!data.top && old.is_none_or(|s| s.submitted.is_none()))
+            || old.and_then(|s| s.for_list(list)).and_then(|g| bottom(g)) != bottom(&data);
         let replacement = old.is_some_and(|s| {
             s.top != data.top
                 || s.gpu != data.gpu
@@ -2691,7 +2715,9 @@ impl Drop for Recordings {
                             ENDED_BOTTOMS.fetch_add(1, Ordering::Release);
                         }
                     }
-                    if before != m.get(at).and_then(|v| v.for_list(g.list)).and_then(|p| bottom(p)) {
+                    if (!g.top && m.get(at).is_none_or(|v| v.submitted.is_none()))
+                        || before != m.get(at).and_then(|v| v.for_list(g.list)).and_then(|p| bottom(p))
+                    {
                         bottoms_changed(*at);
                     }
                 }
@@ -4946,8 +4972,8 @@ struct Job {
     /// Decided atomically with the write claim, before taking a snapshot.
     reuse_slab: bool,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
+    /// ([`title_scratch`]). `None` for rehydrates and short full-TLAS ranges,
+    /// which use the layer's own packed scratch.
     scratch: Option<(u64, u64)>,
     /// Resource validated alongside the title GPU address, before any redirection.
     scratch_buffer: Option<ID3D12Resource>,
@@ -4992,6 +5018,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let posts = post_asks(records.u32(i, 0x30), records.u64(i, 0x38));
         if let Some(mut job) = job(dest, records.header(i)) {
             job.posts = posts;
+            // Decide before placement and keep this decision through publication.
+            let full_tlas = job.top && vendor::full_tlas_builds();
+            job.flags = full_build_flags(job.flags, full_tlas);
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
             // memory requirement for the output acceleration structure is the same as in the
@@ -5018,10 +5047,10 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let scratch_need = job.scratch_size(standing.is_some());
             let at = scratches[i as usize];
             let next = next_scratch(&ordered_scratches, at, &mut after);
-            let Some((scratch, buffer)) = title_scratch(at, next, scratch_need) else { continue };
+            let Some((scratch, buffer)) = title_scratch(at, next, scratch_need, full_tlas) else { continue };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
-            job.scratch = Some(scratch);
+            job.scratch = scratch;
             job.scratch_buffer = buffer;
             jobs.push(job);
         }
@@ -5183,8 +5212,11 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
-/// counted, when missing, unowned, misaligned or too short.
-fn title_scratch(at: u64, next: Option<u64>, need: u64) -> Option<((u64, u64), Option<ID3D12Resource>)> {
+/// counted, when missing, unowned or misaligned. A short range is refused
+/// except on a forced full TLAS build, which can use private scratch.
+fn title_scratch(
+    at: u64, next: Option<u64>, need: u64, full_tlas: bool,
+) -> Option<(Option<(u64, u64)>, Option<ID3D12Resource>)> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -5202,10 +5234,28 @@ fn title_scratch(at: u64, next: Option<u64>, need: u64) -> Option<((u64, u64), O
     };
     let left = copy.left(at);
     let range = next.map_or(left, |end| (end - at).min(left));
-    let scratch = checked_title_scratch(copy.gpu(at), range, need)?;
+    let gpu = copy.gpu(at);
+    if private_tlas_scratch(full_tlas, gpu, range, need) {
+        return Some((None, None));
+    }
+    let scratch = checked_title_scratch(gpu, range, need)?;
     let buffer = narrow_rt_barriers_on().then(|| copy.buffer.clone());
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((scratch, buffer))
+    Some((Some(scratch), buffer))
+}
+
+// A Radeon refit can hang even with a matching source (#3699). Preserve
+// ALLOW_UPDATE and every other flag used to size the full build.
+fn full_build_flags(flags: u32, full_tlas: bool) -> u32 {
+    if full_tlas { flags & !PERFORM_UPDATE } else { flags }
+}
+
+fn private_tlas_scratch(full_tlas: bool, gpu: u64, range: u64, need: u64) -> bool {
+    full_tlas && gpu != 0 && gpu.is_multiple_of(256) && range < need
+}
+
+fn update_scratch(full_tlas: bool, full: u64, update: u64) -> u64 {
+    if full_tlas { update.max(full) } else { update }
 }
 
 fn ordered_scratch_addresses(addresses: &[u64]) -> std::borrow::Cow<'_, [u64]> {
@@ -5381,14 +5431,6 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 // Prebuilt compaction adapted from ka1qux's Clancy (0d66ded8f507).
 // A producer's write claim covers every replay. Only after it is gone may
 // we read the final size and protect its range against in-place rebuilds.
-fn compact_prebuilt_for(nvidia: bool, wine: bool, setting: Option<&str>) -> bool {
-    match setting.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => nvidia && !wine,
-    }
-}
-
 fn rehydrate_flags(flags: u32, top: bool, enabled: bool) -> u32 {
     let flags = flags & !PERFORM_UPDATE;
     if enabled && !top && flags & ALLOW_UPDATE == 0 { flags | ALLOW_COMPACTION } else { flags }
@@ -5458,8 +5500,9 @@ impl Drop for Landed {
                 let Some(v) = m.get_mut(&c.name) else { continue };
                 let Some(g) = v.standing().filter(|g| g.build == c.from_build) else { continue };
                 // A writer can have sized against g without publishing its
-                // pending generation yet. Do not invalidate that snapshot.
-                if active.get(&c.name).is_some_and(|a| !a.writers.is_empty()) {
+                // pending generation yet. A copy may also have pinned the
+                // source after our claim. Preserve both snapshots.
+                if active.get(&c.name).is_some_and(|a| !a.can_land()) {
                     continue;
                 }
                 let data = Structure {
@@ -5497,8 +5540,9 @@ impl Drop for Landed {
             COMPACTED.fetch_add(replaced.len() as u64, Ordering::Relaxed);
             COMPACTED_FROM.fetch_add(from, Ordering::Relaxed);
             COMPACTED_TO.fetch_add(to, Ordering::Relaxed);
+            // Later flights may have read the old table during the copy.
+            crate::host::retire(replaced);
         }
-        // The old generations and both leases are released outside both locks.
     }
 }
 
@@ -6487,6 +6531,22 @@ mod compaction_tests {
     }
 
     #[test]
+    fn full_tlas_keeps_build_flags_and_uses_private_scratch_only_for_short_aligned_ranges() {
+        use super::{ALLOW_UPDATE, full_build_flags, private_tlas_scratch, update_scratch};
+        let flags = ALLOW_UPDATE | ALLOW_COMPACTION | PERFORM_UPDATE;
+        assert_eq!(full_build_flags(flags, true), ALLOW_UPDATE | ALLOW_COMPACTION);
+        assert_eq!(full_build_flags(flags, false), flags);
+        assert_eq!(update_scratch(true, 1024, 512), 1024);
+        assert_eq!(update_scratch(true, 1024, 2048), 2048);
+        assert_eq!(update_scratch(false, 1024, 512), 512);
+        assert!(private_tlas_scratch(true, 0x1000, 512, 1024));
+        assert!(!private_tlas_scratch(false, 0x1000, 512, 1024));
+        assert!(!private_tlas_scratch(true, 0x1000, 1024, 1024));
+        assert!(!private_tlas_scratch(true, 0, 512, 1024));
+        assert!(!private_tlas_scratch(true, 0x1001, 512, 1024));
+    }
+
+    #[test]
     fn only_nvidia_wine_orders_position_copies_before_builds() {
         for (wine, nvidia) in [(true, true), (true, false), (false, true), (false, false)] {
             let host = super::RtHost { wine, nvidia, compact_prebuilt_rt: false };
@@ -6696,7 +6756,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        let flags = full_build_flags(h.flags, h.top && vendor::full_tlas_builds());
+        let inputs = host_inputs(h.top, flags, h.count, &geometries, instances);
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         let info = unsafe { prebuild_info(&ready.device, &inputs) };
         Ok((h.top, h.top.then_some(h.count), info))
@@ -6714,7 +6775,8 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             // scratch's alignment) for it.
             let result = info.ResultDataMaxSizeInBytes;
             let scratch = if result > 0 { info.ScratchDataSizeInBytes.max(256) } else { info.ScratchDataSizeInBytes };
-            Some([result, scratch, info.UpdateScratchDataSizeInBytes])
+            let update = update_scratch(top && vendor::full_tlas_builds(), scratch, info.UpdateScratchDataSizeInBytes);
+            Some([result, scratch, update])
         }
         Err(r) => {
             r.zero();
@@ -11284,7 +11346,7 @@ pub(crate) fn report(frames: f64) {
          {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2}, quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
-         {alive} ({tops} top levels), {:.1} MB; the layer's scratch (rehydrates) at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
+         {alive} ({tops} top levels), {:.1} MB; the layer's scratch at most {:.1} MB a call; frees {:.2} of a structure, {:.2} \
          of other memory; no buffer {:.2}, not one of our lists {:.2}; rehydrated leaves' opaque bit against \
          their geometry's flag, per frame (since the start): structures read {}, leaves {}, opaque {}, differing \
          {} of which leaf opaque and geometry not {} and geometry opaque and leaf not {}, naming no geometry {}; \
@@ -11741,7 +11803,9 @@ fn tl_refit_flags(top: bool, flags: u32, on: bool) -> u32 {
 fn tl_refit_every() -> Option<u32> {
     static EVERY: OnceLock<Option<u32>> = OnceLock::new();
     *EVERY.get_or_init(|| {
-        let on = tl_refit_on_from(std::env::var("LARP_RT_TL_REFIT").ok().as_deref(), crate::host::on_wine());
+        // Synthetic refits cannot override the full-build safety policy.
+        let on = !vendor::full_tlas_builds()
+            && tl_refit_on_from(std::env::var("LARP_RT_TL_REFIT").ok().as_deref(), crate::host::on_wine());
         let every = tl_refit_every_from(std::env::var("LARP_RT_TL_REFIT_EVERY").ok().as_deref());
         tracing::info!(
             on,
@@ -12571,19 +12635,6 @@ mod prebuilt_tests {
     }
 
     #[test]
-    fn compaction_default_follows_the_vendor_and_the_variable() {
-        for nvidia in [false, true] {
-            for wine in [false, true] {
-                let default = nvidia && !wine;
-                assert_eq!(compact_prebuilt_for(nvidia, wine, None), default);
-                assert!(compact_prebuilt_for(nvidia, wine, Some(" 1 ")));
-                assert!(!compact_prebuilt_for(nvidia, wine, Some("0")));
-                assert_eq!(compact_prebuilt_for(nvidia, wine, Some("unknown")), default);
-            }
-        }
-    }
-
-    #[test]
     fn only_immutable_prebuilt_bottoms_gain_the_flag_before_sizing() {
         assert_eq!(rehydrate_flags(PERFORM_UPDATE, false, true), ALLOW_COMPACTION);
         assert_eq!(rehydrate_flags(ALLOW_UPDATE | PERFORM_UPDATE, false, true), ALLOW_UPDATE);
@@ -13113,6 +13164,61 @@ mod prebuilt_tests {
             drop(Landed(copies));
             assert_eq!(first.build, current(NAME).unwrap().build);
             assert_eq!(memory().compacted, count + 1);
+        });
+    }
+
+    #[test]
+    fn pending_first_build_replacement_and_reset_refresh_the_reserved_row() {
+        if tl_refit_every().is_some() {
+            return;
+        }
+        with_slabs(|device| {
+            let backing = lease(device, 1024, false);
+            let record = || {
+                let mut recording = Recordings::default();
+                recording.put(map().get_or_insert_default(), NAME, 21, source(backing.clone()));
+                recording
+            };
+            let cache = RwLock::new(LiveCache::new());
+            let reserved = || {
+                let live = live_with(22, &cache, |_, _| None);
+                let row = live.pending.iter().find(|p| live.table[p.row * 2] == NAME).unwrap();
+                row.build
+            };
+            let first = record();
+            assert_eq!(reserved(), first.writes[0].1.build);
+            let second = record();
+            assert_eq!(reserved(), second.writes[0].1.build);
+            drop(second);
+            assert_eq!(reserved(), first.writes[0].1.build);
+            drop(first);
+            assert!(current(NAME).is_none());
+        });
+    }
+
+    #[test]
+    fn a_pinned_title_reader_blocks_compaction_until_reset() {
+        let (v, _) = submitted();
+        let mut access = CopyAccess::default();
+        assert_eq!(access.read(&v, 7), Some(CopySource::Pinned));
+        assert!(!access.compact());
+        assert!(!access.can_land());
+        access.readers -= 1;
+        assert!(access.compact());
+        assert!(access.can_land());
+    }
+
+    #[test]
+    fn a_title_reader_pinned_after_claim_blocks_landing() {
+        with_copy(|_access, copies| {
+            let mut reader = ListAccess::new(3);
+            assert!(reader.copy(NAME, &map_read().as_ref().unwrap()[&NAME], NAME + 20));
+            let from = copies[0].from_build;
+            drop(Landed(copies.clone()));
+            assert_eq!(current(NAME).unwrap().build, from);
+            drop(reader);
+            drop(Landed(copies));
+            assert_ne!(current(NAME).unwrap().build, from);
         });
     }
 

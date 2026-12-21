@@ -678,6 +678,7 @@ pub(crate) fn second() {
 // Charge the entire batch, including the one in the driver, until destruction
 // finishes. A queue slot alone can hold several 128 MiB heaps.
 const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+static PENDING_RELEASE: AtomicU64 = AtomicU64::new(0);
 
 struct DeferredBytes<'a> {
     pending: &'a AtomicU64,
@@ -693,8 +694,14 @@ fn reserve_release(
     if upload_limit < UPLOAD_LIMIT || card.is_some_and(|f| f.budget != 0 && f.used >= f.target()) {
         return None;
     }
+    reserve_bytes(pending, bytes, false)
+}
+
+// An individual detached allocation can exceed the queue budget. Accept
+// one only when idle, with no more work admitted until its drop finishes.
+fn reserve_bytes(pending: &AtomicU64, bytes: u64, single: bool) -> Option<DeferredBytes<'_>> {
     pending.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-        used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES)
+        used.checked_add(bytes).filter(|&total| total <= MAX_DEFERRED_BYTES || (single && used == 0))
     }).ok()?;
     Some(DeferredBytes { pending, bytes })
 }
@@ -723,9 +730,8 @@ impl Drop for ReleaseBatch {
 /// WDDM destruction can block a translator for tens of milliseconds. Defer
 /// only while there is headroom. Every fallback drops the batch off-lock.
 fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
-    static PENDING: AtomicU64 = AtomicU64::new(0);
     let bytes = heaps.iter().map(|(_, heap)| heap.size).sum();
-    let reservation = reserve_release(&PENDING, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
+    let reservation = reserve_release(&PENDING_RELEASE, bytes, UPLOAD_SPARES.load(Ordering::Relaxed), crate::cardmem::figures());
     let batch = ReleaseBatch { heaps, reservation };
     if batch.reservation.is_none() {
         return;
@@ -735,17 +741,27 @@ fn retire_heaps(heaps: Vec<(Kind, Heap)>) {
     }
 }
 
+/// Offer independent, fence-complete backing after releasing the pool
+/// lock. A refusal drops only this allocation on the caller. The worker
+/// holds the byte reservation through the final driver release.
+pub(crate) fn release_later<T: Send + 'static>(item: T, bytes: u64) {
+    let Some(tx) = reaper() else { return };
+    let Some(charge) = reserve_bytes(&PENDING_RELEASE, bytes, true) else { return };
+    let _ = tx.try_send(ReleaseWork::Backing(Box::new(item), charge));
+}
+
 enum ReleaseWork {
     Heaps(ReleaseBatch),
+    Backing(Box<dyn Send>, DeferredBytes<'static>),
     TrimIdle,
-    TrimCard,
+    TrimCard { kind: Kind, idle_ms: u64, keep: usize },
 }
 
 static REAPER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<ReleaseWork>>> = std::sync::OnceLock::new();
 
 fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
     use std::sync::mpsc;
-    const REAPER_QUEUE: usize = 8;
+    const REAPER_QUEUE: usize = 256;
     REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(REAPER_QUEUE);
         std::thread::Builder::new().name("larp-heap-release".into()).spawn(move || {
@@ -760,13 +776,17 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
             for work in rx {
                 match work {
                     ReleaseWork::Heaps(batch) => drop(batch),
+                    ReleaseWork::Backing(item, charge) => {
+                        drop(item);
+                        drop(charge);
+                    }
                     ReleaseWork::TrimIdle => {
                         crate::detile_gpu::trim_idle();
                         crate::mips::trim_idle_read_pool();
                     }
-                    ReleaseWork::TrimCard => {
-                        let spare = take_spare(Kind::Card, crate::host::now_ms(), SURPLUS_IDLE_MS, 1);
-                        release(Kind::Card, spare);
+                    ReleaseWork::TrimCard { kind, idle_ms, keep } => {
+                        let spare = take_spare(kind, crate::host::now_ms(), idle_ms, keep);
+                        release(kind, spare);
                     }
                 }
             }
@@ -982,9 +1002,10 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
-        RELEASED.0.fetch_add(1, Ordering::Relaxed);
+        let size = h.size;
         drop(h);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), size);
+        RELEASED.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1046,19 +1067,19 @@ pub(crate) fn trim_idle_card_spare() {
         Some(CardTrim::Surplus) => {
             // This sweep runs under the submission lock. Let the reaper
             // check the pool and release any surplus without blocking it.
-            if let Some(Some(tx)) = REAPER.get() {
-                let _ = tx.try_send(ReleaseWork::TrimCard);
+            if let Some(tx) = reaper() {
+                let _ = tx.try_send(ReleaseWork::TrimCard { kind: Kind::Card, idle_ms: SURPLUS_IDLE_MS, keep: 1 });
             }
             return;
         }
         Some(CardTrim::Pressure(idle_ms)) => idle_ms,
     };
-    let now = crate::host::now_ms();
-    let released = CARD_KINDS.map(|kind| (kind, take_spare(kind, now, idle_ms, 0)));
-    // This pressure sweep only runs at or above target. Reclaim before returning,
-    // even if the next memory sample would allow deferral again.
-    for (kind, spare) in released {
-        release(kind, spare);
+    // Queue the cold check itself. A refused offer leaves the spare in
+    // the pool, available for reuse or a later sweep. The worker rechecks
+    // age and growth under the pool lock and releases after unlocking.
+    let Some(tx) = reaper() else { return };
+    for kind in CARD_KINDS {
+        let _ = tx.try_send(ReleaseWork::TrimCard { kind, idle_ms, keep: 0 });
     }
 }
 
@@ -1219,6 +1240,18 @@ mod tests {
         assert_eq!(pending.load(Ordering::Relaxed), HEAP);
         drop(queued);
         assert!(reserve(3 * HEAP).is_none());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn oversized_independent_backing_requires_an_idle_reaper() {
+        let pending = AtomicU64::new(0);
+        let small = reserve_bytes(&pending, 1, true).unwrap();
+        assert!(reserve_bytes(&pending, MAX_DEFERRED_BYTES + 1, true).is_none());
+        drop(small);
+        let large = reserve_bytes(&pending, MAX_DEFERRED_BYTES + 1, true).unwrap();
+        assert!(reserve_bytes(&pending, 1, true).is_none());
+        drop(large);
         assert_eq!(pending.load(Ordering::Relaxed), 0);
     }
 
