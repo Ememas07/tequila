@@ -14,7 +14,9 @@
 //! target a quarter, a quarter and a half of the batch's preparation weight;
 //! four send an eighth first so the queue starts on a call sooner.
 //! `LARP_SEND_AS_PREPARED_MAX_INFLIGHT` keeps batches whole at two outstanding
-//! queue signals by default. Zero restores depth-independent planning.
+//! queue signals by default. For heavy detached calls the automatic gate
+//! discounts intermediate marks of a single flight. An explicit limit is
+//! always in signals. Zero restores depth-independent planning.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
@@ -48,13 +50,12 @@ fn parse_min_weight(asked: Option<&str>) -> u64 {
 /// even when the rest of the call is much heavier.
 const MIN_SLIVER_WEIGHT: u64 = 8;
 
-fn split_max_inflight() -> u64 {
-    static MAX: OnceLock<u64> = OnceLock::new();
+fn split_max_inflight() -> Option<u64> {
+    static MAX: OnceLock<Option<u64>> = OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MAX_INFLIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(2)
     })
 }
 
@@ -68,13 +69,34 @@ fn should_split(sent: u64, max_inflight: u64, completed: impl FnOnce() -> u64) -
 /// Submit-ahead's outstanding count measures the CPU backlog. Check the
 /// actual queue at consumption time too, before taking the submission lock
 /// or building the flight index. A busy queue can overlap the whole call.
-fn queue_ready(host: &super::Host, queue: usize) -> bool {
+fn queue_ready(host: &super::Host, queue: usize, heavy: bool) -> bool {
     let sent = host.signalled[queue].load(Acquire);
-    if should_split(sent, split_max_inflight(), || host.completed_through(queue, sent)) {
+    let limit = split_max_inflight();
+    let mut done = 0;
+    if should_split(sent, limit.unwrap_or(2), || {
+        done = host.completed_through(queue, sent);
+        done
+    }) {
+        return true;
+    }
+    // A prelude signal and a value write can make *one* title flight
+    // appear deep. Only reconsider substantial calls, without waiting on
+    // the relay. The last published flight must cover the sampled signal.
+    if heavy && limit.is_none() && let Ok(line) = super::LINE.try_lock()
+        && !line.settling && single_flight(sent, done, line.line.iter().rev().filter_map(|item| match item {
+            super::Late::Run(flight) if flight.queue == queue => Some(flight.fence),
+            _ => None,
+        }))
+    {
+        add(SINGLE_FLIGHT, 1);
         return true;
     }
     add(BUSY, 1);
     false
+}
+
+fn single_flight(sent: u64, done: u64, mut newest_first: impl Iterator<Item = u64>) -> bool {
+    newest_first.next() == Some(sent) && newest_first.next().is_none_or(|previous| previous <= done)
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -95,7 +117,8 @@ fn mode() -> u8 {
                 mode = name(m),
                 parts = parts(),
                 min_weight = min_weight(),
-                max_inflight = split_max_inflight(),
+                max_inflight = split_max_inflight().unwrap_or(2),
+                automatic_depth = split_max_inflight().is_none(),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -167,7 +190,8 @@ const DEP_UNSENT: usize = 20;
 /// Otherwise splittable calls kept whole for a texture readback.
 const CUT_READBACK: usize = 21;
 const BUSY: usize = 22;
-const N: usize = 23;
+const SINGLE_FLIGHT: usize = 23;
+const N: usize = 24;
 
 static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
@@ -662,7 +686,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    if !queue_ready(host, queue) {
+    if !queue_ready(host, queue, false) {
         return false;
     }
     let planning = Instant::now();
@@ -734,13 +758,18 @@ pub(crate) fn execute_ahead(
     line_due();
     add(CALLS, 1);
     let threshold = min_weight();
-    // Each detached host contributes at least one unit without locking it.
-    if (taken.len() as u64) < threshold && quick_weight(taken.iter().map(Detached::host), threshold) < threshold {
+    // The translator counted the full weight while indexing the steps.
+    // The fallback needs only enough work to reach the normal split gate.
+    let weight = prepared.as_ref().map_or_else(
+        || if taken.len() as u64 >= threshold { threshold } else { quick_weight(taken.iter().map(Detached::host), threshold) },
+        |prep| prep.1.weight,
+    );
+    if weight < threshold {
         add(SMALL, 1);
         drop(host.execute_late_group(taken, order, queue, [0; 2], None, prepared));
         return;
     }
-    if !queue_ready(host, queue) {
+    if !queue_ready(host, queue, weight >= threshold.max(DEFAULT_MIN_WEIGHT).saturating_mul(2)) {
         drop(host.execute_late_group(taken, order, queue, [0; 2], None, prepared));
         return;
     }
@@ -1011,7 +1040,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     tracing::info!(
         "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
          busy_calls={} groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
-         outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
+         outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} single_flight_rechecks={} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
          sent_with_unsent_dependency={}",
@@ -1030,6 +1059,7 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         },
         d[SUBMITS],
         ms(d[PLAN_US]),
+        d[SINGLE_FLIGHT],
         d[LATER_BLOCKED],
         d[UNMATCHED],
         d[CUT_TWICE],
@@ -1049,6 +1079,16 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermediate_signals_of_one_flight_do_not_imply_a_backlog() {
+        assert!(single_flight(14, 10, [14, 10, 9].into_iter()));
+        assert!(single_flight(14, 10, [14].into_iter()));
+        assert!(!single_flight(14, 10, [14, 11].into_iter()));
+        assert!(!single_flight(14, 10, [13].into_iter()));
+        assert!(!single_flight(14, 10, [15].into_iter()));
+        assert!(!single_flight(14, 10, std::iter::empty()));
+    }
 
     #[test]
     fn adaptive_gate_skips_split_when_gpu_queue_saturated() {
