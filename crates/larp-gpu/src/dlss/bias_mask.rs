@@ -51,6 +51,11 @@ fn policy() -> Policy {
     *MODE.get_or_init(|| Policy::parse(&std::env::var("LARP_DLSS_BIAS_MASK").unwrap_or_default()))
 }
 
+/// Diagnostic title-only mode must bypass both combiners.
+pub(super) fn combine_allowed() -> bool {
+    policy() == Policy::Auto
+}
+
 pub(super) fn use_title() -> bool {
     policy().title_allowed()
 }

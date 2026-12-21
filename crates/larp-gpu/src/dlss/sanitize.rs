@@ -104,9 +104,9 @@ fn source() -> String {
     format!("#define LARP_SANITIZE_ROOT \"{ROOT}\"\n{SOURCE}")
 }
 
-struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+pub(super) struct Pass {
+    pub(super) root: ID3D12RootSignature,
+    pub(super) pso: ID3D12PipelineState,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -123,9 +123,13 @@ fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
             return None;
         }
     };
+    make_pass(device, &code)
+}
+
+pub(super) fn make_pass(device: &ID3D12Device, code: &[u8]) -> Option<Pass> {
     // SAFETY: bytecode contains its root signature.
     let made = unsafe {
-        device.CreateRootSignature::<ID3D12RootSignature>(0, &code).and_then(|root| {
+        device.CreateRootSignature::<ID3D12RootSignature>(0, code).and_then(|root| {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -138,7 +142,7 @@ fn make_for_device(device: &ID3D12Device) -> Option<Pass> {
     match made {
         Ok(pass) => Some(pass),
         Err(e) => {
-            tracing::warn!(error = %e, "DLSS: input cleaning PSO was not made; inputs are bound as they are");
+            tracing::warn!(error = %e, "DLSS: input processing PSO was not made");
             None
         }
     }

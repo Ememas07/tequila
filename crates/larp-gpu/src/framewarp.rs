@@ -396,7 +396,10 @@ pub(crate) enum WarpPath {
 }
 
 impl WarpPath {
-    pub(crate) fn for_generation(field: bool, refused: bool) -> Option<Self> {
+    pub(crate) fn for_generation(has_ui_plane: bool, field: bool, refused: bool) -> Option<Self> {
+        if !has_ui_plane {
+            return None;
+        }
         match (field, refused) {
             (false, _) => Some(Self::FrameGeneration),
             (true, false) => Some(Self::RotationField),
@@ -409,12 +412,22 @@ impl WarpPath {
     }
 }
 
-pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
+/// Drain inputs even on a single-plane present. Warping a baked HUD
+/// would move it with the camera. Leave an earlier FG pause reason intact.
+pub(crate) fn direct_inputs<T>(has_ui_plane: bool, inputs: Option<T>) -> Option<T> {
+    if !has_ui_plane && inputs.is_some() {
+        note(WarpState::Ready);
+        return None;
+    }
+    inputs
+}
+
+pub(crate) fn generation_path(has_ui_plane: bool, refused: bool) -> Option<WarpPath> {
     mfg::on_dlss_present();
     if !with_fg_active() {
         return None;
     }
-    WarpPath::for_generation(fg_field(), refused)
+    WarpPath::for_generation(has_ui_plane, fg_field(), refused)
 }
 
 /// DLSS-G bidirectional distortion field (`LARP_FRAME_WARP_FG_FIELD`, on unless
@@ -3383,10 +3396,19 @@ mod tests {
     }
 
     #[test]
+    fn direct_warp_drains_single_plane_inputs() {
+        assert_eq!(direct_inputs(false, Some(1)), None);
+        assert_eq!(direct_inputs(true, Some(1)), Some(1));
+        assert_eq!(direct_inputs(false, None::<u32>), None);
+    }
+
+    #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {
-        assert_eq!(WarpPath::for_generation(false, false), Some(WarpPath::FrameGeneration));
-        assert_eq!(WarpPath::for_generation(true, false), Some(WarpPath::RotationField));
-        assert_eq!(WarpPath::for_generation(true, true), None);
+        assert_eq!(WarpPath::for_generation(true, false, false), Some(WarpPath::FrameGeneration));
+        assert_eq!(WarpPath::for_generation(true, true, false), Some(WarpPath::RotationField));
+        assert_eq!(WarpPath::for_generation(true, true, true), None);
+        assert_eq!(WarpPath::for_generation(false, false, false), None);
+        assert_eq!(WarpPath::for_generation(false, true, false), None);
         assert_eq!(WarpPath::Direct.radius(2.0), 2.0);
         assert_eq!(WarpPath::FrameGeneration.radius(2.0), 2.0);
         assert_eq!(WarpPath::RotationField.radius(2.0), 0.0);

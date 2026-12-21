@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::console::Console;
@@ -57,6 +58,7 @@ use crate::object::This;
 mod bias_mask;
 // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
 mod mask_combine;
+mod menu;
 mod sanitize;
 pub mod nr;
 
@@ -138,6 +140,23 @@ fn asked_upscaler() -> u32 {
         u if ready(u) => u,
         _ => OWN,
     }
+}
+
+/// Whether the next frame reset will use an external temporal upscaler.
+/// Unlike answers(), this does not latch the initial choice or return the
+/// previous reset's backend while a live switch is pending.
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
+/// Query for the settings layer. Keep answers() tied to the latched
+/// backend used by the dispatch hooks, even when TAA-off is allowed.
+pub fn requires_jitter() -> bool {
+    jitter_required(external_requested(), std::env::var("LARP_ALLOW_TAA_OFF").ok().as_deref())
+}
+
+fn jitter_required(external: bool, allow_off: Option<&str>) -> bool {
+    external && !allow_off.is_some_and(|v| v.trim() == "1")
 }
 
 /// The settled output, only after the host has enlarged the write-combined
@@ -1131,6 +1150,40 @@ fn log_idle_release_video_memory(before: [[u64; 4]; 2], after: [[u64; 4]; 2]) {
     );
 }
 
+/// Dispatch limit for a brief RR miss while SR is released (0 disables).
+/// A separate two-present limit applies even with a larger override.
+fn rr_hold_frames() -> u32 {
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("LARP_RR_HOLD_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(8)
+            .min(60)
+    })
+}
+
+static RR_HELD: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct RrPicture {
+    dispatch: u64,
+    last_rr_present: u64,
+    output: usize,
+}
+
+impl RrPicture {
+    fn can_hold(self, hold: u64, dispatch: u64, present: u64, output: usize, rr_ready: bool, sr_resident: bool) -> bool {
+        // A loading screen can present hundreds of frames without a single
+        // upscale dispatch. Never extend either window on a held picture.
+        rr_ready
+            && !sr_resident
+            && output == self.output
+            && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
+            && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
+    }
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
@@ -1139,6 +1192,7 @@ struct Context {
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
     dispatches: AtomicU64,
+    last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
     /// Made for XeSS: the runtime's side ([`crate::xess`]).
@@ -1300,6 +1354,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
         dispatches: AtomicU64::new(0),
+        last_rr: Mutex::new(None),
         fsr,
         xess,
     };
@@ -2363,6 +2418,60 @@ const TRANSPARENCY_OFFSET: usize = 0x108;
 const TRANSPARENCY_STATE: usize = TRANSPARENCY_OFFSET + std::mem::offset_of!(crate::ffx::Resource, state);
 const _: () = assert!(TRANSPARENCY_STATE == 0x130);
 
+fn rr_mask_format(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    render: [u32; 2],
+) -> Option<DXGI_FORMAT> {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1 || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || desc.Width < u64::from(render[0]) || desc.Height < render[1]
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R8_TYPELESS | DXGI_FORMAT_R8_UNORM => Some(DXGI_FORMAT_R8_UNORM),
+        DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT => Some(desc.Format),
+        _ => None,
+    }
+}
+
+/// Only substitute the converted mask when glass adds a readable input
+/// and the conversion can preserve any existing title mask. Otherwise
+/// NGX receives the original title resource, even for an unsupported SRV.
+fn rr_mask_pair<T, U>(reactive: Option<T>, glass: Option<T>, view: impl Fn(T) -> Option<U>) -> Option<[Option<U>; 2]> {
+    let glass = view(glass?)?;
+    let title = match reactive {
+        Some(texture) => Some(view(texture)?),
+        None => None,
+    };
+    Some([title, Some(glass)])
+}
+
+pub(crate) type RrMasks = [Option<(ID3D12Resource, DXGI_FORMAT)>; 2];
+
+// The synchronous guide gather can fall back before reaching conversion.
+// Limit the two extra inputs to this call on this recording thread. Never
+// carry them into another list, including on early return or nested gathers.
+thread_local! {
+    static RR_MASKS: std::cell::Cell<RrMasks> = const { std::cell::Cell::new([None, None]) };
+}
+
+fn with_rr_masks<T>(masks: RrMasks, gather: impl FnOnce() -> T) -> T {
+    struct Restore(RrMasks);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RR_MASKS.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(RR_MASKS.replace(masks));
+    gather()
+}
+
+pub(crate) fn take_rr_masks() -> RrMasks {
+    RR_MASKS.take()
+}
+
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
 struct RestoreMask<F: Fn(u32, u32)> {
@@ -2606,7 +2715,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         );
         // LMB v0.7.0 `mask_combine`: with a distinct transparency/composition
         // mask, bind the DLSS guide's binary `max(reactive, transparency) >= 0.5`.
-        let transparency_state = (bias_mask::use_title()
+        let rr_ready = crate::rr::ready();
+        let transparency_state = (bias_mask::combine_allowed()
             && mask_combine::enabled()
             && !title_transparency.is_null()
             && title_transparency != title_mask
@@ -2619,11 +2729,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             |from, to| crate::barriers::title_transition(list, title_transparency as usize, u32::MAX, from, to),
             || resolved_input(list, title_transparency, transparency_alias),
         );
-        let combined = transparency_tex.and_then(|transparency| {
-            mask_combine::record(list, state, reactive_tex, Some(transparency), render, ctx.max_render)
-        });
-        let reactive = combined.or_else(|| reactive_tex.map(ID3D12Resource::as_raw));
-        let restore_masks = (restore_mask, restore_transparency);
+        // Keep the standalone LMB combiner for SR-only runs. RR folds
+        // continuous mask weights into conversion, with no extra dispatch.
+        // A failed RR attempt falls back to SR with its original title mask.
+        let reactive = reactive_tex.map(Interface::as_raw);
+        let masks = if rr_ready {
+            rr_mask_pair(reactive_tex, transparency_tex, |texture| {
+                // SAFETY: live title inputs for this recording.
+                let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
+                Some((texture.clone(), format))
+            })
+        } else {
+            None
+        };
+        let combining = masks.is_some();
+        let sr_mask = if !rr_ready && transparency_tex.is_some() {
+            mask_combine::record(list, state, reactive_tex, transparency_tex, render, ctx.max_render).or(reactive)
+        } else {
+            reactive
+        };
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
@@ -2661,7 +2785,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if rr_refused {
             crate::rr::refused_for_now();
         }
-        let guides = if rr_refused { None } else { crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth) };
+        let (guides, stale_gap) = if rr_refused {
+            (None, None)
+        } else {
+            crate::rr::gbuffer::gather_with_gap(|| {
+                with_rr_masks(masks.unwrap_or_default(), || {
+                    crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth)
+                })
+            })
+        };
+        drop(restore_transparency);
+        let missed_guides = guides.is_none() && !rr_refused;
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             match ensure_rr_feature(ngx, ctx, raw, render, request, dispatch, handoff_sr) {
@@ -2671,7 +2805,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let wtv = guides.view.map(|v| v.world_to_view);
                     let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                     let rr_reset = reset || crate::rr::switching(true);
-                    let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
+                    let generated = guides.reactive.as_ref().map(Interface::as_raw);
+                    let title = if combining && guides.converted { generated.or(reactive) } else { reactive };
+                    let rr_reactive = bias_mask::for_dispatch(true, title, generated);
                     let result = {
                         let _held = lock();
                         evaluate_with_history(&feature.last_evaluated, dispatch, rr_reset, |reset| {
@@ -2696,6 +2832,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         crate::rr::eval_failed(code)
                     }).ok();
                     if evaluated_reset.is_some() {
+                        *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = Some(RrPicture {
+                            dispatch,
+                            last_rr_present: crate::queue::presented(),
+                            output: out as usize,
+                        });
                         idle_sr = if keep == Some(false) {
                             detach_idle_sr(&ctx.feature, &SR_BACKOFF, true, SrRoom::Pressed, dispatch)
                                 .map(|(feature, idle_frames)| (feature, idle_frames, false))
@@ -2758,6 +2899,37 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
 
+        // Only a guide miss leaves the previous output intact. A failed
+        // evaluation may have written part of it and must retry through SR.
+        if missed_guides && !reset && crate::rr::ready() && crate::rr::switching(false) {
+            let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(last) = last_rr
+                && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
+            {
+                let present = crate::queue::presented();
+                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, true, false) {
+                    let held = RR_HELD.fetch_add(1, Relaxed) + 1;
+                    if held <= 5 || held.is_multiple_of(100) {
+                        tracing::info!(held, presents_since_rr = present - last.last_rr_present, "DLSS: held the last RR picture");
+                    }
+                    return;
+                }
+                if menu::enabled(stale_gap) && let Some(color) = color_res.as_ref() {
+                    // SAFETY: the list holds the color input throughout dispatch.
+                    let own = unsafe { color.GetDesc() }.Format;
+                    let format = if crate::rr::typeless(own.0 as u32) {
+                        crate::resource::view_format(title_color).map_or(own, |f| DXGI_FORMAT(f as i32))
+                    } else {
+                        own
+                    };
+                    if menu::plain_upscale(list, color, format, dlss_out, render, upscale) {
+                        state.after_foreign(list);
+                        evaluated_reset = Some(reset);
+                    }
+                }
+            }
+        }
+
         if evaluated_reset.is_none() {
             if !rr_draining {
                 if let Some(rr_feat) = detach_idle_rr(&ctx.rr_feature, idle_release_on, !crate::rr::asked(), rr_idle_grace(vram_tight)) {
@@ -2780,7 +2952,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
             crate::cardzones::own(list, "layer: DLSS upscale");
             let sr_reset = reset || crate::rr::switching(false);
-            let sr_reactive = bias_mask::for_dispatch(false, reactive, None);
+            let sr_reactive = bias_mask::for_dispatch(false, sr_mask, None);
             let result = {
                 let _held = lock();
                 evaluate_with_history(&feature.last_evaluated, dispatch, sr_reset, |reset| {
@@ -2794,12 +2966,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             hold_feature_on_list(list, feature);
             evaluated_reset = result.map_err(|result| once_failed("evaluating", result)).ok();
             if evaluated_reset.is_some() {
+                *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 crate::raw_shadows::took(false);
                 crate::rr::took(false);
             }
         }
 
-        drop(restore_masks);
+        drop(restore_mask);
         if let Some(reset) = evaluated_reset {
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
@@ -3743,5 +3916,76 @@ mod tests {
         // Below the cap nothing changes.
         assert_eq!(lit_scale(3840, 2160, 1.0), 1.0);
         assert_eq!(lit_scale(3840, 2160, 0.667), 0.667);
+    }
+
+    #[test]
+    fn jitter_guard_only_yields_to_explicit_taa_off_for_external_backends() {
+        assert!(!super::jitter_required(false, None));
+        assert!(super::jitter_required(true, None));
+        assert!(super::jitter_required(true, Some("0")));
+        assert!(!super::jitter_required(true, Some(" 1 ")));
+    }
+
+    #[test]
+    fn rr_mask_views_require_readable_single_sample_textures_covering_render() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920, Height: 1080, DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R8_TYPELESS,
+            ..Default::default()
+        };
+        let view = |d| super::rr_mask_format(&d, [1920, 1080]);
+        assert_eq!(view(desc), Some(DXGI_FORMAT_R8_UNORM));
+        for d in [
+            D3D12_RESOURCE_DESC { Width: 1919, ..desc },
+            D3D12_RESOURCE_DESC { Height: 720, ..desc },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..desc },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..desc },
+            D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, ..desc },
+            D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R8_UINT, ..desc },
+        ] {
+            assert_eq!(view(d), None);
+        }
+    }
+
+    #[test]
+    fn rr_mask_pair_never_replaces_an_unreadable_title_mask_with_glass() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let view = |format| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1280, Height: 720, DepthOrArraySize: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Format: format,
+                ..Default::default()
+            };
+            super::rr_mask_format(&desc, [1280, 720])
+        };
+        let title = Some(DXGI_FORMAT_R16_FLOAT);
+        let glass = Some(DXGI_FORMAT_R8_UNORM);
+        let invalid = Some(DXGI_FORMAT_R8_UINT);
+        assert_eq!(super::rr_mask_pair(invalid, glass, view), None);
+        assert_eq!(super::rr_mask_pair(title, invalid, view), None);
+        assert_eq!(super::rr_mask_pair(title, None, view), None);
+        assert_eq!(super::rr_mask_pair(title, glass, view), Some([title, glass]));
+        assert_eq!(super::rr_mask_pair(None, glass, view), Some([None, glass]));
+    }
+
+    #[test]
+    fn rr_miss_hold_only_takes_short_misses_while_sr_is_released() {
+        let last = super::RrPicture { dispatch: 100, last_rr_present: 200, output: 1 };
+        assert!(last.can_hold(8, 101, 201, 1, true, false));
+        assert!(last.can_hold(8, 102, 202, 1, true, false));
+        assert!(!last.can_hold(8, 103, 203, 1, true, false));
+        // The next dispatch after 210 black/2D presents is still only one dispatch later.
+        assert!(!last.can_hold(60, 101, 410, 1, true, false));
+        assert!(!last.can_hold(8, 109, 201, 1, true, false));
+        assert!(!last.can_hold(8, 101, 201, 2, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, true, true));
+        assert!(!last.can_hold(0, 101, 201, 1, true, false));
+        assert!(!last.can_hold(8, 101, 201, 1, false, false));
+        assert!(!last.can_hold(8, 101, 199, 1, true, false));
     }
 }

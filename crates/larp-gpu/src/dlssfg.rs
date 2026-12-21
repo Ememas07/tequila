@@ -62,8 +62,8 @@
 //!   input copies are released; the title's presents go the plain way, as
 //!   in a run that never had frame generation;
 //! - DLSS on, off, or from one count to another: Streamline is given the
-//!   new options ([`crate::streamline::dlssg`]); it keeps its resources
-//!   while off;
+//!   new options ([`crate::streamline::dlssg`]); temporary pauses retain resources,
+//!   disabling or changing generators releases them;
 //! - from one generator to the other: the one before goes off first, then
 //!   the other comes on as above; the generation starts anew.
 //!
@@ -92,6 +92,15 @@ use windows::core::Interface;
 
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
+
+#[path = "slfg.rs"]
+mod slfg;
+pub use slfg::{menu_fg_pause_active, set_menu_fg_pause};
+
+// Host calls present and take_for_framewarp on the same presenting thread.
+thread_local! {
+    static DIRECT_UI_PLANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// The most frames generated to one of the title's (a 4x rate).
 const MOST_GENERATED: u32 = 3;
@@ -1099,7 +1108,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
 /// Takes the submitted upscaler depth + camera inputs for Reflex 2 Frame Warp
 /// when frame generation is not consuming them.
 pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
-    let i = take_submitted()?;
+    let i = crate::framewarp::direct_inputs(DIRECT_UI_PLANE.replace(false), take_submitted())?;
     let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
     Some(crate::framewarp::WarpFrameInputs {
         depth: i.copies.depth.clone(),
@@ -2039,6 +2048,7 @@ pub(crate) fn present(
     plain: bool,
 ) -> bool {
     let arrival = Instant::now();
+    DIRECT_UI_PLANE.set(!over.is_empty());
     crate::framewarp::finish_direct(host);
     *held(&SL_WARPED) = None;
     if crate::xefg::presents() {
@@ -2058,12 +2068,16 @@ pub(crate) fn present(
         }
         drop_finished(&mut fsr);
     }
-    if next != Some(Generator::Dlss)
-        && let Some(side) = held(&SL_SIDE).as_mut()
-        && (!side.retiring.is_empty() || side.pictures.is_some() || side.stretched.is_some() || side.warp_field.is_some())
-        && side.reap().0 >= side.sent
-    {
-        side.release_images();
+    if next == Some(Generator::Dlss) {
+        slfg::release_if_idle(true, false);
+    } else {
+        let mut side = held(&SL_SIDE);
+        let idle = side.as_mut().is_none_or(|p| p.reap().0 >= p.sent);
+        if idle && let Some(p) = side.as_mut() {
+            p.release_images();
+        }
+        drop(side);
+        slfg::release_if_idle(false, idle);
     }
     if next.is_none() {
         clean_idle_inputs();
@@ -2457,7 +2471,10 @@ fn retire_stretched<T>(cache: &mut Option<(T, [u32; 2], i32)>, retire: impl FnOn
 
 /// Streamline's frame generation off. A one-frame pause keeps the target.
 fn streamline_off() {
-    crate::streamline::dlssg(false, 1);
+    if crate::streamline::dlssg(false, 1).is_some() {
+        slfg::leaving();
+    }
+    *held(&slfg::RECOVERY) = slfg::Recovery::default();
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
     set_generated_each(0);
@@ -2524,7 +2541,7 @@ fn streamline_frame(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
-    _over: &[Over],
+    over: &[Over],
     size: [u32; 2],
     window: [u32; 2],
     format: DXGI_FORMAT,
@@ -2560,10 +2577,13 @@ fn streamline_frame(
     // Take history first: only a successful frame publishes a new view.
     let finished = side.as_mut().map(Presenting::reap);
     let earlier = side.as_mut().and_then(|p| p.earlier.take());
+    let focused = focused_window(swap_chain);
+    let focus_regained = held(&slfg::RECOVERY).focus(focused);
     let off = |counter: &AtomicU64, reason: &'static str| {
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         SL_UNTAGGED.store(0, Relaxed);
+        held(&slfg::RECOVERY).pause();
         if SL_WAS_ON.swap(false, Relaxed) {
             tracing::info!(reason, "DLSS frame generation: paused for frame");
         }
@@ -2599,9 +2619,9 @@ fn streamline_frame(
     }
     // Pause DLSS-G while the F10 settings menu is open so Optical Flow never
     // interpolates/smears menu tabs across generated frames (F9 HUD stays on).
-    if crate::overlay::menu_shown() {
+    if menu_fg_pause_active() {
         static MENU_ASIDE: AtomicU64 = AtomicU64::new(0);
-        return off(&MENU_ASIDE, "f10_menu");
+        return off(&MENU_ASIDE, "menu");
     }
     let Some(inputs) = inputs else { return untagged(&NO_INPUTS, "no_inputs") };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -2616,11 +2636,6 @@ fn streamline_frame(
         }
         return off(&FAILED[Generator::Dlss.index()], "no_reflex");
     }
-    // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
-    // and regaining focus immediately re-arms Streamline DLSS-G.
-    let focused = focused_window(swap_chain);
-    static WAS_FOCUSED: AtomicBool = AtomicBool::new(true);
-    let focus_regained = !WAS_FOCUSED.swap(focused, Relaxed) && focused;
     let [right, up, forward, position] = view.axes();
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let mut constants = crate::streamline::Constants::default();
@@ -2686,11 +2701,14 @@ fn streamline_frame(
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
-    let path = crate::framewarp::generation_path(p.field_refused);
+    let has_ui_plane = !over.is_empty();
+    let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
     if crate::framewarp::active() {
         // Say why no warp is recorded under DLSS-G; a recorded one says its own.
         use crate::framewarp::{WarpState, note};
-        if hudless.is_some() && stretch {
+        if !has_ui_plane {
+            note(WarpState::Ready);
+        } else if hudless.is_some() && stretch {
             note(WarpState::Stretched);
         } else if path.is_none() {
             note(if p.field_refused { WarpState::FieldRefused } else { WarpState::BlockedByFg });
@@ -2876,6 +2894,7 @@ fn streamline_frame(
             generated_each = rearmed,
             "DLSS frame generation: window focus regained; DLSS-G re-enable scheduled"
         );
+        held(&slfg::RECOVERY).rearmed(Instant::now());
         rearmed
     } else {
         let Some(active) = crate::streamline::dlssg(true, count) else {
@@ -2896,10 +2915,7 @@ fn streamline_frame(
     }
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
-    // status is said at once, the rest every ten seconds or so. As Darner
-    // does: on, asked for 2 or more, yet showing one frame a present for
-    // SL_STUCK_AFTER presents in a row, it is switched off (on again at the
-    // next frame), at most SL_STUCK_TRIES times until it shows more again.
+    // status is said at once, the rest every ten seconds or so.
     let state = {
         let _zone = larp_tracy::zone!("frame generation: slDLSSGGetState");
         crate::streamline::dlssg_state()
@@ -2946,69 +2962,12 @@ fn streamline_frame(
         // rather than silently bypassing it.
         (u32::MAX, 1)
     };
-    static STUCK: AtomicU32 = AtomicU32::new(0);
-    static TRIES: AtomicU32 = AtomicU32::new(0);
-    static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
-    const SL_STUCK_AFTER: u32 = 90;
-    const SL_STUCK_TRIES: u32 = 3;
-    const SL_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
-    if focus_regained || presented >= 2 {
-        STUCK.store(0, Relaxed);
-        if TRIES.load(Relaxed) != 0 {
-            TRIES.store(0, Relaxed);
-            *held(&LAST_RETRY) = None;
+    if !focus_regained && held(&slfg::RECOVERY).stalled(presented, status, Instant::now()) {
+        if let Some(p) = held(&SL_SIDE).as_mut() {
+            p.cut();
         }
-    } else if !focused {
-        // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
-        // never burn retry attempts while unfocused.
-        STUCK.store(0, Relaxed);
-    } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
-        let stuck = STUCK.fetch_add(1, Relaxed) + 1;
-        if stuck >= SL_STUCK_AFTER {
-            STUCK.store(0, Relaxed);
-            let tries = TRIES.fetch_add(1, Relaxed) + 1;
-            *held(&LAST_RETRY) = Some(Instant::now());
-            // During stuck retries keep reporting only observed presentations.
-            let outcome = if rearm(active_count).is_some() {
-                "DLSS-G re-enable scheduled"
-            } else {
-                "DLSS-G re-arm failed"
-            };
-            tracing::warn!(
-                presents = SL_STUCK_AFTER,
-                tries,
-                state_ok = state.is_some(),
-                status = format_args!("{status:#x}"),
-                "DLSS frame generation: showed one frame per present; {outcome}"
-            );
-        }
-    } else {
-        // Issue #67 / #205: 30-fps pause/map screens or transient SDK errors can exhaust
-        // SL_STUCK_TRIES while the window stays focused. After a cooldown, re-arm automatically
-        // so gameplay recovers FG without needing an Alt-Tab cycle.
-        let ready_to_rearm = held(&LAST_RETRY).is_some_and(|t| t.elapsed() >= SL_RETRY_COOLDOWN);
-        if ready_to_rearm {
-            STUCK.store(0, Relaxed);
-            TRIES.store(0, Relaxed);
-            *held(&LAST_RETRY) = Some(Instant::now());
-            if let Some(p) = held(&SL_SIDE).as_mut() {
-                p.cut();
-            }
-            match rearm(active_count) {
-                Some(rearmed) => tracing::info!(
-                    generated_each = rearmed,
-                    state_ok = state.is_some(),
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown elapsed after stuck retries; DLSS-G re-enable scheduled"
-                ),
-                None => tracing::warn!(
-                    requested = active_count,
-                    state_ok = state.is_some(),
-                    status = format_args!("{status:#x}"),
-                    "DLSS frame generation: cooldown re-arm failed; Streamline unavailable or refused slDLSSGSetOptions"
-                ),
-            }
-        }
+        let scheduled = rearm(active_count).is_some();
+        tracing::warn!(scheduled, status, "DLSS-G stall watchdog requested a re-arm");
     }
     false
 }

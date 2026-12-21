@@ -108,8 +108,23 @@ pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
 }
 
+// Capture the exact binding inspected by gather on this recording thread.
+// A concurrent bind after the miss must not change the menu decision.
+thread_local! {
+    static STALE_GAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn gather_with_gap<T>(gather: impl FnOnce() -> T) -> (T, Option<u64>) {
+    let previous = STALE_GAP.take();
+    let result = gather();
+    (result, STALE_GAP.replace(previous))
+}
+
 pub(crate) fn latest_for(render: [u32; 2]) -> Option<Bound> {
-    LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)
+    let bound = LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest_for(render)?;
+    let gap = (crate::queue::presented() + 1).checked_sub(bound.frame);
+    STALE_GAP.set(gap.filter(|&age| age > super::fresh_frames()));
+    Some(bound)
 }
 
 pub(crate) fn pass_key(formats: &[u32]) -> String {
