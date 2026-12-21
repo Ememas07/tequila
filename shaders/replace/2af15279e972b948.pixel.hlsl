@@ -123,7 +123,6 @@ PSOut main(PSIn i) {
     uint v382 = 0u;
     uint v399 = 0u;
     uint v404 = 0u;
-    float v412 = 0.0f;
     float v421 = 0.0f;
     float v422 = 0.0f;
     float v423 = 0.0f;
@@ -900,9 +899,6 @@ PSOut main(PSIn i) {
     float v6742 = 0.0f;
     uint v6743 = 0u;
     uint v6789 = 0u;
-    float v6827 = 0.0f;
-    float v6831 = 0.0f;
-    float v6835 = 0.0f;
     float v6866 = 0.0f;
     bool v6876 = false;
     uint v6879 = 0u;
@@ -1156,9 +1152,7 @@ PSOut main(PSIn i) {
     float v8371 = 0.0f;
     float v8373 = 0.0f;
     float v8377 = 0.0f;
-    float v8381 = 0.0f;
     uint v8406 = 0u;
-    float v8413 = 0.0f;
 
     // bb 0
     SamplerState samp_75 = SamplerDescriptorHeap[75u];
@@ -1186,6 +1180,8 @@ PSOut main(PSIn i) {
     uint v63 = v62;
     uint v96 = (v18 * 48u);
     uint v105 = T9.Load(raw_addr((v96 + 36u), ((shifts >> 10u) & 12u)));
+    uint v155 = T9.Load(raw_addr((v96 + 12u), ((shifts >> 10u) & 12u)));
+    v156 = v155;
     v106 = v105;
     uint4 v109 = cb128_u[1u];
     uint v110 = v109.y;
@@ -1214,8 +1210,6 @@ PSOut main(PSIn i) {
     v149 = v147.y;
     v150 = v147.z;
     v151 = v147.w;
-    uint v155 = T9.Load(raw_addr((v96 + 12u), ((shifts >> 10u) & 12u)));
-    v156 = v155;
     float v157 = i.uv6.w;
     float v158 = (v157 * 0.5f);
     float v159 = trunc(v158);
@@ -1252,6 +1246,7 @@ PSOut main(PSIn i) {
         // bb 193
         v194 = (v188 << 4u);
         uint v199 = T5.Load(((v194 + 8u) + ((shifts >> 18u) & 12u)));
+        uint v257 = T5.Load((v194 + ((shifts >> 18u) & 12u)));
         uint v200 = v199;
         v201 = (v200 >> 16u);
         bool v202 = (0u != v201);
@@ -1310,7 +1305,6 @@ PSOut main(PSIn i) {
             v255 = 0.0f;
         }
         // bb 253
-        uint v257 = T5.Load((v194 + ((shifts >> 18u) & 12u)));
         uint v258 = v257;
         v259 = (v258 >> 16u);
         bool v260 = (0u != v259);
@@ -1388,6 +1382,9 @@ PSOut main(PSIn i) {
     v342 = (v106 >> 16u);
     v343 = i.color1.x;
     v382 = T131.Load((1024u + ((shifts >> 4u) & 12u)));
+    v830 = (v342 * 1580u);
+    uint v833 = T0.Load(((v830 + 956u) + ((shifts >> 28u) & 12u)));
+    v834 = asfloat(v833);
     if (v339) {
         // bb 738
         v740 = 0.0f;
@@ -1396,6 +1393,15 @@ PSOut main(PSIn i) {
         // bb 344
         uint v347 = (v188 << 4u);
         uint v350 = T5.Load(((v347 + 4u) + ((shifts >> 18u) & 12u)));
+        uint v371 = (v340 << 5u);
+        uint v374 = T6.Load(((v371 + 24u) + ((shifts >> 16u) & 12u)));
+        uint v375 = v374;
+        uint v376 = (v375 & 131072u);
+        uint v400 = T4.Load(raw_addr((v22 + 72u), ((shifts >> 20u) & 12u)));
+        uint v401 = v400;
+        v404 = (v342 * 1580u);
+        uint v407 = T0.Load(((v404 + 484u) + ((shifts >> 28u) & 12u)));
+        float v408 = asfloat(v407);
         uint v351 = v350;
         v354 = (65535u & v351);
         v355 = (v354 << 6u);
@@ -1411,10 +1417,6 @@ PSOut main(PSIn i) {
         float v366 = (v360 ? v112 : v113);
         float v367 = (v362 ? v190 : v192);
         v368 = (v364 ? v367 : v366);
-        uint v371 = (v340 << 5u);
-        uint v374 = T6.Load(((v371 + 24u) + ((shifts >> 16u) & 12u)));
-        uint v375 = v374;
-        uint v376 = (v375 & 131072u);
         bool v377 = (v376 == 0u);
         if (v377) {
             // bb 397
@@ -1432,14 +1434,7 @@ PSOut main(PSIn i) {
             v399 = v396;
         }
         // bb 398
-        uint v400 = T4.Load(raw_addr((v22 + 72u), ((shifts >> 20u) & 12u)));
-        uint v401 = v400;
-        v404 = (v342 * 1580u);
-        uint v407 = T0.Load(((v404 + 484u) + ((shifts >> 28u) & 12u)));
-        float v408 = asfloat(v407);
-        uint v411 = T0.Load(((v404 + 956u) + ((shifts >> 28u) & 12u)));
-        v412 = asfloat(v411);
-        float v417 = (v412 * v408);
+        float v417 = (v834 * v408);
         float v418 = (v417 * v113);
         float v419 = (v417 * v116);
         Texture2D<float4> h_tex2d_6 = ResourceDescriptorHeap[min(WaveReadLaneFirst(v401 & 0x07ffffffu), TITLE_LIMIT)];
@@ -1460,7 +1455,7 @@ PSOut main(PSIn i) {
             uint v428 = v427;
             uint v431 = T0.Load(((v404 + 488u) + ((shifts >> 28u) & 12u)));
             float v432 = asfloat(v431);
-            float v433 = (v412 * v432);
+            float v433 = (v834 * v432);
             float v438 = (v433 * v192);
             float v439 = (v433 * v191);
             Texture2D<float4> h_tex2d_7 = ResourceDescriptorHeap[min(WaveReadLaneFirst(v428 & 0x07ffffffu), TITLE_LIMIT)];
@@ -1856,9 +1851,6 @@ PSOut main(PSIn i) {
         v827 = v821;
     }
     // bb 823
-    v830 = (v342 * 1580u);
-    uint v833 = T0.Load(((v830 + 956u) + ((shifts >> 28u) & 12u)));
-    v834 = asfloat(v833);
     v839 = v382;
     v840 = asfloat(cb128_u[13u]);
     float v841 = v840.y;
@@ -7950,24 +7942,12 @@ PSOut main(PSIn i) {
     float v6823 = mad(asfloat(0x44fff000u), v6817, asfloat(0x44fff000u));
     uint v6824 = uint(v6823);
     uint v6825 = (v6822 | v6824);
-    uint v6826 = ((v6825 >> 8u) & 0xffu);
-    v6827 = float(v6826);
-    uint v6828 = uint(v6827);
-    uint v6829 = (v6828 << 8u);
-    uint v6830 = (v6824 & 255u);
-    v6831 = float(v6830);
-    uint v6832 = uint(v6831);
-    uint v6833 = (v6829 | v6832);
-    uint v6834 = ((v6825 >> 16u) & 0xffu);
-    v6835 = float(v6834);
-    uint v6836 = uint(v6835);
-    uint v6837 = (v6836 << 16u);
-    uint v6838 = (v6837 | v6833);
-    uint v6839 = ((v6838 >> 12u) & 0xfffu);
+    // Decode directly from the packed normal. Keep one word live until RT1.
+    uint v6839 = ((v6825 >> 12u) & 0xfffu);
     float v6840 = float(v6839);
     float v6841 = mad(asfloat(0x3a000801u), v6840, -1.0f);
     float v6842 = abs(v6841);
-    uint v6843 = (4095u & v6833);
+    uint v6843 = (4095u & v6824);
     float v6844 = float(v6843);
     float v6845 = mad(asfloat(0x3a000801u), v6844, -1.0f);
     float v6846 = abs(v6845);
@@ -8887,13 +8867,11 @@ PSOut main(PSIn i) {
                                     uint v7593 = (v7589 | v7592);
                                     uint v7594 = (0xffffffffu + v3515);
                                     uint v7595 = (7u & v7594);
-                                    float v7596 = float(v7595);
-                                    uint v7597 = uint(v7596);
-                                    uint v7598 = (v7597 << 8u);
+                                    uint v7598 = (v7595 << 8u);
                                     uint v7599 = (512u & v7598);
-                                    uint v7600 = (1u & v7597);
+                                    uint v7600 = (1u & v7595);
                                     uint v7601 = (v7599 | v7600);
-                                    uint v7602 = (v7597 << 16u);
+                                    uint v7602 = (v7595 << 16u);
                                     uint v7603 = (262144u & v7602);
                                     uint v7604 = (v7601 | v7603);
                                     uint v7605 = asuint(v7583);
@@ -9774,10 +9752,10 @@ PSOut main(PSIn i) {
     uint v8378 = (v8356 & 2097152u);
     bool v8379 = (v8378 == 0u);
     uint v8380 = (v8310 & 255u);
-    v8381 = float(v8380);
+    uint outputFlags;
     if (v8379) {
         // bb 8411
-        v8413 = v8381;
+        outputFlags = v8380;
     } else {
         // bb 8382
         uint v8383 = (v340 << 5u);
@@ -9798,25 +9776,23 @@ PSOut main(PSIn i) {
             v8406 = v8403;
         }
         // bb 8405
-        uint v8407 = uint(v8381);
-        uint v8408 = (v8407 & 127u);
+        uint v8408 = (v8380 & 127u);
         uint v8409 = (v8408 | v8406);
-        float v8410 = float(v8409);
-        v8413 = v8410;
+        outputFlags = v8409;
     }
     // bb 8412
     o.rt0.x = v8343;
     o.rt0.y = v8344;
     o.rt0.z = v8345;
-    float v8414 = (asfloat(0x3b808081u) * v8413);
+    float v8414 = (asfloat(0x3b808081u) * float(outputFlags));
     o.rt0.w = v8414;
     float v8415 = (1.0f - v6742);
     o.rt1.x = v8415;
-    float v8416 = (asfloat(0x3b808081u) * v6831);
+    float v8416 = (asfloat(0x3b808081u) * float(v6825 & 255u));
     o.rt1.y = v8416;
-    float v8417 = (asfloat(0x3b808081u) * v6827);
+    float v8417 = (asfloat(0x3b808081u) * float((v6825 >> 8u) & 255u));
     o.rt1.z = v8417;
-    float v8418 = (asfloat(0x3b808081u) * v6835);
+    float v8418 = (asfloat(0x3b808081u) * float((v6825 >> 16u) & 255u));
     o.rt1.w = v8418;
     float v8419 = (1.0f - v8348);
     float v8420 = sqrt(v8419);
