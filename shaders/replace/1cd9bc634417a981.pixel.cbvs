@@ -1,7 +1,0 @@
-# Native root CBVs for 1cd9bc634417a981 (b_reg table_root_slot entry)
-# Promotes b128/b129 plus all three t252 CBV entries (0/178, 0/180, 1/12).
-128 0 177
-129 1 11
-130 0 178
-131 0 180
-132 1 12
