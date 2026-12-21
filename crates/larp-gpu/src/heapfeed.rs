@@ -160,6 +160,11 @@ pub(crate) fn direct_cut() -> u64 {
     direct::cut_now()
 }
 
+/// GPU completion for mapped stores only. CPU retirement still uses host::finished.
+pub(crate) fn direct_finished() -> u64 {
+    direct::finished()
+}
+
 /// The rule of a write in place ([`direct`]), for the buffer objects'
 /// (`crate::shadow`, `LARP_OBJECT_DIRECT`): marks `copy` and `direct`
 /// against the submissions finished and cut.
@@ -488,9 +493,18 @@ fn parse_heap_recover(value: Option<&str>) -> bool {
 /// `LARP_HEAP_RECOVER`: opt-in (`1|on|true|yes`, default off). Gates idle
 /// direct-write recovery (`Feed::recover_direct`) and the paired steady-state
 /// capture/coalesce/flush changes from `6b00d8e`.
-pub(crate) fn heap_recover_enabled() -> bool {
+fn page_recovery() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_heap_recover(std::env::var("LARP_HEAP_RECOVER").ok().as_deref()))
+}
+
+/// Host::heap_send gates its nonblocking fence callback here. The original
+/// page-based recovery mode remains opt-in. Ordinary line recovery only
+/// probes when the relay trails a cut, and honors an explicit opt-out.
+pub(crate) fn heap_recover_enabled() -> bool {
+    static AUTO: OnceLock<bool> = OnceLock::new();
+    page_recovery() || (direct::in_use() && direct::cut_now() > direct::finished()
+        && *AUTO.get_or_init(|| std::env::var_os("LARP_HEAP_RECOVER").is_none()))
 }
 
 fn fast_feed() -> bool {
@@ -1433,7 +1447,7 @@ impl Feed {
         // for CPU replay is checked again under FEED at drain.
         if coalesce_on() && (byte_len <= small_max()
             || (byte_len <= MAX_SPAN_BYTES as usize && self.direct != 0 && parallel_direct()
-                && ((open_cut && direct::cut_now() <= crate::host::finished().saturating_add(1))
+                && ((open_cut && direct::cut_now() <= direct::finished().saturating_add(1))
                     || (self.scratch.len() + byte_len <= SCRATCH_CAP && joins_pending(
                         &self.pending_small, &self.pending_stripes, self.pending_min_at,
                         self.pending_max_end, from - start, to - start,
@@ -1467,7 +1481,7 @@ impl Feed {
             }
             // Reserve on capture, including the entire last stripe. A direct
             // candidate can now leave this scratch batch intact until drain.
-            if self.direct != 0 && heap_recover_enabled() {
+            if self.direct != 0 && page_recovery() {
                 direct::queued(from - start, to - start);
             }
             self.pending_min_at = self.pending_min_at.min(at);
@@ -1562,7 +1576,7 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
-        if heap_recover_enabled() {
+        if page_recovery() {
             // In parallel mode gap bridging is disabled and every buffered
             // destination already has a COPY mark. A disjoint announcement
             // need not turn a temporary conflict into a staged GPU upload.
@@ -2671,7 +2685,7 @@ pub(crate) fn fill(shadow: &mut Arc<Shadow>) -> bool {
         // has no copy in flight (submission 0) and a real first-use mark.
         if let Some(mapped) = shadow.fed_mapping() {
             feed.direct = mapped as usize;
-            if heap_recover_enabled() {
+            if page_recovery() {
                 feed.staged.resize((end - start).div_ceil(RECOVERY_PAGE), 0);
             }
             direct::start(end - start);
@@ -4167,30 +4181,39 @@ fn recover_snapshots(
     before - pending.len()
 }
 
-/// Rebuild Held from the rejected prefix as we go. A crossing write
-/// must propagate the exclusion to *all* its lines so a later snapshot
-/// can never pass a queued predecessor. A bridged gap can only repeat
-/// the exact value of any replay that landed there.
+/// Rebuild Held in capture order. Only the staged middle can overwrite a
+/// later CPU store. Keeping one interval per input avoids fragmentation
+/// and preserves the original scratch offsets across allocation retries.
 fn recover_lines(
     pending: &mut Vec<SmallWrite>,
     held: &mut direct::Held,
-    mut eligible: impl FnMut(SmallWrite) -> bool,
+    mut conflicts: impl FnMut(SmallWrite, &direct::Held) -> Option<std::ops::Range<usize>>,
     mut replay: impl FnMut(SmallWrite),
 ) -> usize {
     held.clear();
-    let before = pending.len();
-    pending.retain(|&w| {
+    let mut recovered = 0;
+    pending.retain_mut(|w| {
         let from = w.at as usize;
         let to = from + w.len as usize;
-        if held.holds(from, to) || !eligible(w) {
-            held.hold(from, to);
-            true
-        } else {
-            replay(w);
-            false
+        let Some(busy) = conflicts(*w, held) else {
+            replay(*w);
+            recovered += 1;
+            return false;
+        };
+        debug_assert!(from <= busy.start && busy.start < busy.end && busy.end <= to);
+        if busy.start > from || busy.end < to {
+            let part = |a: usize, b: usize| SmallWrite {
+                at: a as u64, len: (b - a) as u32, scratch_off: w.scratch_off + (a - from) as u32,
+            };
+            if from < busy.start { replay(part(from, busy.start)); }
+            if busy.end < to { replay(part(busy.end, to)); }
+            *w = part(busy.start, busy.end);
+            recovered += 1;
         }
+        held.hold(busy.start, busy.end);
+        true
     });
-    before - pending.len()
+    recovered
 }
 
 impl Feed {
@@ -4205,7 +4228,7 @@ impl Feed {
         // The opt-in driver idle check has its own page reservations.
         // Ordinary scratch only holds lines in pending_stripes, leaving
         // COPY available for detecting staged destinations at either drain.
-        let (finished, protected) = if heap_recover_enabled() {
+        let (finished, protected) = if page_recovery() {
             if !idle {
                 BUSY_DRAINS.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -4256,8 +4279,10 @@ impl Feed {
             }
         };
         let recovered = if let Some(done) = finished {
-            recover_lines(&mut self.pending_small, &mut self.pending_stripes, |w| {
-                eligible(w) && direct::unstaged(w.at as usize, w.at as usize + w.len as usize, done)
+            recover_lines(&mut self.pending_small, &mut self.pending_stripes, |w, held| {
+                let from = w.at as usize;
+                let to = from + w.len as usize;
+                if eligible(w) { direct::conflicts(from, to, done, held) } else { Some(from..to) }
             }, replay)
         } else {
             recover_snapshots(&mut self.pending_small, &mut self.staged, number, eligible, replay)
@@ -4291,8 +4316,8 @@ pub(crate) fn send(number: u64, idle: impl FnOnce() -> bool, send: impl FnOnce(&
     }
     // No submission can advance while the caller holds the submission
     // lock. Query the driver without holding FEED or blocking writers.
-    let recover = heap_recover_enabled();
-    let idle = recover && direct::in_use() && parallel_direct() && idle();
+    let recover = page_recovery();
+    let idle = direct::in_use() && parallel_direct() && heap_recover_enabled() && direct::probe(number, idle);
     thread_local! {
         static SPARE: std::cell::RefCell<Vec<Queued>> = const { std::cell::RefCell::new(Vec::new()) };
         static CHUNKS: std::cell::RefCell<Vec<Piece>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -4693,12 +4718,38 @@ mod recovery_tests {
     }
 
     #[test]
+    fn partial_recovery_preserves_snapshot_offsets_and_orders_the_staged_middle() {
+        let mut held = direct::Held::new();
+        let mut pending = vec![write(37, 164, 19), write(95, 34, 183)];
+        let mut replayed = Vec::new();
+        let n = recover_lines(&mut pending, &mut held, |w, held| {
+            if w.at == 37 {
+                Some(64..128)
+            } else {
+                assert!(held.holds(95, 96));
+                Some(95..128)
+            }
+        }, |w| replayed.push(w));
+        assert_eq!(n, 2);
+        assert_eq!(replayed, [write(37, 27, 19), write(128, 73, 110), write(128, 1, 216)]);
+        assert_eq!(pending, [write(64, 64, 46), write(95, 33, 183)]);
+        assert!(held.holds(64, 128) && !held.holds(128, 201));
+        let mut scratch: Vec<u8> = (0..217).collect();
+        compact_pending_writes(&mut pending, &mut scratch);
+        assert_eq!(scratch, (46..110).chain(183..216).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn cut_recovery_propagates_line_hazards_and_keeps_disjoint_neighbors() {
         let mut held = direct::Held::new();
         let mut pending = vec![write(63, 2, 0), write(127, 2, 2), write(191, 1, 4), write(192, 1, 5)];
         held.hold(0, 256);
         let mut replayed = Vec::new();
-        let count = recover_lines(&mut pending, &mut held, |w| w.at != 63, |w| replayed.push(w));
+        let count = recover_lines(&mut pending, &mut held, |w, held| {
+            let from = w.at as usize;
+            let to = from + w.len as usize;
+            (w.at == 63 || held.holds(from, to)).then_some(from..to)
+        }, |w| replayed.push(w));
         assert_eq!(count, 1);
         assert_eq!(replayed, [write(192, 1, 5)]);
         assert_eq!(pending, [write(63, 2, 0), write(127, 2, 2), write(191, 1, 4)]);
@@ -4729,9 +4780,10 @@ mod recovery_tests {
                 held.hold(at, at + len);
                 pending.push(w);
             }
-            replayed += recover_lines(&mut pending, &mut held, |w| {
+            replayed += recover_lines(&mut pending, &mut held, |w, held| {
                 let at = w.at as usize;
-                w.scratch_off % 17 != 0 && !staged.holds(at, at + w.len as usize)
+                let end = at + w.len as usize;
+                (w.scratch_off % 17 == 0 || staged.holds(at, end) || held.holds(at, end)).then_some(at..end)
             }, |w| {
                 gpu[w.at as usize..][..w.len as usize].fill(w.scratch_off as u8);
             });
@@ -4847,7 +4899,7 @@ mod recovery_tests {
         for raw in ["1", " on ", "TRUE", "Yes"] {
             assert!(parse_heap_recover(Some(raw)), "expected on for {raw:?}");
         }
-        assert!(!heap_recover_enabled());
+        assert!(!page_recovery());
     }
 }
 

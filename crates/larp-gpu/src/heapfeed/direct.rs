@@ -190,6 +190,23 @@ impl CopyPage {
             })
     }
 
+    /// Exact unfinished COPY lines for peeling the ends of a large snapshot.
+    fn busy_lines(&self, finished: u64) -> u64 {
+        if self.newest.submission.load(Relaxed) <= finished {
+            return 0;
+        }
+        let mut mask = self.newest.lines.load(Relaxed);
+        if self.older.submission.load(Relaxed) > finished {
+            mask |= self.older.lines.load(Relaxed);
+            if let Some(tail) = self.history.get() {
+                for g in tail.iter().take_while(|g| g.submission.load(Relaxed) > finished) {
+                    mask |= g.lines.load(Relaxed);
+                }
+            }
+        }
+        mask
+    }
+
     /// `lines` queued for a copy: pending until a cut takes it. A newest
     /// generation already cut moves into the older one (each dropped once
     /// its submission has finished).
@@ -267,6 +284,36 @@ fn stripes_of(from: usize, to: usize, span: usize) -> std::ops::RangeInclusive<u
 }
 
 impl Marks {
+    /// Keep one contiguous staged middle, even for scattered conflicts.
+    /// Only COPY and scratch are line-granular. A live DIRECT viewer
+    /// excludes every page in its entire 64 KiB stripe as before.
+    fn conflict_span(
+        &self, from: usize, to: usize, finished: u64, cut: u64, held: &Held,
+    ) -> Option<std::ops::Range<usize>> {
+        if to - from <= COPY_SPAN {
+            return (held.holds(from, to) || self.check(from, to, finished, cut) != Verdict::InPlace)
+                .then_some(from..to);
+        }
+        let (mut first, mut last) = (to, from);
+        for p in stripes_of(from, to, PAGE) {
+            let base = p * PAGE;
+            let (Some(c), Some(d)) = (self.copy.get(p), self.direct.get(base / SPAN)) else {
+                return Some(from..to);
+            };
+            let busy = if may_write(0, d.load(Relaxed), finished, cut) {
+                c.busy_lines(finished) | held.words.get(p).copied().unwrap_or(0)
+            } else {
+                u64::MAX
+            };
+            let mask = busy & lines(p, from, to);
+            if mask != 0 {
+                first = first.min(base + mask.trailing_zeros() as usize * COPY_SPAN);
+                last = base + PAGE - mask.leading_zeros() as usize * COPY_SPAN;
+            }
+        }
+        (first < last).then_some(first.max(from)..last.min(to))
+    }
+
     /// For a heap of `heap_len` bytes whose first fill is queued: every
     /// stripe waits for its cut.
     fn new(heap_len: usize) -> Marks {
@@ -432,6 +479,41 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
+// A successful three-queue probe at a drain proves GPU completion through
+// the previous cut, even if the relay is still applying CPU readbacks.
+// Only mapped-write guards may consume this. Never retire storage, signal
+// the title, advance FINISHED or release the current drain's destinations.
+static GPU_DONE: AtomicU64 = AtomicU64::new(0);
+static PROBES: AtomicU64 = AtomicU64::new(0);
+static AHEAD_OF_RELAY: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn finished() -> u64 {
+    crate::host::finished().max(GPU_DONE.load(Acquire))
+}
+
+fn confirmed_cut(number: u64, cut: u64, executed: u64, idle: impl FnOnce() -> bool) -> Option<u64> {
+    (cut < number && cut == executed && idle()).then_some(cut)
+}
+
+/// The submission lock serializes cuts, signals and the two drains.
+pub(super) fn probe(number: u64, idle: impl FnOnce() -> bool) -> bool {
+    let cut = CUT.load(Acquire);
+    let done = confirmed_cut(number, cut, EXECUTED.load(Acquire), || {
+        PROBES.fetch_add(1, Relaxed);
+        idle()
+    });
+    if let Some(done) = done {
+        if done > finished() {
+            AHEAD_OF_RELAY.fetch_add(1, Relaxed);
+        }
+        GPU_DONE.fetch_max(done, Release);
+        true
+    } else {
+        false
+    }
+}
+
 /// Serializes the card-buffer memcpys of writes decided in place, in
 /// announcement order. P1 (#5707): concurrent `written` calls otherwise race
 /// each other's write-combining stores over overlapping ranges. Taken while
@@ -487,15 +569,16 @@ fn replay_prefix(cut: u64, executed: u64, finished: u64, protected: usize) -> us
 
 /// One completion snapshot under FEED and the submission lock.
 pub(super) fn replay_window(protected: usize) -> (u64, usize) {
-    let finished = crate::host::finished();
+    let finished = finished();
     (finished, replay_prefix(CUT.load(Relaxed), EXECUTED.load(Acquire), finished, protected))
 }
 
 /// Validate a snapshot against all queued destinations including staging
 /// already taken by this submission's first drain. Scratch overlap is
 /// handled separately in capture order by the caller.
-pub(super) fn unstaged(from: usize, to: usize, finished: u64) -> bool {
-    MARKS.get().is_some_and(|m| m.check(from, to, finished, CUT.load(Relaxed)) == Verdict::InPlace)
+pub(super) fn conflicts(from: usize, to: usize, finished: u64, held: &Held) -> Option<std::ops::Range<usize>> {
+    let Some(m) = MARKS.get() else { return Some(from..to) };
+    m.conflict_span(from, to, finished, CUT.load(Relaxed), held)
 }
 
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
@@ -509,7 +592,7 @@ pub(super) fn may(from: usize, to: usize) -> bool {
         COUNTS[7].fetch_add((to - from) as u64, Relaxed);
         return false;
     }
-    let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
+    let verdict = m.check(from, to, finished(), CUT.load(Relaxed));
     let bytes = (to - from) as u64;
     match verdict {
         Verdict::InPlace => {}
@@ -538,7 +621,7 @@ pub(super) fn wrote(from: usize, to: usize) {
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
 pub(super) fn queued(from: usize, to: usize) {
     if let Some(m) = MARKS.get() {
-        m.queued(from, to, crate::host::finished());
+        m.queued(from, to, finished());
     }
 }
 
@@ -596,7 +679,7 @@ pub(super) fn cut_now() -> u64 {
 /// window closes. Fired on every path past the cut (a guard in
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
-    EXECUTED.fetch_max(number, Relaxed);
+    EXECUTED.fetch_max(number, Release);
 }
 
 /// The cut's second epoch bump, for object-direct closes: call while holding
@@ -651,11 +734,14 @@ pub(super) fn line(frames: f64) {
         return;
     }
     let all = c[0] + c[2] + c[4] + c[6];
+    let probes = PROBES.swap(0, Relaxed);
+    let ahead = AHEAD_OF_RELAY.swap(0, Relaxed);
     tracing::info!(
         "the fed graphics heap written in place (LARP_HEAP_DIRECT) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
          the stripe seen by a submission in flight {:.1} ({:.3} MB), \
-         a cut submission not yet handed to the card {:.1} ({:.3} MB); {:.2} % in place",
+         a cut submission not yet handed to the card {:.1} ({:.3} MB); {:.2} % in place; \
+         {:.2} fence probes, {:.2} confirmed completion before relay",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
@@ -665,12 +751,111 @@ pub(super) fn line(frames: f64) {
         c[6] as f64 / frames,
         c[7] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
+        probes as f64 / frames,
+        ahead as f64 / frames,
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::{COPY_SPAN, Held, Marks, PAGE, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn idle_probe_never_releases_an_open_cut_or_either_drain_of_this_submission() {
+        for (cut, executed) in [(8, 7), (9, 9), (10, 10)] {
+            assert_eq!(super::confirmed_cut(9, cut, executed, || panic!("no probe")), None);
+        }
+        assert_eq!(super::confirmed_cut(9, 8, 8, || false), None);
+        let done = super::confirmed_cut(9, 8, 8, || true).unwrap();
+        assert_eq!(done, 8);
+        assert!(super::may_write(8, 8, done, 8));
+        assert!(!super::may_write(9, 8, done, 8));
+        assert!(!super::may_write(super::PENDING, 8, done, 8));
+    }
+
+    #[test]
+    fn partial_replay_keeps_unfinished_generations_held_lines_and_whole_viewer_stripes() {
+        let m = Marks::new(3 * SPAN);
+        m.sent([(0, (3 * SPAN) as u64)].into_iter(), 0);
+        let mut held = Held::new();
+        for n in 1..=10 {
+            let a = n * 128;
+            m.queued(a, a + 1, 0);
+            m.sent([(a as u64, 1)].into_iter(), n as u64);
+        }
+        held.hold(PAGE + 10, PAGE + 11);
+        m.wrote(SPAN + 1, SPAN + 2, 8);
+        for done in 0..=10 {
+            let end = 2 * SPAN + 9;
+            let blocked = m.conflict_span(37, end, done, 10, &held).unwrap();
+            assert_eq!(blocked.end, if done < 9 { 2 * SPAN } else { PAGE + COPY_SPAN });
+            for at in (0..end).step_by(COPY_SPAN) {
+                let a = at.max(37);
+                let b = (at + COPY_SPAN).min(end);
+                if m.check(a, b, done, 10) != Verdict::InPlace || held.holds(a, b) {
+                    assert!(blocked.start <= a && b <= blocked.end);
+                }
+            }
+        }
+        held.clear();
+        assert_eq!(m.conflict_span(3, 3 * SPAN, 10, 10, &held), None);
+    }
+
+    #[test]
+    fn partial_replays_match_serial_captures_despite_deferred_overlapping_drains() {
+        use super::super::{SmallWrite, recover_lines};
+        let m = Marks::new(3 * SPAN);
+        m.sent([(0, (3 * SPAN) as u64)].into_iter(), 0);
+        m.wrote(SPAN, SPAN + 1, 4);
+        let mut seed = 0x9135a83du32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        let mut expected = vec![0; 3 * SPAN];
+        let mut card = expected.clone();
+        let mut scratch = Vec::new();
+        let mut staged = Vec::new();
+        let mut partial = 0;
+        for _ in 0..2 {
+            let mut pending = Vec::new();
+            for _ in 0..400 {
+                let len = 1 + next() % 1500;
+                let at = next() % (card.len() - len);
+                let offset = scratch.len();
+                scratch.extend((0..len).map(|_| next() as u8));
+                expected[at..at + len].copy_from_slice(&scratch[offset..]);
+                pending.push(SmallWrite { at: at as u64, len: len as u32, scratch_off: offset as u32 });
+            }
+            let mut held = Held::new();
+            recover_lines(&mut pending, &mut held, |w, held| {
+                let a = w.at as usize;
+                let b = a + w.len as usize;
+                if next() % 10 == 0 {
+                    return Some(a..b);
+                }
+                let busy = m.conflict_span(a, b, 4, 5, held);
+                partial += usize::from(busy.as_ref().is_some_and(|r| r.len() < b - a));
+                busy
+            }, |w| {
+                let n = w.len as usize;
+                card[w.at as usize..][..n].copy_from_slice(&scratch[w.scratch_off as usize..][..n]);
+            });
+            for w in pending {
+                m.queued(w.at as usize, w.at as usize + w.len as usize, 4);
+                m.sent([(w.at, w.len as u64)].into_iter(), 6);
+                staged.push(w);
+            }
+        }
+        assert!(partial > 0);
+        for w in staged {
+            let n = w.len as usize;
+            card[w.at as usize..][..n].copy_from_slice(&scratch[w.scratch_off as usize..][..n]);
+        }
+        assert!(card == expected);
+    }
 
     #[test]
     fn hot_page_retires_each_cut_even_with_two_drains_and_constant_backlog() {

@@ -5836,19 +5836,21 @@ pub(crate) fn owned_sends_waiting() -> bool {
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    let mut sends = std::mem::take(&mut s.sends);
     for send in &sends {
         if number != 0 {
             s.staging.taken(send.arena, number);
         }
-        objdirect::taken(&send.copy, number);
+        objdirect::taken(send, number);
     }
     drop(s);
     // A nonzero submission holds the arenas behind its fence until
     // after these waits. Test drains have no fence, so release last.
     let mut has_packed = false;
+    let mut identical = false;
     for send in &sends {
         objdirect::wait_staged(&send.copy);
+        identical |= send.len == 0 && send.copy.object_direct.is_some();
         has_packed |= send.copy.direct_slab.is_some();
     }
     if number == 0 {
@@ -5857,6 +5859,13 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
             s.staging.taken(send.arena, 0);
         }
         return sends;
+    }
+    if identical {
+        // No GPU command reads the omitted slice. Keep the destination
+        // alive as for a real send and never emit a zero-size D3D copy.
+        for send in sends.extract_if(.., |s| s.len == 0 && s.copy.object_direct.is_some()) {
+            crate::host::retire(send.copy);
+        }
     }
     if !has_packed {
         return sends;

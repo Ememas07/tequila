@@ -26,6 +26,8 @@
 //! Both are ahead of exactly the same lists. If all earlier cuts and the
 //! previous copy have retired, remove that snapshot and reserve the newer
 //! write in place. Otherwise overwrite only its private staging slice.
+//! Large blocked closes keep bounded CPU snapshots to trim identical
+//! tails, never narrowing the object's reader or prior-copy exclusion.
 //! The take waits for those stores outside the global send lock.
 //!
 //! PCIe safety: the copy's mapping is write-combined card memory. It is only
@@ -52,18 +54,115 @@ pub(super) struct Direct {
     /// newest write in place.
     marks: [AtomicU64; 2],
     /// Held while bytes are written in place (and by the check), so two
-    /// closes write in turn. When both are held, take `OWNED_SENDS` first.
+    /// closes write in turn. Acquire OWNED_SENDS first. A writer that
+    /// already holds this lock may only try OWNED_SENDS without waiting.
     lock: Mutex<Staged>,
     #[cfg(feature = "diagnostics")]
     watched: std::sync::atomic::AtomicBool,
 }
 
-/// Valid only while COPY is PENDING, with both locks held. The queued
-/// OwnedSend owns the mapping and the arena cannot rewind before take.
+/// Data and prior are valid only while COPY is PENDING. The queued
+/// OwnedSend owns the mapping and the take waits for the writer lock.
 #[derive(Default)]
 struct Staged {
     data: usize,
     prior: u64,
+    snapshots: Option<Snapshots>,
+    /// Back off on streaming objects where even the last page changes.
+    misses: u8,
+}
+
+// Only large objects with a fallback history pay for a comparison. Both buffers are
+// ordinary RAM, charged together, reused under the writer lock. No reads
+// from either the upload slice or the BAR, even on an allocation miss.
+const LARGE: u64 = 256 << 10;
+const CACHE_LIMIT: u64 = 64 << 20;
+static CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+struct Snapshots {
+    previous: Box<[u8]>,
+    next: Box<[u8]>,
+    valid: bool,
+}
+
+impl Snapshots {
+    fn new(len: u64) -> Option<Self> {
+        if !(LARGE..=8 << 20).contains(&len) {
+            return None;
+        }
+        CACHE_BYTES.fetch_update(Relaxed, Relaxed, |n| (n + 2 * len <= CACHE_LIMIT).then_some(n + 2 * len)).ok()?;
+        Some(Self {
+            previous: vec![0; len as usize].into_boxed_slice(),
+            next: vec![0; len as usize].into_boxed_slice(),
+            valid: false,
+        })
+    }
+
+    /// The host copies from offset zero. Compare from the high end and
+    /// stop at the first differing block. Include the full block so the
+    /// last partial cache line cannot be lost.
+    fn advance(&mut self) -> usize {
+        let mut end = self.next.len();
+        if self.valid {
+            while end != 0 {
+                let start = (end - 1) & !4095;
+                if self.next[start..end] != self.previous[start..end] {
+                    break;
+                }
+                end = start;
+            }
+        }
+        std::mem::swap(&mut self.previous, &mut self.next);
+        self.valid = true;
+        end
+    }
+}
+
+impl Drop for Snapshots {
+    fn drop(&mut self) {
+        CACHE_BYTES.fetch_sub(2 * self.previous.len() as u64, Relaxed);
+    }
+}
+
+impl Staged {
+    /// Repeatedly missing on streaming data should not permanently take
+    /// the cache budget away from sparse updates. Skip the next 32 closes.
+    fn cache(&mut self, len: u64) -> bool {
+        if self.misses >= 4 {
+            self.misses += 1;
+            if self.misses == 36 {
+                self.misses = 0;
+            }
+            return false;
+        }
+        if self.snapshots.is_none() {
+            self.snapshots = Snapshots::new(len);
+        }
+        self.snapshots.is_some()
+    }
+
+    fn capture(&mut self, object: &crate::bufobj::Object, why: crate::bufobj::Sent) -> usize {
+        let cache = self.snapshots.as_mut().unwrap();
+        // Ordinary cached memory. Diagnostics can hash this exact snapshot.
+        if !crate::host::read_title(object.start as *const u8, &mut cache.next) {
+            cache.next.fill(0);
+        }
+        crate::bufobj::sent(object, why, &cache.next);
+        let valid = cache.valid;
+        let end = cache.advance();
+        if end < object.len {
+            self.misses = 0;
+        } else if valid {
+            self.misses += 1;
+        }
+        end
+    }
+
+    fn release_streaming(&mut self) {
+        if self.misses >= 4 {
+            self.snapshots = None;
+        }
+    }
 }
 
 impl Direct {
@@ -146,26 +245,26 @@ const POST_CUT: usize = 1;
 const COPY_BUSY: usize = 2;
 const DIRECT_BUSY: usize = 3;
 const RECOVERED: usize = 4;
-static BYTES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// Give large closes one short opportunity to observe progress outside
-/// both locks. No fence query, scheduler yield or wait for the GPU. A
-/// locked retry must still validate the marks, including a concurrent take.
-fn retry_large(len: u64, reason: usize, retried: bool) -> bool {
-    len >= 256 * 1024 && reason != PENDING_SEND && !retried
-}
+const SENT: usize = 5;
+const TRIMMED: usize = 6;
+static BYTES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn snapshot() -> (u64, u64, bool) {
     let cut = crate::heapfeed::direct_cut();
     let post_cut = crate::heapfeed::post_cut();
-    (crate::host::finished(), cut, post_cut)
+    (crate::heapfeed::direct_finished(), cut, post_cut)
 }
 
 /// Submission `number` took the queued uploads, `shadow`'s among them
 /// (under `OWNED_SENDS`; a take empties the list).
-pub(super) fn taken(shadow: &Shadow, number: u64) {
-    if let Some(d) = &shadow.object_direct {
+pub(super) fn taken(send: &super::OwnedSend, number: u64) {
+    if let Some(d) = &send.copy.object_direct {
+        // Even an entirely identical snapshot holds the reader mark.
         d.marks[0].store(number, Relaxed);
+        BYTES[SENT].fetch_add(send.len, Relaxed);
+        if send.len < send.copy.len {
+            BYTES[TRIMMED].fetch_add(send.copy.len - send.len, Relaxed);
+        }
     }
 }
 
@@ -184,7 +283,7 @@ pub(super) struct Write<'a> {
     object: &'a crate::bufobj::Object,
     direct: &'a Direct,
     why: crate::bufobj::Sent,
-    _writing: MutexGuard<'a, Staged>,
+    writing: MutexGuard<'a, Staged>,
     epoch: u64,
 }
 
@@ -198,26 +297,11 @@ pub(super) fn first(shadow: &Arc<Shadow>) -> Option<Write<'_>> {
 /// allocation. A take, a close or GPU progress may have intervened.
 pub(super) fn close(shadow: &Arc<Shadow>, direct: &Direct) {
     let mut made = None;
-    let mut retried = false;
     loop {
         let (mut sends, writing, reason) = match reserve(shadow, direct, crate::bufobj::Sent::Close) {
-            Ok(write) => {
-                if retried {
-                    BYTES[RECOVERED].fetch_add(shadow.len, Relaxed);
-                }
-                return write.finish();
-            }
+            Ok(write) => return write.finish(),
             Err(held) => held,
         };
-        if retry_large(shadow.len, reason, retried) {
-            drop(writing);
-            drop(sends);
-            retried = true;
-            for _ in 0..16 {
-                std::hint::spin_loop();
-            }
-            continue;
-        }
         let piece = if reason == PENDING_SEND {
             None
         } else {
@@ -233,10 +317,12 @@ pub(super) fn close(shadow: &Arc<Shadow>, direct: &Direct) {
                 }
             }
         };
-        COUNTS[2].fetch_add(1, Relaxed);
-        COUNTS[3].fetch_add(shadow.len, Relaxed);
-        BYTES[reason].fetch_add(shadow.len, Relaxed);
-        return stage(shadow, direct, sends, writing, piece, crate::bufobj::Sent::Close);
+        if stage(shadow, direct, sends, writing, piece, crate::bufobj::Sent::Close) {
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(shadow.len, Relaxed);
+            BYTES[reason].fetch_add(shadow.len, Relaxed);
+        }
+        return;
     }
 }
 
@@ -254,26 +340,90 @@ fn coalesced(len: u64) {
     COUNTS[5].fetch_add(len, Relaxed);
 }
 
+fn pending_index(sends: &Sends, shadow: &Arc<Shadow>) -> usize {
+    sends.sends.iter().rposition(|s| Arc::ptr_eq(&s.copy, shadow)).expect("pending upload")
+}
+
+fn cancel(sends: &mut Sends, shadow: &Arc<Shadow>) -> super::OwnedSend {
+    let index = pending_index(sends, shadow);
+    let send = sends.sends.remove(index);
+    sends.staging.taken(send.arena, 0);
+    super::OWNED_WAITING.store(!sends.sends.is_empty(), std::sync::atomic::Ordering::Release);
+    send
+}
+
 fn stage(
     shadow: &Arc<Shadow>, direct: &Direct, mut sends: MutexGuard<'static, Sends>,
     mut writing: MutexGuard<'_, Staged>, piece: Option<crate::staging::Piece>, why: crate::bufobj::Sent,
-) {
+) -> bool {
     let len = shadow.len;
+    let mut prefix = 0;
     if let Some(crate::staging::Piece { buffer: upload, offset, data, arena }) = piece {
         debug_assert!(!direct.pending());
         sends.sends.push(super::OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-        *writing = Staged { data: data as usize, prior: direct.marks[0].swap(PENDING, Relaxed) };
+        writing.data = data as usize;
+        writing.prior = direct.marks[0].swap(PENDING, Relaxed);
         super::OWNED_WAITING.store(true, std::sync::atomic::Ordering::Release);
     } else {
         debug_assert!(direct.pending());
         coalesced(len);
+        if len >= LARGE {
+            // Until the new comparison commits, a concurrent take must
+            // see a full send and the writer must initialize it whole.
+            let index = pending_index(&sends, shadow);
+            prefix = std::mem::replace(&mut sends.sends[index].len, len);
+        }
     }
     drop(sends);
+    let object = shadow.uploaded.as_deref().unwrap();
+    if len >= LARGE && matches!(why, crate::bufobj::Sent::Close) && object.in_class() && writing.cache(len) {
+        // Replace the old spin retry with useful work. The take can
+        // proceed during the title read, but waits before submitting.
+        let changed = writing.capture(object, why) as u64;
+        let mut bytes = len;
+        // Never block in reverse lock order. If the take won, finish
+        // the original full upload. No other close can have restaged
+        // the object while we own its writer lock.
+        if let Ok(mut sends) = OWNED_SENDS.try_lock() && direct.pending() {
+            if direct.replace_now(&writing, snapshot()) {
+                let cancelled = cancel(&mut sends, shadow);
+                let epoch = crate::heapfeed::direct_write_enter(1);
+                drop(sends);
+                drop(cancelled);
+                let write = Write { shadow, object, direct, why, writing, epoch };
+                write.finish_captured();
+                return false;
+            }
+            // A replacement must preserve the previous pending
+            // prefix, including a full first upload. The remainder
+            // matches the last ordered send byte for byte.
+            if changed < len && object.in_class() {
+                let index = pending_index(&sends, shadow);
+                sends.sends[index].len = prefix.max(changed);
+                bytes = changed;
+            }
+        }
+        // SAFETY: this is the full private piece even when its send
+        // was shortened. A take waits for the writer before reuse.
+        let src = &writing.snapshots.as_ref().unwrap().previous;
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), writing.data as *mut u8, bytes as usize) };
+        drain_stores();
+        writing.release_streaming();
+        return true;
+    }
+    if let Some(cache) = &mut writing.snapshots {
+        cache.valid = false;
+    }
     // SAFETY: the pending full-size slice is unique to this object. Its
     // writer lock excludes replacement and the take waits on that lock
     // before submitting or releasing the piece.
     let into = unsafe { std::slice::from_raw_parts_mut(writing.data as *mut u8, len as usize) };
-    super::write_object(shadow.uploaded.as_deref().unwrap(), why, into);
+    super::write_object(object, why, into);
+    drain_stores();
+    true
+}
+
+fn drain_stores() {
     // Drain WC stores before a different CPU can reuse or submit this slice.
     #[cfg(target_arch = "x86_64")]
     // SAFETY: SFENCE only orders this processor's stores.
@@ -288,7 +438,7 @@ fn reserve<'a>(
     let object = shadow.uploaded.as_deref().expect("direct buffer object");
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(writing) = direct.try_write() else {
+        let Some(mut writing) = direct.try_write() else {
             drop(sends);
             // Never wait for a writer while blocking a cut. Revalidate
             // both marks after reacquiring the locks in their usual order.
@@ -303,10 +453,12 @@ fn reserve<'a>(
             }
             // Exactly one pending send per mapped object. Preserve the
             // order of every other send and drop the buffer unlocked.
-            let index = sends.sends.iter().rposition(|s| Arc::ptr_eq(&s.copy, shadow)).expect("pending upload");
-            let send = sends.sends.remove(index);
-            sends.staging.taken(send.arena, 0);
-            super::OWNED_WAITING.store(!sends.sends.is_empty(), std::sync::atomic::Ordering::Release);
+            let send = cancel(&mut sends, shadow);
+            // The reference includes pending bytes that may never reach
+            // the mapping. The next capture must initialize it whole.
+            if let Some(cache) = &mut writing.snapshots {
+                cache.valid = false;
+            }
             coalesced(shadow.len);
             cancelled = Some(send);
         } else if !direct.reserve_now(|| {
@@ -325,13 +477,23 @@ fn reserve<'a>(
         let epoch = crate::heapfeed::direct_write_enter(1);
         drop(sends);
         drop(cancelled);
-        return Ok(Write { shadow, object, direct, why, _writing: writing, epoch });
+        return Ok(Write { shadow, object, direct, why, writing, epoch });
     }
 }
 
 impl Write<'_> {
+    fn finish_captured(self) {
+        BYTES[RECOVERED].fetch_add(self.shadow.len, Relaxed);
+        // A cancelled pending prefix may not have reached the card yet.
+        self.store(true);
+    }
+
     /// No table or send lock is held over the title read.
     pub(super) fn finish(self) {
+        self.store(false);
+    }
+
+    fn store(mut self, captured: bool) {
         #[cfg(feature = "diagnostics")]
         if !self.direct.watched.load(Relaxed) {
             check::written(self.shadow);
@@ -340,7 +502,22 @@ impl Write<'_> {
         // SAFETY: the copy is mapped whole and held alive by shadow.
         // The per-copy lock excludes any overlapping writes.
         let into = unsafe { std::slice::from_raw_parts_mut(self.direct.map as *mut u8, self.shadow.len as usize) };
-        super::write_object(self.object, self.why, into);
+        if self.writing.snapshots.is_some() {
+            // A fresh reservation proved the previous upload landed.
+            // Cancellation invalidates the reference above or arrives
+            // with an already captured snapshot that must land whole.
+            let end = if captured {
+                into.len()
+            } else {
+                let changed = self.writing.capture(self.object, self.why);
+                if self.object.in_class() { changed } else { into.len() }
+            };
+            into[..end].copy_from_slice(&self.writing.snapshots.as_ref().unwrap().previous[..end]);
+            self.writing.release_streaming();
+        } else {
+            debug_assert!(!captured);
+            super::write_object(self.object, self.why, into);
+        }
         if matches!(self.why, crate::bufobj::Sent::Close) {
             COUNTS[0].fetch_add(1, Relaxed);
             COUNTS[1].fetch_add(self.shadow.len, Relaxed);
@@ -447,7 +624,8 @@ pub(crate) fn line(frames: f64) {
         "buffer objects written in place at their closes (LARP_OBJECT_DIRECT) per frame: {:.1} ({:.2} MB); queued \
          instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place; \
          superseded before submission {:.1} ({:.2} MB); queued MB by guard: pending {:.2}, post-cut {:.2}, \
-         copy {:.2}, direct {:.2}; direct after large retry {:.2} MB",
+         copy {:.2}, direct {:.2}; direct after large retry {:.2} MB; actual sends including first use {:.2} MB, \
+         identical tails omitted {:.2} MB",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
@@ -456,6 +634,7 @@ pub(crate) fn line(frames: f64) {
         c[4] as f64 / frames,
         c[5] as f64 / 1e6 / frames,
         mb[PENDING_SEND], mb[POST_CUT], mb[COPY_BUSY], mb[DIRECT_BUSY], mb[RECOVERED],
+        mb[SENT], mb[TRIMMED],
     );
 }
 
@@ -464,12 +643,65 @@ mod tests {
     use super::*;
 
     #[test]
-    fn large_retry_is_bounded_and_never_delays_pending_coalescing() {
-        assert!(!retry_large(256 * 1024 - 1, POST_CUT, false));
-        assert!(!retry_large(1 << 20, PENDING_SEND, false));
-        for reason in [POST_CUT, COPY_BUSY, DIRECT_BUSY] {
-            assert!(retry_large(256 * 1024, reason, false));
-            assert!(!retry_large(1 << 20, reason, true));
+    fn cached_tails_require_exact_equality_and_a_valid_predecessor() {
+        assert!(Snapshots::new(LARGE - 1).is_none());
+        assert!(Snapshots::new((8 << 20) + 1).is_none());
+        let n = LARGE as usize + 7;
+        let mut cache = Snapshots::new(n as u64).unwrap();
+        assert_eq!(cache.advance(), n);
+        assert_eq!(cache.advance(), 0);
+        for (at, end) in [(4095, 4096), (4096, 8192), (n - 1, n)] {
+            cache.next.copy_from_slice(&cache.previous);
+            cache.next[at] ^= 1;
+            assert_eq!(cache.advance(), end);
+        }
+        cache.valid = false;
+        cache.next.copy_from_slice(&cache.previous);
+        assert_eq!(cache.advance(), n);
+    }
+
+    #[test]
+    fn streaming_misses_release_the_cache_and_back_off_before_retrying() {
+        let n = LARGE as usize;
+        let mut title = vec![0u8; n];
+        let object = crate::bufobj::Object::new(
+            title.as_ptr() as usize, n, 0, 0, crate::bufobj::Heap::Coherent, false, false,
+        );
+        let mut staged = Staged::default();
+        for i in 0..=4 {
+            assert!(staged.cache(LARGE));
+            title[n - 1] = i;
+            assert_eq!(staged.capture(&object, crate::bufobj::Sent::Close), n);
+            assert_eq!(staged.snapshots.as_ref().unwrap().previous.as_ref(), title);
+            staged.release_streaming();
+        }
+        assert!(staged.snapshots.is_none());
+        for _ in 0..32 {
+            assert!(!staged.cache(LARGE));
+        }
+        assert!(staged.cache(LARGE));
+        assert_eq!(staged.capture(&object, crate::bufobj::Sent::Close), n);
+        assert_eq!(staged.capture(&object, crate::bufobj::Sent::Close), 0);
+    }
+
+    #[test]
+    fn pending_prefix_accumulates_changes_across_replacements_and_two_drains() {
+        let n = LARGE as usize;
+        let mut cache = Snapshots::new(n as u64).unwrap();
+        let mut card = vec![0; n];
+        let mut title = vec![37; n];
+        for changes in [vec![0], vec![16384, 7, 7], vec![2, 3, n - 1], vec![]] {
+            let mut upload = vec![0xee; n];
+            let mut prefix = 0;
+            for at in changes.into_iter().map(Some).chain([None]) {
+                if let Some(i) = at { title[i] ^= 1; }
+                cache.next.copy_from_slice(&title);
+                let changed = cache.advance();
+                upload[..changed].copy_from_slice(&cache.previous[..changed]);
+                prefix = prefix.max(changed);
+            }
+            card[..prefix].copy_from_slice(&upload[..prefix]);
+            assert_eq!(card, title);
         }
     }
 
