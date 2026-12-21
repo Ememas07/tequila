@@ -1800,10 +1800,17 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
         if awake.load(Ordering::Acquire) != 0 {
             return;
         }
-        if crate::thread_policy::linked_recheck_enabled() && crate::thread_policy::linked_job_waiting(slot) {
-            awake.store(1, Ordering::SeqCst);
-            crate::thread_policy::note_linked_recheck_hit();
-            return;
+        if crate::thread_policy::linked_recheck_enabled() {
+            if crate::thread_policy::linked_job_waiting(slot) {
+                awake.store(1, Ordering::SeqCst);
+                crate::thread_policy::note_linked_recheck_hit();
+                return;
+            }
+            // The fence and linked queue walk can overlap a wake. Avoid
+            // entering WaitOnAddress if the waker has already claimed us.
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
         }
         let zero: u32 = 0;
         let _ = WaitOnAddress(
@@ -3629,6 +3636,9 @@ fn title_str(at: usize) -> String {
 extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { std::mem::transmute(LINE_PLAY.load(Ordering::Acquire)) };
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return original(line, params);
+    }
     // SAFETY: the title's line and its sound parameters, which the function reads.
     let ((context, other, kind), route, player) = unsafe {
         let desc = ((line + 48) as *const usize).read();
@@ -3667,9 +3677,13 @@ extern "system" fn speech_line_play(line: usize, params: usize) -> u64 {
 /// The last result each speech owner's prepare gave, by function.
 #[cfg(feature = "diagnostics")]
 fn speech_prepared(which: &'static str, owner: usize, slot: usize, result: u32) {
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
     static LAST: std::sync::Mutex<Option<std::collections::HashMap<(&'static str, usize), u32>>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let before = last.get_or_insert_with(Default::default).insert((which, owner), result);
+    drop(last);
     if before != Some(result) {
         tracing::debug!(
             owner = format_args!("{owner:#x}"),
@@ -4072,9 +4086,18 @@ fn rem_fast_u64(x: u64, align: u64) -> u64 {
 #[inline]
 fn frameheap_align_up_exact(off: u64, delta: u64, align: u64) -> u64 {
     let sum = delta.wrapping_add(off);
-    if rem_fast_u64(sum, align) == 0 {
+    if align.is_power_of_two() {
+        // Padding modulo a power of two, including a wrapped heap bias.
+        return off.wrapping_add(sum.wrapping_neg() & (align - 1));
+    }
+    let remainder = rem_fast_u64(sum, align);
+    if remainder == 0 {
         off
+    } else if sum <= u64::MAX - (align - 1) {
+        off.wrapping_add(align - remainder)
     } else {
+        // The title rounds the wrapped numerator down. For non-powers
+        // of two a wrap changes the remainder, so retain its second mod.
         let a = align.wrapping_add(sum).wrapping_sub(1);
         let b = align.wrapping_add(off).wrapping_sub(1);
         b.wrapping_sub(rem_fast_u64(a, align))
@@ -4480,6 +4503,23 @@ mod wave6i_tests {
         });
         releaser.join().unwrap();
         assert_eq!(cs.owner.load(Ordering::Relaxed), (6u64 << 32) | 1);
+    }
+
+    #[test]
+    fn frameheap_padding_matches_wrapping_round_up() {
+        for align in [1u64, 2, 3, 16, 48, 96, 192, 256, 1 << 63, u64::MAX] {
+            for off in [0u64, 1, 47, 128, u32::MAX as u64, u64::MAX] {
+                for sum in [0u64, 1, align - 1, align, u64::MAX - align, u64::MAX - (align - 1), u64::MAX] {
+                    let delta = sum.wrapping_sub(off);
+                    let expected = if sum % align == 0 {
+                        off
+                    } else {
+                        off.wrapping_add(align - 1).wrapping_sub(sum.wrapping_add(align - 1) % align)
+                    };
+                    assert_eq!(frameheap_align_up_exact(off, delta, align), expected);
+                }
+            }
+        }
     }
 
     #[test]
