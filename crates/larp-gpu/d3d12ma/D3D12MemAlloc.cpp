@@ -4843,8 +4843,8 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
-// larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
-// the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
+// larp: narrow any remaining `CreateAllocationRequest` search to lists that can hold
+// the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH).
 std::atomic<bool> g_LarpTlsfNarrowSearch{true};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
@@ -4880,8 +4880,10 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // larp: a failed lookup leaves the index untouched. Use the end of the
+    // lists so a miss cannot restart the fallback search at the beginning.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -5529,6 +5531,9 @@ public:
 
     BlockVector* GetBlockVector() const { return m_BlockVector; }
 
+    // larp: GetTickCount64() (ms) at which the block last became empty. Kept by BlockVector.
+    UINT64 m_EmptySinceMs;
+
     // 'algorithm' should be one of the *_ALGORITHM_* flags in enums POOL_FLAGS or VIRTUAL_BLOCK_FLAGS
     HRESULT Init(UINT32 algorithm, ID3D12ProtectedResourceSession* pProtectedSession, bool denyMsaaTextures);
 
@@ -5844,6 +5849,14 @@ public:
         size_t allocationCount,
         Allocation** pAllocations);
 
+    HRESULT AllocateDenser(
+        UINT64 size,
+        UINT64 alignment,
+        const ALLOCATION_DESC& allocDesc,
+        ID3D12Heap* excludeHeap,
+        UINT64 minTakenBytes,
+        Allocation** pAllocation);
+
     void Free(Allocation* hAllocation);
 
     HRESULT CreateResource(
@@ -5860,7 +5873,18 @@ public:
 
     void WriteBlockInfoToJson(JsonWriter& json);
 
+    // larp: the empty blocks held now.
+    size_t GetEmptyBlockCount();
+    // larp: when the block that has been empty the longest became empty, false if there is none.
+    bool GetOldestEmptySince(UINT64* pSinceMs);
+    // larp: deletes the block that has been empty the longest, never below the minimum block
+    // count. False if it deleted none.
+    bool ReleaseOldestEmptyBlock();
+
 private:
+    // larp: the index of the empty block that has been empty the longest, SIZE_MAX if none.
+    size_t FindOldestEmptyBlock() const;
+
     AllocatorPimpl* const m_hAllocator;
     const D3D12_HEAP_PROPERTIES m_HeapProps;
     const D3D12_HEAP_FLAGS m_HeapFlags;
@@ -5874,10 +5898,14 @@ private:
     ID3D12ProtectedResourceSession* const m_ProtectedSession;
     const D3D12_RESIDENCY_PRIORITY m_ResidencyPriority;
     PoolPimpl* const m_Pool;
-    /* There can be at most one allocation that is completely empty - a
-    hysteresis to avoid pessimistic case of alternating creation and destruction
-    of a ID3D12Heap. */
-    bool m_HasEmptyBlock;
+    /* larp: upstream keeps at most one block that is completely empty (a hysteresis
+    against making and destroying an ID3D12Heap in turn). Here no block is deleted when it
+    empties, as a late read of a freed texture can hit its range seconds later. The layer
+    deletes empty blocks with ReleaseOldestEmptyBlock, the longest empty first, to keep the
+    empty blocks of all its pools under a byte ceiling it sets by the card's room.
+    m_EmptyBlockCount is how many there are now, kept by CreateBlock, Free and
+    CommitAllocationRequest so that Free does not scan the blocks. */
+    size_t m_EmptyBlockCount;
     D3D12MA_RW_MUTEX m_Mutex;
     // Incrementally sorted by sumFreeSize, ascending.
     Vector<NormalBlock*> m_Blocks;
@@ -8483,6 +8511,7 @@ NormalBlock::NormalBlock(
     UINT id)
     : MemoryBlock(allocator, heapProps, heapFlags, size, id),
     m_pMetadata(NULL),
+    m_EmptySinceMs(0),
     m_BlockVector(blockVector) {}
 
 NormalBlock::~NormalBlock()
@@ -8642,7 +8671,7 @@ BlockVector::BlockVector(
     m_ProtectedSession(pProtectedSession),
     m_ResidencyPriority(residencyPriority),
     m_Pool(pool),
-    m_HasEmptyBlock(false),
+    m_EmptyBlockCount(0),
     m_Blocks(hAllocator->GetAllocs()),
     m_NextBlockId(0) {}
 
@@ -8712,66 +8741,76 @@ HRESULT BlockVector::Allocate(
     return hr;
 }
 
+HRESULT BlockVector::AllocateDenser(
+    UINT64 size,
+    UINT64 alignment,
+    const ALLOCATION_DESC& allocDesc,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    Allocation** pAllocation)
+{
+    if (m_PreferredBlockSize < D3D12MA_DEBUG_MARGIN || size > m_PreferredBlockSize - D3D12MA_DEBUG_MARGIN ||
+        alignment == 0 || (alignment & (alignment - 1)) != 0 || alignment > m_PreferredBlockSize)
+    {
+        return E_OUTOFMEMORY;
+    }
+
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+    SortByFreeSize();
+
+    for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
+    {
+        NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
+        D3D12MA_ASSERT(pCurrBlock);
+        if (pCurrBlock->GetHeap() == excludeHeap || pCurrBlock->m_pMetadata->IsEmpty())
+        {
+            continue;
+        }
+        const UINT64 blockSize = pCurrBlock->m_pMetadata->GetSize();
+        const UINT64 freeSize = pCurrBlock->m_pMetadata->GetSumFreeSize();
+        const UINT64 blockTaken = blockSize >= freeSize ? (blockSize - freeSize) : 0;
+        if (blockTaken < minTakenBytes)
+        {
+            continue;
+        }
+        HRESULT hr = AllocateFromBlock(
+            pCurrBlock,
+            size,
+            alignment,
+            allocDesc.Flags,
+            allocDesc.pPrivateData,
+            ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
+            pAllocation);
+        if (SUCCEEDED(hr))
+        {
+            return hr;
+        }
+    }
+    return E_OUTOFMEMORY;
+}
+
 void BlockVector::Free(Allocation* hAllocation)
 {
-    NormalBlock* pBlockToDelete = NULL;
+    MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
 
-    bool budgetExceeded = false;
-    if (IsHeapTypeStandard(m_HeapProps.Type))
+    NormalBlock* pBlock = hAllocation->m_Placed.block;
+
+    pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+    D3D12MA_HEAVY_ASSERT(pBlock->Validate());
+
+    // pBlock became empty after this deallocation.
+    if (pBlock->m_pMetadata->IsEmpty())
     {
-        Budget budget = {};
-        m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
-        budgetExceeded = budget.UsageBytes >= budget.BudgetBytes;
+        // larp: a block that empties is never deleted here, whether or not the system's
+        // budget is exceeded. A read of the title's inside the range of a freed texture came
+        // seconds after the texture went, and the device was removed when the heap had been
+        // given back. The layer deletes empty blocks past its byte ceiling with
+        // ReleaseOldestEmptyBlock, the longest empty first.
+        ++m_EmptyBlockCount;
+        pBlock->m_EmptySinceMs = GetTickCount64();
     }
 
-    // Scope for lock.
-    {
-        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
-
-        NormalBlock* pBlock = hAllocation->m_Placed.block;
-
-        pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
-        D3D12MA_HEAVY_ASSERT(pBlock->Validate());
-
-        const size_t blockCount = m_Blocks.size();
-        // pBlock became empty after this deallocation.
-        if (pBlock->m_pMetadata->IsEmpty())
-        {
-            // Already has empty Allocation. We don't want to have two, so delete this one.
-            if ((m_HasEmptyBlock || budgetExceeded) &&
-                blockCount > m_MinBlockCount)
-            {
-                pBlockToDelete = pBlock;
-                Remove(pBlock);
-            }
-            // We now have first empty block.
-            else
-            {
-                m_HasEmptyBlock = true;
-            }
-        }
-        // pBlock didn't become empty, but we have another empty block - find and free that one.
-        // (This is optional, heuristics.)
-        else if (m_HasEmptyBlock && blockCount > m_MinBlockCount)
-        {
-            NormalBlock* pLastBlock = m_Blocks.back();
-            if (pLastBlock->m_pMetadata->IsEmpty())
-            {
-                pBlockToDelete = pLastBlock;
-                m_Blocks.pop_back();
-                m_HasEmptyBlock = false;
-            }
-        }
-
-        IncrementallySortBlocks();
-    }
-
-    // Destruction of a free Allocation. Deferred until this point, outside of mutex
-    // lock, for performance reason.
-    if (pBlockToDelete != NULL)
-    {
-        D3D12MA_DELETE(m_hAllocator->GetAllocs(), pBlockToDelete);
-    }
+    IncrementallySortBlocks();
 }
 
 HRESULT BlockVector::CreateResource(
@@ -8891,6 +8930,66 @@ UINT64 BlockVector::CalcMaxBlockSize() const
     return result;
 }
 
+// larp: the empty block that has been empty the longest, or SIZE_MAX if there is none.
+size_t BlockVector::FindOldestEmptyBlock() const
+{
+    size_t oldest = SIZE_MAX;
+    for (size_t i = 0; i < m_Blocks.size(); ++i)
+    {
+        if (m_Blocks[i]->m_pMetadata->IsEmpty() &&
+            (oldest == SIZE_MAX || m_Blocks[i]->m_EmptySinceMs < m_Blocks[oldest]->m_EmptySinceMs))
+        {
+            oldest = i;
+        }
+    }
+    return oldest;
+}
+
+size_t BlockVector::GetEmptyBlockCount()
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    return m_EmptyBlockCount;
+}
+
+bool BlockVector::GetOldestEmptySince(UINT64* pSinceMs)
+{
+    MutexLockRead lock(m_Mutex, m_hAllocator->UseMutex());
+    if (m_EmptyBlockCount == 0)
+    {
+        return false;
+    }
+    const size_t oldest = FindOldestEmptyBlock();
+    if (oldest == SIZE_MAX)
+    {
+        return false;
+    }
+    *pSinceMs = m_Blocks[oldest]->m_EmptySinceMs;
+    return true;
+}
+
+bool BlockVector::ReleaseOldestEmptyBlock()
+{
+    NormalBlock* released = NULL;
+    {
+        MutexLockWrite lock(m_Mutex, m_hAllocator->UseMutex());
+        if (m_EmptyBlockCount == 0 || m_Blocks.size() <= m_MinBlockCount)
+        {
+            return false;
+        }
+        const size_t oldest = FindOldestEmptyBlock();
+        if (oldest == SIZE_MAX)
+        {
+            return false;
+        }
+        released = m_Blocks[oldest];
+        m_Blocks.remove(oldest);
+        --m_EmptyBlockCount;
+    }
+    // Destroyed outside the lock.
+    D3D12MA_DELETE(m_hAllocator->GetAllocs(), released);
+    return true;
+}
+
 void BlockVector::Remove(NormalBlock* pBlock)
 {
     for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
@@ -8924,7 +9023,10 @@ void BlockVector::SortByFreeSize()
     D3D12MA_SORT(m_Blocks.begin(), m_Blocks.end(),
         [](auto* b1, auto* b2)
         {
-            return b1->m_pMetadata->GetSumFreeSize() < b2->m_pMetadata->GetSumFreeSize();
+            const UINT64 free1 = b1->m_pMetadata->GetSumFreeSize();
+            const UINT64 free2 = b2->m_pMetadata->GetSumFreeSize();
+            // larp: break relocation ties by creation order, independent of heap addresses.
+            return free1 < free2 || (free1 == free2 && b1->GetId() < b2->GetId());
         });
 }
 
@@ -9089,7 +9191,7 @@ HRESULT BlockVector::CommitAllocationRequest(
 {
     // We no longer have an empty Allocation.
     if (pBlock->m_pMetadata->IsEmpty())
-        m_HasEmptyBlock = false;
+        --m_EmptyBlockCount;
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
@@ -9124,6 +9226,8 @@ HRESULT BlockVector::CreateBlock(
     m_hAllocator->SetResidencyPriority(pBlock->GetHeap(), m_ResidencyPriority);
 
     m_Blocks.push_back(pBlock);
+    ++m_EmptyBlockCount; // larp: a new block is empty until the allocation that asked for it lands.
+    pBlock->m_EmptySinceMs = GetTickCount64();
     if (pNewBlockIndex != NULL)
     {
         *pNewBlockIndex = m_Blocks.size() - 1;
@@ -10195,6 +10299,51 @@ LPCWSTR Pool::GetName() const
     return m_Pimpl->GetName();
 }
 
+size_t Pool::GetEmptyBlockCount()
+{
+    return m_Pimpl->GetBlockVector()->GetEmptyBlockCount();
+}
+
+BOOL Pool::GetOldestEmptySince(UINT64* pSinceMs)
+{
+    return m_Pimpl->GetBlockVector()->GetOldestEmptySince(pSinceMs);
+}
+
+BOOL Pool::ReleaseOldestEmptyBlock()
+{
+    return m_Pimpl->GetBlockVector()->ReleaseOldestEmptyBlock();
+}
+
+HRESULT Pool::AllocateDenser(
+    const ALLOCATION_DESC* pAllocDesc,
+    const D3D12_RESOURCE_ALLOCATION_INFO* pAllocInfo,
+    ID3D12Heap* excludeHeap,
+    UINT64 minTakenBytes,
+    Allocation** ppAllocation)
+{
+    if (ppAllocation)
+    {
+        *ppAllocation = NULL;
+    }
+    if (!pAllocDesc || !pAllocInfo || !ppAllocation || pAllocInfo->SizeInBytes == 0 ||
+        pAllocInfo->SizeInBytes == UINT64_MAX)
+    {
+        return E_INVALIDARG;
+    }
+    const UINT64 alignment = pAllocInfo->Alignment ? pAllocInfo->Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    if ((alignment & (alignment - 1)) != 0)
+    {
+        return E_INVALIDARG;
+    }
+    BlockVector* const bv = m_Pimpl->GetBlockVector();
+    if (!bv)
+    {
+        return E_FAIL;
+    }
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    return bv->AllocateDenser(pAllocInfo->SizeInBytes, alignment, *pAllocDesc, excludeHeap, minTakenBytes, ppAllocation);
+}
+
 HRESULT Pool::BeginDefragmentation(const DEFRAGMENTATION_DESC* pDesc, DefragmentationContext** ppContext)
 {
     D3D12MA_ASSERT(pDesc && ppContext);
@@ -10711,6 +10860,52 @@ VirtualBlock::~VirtualBlock()
 }
 #endif // _D3D12MA_VIRTUAL_BLOCK_FUNCTIONS
 #endif // _D3D12MA_PUBLIC_INTERFACE
+
+// larp: Device-free regression case for the Rust test harness.
+extern "C" HRESULT larp_d3d12ma_test_tlsf_best_fit()
+{
+    const VIRTUAL_ALLOCATION_FLAGS strategies[] = {
+        VIRTUAL_ALLOCATION_FLAG_NONE,
+        VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_TIME,
+        VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
+        VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_OFFSET,
+    };
+    for (const VIRTUAL_ALLOCATION_FLAGS strategy : strategies)
+    {
+        const VIRTUAL_BLOCK_DESC blockDesc = { VIRTUAL_BLOCK_FLAG_NONE, 2048, NULL };
+        VirtualBlock* block = NULL;
+        const HRESULT created = CreateVirtualBlock(&blockDesc, &block);
+        if (FAILED(created))
+            return created;
+
+        const auto reserve = [block](UINT64 size, UINT64 expected, VirtualAllocation& allocation) {
+            const VIRTUAL_ALLOCATION_DESC desc = { VIRTUAL_ALLOCATION_FLAG_NONE, size, 1, NULL };
+            UINT64 offset;
+            return SUCCEEDED(block->Allocate(&desc, &allocation, &offset)) && offset == expected;
+        };
+        VirtualAllocation guard, fit, misaligned;
+        bool passed = reserve(16, 0, guard) && reserve(257, 16, fit) && reserve(1, 273, guard) &&
+            reserve(257, 274, misaligned) && reserve(1517, 531, guard);
+        if (passed)
+        {
+            // Free only two holes of the exact request size with no free tail.
+            // The most recently freed hole is first in the bucket but cannot align to 16.
+            block->FreeAllocation(fit);
+            block->FreeAllocation(misaligned);
+            VIRTUAL_ALLOCATION_DESC desc = { strategy, 257, 256, NULL };
+            VirtualAllocation allocation;
+            UINT64 offset;
+            passed = block->Allocate(&desc, &allocation, &offset) == E_OUTOFMEMORY;
+            desc.Alignment = 16;
+            passed = passed && SUCCEEDED(block->Allocate(&desc, &allocation, &offset)) && offset == 16;
+        }
+        block->Clear();
+        block->Release();
+        if (!passed)
+            return E_FAIL;
+    }
+    return S_OK;
+}
 } // namespace D3D12MA
 
 #if defined(__clang__) || defined(__GNUC__)

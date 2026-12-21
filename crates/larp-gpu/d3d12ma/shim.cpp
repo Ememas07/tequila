@@ -1,5 +1,5 @@
-// The layer's use of D3D12 Memory Allocator (D3D12MemAlloc.h, D3D12MemAlloc.cpp: AMD's, v3.3.0, as
-// released; LICENSE.txt, NOTICES.txt), as C functions for `larp_gpu::texheap`.
+// AMD D3D12 Memory Allocator 3.3.0 with larp-more-better v0.8.0 empty block retention,
+// denser placement and TLSF fixes (LICENSE.txt, NOTICES.txt), for `larp_gpu::texheap`.
 //
 // A texture is placed in a piece of a heap in one of the allocator's pools. Render and depth
 // targets have a separate pool for the lowest resource heap tier. The non-target pools are
@@ -36,7 +36,6 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
-#include <shared_mutex>
 #include <cstring>
 #include <new>
 #include <unordered_map>
@@ -110,13 +109,9 @@ static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
     return k;
 }
 
-// The most descriptions kept; past it the cache starts again.
-static const size_t INFO_KEPT = 16384;
-
 struct Heaps {
     bool cache = false;
-    std::shared_mutex infoLock;
-    std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
+    std::mutex trim;
     D3D12MA::Allocator* allocator;
     // Size-segregated pools to bound external fragmentation:
     // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
@@ -295,28 +290,6 @@ static D3D12_RESOURCE_ALLOCATION_INFO ask_device(ID3D12Device* device, const D3D
 #endif
 }
 
-// What `desc` takes: kept by description with the cache (answers the device refused are not kept).
-static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device* device,
-                                                      const D3D12_RESOURCE_DESC* desc) {
-    if (!heaps->cache) return ask_device(device, desc);
-    const InfoKey key = key_of(desc);
-    {
-        std::shared_lock<std::shared_mutex> read(heaps->infoLock);
-        auto found = heaps->infos.find(key);
-        if (found != heaps->infos.end()) return found->second;
-    }
-    const D3D12_RESOURCE_ALLOCATION_INFO info = ask_device(device, desc);
-    if (info.SizeInBytes == UINT64_MAX) return info;
-    try {
-        std::unique_lock<std::shared_mutex> write(heaps->infoLock);
-        if (heaps->infos.size() >= INFO_KEPT) heaps->infos.clear();
-        heaps->infos.emplace(key, info);
-    } catch (...) {
-        // Not kept: asked again next time.
-    }
-    return info;
-}
-
 // The cache's answer for `desc` against the device's: for the layer's tests.
 extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D3D12_RESOURCE_DESC* b) {
     return key_of(a) == key_of(b) ? 1 : 0;
@@ -328,13 +301,13 @@ extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D
 // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
-static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
+static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
     if (whole->SizeInBytes > SMALL_MOST || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
         desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
-    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(heaps, device, desc);
+    const D3D12_RESOURCE_ALLOCATION_INFO on = ask_device(device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
         *whole = on;
@@ -342,6 +315,35 @@ static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc,
     }
     desc->Alignment = 0;
     return false;
+}
+
+// LMB v0.8.0: keep both answers in one thread-local slot. A collision
+// replaces one entry. No shared lock or allocation on the recording path.
+struct TextureRequirements {
+    const Heaps* owner;
+    InfoKey key;
+    D3D12_RESOURCE_ALLOCATION_INFO whole, small_info;
+    bool has_small;
+};
+
+static TextureRequirements texture_requirements(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC desc) {
+    static constexpr size_t REQUIREMENT_SLOTS = 512;
+    static thread_local TextureRequirements requirements[REQUIREMENT_SLOTS] = {};
+    TextureRequirements next = {};
+    TextureRequirements* slot = nullptr;
+    if (heaps->cache) {
+        next.owner = heaps;
+        next.key = key_of(&desc);
+        slot = &requirements[InfoKeyHash{}(next.key) % REQUIREMENT_SLOTS];
+        if (slot->owner == heaps && slot->key == next.key) return *slot;
+    }
+    next.whole = ask_device(device, &desc);
+    if (next.whole.SizeInBytes != UINT64_MAX && next.whole.SizeInBytes != 0) {
+        next.small_info = next.whole;
+        next.has_small = on_4k(device, &desc, &next.small_info);
+        if (slot) *slot = next;
+    }
+    return next;
 }
 
 // A texture of `desc` in `state` placed at `piece`, which it holds from then on; the piece is given
@@ -412,10 +414,12 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                               UINT64* bytes, UINT32* how, UINT64* saved) {
     D3D12_RESOURCE_DESC desc = *asked;
-    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
-    if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
-    D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(heaps, device, &desc, &info)) {
+    const auto req = texture_requirements(heaps, device, desc);
+    const auto& whole = req.whole;
+    if (whole.SizeInBytes == UINT64_MAX || !whole.SizeInBytes) return E_INVALIDARG;
+    if (req.has_small) {
+        const auto& info = req.small_info;
+        desc.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
         *bytes = info.SizeInBytes;
         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
             *how += 4;
@@ -568,9 +572,6 @@ extern "C" UINT32 larp_d3d12ma_last_refusal() noexcept {
     return static_cast<UINT32>(last_refusal);
 }
 
-static constexpr bool fuller(UINT64 there, UINT64 here) { return here != 0 && there > here; }
-static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
-
 // A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
 // there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
 // the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
@@ -589,37 +590,27 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     D3D12_RESOURCE_DESC desc;
     old->GetDesc(&desc);
 #endif
-    const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(heaps, device, &desc);
+    const auto info = texture_requirements(heaps, device, desc).whole;
     if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
+    UINT64 here;
+    {
+        std::lock_guard<std::mutex> g(heaps->lock);
+        auto was = heaps->taken.find(old_heap);
+        if (was == heaps->taken.end() || !was->second.taken) {
+            refusal = Refusal::Rejected;
+            return E_FAIL;
+        }
+        here = was->second.taken;
+    }
     D3D12MA::ALLOCATION_DESC in = {};
     in.CustomPool = heaps->pools[pool];
     in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
     D3D12MA::Allocation* allocation = nullptr;
-    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    // AllocateDenser's lower bound is inclusive. Tequila requires a strictly fuller heap.
+    HRESULT hr = in.CustomPool->AllocateDenser(&in, &info, old_heap, here + 1, &allocation);
     if (FAILED(hr)) {
         if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
         return hr;
-    }
-    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
-    bool denser = false;
-    try {
-        if (allocation->GetHeap() != old_heap) {
-            std::lock_guard<std::mutex> g(heaps->lock);
-            auto at = heaps->taken.find(allocation->GetHeap());
-            auto was = heaps->taken.find(old_heap);
-            const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
-            const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = fuller(there, here);
-        }
-    } catch (...) {
-        // Nothing holds the allocation yet.
-        allocation->Release();
-        throw;
-    }
-    if (!denser) {
-        refusal = Refusal::Rejected;
-        allocation->Release();
-        return E_FAIL;
     }
     *bytes = allocation->GetSize();
     Piece* piece = piece_for(heaps, allocation, pool);
@@ -652,4 +643,40 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// Pool sizes differ. Count retained bytes without walking the individual heaps.
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) noexcept {
+    UINT64 empty = 0;
+    guarded([&]() -> HRESULT {
+        for (int i = 0; i < 5; ++i)
+            empty += heaps->pools[i]->GetEmptyBlockCount() * heaps->sizes[i];
+        return S_OK;
+    });
+    return empty;
+}
+
+extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 idle_ms) noexcept {
+    UINT64 released = 0;
+    guarded([&]() -> HRESULT {
+        std::lock_guard<std::mutex> g(heaps->trim);
+        for (;;) {
+            const UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+            if (!empty || (empty <= max_bytes && idle_ms == UINT64_MAX)) break;
+            UINT64 since = UINT64_MAX;
+            int oldest = -1;
+            for (int i = 0; i < 5; ++i) {
+                UINT64 at;
+                if (heaps->pools[i]->GetOldestEmptySince(&at) && at < since) {
+                    oldest = i;
+                    since = at;
+                }
+            }
+            if (oldest < 0 || (empty <= max_bytes && GetTickCount64() - since < idle_ms)) break;
+            if (!heaps->pools[oldest]->ReleaseOldestEmptyBlock()) break;
+            released += heaps->sizes[oldest];
+        }
+        return S_OK;
+    });
+    return released;
 }

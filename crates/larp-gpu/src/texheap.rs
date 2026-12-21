@@ -58,6 +58,8 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, idle_ms: u64) -> u64;
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -81,7 +83,7 @@ const NARROW_SEARCH: u32 = 2;
 /// texture's bytes taken from its placing.
 fn info_cache() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_ALLOC_INFO_CACHE", "placed textures' allocation info asked once")
+    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_ALLOC_INFO_CACHE", "placed textures' allocation info cached per thread")
 }
 
 /// Whether the allocator's search of a heap looks only where a texture could fit.
@@ -94,11 +96,8 @@ fn allocator_flags() -> u32 {
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 
-// Larger blocks amortize driver heap creation, but each size pool can
-// retain an empty block. The five pools together can keep 3.25 top
-// blocks empty. Use 32 MiB through 12 GiB even with room at launch
-// (104 MiB of spares). Through 16 GiB use 64 MiB, bounding empty
-// spares at 208 MiB instead of 416 without removing the reuse block.
+// Larger blocks amortize driver heap creation. Keep the existing size
+// classes and bound retained bytes across all five pools together.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
@@ -144,6 +143,55 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+// Adapted from larp-more-better v0.8.0 (GPL-3.0-or-later). Keep half the
+// room below target, excluding spares already charged to the card. Small
+// cards avoid churn below target and shed even the reserve after a second
+// idle when over budget. This policy is independent of alias sharing.
+fn empty_limits(card: Option<crate::cardmem::Figures>, large: bool, block: u64, kept: u64) -> Option<(u64, u64)> {
+    let least = 2 * block;
+    let Some(f) = card.filter(|f| f.budget != 0) else { return Some((least, u64::MAX)) };
+    if !large && f.used < f.target() {
+        return None;
+    }
+    let room = f.target().saturating_sub(f.used.saturating_sub(kept));
+    let idle_ms = if !large && f.used > f.budget { 1_000 } else { u64::MAX };
+    Some(((room / 2).clamp(least, 1 << 30), idle_ms))
+}
+
+fn trim_empty(allocator: &Allocator) {
+    // SAFETY: the allocator and its five pools live for the run.
+    let kept = unsafe { larp_d3d12ma_empty_bytes(allocator.raw) };
+    if kept == 0 {
+        return;
+    }
+    let large = crate::cardmem::dedicated_bytes() >= 19_968 << 20;
+    if let Some((most, idle_ms)) = empty_limits(crate::cardmem::figures(), large, allocator.block, kept)
+        && (kept > most || idle_ms != u64::MAX)
+    {
+        // SAFETY: serialized by the shim, which rechecks emptiness under the pool lock.
+        unsafe { larp_d3d12ma_keep_empty(allocator.raw, most, idle_ms) };
+    }
+}
+
+// The budget samples bytes() under its own lock. Coalesce frame wakes
+// without ever querying the budget or destroying a heap under that lock.
+static TRIMMER: OnceLock<std::thread::Thread> = OnceLock::new();
+
+fn start_trimmer() {
+    let worker = std::thread::Builder::new().name("larp-texheap-trim".into()).spawn(|| loop {
+        std::thread::park();
+        if let Some(Some(allocator)) = ALLOCATOR.get() {
+            trim_empty(allocator);
+        }
+    });
+    match worker {
+        Ok(handle) => {
+            let _ = TRIMMER.set(handle.thread().clone());
+        }
+        Err(error) => tracing::warn!(%error, "texture heap trimming deferred to mip maintenance"),
+    }
+}
+
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     if let Some(a) = ALLOCATOR.get() {
         return a.as_ref();
@@ -169,6 +217,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    start_trimmer();
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MiB)",
@@ -208,7 +257,11 @@ pub(crate) fn texture(
         // SAFETY: `desc` is a whole description the caller holds.
         unsafe { (*desc).Width },
         |hr: &windows::core::HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
-        crate::cardmem::commit::reclaim_emergency,
+        || {
+            let reclaimed = crate::cardmem::commit::reclaim_emergency();
+            // SAFETY: only the exceptional OOM retry drains all unused blocks.
+            reclaimed.saturating_add(unsafe { larp_d3d12ma_keep_empty(allocator.raw, 0, u64::MAX) })
+        },
         || {
             texture = std::ptr::null_mut();
             // SAFETY: the allocator and the device are live; `desc` is a whole
@@ -266,6 +319,14 @@ pub(crate) fn texture(
 /// memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
+    static LAST_WAKE: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    let last = LAST_WAKE.load(Relaxed);
+    if last != frame && LAST_WAKE.compare_exchange(last, frame, Relaxed, Relaxed).is_ok()
+        && let Some(worker) = TRIMMER.get()
+    {
+        worker.unpark();
+    }
     let (mut heaps, mut taken) = (0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
@@ -322,6 +383,9 @@ fn idle_cutoff(pass: &std::cell::Cell<u8>, cutoff: u64) -> u64 {
 /// (LarpCity PR #5691: heap compaction.)
 pub(crate) fn sparse(most_milli: u64, cap: usize, idle: bool) -> Option<(Vec<u64>, u64)> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
+    if TRIMMER.get().is_none() {
+        trim_empty(allocator);
+    }
     static LAST_CALM: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
     let paced = pace_sparse(
@@ -458,6 +522,30 @@ pub(crate) fn blocks() -> Option<[u64; 4]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tlsf_bucket_miss_still_checks_aligned_holes() {
+        unsafe extern "C" {
+            fn larp_d3d12ma_test_tlsf_best_fit() -> HRESULT;
+        }
+        // SAFETY: the test owns its virtual blocks and uses no device.
+        unsafe { larp_d3d12ma_test_tlsf_best_fit() }.ok().expect("TLSF best fit");
+    }
+
+    #[test]
+    fn empty_reserve_tracks_headroom_and_pressure() {
+        let b = BLOCK_COMPACT;
+        let budget = 8 << 30;
+        let card = |used| crate::cardmem::Figures { budget, system: budget, used };
+        let limits = |used, large, kept| empty_limits(Some(card(used)), large, b, kept);
+        let target = card(0).target();
+        assert_eq!(empty_limits(None, false, b, 0), Some((2 * b, u64::MAX)));
+        assert_eq!(limits(target - 1, false, 0), None);
+        assert_eq!(limits(target, false, 8 * b), Some((4 * b, u64::MAX)));
+        assert_eq!(limits(budget + 1, false, b), Some((2 * b, 1_000)));
+        assert_eq!(limits(budget + 1, true, b), Some((2 * b, u64::MAX)));
+        assert_eq!(limits(0, true, 0), Some((1 << 30, u64::MAX)));
+    }
 
     #[test]
     fn idle_scans_periodically_drain_half_full_heaps_without_an_extra_scan() {
@@ -644,6 +732,49 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+            let empty = || larp_d3d12ma_empty_bytes(heaps);
+            let trim = |limit, idle| larp_d3d12ma_keep_empty(heaps, limit, idle);
+            let kept = empty();
+            assert!(kept > 0);
+            assert_eq!(trim(kept, u64::MAX), 0);
+            assert_eq!(trim(u64::MAX, 0), kept);
+            assert_eq!(empty(), 0);
+
+            // Four 4 MiB pieces fill a 16 MiB pool block. A fifth starts
+            // another. Make a hole in the first and move the lone piece.
+            let large = D3D12_RESOURCE_DESC { Width: 1024, Height: 1024, ..desc };
+            let make = || {
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                let mut raw = std::ptr::null_mut();
+                larp_d3d12ma_texture(
+                    heaps, device.as_raw(), &large, D3D12_RESOURCE_STATE_COMMON.0, 1,
+                    &mut raw, &mut bytes, &mut how, &mut saved,
+                ).ok().expect("large texture");
+                assert_eq!(bytes, 4 << 20);
+                ID3D12Resource::from_raw(raw)
+            };
+            let mut dense = (0..4).map(|_| make()).collect::<Vec<_>>();
+            let lone = make();
+            drop(dense.pop());
+            let mut moved = std::ptr::null_mut();
+            let mut bytes = 0;
+            larp_d3d12ma_relocate(
+                heaps, device.as_raw(), lone.as_raw(), D3D12_RESOURCE_STATE_COPY_DEST.0, &mut moved, &mut bytes,
+            ).ok().expect("denser placement");
+            dense.push(ID3D12Resource::from_raw(moved));
+            assert_eq!(empty(), 0);
+            drop(lone);
+            let block = BLOCK_COMPACT / 2;
+            assert_eq!(empty(), block);
+            let reuse = make();
+            assert_eq!(empty(), 0);
+            drop(reuse);
+            drop(dense);
+            assert_eq!(empty(), 2 * block, "both empty heaps survive texture drops");
+            assert_eq!(trim(block, u64::MAX), block);
+            assert_eq!(empty(), block);
+            assert_eq!(trim(0, u64::MAX), block);
+            assert_eq!(empty(), 0);
         }
     }
 
