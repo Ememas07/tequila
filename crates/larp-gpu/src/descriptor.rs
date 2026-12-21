@@ -2512,21 +2512,23 @@ fn read_records_batch<T, O>(
 ) {
     use std::sync::atomic::Ordering;
     const CHUNK: usize = 32;
-    debug_assert_eq!(entries.len(), out.len());
-    let mut pending = [None; CHUNK];
+    assert_eq!(entries.len(), out.len());
+    // Most tables use only a few slots. Avoid clearing all 32 counter
+    // pairs before overwriting the active prefix on every draw.
+    let mut pending = [std::mem::MaybeUninit::uninit(); CHUNK];
     let fast = v2_fast::env_enabled();
     for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
         let batch = &mut pending[..entries.len()];
         for ((slot, entry), words) in batch.iter_mut().zip(entries).zip(out.iter_mut()) {
             let handle = handle_of(entry);
             if handle == 0 || handle > u64::MAX - 31 {
-                *slot = None;
+                slot.write(None);
                 *words = pack([0; 4]);
                 continue;
             }
             let counter = stripe_in(fast, handle);
             let before = counter.load(Ordering::Acquire);
-            *slot = Some((counter, before));
+            slot.write(Some((counter, before)));
             if before & STRIPE_WRITERS == 0 {
                 // SAFETY: eight u32s and four u64s have identical size and validity.
                 *words = pack(unsafe { std::mem::transmute::<[u32; 8], [u64; 4]>(read(handle)) });
@@ -2534,8 +2536,10 @@ fn read_records_batch<T, O>(
         }
         // Pair with writing()'s release fence before validating every counter.
         std::sync::atomic::fence(Ordering::Acquire);
-        for ((&slot, entry), words) in batch.iter().zip(entries).zip(out) {
-            if let Some((counter, before)) = slot
+        for ((slot, entry), words) in batch.iter().zip(entries).zip(out) {
+            // SAFETY: equal chunk lengths above, and both paths wrote a
+            // counter pair or None for every element of this prefix.
+            if let Some((counter, before)) = unsafe { slot.assume_init() }
                 && (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
             {
                 let handle = handle_of(entry);

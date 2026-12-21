@@ -147,17 +147,63 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     };
     #[cfg(feature = "replay")]
     let start = out.len();
-    let slots = decode(header, words, out);
+    let slots = decode_layout(layout, header, words, out);
     #[cfg(feature = "replay")]
     replay::record(header, persistent, words, slots, &out[start..]);
     Some(slots)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Layout {
     count: u16,
     // Layout bytes +10,+11,+12,+13,+15. Transient fills skip +10 and +12.
     sizes: [u8; 5],
+}
+
+// Cache only the layout projection. The descriptor records and their
+// lifetimes are still checked on every build. An address selects a bucket,
+// never establishes identity: the title can reuse layout storage.
+const SHORT_LAYOUT: usize = 16;
+struct Projection {
+    header: Layout,
+    words: [[u8; 4]; SHORT_LAYOUT],
+    entries: [u32; SHORT_LAYOUT],
+}
+thread_local! {
+    static PROJECTIONS: [std::cell::RefCell<Projection>; 64] = const {
+        [const { std::cell::RefCell::new(Projection {
+            header: Layout { count: 0, sizes: [0; 5] },
+            words: [[0; 4]; SHORT_LAYOUT],
+            entries: [0; SHORT_LAYOUT],
+        }) }; 64]
+    };
+}
+
+#[inline]
+fn decode_layout(layout: u64, header: Layout, words: &[[u8; 4]], out: &mut Vec<u32>) -> u32 {
+    let n = words.len();
+    if !(4..=SHORT_LAYOUT).contains(&n) {
+        return decode(header, words, out);
+    }
+    let bucket = (layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize;
+    PROJECTIONS.with(|cache| {
+        let Ok(mut cached) = cache[bucket].try_borrow_mut() else {
+            return decode(header, words, out);
+        };
+        if cached.header == header && &cached.words[..n] == words {
+            out.extend_from_slice(&cached.entries[..n]);
+            return u32::from(header.count);
+        }
+        let start = out.len();
+        let slots = decode(header, words, out);
+        // Malformed layouts compact their entries. Never cache a partial run.
+        if out.len() - start == n {
+            cached.words[..n].copy_from_slice(words);
+            cached.entries[..n].copy_from_slice(&out[start..]);
+            cached.header = header;
+        }
+        slots
+    })
 }
 
 impl Layout {
@@ -238,6 +284,27 @@ fn append_valid_entries(mut words: &[[u8; 4]], count: u32, runs: [usize; 3], out
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn cached_layout_rechecks_words_classes_and_slot_count() {
+        let mut header = Layout { count: 8, sizes: [0, 2, 0, 1, 1] };
+        let mut words = [0u8, 1, 2, 3].map(|i| [0, 0, i, 0]);
+        let check = |header, words: &[[u8; 4]]| {
+            let mut expected = vec![99];
+            let mut actual = vec![99];
+            for _ in 0..2 {
+                assert_eq!(decode_layout(64, header, words, &mut actual), decode(header, words, &mut expected));
+                assert_eq!(actual, expected);
+            }
+        };
+        check(header, &words);
+        words[3][2] = 7;
+        check(header, &words);
+        header.sizes = [0, 1, 0, 2, 1];
+        check(header, &words);
+        header.count = 7;
+        check(header, &words);
+    }
 
     #[test]
     fn bulk_decode_appends_entries_and_fallback_omits_invalid_slots() {

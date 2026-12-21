@@ -1489,14 +1489,44 @@ struct Named {
 }
 static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 
+// Only left() removes names. Invalidate before the first removal while
+// holding NAMED, so no refill can pair an old name with a new epoch.
+static NAME_EPOCH: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy)]
+struct RecentName {
+    key: u64,
+    epoch: u64,
+    entry: (u32, u32),
+}
+thread_local! {
+    static RECENT_NAMES: [std::cell::Cell<RecentName>; 64] = const {
+        [const { std::cell::Cell::new(RecentName { key: 0, epoch: 0, entry: (0, 0) }) }; 64]
+    };
+}
+
 /// The entry of [`PLACED_TABLE`] for the record words `key` of a view of
 /// what lies at `place` (a placed texture, a mip handle, a piece of a
 /// streamed buffer), given now if the record has none: its number and
 /// generation. Called at the title's write of the
 /// view; none when the table is full.
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
+    let mut hash = KeyHasher::default();
+    hash.write_u64(key);
+    let slot = (hash.finish() >> 58) as usize;
+    let recent = RECENT_NAMES.with(|names| names[slot].get());
+    if recent.key == key && recent.epoch == NAME_EPOCH.load(Acquire) {
+        count(N::NamedAgain);
+        return Some(recent.entry);
+    }
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
+    let entry = name_locked(named, key, place)?;
+    let recent = RecentName { key, epoch: NAME_EPOCH.load(Relaxed), entry };
+    RECENT_NAMES.with(|names| names[slot].set(recent));
+    Some(entry)
+}
+
+fn name_locked(named: &mut Named, key: u64, place: u64) -> Option<(u32, u32)> {
     if let Some(&found) = named.by_record.get(&key) {
         count(N::NamedAgain);
         return Some(found);
@@ -1532,6 +1562,9 @@ pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
     let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
+    if !places.is_empty() {
+        NAME_EPOCH.fetch_add(1, AcqRel);
+    }
     for place in places {
         for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
             named.by_record.remove(&key);
@@ -3728,6 +3761,19 @@ mod w5a_tests {
         }
         // Isolated or not, the buffer count never runs ahead of the shared one.
         assert!(buffer_seq() <= seq());
+    }
+
+    #[test]
+    fn recent_name_expires_on_another_threads_release() {
+        let place = 0xFA00_0000_0002_0000;
+        let key = 0x5A5A_0000_0000_0002;
+        let first = named(key, place).unwrap();
+        assert_eq!(named(key, place), Some(first));
+        std::thread::spawn(move || left(place, place + 1)).join().unwrap();
+        let second = named(key, place).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(named(key, place), Some(second));
+        left(place, place + 1);
     }
 
     /// A1 (larp-more-better v0.6.1/v0.7.0): a change of a placed
