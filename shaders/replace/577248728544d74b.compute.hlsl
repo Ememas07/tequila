@@ -125,15 +125,15 @@ float rcp_1_to_4(uint count)
 void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     const uint sh = ud[1].z;
+    const uint b131 = (sh >> 4) & 12u;
+    const uint2 maskSize = rawFrame.Load2(900u + b131);
     const uint li = WaveGetLaneIndex();
     const uint lane = (WaveReadLaneFirst(gi) & 32u) | li;
     const uint x = (gid.x << 3) + (lane & 7u);
     const uint y = (gid.y << 3) + (lane >> 3);
     const uint b128 = (sh & 3u) << 2;
-    const uint b131 = (sh >> 4) & 12u;
 
     const float d = depthA.Load(int3(x, y, 0)).x;
-    const uint2 maskSize = rawFrame.Load2(900u + b131);
     const uint mx0 = min(maskSize.x - 1u, x);
     const uint my0 = min(maskSize.y - 1u, gid.y >> 1); // Eight rows per group, sixteen per mask bitfield.
     // All four rows in a Wave32 share the same eight mask texels; issue once per column.
@@ -157,15 +157,15 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
 
     const float2 scale = asfloat(rawView.Load2(76u + b128));
+    const float n0 = noise.Load(int4(x & 63u, y & 63u, 0, 0)).x;
+    const float n1 = noise.Load(int4(y & 63u, x & 63u, 0, 0)).x;
+    const float frame = float(rawFrame.Load(1520u + b131) & 15u);
     precise float u = scale.x * (0.5f + float(x));
     precise float v = scale.y * (0.5f + float(y));
     float3 T, I; // transmittance and exposed in-scatter
     {
         // Jittered footprint of the 4-tap test.
         const float4 g = lowT.GatherAlpha(s0, float2(u, v));
-        const float n0 = noise.Load(int4(x & 63u, y & 63u, 0, 0)).x;
-        const float n1 = noise.Load(int4(y & 63u, x & 63u, 0, 0)).x;
-        const float frame = float(rawFrame.Load(1520u + b131) & 15u);
         const float2 texel = cbM[27].xy;
         const float4 c79 = cbM[79];
         const float4 c80 = cbM[80];
@@ -221,11 +221,12 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         // quad_grad(u) = (scale.x, 2*scale.x) and quad_grad(v) = (0, 0).
         // Compute only the jitter gradients (6 QuadReadLaneAt instead of 12, 4 floats instead of 8).
         const float2 du = float2(scale.x, scale.x + scale.x);
+        const float thr = asfloat(rawView.Load(56u + b128));
         const float2 gHx = quad_grad(hx);
         const float2 gHy = quad_grad(hy);
-        const float thr = asfloat(rawView.Load(56u + b128));
         const bool notFar = !(thr < Z); // fcmp uge, matching NaN thr handling
-        uint edgeMask = 0u;
+        // Issue all four independent depth samples before testing any result.
+        float depths[4];
         [unroll]
         for (uint i = 0; i < 4u; ++i)
         {
@@ -234,20 +235,31 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const float2 tp = float2(right ? (u + hx) : (u - hx), bot ? (v - hy) : (v + hy));
             const float2 gx = right ? (du + gHx) : (du - gHx);
             const float2 gy = bot ? -gHy : gHy;
-            const float s = lowZ.SampleGrad(s1, tp, float2(gx.x, gy.x), float2(gx.y, gy.y)).x;
-            const bool farSkip = (!notFar) & (!(thr >= s));
-            const bool pass = farSkip | (abs(s - Z) < 0.25f * max(K_EPS5, s));
-            edgeMask |= pass ? (1u << i) : 0u;
+            depths[i] = lowZ.SampleGrad(s1, tp, float2(gx.x, gy.x), float2(gx.y, gy.y)).x;
         }
 
         // Both tap paths use the same exposure, including the froxel fallback.
         const float2 ex = asfloat(rawExpo.Load2(sh & 12u));
+
+        // Count the passing taps directly. On the fallback path count starts at zero.
+        bool passed[4];
+        uint count = 0u;
+        [unroll]
+        for (uint i = 0; i < 4u; ++i)
+        {
+            const float s = depths[i];
+            const bool farSkip = (!notFar) & (!(thr >= s));
+            const bool pass = farSkip | (abs(s - Z) < 0.25f * max(K_EPS5, s));
+            passed[i] = pass;
+            count += uint(pass);
+        }
+
         precise float exposure = ex.x * ex.y;
-        if (edgeMask != 0u)
+        if (count != 0u)
         {
             float3 sumT = float3(0.0f, 0.0f, 0.0f);
             float3 sumI = float3(0.0f, 0.0f, 0.0f);
-            if ((edgeMask & 1u) != 0u)
+            if (passed[0])
             {
                 const float2 tp = float2(u - hx, v + hy);
                 const float2 gx = du - gHx;
@@ -256,34 +268,40 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 sumI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
                 sumT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
             }
-            if ((edgeMask & 2u) != 0u)
+            if (passed[1])
             {
                 const float2 tp = float2(u + hx, v + hy);
                 const float2 gx = du + gHx;
                 const float2 ddx = float2(gx.x, gHy.x);
                 const float2 ddy = float2(gx.y, gHy.y);
-                sumI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz + sumI;
-                sumT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz + sumT;
+                const float3 tapI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
+                const float3 tapT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
             }
-            if ((edgeMask & 4u) != 0u)
+            if (passed[2])
             {
                 const float2 tp = float2(u + hx, v - hy);
                 const float2 gx = du + gHx;
                 const float2 ddx = float2(gx.x, -gHy.x);
                 const float2 ddy = float2(gx.y, -gHy.y);
-                sumI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz + sumI;
-                sumT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz + sumT;
+                const float3 tapI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
+                const float3 tapT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
             }
-            if ((edgeMask & 8u) != 0u)
+            if (passed[3])
             {
                 const float2 tp = float2(u - hx, v - hy);
                 const float2 gx = du - gHx;
                 const float2 ddx = float2(gx.x, -gHy.x);
                 const float2 ddy = float2(gx.y, -gHy.y);
-                sumI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz + sumI;
-                sumT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz + sumT;
+                const float3 tapI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
+                const float3 tapT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                sumI = tapI + sumI;
+                sumT = tapT + sumT;
             }
-            const float rn = rcp_1_to_4(countbits(edgeMask));
+            const float rn = rcp_1_to_4(count);
             precise float re = rn * exposure;
             precise float3 avgT = mad(sumT, rn, 0.0f);
             precise float3 avgI = mad(sumI, re, 0.0f);
@@ -294,8 +312,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         {
             float3 sumT = float3(0.0f, 0.0f, 0.0f);
             float3 sumI = float3(0.0f, 0.0f, 0.0f);
-            uint count = 0u;
-            const float2 tx = cbM[27].xy;
             const float2 ddx = float2(du.x, 0.0f);
             const float2 ddy = float2(du.y, 0.0f);
             [loop]
@@ -303,13 +319,15 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             {
                 const float ofx = float(int(TAP_X << shift) >> 30);
                 const float ofy = float(int(TAP_Y << shift) >> 30);
-                precise float pu = mad(tx.x, ofx, u);
-                precise float pv = mad(tx.y, ofy, v);
+                precise float pu = mad(texel.x, ofx, u);
+                precise float pv = mad(texel.y, ofy, v);
                 const float s = lowZ.SampleGrad(s1, float2(pu, pv), ddx, ddy).x;
                 if (abs(s - Z) < 0.25f * max(K_EPS5, s))
                 {
-                    sumI = lowI.SampleGrad(s1, float2(pu, pv), ddx, ddy).xyz + sumI;
-                    sumT = lowT.SampleGrad(s1, float2(pu, pv), ddx, ddy).xyz + sumT;
+                    const float3 tapI = lowI.SampleGrad(s1, float2(pu, pv), ddx, ddy).xyz;
+                    const float3 tapT = lowT.SampleGrad(s1, float2(pu, pv), ddx, ddy).xyz;
+                    sumI = tapI + sumI;
+                    sumT = tapT + sumT;
                     count += 1u;
                 }
             }
