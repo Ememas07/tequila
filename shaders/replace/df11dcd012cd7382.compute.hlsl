@@ -1,6 +1,6 @@
 // df11dcd012cd7382, CS_TAA2_Resolve. One 8x8 tile per two Wave32s.
 // Single-barrier 10x10 depth+colour preload with wave-local flicker votes,
-// contiguous float4 colour LDS (2400 B total),
+// contiguous RGBA colour LDS (2400 B total),
 // exact half-angle CIE LCH H-K reduction, pipelined 5-tap Catmull-Rom
 // history with single-RCP weights, single-RCP variance clip and collapsed
 // blend, branchless mask unpack, low branch count, and primary UAV stores
@@ -40,8 +40,12 @@ RWTexture2D<float4> colourOut  : register(u5, space2);
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 
+// Keep depth separate from light so precise depth math cannot propagate
+// through LDS into the lightness FMads.
 groupshared float  tileDepth[100];
-groupshared float4 tileColour[100];
+// Scalar addressing lets DXC fold colour offsets into the LDS addresses.
+// Only the base index survives across the history samples.
+groupshared float  tileColour[400];
 groupshared float  tileLight[100];
 
 static const float LIMIT = asfloat(0x7f7fffffu);
@@ -132,7 +136,11 @@ float preload(uint tid, uint2 lane, int2 origin, float gain, float tone, bool us
         float3 yc = rgb_to_ycocg(c.rgb);
         float invTone = 1.0f / mad(yc.x, tone, 1.0f);
         tileDepth[slot] = depth;
-        tileColour[slot] = float4(yc * invTone, c.a);
+        float3 mapped = yc * invTone;
+        tileColour[4u * slot + 0u] = mapped.x;
+        tileColour[4u * slot + 1u] = mapped.y;
+        tileColour[4u * slot + 2u] = mapped.z;
+        tileColour[4u * slot + 3u] = c.a;
         [branch]
         if (useLight)
             tileLight[slot] = compute_lch_luma(c.rgb, tone);
@@ -179,25 +187,38 @@ float2 motion(int2 p)
     return ((abs(v.x) > 0.01f) | (abs(v.y) > 0.01f)) ? v : float2(0.0f, 0.0f);
 }
 
+float4 read_colour(uint base, uint tap)
+{
+    uint i = base + 4u * tap;
+    return float4(tileColour[i], tileColour[i + 1u], tileColour[i + 2u], tileColour[i + 3u]);
+}
+
 float4 neighbourhood(uint start, float w0, out float3 mean, out float3 sigma)
 {
-    float4 first = tileColour[start];
+    uint base = 4u * start;
+    float4 first = read_colour(base, 0u);
     float3 low = min(LIMIT, first.xyz);
     float3 high = max(-LIMIT, first.xyz);
     float3 sum = first.xyz;
     float3 square = sum * sum;
-    float total = w0;
+
+    // Keep uniform normalization off the running per-pixel filter chain.
+    float4 w7 = params[7];
+    float4 w8 = params[8];
+    float total = w0 + (w7.x + w7.y + w7.z + w7.w);
+    total += w8.x + w8.y + w8.z + w8.w;
+    float invTotal = 1.0f / max(1.0f, total);
+
     float4 filtered = w0 * first;
     [unroll]
     for (uint row = 7u; row < 9u; ++row)
     {
-        float4 weights = params[row];
-        total += weights.x + weights.y + weights.z + weights.w;
+        float4 weights = row == 7u ? w7 : w8;
         [unroll]
         for (uint j = 0u; j < 4u; ++j)
         {
             uint offset = row == 7u ? neighbour(1u + j) : neighbour(5u + j);
-            float4 c = tileColour[start + offset];
+            float4 c = read_colour(base, offset);
             low = min(low, c.xyz);
             high = max(high, c.xyz);
             sum += c.xyz;
@@ -207,7 +228,7 @@ float4 neighbourhood(uint start, float w0, out float3 mean, out float3 sigma)
     }
     mean = NINTH * sum;
     sigma = sqrt(abs(mad(NINTH, square, -(mean * mean))));
-    filtered *= 1.0f / max(1.0f, total);
+    filtered *= invTotal;
     return float4(median3(filtered.xyz, low, high), filtered.a);
 }
 
@@ -235,11 +256,17 @@ float4 history_raw(float2 uv, out float invNorm)
     float hx = halfT.x * w12.y;
     float hy = halfT.y * w12.x;
 
-    float4 c = historyTex.SampleLevel(s0, float2(mid.x, lo.y), 0) * (oneMinusF.y * hy);
-    c = mad(historyTex.SampleLevel(s0, float2(lo.x, mid.y), 0), oneMinusF.x * hx, c);
-    c = mad(historyTex.SampleLevel(s0, mid, 0), wc, c);
-    c = mad(historyTex.SampleLevel(s0, float2(hi.x, mid.y), 0), f.x * hx, c);
-    c = mad(historyTex.SampleLevel(s0, float2(mid.x, hi.y), 0), f.y * hy, c);
+    // Stagger the five reads so each reduction has later taps in flight.
+    float4 top = historyTex.SampleLevel(s0, float2(mid.x, lo.y), 0);
+    float4 left = historyTex.SampleLevel(s0, float2(lo.x, mid.y), 0);
+    float4 centre = historyTex.SampleLevel(s0, mid, 0);
+    float4 c = top * (oneMinusF.y * hy);
+    c = mad(left, oneMinusF.x * hx, c);
+    float4 right = historyTex.SampleLevel(s0, float2(hi.x, mid.y), 0);
+    float4 bottom = historyTex.SampleLevel(s0, float2(mid.x, hi.y), 0);
+    c = mad(centre, wc, c);
+    c = mad(right, f.x * hx, c);
+    c = mad(bottom, f.y * hy, c);
     return max(0.0f, c);
 }
 
@@ -271,17 +298,14 @@ float reprojection(float2 uv, float2 prev, float depth, float3 camOff,
     return max(1.0e-6f, magnitude(REFERENCE_SIZE * (prev - mad(old, float2(0.5f, -0.5f), 0.5f))));
 }
 
-float clip_width(float2 uv, int2 src, float3 reactive, bool active, float speed,
-                 float reproj, float2 deltaUV, float linearDepth, float tpX, uint mpW, out float edge)
+float clip_width(uint flags, float edge, float3 reactive, bool active, float speed,
+                 float reproj, float2 deltaUV, float linearDepth, float tpX, uint mpW)
 {
-    uint flags = materialFlags.Load(int3(src, 0)).y;
     float invDiv = (flags & 23u) == 16u ? 10.0f : 0.2f;
     float amount = saturate(max(reproj * invDiv, magnitude(float2(128.0f, 72.0f) * deltaUV)));
     float start = select(active, 1.0f, (mpW & 4u) ? 2.5f : 2.0f);
     float width = mad(amount, (active ? 0.5f : 1.0f) - start, start);
 
-    float4 g = edgeTex.GatherRed(s0, uv);
-    edge = saturate(10.0f * max(max(max(g.x, g.y), g.z), g.w));
     width = mad(edge, 0.5f - width, width);
     width = mad(min(tpX, width) - width, reactive.y, width);
     width = mad(0.25f - width, saturate(magnitude(sourceSize.xy * deltaUV)) * float(active), width);
@@ -342,9 +366,9 @@ float3 flicker_samples(uint start, float2 centreUV, float centreDepth, float cen
     return float3(previous, current, 1.0f - reject);
 }
 
-float3 map_history(float3 hRgb, float invNorm, float tone)
+float3 map_history(float3 hRgb, float invNorm, float tone, float historyGain)
 {
-    float histGain = asfloat(historyExposure.Load(srv_bias(2u))) * invNorm;
+    float histGain = historyGain * invNorm;
     float3 yc = rgb_to_ycocg(hRgb);
     float inv = histGain / mad(yc.x, histGain * tone, 1.0f);
     return yc * inv;
@@ -354,9 +378,6 @@ float3 blend_history(float3 histMapped, float3 mean, float3 sigma, float3 filter
                      bool inBounds, float4 bp, uint filterFlag, float limitBase,
                      float reprojFade, float width, float conf, float flickerValue)
 {
-    if (!inBounds)
-        return mean;
-
     float3 extent = mad(bp.z * sigma, width, 1.0e-8f);
     float3 delta = histMapped - mean;
     float3 ad = abs(delta);
@@ -376,7 +397,9 @@ float3 blend_history(float3 histMapped, float3 mean, float3 sigma, float3 filter
     float restore = (blend * conf) * reprojFade;
     float kHist = amount * mad(restore, 1.0f - invR, invR);
     float kCurr = w * (1.0f - amount);
-    return mad(kHist, delta, mad(kCurr, filtered - mean, mean));
+    // Select at the end so DXC accumulates squares alongside the filter.
+    // Branching around sigma keeps all 27 colour components live until here.
+    return select(inBounds, mad(kHist, delta, mad(kCurr, filtered - mean, mean)), mean);
 }
 
 float4 unpack_mask(uint bits, uint format)
@@ -397,9 +420,8 @@ float2 unpack_mask2(uint bits, uint format)
     return float2((bits.xx >> shift) & mask) * scale;
 }
 
-float4 filter_mask4(Texture2D<float4> tex, float2 uv, float4 value, float factor)
+float4 filter_mask4(Texture2D<float4> tex, float2 uv, float4 centre, float4 value, float factor)
 {
-    float4 centre = tex.SampleLevel(s1, uv, 0);
     if (factor == 0.0f)
         return centre;
     float4 top    = tex.SampleLevel(s1, uv, 0, int2(0, -1));
@@ -411,9 +433,8 @@ float4 filter_mask4(Texture2D<float4> tex, float2 uv, float4 value, float factor
     return mad(factor, median3(value, low, high) - centre, centre);
 }
 
-float2 filter_mask2(Texture2D<float4> tex, float2 uv, float2 value, float factor)
+float2 filter_mask2(Texture2D<float4> tex, float2 uv, float2 centre, float2 value, float factor)
 {
-    float2 centre = tex.SampleLevel(s1, uv, 0).xy;
     if (factor == 0.0f)
         return centre;
     float2 top    = tex.SampleLevel(s1, uv, 0, int2(0, -1)).xy;
@@ -439,37 +460,48 @@ float pack_rgb9e5(float3 rgb)
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 {
-    uint index = (WaveReadLaneFirst(tid) & 32u) | WaveGetLaneIndex();
-    uint2 lane = uint2(index & 7u, index >> 3u);
-    int2 origin = int2(group.xy << 3u);
-    int2 pixel = origin + int2(lane);
-
     float4 mp = params[10];
     float4 tp = params[11];
     float tpX = tp.x;
     biases = ud[1].z;
     bool useLight = asuint(mp.y) != 0u;
     float toneSample = toneTex.Load(int3(0, 0, 0)).x;
-    float tone = mad(tp.y, toneSample, tp.z);
     float2 gains = asfloat(exposure.Load2(srv_bias(0u)));
 
     outputSize = params[2];
     sourceSize = params[0];
     float2 velScale = REFERENCE_SIZE * sourceSize.zw;
+
+    // Issue both uniform reads before the wave op that establishes the tile mapping.
+    uint index = (WaveReadLaneFirst(tid) & 32u) | WaveGetLaneIndex();
+    uint2 lane = uint2(index & 7u, index >> 3u);
+    int2 origin = int2(group.xy << 3u);
+    int2 pixel = origin + int2(lane);
+
     float2 pos = float2(uint2(pixel)) + 0.5f;
     precise float2 uv = outputSize.zw * pos;
     precise float2 coord = sourceSize.xy * uv;
     int2 src = int2(floor(coord));
 
-    float2 centreMotion = motion(src);
-    float centre = preload(index, lane, origin, gains.x, tone, useLight);
-    float rawCentreSpeed = max(1.0e-6f, magnitude(velScale * centreMotion));
-    float centreSpeed = saturate(rawCentreSpeed);
     float3 reactive = reactiveTex.SampleLevel(s0, uv, 0).xzw;
+    float2 centreMotion = motion(src);
+    float tone = mad(tp.y, toneSample, tp.z);
+    float centre = preload(index, lane, origin, gains.x, tone, useLight);
 
     GroupMemoryBarrierWithGroupSync();
 
     uint start = lane.x + lane.y * 10u;
+
+    // Start the mask address lookup with the material and edge reads.
+    float4 mp4 = params[4];
+    bool useMasks = asuint(mp4.z) != 0u;
+    uint flags = 0u;
+    [branch]
+    if (useMasks)
+        flags = maskFlags.Load(int3(src, 0)).y;
+    uint material = materialFlags.Load(int3(src, 0)).y;
+    float4 g = edgeTex.GatherRed(s0, uv);
+
     float best;
     int2 dilated = dilate(start, src, centre, best);
     bool active = reactive.z > 0.0f;
@@ -484,24 +516,41 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float speed = max(1.0e-6f, magnitude(velScale * mv));
 
     float4 camOff = params[3];
-    float linearDepth, edge;
+    float edge = saturate(10.0f * max(max(max(g.x, g.y), g.z), g.w));
+    float linearDepth;
     float2 deltaUV;
     float reproj = reprojection(uv, prev, depth, camOff.xyz, linearDepth, deltaUV);
-    float width = clip_width(uv, src, reactive, active, speed, reproj, deltaUV, linearDepth, tpX, asuint(params[5].w), edge);
+    float4 mp5 = params[5];
+    float width = clip_width(material, edge, reactive, active, speed, reproj, deltaUV, linearDepth, tpX, asuint(mp5.w));
 
     float bg = saturate(mad(-10.0f, speed, 1.0f)) * saturate(mad(asfloat(0xc3f9ffffu), depth, 1.0f));
     float reprojFade = saturate(mad(reproj, -2.0f, 1.0f));
 
     // The translated shader votes independently in each host wave. The
     // slow and non-sky predicates may be satisfied by different lanes.
-    bool useFlicker = useLight & WaveActiveAnyTrue(!(centreSpeed >= 1.0f))
-                               & WaveActiveAnyTrue(centre != 0.0f);
     float3 samples = 0.0f;
     [branch]
-    if (useFlicker)
+    if (useLight)
     {
-        float2 centreUV = mad(sourceSize.zw, centreMotion, uv);
-        samples = flicker_samples(start, centreUV, centre, centreSpeed, reactive, active, edge, camOff);
+        float centreSpeed = saturate(max(1.0e-6f, magnitude(velScale * centreMotion)));
+        bool useFlicker = WaveActiveAnyTrue(!(centreSpeed >= 1.0f)) & WaveActiveAnyTrue(centre != 0.0f);
+        [branch]
+        if (useFlicker)
+        {
+            float2 centreUV = mad(sourceSize.zw, centreMotion, uv);
+            samples = flicker_samples(start, centreUV, centre, centreSpeed, reactive, active, edge, camOff);
+        }
+    }
+
+    // Fetch both masks before history reconstruction. Carry only the two
+    // packed words into the filter instead of both src and prev.
+    uint bits4 = 0u, bits2 = 0u;
+    [branch]
+    if (useMasks)
+    {
+        int3 p = int3(int2(sourceSize.xy * ((flags & 128u) ? uv : prev)), 0);
+        bits4 = packedMask4.Load(p).x;
+        bits2 = packedMask2.Load(p).x;
     }
 
     // Issue history taps before neighbourhood so texture latency overlaps LDS
@@ -513,9 +562,10 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float flickNext = 0.0f;
     if (needHist)
     {
+        float historyGain = asfloat(historyExposure.Load(srv_bias(2u)));
         float invNorm;
         float4 h = history_raw(prev, invNorm);
-        histMapped = map_history(h.rgb, invNorm, tone);
+        histMapped = map_history(h.rgb, invNorm, tone, historyGain);
         flickNext = select(hasFlick, samples.z * (asfloat(0x3eaaaaabu) + h.a * invNorm), 0.0f);
     }
 
@@ -550,19 +600,16 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     float4 mask4 = 0.0f;
     float2 mask2 = 0.0f;
     [branch]
-    if (asuint(params[4].z) != 0u)
+    if (useMasks)
     {
-        uint flags = maskFlags.Load(int3(src, 0)).y;
-        int3 p = int3(int2(sourceSize.xy * ((flags & 128u) ? uv : prev)), 0);
-        uint bits4 = packedMask4.Load(p).x;
-        uint bits2 = packedMask2.Load(p).x;
-        float4 mp5 = params[5];
-        mask4 = unpack_mask(bits4, asuint(params[4].w));
+        mask4 = unpack_mask(bits4, asuint(mp4.w));
         float2 aux = unpack_mask2(bits2, asuint(mp5.x));
         if (filterFlag == 0u)
         {
-            mask4 = filter_mask4(currentMask4, uv, mask4, mp5.y);
-            mask2 = filter_mask2(currentMask2, uv, aux, mp5.z);
+            float4 centre4 = currentMask4.SampleLevel(s1, uv, 0);
+            float2 centre2 = currentMask2.SampleLevel(s1, uv, 0).xy;
+            mask4 = filter_mask4(currentMask4, uv, centre4, mask4, mp5.y);
+            mask2 = filter_mask2(currentMask2, uv, centre2, aux, mp5.z);
         }
         else
         {
