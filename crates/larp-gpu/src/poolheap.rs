@@ -458,7 +458,10 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, goes: placed in a heap or reserved with its tiles mapped
 /// (larpcity/larp#5693). `None`: it is made with memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+pub(crate) fn texture(
+    address: usize,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(Where, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -469,7 +472,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB) (larpcity/larp#5693).
 pub(crate) fn buffer_where(address: usize, size: u64) -> Option<Where> {
-    let found = place(address, &buffer_desc(size));
+    let found = place(address, &buffer_desc(size)).map(|(w, _)| w);
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -481,15 +484,17 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a placed resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const POOL_HELD_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&POOL_HELD_KEY, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -497,6 +502,24 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
             false
         }
     }
+}
+
+/// Whether host resource `resource` was placed in a pool's heap ([`hold`]):
+/// its memory is other members' too, so what it held before the title took
+/// it into use again is not what it was left with.
+pub(crate) fn pooled(resource: &ID3D12Resource) -> bool {
+    let mut size = 0u32;
+    // SAFETY: a plain query on a live object; no data is asked for, only its size.
+    let asked = unsafe { resource.GetPrivateData(&POOL_HELD_KEY, &mut size, None) };
+    held(&asked, size)
+}
+
+/// Whether a size query of private data ([`pooled`]) found some: the runtime
+/// answers it with S_OK and the size; an answer of DXGI_ERROR_MORE_DATA (the
+/// contract of a buffer too small) with a size is taken as found too.
+fn held(asked: &windows::core::Result<()>, size: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA;
+    size != 0 && asked.as_ref().map_or_else(|e| e.code() == DXGI_ERROR_MORE_DATA, |()| true)
 }
 
 /// The description of a host buffer of `size` bytes, as
@@ -522,7 +545,10 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+fn place(
+    address: usize,
+    desc: &D3D12_RESOURCE_DESC,
+) -> Option<(Where, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS)> {
     if crate::cardmem::alias_disabled() {
         return None;
     }
@@ -590,7 +616,12 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
     };
-    if !same(&place.desc, desc) {
+    let flags_ok = place.desc.Flags == desc.Flags
+        || (place.desc.Flags == (desc.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+            && clearable_uav_format(desc, true));
+    let mut base = *desc;
+    base.Flags = place.desc.Flags;
+    if !flags_ok || !same(&place.desc, &base) {
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
@@ -600,10 +631,11 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
     }
     member.layout = Some(layout.id);
     let heap = layout.heaps[place.heap].clone();
-    Some(match &place.tiles {
+    let where_ = match &place.tiles {
         Some(tiles) => Where::Tiled(heap, tiles.clone()),
         None => Where::Placed(heap, place.offset),
-    })
+    };
+    Some((where_, place.desc.Flags))
 }
 
 /// The bytes a reserved texture of `desc` takes in tiles (as the host lays
@@ -993,9 +1025,10 @@ fn try_layout(
         let first = pages.partition_point(|p| p.0 < from & !(PAGE - 1));
         pages[first..].iter().take_while(move |p| p.0 < to).map(|p| p.1)
     };
-    struct One {
+    struct One<'a> {
         address: usize,
         desc: D3D12_RESOURCE_DESC,
+        casts: &'a [u32],
         size: u64,
         alignment: u64,
         heap: usize,
@@ -1071,6 +1104,7 @@ fn try_layout(
         ones.push(One {
             address,
             desc: m.desc,
+            casts: &m.casts,
             size,
             alignment,
             heap: if one_heap { 0 } else { kind(&m.desc) },
@@ -1084,6 +1118,24 @@ fn try_layout(
         tracing::debug!(guides = kept.iter().filter(|&&k| k).count(), "alias pool: DLSS-RR guide targets kept apart");
     }
     let mut shares = policy.sharing_kept(&formats, &kept, &mut pages_of, &by_page, tiled);
+    for one in &mut ones {
+        if clearable_uav_rtv(&one.desc) {
+            let mut promoted = one.desc;
+            promoted.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            // SAFETY: a plain query on a live device.
+            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[promoted]) };
+            if info.SizeInBytes != u64::MAX && info.Alignment != 0 {
+                let castable = castable_info(host, &promoted, one.casts);
+                let in_tiles = (tiled && !whole_in_tiles(&promoted, tier)).then(|| tiled_size(host, &promoted)).flatten();
+                one.desc = promoted;
+                one.size = info.SizeInBytes.max(castable.map_or(0, |c| c.0)).max(in_tiles.unwrap_or(0));
+                one.alignment = info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64);
+                if !one_heap {
+                    one.heap = kind(&promoted);
+                }
+            }
+        }
+    }
     // Issue #215 / larpcity #1816 (hasmangreg, ivorycrayon): two alias-pool members
     // that share a console physical page usually overlap on only part of their bytes,
     // and the title reads retained bytes from the non-overlapping part even across an
@@ -2060,6 +2112,41 @@ fn incompatible_tiled_2d_pair(
     is_hdr_float_rw(a) && is_hdr_float_rw(b) && (bytes_a != bytes_b || common() < bytes_a)
 }
 
+/// Promotes eligible UAV-only alias-pool textures to `ALLOW_RENDER_TARGET` so
+/// discard-zero uses O(1) ROP `ClearRenderTargetView` instead of
+/// `CopyTextureRegion` (`LARP_POOL_CLEARABLE_UAV_RTV`, default on).
+pub(crate) fn clearable_uav_rtv(desc: &D3D12_RESOURCE_DESC) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = crate::perf_flags::env_bool_default_on(
+        &ENABLED,
+        "LARP_POOL_CLEARABLE_UAV_RTV",
+        "promote clearable alias UAVs to render targets",
+    );
+    clearable_uav_format(desc, enabled)
+        && crate::resource::s3_rtv_clear_format(desc.Dimension.0 as u32, desc.Format.0 as u32).is_some()
+}
+
+fn clearable_uav_format(desc: &D3D12_RESOURCE_DESC, enabled: bool) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    let forbidden = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    // Concrete single-plane color formats. Also query the adapter for RTV
+    // support in the resource dimension before promoting.
+    enabled
+        && matches!(desc.Dimension, D3D12_RESOURCE_DIMENSION_TEXTURE1D | D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+        && desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR
+        && desc.SampleDesc.Count == 1
+        && (desc.Flags & forbidden).0 == 0
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        && matches!(
+            desc.Format.0,
+            2..=4 | 10..=14 | 16..=18 | 24..=26 | 28 | 30..=32 | 34..=38 | 41..=43
+                | 49..=52 | 54 | 56..=59 | 61..=64
+        )
+}
+
 /// What the tiled packer places whole in its heap rather than reserving in
 /// tiles: depth and stencil, which the host refuses in tiles, and a 3D
 /// texture under the third tier (larpcity/larp#5693).
@@ -2319,7 +2406,71 @@ mod reset_tests {
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::{allowed_overlap, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout_all, PAGE};
+    use super::{allowed_overlap, clearable_uav_format, held, incompatible_float_alias, incompatible_tiled_2d_pair, tile_layout_all, PAGE};
+
+    #[test]
+    fn pooled_held_accepts_ok_and_more_data_with_nonzero_size() {
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_MORE_DATA, DXGI_ERROR_NOT_FOUND};
+        assert!(held(&Ok(()), 8));
+        assert!(held(&Err(windows::core::Error::from(DXGI_ERROR_MORE_DATA)), 8));
+        assert!(!held(&Ok(()), 0));
+        assert!(!held(&Err(windows::core::Error::from(DXGI_ERROR_MORE_DATA)), 0));
+        assert!(!held(&Err(windows::core::Error::from(DXGI_ERROR_NOT_FOUND)), 8));
+    }
+
+    #[test]
+    fn pooled_uav_promotion_requires_a_concrete_clearable_target_and_enabled_switch() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: uav,
+            ..Default::default()
+        };
+        for format in [
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            DXGI_FORMAT_R32_UINT,
+        ] {
+            desc.Format = format;
+            assert!(clearable_uav_format(&desc, true), "{format:?}");
+        }
+        for format in [
+            DXGI_FORMAT_R32_TYPELESS,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            DXGI_FORMAT_D32_FLOAT,
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_BC7_UNORM,
+            DXGI_FORMAT_NV12,
+            DXGI_FORMAT_R32G32B32_FLOAT,
+            DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM,
+            DXGI_FORMAT_UNKNOWN,
+        ] {
+            desc.Format = format;
+            assert!(!clearable_uav_format(&desc, true), "{format:?}");
+        }
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for disabled in ["0", "OFF", " false ", "no"] {
+            assert!(!clearable_uav_format(&desc, crate::perf_flags::flag_on_default_on(Some(disabled))));
+        }
+        desc.SampleDesc.Count = 2;
+        assert!(!clearable_uav_format(&desc, true));
+        desc.SampleDesc.Count = 1;
+        desc.Flags = uav | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        assert!(!clearable_uav_format(&desc, true));
+        desc.Flags = uav | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        assert!(!clearable_uav_format(&desc, true));
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        assert!(!clearable_uav_format(&desc, true));
+        desc.Flags = uav;
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!clearable_uav_format(&desc, true));
+    }
 
     #[test]
     fn shoreline_float_views_cannot_share_a_partial_allocation() {
