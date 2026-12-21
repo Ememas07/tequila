@@ -242,15 +242,16 @@ impl CopyPage {
         self.newest.submission.store(number, Relaxed);
     }
 
-    /// The drain has retired every earlier cut. Discard a stale mask
-    /// (including the whole-page first fill) instead of rearming it.
-    /// Preserve both this submission's first drain and any queued staging.
+    /// Keep older live generations separate: a replay may now share a
+    /// page with an unfinished copy on a disjoint line. Never assign the
+    /// replay that copy's earlier retirement number.
     fn recovered(&self, lines: u64, number: u64, finished: u64) {
-        if self.newest.submission.load(Relaxed) <= finished {
-            self.newest.lines.store(lines, Relaxed);
-            self.newest.submission.store(number, Relaxed);
-        } else {
+        let newest = self.newest.submission.load(Relaxed);
+        if newest >= number {
             self.newest.lines.fetch_or(lines, Relaxed);
+        } else {
+            self.queued(lines, finished);
+            self.sent(lines, number);
         }
     }
 }
@@ -477,12 +478,17 @@ fn retired(cut: u64, executed: u64, finished: u64) -> bool {
     cut == executed && cut <= finished
 }
 
-/// Under FEED and the submission lock. Reuse the same completion snapshot
-/// throughout the drain. No fence query or wait.
-pub(super) fn retired_through() -> Option<u64> {
-    let cut = CUT.load(Relaxed);
+/// After execute, normal captures can retry their original stripe tests.
+/// No cut has intervened for that suffix: cut() protects all pending
+/// scratch before advancing CUT. Only full retirement releases the prefix.
+fn replay_prefix(cut: u64, executed: u64, finished: u64, protected: usize) -> usize {
+    if retired(cut, executed, finished) { 0 } else { protected }
+}
+
+/// One completion snapshot under FEED and the submission lock.
+pub(super) fn replay_window(protected: usize) -> (u64, usize) {
     let finished = crate::host::finished();
-    retired(cut, EXECUTED.load(Acquire), finished).then_some(finished)
+    (finished, replay_prefix(CUT.load(Relaxed), EXECUTED.load(Acquire), finished, protected))
 }
 
 /// Validate a snapshot against all queued destinations including staging
@@ -716,6 +722,31 @@ mod tests {
         assert!(p.holds(4, 2) && p.holds(8, 2));
         p.sent(4, 2);
         assert!(p.holds(8, 1) && !p.holds(u64::MAX, 2));
+    }
+
+    #[test]
+    fn normal_suffix_can_retry_while_open_cut_snapshots_still_wait() {
+        let m = Marks::new(SPAN * 2);
+        m.sent([(0, (SPAN * 2) as u64)].into_iter(), 0);
+        m.wrote(SPAN, SPAN + 92, 3);
+        assert_eq!(m.check(SPAN, SPAN + 92, 3, 7), Verdict::InFlight);
+        assert_eq!(super::replay_prefix(7, 7, 4, 92), 92);
+        assert_eq!(m.check(SPAN, SPAN + 92, 4, 7), Verdict::InPlace);
+        assert_eq!(super::replay_prefix(7, 6, 7, 92), 92);
+        assert_eq!(super::replay_prefix(7, 7, 7, 92), 0);
+    }
+
+    #[test]
+    fn replay_beside_a_live_copy_keeps_its_own_retirement_number() {
+        let m = Marks::new(PAGE);
+        m.sent([(0, PAGE as u64)].into_iter(), 0);
+        m.queued(0, 1, 0);
+        m.sent([(0, 1)].into_iter(), 5);
+        m.copy[0].recovered(2, 8, 4);
+        assert_eq!(m.check(0, 1, 4, 8), Verdict::CopyPending);
+        assert_eq!(m.check(0, 1, 5, 8), Verdict::InPlace);
+        assert_eq!(m.check(64, 65, 7, 8), Verdict::CopyPending);
+        assert_eq!(m.check(64, 65, 8, 8), Verdict::InPlace);
     }
 
     #[test]

@@ -5027,13 +5027,35 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 }
 
 impl Job {
+    /// The scratch contents of a full build are private (the parallel
+    /// builder may already substitute its own allocation). Different
+    /// offsets do not change its output. Keep the old exact-match rule
+    /// for updates, which can be promoted and re-sized during recording.
+    fn equivalent_scratch(&self, prior: &Job) -> bool {
+        if self.scratch == prior.scratch {
+            return true;
+        }
+        if self.flags & PERFORM_UPDATE != 0 || self.info.ScratchDataSizeInBytes != prior.info.ScratchDataSizeInBytes
+            || self.info.ResultDataMaxSizeInBytes != prior.info.ResultDataMaxSizeInBytes
+        {
+            return false;
+        }
+        [self, prior].iter().all(|job| {
+            job.scratch.is_some_and(|(at, len)| {
+                let need = job.scratch_size(false);
+                at != 0 && at.is_multiple_of(256) && need != 0 && len >= need
+                    && disjoint_copy(at, need, job.dest, job.info.ResultDataMaxSizeInBytes)
+            })
+        })
+    }
+
     /// Adjacent requests of one native batch see the same inputs. Never
     /// carry this proof across a command, a post-build query or an allocation
     /// change. A layout signature alone says nothing about input addresses.
     fn repeats_build(&self, prior: &Job) -> bool {
         if self.dest != prior.dest
             || self.flags != prior.flags || self.top != prior.top || self.count != prior.count
-            || !self.posts.is_empty() || !prior.posts.is_empty() || self.scratch != prior.scratch
+            || !self.posts.is_empty() || !prior.posts.is_empty() || !self.equivalent_scratch(prior)
             || self.flags & ALLOW_COMPACTION != 0 || self.geom_sig != prior.geom_sig
         {
             return false;
@@ -5062,6 +5084,31 @@ impl Job {
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
     }
+}
+
+#[test]
+fn identical_full_blas_can_use_distinct_valid_scratch_only() {
+    let full = |at| {
+        let mut j = job(0x2000, Ok(Header { top: false, flags: 0, count: 0, descs: 0 })).unwrap();
+        j.scratch = Some((at, 1024));
+        j.info.ResultDataMaxSizeInBytes = 512;
+        j.info.ScratchDataSizeInBytes = 512;
+        j
+    };
+    let mut a = full(0x4000);
+    let mut b = full(0x5000);
+    assert!(a.repeats_build(&b));
+    for invalid in [None, Some((0x2000, 512)), Some((0x5001, 1024)), Some((0x5000, 511))] {
+        b.scratch = invalid;
+        assert!(!a.repeats_build(&b));
+    }
+    b.scratch = Some((0x5000, 1024));
+    b.posts.push(8);
+    assert!(!a.repeats_build(&b));
+    b.posts.clear();
+    a.flags = PERFORM_UPDATE;
+    b.flags = PERFORM_UPDATE;
+    assert!(!a.repeats_build(&b));
 }
 
 #[test]
@@ -7149,10 +7196,24 @@ struct InstanceTail {
 
 impl InstanceTail {
     fn take(self, count: u32) -> Option<(u64, Self)> {
-        let len = (u64::from(count) * 64).next_multiple_of(256);
+        let len = instance_bytes(count);
         let left = self.left.checked_sub(len)?;
         Some((self.next, Self { next: self.next.checked_add(len)?, left }))
     }
+}
+
+fn instance_bytes(count: u32) -> u64 {
+    (u64::from(count) * 64).next_multiple_of(256)
+}
+
+/// Allocate once for the whole descriptor pass when it fits a normal
+/// transient buffer. Each slice keeps its own output and BLAS snapshot.
+/// On failure retry the original per-job size, including under pressure.
+fn instance_buffer<T>(need: u64, batch: u64, mut take: impl FnMut(u64) -> Option<T>) -> Option<T> {
+    if batch > need && batch <= TRANSIENT_POOLED_MOST && let Some(buffer) = take(batch) {
+        return Some(buffer);
+    }
+    take(need)
 }
 
 /// The instance table of top-level job `k` (`count` instances), pushed onto
@@ -7167,6 +7228,7 @@ fn instance_table_for(
     table_upload: &mut Option<(Arc<Live>, InstanceUpload)>,
     k: usize,
     count: u32,
+    batch: u64,
 ) -> Option<usize> {
     let live = live(l.id());
     let upload = instance_table(table_upload, &live, |live| instance_upload(l, live))?;
@@ -7175,7 +7237,9 @@ fn instance_table_for(
     {
         (last.out.clone(), gpu, tail)
     } else {
-        let pooled = take_transient_uav(u64::from(count) * 64, true, "ray tracing instances")?;
+        let pooled = instance_buffer(instance_bytes(count), batch, |bytes| {
+            take_transient_uav(bytes, true, "ray tracing instances")
+        })?;
         // SAFETY: a live buffer. The list owns it through the last submission.
         let next = unsafe { pooled.GetGPUVirtualAddress() };
         let space = InstanceTail { next, left: pooled.cap };
@@ -7324,6 +7388,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Writes to persistent instance arrays still wait until every accepted
     // build has scratch and a destination.
     let mut table_upload = None;
+    let mut instance_budget = if coalesce_build_barriers() {
+        jobs.iter().filter(|j| j.instances.is_some()).map(|j| instance_bytes(j.count)).sum()
+    } else {
+        0
+    };
     // The builds.
     // With one global barrier per dependency boundary, skip COM clones and
     // destination deduplication under the structure map's write lock.
@@ -7396,7 +7465,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 if accepted.iter().any(|b| !b.structure.top) {
                     publish_builds(&mut accepted, &mut published_into, &mut access);
                 }
-                instance_table_for(l, tables, &mut table_upload, k, job.count)
+                // Attempt the combined lease only once, even if allocation
+                // or a table upload fails. Never retry it per rejected row.
+                instance_table_for(l, tables, &mut table_upload, k, job.count, std::mem::take(&mut instance_budget))
             } else {
                 None
             };
@@ -7777,7 +7848,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        transient += (u64::from(job.count) * 64).next_multiple_of(256);
+        transient += instance_bytes(job.count);
         // Slices from one resource are consecutive, even if some builds
         // were rejected. Transition each resource exactly once.
         if written.last() != Some(&table.out) {
@@ -7845,6 +7916,19 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             (jobs[*k].top, d.DestAccelerationStructureData, m)
         });
         let independent = coalesce && descs.len() > 1 && ordered_builds(ranges, base);
+        // Put the longest TLAS on the GPU first so the smaller trees
+        // can overlap it. Only move independent builds, after instance
+        // translation and publication in title order. Never reorder
+        // refits, post-build queries, or a BLAS/TLAS dependency.
+        if independent && parallel_rt && jobs[descs[0].1].top && post.is_none()
+            && let Some(first) = largest_full_top(descs.iter().map(|(_, k, _)| {
+                let job = &jobs[*k];
+                (job.count, job.flags, !job.posts.is_empty())
+            }))
+        {
+            descs.swap(0, first);
+            build_memory.swap(0, first);
+        }
         let mut batch = (descs.len() > 1 && !independent).then(BuildBatch::default);
         for ((desc, k, slot), memory) in descs.iter_mut().zip(build_memory.iter()) {
             desc.ScratchAccelerationStructureData = memory.scratch.address(base);
@@ -8099,6 +8183,20 @@ fn ordered_disjoint(memory: &[BuildMemory]) -> bool {
         (BuildScratch::TitleAddress(a), BuildScratch::TitleAddress(b)) => a.saturating_add(pair[0].need.max(1)) <= b,
         _ => false,
     })
+}
+
+fn largest_full_top(builds: impl Iterator<Item = (u32, u32, bool)>) -> Option<usize> {
+    let (mut first, mut largest) = (0, 0);
+    for (i, (count, flags, queried)) in builds.enumerate() {
+        if queried || flags & (ALLOW_COMPACTION | PERFORM_UPDATE) != 0 {
+            return None;
+        }
+        if count > largest {
+            first = i;
+            largest = count;
+        }
+    }
+    (first != 0).then_some(first)
 }
 
 /// Sufficient proof only. Unordered or interleaved ranges, a level change and
@@ -8906,6 +9004,43 @@ mod build_batch_tests {
         assert_eq!(changed_position_views(&mut previous, [0, 2, 3, 4]), [false; 4]);
         assert_eq!(changed_position_views(&mut previous, [0, 5, 3, 6]), [false, true, false, true]);
         assert_eq!(changed_position_views(&mut previous, [0, 5, 3, 6]), [false; 4]);
+    }
+
+    #[test]
+    fn only_move_a_larger_independent_top_without_updates_or_queries() {
+        let first = |flags, query| {
+            super::largest_full_top([(4, 0, false), (500, 0, false), (500, flags, query)].into_iter())
+        };
+        assert_eq!(first(0, false), Some(1));
+        assert_eq!(first(super::PERFORM_UPDATE, false), None);
+        assert_eq!(first(super::ALLOW_COMPACTION, false), None);
+        assert_eq!(first(0, true), None);
+        assert_eq!(super::largest_full_top([(500, 0, false), (5, 0, false)].into_iter()), None);
+    }
+
+    #[test]
+    fn instance_batch_uses_one_lease_or_falls_back_to_individual_allocations() {
+        let counts = [530, 5, 1713, 600, 1];
+        let total = counts.map(super::instance_bytes).iter().sum::<u64>();
+        let first = super::instance_bytes(counts[0]);
+        let mut calls = Vec::new();
+        let bytes = super::instance_buffer(first, total, |n| { calls.push(n); Some(n) }).unwrap();
+        assert_eq!(calls, [total]);
+        let mut tail = super::InstanceTail { next: 0x10000, left: bytes };
+        for count in counts {
+            let (at, rest) = tail.take(count).unwrap();
+            assert!(at.is_multiple_of(256));
+            assert!(rest.next >= at + u64::from(count) * 64);
+            tail = rest;
+        }
+        assert_eq!(tail.left, 0);
+        calls.clear();
+        assert_eq!(super::instance_buffer(first, total, |n| {
+            calls.push(n);
+            (n == first).then_some(n)
+        }), Some(first));
+        assert_eq!(calls, [total, first]);
+        assert_eq!(super::instance_buffer(first, u64::MAX, Some), Some(first));
     }
 
     #[test]
