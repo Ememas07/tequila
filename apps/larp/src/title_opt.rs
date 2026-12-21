@@ -9,34 +9,33 @@
 //! replaces (prologues, whole instruction spans, full function bodies) before
 //! writing a single byte, and leaves the code as it was on any mismatch.
 //!
-//! In Tequila **every lever defaults OFF** (`0`) so each can be solo-screened and
-//! A/B benchmarked live before being promoted (larp-more-better v0.6.3 defaulted
-//! the first five ON):
+//! In Tequila, the **four proven bit-exact levers default ON** (`1`, each with
+//! an independent `=0` opt-out); the remaining levers stay **default OFF** (`0`),
+//! including **`LARP_FAST_TANF`** (not bit-exact):
 //!
-//! - `LARP_PSO_CACHE=1`: per-thread 2-way 128-set (256-entry) L1 cache over
-//!   `0xb5a5d0` (`gfxPsoCache::Lookup`) paired with teardown generation
+//! - `LARP_PSO_CACHE=0|1` (default `1`): per-thread 2-way 128-set (256-entry) L1
+//!   cache over `0xb5a5d0` (`gfxPsoCache::Lookup`) paired with teardown generation
 //!   tracking on `0x2482c70`, keyed on the exact 64-bit content hashes with
 //!   proven Scarlett state-table slot bounds (`blend < 512`, `ds < 270`,
-//!   `rs < 78`). `LARP_PSO_CACHE_VERIFY=1` additionally calls the original on
-//!   every hit and counts/logs parity mismatches (diagnostic; slower).
-//! - `LARP_CAS_TO_LOCK_ADD=1` (alias `LARP_RAGE_REFCOUNT_PATCH`): exact
-//!   byte-verified 44-site `[gfxContext + 0x12198]` CAS-loop replacement (`12`
+//!   `rs < 78`). `LARP_PSO_CACHE_VERIFY=1` (default `0`) additionally calls the
+//!   original on every hit and counts/logs parity mismatches (diagnostic; slower).
+//! - `LARP_CAS_TO_LOCK_ADD=0|1` (default `1`, alias `LARP_RAGE_REFCOUNT_PATCH`):
+//!   exact byte-verified 44-site `[gfxContext + 0x12198]` CAS-loop replacement (`12`
 //!   direct `LOCK ADD` on locally dead-output RVAs + `31` result-and-flag-
 //!   preserving `LOCK XADD` sequences + `1` `LOCK XADD` without trailing `cmp`
 //!   at `0x325b229`, where `0x325b257` overwrites flags before any use).
 //!   All-or-nothing: an interior-branch/unwind proof over the whole image and a
 //!   byte check of all 44 spans run before the first write.
-//! - `LARP_RT_COLLECTOR_PREFETCH=1`: four-record lookahead prefetch in the RT
-//!   scene collector's current 24-byte record segment (`rt_collector.rs`).
-//! - `LARP_FAST_SCAN_4D9D9F0=1`: native priority-ordered queue scan for the
-//!   scheduler at `0x4d9d9f0` (`priority_scan.rs`).
-//! - `LARP_FAST_SCAN_4DA9EC0=1`: AVX2 128-byte `vptest` sparse scan replacing
-//!   `0x4da9ec0`'s two qword loops (same callback order, same zeroing).
-//! - `LARP_DIV4_PATCH=1`: `0x4d9f2f8` `div rcx` (constant divisor 4, proven
-//!   from the helper and table) -> `shr eax, 2`.
-//! - `LARP_FAST_TANF=1`: IAT redirect of `tanf` to a PadÃ© [7/6] rational
-//!   (<= 1 ULP vs. the CRT in tests). Not bit-exact: keep off unless screened
-//!   for zero visual difference.
+//! - `LARP_FAST_SCAN_4DA9EC0=0|1` (default `1`): AVX2 128-byte `vptest` sparse
+//!   scan replacing `0x4da9ec0`'s two qword loops (same callback order, same zeroing).
+//! - `LARP_DIV4_PATCH=0|1` (default `1`): `0x4d9f2f8` `div rcx` (constant divisor
+//!   4, proven from the helper and table) -> `shr eax, 2`.
+//! - `LARP_RT_COLLECTOR_PREFETCH=1` (default `0`): four-record lookahead prefetch
+//!   in the RT scene collector's current 24-byte record segment (`rt_collector.rs`).
+//! - `LARP_FAST_SCAN_4D9D9F0=1` (default `0`): native priority-ordered queue scan
+//!   for the scheduler at `0x4d9d9f0` (`priority_scan.rs`).
+//! - `LARP_FAST_TANF=1` (default `0`, **keep off**): IAT redirect of `tanf` to a
+//!   Padé [7/6] rational (<= 1 ULP vs. the CRT in tests). Not bit-exact.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -1034,8 +1033,7 @@ static PSO_CACHE_VERIFY: AtomicBool = AtomicBool::new(false);
 static PSO_PARITY_OK: AtomicU64 = AtomicU64::new(0);
 static PSO_PARITY_MISMATCH: AtomicU64 = AtomicU64::new(0);
 
-fn parse_env_bool(name: &str) -> Option<bool> {
-    let v = std::env::var(name).ok()?;
+fn parse_bool_str(v: &str) -> Option<bool> {
     match v.trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "off" | "no" => Some(false),
         "1" | "true" | "on" | "yes" => Some(true),
@@ -1043,9 +1041,45 @@ fn parse_env_bool(name: &str) -> Option<bool> {
     }
 }
 
-/// Opt-in env switch: OFF when unset or unparseable.
-fn env_opt_in(name: &str) -> bool {
-    parse_env_bool(name).unwrap_or(false)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeverConfig {
+    pso_on: bool,
+    pso_verify: bool,
+    cas_on: bool,
+    div4_on: bool,
+    tanf_on: bool,
+    scan_on: bool,
+    rt_prefetch_on: bool,
+    priority_scan_on: bool,
+}
+
+impl LeverConfig {
+    fn from_lookup(mut get: impl FnMut(&str) -> Option<String>) -> Self {
+        let mut flag = |name: &str| get(name).as_deref().and_then(parse_bool_str);
+        Self {
+            pso_on: flag("LARP_PSO_CACHE").unwrap_or(true),
+            pso_verify: flag("LARP_PSO_CACHE_VERIFY").unwrap_or(false),
+            cas_on: flag("LARP_CAS_TO_LOCK_ADD")
+                .or_else(|| flag("LARP_RAGE_REFCOUNT_PATCH"))
+                .unwrap_or(true),
+            div4_on: flag("LARP_DIV4_PATCH").unwrap_or(true),
+            // Not bit-exact: keep strictly default OFF.
+            tanf_on: flag("LARP_FAST_TANF").unwrap_or(false),
+            scan_on: flag("LARP_FAST_SCAN_4DA9EC0").unwrap_or(true),
+            rt_prefetch_on: flag("LARP_RT_COLLECTOR_PREFETCH").unwrap_or(false),
+            priority_scan_on: flag("LARP_FAST_SCAN_4D9D9F0").unwrap_or(false),
+        }
+    }
+
+    fn any_enabled(self) -> bool {
+        self.pso_on
+            || self.cas_on
+            || self.div4_on
+            || self.tanf_on
+            || self.scan_on
+            || self.rt_prefetch_on
+            || self.priority_scan_on
+    }
 }
 
 #[inline(always)]
@@ -2364,36 +2398,28 @@ fn install_fast_tanf(base: usize) {
 }
 
 /// Installs the guest engine micro-architectural optimizations on the
-/// byte-verified retail Scarlett build. Every lever is opt-in (`=1`) in
-/// Tequila; see the module docs. Call after every other hook is placed and
-/// before any title thread runs (larp-more-better v0.6.3 calls it right after
-/// the spin fixes).
+/// byte-verified retail Scarlett build. The four proven bit-exact levers
+/// (`LARP_PSO_CACHE`, `LARP_CAS_TO_LOCK_ADD`, `LARP_DIV4_PATCH`,
+/// `LARP_FAST_SCAN_4DA9EC0`) default ON with `=0` opt-out; `LARP_FAST_TANF`
+/// and the other unpromoted levers stay default OFF. Call after every other
+/// hook is placed and before any title thread runs.
 pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
-    let pso_on = env_opt_in("LARP_PSO_CACHE");
-    let pso_verify = env_opt_in("LARP_PSO_CACHE_VERIFY");
-    let cas_on = parse_env_bool("LARP_CAS_TO_LOCK_ADD")
-        .or_else(|| parse_env_bool("LARP_RAGE_REFCOUNT_PATCH"))
-        .unwrap_or(false);
-    let div4_on = env_opt_in("LARP_DIV4_PATCH");
-    let tanf_on = env_opt_in("LARP_FAST_TANF");
-    let scan_on = env_opt_in("LARP_FAST_SCAN_4DA9EC0");
-    let rt_prefetch_on = env_opt_in("LARP_RT_COLLECTOR_PREFETCH");
-    let priority_scan_on = env_opt_in("LARP_FAST_SCAN_4D9D9F0");
-    PSO_CACHE_VERIFY.store(pso_verify, Ordering::Release);
+    let cfg = LeverConfig::from_lookup(|name| std::env::var(name).ok());
+    PSO_CACHE_VERIFY.store(cfg.pso_verify, Ordering::Release);
     tracing::info!(
         "larp::title_opt: LARP_PSO_CACHE={} LARP_PSO_CACHE_VERIFY={} LARP_CAS_TO_LOCK_ADD={} \
          LARP_RT_COLLECTOR_PREFETCH={} LARP_FAST_SCAN_4D9D9F0={} LARP_FAST_SCAN_4DA9EC0={} \
          LARP_DIV4_PATCH={} LARP_FAST_TANF={}",
-        u8::from(pso_on),
-        u8::from(pso_verify),
-        u8::from(cas_on),
-        u8::from(rt_prefetch_on),
-        u8::from(priority_scan_on),
-        u8::from(scan_on),
-        u8::from(div4_on),
-        u8::from(tanf_on),
+        u8::from(cfg.pso_on),
+        u8::from(cfg.pso_verify),
+        u8::from(cfg.cas_on),
+        u8::from(cfg.rt_prefetch_on),
+        u8::from(cfg.priority_scan_on),
+        u8::from(cfg.scan_on),
+        u8::from(cfg.div4_on),
+        u8::from(cfg.tanf_on),
     );
-    if !(pso_on || cas_on || div4_on || tanf_on || scan_on || rt_prefetch_on || priority_scan_on) {
+    if !cfg.any_enabled() {
         return;
     }
     if blake3_hex != TITLE_IMAGE_BLAKE3 {
@@ -2403,25 +2429,25 @@ pub fn install(blake3_hex: &str, base: usize, info: &larp_pe::ImageInfo) {
 
     TITLE_BASE.store(base, Ordering::Release);
 
-    if pso_on {
+    if cfg.pso_on {
         install_pso_cache(base);
     }
-    if cas_on {
+    if cfg.cas_on {
         install_cas_to_lock_add(base, info);
     }
-    if div4_on {
+    if cfg.div4_on {
         install_div4_patch(base);
     }
-    if tanf_on {
+    if cfg.tanf_on {
         install_fast_tanf(base);
     }
-    if scan_on {
+    if cfg.scan_on {
         install_fast_scan_4da9ec0(base);
     }
-    if rt_prefetch_on {
+    if cfg.rt_prefetch_on {
         rt_collector::install(base, info);
     }
-    if priority_scan_on {
+    if cfg.priority_scan_on {
         priority_scan::install(base, info);
     }
 }
@@ -2959,23 +2985,66 @@ mod tests {
     }
 
     #[test]
-    fn every_lever_defaults_off() {
-        for name in [
-            "LARP_PSO_CACHE",
-            "LARP_PSO_CACHE_VERIFY",
-            "LARP_CAS_TO_LOCK_ADD",
-            "LARP_RAGE_REFCOUNT_PATCH",
-            "LARP_RT_COLLECTOR_PREFETCH",
-            "LARP_FAST_SCAN_4D9D9F0",
-            "LARP_FAST_SCAN_4DA9EC0",
-            "LARP_DIV4_PATCH",
-            "LARP_FAST_TANF",
-        ] {
-            if std::env::var_os(name).is_none() {
-                assert!(!env_opt_in(name), "{name} must default off");
-                assert_eq!(parse_env_bool(name), None);
+    fn bit_exact_levers_default_on_and_fast_tanf_stays_off() {
+        let from = |vars: &[(&str, &str)]| {
+            LeverConfig::from_lookup(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_owned())
+            })
+        };
+
+        let defaults = from(&[]);
+        assert_eq!(
+            defaults,
+            LeverConfig {
+                pso_on: true,
+                pso_verify: false,
+                cas_on: true,
+                div4_on: true,
+                tanf_on: false,
+                scan_on: true,
+                rt_prefetch_on: false,
+                priority_scan_on: false,
             }
-        }
+        );
+        assert!(defaults.any_enabled());
+
+        // Independent `=0` (and false/off/no) opt-outs disable each default-ON lever.
+        let all_off = from(&[
+            ("LARP_PSO_CACHE", "0"),
+            ("LARP_CAS_TO_LOCK_ADD", "off"),
+            ("LARP_DIV4_PATCH", "false"),
+            ("LARP_FAST_SCAN_4DA9EC0", " no "),
+        ]);
+        assert!(!all_off.pso_on);
+        assert!(!all_off.cas_on);
+        assert!(!all_off.div4_on);
+        assert!(!all_off.scan_on);
+        assert!(!all_off.tanf_on);
+        assert!(!all_off.any_enabled());
+
+        // Primary CAS var wins over alias; alias still disables when primary is unset.
+        assert!(!from(&[("LARP_CAS_TO_LOCK_ADD", "0"), ("LARP_RAGE_REFCOUNT_PATCH", "1")]).cas_on);
+        assert!(from(&[("LARP_CAS_TO_LOCK_ADD", "1"), ("LARP_RAGE_REFCOUNT_PATCH", "0")]).cas_on);
+        assert!(!from(&[("LARP_RAGE_REFCOUNT_PATCH", "0")]).cas_on);
+
+        // LARP_FAST_TANF ignores unparseable values and turns on only when explicitly opted in.
+        assert!(!from(&[("LARP_FAST_TANF", "auto")]).tanf_on);
+        assert!(!from(&[("LARP_FAST_TANF", "0")]).tanf_on);
+        assert!(from(&[("LARP_FAST_TANF", "1")]).tanf_on);
+        assert!(from(&[("LARP_FAST_TANF", " YES ")]).tanf_on);
+
+        // Unparseable values on default-ON levers keep them ON; opt-in levers stay OFF.
+        let unparseable = from(&[
+            ("LARP_PSO_CACHE", "auto"),
+            ("LARP_DIV4_PATCH", ""),
+            ("LARP_FAST_SCAN_4DA9EC0", "maybe"),
+            ("LARP_PSO_CACHE_VERIFY", "auto"),
+            ("LARP_RT_COLLECTOR_PREFETCH", "auto"),
+            ("LARP_FAST_SCAN_4D9D9F0", "auto"),
+        ]);
+        assert_eq!(unparseable, defaults);
     }
 
     #[test]
