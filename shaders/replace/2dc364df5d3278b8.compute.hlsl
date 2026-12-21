@@ -362,9 +362,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     if (maxLayers > 0)
     {
         const uint   probeLimit = RAW_MAX_OFFSET - probeBase;
-        // Reuse the reciprocal of the rounded linear depth above the floor.
-        // At or below it, the reciprocal of float(1e-5) rounds to 100000.
-        const float  invSafeZ   = select(linearZ > 9.99999975e-06f, invLinearZ, 100000.0f);
+        const float  invSafeZ   = 1.0f / max(9.99999975e-06f, linearZ);
         const int    layerCap   = min(maxLayers, 4096);
 
         // Dispatch-uniform grid arithmetic shared by all cells and layers.
@@ -421,8 +419,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
                 float wNormalSpatial = (ndot * ndot) * wSpatial;
                 float2 pNdc = float2(mad(pUV.x, 2.0f, -1.0f), mad(pUV.y, -2.0f, 1.0f));
                 float3 pPos = reconstruct_ray(pNdc, cam.cam8.zw, cam.cam24, cam.cam40) * pZ;
-                // The square discards the sign of the plane distance.
-                float pPlaneD = (dot(pPos, N) + negPlaneD) * invLinearZ;
+                float pPlaneD = abs(dot(pPos, N) + negPlaneD) * invLinearZ;
                 float wPlane = exp2(-500000.0f * (pPlaneD * pPlaneD));
                 float wDepth = saturate(mad(-1.33333337f, absDz * invSafeZ, 1.0f));
                 float w = wNormalSpatial * wPlane * wDepth;
@@ -587,10 +584,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         diffIrr = (shAcc * INV_PI) * expCur.x;
     }
 
-    // Keep only the full-resolution ray across both loops. Rematerialize
-    // the rounded product here before subtracting the camera origin.
-    float3 tailPos = mad(rayDir, linearZ, 0.0f);
-    float3 worldPos = tailPos - asfloat(cbCam_d[12].xyz);
+    // The nine ray coefficients are contiguous at +16. Depth parameters are dead.
+    float4 cam16 = asfloat(camBuf.Load4(camBias + 16u));
+    float4 cam32 = asfloat(camBuf.Load4(camBias + 32u));
+    float3 camZ = float3(cam32.zw, asfloat(camBuf.Load(camBias + 48u)));
+    float3 tailRay = reconstruct_ray(fullNdc, cam16.xy, float4(cam16.zw, cam32.xy), camZ);
+    float3 worldPos = tailRay * linearZ - asfloat(cbCam_d[12].xyz);
 
     // Heightfield tint (sampled here rather than carried; its waits overlap the sky step).
     float  hfMinZ = asfloat(envBuf.Load(envBias + 1744u));
@@ -693,13 +692,12 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     // Probe coordinates, depth and camera Z coefficients die here.
     if (isEvenPix)
     {
-        // Double the 13-bit texel centers exactly here so the doubled camera
-        // scales need not stay live through the probe and SH loops.
-        float2 probePix = float2(selProbeRaw.x & 8191u, (selProbeRaw.x >> 13u) & 8191u);
-        float2 pNdc = mad(float2(cam.cam68.z, -cam.cam68.w),
-                          mad(probePix, 2.0f, 1.0f), float2(-1.0f, 1.0f));
-        float pRayZ = mad(cam.cam40.x, pNdc.x, mad(cam.cam40.y, pNdc.y, cam.cam40.z));
-        float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), tailPos.z);
+        float2 invSize = cam.cam68.zw;
+        float2 pNdc = float2(
+            mad(invSize.x + invSize.x, (float)(selProbeRaw.x & 8191u) + 0.5f, -1.0f),
+            mad(-(invSize.y + invSize.y), (float)((selProbeRaw.x >> 13u) & 8191u) + 0.5f, 1.0f));
+        float pRayZ = mad(camZ.x, pNdc.x, mad(camZ.y, pNdc.y, camZ.z));
+        float dz    = mad(-pRayZ, asfloat(selProbeRaw.y), tailRay.z * linearZ);
 
         float invRange = asfloat(cbTile_d[172].w); // +2752 .w
         // min(selectedProbe, BUF_MAX_INDEX) in select form, so the index is rebuilt here, not carried.
@@ -720,7 +718,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     if (lobes != 0u)
     {
-        float3 viewDir      = normalize(rayDir);
+        float3 viewDir      = normalize(tailRay);
         float2 invAtlasSize = asfloat(giBuf.Load2(giBias + 1812u));
         float  mipScale     = asfloat(cbMain_d[16].y); // +256 .y
         float3 pN           = decode_norm8x3(selProbeRaw.z);
