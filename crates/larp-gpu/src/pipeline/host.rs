@@ -1305,7 +1305,7 @@ impl HostPipeline {
                     translation(s, q, fallback, lean.of(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
-        let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
+        let mut shared_sys_srvs = smallvec::SmallVec::<[(u8, u32); 4]>::new();
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -1315,7 +1315,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(stages.len());
         for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let first_param = params.len();
             let stage_lean = lean.of(i);

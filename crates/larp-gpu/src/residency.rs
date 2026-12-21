@@ -221,6 +221,7 @@ struct PagingFence {
 }
 
 type Pageables = SmallVec<[Option<ID3D12Pageable>; 1]>;
+type Retired = SmallVec<[Pageables; 4]>;
 type WaitedQueues = SmallVec<[usize; 2]>;
 
 /// Keep the entire enqueue alive until its single fence signals. Record a wait only
@@ -413,7 +414,7 @@ fn retire(p: &mut Paging, index: usize) -> Pageables {
 
 /// Takes the entries whose fence came out of the table, their fences back
 /// for the next enqueues.
-fn prune(p: &mut Paging, retired: &mut Vec<Pageables>) {
+fn prune(p: &mut Paging, retired: &mut Retired) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
@@ -494,7 +495,7 @@ pub(crate) fn gate(queue: &ID3D12CommandQueue, index: Option<usize>) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
-    let mut retired = Vec::new(); // Release COM references outside the paging lock.
+    let mut retired = Retired::new(); // Release COM references outside the paging lock.
     let key = queue.as_raw() as usize;
     let mut p = paging();
     prune(&mut p, &mut retired);
@@ -592,7 +593,7 @@ pub(crate) fn settle(resource: &ID3D12Resource, title_slot: bool) -> Result<(), 
 
 #[inline(never)]
 fn settle_pending(resource: &ID3D12Resource, title_slot: bool) -> Result<(), Option<PublicationFence>> {
-    let mut retired = Vec::new(); // Released after the paging lock.
+    let mut retired = Retired::new(); // Released after the paging lock.
     let key = resource.as_raw() as usize;
     let wait = {
         let mut p = paging();

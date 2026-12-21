@@ -5205,25 +5205,39 @@ pub(crate) fn placed_pages(chunks: &[(usize, usize)]) -> Vec<(usize, usize)> {
         }
         ranges.push((at, at + len));
     }
+    let shared = whole_pages(&mut ranges, SMALL);
+    add(SHARED_BYTES, shared as u64);
+    ranges
+}
+
+fn whole_pages(ranges: &mut Vec<(usize, usize)>, page: usize) -> usize {
     ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (a, b) in ranges {
-        match merged.last_mut() {
-            Some(last) if a <= last.1 => last.1 = last.1.max(b),
-            _ => merged.push((a, b)),
+    // Merge before rounding so adjacent notes can cover a page together.
+    ranges.dedup_by(|next, prev| {
+        if next.0 > prev.1 {
+            return false;
         }
-    }
-    let noted: usize = merged.iter().map(|&(a, b)| b - a).sum();
-    let pages: Vec<(usize, usize)> = merged
-        .into_iter()
-        .filter_map(|(a, b)| {
-            let (a, b) = (a.next_multiple_of(SMALL), b / SMALL * SMALL);
-            (a < b).then_some((a, b))
-        })
-        .collect();
-    let given: usize = pages.iter().map(|&(a, b)| b - a).sum();
-    add(SHARED_BYTES, (noted - given) as u64);
-    pages
+        prev.1 = prev.1.max(next.1);
+        true
+    });
+    let mut shared = 0;
+    ranges.retain_mut(|(a, b)| {
+        shared += *b - *a;
+        *a = a.next_multiple_of(page);
+        *b = *b / page * page;
+        shared -= b.saturating_sub(*a);
+        *a < *b
+    });
+    shared
+}
+
+#[test]
+fn whole_pages_merges_touching_notes_but_preserves_holes() {
+    let mut ranges = vec![(12, 22), (2, 10), (10, 14), (4, 6), (23, 24), (24, 32), (35, 37)];
+    let ptr = ranges.as_ptr();
+    assert_eq!(whole_pages(&mut ranges, 8), 15);
+    assert_eq!(ranges, [(8, 16), (24, 32)]);
+    assert_eq!(ranges.as_ptr(), ptr);
 }
 
 /// Bytes of loaded textures' pages given up since the start ([`given_up`]),

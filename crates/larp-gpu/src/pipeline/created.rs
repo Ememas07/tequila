@@ -91,7 +91,7 @@ const INPUT_LAYOUT: u32 = 12;
 /// One creation, taken down while the title's description is read.
 pub(crate) struct Record {
     /// Per shader: its stage's number, then its container hash.
-    shaders: Vec<u8>,
+    shaders: smallvec::SmallVec<[u8; 32]>,
     count: u8,
     /// The subobjects of a stream, each as its type, its length and its
     /// data; `None` for a description that is no stream.
@@ -100,7 +100,7 @@ pub(crate) struct Record {
 
 impl Record {
     pub(crate) fn new(stream: bool) -> Record {
-        Record { shaders: Vec::new(), count: 0, state: stream.then(Vec::new) }
+        Record { shaders: smallvec::SmallVec::new(), count: 0, state: stream.then(Vec::new) }
     }
 
     pub(crate) fn shader(&mut self, s: &Shader) {
@@ -119,21 +119,26 @@ impl Record {
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
-        let mut data = Vec::new();
+        let start = state.len();
+        state.extend_from_slice(&kind.to_le_bytes());
+        // Write directly into the stream and fill in the variable payload
+        // length afterwards. Offsets stay valid across reallocations.
+        state.extend_from_slice(&0u32.to_le_bytes());
         if kind == INPUT_LAYOUT {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
             unsafe {
                 let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
                 if layout.pInputElementDescs.is_null() {
+                    state.truncate(start);
                     return;
                 }
                 let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
-                data.extend_from_slice(&layout.NumElements.to_le_bytes());
+                state.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
-                    data.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                    data.extend_from_slice(name);
+                    state.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    state.extend_from_slice(name);
                     for field in [
                         e.SemanticIndex,
                         e.Format.0 as u32,
@@ -142,17 +147,16 @@ impl Record {
                         e.InputSlotClass.0 as u32,
                         e.InstanceDataStepRate,
                     ] {
-                        data.extend_from_slice(&field.to_le_bytes());
+                        state.extend_from_slice(&field.to_le_bytes());
                     }
                 }
             }
         } else {
             // SAFETY: the caller's subobject; its data begins at +4.
-            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
+            state.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
         }
-        state.extend_from_slice(&kind.to_le_bytes());
-        state.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        state.extend_from_slice(&data);
+        let len = (state.len() - start - 8) as u32;
+        state[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
     }
 
     fn body(&self) -> Vec<u8> {
@@ -1549,6 +1553,34 @@ mod stream_tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    #[test]
+    fn recorded_subobjects_keep_lengths_and_skip_null_layouts() {
+        let mut record = Record::new(true);
+        let mask = [9u32, 42];
+        let element = D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: windows::core::PCSTR(c"POSITION".as_ptr().cast()),
+            ..Default::default()
+        };
+        // Use a repr(C) stream header so the layout starts at byte eight.
+        #[repr(C)]
+        struct Layout(u64, D3D12_INPUT_LAYOUT_DESC);
+        let mut stream = Layout(INPUT_LAYOUT as u64, D3D12_INPUT_LAYOUT_DESC::default());
+        // SAFETY: the two complete subobjects and semantic name live through recording.
+        unsafe {
+            record.subobject(9, mask.as_ptr().cast(), std::mem::size_of_val(&mask));
+            record.subobject(INPUT_LAYOUT, std::ptr::from_ref(&stream).cast(), size_of::<Layout>());
+            stream.1.pInputElementDescs = &element;
+            stream.1.NumElements = 1;
+            record.subobject(INPUT_LAYOUT, std::ptr::from_ref(&stream).cast(), size_of::<Layout>());
+        }
+        let mut expected = subobject(9, &42u32.to_le_bytes());
+        let mut data = [1u32.to_le_bytes(), 8u32.to_le_bytes()].concat();
+        data.extend_from_slice(b"POSITION");
+        data.extend_from_slice(&[0; 24]);
+        expected.extend(subobject(INPUT_LAYOUT, &data));
+        assert_eq!(record.state.unwrap(), expected);
     }
 
     #[test]

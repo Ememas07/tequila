@@ -1155,12 +1155,15 @@ struct Zeroer {
     flight: Option<Flight>,
 }
 
+type ZeroRanges = smallvec::SmallVec<[(Arc<Slab<ID3D12Heap>>, u64, u64); 4]>;
+type ZeroBuffers = smallvec::SmallVec<[ID3D12Resource; 4]>;
+
 /// A batch on the queue: its fence value, its ranges, and the buffers
 /// placed over them, let go when it is done.
 struct Flight {
     value: u64,
-    ranges: Vec<(Arc<Slab<ID3D12Heap>>, u64, u64)>,
-    buffers: Vec<ID3D12Resource>,
+    ranges: ZeroRanges,
+    buffers: ZeroBuffers,
 }
 
 /// `[at, at + len)` of `slab` goes back to its ranges to zero.
@@ -1267,8 +1270,8 @@ impl Zeroer {
     /// [`ZERO_BATCH`] bytes. `false` if the queue failed.
     fn start(&mut self, dirty: Vec<Arc<Slab<ID3D12Heap>>>) -> bool {
         let Some(host) = crate::host::host() else { return true };
-        let mut ranges = Vec::new();
-        let mut buffers = Vec::new();
+        let mut ranges = ZeroRanges::new();
+        let mut buffers = ZeroBuffers::new();
         let mut left = ZERO_BATCH;
         for slab in dirty {
             if left == 0 {

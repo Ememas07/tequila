@@ -309,6 +309,11 @@ impl<'a, T> FreeList<'a, T> {
         let entry = if self.slots.len() == 1 {
             self.slots[0].take()
         } else {
+            // Reservations cover local and shared slots. Zero lets us skip
+            // the whole ring. A concurrent return can serve the next take.
+            if self.idle.load(Relaxed) == 0 {
+                return None;
+            }
             let end = self.newest.load(Relaxed) + 1;
             (0..end).rev().chain((end..self.slots.len()).rev()).find_map(|i| {
                 let entry = self.slots[i].take()?;
