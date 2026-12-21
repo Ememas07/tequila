@@ -276,16 +276,30 @@ impl Mapping {
             view::transient(section, &window);
             return;
         }
+        // A boundary-crossing hint can submit both cached pieces with
+        // one kernel transition. Keep their views alive through the call.
+        use windows_sys::Win32::System::Memory::{PrefetchVirtualMemory, WIN32_MEMORY_RANGE_ENTRY};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut held = [None, None];
+        let mut ranges = [WIN32_MEMORY_RANGE_ENTRY::default(); 2];
+        let mut count = 0;
         for (start, at, len) in window.pieces() {
-            match self.view(section, size, start) {
-                // SAFETY: the piece lies in the view (`Window::pieces`), which
-                // this reference keeps mapped through the call.
-                Some(v) => unsafe { view::prefetch(v.at.byte_add((at - start) as usize), len) },
-                None => {
-                    let skip = at % GRANULARITY;
-                    view::transient(section, &Window { base: at - skip, skip: skip as usize, len });
-                }
+            if let Some(v) = self.view(section, size, start) {
+                // SAFETY: Window::pieces confines each range to its view.
+                ranges[count] = WIN32_MEMORY_RANGE_ENTRY {
+                    VirtualAddress: unsafe { v.at.byte_add((at - start) as usize) },
+                    NumberOfBytes: len,
+                };
+                held[count] = Some(v);
+                count += 1;
+            } else {
+                let skip = at % GRANULARITY;
+                view::transient(section, &Window { base: at - skip, skip: skip as usize, len });
             }
+        }
+        if count != 0 {
+            // SAFETY: held owns each mapping in the initialized prefix.
+            unsafe { PrefetchVirtualMemory(GetCurrentProcess(), count, ranges.as_ptr(), 0) };
         }
     }
 

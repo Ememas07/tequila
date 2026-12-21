@@ -258,7 +258,7 @@ impl PoolState {
     }
 }
 
-fn state(i: usize, force: bool) -> Option<PoolState> {
+fn state(i: usize, mode: Mode, spill: u32, measure: bool) -> Option<PoolState> {
     if !POOLS_OK.load(Relaxed) || i > 3 {
         return None;
     }
@@ -275,7 +275,10 @@ fn state(i: usize, force: bool) -> Option<PoolState> {
         }
         // Pools 2 and 3 can only be spill destinations. Their own queue
         // depths never enter the main thread's wake policy.
-        let queued = if i < 2 {
+        // A saturated linked demand already targets every worker. Only
+        // diagnostics still need local queue depths in this case.
+        let all = mode == Mode::All;
+        let queued = if i < 2 && (measure || (!all && spill < n)) {
             // Pool 0 can also fill one linked pool. Beyond that even an
             // entirely idle pair is covered, so skip the remaining levels.
             let limit = if i == 0 { n + MAX_WORKERS } else { n };
@@ -287,7 +290,7 @@ fn state(i: usize, force: bool) -> Option<PoolState> {
         } else {
             0
         };
-        Some(PoolState::sample(n, queued, force, || {
+        Some(PoolState::sample(n, queued, all || spill != 0, || {
             (0..n as usize).map(|k| live_u32(workers + k * 0x40 + 0x10).min(1)).sum()
         }))
     }
@@ -325,7 +328,8 @@ unsafe extern "C" fn wait_entered(regs: *mut Regs) {
             ((graph + 0xb0) as *const u32).read_unaligned(),
         )
     };
-    let ret_off = ret.wrapping_sub(BASE.load(Relaxed) as u64);
+    // Only identification needs the return offset.
+    let ret_off = if main == 0 { ret.wrapping_sub(BASE.load(Relaxed) as u64) } else { 0 };
     entered(graph, ret_off, count, nodes, start, main, tid);
 }
 
@@ -399,7 +403,7 @@ fn entered(graph: u64, ret_off: u64, count: u32, nodes: u32, start: Option<u64>,
 
 fn pool_plan(m: Mode, measure: bool) -> [(usize, u32); 3] {
     let mut plan = [(0usize, 0u32); 3];
-    let first = state(0, m == Mode::All);
+    let first = state(0, m, 0, measure);
     let mut spill = [0u32; 4];
     if m == Mode::Queued && let Some(p) = first {
         let excess = (p.busy + p.queued).saturating_sub(p.n);
@@ -419,7 +423,7 @@ fn pool_plan(m: Mode, measure: bool) -> [(usize, u32); 3] {
             }
         }
     }
-    let s = [first, state(1, m == Mode::All || spill[1] != 0)];
+    let s = [first, state(1, m, spill[1], measure)];
     if measure && s[0].is_some_and(|p| p.queued > 0) {
         C.queued0.fetch_add(1, Relaxed);
     }
@@ -436,7 +440,7 @@ fn pool_plan(m: Mode, measure: bool) -> [(usize, u32); 3] {
             }
             s[i]
         } else if excess > 0 {
-            state(i, true)
+            state(i, m, excess, measure)
         } else {
             continue;
         };

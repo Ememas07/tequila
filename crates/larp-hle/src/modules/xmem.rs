@@ -1630,15 +1630,20 @@ fn commit(base: usize, len: usize, slice: &Slice) -> Result<(), u32> {
     if !slice.section.4 {
         return Ok(());
     }
-    let masks = commit_masks(slice.index, len.div_ceil(PAGE));
+    let mut masks = commit_masks(slice.index, len.div_ceil(PAGE));
     let committed = &slice.section.1;
-    if masks.clone().all(|(word, mask)| committed[word].load(Acquire) & mask == mask) {
+    // Bits only transition to committed. A growing view need not write
+    // back the already committed prefix after the host call succeeds.
+    let Some((first, missing)) = masks.find(|&(word, mask)| committed[word].load(Acquire) & mask != mask) else {
         return Ok(());
-    }
+    };
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        committed[first].fetch_or(missing, Release);
         for (word, mask) in masks {
-            committed[word].fetch_or(mask, Release);
+            if committed[word].load(Acquire) & mask != mask {
+                committed[word].fetch_or(mask, Release);
+            }
         }
         return Ok(());
     }
@@ -1823,15 +1828,17 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // heaps and the pages it mapped); count those if this line shows the
     // title asking.
     static ASKED: CacheLine<std::sync::atomic::AtomicU64> = CacheLine(std::sync::atomic::AtomicU64::new(0));
-    let asked = ASKED.0.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
-        tracing::debug!(
-            asked = asked + 1,
-            which = _which,
-            limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
-            "title memory: the title asked how much it uses"
-        );
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        let asked = ASKED.0.fetch_add(1, Ordering::Relaxed);
+        if asked.is_multiple_of(1024) {
+            tracing::debug!(
+                asked = asked + 1,
+                which = _which,
+                limit_mb = stats.title_limit >> 20,
+                used_mb = stats.title_used >> 20,
+                "title memory: the title asked how much it uses"
+            );
+        }
     }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };

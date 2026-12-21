@@ -26,18 +26,17 @@ pub extern "system" fn GetModuleHandleA(name: *const u8) -> *mut c_void {
     if name.is_null() {
         return runtime::main_image().unwrap_or(0) as *mut c_void;
     }
-    find_module(&narrow(name), false).unwrap_or_else(|| host::get_module_handle_a(name))
+    with_narrow(name, |path| find_module(path, false)).unwrap_or_else(|| host::get_module_handle_a(name))
 }
 
 /// A NUL-terminated string from the title.
-fn narrow(text: *const u8) -> String {
+fn with_narrow<T>(text: *const u8, use_text: impl FnOnce(&str) -> T) -> T {
     // SAFETY: the title passes a NUL-terminated string.
-    unsafe { CStr::from_ptr(text.cast()) }
-        .to_string_lossy()
-        .into_owned()
+    let text = unsafe { CStr::from_ptr(text.cast()) }.to_string_lossy();
+    use_text(&text)
 }
 
-/// See [`narrow`].
+/// See [`with_narrow`].
 fn wide(text: *const u16) -> String {
     // SAFETY: the title passes a NUL-terminated string.
     unsafe {
@@ -108,7 +107,7 @@ pub extern "system" fn LoadLibraryExA(
     flags: u32,
 ) -> *mut c_void {
     if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+        && let Some(handle) = with_narrow(name, |path| find_module(path, runs_code(flags)))
     {
         return handle;
     }
@@ -258,15 +257,17 @@ fn title_log_lines(text: &str) -> impl Iterator<Item = &str> {
 fn log_title_output(text: &str) {
     // Keep one crash record, but give each line its own title prefix in the log.
     host::note_title_output(text.trim());
-    for line in title_log_lines(text) {
-        tracing::info!(target: "title", "{line}");
+    if tracing::enabled!(target: "title", tracing::Level::INFO) {
+        for line in title_log_lines(text) {
+            tracing::info!(target: "title", "{line}");
+        }
     }
 }
 
 /// Title debug output goes to our log (no debugger needs to be attached).
 pub extern "system" fn OutputDebugStringA(text: *const u8) {
     if !text.is_null() {
-        log_title_output(&narrow(text));
+        with_narrow(text, log_title_output);
     }
 }
 
@@ -405,15 +406,17 @@ fn handle(m: &HleModule) -> *mut c_void {
 fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
     // As the Windows loader does, a name without extension means a DLL.
+    let extended;
     let file = if file.contains('.') {
-        file.to_owned()
+        file
     } else {
-        format!("{file}.dll")
+        extended = format!("{file}.dll");
+        extended.as_str()
     };
     // Loads go through the title DLL loader first: it waits for a DLL that
     // another thread is still initialising, as the Windows loader lock does.
     if load {
-        match runtime::load_title_dll(&file) {
+        match runtime::load_title_dll(file) {
             Ok(Some(base)) => return Some(base as *mut c_void),
             Ok(None) => {}
             // Not the host: it would load the unpatched DLL from the title's folder.
@@ -424,12 +427,12 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
             }
         }
     }
-    if let Some(base) = runtime::image_named(&file) {
+    if let Some(base) = runtime::image_named(file) {
         return Some(base as *mut c_void);
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
-    let host_dll = HostPolicy::default().allows(&file);
-    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
+    let host_dll = HostPolicy::default().allows(file);
+    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(file)) {
         if load {
             tracing::debug!(dll = file, "pseudo module: loaded");
         }
@@ -440,7 +443,7 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     }
     // Any other host DLL (wininet, urlmon, ...) is beyond what we guard, and
     // the console does not have it.
-    refuse(&file);
+    refuse(file);
     host::set_last_error(ERROR_MOD_NOT_FOUND);
     Some(std::ptr::null_mut())
 }
