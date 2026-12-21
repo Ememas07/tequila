@@ -3,11 +3,10 @@
 //!
 //! When D3D12 refuses a heap or resource for want of card memory or Windows
 //! process commit, one re-entrancy-safe synchronous reclaim pass runs (empty
-//! small-buffer heaps and the layer's spill caches) and the allocation is tried
+//! heaps, kept textures, spill caches and free read blocks) and the allocation is tried
 //! again exactly once instead of failing (or crashing) outright.
 //!
-//! Adapted from larp-more-better v0.7.0 (`cardmem/commit.rs`, commit
-//! 862f596), GPL-3.0-or-later.
+//! Adapted from larp-more-better v0.8.0 (`cardmem/commit.rs`), GPL-3.0-or-later.
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -102,20 +101,28 @@ fn log_allowed() -> bool {
     true
 }
 
-/// One synchronous emergency reclaim pass: empty small-buffer heaps and the
-/// layer's spill caches (never the title's memory). Re-entrant calls give 0.
+/// One synchronous pass per burst. A second allocator must never wait on a
+/// reclaim that could need a lock it holds. Fence completion in host::bury
+/// owns retirement, and the texture allocator drains its empty blocks
+/// immediately after this pass, before retrying the refused allocation.
 ///
-/// Callers must not hold pool mutexes (`card_pool`, `heaps`, `rt` slabs)
-/// across this call.
+/// Callers must not hold pool mutexes (`card_pool`, `heaps`, `rt` slabs).
 pub(crate) fn reclaim_emergency() -> u64 {
-    let Some(_guard) = GivingGuard::try_enter() else {
-        return 0;
+    static RECLAIM: Mutex<()> = Mutex::new(());
+    let Some(_guard) = GivingGuard::try_enter() else { return 0 };
+    let _pass = match RECLAIM.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return 0,
     };
-    let before = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    crate::card_pool::trim(0);
-    super::trim_spill_caches();
-    let after = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    before.saturating_sub(after)
+    let current = super::fresh_figures();
+    let freed = crate::mips::trim_emergency(current);
+    // The urgent tier already covers the heap, slab and RT parts of the
+    // spill trim. Only the remaining spill caches need a separate sweep.
+    let card = super::trim::trim_urgent(current);
+    let _ = crate::pipeline::sweep_cold_now();
+    crate::detile_gpu::trim_idle();
+    freed.saturating_add(card)
 }
 
 /// Runs `attempt` and, on an OOM/commit refusal when `enabled`, runs
@@ -258,6 +265,23 @@ mod tests {
             },
         );
         assert_eq!((got, calls, reclaims), (Err(OOM), 2, 1));
+    }
+
+    #[test]
+    fn nested_refusals_do_not_reenter_reclaim_or_retry() {
+        let guard = GivingGuard::try_enter().unwrap();
+        assert_eq!(reclaim_emergency(), 0);
+        let mut calls = 0;
+        let got: Result<(), HRESULT> = retry_once_with(
+            true, "nested", 0, |e| is_oom_hresult(*e), || panic!("nested reclaim"),
+            || {
+                calls += 1;
+                Err(OOM)
+            },
+        );
+        assert_eq!((got, calls), (Err(OOM), 1));
+        drop(guard);
+        assert!(GivingGuard::try_enter().is_some());
     }
 
     #[test]

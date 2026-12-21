@@ -207,6 +207,15 @@ impl Sources for Live {
     }
 }
 
+/// Bypass periodic cooldown on a real allocation refusal. Leave the
+/// worker's tier, deadline and cold-mip cadence untouched. Over includes
+/// the RT spares and the last empty small-buffer heap.
+pub(super) fn trim_urgent(current: Option<super::Figures>) -> u64 {
+    let mut live = Live { current };
+    live.sweep();
+    live.release_empty_heaps(Tier::Over)
+}
+
 #[derive(Default)]
 struct Said {
     ticks: u64,

@@ -172,7 +172,7 @@
 //! emptied the store (in a driven run with a limit of 15 GB, 3.4 GB of kept
 //! textures went in six seconds with the use unchanged, and nothing was
 //! kept after). Looked
-//! at once a frame, where a texture is kept or a submission is sent
+//! at once a frame and again on a release after the shared sample changes
 //! ([`submission`]); the bytes dropped count as free until their textures
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
@@ -533,19 +533,23 @@ impl Pool {
     // Detach large classes first. Only blocks returned by their last owner
     // are in the free lists. Keep smaller blocks ready for the next burst.
     fn trim_idle(&mut self, now: u64) -> TrimBatch {
-        let mut removed = TrimBatch::new();
         if self.bytes <= POOL_WARM_BYTES || now.saturating_sub(*self.idle_since.get_or_insert(now)) < POOL_IDLE_MS {
-            return removed;
+            return TrimBatch::new();
         }
+        self.detach_above(POOL_WARM_BYTES)
+    }
+
+    fn detach_above(&mut self, keep: usize) -> TrimBatch {
+        let mut removed = TrimBatch::new();
         for (class, free) in self.free.iter_mut().enumerate().rev() {
-            if self.bytes <= POOL_WARM_BYTES || removed.len() == TRIM_BLOCKS {
+            if self.bytes <= keep || removed.len() == TRIM_BLOCKS {
                 break;
             }
             if free.is_empty() {
                 continue;
             }
             let cap = 1usize << (POOL_MIN_SHIFT as usize + class);
-            let count = (self.bytes - POOL_WARM_BYTES).div_ceil(cap).min(free.len()).min(TRIM_BLOCKS - removed.len());
+            let count = (self.bytes - keep).div_ceil(cap).min(free.len()).min(TRIM_BLOCKS - removed.len());
             removed.extend(free.drain(free.len() - count..).map(|at| (cap, at)));
             self.bytes -= count * cap;
         }
@@ -555,22 +559,31 @@ impl Pool {
 
 /// Called on the heap release worker. Deallocate outside the pool lock.
 pub(crate) fn trim_idle_read_pool() {
+    trim_read_pool(false);
+}
+
+// A commit refusal also gives back the warm reserve. Cap the work at
+// one pool's worth even if a concurrent reader continually returns blocks.
+fn trim_read_pool(emergency: bool) -> u64 {
     let now = crate::host::now_ms();
-    loop {
-        let Ok(mut pool) = POOL.try_lock() else { return };
-        let removed = pool.trim_idle(now);
+    let mut freed = 0;
+    while freed < POOL_BYTES {
+        let Ok(mut pool) = POOL.try_lock() else { break };
+        let removed = if emergency { pool.detach_above(0) } else { pool.trim_idle(now) };
         drop(pool);
         let full = removed.len() == TRIM_BLOCKS;
         for (cap, at) in removed {
+            freed += cap;
             let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
             // SAFETY: for_read allocated this class with this layout. Detaching
             // the returned block under the lock transfers sole ownership here.
             unsafe { std::alloc::dealloc(at as *mut u8, layout) };
         }
         if !full {
-            return;
+            break;
         }
     }
+    freed as u64
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
@@ -3245,8 +3258,8 @@ struct Store {
     /// Bytes dropped that the system may still count.
     going: PendingDrops,
     guard: crate::keptagain::Guard,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    /// Frame, shared card sample id and RAM gate at the last completed trim.
+    looked: Option<(u64, u64, bool)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
     cold_frame: Option<u64>,
@@ -3364,34 +3377,52 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// is kept. Reuse the ceiling until the frame, shared sample or RAM
+    /// tier changes. Enforce it on every keep, even within a long frame.
     fn trim(&mut self) {
         self.trim_slice(usize::MAX);
     }
 
     // Bound submission work by actual evictions across both limits. If a
     // slice runs out, leave the pressure check open for the worker.
-    fn trim_slice(&mut self, mut remaining: usize) -> bool {
+    fn trim_slice(&mut self, remaining: usize) -> bool {
         if self.kept.is_empty() {
             return true;
         }
-        let frame = crate::frame::current();
-        let refresh = self.looked != Some(frame);
-        let figures = if refresh {
+        self.trim_at(
+            remaining,
+            crate::frame::current(),
+            crate::cardmem::sample_id(),
+            KEPT_RAM_LIMITED.load(Acquire),
+            crate::cardmem::shared_sample,
+        )
+    }
+
+    fn trim_at(
+        &mut self,
+        mut remaining: usize,
+        frame: u64,
+        sample: u64,
+        ram_limited: bool,
+        read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
+    ) -> bool {
+        let refresh = self.looked != Some((frame, sample, ram_limited));
+        let (sample, figures) = if refresh {
             self.going.expire(crate::host::finished(), frame);
-            let figures = crate::cardmem::figures();
-            self.limit = kept_cap().limit(figures, self.kept_bytes, self.limit);
+            // Reading the shared sample can itself advance its id.
+            let (id, figures) = read();
+            let figures = crate::cardmem::pressure_figures(figures);
+            self.limit = kept_cap().gated_limit(figures, self.kept_bytes, self.limit, ram_limited);
             KEPT_LIMIT.store(self.limit, Relaxed);
-            figures
+            (id, figures)
         } else {
-            None
+            (sample, None)
         };
         while !self.kept.is_empty() && (self.limit == 0 || self.kept_bytes > self.limit) {
             if remaining == 0 {
                 return false;
             }
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest_with_guard(frame, self.limit != 0).is_none() {
                 break;
             }
             remaining -= 1;
@@ -3399,7 +3430,7 @@ impl Store {
         if !refresh {
             return true;
         }
-        self.looked = Some(frame);
+        self.looked = Some((frame, sample, ram_limited));
         let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             return true;
@@ -3467,7 +3498,11 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let now = self.guard.active().then(crate::keptagain::now_ms);
+        self.drop_oldest_with_guard(frame, true)
+    }
+
+    fn drop_oldest_with_guard(&mut self, frame: u64, protect: bool) -> Option<u64> {
+        let now = (protect && self.guard.active()).then(crate::keptagain::now_ms);
         // Rotate protected entries directly to the back. Visit each at
         // most once even if every remaining name has a second chance.
         for _ in 0..self.kept.len() {
@@ -3560,6 +3595,56 @@ impl Stored {
     }
 }
 
+// LMB v0.8.0 (GPL-3.0-or-later) gates large-card caching on available
+// RAM and commit. Leave Tequila's smaller-card defaults and overrides alone.
+static KEPT_RAM_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static KEPT_RAM_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn kept_ram_gate_enabled() -> bool {
+    static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool_default_on(&GATE, "LARP_KEPT_RAM_GATE", "gate the large kept mip cache on RAM and commit")
+}
+
+fn kept_ram_hysteresis(was_healthy: bool, physical: u64, available: u64, commit: u64) -> bool {
+    let (ram_floor, commit_floor) = if was_healthy { (6 << 30, 256 << 20) } else { (8 << 30, 512 << 20) };
+    physical > 30 << 30 && available >= ram_floor && commit >= commit_floor
+}
+
+/// Samples outside MIPS. One caller owns the sample until publication.
+fn sample_kept_ram() {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Relaxed);
+    if now < next || !matches!(kept_cap(), KeptCap::Default) || !kept_ram_gate_enabled()
+        || NEXT.compare_exchange(next, u64::MAX, Acquire, Relaxed).is_err()
+    {
+        return;
+    }
+    if crate::cardmem::dedicated_bytes() < 19_968 << 20 {
+        NEXT.store(now + 250, Release);
+        return;
+    }
+    // SAFETY: zeroed status with the structure's length, filled by Windows.
+    let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let before = KEPT_RAM_OK.load(Relaxed);
+    let ok = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0
+        && kept_ram_hysteresis(before, memory.ullTotalPhys, memory.ullAvailPhys, memory.ullAvailPageFile);
+    KEPT_RAM_OK.store(ok, Release);
+    KEPT_RAM_LIMITED.store(!ok, Release);
+    NEXT.store(now + 250, Release);
+    if before != ok {
+        tracing::info!(
+            large_kept_limit = ok, physical_mib = memory.ullTotalPhys >> 20,
+            available_mib = memory.ullAvailPhys >> 20, commit_mib = memory.ullAvailPageFile >> 20,
+            "kept mip levels: host memory tier changed"
+        );
+    }
+}
+
 /// Preserve cache headroom on small cards without churning evictions on
 /// larger cards. Explicit launch limits take precedence in `KeptCap`.
 fn kept_limit(f: crate::cardmem::Figures) -> u64 {
@@ -3632,6 +3717,13 @@ impl KeptCap {
         }
     }
 
+    fn gated_limit(self, figures: Option<crate::cardmem::Figures>, kept: u64, previous: u64, ram_limited: bool) -> u64 {
+        if ram_limited && matches!(self, Self::Default) {
+            return crate::cardmem::pressure_figures(figures).map_or(0, kept_limit);
+        }
+        self.limit(figures, kept, previous)
+    }
+
     fn limit(self, figures: Option<crate::cardmem::Figures>, kept: u64, previous: u64) -> u64 {
         self.limit_with_reserve(figures, kept, previous, crate::cardmem::FG_RESERVE.load(Relaxed))
     }
@@ -3643,14 +3735,12 @@ impl KeptCap {
         previous: u64,
         reserve: u64,
     ) -> u64 {
-        let Some(f) = figures else { return 0 };
+        let Some(f) = crate::cardmem::pressure_figures(figures) else { return 0 };
         let base = kept_limit(f);
         let max = match self {
             Self::Default => return roomy_kept_limit(f, kept, previous, reserve),
             Self::Manual(bytes) => return bytes,
-            Self::Auto(_) if f.budget == 0 => return 0,
             Self::Auto(max) => max,
-            Self::Vram if f.budget == 0 => return 0,
             Self::Vram => crate::texture_policy::kept_ceiling(f.budget, base),
         };
         // The card already counts kept textures. Limit growth to half the spare
@@ -3749,9 +3839,26 @@ pub(crate) fn cold_dropped_bytes() -> u64 {
     COLD_DROPPED.load(Relaxed)
 }
 
+/// Force a fresh pressure check without waiting on a thread that may be
+/// allocating inside MIPS. The independent query must not reset placement
+/// accounting or be cached under the shared sample's id.
+pub(crate) fn trim_emergency(figures: Option<crate::cardmem::Figures>) -> u64 {
+    if let Ok(mut guard) = MIPS.try_write()
+        && let Some(m) = guard.as_mut()
+        && !m.store.kept.is_empty()
+    {
+        m.store.looked = None;
+        m.store.trim_at(usize::MAX, crate::frame::current(), 0, KEPT_RAM_LIMITED.load(Acquire), || (0, figures));
+        m.store.looked = None;
+        sync_kept_bytes(m);
+    }
+    trim_read_pool(true)
+}
+
 /// Called only by the VRAM trim worker. Leave recent zooms and traversal
 /// reversals cached, as well as the user's explicit retention policy.
 pub(crate) fn trim_cold(f: crate::cardmem::Figures) {
+    sample_kept_ram();
     let warm = if f.used >= f.target() / 10 * 9 { 128 << 20 } else { 256 << 20 };
     let floor = warm.max(kept_floor());
     if kept_bytes() <= floor || !matches!(kept_cap(), KeptCap::Default) {
@@ -3779,6 +3886,7 @@ pub(crate) fn trim_cold(f: crate::cardmem::Figures) {
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
 pub(crate) fn submission() {
+    sample_kept_ram();
     // Also service a pending prefix before maintenance if a background
     // worker could not be started, even on a submission without uploads.
     if SENT.load(Acquire) != APPLIED.load(Relaxed) {
@@ -6520,9 +6628,77 @@ mod kept_limit_tests {
     }
 
     #[test]
+    fn large_kept_limit_requires_ram_and_commit_with_hysteresis() {
+        use super::kept_ram_hysteresis as healthy;
+        let ram = 32 << 30;
+        let enter = (8 << 30, 512 << 20);
+        let stay = (6 << 30, 256 << 20);
+        assert!(!healthy(false, 30 << 30, enter.0, enter.1));
+        assert!(!healthy(false, ram, enter.0 - 1, enter.1));
+        assert!(!healthy(false, ram, enter.0, enter.1 - 1));
+        assert!(healthy(false, ram, enter.0, enter.1));
+        assert!(!healthy(false, ram, stay.0, stay.1));
+        assert!(healthy(true, ram, stay.0, stay.1));
+        assert!(!healthy(true, ram, stay.0 - 1, stay.1));
+        assert!(!healthy(true, ram, stay.0, stay.1 - 1));
+        let high = card(24 * GIB, 0);
+        assert_eq!(KeptCap::Default.gated_limit(high, 0, 0, false), 2 * GIB);
+        assert_eq!(KeptCap::Default.gated_limit(high, 0, 0, true), 512 << 20);
+        assert_eq!(KeptCap::Manual(GIB).gated_limit(high, 0, 0, true), GIB);
+    }
+
+    #[test]
+    fn a_long_frame_tracks_the_sample_returned_by_the_read_and_the_ram_gate() {
+        let mut m = kept_mips(1);
+        let store = &mut m.store;
+        let high = card(24 * GIB, 0);
+        assert!(store.trim_at(32, 10, 1, false, || (2, high)));
+        assert_eq!(store.looked, Some((10, 2, false)));
+        assert!(store.trim_at(32, 10, 2, false, || panic!("sample unchanged")));
+        assert!(store.trim_at(32, 10, 2, true, || (2, high)));
+        assert_eq!(store.looked, Some((10, 2, true)));
+        assert!(store.trim_at(32, 10, 3, true, || (3, card(6 * GIB, 0))));
+        assert_eq!(store.looked, Some((10, 3, true)));
+        assert!(store.trim_at(32, 11, 3, true, || (4, high)));
+        assert_eq!(store.looked, Some((11, 4, true)));
+    }
+
+    #[test]
+    fn lost_budget_evicts_within_a_frame_even_with_a_manual_cap() {
+        for lost in [None, card(0, GIB)] {
+            for cap in [KeptCap::Default, KeptCap::Manual(GIB), KeptCap::Auto(GIB), KeptCap::Vram] {
+                assert_eq!(cap.limit(lost, GIB, GIB), 0);
+            }
+            let mut m = kept_mips(2);
+            let store = &mut m.store;
+            store.limit = GIB;
+            store.looked = Some((10, 1, false));
+            assert!(store.trim_at(1, 10, 1, false, || panic!("sample unchanged")));
+            assert!(!store.trim_at(1, 10, 2, false, || (2, lost)));
+            assert_eq!(store.limit, 0);
+            assert!(store.trim_at(1, 10, 2, false, || (2, lost)));
+            assert!(store.kept.is_empty() && store.by_name.is_empty());
+            assert_eq!(store.going.bytes, 2);
+            assert!(store.trim_at(1, 10, 3, false, || (3, card(16 * GIB, 0))));
+            assert_eq!(store.looked, Some((10, 3, false)));
+        }
+    }
+
+    #[test]
+    fn overflowing_mib_overrides_fall_back_without_wrapping() {
+        let max = u64::MAX >> 20;
+        let parse = |mb: u64| KeptCap::parse(Some(&mb.to_string()), None);
+        assert!(matches!(parse(max), KeptCap::Manual(bytes) if bytes == max << 20));
+        for mb in [max + 1, max + 2, u64::MAX] {
+            assert!(matches!(parse(mb), KeptCap::Default));
+            assert!(matches!(KeptCap::parse(Some(&mb.to_string()), Some("2")), KeptCap::Auto(_)));
+        }
+    }
+
+    #[test]
     fn empty_cache_invalidates_the_previous_scene_budget() {
         let mut m = kept_mips(0);
-        m.store.looked = Some(crate::frame::current());
+        m.store.looked = Some((crate::frame::current(), crate::cardmem::sample_id(), false));
         m.store.limit = 256 << 20;
         super::sync_kept_bytes(&mut m);
         assert_eq!((m.store.looked, m.store.limit), (None, 0));
@@ -6534,7 +6710,7 @@ mod kept_limit_tests {
         let count = SYNC_TRIM_EVICTIONS + 3;
         let mut m = kept_mips(count);
         let frame = crate::frame::current();
-        m.store.looked = Some(frame);
+        m.store.looked = Some((frame, crate::cardmem::sample_id(), false));
         let mips = RwLock::new(Some(m));
         let last = AtomicU64::new(u64::MAX);
         assert!(try_trim(&mips, &last, frame));
@@ -6802,6 +6978,23 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
+    }
+
+    #[test]
+    fn emergency_reclaim_releases_only_returned_blocks_including_the_warm_reserve() {
+        let mut pool = Pool::new();
+        let (class, cap) = class_of(4096).unwrap();
+        for at in 1..=super::TRIM_BLOCKS + 2 {
+            assert!(pool.give(class, cap, at));
+        }
+        let held = pool.take(class, cap).unwrap();
+        assert!(pool.trim_idle(u64::MAX).is_empty());
+        let first = pool.detach_above(0);
+        assert_eq!(first.len(), super::TRIM_BLOCKS);
+        assert!(first.iter().all(|&(_, at)| at != held));
+        assert_eq!(pool.bytes, cap);
+        assert_eq!(pool.detach_above(0).as_slice(), [(cap, 1)]);
+        assert_eq!(pool.bytes, 0);
     }
 
     #[test]
