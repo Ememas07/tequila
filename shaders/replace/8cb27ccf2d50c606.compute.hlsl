@@ -15,7 +15,7 @@
 //   (every tap lies inside the tile) instead of 9 texture and 9 raw reads per lane;
 // - the clamp count is reduced per wave and added once per wave; the wave-gated blocks
 //   are per-lane branches (their results are per-lane);
-// - the cell division is an integer divide (the console sequence is exact for D >= 1;
+// - the cell division preserves integer quotients (the console sequence is exact for D >= 1;
 //   D == 0 reproduces its result, max(a, 1) + 1);
 // - mad(a, b, -0) (bitwise a * b) keeps DXC from folding constant factors into products.
 //
@@ -221,6 +221,23 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     uint lsh = (shifts >> 26) & 12u;
     uint llim = 2147483584u - lsh;
 
+    uint q1, q2;
+    if (dims.z != 0u)
+    {
+        // hx and hy are exact half-integers below 8192. For D <= 8192,
+        // reciprocal and multiply rounding together shift the numerator
+        // by < 0.01, well inside the half-unit margin to any multiple of D.
+        // For larger D both quotients are strictly below one.
+        float invCell = 1.0f / float(dims.z);
+        q1 = uint(hx * invCell);
+        q2 = uint(hy * invCell);
+    }
+    else
+    {
+        q1 = max(px0, 1u) + 1u;
+        q2 = max(py0, 1u) + 1u;
+    }
+
     // First walk: the 2x2 cells around the probe, each cell's list in order.
     float a384 = 0.0f, a385 = 0.0f, a386 = 0.0f, a387 = 0.0f;
     float a388 = 0.0f;
@@ -242,9 +259,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                 float ey = asfloat(e.y);
                 if (!(ey < 0.0f))
                 {
-                    float e0 = mad(K2_255, float((e.z >> 8) & 255u), -1.0f);
-                    float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
-                    float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
                     uint key = asuint(entryKey[min(idx, 134217727u)].x);
                     uint aux = asuint(entryAux[min(idx, 134217727u)].x);
                     float hy1 = 0.5f + float((e.x >> 13) & 8191u);
@@ -257,16 +271,19 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float d464 = abs(edepth - depth);
                     // Scaling by the same positive reciprocal preserves the minimum.
                     float m476 = select(iz == 0.0f, 0.0f, min(d460, d464) * iz);
-                    float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
                     float t468 = mad(0.25f, mad(t453, t453, t448 * t448), 1.0f);
+                    float t491 = saturate(mad(m476, -4.0f, 1.0f));
+                    a391 = t491 + a391;
+                    a392 = mad(float(key), t491, a392);
+                    float e0 = mad(K2_255, float((e.z >> 8) & 255u), -1.0f);
+                    float e1 = mad(K2_255, float(e.z & 255u), -1.0f);
+                    float e2 = mad(K2_255, float((e.z >> 16) & 255u), -1.0f);
+                    float er = rsqrt(mad(e2, e2, mad(e1, e1, e0 * e0)));
                     float ez = e2 * er;
                     float ex = e0 * er;
                     float t485 = fx * ex;
-                    float t491 = saturate(mad(m476, -4.0f, 1.0f));
                     float t492 = 1.0f / t468;
                     float ew = e1 * er;
-                    a391 = t491 + a391;
-                    a392 = mad(float(key), t491, a392);
                     float t498 = mad(fz, ez, mad(fy, ew, t485));
                     float t502 = lm1(t491, t492);
                     float t507 = max(0.0f, t498);
@@ -275,9 +292,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     a393 = mad(float(aux), w720, a393);
                     if (((e.x >> 26) & 1u) != 0u && k == 0u)
                     {
+                        uint rgbe = asuint(entryRgbe[min(idx, 134217727u)].x);
                         float w529 = lm2(t502, t507);
                         a387 = mad(t502, t507, a387);
-                        uint rgbe = asuint(entryRgbe[min(idx, 134217727u)].x);
                         float ex2 = rgbeScale(rgbe);
                         // lm2 already supplies +0 and the RGBE scale is finite and positive.
                         float w547 = w529 * ex2;
@@ -307,11 +324,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     uint ox1 = min(7u, uint(mad(ou1, 4.0f, 4.0f)));
                     uint oy1 = min(7u, uint(mad(ov1, 4.0f, 4.0f)));
                     uint2 et = uint2(((idx << 3) & 2040u) | ox1, ((idx >> 5) & 134217720u) | oy1);
-                    float3 c22 = asfloat(P[22].xyz);
                     float pd = probeDist.Load(int3(et, 0)).x;
                     float3 pc = probeRgb.Load(int3(et, 0)).xyz;
                     float vY = mad(ndcY1, -2.0f, 1.0f);
                     float vX = mad(ndcX1, 2.0f, -1.0f);
+                    float3 c22 = asfloat(P[22].xyz);
                     float ewz = mad(c23.x, vX, mad(c23.y, vY, c23.z));
                     float ewy = mad(c22.x, vX, mad(c22.y, vY, c22.z));
                     float3 c21 = asfloat(P[21].xyz);
@@ -346,13 +363,18 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     // Normalize the first walk.
     float c5y = asfloat(P[5].y);
     float oneX = one.Load(int3(0, 0, 0)).x;
-    float lum = lm2(c5y, oneX);
     float ownScale = scaleB.Load<float>((shifts >> 4) & 12u);
+    float2 expo = exposure.Load<float2>(shifts & 12u);
+    float3 own = radiance.Load(int3(pixel, 0)).xyz;
+    float lum = lm2(c5y, oneX);
     bool pos394 = 0.0f < a394;
+    // The two walks accumulate at most 16384 and 4120 bounded weights.
+    // Even a zero sum gives a nonzero reciprocal (+inf). Only the
+    // numerator needs the legacy zero check for these normalizations.
     float iw394 = 1.0f / a394;
-    float g822 = lm2(ownScale, lm2(a390, iw394));
-    float g821 = lm2(ownScale, lm2(a389, iw394));
-    float g820 = lm2(ownScale, lm2(a388, iw394));
+    float g822 = lm2(ownScale, lm1(a390, iw394));
+    float g821 = lm2(ownScale, lm1(a389, iw394));
+    float g820 = lm2(ownScale, lm1(a388, iw394));
     uint b395 = asuint(a395);
     uint inv395 = asuint(1.0f / a395);
     uint ex395 = ((b395 >> 23) & 255u) - 1u;
@@ -371,8 +393,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     int r = (cellStride <= tile) ? 1 : 2;
     uint t908 = 0.0f < a395 ? uint(t862) : 0u;
     bool pos391 = 0.0f < a391;
-    float2 expo = exposure.Load<float2>(shifts & 12u);
-    float3 own = radiance.Load(int3(pixel, 0)).xyz;
     float oG = lm2(expo.x, own.y);
     float oR = lm2(expo.x, own.x);
     float oB = lm2(expo.x, own.z);
@@ -384,11 +404,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     {
         clampedCount = 0u;
         float iw387 = 1.0f / a387;
-        float n901 = lm2(ownScale, lm2(a385, iw387));
-        float n902 = lm2(ownScale, lm2(a386, iw387));
-        float n900 = lm2(ownScale, lm2(a384, iw387));
+        float n901 = lm2(ownScale, lm1(a385, iw387));
+        float n902 = lm2(ownScale, lm1(a386, iw387));
+        float n900 = lm2(ownScale, lm1(a384, iw387));
         nbr[0] = float3(n901, n902, n900); // only read when pos387
-        historyKey = lm2(a392, 1.0f / a391); // only read when pos391
+        historyKey = lm1(a392, 1.0f / a391); // only read when pos391
         uint flags = rec.z >> 24;
         bool compareKey = pos391 && (flags & 3u) != 1u && (flags & 7u) != 2u;
         historyMask = (compareKey ? 1u : 0u) | (pos387 ? 2u : 0u);
@@ -399,17 +419,6 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
 
     // Second walk: the (2r+1)^2 cells around the probe's cell. Lists of the other
     // cells contribute their first entry only.
-    uint q1, q2;
-    if (dims.z != 0u)
-    {
-        q1 = px0 / dims.z;
-        q2 = py0 / dims.z;
-    }
-    else
-    {
-        q1 = max(px0, 1u) + 1u;
-        q2 = max(py0, 1u) + 1u;
-    }
     float s968 = t908 == 0u ? 0.0625f : 0.5f;
     float2 tsz = grid.Load<float2>(1812u + ((shifts & 3u) << 2));
     float sW = s968 * W;
@@ -501,10 +510,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                     float txb = float((idx << 3) & 2040u);
                     float3 smpc = radiance.SampleLevel(smp, float2(tsz.x * (min(max(u1, 0.5f), 7.5f) + txb),
                                                                   tsz.y * (min(max(v1, 0.5f), 7.5f) + tyb)), 0.0f).xyz;
-                    float sG = lm2(expo.x, smpc.y);
-                    float sR = lm2(expo.x, smpc.x);
-                    float sB = lm2(expo.x, smpc.z);
-                    float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
+                    // Issue the conditional hit load before consuming the radiance sample.
                     float wu = 0.0f < uz ? t1145 : 0.0f;
                     float t1457 = 0.0f;
                     // Zero depth weight makes t1192 +0. Saturate maps NaN
@@ -533,6 +539,10 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
                         float occ = saturate(asfloat(0x419ffffeu) * (asfloat(0xbf733333u) + cosg));
                         t1457 = select(occ == 0.0f, 0.0f, occ * t1192);
                     }
+                    float sG = lm2(expo.x, smpc.y);
+                    float sR = lm2(expo.x, smpc.x);
+                    float sB = lm2(expo.x, smpc.z);
+                    float iw = 1.0f / mad(mad(LUM_B, sB, mad(LUM_R, sR, LUM_G * sG)), lum, 1.0f);
                     float t1462 = lm2(t1457, iw);
                     // t1145 is saturated (NaN becomes zero). Multiplication by
                     // the hemisphere's 0/1 mask is exact, and A1 starts at one.
@@ -713,9 +723,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
     float hist = max(t2256, t2282);
     float invA0 = 1.0f / A0;
     bool posA0 = 0.0f < A0;
-    float nA3 = lm2(A3, invA0);
-    float nA2 = lm2(A2, invA0);
-    float nA4 = lm2(A4, invA0);
+    float nA3 = lm1(A3, invA0);
+    float nA2 = lm1(A2, invA0);
+    float nA4 = lm1(A4, invA0);
     float g1621 = posA0 ? nA3 : A3;
     float g1622 = posA0 ? nA2 : A2;
     float g1624 = posA0 ? nA4 : A4;
@@ -725,9 +735,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         float3 rgb = nbr[0];
         float tl = mad(LUM_B, rgb.z, mad(LUM_R, rgb.x, LUM_G * rgb.y));
         float lg = log2(1.0f - t2256);
-        float vA7 = lm2(A7, invA0);
-        float vA6 = lm2(A6, invA0);
-        float vA5 = lm2(A5, invA0);
+        float vA7 = lm1(A7, invA0);
+        float vA6 = lm1(A6, invA0);
+        float vA5 = lm1(A5, invA0);
         float iw = 1.0f / mad(tl, lum, 1.0f);
         // Lane zero has exactly three taps besides the excluded origin.
         // A1 counts at most 4096 list entries plus 24 neighbours and the seed.
