@@ -675,21 +675,25 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
     ]
 }
 
-/// `LARP_TWIN_FAST` (opt-in, default off; `=1` / `on` enables): where the
-/// title's own barrier that takes a whole depth texture out of UNORDERED_ACCESS
-/// follows the pass that draws its depth plane's twin into the plane, in the
-/// same `Barrier` call, the pass leaves the texture in DEPTH_STENCIL_WRITE and
-/// the title's barrier starts from there ([`plane_pass_exit_entry`],
-/// [`fold_plane_pass_exit`]). Kept opt-in to match VODKA 0.7.7 / LMB 0.6.3
-/// conservative barrier defaults; barrier-exact `LARP_TWIN_BATCH_BARRIERS` and
-/// `LARP_TWIN_COALESCE` remain on by default.
-fn twin_fast() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_TWIN_FAST").is_ok_and(|v| {
-            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-        })
-    })
+/// Explicit LARP_TWIN_FAST still selects the broad fast path or disables
+/// folding. By default fold only a whole pass going directly into a known
+/// read or depth-test layout, retaining the full producer sync.
+fn twin_fast() -> Option<bool> {
+    static ON: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TWIN_FAST").ok().map(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    }))
+}
+
+fn automatic_plane_exit(t: &Texture) -> bool {
+    let allowed = match t.layout[1] {
+        LAYOUT_DEPTH_STENCIL_READ => ACCESS_DEPTH_STENCIL_READ,
+        LAYOUT_DEPTH_STENCIL_WRITE => ACCESS_DEPTH_STENCIL_READ | ACCESS_DEPTH_STENCIL_WRITE,
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ | LAYOUT_COPY_SOURCE => texture_access_mask(t.layout[1]),
+        _ => return false,
+    };
+    !t.ordering_boundary() && t.access[0] == ACCESS_COMMON && !t.sync.contains(&SYNC_NONE)
+        && t.access[1] & !allowed == 0
 }
 
 /// The place in `textures` (one title `Barrier` call's texture barriers)
@@ -906,6 +910,9 @@ pub(crate) struct Read {
     zero_first: Vec<Texture>,
     zero_then: Vec<Texture>,
     copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    /// Alias membership of the most recent eligible twin in this call.
+    /// Consecutive plane/mip entries share the same GetPrivateData query.
+    twin_pool: Option<(usize, bool)>,
     /// What each of `textures` says of its texture to the list
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
@@ -963,6 +970,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
+    read.twin_pool = None;
     read.says.clear();
     read.twins.clear();
     read.twin_waits.clear();
@@ -1426,7 +1434,11 @@ impl Read {
                 let _ = twin.plane_or_make();
             }
             if emit_global && scoped_twins() && pure_twin_wait(r) {
-                self.twin_waits.push(twin.clone());
+                // A scoped wait already names both UAVs, independently
+                // of how many subresources the title named.
+                if !self.twin_waits.iter().any(|t| std::sync::Arc::ptr_eq(t, &twin)) {
+                    self.twin_waits.push(twin.clone());
+                }
             } else if emit_global {
                 // The shaders' unordered access is the twin's, a texture the
                 // entry does not name: its sync and access also as a global
@@ -1436,19 +1448,29 @@ impl Read {
             // `HostList::twin_out` reports `TwinOut::colour_copied` directly,
             // and `HostList::twin_in` reports whether its copy executed, so
             // `TwinLedger` never assumes a gated-out or skipped copy ran.
-            if ledger_enabled() {
+            // The through-buffer path uploads only stencil. A validated
+            // depth-only entry can neither seed nor consume its proof.
+            // Keep the depth pass on exit, and all title dependencies.
+            // Discards still flow through the normal invalidation below.
+            let depth_only = twin.through.is_some() && depth_plane_only(self.copies[at].shape(), r.sub);
+            let copy = copy.filter(|&into| !into || !depth_only);
+            if ledger_enabled() && !depth_only {
                 let depth = &self.copies[at];
                 let range = ledger_range(depth.shape(), r.sub, twin.through.is_some(), twin.has_plane());
+                let eligible = range.is_some_and(|s| twin.copies_keep_pair(r.sub) || s[4] == 1)
+                    && ledger_access(r)
+                    && !match self.twin_pool {
+                        Some((i, pooled)) if i == at => pooled,
+                        _ => {
+                            let pooled = alias_pooled(&depth.texture);
+                            self.twin_pool = Some((at, pooled));
+                            pooled
+                        }
+                    };
                 self.twin_steps.push(TwinStep {
                     depth: resource as usize,
                     colour: twin.colour.texture.as_raw() as usize,
-                    eligible: range.is_some()
-                        // A partial stencil copy cannot prove the whole pair.
-                        // Only the stencil rectangle selected below is needed
-                        // by twin_in, even when a depth draw also ran.
-                        && (twin.copies_keep_pair(r.sub) || range.is_some_and(|s| s[4] == 1))
-                        && ledger_access(r)
-                        && !alias_pooled(&depth.texture),
+                    eligible,
                     layout: r.layout,
                     sub: range.unwrap_or(r.sub),
                     flags: r.flags,
@@ -1465,10 +1487,19 @@ impl Read {
     // Run indices refer to the original entries throughout. A joined
     // copy out reports its result to each member. Copies in are grouped
     // only after the ledger has decided which members still need work.
-    fn twin_runs(&self, into: bool, batch: bool) -> TwinRuns {
+    fn twin_runs(&self, into: bool, batch: bool, stencil: bool) -> TwinRuns {
         twin_runs(&self.twins, into, &self.twin_skip, |at, twin, other| {
-            (batch && std::sync::Arc::ptr_eq(twin, other) && twin.through.is_none() && !twin.has_plane())
-                .then(|| self.copies[at].shape())
+            if !std::sync::Arc::ptr_eq(twin, other) {
+                return None;
+            }
+            let shape = self.copies[at].shape();
+            match shape[2] {
+                1 if batch && twin.through.is_none() && !twin.has_plane() => Some(shape),
+                // The host's whole-pair tracker never covers partial
+                // stencil requests. They can share one buffer round trip.
+                2 if stencil && twin.through.is_some() => Some(shape),
+                _ => None,
+            }
         })
     }
 
@@ -1757,6 +1788,18 @@ fn copyback_groups(textures: &[Texture], buffers: &[Buffer], emit: impl FnOnce(&
     });
 }
 
+/// Host::submit appends only buffer compares after copyback, then ends
+/// this ExecuteCommandLists scope. Restore the title layout, but there
+/// is no next texture consumer to synchronize or invalidate caches for.
+/// This applies only to the tail, never to uploads or in-list brackets.
+fn finish_copyback(returns: &mut [Texture]) {
+    for t in returns {
+        debug_assert_eq!((t.sync[0], t.access[0], t.layout[0]), (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE));
+        t.sync[1] = SYNC_NONE;
+        t.access[1] = ACCESS_NO_ACCESS;
+    }
+}
+
 /// One dependency point, all staging copies, then only the texture
 /// returns. Buffer sources have no layout to restore. The submission's
 /// last fence still covers all the copies on both queue types.
@@ -1775,6 +1818,7 @@ pub(crate) fn record_copyback<'a>(
         Ok(list7) => list7,
         Err(e) => crate::host::fail(format_args!("a copyback list is no ID3D12GraphicsCommandList7 ({e})")),
     };
+    finish_copyback(from);
     // SAFETY: the submission owns this open list.
     if !to.is_empty() && crate::queues::async_compute()
         && unsafe { list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
@@ -2117,8 +2161,24 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 fn adjacent_transition(a: &Texture, b: &Texture) -> Option<Texture> {
     if a.resource != b.resource || a.sync != b.sync || a.layout != b.layout || a.access != b.access
         || a.ordering_boundary() || b.flags != 0
-        || a.sub[4..] != b.sub[4..] || a.sub[5] == 0
     {
+        return None;
+    }
+    // Matching rectangles on adjacent depth and stencil planes can
+    // share one barrier, including across folded list boundaries. Never
+    // join flat indices, different rectangles or overlapping planes.
+    if a.sub[4..] != b.sub[4..] {
+        let (lo, hi) = if a.sub[4] < b.sub[4] { (a, b) } else { (b, a) };
+        if lo.sub[4..] != [0, 1] || hi.sub[4..] != [1, 1] || lo.sub[..4] != hi.sub[..4]
+            || [0, 2].into_iter().any(|i| lo.sub[i + 1] == 0 || lo.sub[i].checked_add(lo.sub[i + 1]).is_none())
+        {
+            return None;
+        }
+        let mut joined = *lo;
+        joined.sub[5] = 2;
+        return Some(joined);
+    }
+    if a.sub[5] == 0 {
         return None;
     }
     // Descending mip chains are disjoint as well. Keep tuple order
@@ -3139,7 +3199,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             || ((discard_scope != TwinDiscard::Untouched || read.refused != 0) && list.has_twin_ledger()))
             && ledger_enabled();
         let before = ledger.then(|| list.indirect_epoch());
-        let batch = batch_direct_twins(read.twins.len(), ledger, &read.textures);
+        let (batch, stencil) = batch_twins(read.twins.len(), ledger, &read.textures);
         // `LARP_TWIN_COALESCE`: the call joins the list's pending barriers
         // as a call without twins does ([`twin_call_queues`]).
         let queues = twin_call_queues(
@@ -3156,12 +3216,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             read.twin_copied.clear();
             read.twin_copied.resize(read.twins.len(), false);
         }
-        for (indices, sub) in read.twin_runs(false, batch) {
+        for (indices, sub) in read.twin_runs(false, batch, stencil) {
             let (_, at, twin, _) = &read.twins[indices.start];
             let depth = &read.copies[*at];
-            let exit = (!list.compute && twin.plane_if_made().is_some() && sub == WHOLE && twin_fast())
+            let exit = (!list.compute && sub == WHOLE && twin.plane_if_made().is_some())
                 .then(|| plane_pass_exit_entry(&read.textures, depth.texture.as_raw()))
-                .flatten();
+                .flatten()
+                .filter(|&i| twin_fast().unwrap_or_else(|| automatic_plane_exit(&read.textures[i])));
             let out = list.twin_out(depth, twin, sub, exit.is_some());
             #[cfg(feature = "diagnostics")]
             if out.colour_copied {
@@ -3171,6 +3232,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 && let Some(entry) = exit
             {
                 fold_plane_pass_exit(&mut read.textures[entry]);
+                if twin_fast().is_none() {
+                    // Also cover the title's original before stages and
+                    // intervening work on other twins in this same call.
+                    read.textures[entry].sync[0] = SYNC_ALL;
+                }
             }
             if track_copied {
                 read.twin_copied[indices].fill(out.colour_copied);
@@ -3239,6 +3305,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 } else {
                     l.twins.step(&read.twin_steps, &read.twin_copied, |i, needed| {
                         if let Some(sub) = needed {
+                            if sub[4] == 1 && read.twins[i].3 == WHOLE && !partial_planes_enabled() {
+                                return;
+                            }
                             read.twins[i].3 = sub;
                             #[cfg(feature = "diagnostics")]
                             stats::add(stats::TWIN_TRIMMED, 1);
@@ -3252,7 +3321,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for _ in read.twin_skip.iter().filter(|&&skip| skip) {
             twin_copy_left_out();
         }
-        for (indices, sub) in read.twin_runs(true, batch) {
+        for (indices, sub) in read.twin_runs(true, batch, stencil) {
             let (_, at, twin, _) = &read.twins[indices.start];
             // Entering UNORDERED_ACCESS lets shaders write the twin afterward,
             // and a false return means the copy was gated out or skipped; in
@@ -3456,6 +3525,17 @@ fn direct_range([mips, slices, planes]: [u32; 3], sub: [u32; 6]) -> Option<[u32;
     (m.checked_add(n)? <= mips && k > 0 && s.checked_add(k)? <= slices && p == 0 && q == 1).then_some(sub)
 }
 
+// Match HostList::twin_copy's LARP_PLANE_RANGES gate. Never replace a
+// whole upload with a partial request that the host would refuse.
+fn partial_planes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_PLANE_RANGES"))
+}
+
+fn depth_plane_only([mips, slices, planes]: [u32; 3], sub: [u32; 6]) -> bool {
+    planes == 2 && sub != WHOLE && direct_range([mips, slices, 1], sub).is_some()
+}
+
 // For a two-plane texture twin_in only uploads stencil. Match the
 // mip/slice selection in record_twin_copy, including flat plane indices.
 // A depth-only twin_out can report success for a draw alone. It must
@@ -3484,8 +3564,9 @@ fn ledger_range(shape: [u32; 3], sub: [u32; 6], through: bool, plane: bool) -> O
 // when the ledger is active, as before Wave 4. A covered corner in a
 // mip/slice grid can't be trimmed by TwinSync::extend once the requests
 // have been joined into a CopyResource.
-fn batch_direct_twins(count: usize, ledger: bool, textures: &[Texture]) -> bool {
-    count > 1 && !ledger && !textures.iter().any(Texture::ordering_boundary)
+fn batch_twins(count: usize, ledger: bool, textures: &[Texture]) -> (bool, bool) {
+    let allowed = count > 1 && !textures.iter().any(Texture::ordering_boundary);
+    (allowed && !ledger, allowed)
 }
 
 fn join_direct_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
@@ -3494,13 +3575,26 @@ fn join_direct_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32;
     Some(if joined == [0, shape[0], 0, shape[1], 0, 1] { WHOLE } else { joined })
 }
 
+fn join_stencil_copies(shape: [u32; 3], a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
+    let stencil = |sub: [u32; 6]| {
+        if sub == WHOLE || (sub[1] != 0 && sub[4..] != [1, 1]) {
+            return None;
+        }
+        ledger_range(shape, sub, true, false)
+    };
+    // Even when every mip and slice is selected, keep the explicit
+    // stencil plane. WHOLE would also run a depth draw on the way out.
+    let (a, b) = (stencil(a)?, stencil(b)?);
+    adjacent_ranges(a, b).or_else(|| adjacent_ranges(b, a))
+}
+
 type TwinRuns = smallvec::SmallVec<[(std::ops::Range<usize>, [u32; 6]); 4]>;
 
 fn twin_runs<T>(
     copies: &[(bool, usize, T, [u32; 6])],
     into: bool,
     skip: &[bool],
-    direct_shape: impl Fn(usize, &T, &T) -> Option<[u32; 3]>,
+    copy_shape: impl Fn(usize, &T, &T) -> Option<[u32; 3]>,
 ) -> TwinRuns {
     let mut runs = TwinRuns::new();
     for (i, &(direction, at, ref twin, mut sub)) in copies.iter().enumerate() {
@@ -3513,8 +3607,9 @@ fn twin_runs<T>(
             if prev.end != start || prior.1 != at {
                 break;
             }
-            let Some(shape) = direct_shape(at, &prior.2, twin) else { break };
-            let Some(joined) = join_direct_copies(shape, *left, sub) else { break };
+            let Some(shape) = copy_shape(at, &prior.2, twin) else { break };
+            let join = if shape[2] == 2 { join_stencil_copies } else { join_direct_copies };
+            let Some(joined) = join(shape, *left, sub) else { break };
             start = prev.start;
             sub = joined;
             runs.pop();
@@ -3591,7 +3686,30 @@ const LEDGER_PAIRS: usize = 64;
 /// the texture is in UNORDERED_ACCESS.
 #[derive(Default, Debug)]
 struct TwinLedger {
-    clean: Vec<(usize, usize, [u32; 6])>,
+    clean: smallvec::SmallVec<[(usize, usize, [u32; 6]); 2]>,
+}
+
+// Difference of two overlapping, validated rectangles on the same plane.
+// Trim mip edges first, then slice edges of the middle.
+fn subtract(mut old: [u32; 6], sub: [u32; 6], mut keep: impl FnMut([u32; 6])) {
+    for i in [0, 2] {
+        let end = old[i] + old[i + 1];
+        let lo = old[i].max(sub[i]);
+        let hi = end.min(sub[i] + sub[i + 1]);
+        if old[i] < lo {
+            let mut left = old;
+            left[i + 1] = lo - old[i];
+            keep(left);
+        }
+        if hi < end {
+            let mut right = old;
+            right[i] = hi;
+            right[i + 1] = end - hi;
+            keep(right);
+        }
+        old[i] = lo;
+        old[i + 1] = hi - lo;
+    }
 }
 
 impl TwinLedger {
@@ -3609,15 +3727,15 @@ impl TwinLedger {
     }
 
     fn forget(&mut self, depth: usize) {
-        self.clean.retain(|&(d, _, _)| d != depth);
+        self.clean.retain(|&mut (d, _, _)| d != depth);
     }
 
-    // Reduce a direct upload only by complete edges. A partial hit
-    // inside the rectangle must not split one request into several
-    // copy/transition sequences. Never turn a whole stencil request
-    // into a partial one (the host can disable partial plane copies).
+    // Subtract every matching proof before bounding the remainder. This
+    // recognizes tiled coverage in any order. A hole never costs a second
+    // set of transitions, and a fragmented overflow keeps the full copy.
     fn needed(&self, step: &TwinStep) -> Option<[u32; 6]> {
-        let mut sub = step.sub;
+        let sub = step.sub;
+        let mut pending = smallvec::SmallVec::<[[u32; 6]; 4]>::new();
         for &(d, c, clean) in &self.clean {
             if d != step.depth || c != step.colour {
                 continue;
@@ -3625,25 +3743,33 @@ impl TwinLedger {
             if range_contains(clean, sub) {
                 return None;
             }
-            if sub[4..] != [0, 1] || clean[4..] != sub[4..] || !subresources_overlap(clean, sub) {
+            if sub == WHOLE || clean[4..] != sub[4..] || !subresources_overlap(clean, sub) {
                 continue;
             }
-            for (axis, other) in [(0, 2), (2, 0)] {
-                if clean[other] > sub[other] || clean[other] + clean[other + 1] < sub[other] + sub[other + 1] {
-                    continue;
+            if pending.is_empty() {
+                pending.push(sub);
+            }
+            for i in (0..pending.len()).rev() {
+                if subresources_overlap(pending[i], clean) {
+                    let old = pending.swap_remove(i);
+                    subtract(old, clean, |part| pending.push(part));
+                    if pending.len() > LEDGER_PAIRS {
+                        return Some(sub);
+                    }
                 }
-                let end = sub[axis] + sub[axis + 1];
-                let clean_end = clean[axis] + clean[axis + 1];
-                if clean[axis] <= sub[axis] {
-                    sub[axis] = clean_end;
-                    sub[axis + 1] = end - clean_end;
-                } else if clean_end >= end {
-                    sub[axis + 1] = clean[axis] - sub[axis];
-                }
-                break;
+            }
+            if pending.is_empty() {
+                return None;
             }
         }
-        Some(sub)
+        Some(pending.into_iter().reduce(|mut a, b| {
+            for i in [0, 2] {
+                let end = (a[i] + a[i + 1]).max(b[i] + b[i + 1]);
+                a[i] = a[i].min(b[i]);
+                a[i + 1] = end - a[i];
+            }
+            a
+        }).unwrap_or(sub))
     }
 
     // Subtract a normalized rectangle. Keep only complete strips
@@ -3656,7 +3782,7 @@ impl TwinLedger {
             return self.forget(depth);
         }
         let mut parts = smallvec::SmallVec::<[[u32; 6]; 4]>::new();
-        self.clean.retain(|&(d, c, mut old)| {
+        self.clean.retain(|&mut (d, c, old)| {
             if d != depth {
                 return true;
             }
@@ -3666,25 +3792,7 @@ impl TwinLedger {
             if !subresources_overlap(old, sub) {
                 return true;
             }
-            // Trim mip edges first, then slice edges of the middle.
-            for i in [0, 2] {
-                let end = old[i] + old[i + 1];
-                let lo = old[i].max(sub[i]);
-                let hi = end.min(sub[i] + sub[i + 1]);
-                if old[i] < lo {
-                    let mut left = old;
-                    left[i + 1] = lo - old[i];
-                    parts.push(left);
-                }
-                if hi < end {
-                    let mut right = old;
-                    right[i] = hi;
-                    right[i + 1] = end - hi;
-                    parts.push(right);
-                }
-                old[i] = lo;
-                old[i + 1] = hi - lo;
-            }
+            subtract(old, sub, |part| parts.push(part));
             false
         });
         let room = LEDGER_PAIRS - self.clean.len();
@@ -4807,6 +4915,30 @@ mod tests {
     }
 
     #[test]
+    fn depth_and_stencil_barriers_join_only_for_identical_rectangles_and_scopes() {
+        let depth = transition(1, 2);
+        let stencil = Texture { sub: [1, 1, 2, 1, 1, 1], ..depth };
+        for pair in [[depth, stencil], [stencil, depth]] {
+            let batches = pair.map(|t| Batch::new(&[], &[t]));
+            let joined = folded(&batches, true);
+            assert_eq!(joined.len(), 1);
+            let mut scratch = Vec::new();
+            let result = transition_runs(&joined[0].textures, &mut scratch);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].sub, [1, 1, 2, 1, 0, 2]);
+        }
+        for other in [
+            Texture { sub: [1, 0, 2, 1, 1, 1], ..stencil },
+            Texture { sub: [1, 1, 3, 1, 1, 1], ..stencil },
+            Texture { sub: [1, 1, 2, 1, 2, 1], ..stencil },
+            Texture { flags: BARRIER_FLAG_DISCARD, ..stencil },
+            Texture { sync: [SYNC_SPLIT, SYNC_ALL], ..stencil },
+        ] {
+            assert!(adjacent_transition(&depth, &other).is_none());
+        }
+    }
+
+    #[test]
     fn transition_runs_join_only_complete_mip_and_slice_rectangles() {
         let input = [transition(1, 2), transition(2, 2), transition(1, 3), transition(2, 3), transition(1, 4)];
         let mut scratch = Vec::new();
@@ -5204,6 +5336,27 @@ mod tests {
     }
 
     #[test]
+    fn copyback_terminal_return_keeps_layout_and_does_not_block_following_stages() {
+        let resource = std::ptr::dangling_mut();
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, 26, 27, 29] {
+            let [_, back] = bracket_range(resource, FIRST, layout, ACCESS_COPY_SOURCE).unwrap();
+            let mut returns = [back];
+            finish_copyback(&mut returns);
+            let [t] = returns;
+            assert_eq!(t.layout, [LAYOUT_COPY_SOURCE, layout]);
+            assert_eq!(t.sub, FIRST);
+            assert_eq!(t.sync, [SYNC_COPY, SYNC_NONE]);
+            assert_eq!(t.access, [ACCESS_COPY_SOURCE, ACCESS_NO_ACCESS]);
+            if layout >= 26 {
+                let compute = sanitize_compute_texture(&t);
+                assert_eq!(compute.sync, t.sync);
+                assert_eq!(compute.access, t.access);
+                assert_eq!(compute.layout, t.layout);
+            }
+        }
+    }
+
+    #[test]
     fn copyback_barriers_use_one_call_and_only_copy_sources() {
         let sources = [1usize, 2].map(|id| copyback_source(id as *mut _));
         let textures = [transition(0, 0)];
@@ -5335,6 +5488,22 @@ mod tests {
             resource: std::ptr::without_provenance_mut(resource),
             sub: WHOLE,
             flags: 0,
+        }
+    }
+
+    #[test]
+    fn automatic_exit_requires_a_known_after_scope() {
+        let mut t = depth_exit(0x10, [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_READ]);
+        t.sync = [SYNC_COPY, SYNC_DEPTH_STENCIL];
+        t.access = [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_READ];
+        assert!(automatic_plane_exit(&t));
+        for invalid in [
+            Texture { access: [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS], ..t },
+            Texture { layout: [LAYOUT_COMMON; 2], ..t },
+            Texture { sync: [SYNC_SPLIT, SYNC_DEPTH_STENCIL], ..t },
+            Texture { flags: BARRIER_FLAG_DISCARD, ..t },
+        ] {
+            assert!(!automatic_plane_exit(&invalid));
         }
     }
 
@@ -6720,6 +6889,67 @@ mod wave4_tests {
     }
 
     #[test]
+    fn stencil_batches_keep_plane_identity_holes_and_copy_results() {
+        let shape = [3, 2, 2];
+        let flat = |i| [i, 0, 0, 0, 0, 0];
+        for i in 0..=12 {
+            assert_eq!(depth_plane_only(shape, flat(i)), i < 6);
+        }
+        assert!(depth_plane_only(shape, [0, 3, 0, 2, 0, 1]));
+        for bad in [WHOLE, [0, 3, 0, 2, 0, 2], [0, 3, 0, 2, 1, 1], [0, 3, 0, 3, 0, 1]] {
+            assert!(!depth_plane_only(shape, bad));
+            assert!(join_stencil_copies(shape, bad, flat(6)).is_none());
+        }
+        let all = [0, 3, 0, 2, 1, 1];
+        for into in [true, false] {
+            let copies = [6, 7, 8, 9, 10, 11].map(|i| (into, 0, (), flat(i)));
+            let (direct, stencil) = batch_twins(copies.len(), true, &[]);
+            assert!(!direct && stencil);
+            let plan = |skip: &[bool]| twin_runs(&copies, into, skip, |_, _, _| Some(shape));
+            assert_eq!(plan(&[]).as_slice(), &[(0..6, all)]);
+            if into {
+                let runs = plan(&[false, true]);
+                assert_eq!(runs.as_slice(), &[(0..1, flat(6)), (2..3, flat(8)), (3..6, [0, 3, 1, 1, 1, 1])]);
+            }
+        }
+        assert!(join_stencil_copies(shape, flat(5), flat(6)).is_none());
+        assert!(join_stencil_copies(shape, [0, 1, 0, 1, 0, 2], flat(7)).is_none());
+        assert_eq!(join_stencil_copies(shape, flat(7), flat(6)), Some([0, 2, 0, 1, 1, 1]));
+    }
+
+    #[test]
+    fn fragmented_clean_planes_exclude_exactly_the_proved_edges() {
+        for plane in [0, 1] {
+            let rect = |i: u32| [i % 3, 1, i / 3, 1, plane, 1];
+            let request = TwinStep { depth: DEPTH, colour: OTHER, eligible: true,
+                layout: [SRV, UAV], sub: [0, 3, 0, 2, plane, 1], flags: 0, twin: Some((true, 0)) };
+            for clean in 0..64 {
+                let mut ledger = TwinLedger::default();
+                for i in [4, 2, 0, 5, 1, 3] {
+                    if clean & (1 << i) != 0 {
+                        ledger.synced(DEPTH, OTHER, rect(i));
+                    }
+                }
+                let needed = ledger.needed(&request);
+                assert_eq!(needed.is_none(), clean == 63);
+                if let Some(r) = needed {
+                    assert_eq!(r[4..], [plane, 1]);
+                    for i in 0..6 {
+                        if clean & (1 << i) == 0 {
+                            assert!(range_contains(r, rect(i)));
+                        }
+                    }
+                    for axis in [0, 2] {
+                        for edge in [r[axis], r[axis] + r[axis + 1] - 1] {
+                            assert!((0..6).any(|i| rect(i)[axis] == edge && clean & (1 << i) == 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn direct_copies_join_only_complete_valid_one_plane_rectangles() {
         let shape = [3, 2, 1];
         let flat = |i| [i, 0, 0, 0, 0, 0];
@@ -6746,7 +6976,7 @@ mod wave4_tests {
         let shape = [2, 2, 1];
         let copies = [0, 1, 2, 3].map(|i| (false, 0, (), [i, 0, 0, 0, 0, 0]));
         let plan = |ledger| {
-            let batch = batch_direct_twins(copies.len(), ledger, &[]);
+            let (batch, _) = batch_twins(copies.len(), ledger, &[]);
             twin_runs(&copies, false, &[], |_, _, _| batch.then_some(shape))
         };
         assert_eq!(plan(false).as_slice(), &[(0..4, WHOLE)]);
