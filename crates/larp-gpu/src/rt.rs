@@ -5049,7 +5049,7 @@ impl Job {
         })
     }
 
-    /// Adjacent requests of one native batch see the same inputs. Never
+    /// Requests in one native batch see the same input buffers. Never
     /// carry this proof across a command, a post-build query or an allocation
     /// change. A layout signature alone says nothing about input addresses.
     fn repeats_build(&self, prior: &Job) -> bool {
@@ -5083,6 +5083,12 @@ impl Job {
 
     fn scratch_size(&self, updating: bool) -> u64 {
         if updating { self.info.UpdateScratchDataSizeInBytes } else { self.info.ScratchDataSizeInBytes }
+    }
+
+    fn same_block_build(&self, prior: &Job) -> bool {
+        self.repeats_build(prior) && matches!((&self.placement, &prior.placement),
+            (Placement::Block { resource: a, capacity: x, .. }, Placement::Block { resource: b, capacity: y, .. })
+            if a == b && x == y)
     }
 }
 
@@ -6100,8 +6106,10 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
-    let mut copies = Vec::new();
-    for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
+    let geometries = count.min(MOST_GEOMETRIES) as usize;
+    job.geometries.reserve_exact(geometries);
+    let mut copies = Vec::with_capacity(2 * geometries);
+    for i in 0..geometries as u64 {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
@@ -6132,11 +6140,24 @@ fn job(dest: u64, inputs: Result<Header, Refusal>) -> Option<Job> {
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
+    let stand_in = ready.empty_gpu;
+    let size = |geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]| {
+        let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+        let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, geometries, instances);
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { prebuild_info(&ready.device, &inputs) }
+    };
+    // TLASes and native triangle views already have the correct address
+    // presence. Only staged transforms and decoded views need a patched copy.
+    if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
+        job.geom_sig = geom_signature(job.top, job.count, &job.geometries);
+        job.info = size(&job.geometries);
+        return;
+    }
     thread_local! {
         static SIZED: std::cell::RefCell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SIZED.with_borrow_mut(|geometries| {
-        let stand_in = ready.empty_gpu;
         geometries.clear();
         geometries.extend_from_slice(&job.geometries);
         for g in job.transforms.iter().map(|t| t.0) {
@@ -6148,13 +6169,10 @@ fn size_job(ready: &Ready, job: &mut Job) {
         for g in job.positions.iter().map(|p| p.0) {
             geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
         }
-        let instances = if job.top && job.count > 0 { stand_in } else { 0 };
         // Recording fills in GPU addresses but preserves the presence of each
         // transform. Only presence, never the stand-in address, enters the hash.
         job.geom_sig = geom_signature(job.top, job.count, geometries);
-        let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, geometries, instances);
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        job.info = unsafe { prebuild_info(&ready.device, &inputs) };
+        job.info = size(geometries);
     });
 }
 
@@ -6665,8 +6683,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
+        let mut geometries = smallvec::SmallVec::<[D3D12_RAYTRACING_GEOMETRY_DESC; 4]>::new();
         if !h.top {
+            geometries.reserve_exact(h.count.min(MOST_GEOMETRIES) as usize);
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
@@ -7078,6 +7097,53 @@ struct PublishedInto<'a> {
     published: &'a mut Vec<(usize, bool)>,
 }
 
+/// A full build can recur after independent builds in the same call.
+/// Check the actual accepted writer, including its allocation and (for
+/// TLAS) its BLAS snapshot. Never reuse a prior list's output or infer
+/// unchanged geometry from a layout signature.
+impl PublishedInto<'_> {
+    fn repeats_published(
+        &self,
+        job: &Job,
+        earlier: &[Job],
+        standing: &Arc<Generation>,
+        tables: &[(usize, InstanceTable)],
+    ) -> bool {
+        if job.flags & (ALLOW_COMPACTION | PERFORM_UPDATE) != 0 || !job.posts.is_empty() {
+            return false;
+        }
+        // Each successful publish appends one write and one descriptor.
+        let Some(index) = self.recording.writes.iter().rposition(|(_, g)| Arc::ptr_eq(g, standing)) else {
+            return false;
+        };
+        let k = self.descs[index].1;
+        if !job.same_block_build(&earlier[k]) || (!job.top && job.count != 0 && standing.range.is_none()) {
+            return false;
+        }
+        if job.instances.is_some() {
+            let Ok(i) = tables.binary_search_by_key(&k, |&(at, _)| at) else { return false };
+            if tables[i].1.live.epoch != BOTTOMS.load(Ordering::Acquire) {
+                return false;
+            }
+        }
+        let Some((scratch, _)) = job.scratch else { return false };
+        self.descs[index + 1..].iter().zip(&self.build_memory[index + 1..]).all(|((d, i, _), m)| {
+            let other = &earlier[*i];
+            other.top == job.top && other.posts.is_empty() && other.flags & ALLOW_COMPACTION == 0
+                && independent_repeat(
+                    standing.gpu, standing.size, scratch, job.scratch_size(false), d.DestAccelerationStructureData, m,
+                )
+        })
+    }
+}
+
+fn independent_repeat(dest: u64, size: u64, scratch: u64, need: u64, other: u64, m: &BuildMemory) -> bool {
+    let BuildScratch::TitleAddress(at) = m.scratch else { return false };
+    disjoint_copy(dest, size, other, m.size)
+        && disjoint_copy(dest, size, at, m.need.max(1))
+        && disjoint_copy(scratch, need.max(1), other, m.size)
+}
+
 /// The destinations of one batch: a repeat must see the builds before it
 /// published ([`record_jobs`] publishes the batch so far first).
 #[derive(Default)]
@@ -7230,7 +7296,11 @@ fn instance_table_for(
     count: u32,
     batch: u64,
 ) -> Option<usize> {
-    let live = live(l.id());
+    // This cache belongs to just this recording. Revalidate against the
+    // same epoch as live_with's fast path, including after a BLAS publish.
+    let live = table_upload.as_ref()
+        .filter(|(last, _)| last.epoch == BOTTOMS.load(Ordering::Acquire))
+        .map_or_else(|| live(l.id()), |(last, _)| last.clone());
     let upload = instance_table(table_upload, &live, |live| instance_upload(l, live))?;
     let (out, gpu, tail) = if let Some((_, last)) = tables.last()
         && let Some((gpu, tail)) = last.tail.take(count)
@@ -7257,11 +7327,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     if !rehydrate && jobs.len() > 1 && coalesce_build_barriers() {
-        jobs.dedup_by(|next, prior| {
-            next.repeats_build(prior) && matches!((&next.placement, &prior.placement),
-                (Placement::Block { resource: a, capacity: x, .. }, Placement::Block { resource: b, capacity: y, .. })
-                if a == b && x == y)
-        });
+        jobs.dedup_by(|next, prior| next.same_block_build(prior));
     }
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
@@ -7388,7 +7454,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // Writes to persistent instance arrays still wait until every accepted
     // build has scratch and a destination.
     let mut table_upload = None;
-    let mut instance_budget = if coalesce_build_barriers() {
+    let coalesce = coalesce_build_barriers();
+    let mut instance_budget = if coalesce {
         jobs.iter().filter(|j| j.instances.is_some()).map(|j| instance_bytes(j.count)).sum()
     } else {
         0
@@ -7396,7 +7463,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The builds.
     // With one global barrier per dependency boundary, skip COM clones and
     // destination deduplication under the structure map's write lock.
-    let coalesce = coalesce_build_barriers();
     // Grow the reusable descriptor storage before entering the shared
     // structure map. A burst should not reallocate it under the write lock.
     descs.reserve(jobs.len());
@@ -7443,13 +7509,25 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             #[cfg(feature = "diagnostics")]
             published: &mut published,
         };
-        for (k, job) in jobs.iter_mut().enumerate() {
+        let mut pending_bottom = false;
+        let mut activity_bytes = Vec::new();
+        for k in 0..jobs.len() {
+            let (earlier, rest) = jobs.split_at_mut(k);
+            let job = &mut rest[0];
             // Re-resolve after placement. Do not hold the map across host calls.
             // A destination already in this batch is read again once the
             // builds before it are published.
             let (previous, expected_latest) = if dests.repeat(job.dest) {
                 publish_builds(&mut accepted, &mut published_into, &mut access);
-                current_for_list(job.dest, l.id())
+                pending_bottom = false;
+                let (previous, latest) = current_for_list(job.dest, l.id());
+                if coalesce && !rehydrate && let Some(g) = &previous
+                    && Some(g.build) == latest && published_into.repeats_published(job, earlier, g, tables)
+                {
+                    access.release(job.dest);
+                    continue;
+                }
+                (previous, latest)
             } else {
                 std::mem::take(&mut snapshot[k])
             };
@@ -7462,8 +7540,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // (Made here, before any refusal below, as all were made before.)
             let instances = if job.instances.is_some() {
                 // Same-batch bottom levels first, so this table sees them.
-                if accepted.iter().any(|b| !b.structure.top) {
+                if pending_bottom {
                     publish_builds(&mut accepted, &mut published_into, &mut access);
+                    pending_bottom = false;
                 }
                 // Attempt the combined lease only once, even if allocation
                 // or a table upload fails. Never retry it per rejected row.
@@ -7484,9 +7563,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     let activity = match (job.count, instances) {
                         (0, _) => Some(instance_activity(&[], &[])),
                         (_, Some(t)) if job.instance_at != 0 => {
-                            let mut bytes = vec![0u8; job.count as usize * 64];
-                            crate::host::read_title(job.instance_at as *const u8, &mut bytes)
-                                .then(|| instance_activity(&bytes, &t.live.table))
+                            activity_bytes.resize(job.count as usize * 64, 0);
+                            crate::host::read_title(job.instance_at as *const u8, &mut activity_bytes)
+                                .then(|| instance_activity(&activity_bytes, &t.live.table))
                         }
                         _ => None,
                     };
@@ -7645,6 +7724,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (_, _, true) => C_UPDATES,
                 _ => C_BUILDS,
             };
+            pending_bottom |= !job.top;
             accepted.push(AcceptedBuild {
                 k,
                 dest: job.dest,
@@ -7685,10 +7765,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         publish_builds(&mut accepted, &mut published_into, &mut access);
     }
     #[cfg(feature = "diagnostics")]
+    let mut published_cursor = 0;
+    #[cfg(feature = "diagnostics")]
     for (k, updating) in published {
         let job = &mut jobs[k];
         if job.top {
-            if let Some((_, t)) = tables.iter().find(|(i, _)| *i == k) {
+            if let Some(t) = next_indexed(tables, &mut published_cursor, k) {
                 count_instances(&job.described, &t.live);
             }
             let described = Arc::new(std::mem::take(&mut job.described));
@@ -7782,7 +7864,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             .flatten();
         if let Some(plan) = common {
             plan.assign(build_memory, allocate)
-        } else if coalesce && parallel_rt && !pure_level
+        } else if coalesce && (parallel_rt || (pure_level && !jobs[descs[0].1].top))
             && let Some(plan) = mixed_title_plan(build_memory, |i| {
                 let (desc, k, _) = &descs[i];
                 (jobs[*k].top, desc.DestAccelerationStructureData)
@@ -8366,17 +8448,18 @@ impl SharedTitlePlan {
     }
 }
 
-/// A BLAS/TLAS boundary always orders the preceding segment, so the
-/// largest scratch user can stay on the title allocation independently
-/// in each segment. The others share one lease sized to the peak.
-/// Recording still checks actual addresses and emits every level wait.
+/// Within each level keep the largest user of *each* distinct title
+/// scratch range. E.g. A, B, A, B must not spend the whole redirect
+/// budget on the last two builds when the first two are much smaller.
+/// Sort indices only. Recording still checks actual addresses in order.
 struct MixedTitlePlan {
-    runs: smallvec::SmallVec<[(std::ops::Range<usize>, SharedTitlePlan); 4]>,
+    redirects: smallvec::SmallVec<[(usize, u64); 16]>,
     peak: u64,
 }
 
 fn mixed_title_plan(memory: &[BuildMemory], at: impl Fn(usize) -> (bool, u64)) -> Option<MixedTitlePlan> {
-    let mut plan = MixedTitlePlan { runs: smallvec::SmallVec::new(), peak: 0 };
+    let mut plan = MixedTitlePlan { redirects: smallvec::SmallVec::new(), peak: 0 };
+    let mut indices = smallvec::SmallVec::<[usize; 32]>::new();
     let mut first = 0;
     while first < memory.len() {
         let top = at(first).0;
@@ -8385,21 +8468,58 @@ fn mixed_title_plan(memory: &[BuildMemory], at: impl Fn(usize) -> (bool, u64)) -
             end += 1;
         }
         if end > first + 1 {
-            let run = first..end;
-            let shared = shared_title_plan(run.clone().map(|i| at(i).1), &memory[run.clone()])?;
-            plan.peak = plan.peak.max(shared.bytes);
-            plan.runs.push((run, shared));
+            indices.clear();
+            indices.extend(first..end);
+            indices.sort_unstable_by_key(|&i| at(i).1);
+            let start = at(indices[0]).1;
+            let mut limit = start;
+            for &i in &indices {
+                let dest = at(i).1;
+                if dest < limit || !matches!(memory[i].scratch, BuildScratch::TitleAddress(_)) {
+                    return None;
+                }
+                limit = dest.checked_add(memory[i].size.max(1))?;
+            }
+            indices.sort_unstable_by_key(|&i| (memory[i].scratch.address(0), std::cmp::Reverse(memory[i].need), i));
+            // A mandatory level wait permits reusing the same offsets.
+            let (mut last, mut scratch_end, mut cursor) = (None, 0, 0u64);
+            for &i in &indices {
+                let title = memory[i].scratch.address(0);
+                let need = memory[i].need.max(1);
+                if last.replace(title) != Some(title) {
+                    // Partial overlaps and aliases with results require
+                    // the general dependency tracker.
+                    if title < scratch_end {
+                        return None;
+                    }
+                    scratch_end = title.checked_add(need)?;
+                    if title < limit && scratch_end > start {
+                        return None;
+                    }
+                } else {
+                    plan.redirects.push((i, cursor));
+                    cursor = cursor.checked_add(need.checked_next_multiple_of(256)?)?;
+                    if cursor > PARALLEL_SCRATCH_LIMIT {
+                        return None;
+                    }
+                }
+            }
+            plan.peak = plan.peak.max(cursor);
         }
         first = end;
     }
-    (plan.peak != 0).then_some(plan)
+    Some(plan)
 }
 
 impl MixedTitlePlan {
     fn assign<T>(self, memory: &mut [BuildMemory], allocate: impl FnOnce(u64) -> Option<T>) -> Option<T> {
+        if self.peak == 0 {
+            return None;
+        }
         let buffer = allocate(self.peak)?;
-        for (run, shared) in self.runs {
-            shared.apply(&mut memory[run]);
+        REDIRECTED_BUILDS.fetch_add(self.redirects.len() as u64, Ordering::Relaxed);
+        for (i, offset) in self.redirects {
+            memory[i].scratch = BuildScratch::LayerOffset(offset);
         }
         Some(buffer)
     }
@@ -8778,6 +8898,58 @@ mod build_batch_tests {
         assert_eq!(plan.assign(&mut memory, Some), Some(768));
         assert_eq!(barriers(&memory), 0);
         assert_eq!(memory.map(|m| m.scratch), [LayerOffset(0), TitleAddress(0x8000), LayerOffset(512)]);
+    }
+
+    #[test]
+    fn instance_row_hits_and_misses_are_scoped_to_one_table() {
+        let high = 0x1_0000_1000;
+        let mut row = super::instance_rows(&[0x1000, 8, 0x3000, 16, 0x1_0000_1000, 32]);
+        for (name, expected) in [(0, None), (high, Some(2)), (0x2000, None), (0x1000, Some(0)), (0x3000, Some(1))] {
+            assert_eq!(row(name), expected);
+            assert_eq!(row(name), expected);
+        }
+        assert_eq!(super::instance_rows(&[0x2000, 8])(0x3000), None);
+        assert_eq!(super::instance_rows(&[])(high), None);
+    }
+
+    #[test]
+    fn interleaved_scratch_keeps_each_largest_user_without_a_wait() {
+        let mut memory = [build(1), build(257), build(PARALLEL_SCRATCH_LIMIT), build(4096)];
+        for i in [1, 3] {
+            memory[i].scratch = TitleAddress(0x2000000);
+        }
+        let at = |i: usize| (false, [0x1300, 0x1000, 0x1200, 0x1100][i]);
+        let plan = super::mixed_title_plan(&memory, at).unwrap();
+        assert_eq!(plan.assign(&mut memory, |_| None::<u64>), None);
+        assert_eq!(memory.each_ref().map(|m| m.scratch), [
+            TitleAddress(0x8000), TitleAddress(0x2000000), TitleAddress(0x8000), TitleAddress(0x2000000),
+        ]);
+        let plan = super::mixed_title_plan(&memory, at).unwrap();
+        assert_eq!(plan.assign(&mut memory, Some), Some(768));
+        let mut batch = BuildBatch::default();
+        for (i, m) in memory.iter().enumerate() {
+            assert!(!batch.push(false, at(i).1, m.size, m.scratch.address(0x4000000), m.need));
+        }
+        assert_eq!(memory.map(|m| m.scratch), [
+            LayerOffset(0), LayerOffset(256), TitleAddress(0x8000), TitleAddress(0x2000000),
+        ]);
+    }
+
+    #[test]
+    fn grouped_plan_falls_back_on_aliases_overflow_and_excess_budget() {
+        let mut memory = [build(512), build(512), build(256)];
+        let at = |i: usize| (true, 0x1000 + 256 * i as u64);
+        for addr in [0x8100, 0x1100, u64::MAX - 128] {
+            memory[2].scratch = TitleAddress(addr);
+            assert!(super::mixed_title_plan(&memory, at).is_none());
+        }
+        memory[2].scratch = TitleAddress(0x9000);
+        assert!(super::mixed_title_plan(&memory, |_| (true, 0x1000)).is_none());
+        let large = [build(PARALLEL_SCRATCH_LIMIT), build(PARALLEL_SCRATCH_LIMIT), build(1)];
+        assert!(super::mixed_title_plan(&large, at).is_none());
+        let independent = [build(256), BuildMemory { scratch: TitleAddress(0x7000), ..build(256) }];
+        let plan = super::mixed_title_plan(&independent, at).unwrap();
+        assert_eq!(plan.peak, 0);
     }
 
     #[test]
@@ -9613,7 +9785,7 @@ fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) ->
 /// ([`ENDED`]).
 #[cfg(feature = "diagnostics")]
 fn count_instances(described: &[[u32; 16]], live: &Live) {
-    let (table, offsets) = (&live.table, &live.offsets);
+    let mut row = instance_rows(&live.table);
     let (mut with, mut without) = (0u64, 0u64);
     let mut unnamed: Vec<u64> = Vec::new();
     for d in described {
@@ -9621,18 +9793,8 @@ fn count_instances(described: &[[u32; 16]], live: &Live) {
         if bottom == 0 {
             continue;
         }
-        // (the table's title addresses are sorted, as the pass searches them)
-        let (mut lo, mut hi) = (0, offsets.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if table[2 * mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo < offsets.len() && table[2 * lo] == bottom && live.foreign_pending.binary_search(&bottom).is_err() {
-            if offsets[lo] != NONE {
+        if let Some(i) = row(bottom) && live.foreign_pending.binary_search(&bottom).is_err() {
+            if live.offsets[i] != NONE {
                 with += 1;
             } else {
                 without += 1;
@@ -11442,26 +11604,34 @@ fn tl_refit_plan(c: &TlRefitCandidate) -> Option<u32> {
     fits.then(|| state.updates + 1)
 }
 
+/// CPU readers of one immutable, sorted (name, GPU address) snapshot.
+/// Adjacent instances of the same mesh need just one search, including
+/// misses. Never carry a result into a different snapshot.
+fn instance_rows(table: &[u64]) -> impl FnMut(u64) -> Option<usize> + '_ {
+    let (rows, _) = table.as_chunks::<2>();
+    let (mut last, mut found) = (0, None);
+    move |name| {
+        if name != last {
+            found = rows.binary_search_by_key(&name, |pair| pair[0]).ok();
+            last = name;
+        }
+        found
+    }
+}
+
 /// The active set of a top level's instances: a hash of, per instance of
 /// `descs` (the title's 64-byte descriptions), whether the translation pass
 /// ([`INSTANCES`]) leaves it a bottom level: its title address (at +56) is
 /// not null and is in `table` (title, host) pairs sorted by title address.
 fn instance_activity(descs: &[u8], table: &[u64]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let entries = table.len() / 2;
+    let mut row = instance_rows(table);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let mut word = 0u64;
     let mut count = 0usize;
     for d in descs.chunks_exact(64) {
         let bottom = u64::from_le_bytes(d[56..64].try_into().unwrap_or_default());
-        let active = bottom != 0 && {
-            let (mut lo, mut hi) = (0, entries);
-            while lo < hi {
-                let mid = (lo + hi) / 2;
-                if table[2 * mid] < bottom { lo = mid + 1 } else { hi = mid }
-            }
-            lo < entries && table[2 * lo] == bottom
-        };
+        let active = bottom != 0 && row(bottom).is_some();
         word |= u64::from(active) << (count % 64);
         count += 1;
         if count.is_multiple_of(64) {
@@ -13171,6 +13341,60 @@ mod cpu_overhaul_tests {
             desc: Default::default(),
             structure: structure(resource, dest, false),
         }
+    }
+
+    #[test]
+    fn interleaved_repeat_requires_the_published_writer_and_disjoint_intervening_work() {
+        let Some(device) = warp_device() else { return };
+        let resource = warp_buffer(&device).unwrap();
+        let (a, b) = (0x7A5F_0000_1000, 0x7A5F_0000_2000);
+        let full = |dest| {
+            let mut j = super::job(dest, Ok(super::Header { top: false, flags: 0, count: 0, descs: 0 })).unwrap();
+            j.placement = super::Placement::Block { resource: resource.clone(), span: None, capacity: 256 };
+            j.scratch = Some((0x8000, 256));
+            j.info.ScratchDataSizeInBytes = 256;
+            j.info.ResultDataMaxSizeInBytes = 256;
+            j
+        };
+        let mut earlier = [full(a), full(b)];
+        let mut repeat = full(a);
+        let mut batch = [a, b].into_iter().enumerate().map(|(k, dest)| {
+            let mut accepted = accepted(k, dest, None, &resource);
+            accepted.title_scratch = Some(0x8000);
+            accepted.desc.DestAccelerationStructureData = dest;
+            accepted
+        }).collect();
+        let mut recording = Recordings::default();
+        let mut access = ListAccess::new(0x7A5F_0001);
+        let mut into = PublishedInto {
+            list: 0x7A5F_0001,
+            writes: &mut Vec::new(),
+            scratch_len: &mut 0,
+            build_memory: &mut Vec::new(),
+            build_resources: None,
+            slots: &mut 0,
+            recording: &mut recording,
+            descs: &mut Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            published: &mut Vec::new(),
+        };
+        publish_builds(&mut batch, &mut into, &mut access);
+        let writer = into.recording.writes[0].1.clone();
+        let other = Versions::<Structure>::new().record(structure(&resource, a, false));
+        assert!(into.repeats_published(&repeat, &earlier, &writer, &[]));
+        assert!(!into.repeats_published(&repeat, &earlier, &other, &[]));
+        earlier[1].top = true;
+        assert!(!into.repeats_published(&repeat, &earlier, &writer, &[]));
+        earlier[1].top = false;
+        earlier[1].posts.push(8);
+        assert!(!into.repeats_published(&repeat, &earlier, &writer, &[]));
+        earlier[1].posts.clear();
+        repeat.scratch = Some((b, 256));
+        assert!(!into.repeats_published(&repeat, &earlier, &writer, &[]));
+        repeat.scratch = Some((0x9000, 256));
+        assert!(into.repeats_published(&repeat, &earlier, &writer, &[]));
+        into.build_memory[1].scratch = super::BuildScratch::TitleAddress(a);
+        assert!(!into.repeats_published(&repeat, &earlier, &writer, &[]));
     }
 
     /// A mixed batch through the real `publish_builds`: a destination another

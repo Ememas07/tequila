@@ -180,6 +180,14 @@ fn packed_len_read(d0: u32, d1: u32, mut read: impl FnMut(usize, &mut [u8]) -> b
     if len == 0 {
         return packed_indices_end(d0, d1, 0x1FFFF);
     }
+    // A short list fits in one cache line. Avoid borrowing or growing
+    // the per-thread buffer for these, including on nested calls.
+    if len <= 64 {
+        let mut local = [0u8; 64];
+        let records = &mut local[..len];
+        let furthest = if read(0, records) { furthest_record(records) } else { 0x1FFFF };
+        return packed_indices_end(d0, d1, furthest);
+    }
     // Scan whole records in bounded chunks. Even a 2 MiB outlier reuses
     // the same allocation, and any failed chunk invalidates the entire scan.
     with_records_scratch(len.min(RECORDS_SCRATCH_KEEP), |scratch| {
@@ -266,7 +274,9 @@ fn furthest_record(records: &[u8]) -> u64 {
     // Keep four independent 17-bit maxima so the reduction can run
     // in parallel. Widen only the final offset for address arithmetic.
     fn placement(r: &[u8; 16]) -> u32 {
-        (u32::from(r[1] & 0x40) << 10) | u32::from(u16::from_le_bytes([r[4], r[5]]))
+        // One load covers bit 14 of x and the low half of y.
+        let xy = u64::from_le_bytes(r[..8].try_into().unwrap());
+        ((xy as u32 & 0x4000) << 2) | ((xy >> 32) as u32 & 0xffff)
     }
     let (records, _) = records.as_chunks::<16>();
     let (groups, tail) = records.as_chunks::<4>();
@@ -277,6 +287,23 @@ fn furthest_record(records: &[u8]) -> u64 {
         }
     }
     u64::from(tail.iter().map(placement).chain(maxima).max().unwrap())
+}
+
+#[test]
+fn small_packed_scans_read_exactly_the_records_and_reject_partial_reads() {
+    for blocks in 1..=5 {
+        for success in [true, false] {
+            let end = packed_len_read(blocks, 10, |offset, bytes| {
+                assert_eq!((offset, bytes.len()), (0, blocks as usize * 16));
+                bytes.fill(0);
+                let last = bytes.last_chunk_mut::<16>().unwrap();
+                last[1] = 0x40;
+                last[4] = 42;
+                success
+            });
+            assert_eq!(end, packed_indices_end(blocks, 10, if success { 0x1002a } else { 0x1ffff }));
+        }
+    }
 }
 
 #[test]
