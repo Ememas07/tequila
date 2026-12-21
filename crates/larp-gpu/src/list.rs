@@ -3225,15 +3225,19 @@ fn indirect_buffers(
 ) -> (Option<crate::indirect::Buffer>, Option<crate::indirect::Buffer>) {
     use crate::indirect::Buffer;
     let mut buffer = |resource, offset| lookup(resource).map(|(p, width)| Buffer { base: p as u64, width, offset });
-    let source = buffer(arguments, offset);
+    let Some(source) = buffer(arguments, offset) else {
+        // No command can run without arguments. Avoid resolving a separate
+        // count resource on this path.
+        return (None, None);
+    };
     let counter = if count.is_null() {
         None
     } else if count == arguments {
-        source.map(|b| Buffer { offset: count_offset, ..b })
+        Some(Buffer { offset: count_offset, ..source })
     } else {
         buffer(count, count_offset)
     };
-    (source, counter)
+    (Some(source), counter)
 }
 
 fn execute_indirect_back(
@@ -3249,7 +3253,9 @@ fn execute_indirect_back(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let (source, counter) = indirect_buffers(arguments, offset, count, count_offset, crate::resource::buffer_bytes);
+    // Unsupported signatures only need the source for the drop warning.
+    let counter_resource = if args.len() == 1 { count } else { std::ptr::null() };
+    let (source, counter) = indirect_buffers(arguments, offset, counter_resource, count_offset, crate::resource::buffer_bytes);
     if let [[kind, ..]] = args {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
