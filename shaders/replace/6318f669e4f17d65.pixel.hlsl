@@ -38,9 +38,9 @@ SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
 SamplerState s2 : register(s2, space0);
 
-uint srv_bias(uint index)
+uint srv_bias(uint biases, uint index)
 {
-    return ((ud[2].w >> (index * 2u)) & 3u) << 2u;
+    return ((biases >> (index * 2u)) & 3u) << 2u;
 }
 
 // Targeted NaN/Inf guards matching 7c649c422f6208e4.pixel.hlsl (non-bloom reads remain
@@ -274,11 +274,11 @@ float grade_weight(float z, float4 range, float bias)
     return saturate(saturate(range.z > z ? nearWeight : farWeight) + bias);
 }
 
-float3 grade(float3 color, float2 uv)
+float3 grade(float3 color, float2 uv, uint biases)
 {
     float3 coords = mad(0.0692640767f, log2(0.00310505205f + color), 0.592205286f);
     float3 rgb = baseGrade.SampleLevel(s1, coords, 0).rgb;
-    uint off = srv_bias(0);
+    uint off = srv_bias(biases, 0);
     if (asint(grades.Load(off)) > 0)
     {
         float z = 0.0f;
@@ -310,7 +310,7 @@ float3 grade(float3 color, float2 uv)
     return outputGrade.SampleLevel(s1, coords, 0).rgb;
 }
 
-float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter)
+float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter, uint biases)
 {
     float local = 1.0f;
     if (asuint(c[60].x) != 0u)
@@ -334,7 +334,7 @@ float3 graded_path(float3 color, float3 tc, float lum, float gain, float2 jitter
         float2 slopes = c[84].xy;
         x = float3(apply_curve(x.r, slopes), apply_curve(x.g, slopes), apply_curve(x.b, slopes));
     }
-    return grade(x, tc.xy);
+    return grade(x, tc.xy, biases);
 }
 
 float3 apply_vignette(float3 rgb, float2 uv)
@@ -378,8 +378,9 @@ float4 main(noperspective float4 pos : SV_Position,
             linear float4 tc : TEXCOORD0, linear float baseEV : TEXCOORD1) : SV_Target0
 {
     // Hoist uniform buffer and meter loads ahead of dependent ALU to overlap with scene/layer fetches.
-    float gain = asfloat(scale.Load(srv_bias(2)));
-    uint slice = frame.Load(1520u + srv_bias(1)) & 31u;
+    uint biases = ud[2].w;
+    float gain = asfloat(scale.Load(srv_bias(biases, 2)));
+    uint slice = frame.Load(1520u + srv_bias(biases, 1)) & 31u;
     float3 meterV = meter.Load(int3(2, 0, 0)).xyz;
     float3 meterH = meter.Load(int3(3, 0, 0)).xyz;
 
@@ -412,7 +413,7 @@ float4 main(noperspective float4 pos : SV_Position,
     if (graded)
     {
         float other = mad(noise.Load(int4(pixel.yx, slice, 0)).x, 2.0f, -1.0f);
-        rgb = graded_path(rgb, tc.xyz, lum, gain, float2(dither, other));
+        rgb = graded_path(rgb, tc.xyz, lum, gain, float2(dither, other), biases);
     }
     else
     {
