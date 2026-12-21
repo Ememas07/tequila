@@ -44,10 +44,9 @@ RWTexture2D<float4> packedSurface : register(u5, space2);
 RWTexture2D<float4> u6 : register(u6, space2);
 RWTexture2D<float4> u7 : register(u7, space2);
 
-// A 64-thread tile is one Wave64 or two Wave32s. Allocate disjoint
-// lane ranges without relying on the order of SV_GroupIndex in a wave.
-groupshared uint allocated;
-groupshared uint3 waveTotals[2];
+// A 64-thread tile is one Wave64 or two Wave32s. Only the wave
+// without thread zero needs to publish its partial sum.
+groupshared uint3 otherWaveTotals;
 
 uint counterAddress(uint index, uint shift)
 {
@@ -57,17 +56,8 @@ uint counterAddress(uint index, uint shift)
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
 {
-    if (tid == 0) {
-        allocated = 0;
-        waveTotals[1] = 0;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint waveStart = 0;
-    if (WaveIsFirstLane()) InterlockedAdd(allocated, WaveGetLaneCount(), waveStart);
-    uint waveBase = WaveReadLaneFirst(waveStart);
-    uint lane = waveBase + WaveGetLaneIndex();
-    uint localX = lane & 7u;
-    uint localY = lane >> 3;
+    uint localX = tid & 7u;
+    uint localY = tid >> 3;
 
     uint shifts = ud[2].w;
     uint viewIndex = ud[1].z;
@@ -359,7 +349,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         uint v688 = 1u + source.y;
         uint v882;
         uint v883;
-        uint v884;
         uint v885;
         uint v887;
         uint v888;
@@ -399,8 +388,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             uint v729 = uint(max(int(v700), int(v728)));
             uint v731 = uint(min(int(v701), int(v697)));
             uint v732 = uint(max(int(v700), int(v731)));
-            float4 v734 = t3.Load(int3(source, 0));
-            uint v736 = asuint(v734.x);
             float4 v737 = t3.Load(int3(v711, v703, 0u));
             uint v739 = asuint(v737.x);
             float4 v740 = t3.Load(int3(v717, v703, 0u));
@@ -417,7 +404,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             uint v757 = asuint(v755.x);
             float4 v758 = t3.Load(int3(v723, v732, 0u));
             uint v760 = asuint(v758.x);
-            uint v761 = 2147483647u & v736;
             uint v763 = 2147483647u & v739;
             uint v765 = 2147483647u & v742;
             uint v767 = 2147483647u & v745;
@@ -428,7 +414,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             uint v777 = 2147483647u & v760;
             v882 = v775;
             v883 = v773;
-            v884 = v761;
             v885 = v777;
             v887 = v763;
             v888 = v767;
@@ -476,8 +461,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             uint v825 = uint(v821);
             float4 v826 = t2.Load(int3(v822, v804, 0u));
             uint v828 = asuint(v826.x);
-            float4 v829 = t2.Load(int3(source, 0));
-            uint v831 = asuint(v829.x);
             float4 v832 = t2.Load(int3(v825, v804, 0u));
             uint v834 = asuint(v832.x);
             float v835 = float(int(v684));
@@ -522,7 +505,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             uint v880 = asuint(v878.x);
             v882 = v877;
             v883 = v863;
-            v884 = v831;
             v885 = v880;
             v887 = v828;
             v888 = v848;
@@ -559,22 +541,19 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         float v920 = v905 * v904;
         float v921 = mad(v917, -2.0f, 1.0f);
         float v922 = 1.0f / v911;
-        float v923 = asfloat(v884);
         float v924 = v915 * v913;
-        float v925 = v924 - v923;
+        float v925 = v924 - v587;
         float v927 = v908 * v909;
-        float v928 = depthOffset - v923;
         float v929 = mad(v919, 2.0f, -1.0f);
         float v930 = 1.0f / v907;
         float v931 = v916 * v918;
-        float v932 = v931 - v923;
+        float v932 = v931 - v587;
         float v934 = camera1.z * v921;
         float v936 = v927 * v922;
-        float v937 = v936 - v923;
+        float v937 = v936 - v587;
         float v938 = camera0.w * v921;
         float v940 = v920 * v930;
-        float v941 = v940 - v923;
-        float v942 = 1.0f / v928;
+        float v941 = v940 - v587;
         float v943 = camera2.y * v921;
         float v944 = camera0.z * v929;
         float v945 = v944 + v938;
@@ -583,7 +562,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         float v948 = camera2.x * v929;
         float v949 = v948 + v943;
         float v950 = camera1.x + v945;
-        float v951 = camera0.x * v942;
+        float v951 = camera0.x * v593;
         float v952 = camera2.z + v949;
         float v953 = camera1.w + v947;
         float v956 = v950 * v951;
@@ -1870,12 +1849,12 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         float rayY;
         uint v2137;
         float rayX;
+        float4 v2140 = asfloat(params.Load4(cbBase + 480u));
         if (!v1851) {
             float v2115 = v1811 * v2106;
             float v2116 = mad(v1814, v2107, v2115);
             float v2117 = mad(v1817, v2108, v2116);
             float v2118 = v2117 + v2117;
-            float v2120 = asfloat(params.Load(cbBase + 492u));
             float v2122 = -v2106;
             float v2123 = v2122 * v2118;
             float v2124 = v2123 + v1811;
@@ -1883,7 +1862,7 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             float v2126 = mad(v2125, v2118, v1814);
             float v2127 = -v2108;
             float v2128 = mad(v2127, v2118, v1817);
-            v2131 = v2120;
+            v2131 = v2140.w;
             normalX = v2106;
             normalY = v2107;
             normalZ = v2108;
@@ -1901,7 +1880,6 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
             v2137 = v2111;
             rayX = v2112;
         }
-        float4 v2140 = asfloat(params.Load4(cbBase + 480u));
         float v2145 = min(v2140.w, v2131);
         uint traceMode = params.Load(cbBase + 628u);
         bool v2147 = 0u != v2137;
@@ -2177,39 +2155,27 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
                             float4 v2423 = t4.SampleLevel(s1, float2(sampleU, sampleV), 0.0f);
                             float v2426 = mad(viewport.z, v2423.x, sampleU);
                             float v2427 = mad(viewport.w, v2423.y, sampleV);
-                            bool v2428 = 0.0f < v2426;
-                            bool v2429 = 0.0f < v2427;
-                            bool v2430 = v2429 && v2428;
-                            uint v2461;
-                            if (!v2430) {
-                                v2461 = 0u;
-                            } else {
-                                bool v2433 = 1.0f > v2426;
-                                bool v2434 = 1.0f > v2427;
-                                bool v2435 = v2434 && v2433;
-                                if (!v2435) {
-                                    v2461 = 0u;
+                            uint v2461 = 0u;
+                            if ((v2426 > 0.0f) & (v2427 > 0.0f) & (v2426 < 1.0f) & (v2427 < 1.0f)) {
+                                uint v2438 = 1312u + sceneBias;
+                                float v2439 = v2403.y * v2427;
+                                float v2440 = v2403.x * v2426;
+                                uint v2441 = uint(v2439);
+                                uint v2442 = uint(v2440);
+                                float4 v2443 = t7.Load(int3(v2442, v2441, 0u));
+                                float4 v2445 = asfloat(scene.Load4(v2438));
+                                uint v2450 = asuint(v2445.w);
+                                bool v2451 = v2450 == 1065353216u;
+                                if (!v2451) {
+                                    bool v2453 = v2445.w < v2443.y;
+                                    float v2454 = mad(v2443.y, v2445.y, v2445.z);
+                                    float v2455 = v2445.x * v2443.y;
+                                    float v2456 = v2453 ? v2454 : v2455;
+                                    uint v2457 = asuint(v2456);
+                                    v2461 = v2457;
                                 } else {
-                                    uint v2438 = 1312u + sceneBias;
-                                    float v2439 = v2403.y * v2427;
-                                    float v2440 = v2403.x * v2426;
-                                    uint v2441 = uint(v2439);
-                                    uint v2442 = uint(v2440);
-                                    float4 v2443 = t7.Load(int3(v2442, v2441, 0u));
-                                    float4 v2445 = asfloat(scene.Load4(v2438));
-                                    uint v2450 = asuint(v2445.w);
-                                    bool v2451 = v2450 == 1065353216u;
-                                    if (!v2451) {
-                                        bool v2453 = v2445.w < v2443.y;
-                                        float v2454 = mad(v2443.y, v2445.y, v2445.z);
-                                        float v2455 = v2445.x * v2443.y;
-                                        float v2456 = v2453 ? v2454 : v2455;
-                                        uint v2457 = asuint(v2456);
-                                        v2461 = v2457;
-                                    } else {
-                                        uint v2459 = asuint(v2443.y);
-                                        v2461 = v2459;
-                                    }
+                                    uint v2459 = asuint(v2443.y);
+                                    v2461 = v2459;
                                 }
                             }
                             float v2462 = asfloat(v2461);
@@ -2564,15 +2530,9 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         bool v2864 = v2856 && v2858;
         bool v2865 = v2844 && v2862;
         uint v2866 = v2865 ? 3u : 2u;
-        uint v2867 = v2864 ? v2866 : v2825;
-        float v2868 = asfloat(v2867);
-        bool v2869 = 0.0f == v2868;
-        bool v2870 = v2856 && v2858;
-        bool v2871 = !v2870;
-        bool v2872 = !v2856;
-        bool v2873 = v2869 && v2872;
-        uint v2874 = v2873 ? 1u : 0u;
-        uint rayFlags = v2871 ? v2874 : v2867;
+        // Only the budget path sets bit 1. Otherwise bit 0 marks a zero
+        // result with the policy disabled.
+        uint rayFlags = v2864 ? v2866 : uint(!v2856 & (v2857 == 0.0f));
         // Octahedral normal encoding and packed surface metadata.
         float v2876 = abs(normalY);
         float v2877 = abs(normalX);
@@ -2613,27 +2573,16 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
         uint v2913 = v2911 << 12u;
         uint v2914 = v2912 | v2886;
         uint v2915 = v2914 | v2913;
-        uint v2916 = 67108864u | v2915;
-        uint v2917 = 4227858431u & v2915;
-        uint v2918 = v2883 ? v2916 : v2917;
-        uint v2919 = 134217728u | v2918;
-        uint v2920 = 4160749567u & v2918;
-        uint v2921 = v2861 ? v2919 : v2920;
-        uint v2922 = 268435456u | v2921;
-        uint v2923 = 4026531839u & v2921;
-        uint v2924 = (rayFlags >> 1u) & 1u;
-        uint v2925 = v2838 ? v2922 : v2923;
-        bool v2926 = 1u == v2924;
-        uint v2927 = 536870912u | v2925;
-        uint v2928 = 3758096383u & v2925;
-        bool v2929 = v2926 && v2839;
-        uint packedNormal = v2929 ? v2927 : v2928;
+        // Replace bits 26..29 together, preserving all other input bits.
+        uint packedNormal = (v2915 & 0xc3ffffffu)
+                          | (uint(v2883) << 26) | (uint(v2861) << 27)
+                          | (uint(v2838) << 28) | (uint(v2864 & v2839) << 29);
         packedSurface[pixel] = asfloat((rayFlags << 30) | packedNormal).xxxx;
 
         // Store two float4 records at a stride of three per pixel.
         // The queue index is also written to queueIndices, with 0xffff for unqueued pixels.
         uint queue = 0xffffu;
-        if ((rayFlags & 2u) == 0) {
+        if (!v2864) {
             float primary = t9.Load(int3(source, 0)).x;
             float secondary = t8.Load(int3(source, 0)).x;
             float height = -1000.0f;
@@ -2678,10 +2627,13 @@ void main(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     // nonempty queue and one per tile, independent of host wave width.
     uint3 counts = uint3(WaveActiveCountBits(queuedHit), WaveActiveCountBits(queuedMiss),
                          WaveActiveSum(budget));
-    if (WaveIsFirstLane()) waveTotals[waveBase >> 5] = counts;
+    // Identify the other wave without assuming any mapping of tid to lane.
+    bool leaderWave = WaveActiveAnyTrue(tid == 0);
+    if (!leaderWave & WaveIsFirstLane()) otherWaveTotals = counts;
     GroupMemoryBarrierWithGroupSync();
-    if (lane == 0) {
-        uint3 total = waveTotals[0] + waveTotals[1];
+    if (tid == 0) {
+        uint3 total = counts;
+        if (WaveGetLaneCount() == 32) total += otherWaveTotals;
         uint bias = (shifts >> 24) & 12;
         if (total.x) queueCounters.InterlockedAdd(counterAddress(hitQueue, bias), total.x);
         if (total.y) queueCounters.InterlockedAdd(counterAddress(missQueue, bias), total.y);
