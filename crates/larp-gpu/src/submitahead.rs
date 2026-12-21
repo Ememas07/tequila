@@ -85,8 +85,9 @@
 //! never put before an earlier one's in the translators' line.
 //!
 //! With direct recording (the default), no written lists exist. Offer the
-//! same thread the immutable copy-step and refresh-span work of large
-//! detached submissions. The worker can take an unclaimed submission
+//! same thread the copy-step index, refresh batches, shader write ranges
+//! and compare unions of large detached submissions. Only the worker
+//! reads title memory or executes a refresh. It can take an unclaimed submission
 //! immediately and use its usual preparation path. No title pointers,
 //! flight snapshots, queue locks or write-watch reads cross this boundary.
 

@@ -9334,7 +9334,98 @@ impl SubmitCopies {
 /// translator owns the detached recordings while building this. Step
 /// addresses stay valid until those recordings are recycled. No flight
 /// snapshot, title memory read, or card planning is done on that thread.
-pub(crate) struct Prepared(SubmitCopies);
+pub(crate) struct Prepared(SubmitCopies, Box<PreparedSteps>);
+
+#[derive(Default)]
+struct PreparedSteps {
+    refreshes: RefreshPlan<Gathered>,
+    declared: Vec<Declared>,
+    compares: Vec<Declared>,
+    weight: u64,
+    runs: Vec<PreparedRun>,
+}
+
+struct PreparedRun {
+    // No recording can be newly parked after detach. Repeated lists
+    // still consult live state at every occurrence.
+    parked: bool,
+    only_refreshes: bool,
+}
+
+/// Replay the same Batch removals at the original step boundaries. Index
+/// writes by occurrence, not Step address (a recording may run twice).
+/// A Copy or Run flushes all remaining copies, including an empty batch.
+struct RefreshPlan<T> {
+    writes: std::collections::VecDeque<(usize, T)>,
+    flushes: std::collections::VecDeque<Vec<T>>,
+    next_write: usize,
+}
+
+impl<T> Default for RefreshPlan<T> {
+    fn default() -> Self {
+        Self { writes: Default::default(), flushes: Default::default(), next_write: 0 }
+    }
+}
+
+impl<T> RefreshPlan<T> {
+    fn record_write(&mut self, pending: Option<T>) {
+        if let Some(value) = pending {
+            self.writes.push_back((self.next_write, value));
+        }
+        self.next_write += 1;
+    }
+
+    fn finish(&mut self, remaining: Vec<T>) {
+        self.next_write = 0;
+        self.flushes.push_back(remaining);
+    }
+
+    fn before_write(&mut self) -> Option<T> {
+        let i = self.next_write;
+        self.next_write += 1;
+        self.writes.pop_front_if(|(index, _)| *index == i).map(|(_, value)| value)
+    }
+
+    fn next_flush(&mut self) -> Vec<T> {
+        self.flushes.pop_front().expect("one refresh batch per title write and a final flush")
+    }
+}
+
+impl PreparedSteps {
+    fn record(&mut self, steps: &[Step], parked: bool, batch: &mut Batch, by_shadow: &mut FastMap<usize, usize>) {
+        self.weight += 1 + steps.len() as u64;
+        let mut only_refreshes = true;
+        for step in steps {
+            match step {
+                Step::Refresh(shadow, a, len, ask) => {
+                    batch.add(shadow, *a, *len, *ask);
+                    continue;
+                }
+                Step::Exact(shadow, a, len, ask) => {
+                    batch.add_exact(shadow, *a, *len, *ask);
+                    continue;
+                }
+                Step::GpuWrite(shadow, a, len) => {
+                    self.refreshes.record_write(batch.remove(shadow));
+                    push_declared_range(
+                        &mut self.declared, by_shadow, std::sync::Arc::as_ptr(shadow) as usize,
+                        || shadow.clone(), (*a, *a + *len),
+                    );
+                }
+                Step::Copy(..) | Step::Run(_) => {
+                    self.refreshes.flushes.push_back(std::mem::take(&mut batch.refreshes));
+                    batch.index.reuse();
+                }
+                _ => {}
+            }
+            if let Step::Copy(_, _, len, _) | Step::Fill(_, _, len, _) = step {
+                self.weight += (len >> 16) as u64;
+            }
+            only_refreshes = false;
+        }
+        self.runs.push(PreparedRun { parked, only_refreshes });
+    }
+}
 
 // Reuse the large step and span arrays across the producer/consumer handoff.
 // Keep at most two spares even after a burst fills the submission line.
@@ -9344,11 +9435,21 @@ impl Prepared {
     pub(crate) fn detached(lists: &[crate::list::Detached], order: &[usize]) -> Self {
         let spare = PREP_SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let mut copies = spare.unwrap_or_default();
+        let mut steps = Box::<PreparedSteps>::default();
+        let mut batch = Batch::default();
+        let mut by_shadow = FastMap::default();
+        steps.runs.reserve(order.len());
+        let check_parked = lists.len() == order.len() && PENDING_CLOSES.load(Ordering::Relaxed) != 0;
         for (i, &index) in order.iter().enumerate() {
-            let deferred = lists[index].host().deferred();
+            let host = lists[index].host();
+            let parked = check_parked && host.pending_close();
+            let deferred = host.deferred();
             copies.gather_ahead(i, &deferred.copies);
+            steps.record(&deferred.copies, parked, &mut batch, &mut by_shadow);
         }
-        Self(copies)
+        steps.compares = compare_ranges(&steps.declared);
+        steps.refreshes.finish(batch.refreshes);
+        Self(copies, steps)
     }
 }
 
@@ -10739,6 +10840,16 @@ fn push_declared_range<T>(
         by_key.insert(key, idx);
         out.push((make(), vec![range]));
     }
+}
+
+/// Keep the flight's original first-seen ranges intact. Only the compare
+/// uses the sorted union. Card backing is fixed at Shadow creation.
+fn compare_ranges(back: &[Declared]) -> Vec<Declared> {
+    back.iter().filter(|(s, _)| s.carded()).map(|(shadow, ranges)| {
+        let mut joined = ranges.clone();
+        join_ranges(&mut joined, []);
+        (shadow.clone(), joined)
+    }).collect()
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
@@ -12732,7 +12843,7 @@ impl Host {
     fn card_before(
         &self,
         submitted: &mut [u64; 2],
-        back: &[Declared],
+        declared: Vec<Declared>,
         copies: Vec<CardCopy>,
         flown: bool,
         tail: Option<&SubmissionTail<'_>>,
@@ -12740,9 +12851,6 @@ impl Host {
     ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
-        // The ranges this submission's shaders may write, per copy in card memory.
-        let declared: Vec<Declared> =
-            back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -13005,8 +13113,7 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut compares = CardCompares::new(work.taken, work.differs.2);
-        for (shadow, mut ranges) in declared {
-            join_ranges(&mut ranges, []);
+        for (shadow, ranges) in declared {
             let owner = plan.ranges.len();
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             for (from, to) in ranges {
@@ -14839,10 +14946,21 @@ impl Host {
             SUBMIT_RANGES.set(ranges);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        // Card copies suppress a title-write flush and add declarations.
+        // Card fills inject an extra refresh. Neither can be predicted
+        // before the live flight snapshot and write-watch recheck. A
+        // planned Refresh still adds exactly the original refresh, after
+        // closing its ranges in run_deferred.
+        let mut ready = prepared.as_mut().filter(|_| {
+            PLANNED.with_borrow(|p| !p.values().any(|v| matches!(v, Planned::Copy(..) | Planned::Fill(..))))
+        }).map(|prep| &mut *prep.1);
         let mut noted = PreludeNotes::default();
         let learn = late && unique && fold_barriers && defer_close().is_none()
             && crate::perf_flags::wddm_batch() && crate::submitahead::on();
         let mut candidate = None;
+        // A parked native list is the only one that can queue a Close.
+        // Join just those recordings on the reverse pass.
+        let mut joins = smallvec::SmallVec::<[&HostList; AUTO_PENDING_CLOSES]>::new();
         for (i, list) in runs.iter().enumerate() {
             stages.to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -14872,7 +14990,7 @@ impl Host {
             if parked && !unique && matches!(*list.close_state(), closing::State::Closing(_)) {
                 list.finish_pending_close();
             }
-            let ends_at_write = list.run_deferred(&mut batch);
+            let ends_at_write = list.run_deferred(&mut batch, ready.as_deref_mut(), i);
             sendprep::prepared();
             stages.to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -14952,8 +15070,11 @@ impl Host {
                     budget_primes.push(*list);
                 }
             }
-            if parked {
-                let pending = send_title_list && list.pending_close();
+            if parked && (!unique || ready.as_ref().map_or_else(|| list.pending_close(), |steps| steps.runs[i].parked)) {
+                if unique {
+                    joins.push(*list);
+                }
+                let pending = send_title_list && (unique || list.pending_close());
                 if pending && can_append_prelude(unique && fold_barriers, write_mark, separate) {
                     title_tail = Some(*list);
                 } else if crate::copyback::may_take_inline(copyback_inline, send_title_list, unique && fold_barriers, separate, pending) {
@@ -15024,6 +15145,11 @@ impl Host {
             });
         }
         stages.to(crate::submitzones::Place::Flush);
+        if let Some(steps) = &mut ready {
+            debug_assert!(steps.refreshes.writes.is_empty());
+            batch.refreshes = steps.refreshes.next_flush();
+            debug_assert!(steps.refreshes.flushes.is_empty());
+        }
         batch.flush();
         let card_copies = std::mem::take(&mut batch.card_copies);
         SUBMIT_BATCH.set(batch);
@@ -15048,7 +15174,12 @@ impl Host {
         // All list steps have run. Only card-backed declared writes
         // reserve compare flags. Uploads and reads can proceed even if
         // earlier flights have filled the result area.
-        let back = declared_writes(runs, &copies.writes);
+        let (back, compares) = match prepared.as_mut() {
+            Some(prep) if !runs.iter().any(|list| list.has_dirty(DIRTY_CARD_DECLARED)) => {
+                (std::mem::take(&mut prep.1.declared), Some(std::mem::take(&mut prep.1.compares)))
+            }
+            _ => (declared_writes(runs, &copies.writes), None),
+        };
         if flown && needs_compare_space(&back, || self.card_results_low(), |(s, _)| s.carded()) {
             copy_batch.publish(self, this_submission);
             if let Some(prelude) = &mut prelude_sends {
@@ -15167,7 +15298,18 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         stages.to(crate::submitzones::Place::CardBefore);
-        let mut card = self.card_before(&mut submitted, &back, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        let compares = compares.unwrap_or_else(|| compare_ranges(&back));
+        let mut card = self.card_before(&mut submitted, compares, card_copies, flown, tail.as_ref(), prelude_sends.as_mut());
+        // A final compare or texture copyback also benefits from an open
+        // recording. Keep the hint warm when the work was already inlined.
+        // append_candidate clears the candidate at every value write.
+        if let Some(last) = candidate
+            && (!noted.moves.is_empty() || matches!(tail, Some(SubmissionTail::CopyBack(..)))
+                || card.as_ref().is_some_and(|plan| plan.ranges.iter().any(|r| r.compared)))
+        {
+            append_hint(last.compute, last.indirect_epoch(), last.deferred().copies.len())
+                .store(crate::frame::current(), Ordering::Relaxed);
+        }
         if let Some(tail) = tail {
             stages.clock_to(Stage::Close);
             tail.close(this_submission, &mut lists);
@@ -15207,7 +15349,8 @@ impl Host {
         // Every close queued above is joined before a list goes to a queue;
         // from the back while the close worker drains the front.
         if parked {
-            for list in runs.iter().rev() {
+            let pending = if unique { joins.as_slice() } else { runs };
+            for list in pending.iter().rev() {
                 list.finish_pending_close();
             }
         }
@@ -18195,7 +18338,7 @@ impl HostList {
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
     /// Return the write boundary under the existing steps lock.
-    fn run_deferred(&self, batch: &mut Batch) -> bool {
+    fn run_deferred(&self, batch: &mut Batch, mut ready: Option<&mut PreparedSteps>, list: usize) -> bool {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
@@ -18230,6 +18373,11 @@ impl HostList {
         }
         let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         let deferred = self.deferred();
+        if !cfg!(feature = "diagnostics") && !has_planned && !larp_tracy::fine()
+            && ready.as_ref().is_some_and(|steps| steps.runs[list].only_refreshes)
+        {
+            return deferred.ends_at_write;
+        }
         for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -18282,7 +18430,7 @@ impl HostList {
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                         continue;
                     }
-                    batch.title_written();
+                    batch.title_written(ready.as_deref_mut());
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     let read = crate::safecopy::step();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -18374,7 +18522,9 @@ impl HostList {
                             }
                         });
                     }
-                    batch.add(shadow, *address, *len, *ask);
+                    if ready.is_none() {
+                        batch.add(shadow, *address, *len, *ask);
+                    }
                     continue;
                 }
                 Step::Exact(shadow, address, len, ask) => {
@@ -18383,12 +18533,14 @@ impl HostList {
                         add(C::Refreshes, 1);
                         add(C::RefreshBytes, *len as u64);
                     }
-                    batch.add_exact(shadow, *address, *len, *ask);
+                    if ready.is_none() {
+                        batch.add_exact(shadow, *address, *len, *ask);
+                    }
                     continue;
                 }
                 Step::Run(work) | Step::Host(work) | Step::HostRead(_, _, work) => {
                     if matches!(step, Step::Run(_)) {
-                        batch.title_written();
+                        batch.title_written(ready.as_deref_mut());
                     }
                     let phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     work();
@@ -18411,9 +18563,14 @@ impl HostList {
                     // the next flush of all (flushing all of them at every
                     // range a dispatch writes made thousands of write-watch
                     // askings a frame).
-                    if batch.has(shadow) {
+                    let pending = match &mut ready {
+                        Some(steps) => steps.refreshes.before_write(),
+                        None => batch.remove(shadow),
+                    };
+                    if let Some(pending) = pending {
+                        debug_assert!(std::sync::Arc::ptr_eq(&pending.shadow, shadow));
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RefreshOne);
-                        batch.flush_one(shadow);
+                        Batch::update::<false>(pending, &PREPARING[1]);
                     }
                     #[cfg(feature = "diagnostics")]
                     let snapshot = std::time::Instant::now();
@@ -18544,23 +18701,22 @@ impl Batch {
         let _ = ask;
     }
 
-    /// Whether a refresh of `shadow`'s copy is gathered.
-    fn has(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.index.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
-    }
-
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
-            return;
-        };
+        if let Some(gathered) = self.remove(shadow) {
+            Self::update::<false>(gathered, &PREPARING[1]);
+        }
+    }
+
+    fn remove(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> Option<Gathered> {
+        let at = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize))?;
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update::<false>(gathered, &PREPARING[1]);
+        Some(gathered)
     }
 
     /// Brings what was gathered for a copy up to date, timed.
@@ -18615,7 +18771,10 @@ impl Batch {
 
     /// Before a step that writes title memory: pending refreshes are done
     /// first.
-    fn title_written(&mut self) {
+    fn title_written(&mut self, ready: Option<&mut PreparedSteps>) {
+        if let Some(steps) = ready {
+            self.refreshes = steps.refreshes.next_flush();
+        }
         self.flush();
     }
 
@@ -23948,6 +24107,50 @@ mod lazy_touch_and_submit_tests {
         assert_eq!(waits.len(), 2);
         assert_eq!(&waits[&2][..], &[(10, 20), (30, 40)]);
         assert_eq!(&waits[&4][..], &[(1, 2)]);
+    }
+
+    #[test]
+    fn prepared_steps_count_weight_without_running_host_work_or_reading_memory() {
+        let mut prep = PreparedSteps::default();
+        let mut batch = Batch::default();
+        let mut by_shadow = FastMap::default();
+        let steps = [
+            Step::Host(Box::new(|| panic!("host hook ran early"))),
+            Step::HostRead(0, 16, Box::new(|| panic!("title read ran early"))),
+            Step::Fill(0, 0, 2 << 16, StepFrom::FillTable),
+            Step::Copy(0, 0, (3 << 16) + 1, StepFrom::CopyRegion),
+            Step::Run(Box::new(|| panic!("title write ran early"))),
+        ];
+        prep.record(&steps, true, &mut batch, &mut by_shadow);
+        prep.record(&[], false, &mut batch, &mut by_shadow);
+        assert_eq!(prep.weight, 2 + steps.len() as u64 + 5);
+        assert_eq!(prep.refreshes.flushes.len(), 2);
+        assert!(prep.runs[0].parked && !prep.runs[0].only_refreshes);
+        assert!(!prep.runs[1].parked && prep.runs[1].only_refreshes);
+    }
+
+    #[test]
+    fn prepared_refreshes_replay_sparse_writes_and_empty_flushes_in_order() {
+        let mut plan = RefreshPlan::default();
+        for _ in 0..2 {
+            plan.record_write(None);
+            plan.record_write(Some("first"));
+            plan.flushes.push_back(vec!["other"]);
+            plan.flushes.push_back(Vec::new());
+            plan.record_write(Some("after copy"));
+            plan.record_write(None);
+        }
+        plan.finish(vec!["tail"]);
+        for _ in 0..2 {
+            assert_eq!(plan.before_write(), None);
+            assert_eq!(plan.before_write(), Some("first"));
+            assert_eq!(plan.next_flush(), ["other"]);
+            assert!(plan.next_flush().is_empty());
+            assert_eq!(plan.before_write(), Some("after copy"));
+            assert_eq!(plan.before_write(), None);
+        }
+        assert_eq!(plan.next_flush(), ["tail"]);
+        assert!(plan.flushes.is_empty() && plan.writes.is_empty());
     }
 
     #[test]
