@@ -102,9 +102,16 @@ float widthReciprocal(float width)
 // A 16x12 load with a two-sample border. A 24-element pitch gives the
 // eight columns of each of four adjacent rows distinct banks on Ada.
 static const int pitch = 24;
-groupshared float3 colors[pitch * 12];
+groupshared float red[pitch * 12];
+groupshared float green[pitch * 12];
+groupshared float blue[pitch * 12];
 groupshared uint coords[pitch * 12];
 groupshared uint filterTile;
+
+float3 stagedColor(int k)
+{
+    return float3(red[k], green[k], blue[k]);
+}
 
 void stageSample(uint i, int2 origin, uint stepSize, float gain, float tone)
 {
@@ -125,8 +132,13 @@ void stageSample(uint i, int2 origin, uint stepSize, float gain, float tone)
         rgb = radiance[source].rgb;
     }
     uint2 h = f32tof16(float2(source));
-    coords[index] = h.x | (h.y << 16);
-    colors[index] = compress(rgb, gain, tone);
+    float3 c = compress(rgb, gain, tone);
+    // Unsigned source coordinates leave the half-y sign bit clear.
+    // Mark empty samples once so only populated taps need the three planes.
+    coords[index] = h.x | (h.y << 16) | (hasColor(c) ? 0u : 0x80000000u);
+    red[index] = c.x;
+    green[index] = c.y;
+    blue[index] = c.z;
 }
 
 void moments(int center, uint2 pixel, out float3 mean, out float3 sigma, out bool populated)
@@ -139,14 +151,20 @@ void moments(int center, uint2 pixel, out float3 mean, out float3 sigma, out boo
     [loop]
     for (int x = -2; x <= 2; ++x)
     {
+        // Issue the five independent shared reads before testing the first tap.
+        uint column[5];
+        [unroll]
+        for (int j = 0; j < 5; ++j)
+            column[j] = coords[center + x + (j - 2) * pitch];
+
         [unroll]
         for (int y = -2; y <= 2; ++y)
         {
             int k = center + x + y * pitch;
-            float3 c = colors[k];
-            if (hasColor(c))
+            uint xy = column[y + 2];
+            if ((xy & 0x80000000u) == 0u)
             {
-                uint xy = coords[k];
+                float3 c = stagedColor(k);
                 float2 d = f16tof32(uint2(xy, xy >> 16)) - pos;
                 float w = 1.0f / mad(mad(d.x, d.x, d.y * d.y), 5.0f, 1.0f);
                 sum = mad(w, c, sum);
@@ -272,8 +290,9 @@ float previousRay(float3 row, float2 ndc)
 float reprojectionError(int2 p, float3 target)
 {
     float unused;
-    float3 n = decodeNormal(prevNormal[p].xyz, unused);
+    float3 packed = prevNormal[p].xyz;
     float z = abs(prevDepth[p].x);
+    float3 n = decodeNormal(packed, unused);
     float2 ndc = mad((float2(p) + 0.5f) * float2(2, -2), screen.zw, float2(-1, 1));
     float3 ray = float3(previousRay(cfg[27].xyz, ndc), previousRay(cfg[28].xyz, ndc),
                         previousRay(cfg[29].xyz, ndc));
@@ -328,7 +347,7 @@ ResolveResult resolvePixel(uint2 pixel, float2 uv, int2 low, int center,
     float3 mean, sigma;
     bool populated;
     moments(center, pixel, mean, sigma, populated);
-    float3 current = selectedSample(pixel) ? colors[center] : 0.0f;
+    float3 current = selectedSample(pixel) ? stagedColor(center) : 0.0f;
     bool present = hasColor(current);
     if (!present && populated)
         current = mean;
@@ -337,6 +356,7 @@ ResolveResult resolvePixel(uint2 pixel, float2 uv, int2 low, int center,
     float4 c0 = asfloat(camera.Load4(bias + 8u));
     float4 c1 = asfloat(camera.Load4(bias + 24u));
     float3 c2 = asfloat(camera.Load3(bias + 40u));
+    float4 sampleHit = hit[low];
     precise float z = product(c0.x, 1.0f / ((c0.y + 1.0f) - depth[pixel].x));
     float2 ndc = mad(float2(uv.x, 1.0f - uv.y), 2.0f, -1.0f);
     float3 ray = float3(previousRay(float3(c0.zw, c1.x), ndc),
@@ -348,7 +368,6 @@ ResolveResult resolvePixel(uint2 pixel, float2 uv, int2 low, int center,
     if (fullQuad)
         bend = curvature(n, pos);
 
-    float4 sampleHit = hit[low];
     float distance = abs(sampleHit.x);
     float3 velocity = sampleHit.yzw;
     float3 direction = reflectedRay(ray, n);
@@ -427,17 +446,19 @@ ResolveResult resolvePixel(uint2 pixel, float2 uv, int2 low, int center,
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex)
 {
     uint groupIndex = group.x + ud[2].z;
-    uint tile = WaveReadLaneFirst(asuint(tiles[min(groupIndex >> 2, 0x7ffffffu)].x));
+    uint tileData = asuint(tiles[min(groupIndex >> 2, 0x7ffffffu)].x);
+    float meterValue = meter[int2(0, 0)].x;
+    float2 gains = asfloat(exposure.Load2((biases & 3u) << 2));
+    uint tile = WaveReadLaneFirst(tileData);
     uint2 pixel = uint2(tile & 65535u, tile >> 16);
     pixel += uint2((groupIndex << 3) & 8u, (groupIndex << 2) & 8u);
     pixel += uint2(((lane >> 1) & 6u) | (lane & 1u), ((lane >> 3) & 6u) | ((lane >> 1) & 1u));
 
     if (lane == 0)
         filterTile = 0;
-    float tone = WaveReadLaneFirst(product(cfg[9].x, meter[int2(0, 0)].x));
     uint stepSize = uint(round(product(screen.x, widthReciprocal(sampleSize.x))));
     int2 origin = int2((pixel & ~7u) / stepSize) - 2;
-    float2 gains = asfloat(exposure.Load2((biases & 3u) << 2));
+    float tone = WaveReadLaneFirst(product(cfg[9].x, meterValue));
     [loop]
     for (uint i = lane; i < 192u; i += 64u)
         stageSample(i, origin, stepSize, gains.x, tone);
