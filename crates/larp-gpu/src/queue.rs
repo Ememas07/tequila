@@ -489,12 +489,12 @@ impl Ahead {
         self.head.as_ref().map_or(0, |(_, order)| order.len())
     }
 
-    pub(crate) fn prepare(&self) -> crate::host::Prepared {
+    pub(crate) fn prepare(&self) -> crate::host::sendprep::AheadPreparation {
         let (taken, order) = self.head.as_ref().expect("only immediate prefixes are offered");
-        crate::host::Prepared::detached(taken, order)
+        crate::host::sendprep::prepare_ahead(taken, order, &self.counts)
     }
 
-    pub(crate) fn run(self, prepared: Option<crate::host::Prepared>) {
+    pub(crate) fn run(self, prepared: Option<crate::host::sendprep::AheadPreparation>) {
         let this = self.queue as This;
         let Some(host) = crate::host::host() else {
             return;

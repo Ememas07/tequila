@@ -9349,7 +9349,11 @@ struct PreparedRun {
     // No recording can be newly parked after detach. Repeated lists
     // still consult live state at every occurrence.
     parked: bool,
-    only_refreshes: bool,
+    // A detached recording cannot acquire new fills or buffer uses.
+    // Keep the actual fills and open-object uploads on the submitter.
+    refresh_only_end: Option<bool>,
+    open_uses: bool,
+    released: bool,
 }
 
 /// Replay the same Batch removals at the original step boundaries. Index
@@ -9392,7 +9396,8 @@ impl<T> RefreshPlan<T> {
 }
 
 impl PreparedSteps {
-    fn record(&mut self, steps: &[Step], parked: bool, batch: &mut Batch, by_shadow: &mut FastMap<usize, usize>) {
+    fn record(&mut self, deferred: &Deferred, parked: bool, released: bool, batch: &mut Batch, by_shadow: &mut FastMap<usize, usize>) {
+        let steps = &deferred.copies;
         self.weight += 1 + steps.len() as u64;
         let mut only_refreshes = true;
         for step in steps {
@@ -9423,12 +9428,17 @@ impl PreparedSteps {
             }
             only_refreshes = false;
         }
-        self.runs.push(PreparedRun { parked, only_refreshes });
+        self.runs.push(PreparedRun {
+            parked,
+            refresh_only_end: (only_refreshes && deferred.at_close.is_empty()).then_some(deferred.ends_at_write),
+            open_uses: !deferred.open_uses.is_empty(),
+            released,
+        });
     }
 }
 
 // Reuse the large step and span arrays across the producer/consumer handoff.
-// Keep at most two spares even after a burst fills the submission line.
+// Keep enough for one split call even after a burst fills the submission line.
 static PREP_SPARES: Mutex<Vec<SubmitCopies>> = Mutex::new(Vec::new());
 
 impl Prepared {
@@ -9443,9 +9453,10 @@ impl Prepared {
         for (i, &index) in order.iter().enumerate() {
             let host = lists[index].host();
             let parked = check_parked && host.pending_close();
+            let released = host.released();
             let deferred = host.deferred();
             copies.gather_ahead(i, &deferred.copies);
-            steps.record(&deferred.copies, parked, &mut batch, &mut by_shadow);
+            steps.record(&deferred, parked, released, &mut batch, &mut by_shadow);
         }
         steps.compares = compare_ranges(&steps.declared);
         steps.refreshes.finish(batch.refreshes);
@@ -9457,7 +9468,7 @@ impl Drop for Prepared {
     fn drop(&mut self) {
         self.0.reset();
         let mut spares = PREP_SPARES.lock().unwrap_or_else(|e| e.into_inner());
-        if spares.len() < 2 {
+        if spares.len() < sendprep::MAX_PARTS {
             spares.push(std::mem::take(&mut self.0));
         }
     }
@@ -14635,7 +14646,6 @@ impl Host {
         }
         let gathered = prepared.is_some();
         let mut copies = if let Some(prep) = &mut prepared {
-            crate::submitahead::used_preparation();
             std::mem::take(&mut prep.0)
         } else {
             SUBMIT_COPIES.take()
@@ -15000,7 +15010,7 @@ impl Host {
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
-            let released = list.released();
+            let released = ready.as_ref().map_or_else(|| list.released(), |steps| steps.runs[i].released);
             let write_mark = late && ends_at_write;
             if learn {
                 let work = if released { GPU_EMPTY } else { list.gpu_work.load(Ordering::Relaxed) };
@@ -15011,8 +15021,9 @@ impl Host {
             }
             let folded = list.fold_barriers(fold_barriers && !released, unique, || {
                 can_fold_here(title_tail.is_some(), !prelude.is_empty(), write_mark, || {
-                    next_in_group(runs[i + 1..].iter().map(|next| {
-                        let work = if next.released() { GPU_EMPTY } else { next.gpu_work.load(Ordering::Relaxed) };
+                    next_in_group(runs[i + 1..].iter().enumerate().map(|(offset, next)| {
+                        let released = ready.as_ref().map_or_else(|| next.released(), |steps| steps.runs[i + 1 + offset].released);
+                        let work = if released { GPU_EMPTY } else { next.gpu_work.load(Ordering::Relaxed) };
                         let boundary = work == GPU_EMPTY && late && next.ends_at_write();
                         (work, next.repeat(), next.has_dirty(DIRTY_CARD_FILLS), boundary)
                     }))
@@ -15220,11 +15231,14 @@ impl Host {
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
             sent_objects.reuse();
-            for l in runs.iter() {
+            for (i, l) in runs.iter().enumerate() {
                 // Diagnostics: the list's uses of textures against the title's
                 // barriers, in the order of submission.
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::submitted(l);
+                if prepared.as_ref().is_some_and(|p| !p.1.runs[i].open_uses) {
+                    continue;
+                }
                 let used = l.take_open_uses();
                 for object in used.iter().filter(|o| o.in_class()) {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
@@ -18344,6 +18358,15 @@ impl HostList {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
+        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
+        // The translator already batched every step in these runs. With
+        // neither a close fill nor stale card state, skip both list locks.
+        if !cfg!(feature = "diagnostics") && !has_planned && !larp_tracy::fine()
+            && let Some(end) = ready.as_ref().and_then(|steps| steps.runs[list].refresh_only_end)
+            && !self.has_dirty(DIRTY_CARD_DECLARED | DIRTY_CARD_CLOSED)
+        {
+            return end;
+        }
         {
             let mut deferred = self.deferred();
             // Fills held for a close that did not come; with the check,
@@ -18371,13 +18394,7 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        let has_planned = PLANNED.with(|p| !p.borrow().is_empty());
         let deferred = self.deferred();
-        if !cfg!(feature = "diagnostics") && !has_planned && !larp_tracy::fine()
-            && ready.as_ref().is_some_and(|steps| steps.runs[list].only_refreshes)
-        {
-            return deferred.ends_at_write;
-        }
         for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -24121,12 +24138,19 @@ mod lazy_touch_and_submit_tests {
             Step::Copy(0, 0, (3 << 16) + 1, StepFrom::CopyRegion),
             Step::Run(Box::new(|| panic!("title write ran early"))),
         ];
-        prep.record(&steps, true, &mut batch, &mut by_shadow);
-        prep.record(&[], false, &mut batch, &mut by_shadow);
-        assert_eq!(prep.weight, 2 + steps.len() as u64 + 5);
+        let step_count = steps.len() as u64;
+        let mut deferred = Deferred::default();
+        deferred.copies = steps.into();
+        prep.record(&deferred, true, false, &mut batch, &mut by_shadow);
+        deferred.copies.clear();
+        deferred.ends_at_write = true;
+        prep.record(&deferred, false, true, &mut batch, &mut by_shadow);
+        assert_eq!(prep.weight, 2 + step_count + 5);
         assert_eq!(prep.refreshes.flushes.len(), 2);
-        assert!(prep.runs[0].parked && !prep.runs[0].only_refreshes);
-        assert!(!prep.runs[1].parked && prep.runs[1].only_refreshes);
+        assert!(prep.runs[0].parked && !prep.runs[0].released);
+        assert_eq!(prep.runs[0].refresh_only_end, None);
+        assert!(!prep.runs[1].parked && prep.runs[1].released && !prep.runs[1].open_uses);
+        assert_eq!(prep.runs[1].refresh_only_end, Some(true));
     }
 
     #[test]

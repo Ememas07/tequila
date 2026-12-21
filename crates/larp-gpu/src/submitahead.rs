@@ -395,8 +395,8 @@ fn add(i: usize, n: u64) {
     STATS[i].fetch_add(n, Relaxed);
 }
 
-/// Count only indexes the submitter actually reused. A held queue or a
-/// live split can discard a completed whole-submission index.
+/// Count each reused offer once, including a matching set of split groups.
+/// A held queue, shifted boundary or readback veto can discard an offer.
 pub(crate) fn used_preparation() {
     add(DIRECT_USED, 1);
 }
@@ -627,7 +627,7 @@ fn translates_ahead() -> bool {
 }
 
 type Slot = std::sync::Arc<Prewait<crate::queue::WrittenDown, crate::queue::Translated>>;
-type DirectSlot = std::sync::Arc<Prewait<crate::queue::Ahead, (crate::queue::Ahead, crate::host::Prepared)>>;
+type DirectSlot = std::sync::Arc<Prewait<crate::queue::Ahead, (crate::queue::Ahead, crate::host::sendprep::AheadPreparation)>>;
 
 enum Offer {
     Written(Slot),
