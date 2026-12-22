@@ -1669,6 +1669,9 @@ mod tests {
         }
 
         let count = Arc::new(AtomicUsize::new(0));
+        // While only one subscriber exists, an event first reached by another
+        // test's thread, which has none, is switched off for every thread.
+        let _second = tracing::Dispatch::new(CountInfo(Arc::default()));
         let _guard = tracing::subscriber::set_default(CountInfo(count.clone()));
         let (_image, site) = weather_site();
         let world = World::new();
