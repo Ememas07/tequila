@@ -5784,8 +5784,8 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to the start of `copy` ([`OwnedSend::at`] of
+/// its buffer) ahead of the submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
@@ -5800,6 +5800,12 @@ impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
+    }
+
+    /// Where the copy starts in its buffer: not at 0 for a slice of a
+    /// shared one (`crate::directslab`).
+    pub(crate) fn at(&self) -> u64 {
+        self.copy.base_offset()
     }
 }
 
@@ -6248,12 +6254,10 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     OWNED_WRITERS.wait(generation);
     // A nonzero submission holds the arenas behind its fence until
     // after these waits. Test drains have no fence, so release last.
-    let mut has_packed = false;
     let mut identical = false;
     for send in &sends {
         objdirect::wait_staged(&send.copy);
         identical |= send.len == 0 && send.copy.object_direct.is_some();
-        has_packed |= send.copy.direct_slab.is_some();
     }
     if number == 0 {
         let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -6269,29 +6273,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
             crate::host::retire(send.copy);
         }
     }
-    if !has_packed {
-        return sends;
-    }
-    // Host::small_send assumes destination zero. Keep all uploads of each
-    // shared resource in one ordered stream, including its offset-zero slice.
-    let mut standalone = sends;
-    let packed: Vec<_> = standalone.extract_if(.., |s| s.copy.direct_slab.is_some()).collect();
-    let copies: Vec<_> = packed.iter().map(|send| crate::host::CopyUp {
-        class: if send.copy.uploaded() { crate::host::CopyClass::Object } else { crate::host::CopyClass::Taken },
-        to: &send.copy.buffer,
-        from: &send.upload,
-        offset: send.offset,
-        at: send.copy.base_offset(),
-        len: send.len,
-    }).collect();
-    host().expect("live slab device").copy_send(number, &copies);
-    for send in packed {
-        if send.own_buffer() {
-            crate::host::retire(send.upload);
-        }
-        crate::host::retire(send.copy);
-    }
-    standalone
+    // The slices of one shared buffer are uploads to one destination, in
+    // the order they were made, as any other's.
+    sends
 }
 
 /// `heapfeed::cut`'s second epoch bump for object-direct writes: under

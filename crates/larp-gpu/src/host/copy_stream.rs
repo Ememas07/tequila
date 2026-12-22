@@ -19,6 +19,41 @@ pub(super) enum Plan {
 
 const DESTINATIONS: usize = 8;
 
+/// The destination bytes of the copies in one open list: (buffer, from, to),
+/// sorted, with ranges that touch joined. Adapted from VODKA v0.9.0
+/// (`8dfa9ed2`, GPL-3.0-or-later).
+#[derive(Default)]
+pub(super) struct Written(Vec<(usize, u64, u64)>);
+
+impl Written {
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Whether one of `n` uploads writes a byte written already.
+    pub(super) fn meets(&self, n: usize, upload: impl Fn(usize) -> Upload) -> bool {
+        !self.0.is_empty()
+            && (0..n).map(upload).any(|c| {
+                // The first range that ends past the upload's start.
+                let next = self.0.partition_point(|&(to, _, end)| (to, end) <= (c.to, c.at));
+                c.len != 0
+                    && self.0.get(next).is_some_and(|&(to, from, _)| to == c.to && from < c.at.saturating_add(c.len))
+            })
+    }
+
+    pub(super) fn add(&mut self, n: usize, upload: impl Fn(usize) -> Upload) {
+        self.0.extend((0..n).map(upload).filter(|c| c.len != 0).map(|c| (c.to, c.at, c.at.saturating_add(c.len))));
+        self.0.sort_unstable();
+        self.0.dedup_by(|next, last| {
+            let joined = next.0 == last.0 && next.1 <= last.2;
+            if joined {
+                last.2 = last.2.max(next.2);
+            }
+            joined
+        });
+    }
+}
+
 /// An inversion within one destination cannot pass the interleaved
 /// check either. Only a change of destination can warrant a second scan.
 enum Order {
@@ -289,6 +324,28 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn written_bytes_are_met_only_where_they_overlap() {
+        let up = |to, at, len| Upload { to, from: 9, at, offset: 0, len, class: 0 };
+        let mut written = Written::default();
+        assert!(!written.meets(1, |_| up(1, 0, 8)));
+        let copies = [(1, 16, 8), (1, 0, 8), (1, 24, 4), (2, 0, 0)];
+        written.add(copies.len(), |i| up(copies[i].0, copies[i].1, copies[i].2));
+        // 0..8 and 16..28 of buffer 1; the empty upload names no byte of 2.
+        assert_eq!(written.0, [(1, 0, 8), (1, 16, 28)]);
+        for (to, at, len, met) in [
+            (1, 8, 8, false), (1, 7, 1, true), (1, 7, 2, true), (1, 8, 9, true), (1, 27, 1, true), (1, 28, 100, false),
+            (1, 4, 0, false), (0, 0, 64, false), (2, 0, 64, false), (1, 0, u64::MAX, true),
+        ] {
+            assert_eq!(written.meets(1, |_| up(to, at, len)), met, "{to} {at} {len}");
+        }
+        // The gap closed: one range.
+        written.add(1, |_| up(1, 6, 12));
+        assert_eq!(written.0, [(1, 0, 28)]);
+        written.clear();
+        assert!(!written.meets(1, |_| up(1, 0, 8)));
     }
 
     #[test]

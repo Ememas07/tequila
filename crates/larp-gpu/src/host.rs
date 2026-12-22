@@ -30,6 +30,7 @@ mod sweepfree;
 pub(crate) mod sendprep;
 mod submit_batch;
 mod submit_workers;
+mod upload_prelude;
 pub(crate) mod vblanks;
 
 /// Resource states without the console's own bits (compression hints from
@@ -651,6 +652,8 @@ impl CopyBatch {
             if behind_tiles {
                 host.copies_behind_tiles();
             }
+            // These copies may write bytes a submission's own call wrote.
+            host.copies_behind_uploads();
             // SAFETY: one open copy list on its own lease, retained below.
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -930,8 +933,19 @@ mod copy_span_tests {
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
+/// not reached. Said only when there is something to say, and at info
+/// beside the card's time by what ran (`LARP_CARD_TIMES`): which class still
+/// goes to the copy queue is what its waits are read against.
 pub(crate) fn copy_line(frames: f64) {
+    let shown = crate::cardzones::times();
+    macro_rules! say {
+        ($($line:tt)*) => {
+            if shown { tracing::info!($($line)*) } else { tracing::debug!($($line)*) }
+        };
+    }
+    if let Some(line) = upload_prelude::line(frames) {
+        say!("{line}");
+    }
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let joined = COPY_PHASES_JOINED.swap(0, Ordering::Relaxed);
@@ -947,7 +961,7 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
-    tracing::debug!(
+    say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals, {:.1} drains joined behind a barrier (LARP_OPT_COPY_BATCH); host submissions put behind it \
@@ -11696,14 +11710,31 @@ struct PreludeSends {
     /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
     mips_sent: Vec<u64>,
     heap_scatter: Option<&'static HeapScatter>,
+    /// Whether the submission's uploads go ahead of its lists
+    /// (`upload_prelude`), else to the copy queue.
+    leads: bool,
+    /// The uploads being recorded for the front of `lists`.
+    uploads: upload_prelude::UploadPrelude,
+    /// `lists` starts with uploads that have not been sent.
+    uploads_listed: bool,
 }
 
 impl PreludeSends {
     fn is_empty(&self) -> bool {
-        self.open.is_none() && self.lists.is_empty()
+        self.open.is_none() && self.lists.is_empty() && !self.uploads.holds()
+    }
+
+    /// Whether it holds uploads that have not been sent.
+    fn holds_uploads(&self) -> bool {
+        self.uploads_listed || self.uploads.holds()
     }
 
     fn seal(&mut self) {
+        // The uploads ahead of the helpers, whichever were taken first: a
+        // helper may read what they write.
+        let uploads = self.uploads.close(self.number);
+        self.uploads_listed |= !uploads.is_empty();
+        self.lists.splice(0..0, uploads);
         if let Some(small) = self.open.take() {
             // SAFETY: the submitter owns the only open recording on this lease.
             if let Err(e) = unsafe { crate::submitzones::host(|| small.1.Close()) } {
@@ -11718,6 +11749,10 @@ impl PreludeSends {
         if let Some(scatter) = self.heap_scatter.take() {
             debug_assert_ne!(graphics_mark, 0);
             scatter.sent_graphics_fence.fetch_max(graphics_mark, Ordering::Release);
+        }
+        if std::mem::take(&mut self.uploads_listed) {
+            debug_assert_ne!(graphics_mark, 0);
+            upload_prelude::sent(graphics_mark);
         }
         crate::mips::sent(&self.mips_sent);
         self.mips_sent.clear();
@@ -12259,11 +12294,14 @@ impl Host {
     /// these copies (their shader writes are not declared, compared or
     /// copied back).
     ///
+    /// With `LARP_PRELUDE_UPLOADS` they go ahead of the submission's lists
+    /// in its own call instead ([`Host::uploads_ahead`]).
+    ///
     /// A readback object's (`crate::copyback`) stays on the graphics queue
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
-    fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
+    fn small_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
@@ -12284,23 +12322,35 @@ impl Host {
         if batch.needs_tiles_wait && self.tiles_after_copies() {
             // The mappings below must find these copies sent.
             batch.flush(self, number);
-        } else if !up.is_empty() && (batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken)) {
-            batch.phase(self, number);
         }
         crate::poolheap::send(self);
         if !up.is_empty() {
-            let copies: smallvec::SmallVec<[_; 16]> = up
+            let mut copies: smallvec::SmallVec<[_; 16]> = up
                 .iter()
                 .map(|send| CopyUp {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.at(),
                     len: send.len,
                 })
                 .collect();
-            batch.record(self, &copies, true);
+            if coalesce.as_deref().is_some_and(|prelude| prelude.leads) {
+                // A destination is taken or not for good, so the uploads
+                // into each keep their order whichever way the others go.
+                let ahead: smallvec::SmallVec<[_; 16]>;
+                (ahead, copies) = copies.into_iter().partition(|copy| self.upload_list_takes(copy.to));
+                if !self.uploads_ahead(upload_prelude::PreludeList::Uploads, &ahead, coalesce.as_deref_mut()) {
+                    copies.extend(ahead);
+                }
+            }
+            if !copies.is_empty() {
+                if batch.contains(CopyClass::Object) || batch.contains(CopyClass::Taken) {
+                    batch.phase(self, number);
+                }
+                batch.record(self, &copies, true);
+            }
             drop(copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -12373,7 +12423,7 @@ impl Host {
             order_uav_inputs(&list, owned.iter().map(|send| &send.copy.buffer));
             // In the order they were made: a later one holds later bytes.
             for send in &owned {
-                list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                list.CopyBufferRegion(&send.copy.buffer, send.at(), &send.upload, send.offset, send.len);
             }
             if !ahead {
                 // Coalesced into the submission's `ExecuteCommandLists` batch:
@@ -12438,11 +12488,19 @@ impl Host {
             if self.heap_scatter_send(submitted, number, copies, prelude.as_deref_mut(), batch) {
                 return;
             }
-            if let Some(sends) = prelude
+            // Behind the scatter of an earlier drain: the uploads' lists go
+            // ahead of the helpers', and the copy queue beside them.
+            if let Some(sends) = prelude.as_deref_mut()
                 && sends.heap_scatter.is_some()
             {
                 batch.flush(self, number);
                 self.flush_prelude_sends(submitted, sends);
+            }
+            if prelude.as_deref().is_some_and(|sends| sends.leads)
+                && copies.first().is_some_and(|copy| self.upload_list_takes(copy.to))
+                && self.uploads_ahead(upload_prelude::PreludeList::Uploads, copies, prelude)
+            {
+                return;
             }
             if let Some(scatter) = HEAP_SCATTER.get().and_then(Option::as_ref) {
                 scatter.before_heap_copy(self);
@@ -12753,7 +12811,15 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64, batch: &mut CopyBatch) {
+    ///
+    /// With `LARP_PRELUDE_UPLOADS` they go ahead of the lists in the
+    /// submission's own call instead ([`Host::uploads_ahead`]): the mappings
+    /// are on the graphics queue by then, the list runs there behind them
+    /// and the lists that read the pieces behind it. A mapping taken out
+    /// between the recording and the call is none of these copies', whose
+    /// chunks are held until the submission has finished
+    /// (`crate::pieces::take`).
+    fn pieces_send(&self, number: u64, prelude: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("pieces_send");
         let copies = crate::pieces::take();
         if copies.is_empty() {
@@ -12765,7 +12831,11 @@ impl Host {
             batch.publish(self, number);
         }
         crate::sparse::send(self);
-        batch.record(self, &copies, true);
+        // (Reserved or whole, a list can take a piece's buffer where its
+        // mappings need not follow the copies.)
+        if self.tiles_after_copies() || !self.uploads_ahead(upload_prelude::PreludeList::Pieces, &copies, prelude) {
+            batch.record(self, &copies, true);
+        }
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
         // queue runs behind the copies: the upload memory, and the buffer
@@ -13484,7 +13554,9 @@ impl Host {
         if prelude.is_empty() {
             return;
         }
-        if prelude.heap_scatter.is_some() {
+        // The copy queue's older writes of the same buffers first.
+        let marked = prelude.heap_scatter.is_some() || prelude.uploads_listed;
+        if marked {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let graphics = &self.queues[crate::queues::GRAPHICS];
@@ -13497,9 +13569,9 @@ impl Host {
         prelude.lists.clear();
         // Outside send_groups, fallback copies need a real mark now.
         // Keep sends_made set for further uploads from card_before.
-        let mark = if prelude.heap_scatter.is_some() {
+        let mark = if marked {
             let mark = self.signal(submitted, crate::queues::GRAPHICS)
-                .unwrap_or_else(|e| fail(format_args!("heap scatter signal failed ({e})")));
+                .unwrap_or_else(|e| fail(format_args!("the uploads' signal failed ({e})")));
             self.card_sent_at(crate::queues::GRAPHICS, mark);
             mark
         } else {
@@ -15507,7 +15579,13 @@ impl Host {
             coalesce,
             crate::perf_flags::wddm_batch(),
         );
-        let mut prelude_sends = batching.gathers().then(|| PreludeSends { number: this_submission, ..Default::default() });
+        let mut prelude_sends = batching.gathers().then(|| PreludeSends {
+            number: this_submission,
+            // (The compute queue's own would put it behind the graphics
+            // queue's work so far; the copy queue does not.)
+            leads: queue == crate::queues::GRAPHICS && self.uploads_lead(),
+            ..Default::default()
+        });
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
@@ -15556,13 +15634,15 @@ impl Host {
         if !own {
             // Overlap the first drain with title preparation. Own submissions
             // have no title work to overlap and use only the final drain.
-            if crate::heapfeed::queued() {
+            // Uploads in the submission's own call cannot start before it,
+            // and one drain makes one list: they wait for the final one.
+            if crate::heapfeed::queued() && prelude_sends.as_ref().is_none_or(|sends| !sends.leads) {
                 stages.to(crate::submitzones::Place::SmallSend);
                 stages.clock_to(Stage::HeapSend);
                 self.heap_send(&mut submitted, this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
             stages.clock_to(Stage::PiecesSend);
-            self.pieces_send(this_submission, &mut copy_batch);
+            self.pieces_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
             stages.clock_to(Stage::SmallSend);
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
@@ -15969,7 +16049,7 @@ impl Host {
         // Take the pieces and their mappings alongside the other late uploads.
         stages.to(crate::submitzones::Place::PiecesSend);
         crate::ownedslab::flush_zeros();
-        self.pieces_send(this_submission, &mut copy_batch);
+        self.pieces_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         stages.to(crate::submitzones::Place::SmallSend);
