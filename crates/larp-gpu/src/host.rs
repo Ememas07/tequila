@@ -19330,6 +19330,9 @@ impl HostList {
             }
         };
         prefetch_steps(&mut pf_idx, &mut pf_armed, 0);
+        let mut fills = fill_runs().then(FillRun::default);
+        let on_card =
+            |step: &Step| PLANNED.with(|p| matches!(p.borrow().get(&(step as *const Step as usize)), Some(Planned::Fill(..))));
         for (step_idx, step) in steps.iter().enumerate() {
             if matches!(step, Step::Fill(..) | Step::HostRead(..)) {
                 pf_armed = pf_armed.saturating_sub(1);
@@ -19350,6 +19353,18 @@ impl HostList {
             } else {
                 larp_tracy::Zone::off()
             };
+            if let Some(run) = &mut fills {
+                match step {
+                    &Step::Fill(dst, src, len, made) if !(has_planned && on_card(step)) => {
+                        if run.copy(dst as *mut u8, src as *const u8, len, made) {
+                            continue;
+                        }
+                    }
+                    // Only noted below: the run goes on behind them.
+                    Step::Refresh(..) | Step::Exact(..) if !has_planned => {}
+                    _ => run.end(),
+                }
+            }
             // Timed only where it is counted (the CPU's copies, fills and
             // steps of ours): most steps are refreshes and shader-write
             // declarations, 14,000 a frame, and a clock read each was part
@@ -19544,6 +19559,86 @@ impl HostList {
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         deferred.ends_at_write
+    }
+}
+
+/// `LARP_FILL_RUNS` (default on): the fills of a list that follow one another
+/// are made under one hold of title memory, timed and counted together. By
+/// itself each fill ended with locked instructions, for its hold and its
+/// count, and those wait until the bytes just written have left the processor
+/// for the list's upload memory, which is write-combined: 104 of 3,028 looks
+/// at the submitting thread at work, in a drive, found it there, 16 in the
+/// copies themselves. 256 bytes: 145 ns each by itself, 35 ns in runs of 16.
+/// Which bytes are read, and when in the order of the steps, stays the same.
+/// (Diagnostics count each fill by itself.)
+fn fill_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && crate::perf_flags::env_bool(&ON, "LARP_FILL_RUNS", "one hold of title memory for the fills that follow one another at submission")
+}
+
+/// Fills that follow one another ([`fill_runs`]), and what those of the list
+/// took so far.
+#[derive(Default)]
+struct FillRun {
+    hold: Option<crate::safecopy::Hold>,
+    since: Option<std::time::Instant>,
+    spent: std::time::Duration,
+    bytes: u64,
+}
+
+impl FillRun {
+    /// Whether the fill is done. If not, the run has ended, and the caller
+    /// makes the fill by itself ([`copy_mapped`]).
+    fn copy(&mut self, dst: *mut u8, src: *const u8, len: usize, made: StepFrom) -> bool {
+        self.since.get_or_insert_with(std::time::Instant::now);
+        let done = len != 0 && self.read(dst, src, len, made);
+        if done {
+            self.bytes += len as u64;
+        } else {
+            self.end();
+        }
+        done
+    }
+
+    fn read(&mut self, dst: *mut u8, src: *const u8, len: usize, made: StepFrom) -> bool {
+        let at = src as usize;
+        if crate::shadow::taken_gap_memo(at, len).is_none() {
+            return false;
+        }
+        // Mapped for the run, so nothing to hold: a block the list handed out
+        // is memory of ours, the fed heap is as `crate::heapfeed` reads it
+        // (at submission too in larp-more-better v0.8.0 b72e757,
+        // GPL-3.0-or-later).
+        if made == StepFrom::FillUpload
+            || crate::heapfeed::holds(at as u64, len as u64)
+            || crate::regions::in_committed_heap(at, len)
+        {
+            return crate::safecopy::copy_known(src, dst, len);
+        }
+        if !self.hold.as_ref().is_some_and(|hold| hold.covers(at, len)) {
+            // One at a time on a thread: the last one goes first.
+            self.hold = None;
+            self.hold = crate::safecopy::Hold::around(at, len);
+        }
+        self.hold.as_ref().is_some_and(|hold| hold.read(src, dst, len))
+    }
+
+    fn end(&mut self) {
+        self.hold = None;
+        if let Some(since) = self.since.take() {
+            self.spent += since.elapsed();
+        }
+    }
+}
+
+impl Drop for FillRun {
+    fn drop(&mut self) {
+        self.end();
+        if self.bytes != 0 {
+            PREPARING[0].fetch_add(self.spent.as_micros() as u64, Ordering::Relaxed);
+            PREPARING[1].fetch_add(self.bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -25659,6 +25754,42 @@ mod lazy_touch_and_submit_tests {
             linear(&mut slow, key, range);
         }
         assert_eq!(fast, slow);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_run_of_fills_copies_each_and_ends_at_one_it_cannot_make() {
+        const VIEW: usize = 64 << 10;
+        let bytes: Vec<u8> = (0..3 * VIEW).map(|i| (i % 253) as u8).collect();
+        let start = bytes.as_ptr().align_offset(VIEW);
+        let at = bytes[start..].as_ptr();
+        crate::titleviews::title_memory_view(at as usize, VIEW, at as usize, 0);
+        let mut to = vec![0u8; 4 * VIEW];
+        let mut run = FillRun::default();
+        let mut done = 0;
+        for (from, len) in [(0, 256), (256, 64), (8192, 4096), (VIEW - 3, 3)] {
+            // Another test's change of mapping can keep a hold off for a moment.
+            while !run.copy(to[done..].as_mut_ptr(), at.wrapping_add(from), len, StepFrom::FillTable) {
+                assert!(run.hold.is_none() && run.since.is_none(), "a fill not made ends the run");
+                std::thread::yield_now();
+            }
+            assert!(run.hold.is_some());
+            assert_eq!(to[done..done + len], bytes[start + from..start + from + len]);
+            done += len;
+        }
+        // Memory of ours needs no hold, and leaves the run's alone.
+        assert!(run.copy(to[done..].as_mut_ptr(), bytes.as_ptr(), 512, StepFrom::FillUpload));
+        assert_eq!(to[done..done + 512], bytes[..512]);
+        assert!(run.hold.is_some());
+        assert_eq!(run.bytes, done as u64 + 512);
+        // Nothing says that this can be read: left to the caller, with no
+        // hold in its way and nothing counted.
+        let unknown = vec![7u8; 64];
+        assert!(!run.copy(to.as_mut_ptr(), unknown.as_ptr(), 64, StepFrom::FillRoot));
+        assert!(run.hold.is_none() && run.since.is_none());
+        assert!(!run.copy(to.as_mut_ptr(), at, 0, StepFrom::FillTable));
+        assert_eq!(run.bytes, done as u64 + 512);
+        crate::titleviews::views_gone(at as usize, VIEW);
     }
 
     #[test]

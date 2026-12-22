@@ -7681,7 +7681,7 @@ thread_local! {
 /// a gap is bounded by the taken buffers around it alone, so while no
 /// ownership changed every ask inside it has the same gap. The epoch is
 /// sampled before the lookup, so a gap is never tagged with a newer one.
-fn taken_gap_memo(address: usize, len: usize) -> Option<(usize, usize)> {
+pub(crate) fn taken_gap_memo(address: usize, len: usize) -> Option<(usize, usize)> {
     taken_gap_memo_with(address, len, crate::regions::taken_epoch(), crate::regions::taken_gap)
 }
 

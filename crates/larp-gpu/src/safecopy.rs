@@ -790,8 +790,47 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     read_with_heap(src, dst, len, crate::regions::in_graphics_heap)
 }
 
+/// What [`read`] holds for its source, over the block of title memory around
+/// it, for several reads one after the other. One at a time on a thread, and
+/// not across anything that maps title memory.
+pub(crate) struct Hold {
+    at: usize,
+    end: usize,
+    _held: crate::watch::Reading,
+}
+
+impl Hold {
+    /// Room for the constants of draws that follow one another, and no more:
+    /// a change of mapping inside waits until the hold ends.
+    const BLOCK: usize = 1 << 20;
+
+    /// `None` while the runtime changes a mapping in the block.
+    pub(crate) fn around(src: usize, len: usize) -> Option<Self> {
+        let at = src & !(Self::BLOCK - 1);
+        let end = src.checked_add(len)?.max(at.checked_add(Self::BLOCK)?);
+        let held = crate::watch::title_memory_reading_now(at, end - at)?;
+        Some(Self { at, end, _held: held })
+    }
+
+    pub(crate) fn covers(&self, src: usize, len: usize) -> bool {
+        src >= self.at && src.checked_add(len).is_some_and(|end| end <= self.end)
+    }
+
+    /// [`read`], of a source this covers.
+    pub(crate) fn read(&self, src: *const u8, dst: *mut u8, len: usize) -> bool {
+        debug_assert!(self.covers(src as usize, len));
+        read_held(src, dst, len, Some(self), crate::regions::in_graphics_heap)
+    }
+}
+
 #[inline]
 fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
+    read_held(src, dst, len, None, in_heap)
+}
+
+/// Under `hold`, or without one under a hold of its own.
+#[inline]
+fn read_held(src: *const u8, dst: *mut u8, len: usize, hold: Option<&Hold>, in_heap: impl FnOnce(usize, usize) -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         if !install() || (src as usize).checked_add(len).is_none() {
@@ -814,10 +853,16 @@ fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce
         }
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
-        let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
-            not_in_place(2, len);
-            step_read(how::CHANGING);
-            return false;
+        let _held = match hold {
+            Some(_) => None,
+            None => match crate::watch::title_memory_reading_now(src as usize, len) {
+                held @ Some(_) => held,
+                None => {
+                    not_in_place(2, len);
+                    step_read(how::CHANGING);
+                    return false;
+                }
+            },
         };
         // A source that views the runtime mapped show whole, asked while
         // the mapping holds still: a step's or any other reader's.
@@ -845,7 +890,7 @@ fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce
         };
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; the source's pages are committed title views or heap pages (never a stack
-        // guard page), stay mapped while `_held` is held, and any unexpected page
+        // guard page), stay mapped while `_held` (or `hold`) is held, and any unexpected page
         // fault is caught by the VEH backstop.
         let done = crate::vmcalls::timed(
             || unsafe { read_in_place(dst, src, len) } == 0,
@@ -856,7 +901,7 @@ fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len, in_heap);
+        let _ = (src, dst, len, hold, in_heap);
         false
     }
 }
@@ -942,6 +987,56 @@ mod tests {
         drop(changing);
         assert!(!read(src, dst.as_mut_ptr(), dst.len()));
         assert_eq!(dst, [0; 128]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_hold_serves_several_reads_and_keeps_changes_out_until_it_ends() {
+        const VIEW: usize = 64 << 10;
+        let bytes: Vec<u8> = (0..2 * VIEW).map(|i| (i % 251) as u8).collect();
+        let start = bytes.as_ptr().align_offset(VIEW);
+        let at = bytes[start..].as_ptr() as usize;
+        // Another test's change can lie in the same block for a moment.
+        let around = |src, len| loop {
+            if let Some(hold) = Hold::around(src, len) {
+                break hold;
+            }
+            std::thread::yield_now();
+        };
+        crate::titleviews::title_memory_view(at, VIEW, at, 0);
+        let changing = crate::watch::title_memory_remapping(at, VIEW);
+        assert!(Hold::around(at + 100, 64).is_none());
+        drop(changing);
+
+        let hold = around(at + 100, 64);
+        assert!(hold.covers(at, VIEW));
+        assert!(!hold.covers(hold.at - 1, 8) && !hold.covers(hold.end - 7, 8) && !hold.covers(at, usize::MAX));
+        let mut dst = [0; 300];
+        for (from, len) in [(100, 64), (164, 300), (7, 1), (VIEW - 300, 300)] {
+            assert!(hold.read((at + from) as *const u8, dst.as_mut_ptr(), len));
+            assert_eq!(dst[..len], bytes[start + from..start + from + len]);
+        }
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let changing = crate::watch::title_memory_remapping(at, VIEW);
+                changed.store(true, std::sync::atomic::Ordering::SeqCst);
+                drop(changing);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!changed.load(std::sync::atomic::Ordering::SeqCst), "the change waits for the hold");
+            drop(hold);
+        });
+        assert!(changed.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Each read asks for itself whether its source is shown.
+        let hold = around(at, 64);
+        crate::titleviews::views_gone(at, VIEW);
+        assert!(!hold.read(at as *const u8, dst.as_mut_ptr(), 64));
+        drop(hold);
+
+        assert!(around(at, 3 * Hold::BLOCK).covers(at, 3 * Hold::BLOCK));
+        assert!(Hold::around(usize::MAX - 8, 64).is_none());
     }
 
     #[cfg(target_arch = "x86_64")]
