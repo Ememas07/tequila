@@ -4,8 +4,10 @@
 //! VODKA's F9) that keeps Tequila's identity: the chrome script logo, the
 //! pink-cobalt-amber horizon beam along the top edge and the midnight glass
 //! palette. The simple view shows FPS, frame time, the frame-time graph, GPU
-//! load, VRAM and the 1% low; the full view adds the config line, lows, the
-//! advisor, usage meters, VRAM pools, pipelines and Frame Warp.
+//! load, VRAM and the 1% low; the full view adds the config line, lows, usage
+//! meters, VRAM pools, pipelines and Frame Warp. The advisor's block shows
+//! only while something is really wrong ([`LimiterInfo`]): the panel gives
+//! figures, it does not worry anyone about a game that runs well.
 //!
 //! ## Zero-Impact Performance Architecture
 //! - Always rasterized off-present on the `larp-perf-overlay` background worker
@@ -63,9 +65,11 @@ const SHADOW_PAD: f32 = 10.0;
 const CORNER_MARGIN: f32 = 16.0;
 /// Maximum recent frame samples shown on the frame-time graph.
 const GRAPH_SLOTS: usize = 120;
-/// Threshold at which untracked VRAM (`NoPool`) is visually flagged.
-const NO_POOL_WARN_BYTES: u64 = 1_536 << 20; // 1.5 GiB
-const NO_POOL_WARN_SHARE: f64 = 0.20;
+/// Threshold at which untracked VRAM (`NoPool`) is visually flagged. The
+/// driver's own memory for the pipelines is in it: 1.4 to 3.2 GB in ordinary
+/// play, a quarter of what an 8 GB card has in use.
+const NO_POOL_WARN_BYTES: u64 = 4 << 30;
+const NO_POOL_WARN_SHARE: f64 = 0.40;
 
 /// F9 display mode mirrored from [`super::perf::Size`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,21 +78,22 @@ pub(crate) enum HudMode {
     Full,
 }
 
-/// Severity classification for the Limiter & Bottleneck banner/pill.
+/// How the advisor's block is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LimiterSeverity {
-    Neutral,
-    Ok,
+    /// Good to know, and gone by itself.
     Info,
-    Warn,
+    /// A memory problem.
     Danger,
 }
 
-/// Structured performance-advisor limiter state for the F9 HUD.
+/// The tag of a card whose memory is full.
+const VRAM_FULL: &str = "VRAM FULL";
+
+/// A problem the performance advisor found, for the F9 HUD.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LimiterInfo {
     pub(crate) tag: &'static str,
-    pub(crate) compact_pill: String,
     pub(crate) headline: String,
     pub(crate) tip: Option<String>,
     pub(crate) severity: LimiterSeverity,
@@ -96,37 +101,27 @@ pub(crate) struct LimiterInfo {
 }
 
 impl LimiterInfo {
-    pub(crate) fn from_diagnosis(d: &Diagnosis) -> Self {
-        let (tag, compact_pill, severity) = match *d {
-            Diagnosis::Measuring => ("LIVE", "LIVE".to_owned(), LimiterSeverity::Neutral),
-            Diagnosis::VramFull { .. } => ("VRAM FULL", "VRAM FULL".to_owned(), LimiterSeverity::Danger),
-            Diagnosis::LowMemory { shared: true, .. } => {
-                ("SHARED FULL", "SHARED FULL".to_owned(), LimiterSeverity::Danger)
-            }
-            Diagnosis::LowMemory { shared: false, .. } => {
-                ("LOW MEMORY", "LOW MEMORY".to_owned(), LimiterSeverity::Danger)
-            }
-            Diagnosis::CompilingShaders { left } => (
-                "SHADERS",
-                format!("PSO {}", left.min(9_999)),
-                LimiterSeverity::Warn,
-            ),
-            Diagnosis::FrameCap { cap } => ("FPS CAP", format!("CAP {cap}"), LimiterSeverity::Ok),
-            Diagnosis::GpuBound { busy, .. } => (
-                "GPU BOUND",
-                format!("GPU {:.0}%", busy),
-                LimiterSeverity::Info,
-            ),
-            Diagnosis::CpuBound { .. } => ("CPU BOUND", "CPU BOUND".to_owned(), LimiterSeverity::Warn),
+    /// `None` unless `d` is a problem ([`Diagnosis::is_problem`]).
+    pub(crate) fn from_diagnosis(d: &Diagnosis) -> Option<Self> {
+        let tag = match d {
+            Diagnosis::VramFull { .. } => VRAM_FULL,
+            Diagnosis::LowMemory { shared: true, .. } => "SHARED FULL",
+            Diagnosis::LowMemory { shared: false, .. } => "LOW MEMORY",
+            Diagnosis::CompilingShaders { .. } => "SHADERS",
+            Diagnosis::Measuring
+            | Diagnosis::FrameCap { .. }
+            | Diagnosis::GpuBound { .. }
+            | Diagnosis::CpuBound { .. }
+            | Diagnosis::Fine { .. } => return None,
         };
-        Self {
+        let is_memory = d.is_memory();
+        Some(Self {
             tag,
-            compact_pill,
             headline: d.short(),
             tip: d.tip().map(str::to_owned),
-            severity,
-            is_memory: d.is_memory(),
-        }
+            severity: if is_memory { LimiterSeverity::Danger } else { LimiterSeverity::Info },
+            is_memory,
+        })
     }
 }
 
@@ -665,7 +660,7 @@ pub(crate) fn compute_scale(
 }
 
 /// The simple panel keeps only the essentials; its alert line appears only
-/// for a memory problem (the full panel always shows the advisor block).
+/// for a memory problem (the full panel's block for any problem).
 fn simple_shows_alert(snap: &PerfSnapshot) -> bool {
     snap.limiter.as_ref().is_some_and(|l| l.is_memory)
 }
@@ -811,7 +806,8 @@ fn flow(pen: &mut Pen<'_>, snap: &PerfSnapshot, theme: &GlassTheme) {
         pen.divider(theme);
         let r = pen.block(Section::Vram, vram_block_h(vram));
         if let Some(c) = pen.canvas.as_deref_mut() {
-            paint_vram(c, r, s, vram, theme);
+            let full = snap.limiter.as_ref().is_some_and(|l| l.tag == VRAM_FULL);
+            paint_vram(c, r, s, vram, full, theme);
         }
     }
 
@@ -1349,16 +1345,13 @@ fn paint_simple_trio(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme
 fn severity_rgb(sev: LimiterSeverity, theme: &GlassTheme) -> [u8; 3] {
     let p = &theme.palette;
     match sev {
-        LimiterSeverity::Neutral => p.fg_subtle,
-        LimiterSeverity::Ok => p.ok,
         LimiterSeverity::Info => theme.metric,
-        LimiterSeverity::Warn => p.warn,
         LimiterSeverity::Danger => p.danger,
     }
 }
 
 fn tag_title(tag: &str) -> DrawText {
-    // "GPU BOUND" -> "GPU bound": keep acronyms, soften the shouting.
+    // "VRAM FULL" -> "VRAM full": keep acronyms, soften the shouting.
     const KEEP: [&str; 9] = ["GPU", "CPU", "VRAM", "RAM", "FPS", "PSO", "LIVE", "FG", "RR"];
     let mut out = DrawText::default();
     for (i, word) in tag.split(' ').enumerate() {
@@ -1475,12 +1468,13 @@ fn pool_shade(rank: usize, theme: &GlassTheme) -> [u8; 3] {
     blend(base, toward, (rank as f32 * 0.14).min(0.72))
 }
 
-fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, theme: &GlassTheme) {
+/// `full`: the advisor calls the card's memory full, so that one reading past
+/// the budget does not turn the figure red by itself.
+fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, full: bool, theme: &GlassTheme) {
     let p = &theme.palette;
-    let over = vram.budget_bytes > 0 && vram.used_bytes > vram.budget_bytes;
     let cy = r.y + 7.5 * s;
     let value = draw_text!("{:.1} of {:.1} GB", gb(vram.used_bytes), gb(vram.budget_bytes));
-    label_value(c, r.x, r.right(), cy, s, "VRAM", &value, p.fg_muted, if over { p.danger } else { p.fg });
+    label_value(c, r.x, r.right(), cy, s, "VRAM", &value, p.fg_muted, if full { p.danger } else { p.fg });
 
     // Legend colours by rank; anything the legend folds into "Other" uses its shade.
     let elevated = vram.no_pool_elevated();
@@ -1539,15 +1533,12 @@ fn paint_vram(c: &mut Canvas, r: Rect, s: f32, vram: &VramInfo, theme: &GlassThe
 fn paint_footer(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
     let cy = r.y + 7.5 * s;
-    let (value, rgb) = if snap.pipelines_making > 0 || snap.pipelines_queued > 0 {
-        (
-            draw_text!("{} making \u{00B7} {} queued", fmt_count(snap.pipelines_making), fmt_count(snap.pipelines_queued)),
-            p.warn,
-        )
+    let value = if snap.pipelines_making > 0 || snap.pipelines_queued > 0 {
+        draw_text!("{} making \u{00B7} {} queued", fmt_count(snap.pipelines_making), fmt_count(snap.pipelines_queued))
     } else {
-        (draw_text!("{} ready", fmt_count(snap.pipelines_total)), p.fg)
+        draw_text!("{} ready", fmt_count(snap.pipelines_total))
     };
-    label_value(c, r.x, r.right(), cy, s, "Pipelines", &value, p.fg_muted, rgb);
+    label_value(c, r.x, r.right(), cy, s, "Pipelines", &value, p.fg_muted, p.fg);
     if let Some(fw) = snap.framewarp.as_ref() {
         let cy = cy + 20.0 * s;
         let value = match fw.detail.as_ref() {
@@ -2014,7 +2005,8 @@ mod tests {
             vec![(Pool::Textures, 8 * gib)], gib, 9 * gib,
         );
         assert_eq!(vram.no_pool_bytes, 3 * gib);
-        assert!(vram.no_pool_elevated());
+        // What an ordinary session has: the pipelines' code is in it.
+        assert!(!vram.no_pool_elevated());
         assert!(vram_has_shared(&vram));
         assert!(!shared_over_budget(&vram));
         vram.shared_budget_bytes = 0;
@@ -2031,8 +2023,31 @@ mod tests {
             "Low virtual memory (1.4 GB RAM + page file left)"
         );
         assert_eq!(sentence_case("GPU SHARED MEMORY NEARLY FULL"), "GPU shared memory nearly full");
-        assert_eq!(&*tag_title("GPU BOUND"), "GPU bound");
+        assert_eq!(&*tag_title("VRAM FULL"), "VRAM full");
         assert_eq!(&*tag_title("LOW MEMORY"), "Low memory");
+    }
+
+    #[test]
+    fn a_game_that_runs_well_gets_no_advisor_block() {
+        let usage = Usage { used: 16 << 30, budget: 15 << 30 };
+        for (d, tag) in [
+            (Diagnosis::Measuring, None),
+            (Diagnosis::FrameCap { cap: 60 }, None),
+            (Diagnosis::GpuBound { busy: 99.0, fix: GpuFix::FrameGeneration }, None),
+            (Diagnosis::CpuBound { busy: 54.0, frame_generation: true }, None),
+            (Diagnosis::Fine { busy: 78.0 }, None),
+            (Diagnosis::VramFull { usage, fix: VramFix::TextureDetail }, Some("VRAM FULL")),
+            (Diagnosis::LowMemory { left: 1 << 30, shared: false }, Some("LOW MEMORY")),
+            (Diagnosis::LowMemory { left: 0, shared: true }, Some("SHARED FULL")),
+            (Diagnosis::CompilingShaders { left: 42 }, Some("SHADERS")),
+        ] {
+            let info = LimiterInfo::from_diagnosis(&d);
+            assert_eq!(info.as_ref().map(|i| i.tag), tag, "{d:?}");
+            assert_eq!(info.is_some(), d.is_problem(), "{d:?}");
+            if let Some(info) = info {
+                assert_eq!(info.severity == LimiterSeverity::Danger, d.is_memory(), "{d:?}");
+            }
+        }
     }
 
     fn synthetic_frametimes(n: usize) -> Vec<f32> {
@@ -2099,10 +2114,7 @@ mod tests {
             reflex_label: Some("Reflex".to_owned()),
             console_profile: "XSX",
             build_version: "0.5.0",
-            limiter: Some(LimiterInfo::from_diagnosis(&Diagnosis::GpuBound {
-                busy: 96.0,
-                fix: GpuFix::Resolution,
-            })),
+            limiter: None,
             gpu_busy_pct: Some(96.0),
             gpu_copied_mb: Some(14.0),
             gpu_clock_mhz: None,
@@ -2130,8 +2142,14 @@ mod tests {
     #[test]
     fn simple_and_full_layouts_fit_all_resolutions_and_scales_without_overlap() {
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
-        for mode in [HudMode::Simple, HudMode::Full] {
-            let snap = sample_snapshot(mode);
+        let low = LimiterInfo::from_diagnosis(&Diagnosis::LowMemory { left: 1 << 30, shared: false });
+        for (mode, limiter) in [
+            (HudMode::Simple, None),
+            (HudMode::Simple, low.clone()),
+            (HudMode::Full, None),
+            (HudMode::Full, low),
+        ] {
+            let snap = PerfSnapshot { limiter, ..sample_snapshot(mode) };
             for (w, h, dpi) in [
                 (1280u32, 720u32, 96u32),
                 (1920, 1080, 96),
@@ -2166,7 +2184,9 @@ mod tests {
                     assert!(layout.section(Section::Header).unwrap().y > layout.shell.y);
                     if mode == HudMode::Full {
                         assert!(layout.section(Section::Vram).is_some());
-                        assert!(layout.limiter_card.h > 0.0);
+                        assert_eq!(layout.limiter_card.h > 0.0, snap.limiter.is_some());
+                    } else {
+                        assert_eq!(layout.section(Section::Alert).is_some(), snap.limiter.is_some());
                     }
                 }
             }
@@ -2181,13 +2201,10 @@ mod tests {
     #[test]
     fn renders_cleanly_across_all_theme_presets_and_elevated_no_pool_warning() {
         let mut snap = sample_snapshot(HudMode::Full);
-        snap.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::VramFull {
-            usage: Some(Usage {
-                used: 16_800 << 20,
-                budget: 16_000 << 20,
-            }),
+        snap.limiter = LimiterInfo::from_diagnosis(&Diagnosis::VramFull {
+            usage: Usage { used: 16_800 << 20, budget: 16_000 << 20 },
             fix: VramFix::TextureDetail,
-        }));
+        });
         snap.pipelines_making = 2;
         snap.pipelines_queued = 14;
         let pools = vec![
@@ -2304,7 +2321,7 @@ mod tests {
         let theme = GlassTheme::from_palette(OverlayPalette::SUNSET);
         let gib = 1u64 << 30;
         for cause in [
-            Cause::Vram { usage: Some(Usage { used: 62 * gib / 10, budget: 67 * gib / 10 }), fix: VramFix::RayReconstruction },
+            Cause::Vram { usage: Usage { used: 68 * gib / 10, budget: 67 * gib / 10 }, fix: VramFix::RayReconstruction },
             Cause::LowCommit { left: 14 * gib / 10 },
             Cause::Shaders { left: 42 },
         ] {
@@ -2442,10 +2459,10 @@ mod tests {
         s.gpu_busy_pct = Some(99.0);
         s.pipelines_making = 2;
         s.pipelines_queued = 14;
-        s.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::VramFull {
-            usage: Some(Usage { used: 16_700 << 20, budget: 16_000 << 20 }),
+        s.limiter = LimiterInfo::from_diagnosis(&Diagnosis::VramFull {
+            usage: Usage { used: 16_700 << 20, budget: 16_000 << 20 },
             fix: VramFix::TextureDetail,
-        }));
+        });
         let pools = vec![
             (Pool::Streamed, 5_100 << 20),
             (Pool::Textures, 2_800 << 20),
@@ -2503,7 +2520,7 @@ mod tests {
         let mut simple_mem = sample_snapshot(HudMode::Simple);
         simple_mem.fg_shown_fps = None;
         simple_mem.fg_multiplier = None;
-        simple_mem.limiter = Some(LimiterInfo::from_diagnosis(&Diagnosis::LowMemory { left: 1 << 30, shared: false }));
+        simple_mem.limiter = LimiterInfo::from_diagnosis(&Diagnosis::LowMemory { left: 1 << 30, shared: false });
         let (c_simple2, _) = render_perf_hud_with_layout(&simple_mem, 1920, 1080, 96, 1080, 100, &theme).unwrap();
         let (c_full, _) =
             render_perf_hud_with_layout(&sample_snapshot(HudMode::Full), 1920, 1080, 96, 1080, 100, &theme).unwrap();
@@ -2523,7 +2540,7 @@ mod tests {
         .unwrap();
         let gib = 1u64 << 30;
         let vram_alert = crate::overlay::advisor::alert_panel(crate::overlay::advisor::Cause::Vram {
-            usage: Some(Usage { used: 62 * gib / 10, budget: 67 * gib / 10 }),
+            usage: Usage { used: 68 * gib / 10, budget: 67 * gib / 10 },
             fix: VramFix::RayReconstruction,
         });
         let (c_alert, _) = render_alert_for_output(&vram_alert, 1920, 1080, 96, 1080, &theme).unwrap();

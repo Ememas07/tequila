@@ -23,6 +23,10 @@
 - **Black dots:** a broken pixel in the picture given to DLSS is filled from the pixels around it. FSR and XeSS now get the same cleaned picture.
 - **Shadow stripes from headlights and lamps**, and layers of dirt or paint that showed through where they are painted over.
 
+### Fixed — F9 panel and alerts
+- **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last. The graphics card counts as full once it is past what Windows gives the game, or almost there with textures already lowered for it. Memory counts as low once Windows cannot make its page file longer either. When nothing is wrong, F9 shows its figures and nothing else.
+- **F11 dismisses an alert everywhere:** the bar at the top and the red block in F9 both go, for the rest of the session. Before, only the bar did, and without a bar the key did nothing.
+
 ### Fixed — freezes and crashes
 - **The game standing still for good** when it leaves one of its own locks taken: the lock is given back, and the log says which one it was.
 - **Crash when the processor is overloaded:** the game now waits for a free job slot instead of ending.

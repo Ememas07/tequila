@@ -556,8 +556,9 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
 }
 
 /// The performance advisor's key (`larp_gpu::overlay::advisor::hotkey`):
-/// a press dismisses the alert shown for the rest of the session, or with
-/// `perf_alerts = always` hides and shows the limiter bar. F11, because F8
+/// a press dismisses the alert shown, at the top of the picture and in F9,
+/// for the rest of the session, or with `perf_alerts = always` hides and
+/// shows the limiter bar. F11, because F8
 /// cycles the vehicle auto-center (`mnk`, and the pass recorder in
 /// diagnostics builds) and F5, F6, F7, F9 and F10 are taken too. The title
 /// keeps the key when the press did nothing (no alert shown). Only keys the

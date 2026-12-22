@@ -10,8 +10,8 @@
 //! process's and the card's memory (VRAM use, streaming target and DXGI
 //! budget), what of the card's memory each of the layer's
 //! pools holds (`crate::hostmem`), the host pipelines made and being
-//! made, and what limits the frame rate (`super::advisor`; in the simple
-//! panel only a memory problem). Toggled with F9 (`larp_hle`'s
+//! made, and a problem that holds the frames back (`super::advisor`; in the
+//! simple panel only a memory problem). Toggled with F9 (`larp_hle`'s
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
@@ -67,6 +67,16 @@ fn toggles() -> u32 {
 /// Whether the panel shows (simple or full).
 pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
+}
+
+/// Whether the panel as it shows now names `d`: problems, the simple one only
+/// those of memory.
+pub(super) fn names(d: &super::advisor::Diagnosis) -> bool {
+    match Size::of(toggles()) {
+        Size::Off => false,
+        Size::Simple => d.is_memory(),
+        Size::Full => d.is_problem(),
+    }
 }
 
 /// Cycles the performance overlay: Off -> Simple -> Full -> Off.
@@ -830,22 +840,17 @@ mod sampler {
         if n > 99_999 { "99999+".into() } else { n.to_string() }
     }
 
-    // Keep the existing advisor and its advice. Reclaim totals are historical,
-    // so they never contribute to the live VRAM stack or displace a pool.
-    fn memory_notes(limiter: &mut Option<LimiterInfo>, hint: Option<&NoPoolHint>, counts: [u64; 5]) {
-        use super::super::advisor::Diagnosis;
+    // What a memory problem's block says besides it, for a report. Keep the
+    // advisor's own words and advice. Reclaim totals are historical, so they
+    // never contribute to the live VRAM stack or displace a pool.
+    fn memory_notes(info: &mut LimiterInfo, hint: Option<&NoPoolHint>, counts: [u64; 5]) {
         use std::fmt::Write;
 
         let [cycles, _, bytes, fallbacks, failures] = counts;
         if hint.is_none() && cycles == 0 {
             return;
         }
-        let info = limiter.get_or_insert_with(|| LimiterInfo::from_diagnosis(&Diagnosis::Measuring));
-        if info.headline == "-" {
-            info.headline.clear();
-        } else {
-            info.headline.push_str("  ·  ");
-        }
+        info.headline.push_str("  ·  ");
         if let Some(hint) = hint {
             let tip = info.tip.get_or_insert_default();
             if !tip.is_empty() {
@@ -1016,7 +1021,7 @@ mod sampler {
             if let Some([rw, rh, ow, oh]) = crate::dlss::dispatch_sizes() {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
-            let limiter = super::super::advisor::latest();
+            let limiter = super::super::advisor::panel_diagnosis();
             if Size::of(self.toggles) == Size::Simple {
                 if let Some([one, _, _]) = super::frame_lows(self.lows.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
@@ -1065,7 +1070,7 @@ mod sampler {
             if let Some(value) = shown.and_then(|shown| frame_gen_value(backend, shown, title_rate)) {
                 rows.push(line("frame gen", value, Tone::Rgb(super::super::ok_rgb())));
             }
-            if let Some(d) = limiter {
+            if let Some(d) = limiter.filter(|d| d.is_problem()) {
                 limiter_rows(&mut rows, &d);
             }
             // The card's last second, from the frame line.
@@ -1222,7 +1227,7 @@ mod sampler {
                 Console::SeriesS => "XSS",
             };
 
-            let mut limiter = super::super::advisor::latest().map(|d| LimiterInfo::from_diagnosis(&d));
+            let mut limiter = super::super::advisor::panel_diagnosis().and_then(|d| LimiterInfo::from_diagnosis(&d));
 
             // GPU busy & copy bus MB/frame.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
@@ -1267,9 +1272,11 @@ mod sampler {
 
             let [_, _, making, waiting] = crate::pipeline::host_counts();
             let ready = crate::pipeline::live_host_count();
-            if mode == HudMode::Full {
+            if mode == HudMode::Full
+                && let Some(info) = limiter.as_mut().filter(|l| l.is_memory)
+            {
                 let hint = vram.as_ref().and_then(|v| pool_hint(&account, v.used_bytes, v.budget_bytes, ready));
-                memory_notes(&mut limiter, hint.as_ref(), crate::residency::reclaim_counts());
+                memory_notes(info, hint.as_ref(), crate::residency::reclaim_counts());
             }
             let framewarp = (mode == HudMode::Full)
                 .then(|| crate::framewarp::overlay_stats().map(FrameWarpInfo::from_stats))
@@ -1362,10 +1369,16 @@ mod sampler {
         use super::*;
         use crate::framewarp::{OverlayStats, WarpState};
 
+        /// The advisor's block for a card past its budget.
+        fn vram_full() -> LimiterInfo {
+            use crate::overlay::advisor::{Diagnosis, Usage, VramFix};
+            let usage = Usage { used: 12 << 30, budget: 11 << 30 };
+            LimiterInfo::from_diagnosis(&Diagnosis::VramFull { usage, fix: VramFix::RayReconstruction }).unwrap()
+        }
+
         #[test]
         fn full_memory_notes_start_at_512_mib_and_preserve_advice() {
             use crate::hostmem::NoPoolKind;
-            use crate::overlay::advisor::{Diagnosis, VramFix};
 
             let account = hostmem::now();
             let threshold = account.total(Place::Card) + NO_POOL_DETAIL;
@@ -1376,14 +1389,13 @@ mod sampler {
             assert_eq!(top_contributor(&hint), "unattributed 512MB");
             hint.breakdown.bytes[NoPoolKind::SwapChain as usize] = 96 << 20;
             hint.breakdown.bytes[NoPoolKind::DescriptorHeaps as usize] = 128 << 20;
-            let d = Diagnosis::VramFull { usage: None, fix: VramFix::RayReconstruction };
-            let mut limiter = Some(LimiterInfo::from_diagnosis(&d));
-            memory_notes(&mut limiter, None, [0; 5]);
-            assert_eq!(limiter, Some(LimiterInfo::from_diagnosis(&d)));
-            memory_notes(&mut limiter, Some(&hint), [0; 5]);
-            let info = limiter.unwrap();
-            assert!(info.headline.contains("42 PSOs") && !info.headline.contains("WDDM"));
-            assert_eq!(info.tip.unwrap(), format!("{}  ·  NoPool: descriptor heaps 128MB", d.tip().unwrap()));
+            let said = vram_full();
+            let mut info = said.clone();
+            memory_notes(&mut info, None, [0; 5]);
+            assert_eq!(info, said);
+            memory_notes(&mut info, Some(&hint), [0; 5]);
+            assert_eq!(info.headline, "VRAM 12.0/11.0 GB  ·  42 PSOs");
+            assert_eq!(info.tip.unwrap(), format!("{}  ·  NoPool: descriptor heaps 128MB", said.tip.unwrap()));
 
             let mut rows = Vec::new();
             for kind in hostmem::NO_POOL_KINDS {
@@ -1399,9 +1411,9 @@ mod sampler {
 
         #[test]
         fn priority_refresh_reports_work_without_claiming_bytes_freed() {
-            let mut limiter = None;
-            memory_notes(&mut limiter, None, [1, 2, 128 << 20, 0, 0]);
-            assert_eq!(limiter.unwrap().headline, "WDDM 1x 128 MB processed");
+            let mut info = vram_full();
+            memory_notes(&mut info, None, [1, 2, 128 << 20, 0, 0]);
+            assert_eq!(info.headline, "VRAM 12.0/11.0 GB  ·  WDDM 1x 128 MB processed");
         }
 
         #[test]
@@ -1414,17 +1426,16 @@ mod sampler {
             assert_eq!(rows[0].spans[1].text, "768 MB");
             assert_eq!(rows[1].spans[1].text, "3 / 47");
             assert_eq!(rows[2].spans[1].text, "2 / 1");
-            let mut limiter = None;
-            memory_notes(&mut limiter, None, counts);
-            let info = limiter.unwrap();
-            assert_eq!(info.headline, "WDDM 3x 768 MB, 1 failed");
-            assert!(info.tip.is_none());
+            let said = vram_full();
+            let mut info = said.clone();
+            memory_notes(&mut info, None, counts);
+            assert_eq!(info.headline, "VRAM 12.0/11.0 GB  ·  WDDM 3x 768 MB, 1 failed");
+            assert_eq!(info.tip, said.tip);
         }
 
         #[test]
         fn full_memory_notes_fit_the_advisor_banner() {
             use crate::overlay::{
-                advisor::{Diagnosis, Usage, VramFix},
                 canvas::{Canvas, FontStyle},
                 tequila_perf::HudLayout,
                 theme::glass_theme,
@@ -1433,17 +1444,9 @@ mod sampler {
             let mut hint = hostmem::nopool_hint(&account, 12 << 30, 11 << 30, 41234);
             hint.breakdown = Default::default();
             hint.breakdown.bytes[hostmem::NoPoolKind::DescriptorHeaps as usize] = 512 << 20;
-            let d = Diagnosis::VramFull {
-                usage: Some(Usage { used: 12 << 30, budget: 11 << 30 }),
-                fix: VramFix::RayReconstruction,
-            };
-            let mut snap = PerfSnapshot {
-                mode: HudMode::Full,
-                limiter: Some(LimiterInfo::from_diagnosis(&d)),
-                ..Default::default()
-            };
-            memory_notes(&mut snap.limiter, Some(&hint), [123, 4567, 16 << 30, 12, 0]);
-            let info = snap.limiter.as_ref().unwrap();
+            let mut info = vram_full();
+            memory_notes(&mut info, Some(&hint), [123, 4567, 16 << 30, 12, 0]);
+            let snap = PerfSnapshot { mode: HudMode::Full, limiter: Some(info.clone()), ..Default::default() };
             for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
                 let layout = HudLayout::compute(&snap, w, h, 96, h, 100, glass_theme()).unwrap();
                 let s = layout.scale;
@@ -1554,19 +1557,19 @@ mod sampler {
             let cases = [
                 Diagnosis::Measuring,
                 Diagnosis::VramFull {
-                    usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
+                    usage: Usage { used: 9999 << 30, budget: 9999 << 30 },
                     fix: VramFix::NeuralRendering,
                 },
                 Diagnosis::VramFull {
-                    usage: Some(Usage { used: 9999 << 30, budget: 9999 << 30 }),
+                    usage: Usage { used: 9999 << 30, budget: 9999 << 30 },
                     fix: VramFix::RayReconstruction,
                 },
-                Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail },
                 Diagnosis::LowMemory { left: 1 << 30, shared: true },
                 Diagnosis::CompilingShaders { left: u64::MAX },
                 Diagnosis::FrameCap { cap: 240 },
                 Diagnosis::GpuBound { busy: 100.0, fix: GpuFix::NeuralRendering },
                 Diagnosis::CpuBound { busy: 54.0, frame_generation: false },
+                Diagnosis::Fine { busy: 78.0 },
             ];
             for d in cases {
                 let mut rows = Vec::new();

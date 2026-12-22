@@ -1948,6 +1948,8 @@ fn advisor_tag(summary: &str) -> &'static str {
         "GPU BOUND"
     } else if up.starts_with("CPU") {
         "CPU BOUND"
+    } else if up.starts_with("NO PROBLEM") {
+        "OK"
     } else {
         "LIVE"
     }
@@ -3466,6 +3468,26 @@ mod tests {
         st.limiter_text = "GPU (96% busy) - enable Frame Gen or lower DLSS mode".to_owned();
         st.limiter_tone = Tone::Value;
         st
+    }
+
+    #[test]
+    fn the_advisors_chip_names_a_problem_only_when_there_is_one() {
+        use crate::overlay::advisor::{Diagnosis, GpuFix, Usage, VramFix};
+        let usage = Usage { used: 16 << 30, budget: 15 << 30 };
+        for (d, tag) in [
+            (Diagnosis::Measuring, "LIVE"),
+            (Diagnosis::Fine { busy: 78.0 }, "OK"),
+            (Diagnosis::GpuBound { busy: 97.0, fix: GpuFix::Resolution }, "GPU BOUND"),
+            (Diagnosis::CpuBound { busy: 40.0, frame_generation: true }, "CPU BOUND"),
+            (Diagnosis::FrameCap { cap: 30 }, "FPS CAP"),
+            (Diagnosis::FrameCap { cap: 60 }, "FPS CAP"),
+            (Diagnosis::VramFull { usage, fix: VramFix::RayReconstruction }, "VRAM FULL"),
+            (Diagnosis::LowMemory { left: 1 << 30, shared: false }, "LOW MEMORY"),
+            (Diagnosis::LowMemory { left: 1 << 30, shared: true }, "SHARED FULL"),
+            (Diagnosis::CompilingShaders { left: 42 }, "SHADERS"),
+        ] {
+            assert_eq!(advisor_tag(&d.summary()), tag, "{d:?}");
+        }
     }
 
     #[test]

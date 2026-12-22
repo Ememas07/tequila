@@ -20,6 +20,7 @@
 pub mod advisor;
 mod canvas;
 mod font;
+mod pagefile;
 pub mod perf;
 mod tequila_perf;
 mod tequila_ui;
