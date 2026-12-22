@@ -245,8 +245,50 @@ void main(uint3 id : SV_DispatchThreadID) {
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(larp_valid3(specular), 1.0);
     normals_out[id.xy] = float4(n, roughness);
+    if (larp_hit_later) {
+        larp_hit_rough = roughness;
+        return;
+    }
     hit_out[id.xy] = larp_hit_distance(hit_in, depth_in, id.xy, uint2(width, height), uint2(hit_width, hit_height),
         roughness, (flags & 1u) != 0u, (flags & 4u) != 0u, (flags & 8u) != 0u, near_plane, far_plane);
+}
+
+// `main` with the group's reads of the hit distance in place of each pixel's own, where bit 10 of `flags` says that
+// two texels each way lie over one of the snapshot.
+[numthreads(8, 8, 1)]
+void main_shared(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
+    larp_hit_later = true;
+    main(id);
+    float rough = larp_hit_rough;
+    bool has_depth = (flags & 4u) != 0u;
+    bool inverted = (flags & 8u) != 0u;
+    float hit;
+    [branch] if ((flags & 1024u) != 0u) {
+        if (index == 0u) {
+            larp_glossy = 0u;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (rough < LARP_ROUGH_CUTOFF) {
+            InterlockedOr(larp_glossy, 1u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        [branch] if (larp_glossy != 0u) {
+            larp_taps[index] = larp_tap(hit_in, depth_in, int2(group.xy * 4u + at.xy) - 2, uint2(hit_width, hit_height),
+                has_depth, inverted, near_plane, far_plane);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float zc = 0.0;
+        [branch] if (has_depth && rough < LARP_ROUGH_CUTOFF) {
+            zc = larp_linear_depth(depth_in[id.xy], inverted, near_plane, far_plane);
+        }
+        hit = larp_hit_shared(at.xy, zc, rough, has_depth);
+    } else {
+        hit = larp_hit_distance(hit_in, depth_in, id.xy, uint2(width, height), uint2(hit_width, hit_height),
+            rough, (flags & 1u) != 0u, has_depth, inverted, near_plane, far_plane);
+    }
+    if (rough <= 1.0) {
+        hit_out[id.xy] = hit;
+    }
 }
 "#;
 
@@ -295,9 +337,32 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
     crate::host::root_signature_from_params(device, &params(&ranges))
 }
 
+/// Bit 10 of the shader's `flags`: a group's pixels share their reads of the hit distance ([`hit_shared`]).
+const FLAG_HIT_SHARED: u32 = 1 << 10;
+
+/// `LARP_RR_HIT_SHARED=1` (opt-in): the texels of the hit distance around an
+/// 8x8 group's pixels, 8x8 in all, are read once for the group, and their
+/// depths with them. Without it every pixel of a smooth surface reads its own
+/// 25 and 24, the same ones as the three beside it.
+fn hit_shared() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::renderopt::enabled("LARP_RR_HIT_SHARED");
+        tracing::info!(on, "Ray Reconstruction: a group of pixels shares its reads of the hit distance (LARP_RR_HIT_SHARED)");
+        on
+    })
+}
+
+/// Whether a hit distance of `hit` texels lies under a scene of `render` as the shared reads take it.
+fn half_each_way(render: [u32; 2], hit: [u32; 2]) -> bool {
+    hit[0] > 0 && hit[1] > 0 && [hit[0] * 2, hit[1] * 2] == render
+}
+
 struct Made {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// It takes [`FLAG_HIT_SHARED`].
+    hit_shared: bool,
 }
 
 unsafe impl Send for Made {}
@@ -305,8 +370,13 @@ unsafe impl Sync for Made {}
 
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
+        Made::with(device, kinds, hit_shared() || crate::abtest::names("LARP_RR_HIT_SHARED"))
+    }
+
+    fn with(device: &ID3D12Device, kinds: Kinds, hit_shared: bool) -> Result<Made, String> {
         let source = kinds.source();
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        let entry = if hit_shared { windows::core::s!("main_shared") } else { windows::core::s!("main") };
+        let code = crate::host::compile(&source, entry, windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
         let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
         // SAFETY: valid compiled DXBC blob; the root signature is live.
@@ -318,7 +388,7 @@ impl Made {
                     ..Default::default()
                 })
                 .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
-            Ok(Made { root, pso })
+            Ok(Made { root, pso, hit_shared })
         }
     }
 }
@@ -787,6 +857,12 @@ pub(super) fn record(
     let clean = if kinds.fold_clean { crate::dlss::take_rr_clean() } else { None };
     let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth, &masks, clean.as_ref(), &present);
     let mut words = constants(render, view, hit.map(|h| h.size), reactive, depth.map(|d| (d.planes, d.inverted)));
+    if made.hit_shared
+        && crate::abtest::pick("LARP_RR_HIT_SHARED", hit_shared())
+        && hit.is_some_and(|h| half_each_way(render, h.size))
+    {
+        words[15] |= FLAG_HIT_SHARED;
+    }
     // Bits 2 and 3 already describe Tequila's depth-aware hit filter.
     for (i, mask) in masks.iter().enumerate() {
         if let Some((tex, _)) = mask {
@@ -938,7 +1014,7 @@ mod tests {
         // P1-RR1: no early return leaves `hit_out` unwritten (the sky's was).
         let empty = block_after("if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {");
         assert!(empty.contains("hit_out[id.xy] = LARP_SKY_HIT;") && empty.contains("return;"));
-        assert_eq!(SOURCE.matches("hit_out[id.xy] =").count(), 2, "the sky's and every surface's");
+        assert_eq!(SOURCE.matches("hit_out[id.xy] =").count(), 3, "the sky's, every surface's and the shared reads'");
         assert!(SOURCE.contains("hit_out[id.xy] = larp_hit_distance(hit_in, depth_in,"));
         // Inputs are sanitized before NGX sees them.
         assert!(SOURCE.contains("albedo = larp_valid3(albedo);") && SOURCE.contains("specular = larp_valid3(specular);"));
@@ -1003,6 +1079,162 @@ mod tests {
             let code = crate::host::compile(&kinds.source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("RR convert HLSL (oct24 {oct24}, specular {specular}) must compile: {e}"));
             assert!(!code.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_a_hit_distance_of_half_the_size_each_way_is_shared() {
+        assert!(half_each_way([2560, 1440], [1280, 720]) && half_each_way([2960, 1664], [1480, 832]));
+        for hit in [[2560, 1440], [1280, 719], [1279, 720], [0, 0]] {
+            assert!(!half_each_way([2560, 1440], hit), "{hit:?}");
+        }
+        assert!(!half_each_way([0, 0], [0, 0]));
+    }
+
+    /// The software device: what is compared here asks nothing of a card.
+    fn warp_device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a private software adapter and a live typed out-parameter.
+        unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter::<IDXGIAdapter>().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        }
+        device
+    }
+
+    /// A texture the processor reads and writes, as the software device can have it.
+    fn open_texture(
+        device: &ID3D12Device,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        state: D3D12_RESOURCE_STATES,
+    ) -> windows::core::Result<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a live device, whole descriptions and a live typed out-parameter.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)?;
+            let made = made.expect("a texture");
+            made.Map(0, None, None)?;
+            Ok(made)
+        }
+    }
+
+    /// The guides of a made-up `size` scene with smooth and rough surfaces,
+    /// sky and steps in its depth, by the pass with or without shared reads: each output's bytes.
+    fn guides(device: &ID3D12Device, shared: bool, size: [u32; 2], hit_size: [u32; 2]) -> windows::core::Result<[Vec<u8>; 5]> {
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let sky = |x: u32, y: u32| (x / 13 + y / 9) % 11 == 0;
+        let texels = |size: [u32; 2]| (0..size[1]).flat_map(move |y| (0..size[0]).map(move |x| (x, y)));
+        let texture = |size: [u32; 2], format, words: Vec<u32>| {
+            let made = open_texture(device, size, format, D3D12_RESOURCE_STATE_COMMON)?;
+            // SAFETY: `words` holds every row of the texture's four bytes a texel.
+            unsafe { made.WriteToSubresource(0, None, words.as_ptr().cast(), size[0] * 4, 0)? };
+            Ok::<_, windows::core::Error>(made)
+        };
+        let mut colours = |smooth: bool| {
+            let mut word = |x, y| match random() {
+                _ if sky(x, y) => 0,
+                w if smooth && w >> 31 == 0 => w | 0xff,
+                w => w,
+            };
+            texture(size, DXGI_FORMAT_R8G8B8A8_UNORM, texels(size).map(|(x, y)| word(x, y)).collect())
+        };
+        let made = [colours(false)?, colours(true)?, colours(false)?];
+        let (planes, inverted) = ([0.05, 8000.0], true);
+        let depth_of = |(x, y): (u32, u32)| {
+            let z = 0.3 + 3.0 * ((x / 17 + 2 * (y / 11)) % 7) as f32 + 0.01 * ((x * 7 + y * 3) % 23) as f32;
+            if sky(x, y) { 0.0 } else { (planes[0] * planes[1] / z - planes[0]) / (planes[1] - planes[0]) }
+        };
+        let depth = texture(size, DXGI_FORMAT_R32_FLOAT, texels(size).map(|at| depth_of(at).to_bits()).collect())?;
+        let mut hit_of = || match random() {
+            w if w % 40 == 0 => f32::NAN,
+            w if w % 41 == 0 => f32::INFINITY,
+            w if w % 6 == 0 => 0.0,
+            w => (w % 9001) as f32 / if w % 3 == 0 { -100.0 } else { 100.0 },
+        };
+        let hit = texture(hit_size, DXGI_FORMAT_R32_FLOAT, texels(hit_size).map(|_| hit_of().to_bits()).collect())?;
+
+        let outs = GUIDES.map(|g| open_texture(device, size, g.format(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS).expect("an output"));
+        let inputs = [0, 1, 1, 2].map(|i| Input { texture: &made[i], view_format: 0 });
+        let hit = HitInput { texture: &hit, size: hit_size };
+        let depth = DepthInput { texture: &depth, format: DXGI_FORMAT_R32_FLOAT, planes, inverted };
+        let heap = view_heap(device, VIEWS)?;
+        let present = outs.each_ref().map(Some);
+        let table =
+            make_views(device, &heap, 0, &inputs, Some(&hit), Some(&made[0]), Some(&depth), &[None, None], None, &present);
+        let mut words = constants(size, None, Some(hit_size), true, Some((planes, inverted)));
+        words[15] |= if shared && half_each_way(size, hit_size) { FLAG_HIT_SHARED } else { 0 };
+        let kinds = Kinds { fold_clean: false, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
+        let pass = Made::with(device, kinds, shared).expect("the pass");
+        // SAFETY: every object lives through the blocking fence wait, and the
+        // outputs are read in the state they were brought to.
+        unsafe {
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() })?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None)?;
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, table);
+            list.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+            let (written, common) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            list.ResourceBarrier(&outs.each_ref().map(|out| crate::host::transition(out, written, common)));
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list)?)]);
+            queue.Signal(&fence, 1)?;
+            fence.SetEventOnCompletion(1, Default::default())?;
+            let mut read = [const { Vec::new() }; 5];
+            for ((out, bytes), texel) in outs.iter().zip(&mut read).zip([8, 8, 8, 2, 1]) {
+                let row = size[0] * texel;
+                bytes.resize((row * size[1]) as usize, 0u8);
+                out.ReadFromSubresource(bytes.as_mut_ptr().cast(), row, 0, 0, None)?;
+            }
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn shared_reads_of_the_hit_distance_give_the_same_guides() {
+        let Some(device) = warp_device() else { return };
+        let of = |shared, size, hit_size| guides(&device, shared, size, hit_size).expect("the pass runs");
+        // Groups cut by the edge, and a size that takes its own reads in both.
+        for (size, hit_size) in [([150, 86], [75, 43]), ([90, 60], [60, 40])] {
+            let (own, shared) = (of(false, size, hit_size), of(true, size, hit_size));
+            for (own, shared, guide) in own.iter().zip(&shared).zip(GUIDES).map(|((a, b), g)| (a, b, g)) {
+                assert!(own == shared, "{guide:?} of {size:?}");
+            }
+            // 64 m, what every texel without a filtered distance holds, is 0x5400.
+            let filtered = own[3].chunks_exact(2).filter(|hit| **hit != [0x00, 0x54]).count();
+            assert!(filtered > own[3].len() / 20, "{filtered} smooth texels of {size:?}");
         }
     }
 
