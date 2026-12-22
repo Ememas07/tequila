@@ -397,12 +397,15 @@ enum Console {
     SeriesS,
 }
 
+include!(concat!(env!("OUT_DIR"), "/raw_shadow_programs.rs"));
+
 fn main() -> Result<()> {
     let purge_delay = tune_mimalloc_purge_delay();
     larp_core::ram_hooks::register_post_warmup(post_warmup_mimalloc_collect);
     larp_gpu::pipeline::set_post_warmup(|| {
         let _ = larp_core::ram_hooks::run_post_warmup_once();
     });
+    larp_gpu::shader_replace::set_built_in_raw(RAW_SHADOW_PROGRAMS);
     larp_core::logging::init();
     report_mimalloc_purge_delay(&purge_delay);
     struct LogFlushGuard;
