@@ -5585,6 +5585,7 @@ fn say_drained() {
         );
         super::cs_canon::report();
         super::gfx_canon::report();
+        super::meshtrim::report();
         crate::uber_guard::report();
     }
 }

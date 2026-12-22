@@ -1669,6 +1669,7 @@ pub(crate) mod dual;
 #[allow(dead_code)]
 pub(crate) mod gfx_canon;
 pub(crate) mod host;
+mod meshtrim;
 pub(crate) mod samplers;
 mod make;
 mod manifest;

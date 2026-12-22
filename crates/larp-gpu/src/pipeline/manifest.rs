@@ -1657,7 +1657,7 @@ mod tests {
             "LARP_SWAP_BUFFERS_UNKNOWN", "LARP_FLIP_REBASE_UNKNOWN",
             "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
-            "LARP_SHADER_REPLACE_SKIP", crate::pipeline::PROMOTED_CBV_BOUNDS_ENV,
+            "LARP_SHADER_REPLACE_SKIP", crate::pipeline::PROMOTED_CBV_BOUNDS_ENV, "LARP_MESH_TRIM",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

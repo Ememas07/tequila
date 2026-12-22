@@ -1445,6 +1445,14 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        // The pair as it was, should the host refuse the one without its unread outputs.
+        let mut whole = None;
+        if mesh.is_some()
+            && let [Some(ms), Some(ps)] = &dxils[..]
+            && let Some(pair) = super::meshtrim::trim(host, ms, ps)
+        {
+            whole = Some(std::mem::replace(&mut dxils, pair.map(|bytes| Some(Arc::from(bytes))).to_vec()));
+        }
         let any_stage_stores = stages
             .iter()
             .enumerate()
@@ -2009,8 +2017,8 @@ impl HostPipeline {
             combined.extend_from_slice(&places);
             Cow::Owned(combined)
         };
-        let code = |i: usize| {
-            dxils.get(i).and_then(|o| o.as_deref()).map_or(
+        let bytecode = |code: &Option<Arc<[u8]>>| {
+            code.as_deref().map_or(
                 D3D12_SHADER_BYTECODE::default(),
                 |bytes| D3D12_SHADER_BYTECODE {
                     pShaderBytecode: bytes.as_ptr().cast(),
@@ -2018,6 +2026,7 @@ impl HostPipeline {
                 },
             )
         };
+        let code = |i: usize| dxils.get(i).map_or(D3D12_SHADER_BYTECODE::default(), bytecode);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -2112,17 +2121,23 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &[code_bytes(&code(0)), code_bytes(&code(1))],
-                &state,
-            );
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
+            let make = |ms, ps| {
+                let name =
+                    super::blobs::name("mesh triangles", &root_blob, &[code_bytes(&ms), code_bytes(&ps)], &state);
+                // Before the host compiles it: a crash in the driver's compiler
+                // leaves this line without the "made" line after it.
+                tracing::trace!(?shaders, "host pipeline: creating");
+                mesh_pipeline(&host.device, &root, ms, ps, g, sample_mask, depth_bounds, &name).map(|pso| (name, pso))
+            };
+            let mut made = make(code(0), code(1));
+            if let (Err(e), Some(whole)) = (&made, &whole)
+                && !super::blobs::passed_over()
+            {
+                super::meshtrim::refused(e, &shader_name);
+                made = make(bytecode(&whole[0]), bytecode(&whole[1]));
+            }
+            let (name, pso) = match made {
+                Ok(made) => made,
                 Err(e) => return rejected("mesh", e),
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
