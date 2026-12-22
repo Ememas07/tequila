@@ -166,6 +166,12 @@ fn on() -> bool {
     larp_tracy::ON || times()
 }
 
+/// Whether the title's render phases are worth naming ([`title_records`]):
+/// the profiler's zones and the sums ([`PHASES`]) are told apart by them.
+pub fn phases_named() -> bool {
+    on()
+}
+
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
@@ -780,12 +786,23 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// The same stretches by the title's render phase they were recorded under
+/// ([`title_records`]), per host queue.
+static PHASES: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+
+/// What [`PHASES`] has the work under that no phase was named for: the
+/// layer's own lists, and what the title records outside its phases.
+const NO_PHASE: &str = "outside the title's phases";
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
+    let mut phases = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let phases = phases.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        phases.entry(mark.scope.unwrap_or(NO_PHASE)).or_default().add(ticks);
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -925,7 +942,8 @@ fn between(queue: usize, late: u64) -> Gaps {
 /// graphics queue the three heaviest kinds of work that the time a list
 /// was the queue's and not begun followed); then the draws
 /// summed over all pipelines by the program of their last stage, the
-/// heaviest thirty.
+/// heaviest thirty; and on a line of its own the time by the title's render
+/// phase ([`phases_line`]).
 pub(crate) fn report() {
     if !times() {
         return;
@@ -1026,6 +1044,9 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if let Some(line) = phases_line(frames) {
+        tracing::info!("the card's time by the title's render phase (LARP_CARD_TIMES), per frame over {frames:.0} frames: {line}");
+    }
     crate::framewaits::report(every_frame);
     crate::tablefill::report(every_frame);
     crate::descriptor::stage::ways::report(every_frame);
@@ -1036,6 +1057,38 @@ pub(crate) fn report() {
             stood.join("; ")
         );
     }
+}
+
+/// The stretches since the last report by the title's render phase
+/// ([`PHASES`]), over `frames` frames: every phase that took a hundredth of
+/// a millisecond a frame, the heaviest first, each queue's apart. None where
+/// the phases are not named.
+fn phases_line(frames: f64) -> Option<String> {
+    let mut queues = Vec::new();
+    for (queue, phases) in PHASES.iter().enumerate() {
+        let Some(phases) = phases.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else {
+            continue;
+        };
+        if let Some(line) = by_phase(phases, |ticks| ticks as f64 * 1e3 / hz as f64 / frames) {
+            queues.push(format!("{} queue: {line}", ["graphics", "compute"][queue]));
+        }
+    }
+    (!queues.is_empty()).then(|| queues.join(" || "))
+}
+
+/// One queue's phases as text, in the milliseconds `ms` makes of ticks.
+fn by_phase(phases: std::collections::HashMap<&'static str, Sum>, ms: impl Fn(u64) -> f64) -> Option<String> {
+    if phases.keys().all(|&phase| phase == NO_PHASE) {
+        return None;
+    }
+    let mut phases: Vec<(f64, &str)> = phases.into_iter().map(|(phase, s)| (ms(s.ticks), phase)).filter(|p| p.0 >= 0.01).collect();
+    phases.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(b.1)));
+    let all: f64 = phases.iter().map(|p| p.0).sum();
+    let each: Vec<String> = phases.iter().map(|(ms, phase)| format!("{phase} {ms:.2}")).collect();
+    Some(format!("{all:.2} ms, {}", each.join("; ")))
 }
 
 /// What the name of a graphics pipeline's work starts with ([`pipeline`];
@@ -1090,6 +1143,19 @@ mod tests {
         for (value, n) in [("", 1), ("1", 1), ("1/16", 16), (" 1/ 8 ", 8), ("1/0", 1), ("1/x", 1), ("2/3", 1)] {
             assert_eq!(one_in(value), n, "{value}");
         }
+    }
+
+    #[test]
+    fn phases_are_listed_heaviest_first_and_not_without_a_name() {
+        let sum = |ticks| Sum { stretches: 1, ticks, longest: ticks };
+        let ms = |ticks| ticks as f64 / 1000.0;
+        let named = [("phase 1: lighting", sum(5000)), (NO_PHASE, sum(7250)), ("phase 2: radar", sum(9))];
+        assert_eq!(
+            by_phase(named.into_iter().collect(), ms).as_deref(),
+            Some("12.25 ms, outside the title's phases 7.25; phase 1: lighting 5.00")
+        );
+        assert_eq!(by_phase([(NO_PHASE, sum(7250))].into_iter().collect(), ms), None);
+        assert_eq!(by_phase(Default::default(), ms), None);
     }
 
     #[test]
