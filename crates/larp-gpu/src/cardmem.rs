@@ -1665,6 +1665,11 @@ pub(crate) fn share_pool() -> bool {
     }
 }
 
+/// Whether the alias pool shares placed resources this run (Beer RR refuses then).
+pub fn share_pool_active() -> bool {
+    share_pool()
+}
+
 static SHARE_POOL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// Only a settled decision may bypass registration. Until the device
