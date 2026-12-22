@@ -15128,9 +15128,10 @@ impl State {
             ),
             _ => crate::indirect::SPLIT,
         };
-        if active_parts == 1 {
+        if active_parts == 1 && !p.paired_groups {
             // One part holds every group the list can name: the direct path,
-            // with `record_check` in diagnostics builds.
+            // with `record_check` in diagnostics builds. Pairs need the clamp
+            // to halve their count.
             exempt = Some(crate::indirect::Bound::Screen);
         }
         // Acquire the split signature before recording the clamp. A cache
@@ -15138,6 +15139,7 @@ impl State {
         let parts = based.filter(|_| {
             exempt.is_none() && self.ensure_signature(DISPATCH, crate::indirect::PART_BYTES as u32)
         });
+        let paired = parts.is_some() && p.paired_groups;
         // Ahead of the refresh, any rectangle expansion and the fetch. It
         // advances `indirect_epoch`, so nothing cached from before it is reused.
         // Consecutive distant-window draws on the same host list with no
@@ -15209,7 +15211,7 @@ impl State {
                 Some((Some(c.buffer.clone()), c.offset, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
+                crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default(), paired)
                     .map(|(b, o)| (Some(b), o, kind, stride))
             } else if kind == DISPATCH
                 && max != 0
@@ -15348,15 +15350,17 @@ impl State {
             crate::barriers::sync_wait(list);
         }
         if let Some((param, dword)) = parts {
+            let (active_parts, pairs) = crate::indirect::parts_to_run(active_parts, paired);
             unsafe {
                 for part in 0..active_parts {
-                    if part != 0 || !self.sent.group_base_zero(param, dword) {
-                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    let base = part * crate::indirect::PART | pairs;
+                    if base != 0 || !self.sent.group_base_zero(param, dword) {
+                        list.list.SetComputeRoot32BitConstant(param, base, dword);
                     }
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                 }
-                let last = (active_parts - 1) * crate::indirect::PART;
+                let last = (active_parts - 1) * crate::indirect::PART | pairs;
                 self.sent.end_split(param, dword, last, || list.list.SetComputeRoot32BitConstant(param, 0, dword));
             }
             self.bind_cache[1].key = None;

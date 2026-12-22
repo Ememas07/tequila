@@ -594,6 +594,34 @@ fn host() -> (bool, u32) {
     (larp_shader::emit::host_nvidia(), larp_shader::emit::host_max_wave())
 }
 
+/// Replacements that take a group base and whose host group can do two of the
+/// console's one-wave groups, 2g and 2g + 1, each in a wave of its own: when the
+/// base has the bit `crate::indirect::PAIRED_BASE`. Without it a host group is
+/// one of the console's, and its second wave leaves at once.
+const PAIRED: [u64; 1] = [0x2dc3_64df_5d32_78b8];
+
+/// Whether compute program `hash` runs its indirect dispatches in parts as such
+/// pairs, half as many groups (`crate::indirect::bound_split`): an Ada SM keeps
+/// at most 24 thread groups, so with one wave each half of its 48 warps stay
+/// empty. `threads` is the console's group and `dxil` the code in use; false for
+/// a program not in [`PAIRED`], and where that code has another group than the
+/// pair's (its translation, another pack's file).
+///
+/// `LARP_PAIRED_GROUPS` (default on; `0`, `off`, `false` or `no` turns it off).
+pub(crate) fn paired_groups(hash: &str, threads: Option<[u32; 3]>, dxil: &[u8]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_PAIRED_GROUPS"))
+        && paired_as_listed(hash, threads, || group_size(&Container::parse(dxil).ok()?))
+}
+
+/// Whether [`PAIRED`] has `hash`, and its `host` group is two of the console's
+/// one-wave groups.
+fn paired_as_listed(hash: &str, threads: Option<[u32; 3]>, host: impl FnOnce() -> Option<[u32; 3]>) -> bool {
+    ReplacementHash::parse(hash).is_some_and(|h| PAIRED.contains(&h.0))
+        && threads == Some([8, 4, 1])
+        && host() == Some([8, 8, 1])
+}
+
 /// Whether `LARP_SHADER_REPLACE` turns the replacements off: `0` or `off`
 /// (any case), unless a folder of that name exists. A real pack named `0`
 /// still wins, as `rt::opt` expects.
@@ -2403,6 +2431,33 @@ mod tests {
         TEST_HOST.set(Some((true, 0)));
         assert!(!WAVE32_ONLY.into_iter().any(seen));
         assert!(seen(other));
+    }
+
+    #[test]
+    fn paired_groups_are_two_waves_of_the_code_in_use() {
+        use super::{PAIRED, paired_as_listed};
+        const GATHER: &str = "2dc364df5d3278b8";
+        let console = Some([8, 4, 1]);
+        assert!(paired_as_listed(GATHER, console, || Some([8, 8, 1])));
+        // Its translation or an older file, and a container that does not say.
+        assert!(!paired_as_listed(GATHER, console, || console));
+        assert!(!paired_as_listed(GATHER, console, || None));
+        assert!(!paired_as_listed(GATHER, Some([8, 8, 1]), || panic!("read")));
+        // A program not listed is not even read.
+        assert!(!paired_as_listed("940c2635dc1312f4", console, || panic!("read")));
+
+        // Each source declares the group of a pair and looks for it in the bit the host sets.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let bit = crate::indirect::PAIRED_BASE.trailing_zeros();
+        for hash in PAIRED {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let text = std::fs::read_to_string(&path).expect("the source of a listed program");
+            let code: String =
+                text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            assert!(code.contains("[WaveSize(32)]\n[numthreads(8, 8, 1)]"), "{hash:016x}");
+            assert!(code.contains(&format!("PAIRED_SHIFT = {bit}u;")), "{hash:016x}");
+            assert!(!code.contains("groupshared"), "{hash:016x}");
+        }
     }
 
     #[test]

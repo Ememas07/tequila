@@ -1127,6 +1127,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Its indirect dispatches in parts run two console groups a host group
+    /// (`crate::shader_replace::paired_groups`).
+    pub(crate) paired_groups: bool,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
     /// How many console groups along x, y and z a host group of it runs
@@ -2074,6 +2077,12 @@ impl HostPipeline {
             } else {
                 None
             };
+            // Only a program that takes a group base can be told that its groups are pairs.
+            let paired_groups = group_base.is_some()
+                && bound.first().is_some_and(|stage| {
+                    let dxil = dxils[0].as_deref().unwrap_or_default();
+                    crate::shader_replace::paired_groups(&stage.shader.hash, stage.translated().threads, dxil)
+                });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
             return Some(HostPipeline {
@@ -2099,6 +2108,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                paired_groups,
                 group_base,
                 merged_groups,
             });
@@ -2179,6 +2189,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                paired_groups: false,
                 group_base: None,
                 merged_groups: [1; 3],
             });
@@ -2367,6 +2378,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            paired_groups: false,
             group_base: None,
             merged_groups: [1; 3],
             state: {

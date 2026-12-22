@@ -64,7 +64,7 @@ the program reads, the title's root parameter, its type and the dword within it:
 | `Other(256)` | the view-heap slot of the copies of title memory (`t254`) |
 | `Other(257)`, `Other(258)` | low and high 32 bits of the title address of the buffer view at that dword of that table |
 | `Other(259)` | the bytes (0 to 15) the raw view bound for that root view begins before the title's address: add it to every byte offset through that view |
-| `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x` |
+| `Other(260)` | the first thread group in x of this part of a dispatch: a 1-D dispatch of more than 65,535 groups runs in parts; add it to `SV_GroupID.x`. A program in `PAIRED` (`crates/larp-gpu/src/shader_replace.rs`) finds its top bit set when each of its groups, counted with this base, does the console's groups 2g and 2g + 1 |
 | `Other(261)` + k | not read: names the structure view whose host top level is bound at `t<248+k>` (a substituted walk's, or a declared one: "Ray tracing") |
 
 A dword not in the list is not filled. Constant numbers: `larp_shader::emit::USER_*`,

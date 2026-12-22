@@ -3,13 +3,14 @@
 // #1 compute shader in Sprint 6 (0.278 ms avg / 0.482 ms max, 18/24 windows).
 //
 // Interface (matches translation 1:1):
-// - b0, space0: UserData (8 dwords): ud[1].x = tab0, ud[1].y = tab1, ud[1].z = USER_GROUP_BASE (Other(260))
+// - b0, space0: UserData (8 dwords): ud[1].x = tab0, ud[1].y = tab1, ud[1].z = USER_GROUP_BASE (Other(260),
+//   with its top bit set where a host group runs two console groups, see "Group shape")
 // - ud[1].w packs view biases. The .cbvs, .srvs, .tsrvs and .tuavs files declare promoted views.
 // - s0, s1, space0: immediate static samplers
 // - u0.., space2: RWTexture2D<float4> outputs as descriptor-table UAVs (.tuavs)
 //
 // Optimizations vs translated DXIL (3,021 IR insts, 103 raw loads, 151 selects, 126 branches):
-// - Native [WaveSize(32)] [numthreads(8, 4, 1)] (1 exact Ampere wave per thread group).
+// - Native [WaveSize(32)] [numthreads(8, 8, 1)]: two 8x4 waves per host group (see "Group shape").
 // - Collapses 3x duplicated probe-grid reservoir loops (~900 IR insts) into a single unified 6-pass loop
 //   with shared depth reciprocals and grid bounds derived at the cell lookup.
 // - Collapses 3x duplicated 27-FMad L2 SH evaluators (~600 IR insts) into a single unified [loop] evaluator.
@@ -30,6 +31,16 @@
 //   (AO cone exponent, sky height term, specular AO).
 // - The octahedral radius is sqrt(saturate(1 - |lz|)).
 // - Every radiance store is finite and in [0, 65504] (a non-finite texel is written as 0).
+//
+// Group shape. The console group is 8x4 (one wave). Ada (SM 8.9) keeps at most 24 resident thread groups
+// per SM, so one-wave groups cap the SM at 24 of its 48 warps whatever the register count, and this pass sat
+// at that cap for its whole length with the issue stage 72% busy (GPU trace, native 4K). Each host group here
+// is two waves: console groups 2g and 2g + 1, the left and right 8x4 of one strip of the same tile. The host
+// halves the group count it writes for the indirect dispatch and sets the top bit of the group base (`PAIRED`
+// in crates/larp-gpu/src/shader_replace.rs). Without that bit a host group is one console group, and its
+// second wave leaves at once. No group-shared memory, derivatives or quad operations; the one wave read of a
+// value that differs between groups is the tile word, the same for both halves. Each pixel is computed by one
+// thread exactly as before.
 
 cbuffer UserData : register(b0, space0)
 {
@@ -92,6 +103,16 @@ static const uint RAW_MAX_OFFSET = 2147483584u;
 static const uint BUF_MAX_INDEX  = 134217727u;
 
 static const float INV_PI = 0.318309873f;
+
+// Top bit of the group base: the host halved the group count.
+static const uint PAIRED_SHIFT = 31u;
+
+// The console group that wave `part` (0 or 1) of host group `gx` runs.
+uint console_group(uint gx, uint part)
+{
+    const uint base = ud[1].z;
+    return ((gx + (base & 0x7fffffffu)) << (base >> PAIRED_SHIFT)) + part;
+}
 
 uint srv_bias(uint shifts, uint idx)
 {
@@ -250,10 +271,15 @@ CamBasis load_cam(uint camBias)
 }
 
 [WaveSize(32)]
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex)
 {
-    const uint groupId = gid.x + ud[1].z;
+    const uint part = gidx >> 5u;
+    if (part > (ud[1].z >> PAIRED_SHIFT))
+    {
+        return;
+    }
+    const uint groupId = console_group(gid.x, part);
 
     // 1. Load main CBV and resolve tile-dispatched pixel coordinate.
     uint4 cbMain496 = cbMain_d[31];
@@ -265,7 +291,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
     uint tileWord = WaveReadLaneFirst(asuint(tileListBuf[min(groupId >> shiftAmt, BUF_MAX_INDEX)].x));
 
     uint localX = ((groupId << 3u) & 8u) + gtid.x;
-    uint localY = ((groupId & maskAmt) << 1u) + gtid.y;
+    uint localY = ((groupId & maskAmt) << 1u) + (gtid.y & 3u);
     uint localY2 = select(checkerboardMode != 0u, ((tileWord + localX) & 1u) + (localY << 1u), localY);
     uint pixX   = (tileWord & 65535u) + localX;
     uint pixY   = (tileWord >> 16u) + localY2;
@@ -374,7 +400,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
     // 4. Unified 6-pass probe-grid reservoir sampling (2x2 footprint + 2 fallback neighbors).
 
     // Hash input is 24 bits. Noise is (2*z+1)/512 with z a byte, so the low 15 mantissa bits are
-    // zero. Preserve bytes 1 and 2, pack flags (bits 0..1) and 5-bit gidx (bits 2..6) below them
+    // zero. Preserve bytes 1 and 2, pack flags (bits 0..1) and 6-bit gidx (bits 2..7) below them
     // and roughness above so localX/localY/tileWord die before the probe loop.
     const uint flags = uint(isFoliage) | (uint(packDiffuse) << 1u) | (gidx << 2u);
     const uint tail = pack_u8(uint4(flags, bnZBits >> 8u, bnZBits >> 16u, (uint)(255.0f * normRough.w)));
@@ -508,14 +534,14 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gidx : SV_
 
     uint2 pixBN;
     {
-        uint groupIdBN = gid.x + ud[1].z;
+        uint gidxBN    = (tail >> 2u) & 63u;
+        uint groupIdBN = console_group(gid.x, gidxBN >> 5u);
         uint cbModeBN  = cbMain_d[31].z;
         uint shiftBN   = select(cbModeBN != 0u, 2u, 3u);
         uint maskBN    = select(cbModeBN != 0u, 2u, 6u);
         uint tileWBN   = WaveReadLaneFirst(asuint(tileListBuf[min(groupIdBN >> shiftBN, BUF_MAX_INDEX)].x));
-        uint gidxBN    = (tail >> 2u) & 31u;
         uint lxBN      = ((groupIdBN << 3u) & 8u) + (gidxBN & 7u);
-        uint lyBN      = ((groupIdBN & maskBN) << 1u) + (gidxBN >> 3u);
+        uint lyBN      = ((groupIdBN & maskBN) << 1u) + ((gidxBN >> 3u) & 3u);
         uint ly2BN     = select(cbModeBN != 0u, ((tileWBN + lxBN) & 1u) + (lyBN << 1u), lyBN);
         pixBN          = uint2((tileWBN & 65535u) + lxBN, (tileWBN >> 16u) + ly2BN);
     }

@@ -75,7 +75,9 @@ cbuffer Record : register(b0) {
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
-    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
+    // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics. Bit 7, with
+    // bit 2: a host group runs two of the title's, so the records hold half
+    // as many (the budget and the diagnostics still count the title's).
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -337,9 +339,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             groups = uint3(0, 0, 0);
         }
         if (split) {
+            uint host_x = (has_count & 128u) != 0 ? (groups.x + 1u) / 2u : groups.x;
             for (uint part = 0; part < SPLIT; part++) {
                 uint before = part * PART;
-                uint x = groups.x > before ? min(groups.x - before, PART) : 0u;
+                uint x = host_x > before ? min(host_x - before, PART) : 0u;
                 uint at = dst_at + part * PART_WORDS;
                 dst_args[at] = x;
                 dst_args[at + 1u] = groups.y;
@@ -717,20 +720,36 @@ pub(crate) fn active_parts(
     inspect(layout).map_or(SPLIT, parts_for_groups)
 }
 
+/// The bit of the group base that tells a program of
+/// `crate::shader_replace::paired_groups` that a host group runs two of the
+/// title's groups; the base then counts host groups.
+pub(crate) const PAIRED_BASE: u32 = 1 << 31;
+
+/// How many of the records of [`bound_split`] to execute for `active` parts
+/// of the title's groups, and what to set in the group base of each.
+pub(crate) fn parts_to_run(active: u32, paired: bool) -> (u32, u32) {
+    if paired { (active.div_ceil(2), PAIRED_BASE) } else { (active, 0) }
+}
+
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
 /// (`larp_shader::emit::USER_GROUP_BASE`), from [`OVER`] or a large
 /// redirected full-resolution water resolve, into a
 /// device-local scratch buffer ([`ClampInput::record`]). Each of the [`SPLIT`]
 /// consecutive records covers up to [`PART`] groups in x, with unused
-/// records set to zero groups. Returns the buffer and its starting offset.
+/// records set to zero groups. With `paired` they hold one group for every
+/// two of the title's ([`parts_to_run`]). An odd count would run one group
+/// past its last, of the same tile: the lists of such a program have four or
+/// eight groups a tile. Returns the buffer and its starting offset.
 pub(crate) fn bound_split(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     hash: &str,
+    paired: bool,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
-    let input = ClampInput::new(src, None, spec, split_flags(hash))?;
+    let how = split_flags(hash) | if paired { PAIRED } else { 0 };
+    let input = ClampInput::new(src, None, spec, how)?;
     clamp_into(list, input, None)
 }
 
@@ -746,6 +765,9 @@ fn split_flags(hash: &str) -> u32 {
         IN_PARTS
     }
 }
+
+/// Bit 7: the split's records count host groups of two title groups each.
+const PAIRED: u32 = 128;
 
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
@@ -1402,6 +1424,7 @@ mod guarded_tests {
             bytes: validate_layout((kind, stride, records), 0, Some(0)).unwrap(),
         };
         assert_eq!(input(2, 12, 1, IN_PARTS | FINAL_GATHER).output_bytes(), SPLIT_BYTES);
+        assert_eq!(input(2, 12, 1, IN_PARTS | PAIRED).output_bytes(), SPLIT_BYTES);
         for count in [0, 1] {
             for n in [1, 63, 64, 65, PART * RECORDS_PER_GROUP] {
                 let records = u64::from(n);
@@ -1725,6 +1748,21 @@ mod tests {
     }
 
     #[test]
+    fn paired_parts_hold_every_group_in_half_the_records() {
+        assert_eq!(parts_to_run(SPLIT, false), (SPLIT, 0));
+        assert_eq!(parts_to_run(SPLIT, true), (SPLIT / 2, PAIRED_BASE));
+        for active in 1..=SPLIT {
+            let (records, bit) = parts_to_run(active, true);
+            assert!((active * PART).div_ceil(2) <= records * PART, "{active}");
+            // The group numbers of the last record leave the bit alone.
+            assert_eq!((records * PART) & bit, 0);
+        }
+        // The bit the clamp's source reads, and no other mode's.
+        assert!(SOURCE.contains(&format!("(has_count & {PAIRED}u) != 0 ? (groups.x + 1u) / 2u")));
+        assert_eq!(PAIRED & (1 | IN_PARTS | FINAL_GATHER | 8 | RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED), 0);
+    }
+
+    #[test]
     fn indexed_bounds_match_both_tables_and_reject_prefix_collisions() {
         for &(hash, bound) in BOUNDED {
             assert_eq!(bounded(hash), Some(bound), "{hash}");
@@ -2019,6 +2057,10 @@ mod tests {
     }
 
     fn split_on_card_for(hash: &str, given: [u32; 3]) -> [[u32; 3]; SPLIT as usize] {
+        split_on_card_as(hash, given, false)
+    }
+
+    fn split_on_card_as(hash: &str, given: [u32; 3], paired: bool) -> [[u32; 3]; SPLIT as usize] {
         use crate::hostmem::Pool;
 
         let host = host().expect("D3D12 host");
@@ -2026,7 +2068,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), hash, paired).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 
@@ -2073,7 +2115,7 @@ mod tests {
             assert_eq!(rec.budget.is_some(), i == 2);
             LAST.set(Some(rec));
             if i == 1 {
-                bound_split(&list, (&src, 0), "test").unwrap();
+                bound_split(&list, (&src, 0), "test", false).unwrap();
                 state.host_compute_lost();
             }
         }
@@ -2119,7 +2161,7 @@ mod tests {
                 let groups = PART + 1 + i as u32 + round;
                 // SAFETY: one distinct mapped record, previous submission complete.
                 unsafe { data.cast::<[u32; 3]>().add(i).write_unaligned([groups, 1, 1]) };
-                let slot = bound_split(&list, (&src, i as u64 * PART_BYTES), "test").unwrap();
+                let slot = bound_split(&list, (&src, i as u64 * PART_BYTES), "test", false).unwrap();
                 assert_eq!(slot.1, i as u64 * SPLIT_BYTES);
                 slots.push(slot);
             }
@@ -2160,6 +2202,25 @@ mod tests {
         ] {
             let records = split_on_card_for("9a33a94e28209a2f", [4 * tiles, 1, 1]);
             assert_eq!(records, expected.map(|x| [x, 1, 1]));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 to run the clamp and read back its records"]
+    fn the_card_writes_half_the_groups_for_pairs() {
+        for (given, expected) in [
+            (0, [0, 0, 0, 0, 0, 0]),
+            (8, [4, 0, 0, 0, 0, 0]),
+            (9, [5, 0, 0, 0, 0, 0]),
+            (115_200, [57_600, 0, 0, 0, 0, 0]),
+            (2 * PART + 2, [PART, 1, 0, 0, 0, 0]),
+            (259_200, [PART, 64_065, 0, 0, 0, 0]),
+            (393_210, [PART, PART, PART, 0, 0, 0]),
+            // Beyond capacity: half of the one dispatch left.
+            (u32::MAX, [32_768, 0, 0, 0, 0, 0]),
+        ] {
+            let records = split_on_card_as("2dc364df5d3278b8", [given, 1, 1], true);
+            assert_eq!(records, expected.map(|x| [x, 1, 1]), "{given}");
         }
     }
 

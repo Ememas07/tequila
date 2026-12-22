@@ -402,6 +402,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_BIND_PLAN",
     "LARP_DESC_BATCH_32",
     "LARP_CONST_RAW_SRV_CACHE",
+    // How many groups its records ask, not the program they run.
+    "LARP_PAIRED_GROUPS",
     "LARP_PLACED_WORDS_FAST",
     "LARP_DLSS_SANITIZE",
     "LARP_DLSS_SANITIZE_FILL",
