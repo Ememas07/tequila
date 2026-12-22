@@ -381,6 +381,18 @@ const UPLOAD_LIMIT: usize = 2;
 const UPLOAD_AMPLE: usize = 4;
 /// The RAM headroom (commit and physical) [`ample`] needs.
 const UPLOAD_AMPLE_RAM: u64 = 8 << 30;
+/// The upload spares kept, and never let go for standing idle, where RAM has
+/// [`UPLOAD_KEPT_RAM`] to spare ([`keeps`]). Making a heap of 128 MiB of system
+/// memory holds up every other thread's calls into the graphics kernel, the
+/// submissions and presents among them, until the system has found, cleared and
+/// mapped its pages: 50-165 ms each, eight times in five minutes of driving
+/// with two spares and ten seconds of rest (2026-12-21).
+const UPLOAD_KEPT: usize = 8;
+/// The RAM headroom (commit and physical) [`keeps`] needs.
+const UPLOAD_KEPT_RAM: u64 = 12 << 30;
+/// The upload heaps alive that are made early where they are kept: on the
+/// heaps' thread behind the first one, while the title still loads.
+const UPLOAD_EARLY: usize = 6;
 const UPLOAD_IDLE_MS: u64 = 10_000;
 // Publish the entire reserve policy at once to growth and return paths.
 static UPLOAD_SPARES: AtomicUsize = AtomicUsize::new(UPLOAD_LIMIT);
@@ -426,12 +438,27 @@ fn ample(headroom: Option<(u64, u64)>, video: Option<[u64; 4]>) -> bool {
         })
 }
 
+/// Room to keep [`UPLOAD_KEPT`] spares for good: RAM headroom of
+/// [`UPLOAD_KEPT_RAM`] both ways and at most half the shared video memory
+/// budget in use. How full the card is says nothing here: the heaps are not on
+/// it, and a full card in a system with that much RAM left moves what it must.
+fn keeps(headroom: Option<(u64, u64)>, video: Option<[u64; 4]>) -> bool {
+    headroom.is_some_and(|(commit, physical)| commit.min(physical) >= UPLOAD_KEPT_RAM)
+        && video.is_some_and(|[_, _, budget, used]| budget > 0 && used <= budget / 2)
+}
+
 fn upload_spares(ram: bool, headroom: Option<(u64, u64)>, video: Option<[u64; 4]>, previous: usize) -> usize {
     if video.is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3) {
         return 0; // Preserve the shared video memory budget guard.
     }
     if !ram {
-        return if ample(headroom, video) { UPLOAD_AMPLE } else { UPLOAD_LIMIT };
+        return if keeps(headroom, video) {
+            UPLOAD_KEPT
+        } else if ample(headroom, video) {
+            UPLOAD_AMPLE
+        } else {
+            UPLOAD_LIMIT
+        };
     }
     // Match the pipeline workers' critical floor. A failed sample must
     // not relax an existing critical limit.
@@ -460,6 +487,21 @@ fn should_prefill_upload(one: bool, kind: Kind, pool: &Pool) -> bool {
     one && kind == Kind::Upload && needs_room(pool)
 }
 
+/// The upload heaps alive.
+fn upload_heaps() -> usize {
+    pool(Kind::Upload).heaps.iter().flatten().count()
+}
+
+/// [`keeps`] as things stand, published for the returns that follow.
+fn keeps_now() -> bool {
+    let video = crate::host::host().and_then(|h| h.video_memory());
+    let keep = keeps(crate::pipeline::avail_memory_headroom(), video);
+    if keep {
+        UPLOAD_SPARES.store(UPLOAD_KEPT, Ordering::Relaxed);
+    }
+    keep
+}
+
 fn request_growth(device: &ID3D12Device) {
     use std::sync::{OnceLock, mpsc};
     static WORKER: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
@@ -467,12 +509,23 @@ fn request_growth(device: &ID3D12Device) {
         let (tx, rx) = mpsc::sync_channel(1);
         let device = device.clone();
         let work = move || {
+            let mut early = false;
             while rx.recv().is_ok() {
-                let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
+                let Some(growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { continue };
                 let needed = needs_room(&pool(Kind::Upload));
                 if needed {
                     let _ = grow(&device, Kind::Upload, 0);
                 }
+                drop(growth);
+                // The first time only: what a burst while playing would have made. One at a
+                // time, so that a thread out of room looks again behind each.
+                while !early && upload_heaps() < UPLOAD_EARLY && keeps_now() {
+                    let Some(_growth) = UPLOAD_GROWTH.begin(UPLOAD_WAIT) else { break };
+                    if grow(&device, Kind::Upload, 0).is_none() {
+                        break;
+                    }
+                }
+                early = true;
             }
         };
         std::thread::Builder::new().name("larp-upload-heaps".into()).spawn(work).ok().map(|_| tx)
@@ -602,6 +655,7 @@ fn request_card_growth(device: &ID3D12Device) {
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
     match limit {
         0 => true,
+        UPLOAD_KEPT.. => false,
         1 => !newest || since.is_none_or(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
         _ => empty > 1 && !newest && since.is_some_and(|t| now.saturating_sub(t) >= UPLOAD_IDLE_MS),
     }
@@ -1363,6 +1417,7 @@ mod tests {
             }
             made
         };
+        const { assert!(UPLOAD_KEPT > UPLOAD_AMPLE && UPLOAD_EARLY <= UPLOAD_KEPT) };
         for (free, expected) in [(gib, 1), (gib - 1, 20)] {
             assert_eq!(allocations((free, 8 * gib)), expected);
             assert_eq!(allocations((8 * gib, free)), expected);
@@ -1419,7 +1474,7 @@ mod tests {
     fn ample_systems_keep_more_upload_spares_for_mip_bursts() {
         let gib = 1 << 30;
         let roomy = Some([16 * gib, 10 * gib, 32 * gib, 2 * gib]);
-        assert_eq!(upload_spares(false, Some((16 * gib, 16 * gib)), roomy, UPLOAD_LIMIT), UPLOAD_AMPLE);
+        assert_eq!(upload_spares(false, Some((16 * gib, 8 * gib)), roomy, UPLOAD_LIMIT), UPLOAD_AMPLE);
         assert!(UPLOAD_AMPLE > UPLOAD_LIMIT);
         // Short of RAM headroom, or a busy shared or card budget: the base reserve.
         assert_eq!(upload_spares(false, Some((16 * gib, 8 * gib - 1)), roomy, UPLOAD_LIMIT), UPLOAD_LIMIT);
@@ -1427,8 +1482,20 @@ mod tests {
         let shared_busy = Some([16 * gib, 10 * gib, 32 * gib, 16 * gib + 1]);
         assert_eq!(upload_spares(false, Some((16 * gib, 16 * gib)), shared_busy, UPLOAD_LIMIT), UPLOAD_LIMIT);
         let card_full = Some([16 * gib, 15 * gib, 32 * gib, 2 * gib]);
-        assert_eq!(upload_spares(false, Some((16 * gib, 16 * gib)), card_full, UPLOAD_LIMIT), UPLOAD_LIMIT);
+        assert_eq!(upload_spares(false, Some((16 * gib, 8 * gib)), card_full, UPLOAD_LIMIT), UPLOAD_LIMIT);
         assert_eq!(upload_spares(false, Some((16 * gib, 16 * gib)), None, UPLOAD_LIMIT), UPLOAD_LIMIT);
+        // More RAM to spare: the heaps made stay, however full the card is.
+        let much = Some((12 * gib, 12 * gib));
+        for video in [roomy, card_full] {
+            assert_eq!(upload_spares(false, much, video, UPLOAD_LIMIT), UPLOAD_KEPT);
+        }
+        assert_eq!(upload_spares(false, much, shared_busy, UPLOAD_LIMIT), UPLOAD_LIMIT);
+        assert_eq!(upload_spares(false, much, None, UPLOAD_LIMIT), UPLOAD_LIMIT);
+        assert_eq!(upload_spares(true, much, roomy, UPLOAD_LIMIT), 1);
+        assert!(!trim_upload(UPLOAD_KEPT, Some(0), u64::MAX, UPLOAD_KEPT, false));
+        assert!(trim_upload(UPLOAD_KEPT, Some(0), u64::MAX, UPLOAD_AMPLE, false));
+        assert_eq!(retire_on_return(UPLOAD_KEPT, 9, 0..UPLOAD_KEPT), Some(9));
+        assert_eq!(retire_on_return(UPLOAD_KEPT, 9, 0..UPLOAD_KEPT - 1), None);
         // An ample reserve is not pressure, and keeps up to its count.
         assert_eq!(retire_on_return(UPLOAD_AMPLE, 9, 0..UPLOAD_AMPLE - 1), None);
         assert_eq!(retire_on_return(UPLOAD_AMPLE, 9, 0..UPLOAD_AMPLE), Some(9));
