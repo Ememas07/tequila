@@ -22,7 +22,7 @@
 //! resolve's `RGBA16F` one; [`crate::rrdecode`] filters either, reading red. Where the resolve's dispatch is
 //! not hooked, [`crate::rr::gather`] takes the snapshot of the noted texture on the evaluation's list.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -41,6 +41,8 @@ pub(crate) const REFL_CBV: (usize, u64) = (0, 1032);
 pub(crate) const VIEW_DESCRIPTOR_BYTES: u64 = 32;
 /// Snapshots in turn, none written while an earlier frame's decode may read it.
 const RING: usize = 4;
+/// Presented frames a ring set aside is kept without a use (minutes).
+const KEPT_FRAMES: u64 = 7200;
 /// The snapshots' state between their copies: compute shader read only (legal on both Direct and Compute lists).
 pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
@@ -100,6 +102,12 @@ struct Ring<T> {
     slots: Vec<RingSlot<T>>,
 }
 
+impl<T> Ring<T> {
+    fn into_textures(self) -> Vec<T> {
+        self.slots.into_iter().map(|s| s.texture).collect()
+    }
+}
+
 struct Acquired<T> {
     generation: u64,
     seq: u64,
@@ -120,11 +128,19 @@ struct RingState<T> {
     seq: u64,
     latest_frame: u64,
     ring: Option<Ring<T>>,
+    /// The ring used before this one and the frame it was set aside. The
+    /// resolve and the evaluation's fallback (`crate::rr`) name textures of
+    /// different sizes or formats; with one ring, each change between them
+    /// made four large textures mid-recording and let four go, and every
+    /// recording thread waited for the kernel meanwhile (40 to 60 ms).
+    kept: Option<(Ring<T>, u64)>,
+    /// Changes between the two rings, each four creations not made.
+    swaps: u64,
 }
 
 impl<T: Clone> RingState<T> {
     const fn new() -> Self {
-        Self { generation: 0, seq: 0, latest_frame: 0, ring: None }
+        Self { generation: 0, seq: 0, latest_frame: 0, ring: None, kept: None, swaps: 0 }
     }
 
     /// Invalidates any published snapshot for `frame` or earlier (ignoring stale older-frame calls)
@@ -190,10 +206,22 @@ impl<T: Clone> RingState<T> {
         }
         if self.ring.as_ref().is_none_or(|r| r.size != active || r.format != format) {
             self.invalidate_for_frame(frame);
-            return AcquireStep::NeedAlloc { generation: self.generation };
+            let Some((mut ring, _)) = self.kept.take_if(|(r, _)| r.size == active && r.format == format) else {
+                return AcquireStep::NeedAlloc { generation: self.generation };
+            };
+            // As a new ring's: nothing recorded before this may publish in it.
+            (ring.generation, ring.newest, ring.last_published) = (self.generation, None, None);
+            self.kept = self.ring.replace(ring).map(|old| (old, frame));
+            self.swaps += 1;
         }
         match self.take_free_slot(frame, Vec::new()) {
-            Some(acq) => AcquireStep::Ready(acq),
+            Some(mut acq) => {
+                // Only with an acquisition: its list holds what is retired.
+                if let Some((old, _)) = self.kept.take_if(|(_, at)| frame.saturating_sub(*at) > KEPT_FRAMES) {
+                    acq.retired = old.into_textures();
+                }
+                AcquireStep::Ready(acq)
+            }
             None => AcquireStep::BusyOrStale,
         }
     }
@@ -224,7 +252,7 @@ impl<T: Clone> RingState<T> {
             .into_iter()
             .map(|texture| RingSlot { texture, lease: Arc::new(()) })
             .collect();
-        let retired = self
+        let old = self
             .ring
             .replace(Ring {
                 size: active,
@@ -234,8 +262,10 @@ impl<T: Clone> RingState<T> {
                 newest: None,
                 last_published: None,
                 slots,
-            })
-            .map_or_else(Vec::new, |old| old.slots.into_iter().map(|s| s.texture).collect());
+            });
+        // The ring replaced is set aside; the one set aside before it goes.
+        let retired = std::mem::replace(&mut self.kept, old.map(|old| (old, frame)))
+            .map_or_else(Vec::new, |(old, _)| old.into_textures());
         (self.take_free_slot(frame, retired), Vec::new())
     }
 
@@ -448,6 +478,14 @@ pub(crate) fn invalidate() {
     invalidate_for_frame(current_frame());
 }
 
+/// Ray Reconstruction went: no frame comes back to the ring set aside.
+pub(crate) fn release_kept() {
+    let kept = RINGS.lock().unwrap_or_else(|e| e.into_inner()).kept.take();
+    if let Some((ring, _)) = kept {
+        crate::host::retire(ring.into_textures());
+    }
+}
+
 fn snapshot_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -530,14 +568,27 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
         invalidate_for_frame(frame);
         return;
     };
-    let step = {
+    let (step, swaps) = {
         let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
-        rings.try_acquire_existing(active, desc.Format.0 as u32, frame)
+        let before = rings.swaps;
+        let step = rings.try_acquire_existing(active, desc.Format.0 as u32, frame);
+        (step, (rings.swaps != before).then_some(rings.swaps))
     };
+    if let Some(swaps) = swaps.filter(|n| *n == 1 || n.is_multiple_of(50)) {
+        tracing::info!(swaps, active = format_args!("{}x{}", active[0], active[1]), format = desc.Format.0,
+            "DLSS Ray Reconstruction: hit distance rings changed over without a creation");
+    }
     let (acquired, unused) = match step {
         AcquireStep::Ready(acq) => (Some(acq), Vec::new()),
         AcquireStep::BusyOrStale => (None, Vec::new()),
         AcquireStep::NeedAlloc { generation } => {
+            let _zone = larp_tracy::zone!("hit distance: a ring made");
+            static MADE: AtomicU32 = AtomicU32::new(0);
+            let made = MADE.fetch_add(1, Relaxed) + 1;
+            if made <= 20 || made.is_multiple_of(100) {
+                tracing::info!(made, active = format_args!("{}x{}", active[0], active[1]), format = desc.Format.0,
+                    sized_by_the_title = cbv_refl_size.is_some(), "DLSS Ray Reconstruction: a hit distance ring made");
+            }
             // Allocate candidate ring completely outside `RINGS.lock()` so neither
             // `CreateCommittedResource` nor partial-failure drops run under the mutex (P3-1).
             let Some(candidate): Option<Vec<ID3D12Resource>> =
@@ -742,25 +793,25 @@ mod tests {
         assert!(state.newest_for_frame(11).is_none(), "failed resize alloc must not leave obsolete snapshot live");
         assert!(!state.publish(a1.generation, a1c.seq + 1, a1.index, 11), "pre-invalidation generation must be rejected");
 
-        // Subsequent successful transition to full-res GI-Ultra (1920x1080) returns all 4 old slots for retirement.
+        // Subsequent successful transition to full-res GI-Ultra (1920x1080) sets the old ring aside.
         let a2 = state.acquire([1920, 1080], 12, make_ring).unwrap();
         assert!(a2.generation > a1.generation);
         assert_eq!(a2.texture, ([1920, 1080], 0));
-        assert_eq!(a2.retired, (0..RING).map(|i| ([960, 540], i)).collect::<Vec<_>>());
+        assert!(a2.retired.is_empty());
         assert!(state.publish(a2.generation, a2.seq, a2.index, 12));
         assert_eq!(state.newest_for_frame(12).map(|(t, sz, _)| (t, sz)), Some((([1920, 1080], 0), [1920, 1080])));
 
-        // Dynamic resize to 2688x1560 and back to 960x540.
+        // Dynamic resize to 2688x1560 and back to 960x540: each lets the ring set aside before go.
         let a3 = state.acquire([2688, 1560], 13, make_ring).unwrap();
         assert!(a3.generation > a2.generation);
-        assert_eq!(a3.retired, (0..RING).map(|i| ([1920, 1080], i)).collect::<Vec<_>>());
+        assert_eq!(a3.retired, (0..RING).map(|i| ([960, 540], i)).collect::<Vec<_>>());
         assert!(state.newest_for_frame(12).is_none());
         assert!(state.publish(a3.generation, a3.seq, a3.index, 13));
         assert_eq!(state.newest_for_frame(13).map(|(t, sz, _)| (t, sz)), Some((([2688, 1560], 0), [2688, 1560])));
 
         let a4 = state.acquire([960, 540], 14, make_ring).unwrap();
         assert!(a4.generation > a3.generation);
-        assert_eq!(a4.retired, (0..RING).map(|i| ([2688, 1560], i)).collect::<Vec<_>>());
+        assert_eq!(a4.retired, (0..RING).map(|i| ([1920, 1080], i)).collect::<Vec<_>>());
         assert!(state.publish(a4.generation, a4.seq, a4.index, 14));
         assert_eq!(state.newest_for_frame(14).map(|(t, sz, _)| (t, sz)), Some((([960, 540], 0), [960, 540])));
 
@@ -818,21 +869,28 @@ mod tests {
         assert!(state.acquire([2688, 1560], 3, |_| None).is_none());
         assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "failed resize must not drop old ring early");
 
-        // Successful transition 960x540 -> 2688x1560 hands all 4 old textures out in `retired`.
+        // Successful transition 960x540 -> 2688x1560 sets the old ring aside.
         let a2 = state.acquire([2688, 1560], 4, make(&dropped_2688)).unwrap();
-        assert_eq!(a2.retired.len(), RING);
-        assert!(a2.retired.iter().enumerate().all(|(i, t)| t.size == [960, 540] && t.slot == i));
-        // Simulating `list.keep(old)`: while the command list holds `retired`, zero old textures drop.
-        let flight_hold_960 = a2.retired;
+        assert!(a2.retired.is_empty());
         drop(a2.texture);
-        assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "old ring must stay alive while flight holds it");
+        assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "the ring set aside stays");
 
-        // Transition 2688x1560 -> 3840x2160 similarly defers 2688x1560 retirement until its flight resets.
+        // Transition 2688x1560 -> 3840x2160 hands all 4 of the first ring's textures out in `retired`.
         let dropped_3840 = Arc::new(AtomicUsize::new(0));
         let a3 = state.acquire([3840, 2160], 5, make(&dropped_3840)).unwrap();
         assert_eq!(a3.retired.len(), RING);
-        let flight_hold_2688 = a3.retired;
+        assert!(a3.retired.iter().enumerate().all(|(i, t)| t.size == [960, 540] && t.slot == i));
+        // Simulating `list.keep(old)`: while the command list holds `retired`, zero old textures drop.
+        let flight_hold_960 = a3.retired;
         drop(a3.texture);
+        assert_eq!(dropped_960.load(Ordering::SeqCst), 0, "old ring must stay alive while flight holds it");
+
+        // Unused for long, the second ring is handed out the same way, by an acquisition that has a list.
+        let a4 = state.acquire([3840, 2160], 5 + KEPT_FRAMES, |_| panic!("unexpected realloc")).unwrap();
+        assert!(a4.retired.is_empty());
+        let a5 = state.acquire([3840, 2160], 6 + KEPT_FRAMES, |_| panic!("unexpected realloc")).unwrap();
+        assert_eq!(a5.retired.len(), RING);
+        let flight_hold_2688 = a5.retired;
         assert_eq!(dropped_2688.load(Ordering::SeqCst), 0);
 
         // Once each flight completes and resets its command list, all 4 retired textures release cleanly.
@@ -1012,18 +1070,49 @@ mod tests {
         let a = state.acquire([960, 540], 1, make).unwrap();
         assert!(state.publish(a.generation, a.seq, a.index, 1));
         drop(a);
-        // Same size, another format (R16F after RGBA16F): a new ring, the old one retired.
+        // Same size, another format (R16F after RGBA16F): a new ring, the old one set aside.
         let AcquireStep::NeedAlloc { generation } = state.try_acquire_existing([960, 540], 54, 2) else {
             panic!("a format change must reallocate");
         };
         let (b, unused) = state.install_and_acquire([960, 540], 54, 2, generation, vec![7, 8, 9, 10]);
         assert!(unused.is_empty());
         let b = b.unwrap();
-        assert_eq!(b.retired, vec![0, 1, 2, 3]);
+        assert!(b.retired.is_empty());
         assert!(state.publish(b.generation, b.seq, b.index, 2));
         assert_eq!(state.newest_for_frame(2).map(|(t, sz, _)| (t, sz)), Some((7, [960, 540])));
         // The same format again needs no allocation.
         assert!(matches!(state.try_acquire_existing([960, 540], 54, 3), AcquireStep::Ready(_)));
+    }
+
+    #[test]
+    fn two_sources_in_turn_each_keep_their_ring() {
+        let mut state: RingState<usize> = RingState::new();
+        let sizes = [([2960, 1664], 100), ([1480, 832], 200)];
+        let mut late = None;
+        for frame in 1..=40u64 {
+            let (size, first) = sizes[(frame % 2) as usize];
+            let acq = state
+                .acquire(size, frame, |_| {
+                    assert!(frame <= 2, "a ring made again at frame {frame}");
+                    Some((first..first + RING).collect())
+                })
+                .unwrap();
+            assert!((first..first + RING).contains(&acq.texture) && acq.retired.is_empty());
+            // One recorded before the change over cannot publish after it.
+            if let Some((generation, seq, index)) = late.replace((acq.generation, acq.seq, acq.index)) {
+                assert!(!state.publish(generation, seq, index, frame));
+            }
+            assert!(state.newest_for_frame(frame).is_none());
+            assert!(state.publish(acq.generation, acq.seq, acq.index, frame));
+            assert_eq!(state.newest_for_frame(frame).map(|(t, sz, _)| (t, sz)), Some((acq.texture, size)));
+        }
+        assert_eq!(state.swaps, 38);
+        // A slot still in flight when its ring is set aside is not handed out when it comes back.
+        let held = state.acquire(sizes[1].0, 41, |_| panic!("made again")).unwrap();
+        state.acquire(sizes[0].0, 42, |_| panic!("made again")).unwrap();
+        let others: Vec<_> = (0..RING - 1).map(|_| state.acquire(sizes[1].0, 43, |_| panic!("made again")).unwrap()).collect();
+        assert!(others.iter().all(|a| a.texture != held.texture));
+        assert!(state.acquire(sizes[1].0, 43, |_| panic!("made again")).is_none());
     }
 
     #[test]

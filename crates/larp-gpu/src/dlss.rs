@@ -1163,7 +1163,23 @@ fn rr_hold_frames() -> u32 {
     })
 }
 
+/// `LARP_RR_BRIEF_MISS` (3 unless said, 0 off, 60 at most): the dispatches
+/// after the last by Ray Reconstruction that go up plain when its guides are
+/// missing and no Super Resolution feature is there. The first frame after
+/// the pause menu or a cut has no G-buffer yet, and the next one has: on a
+/// card past its target, Super Resolution was made for that one frame and let
+/// go after it, a stop of 170 to 375 ms for a picture that had no history to
+/// upscale from either. A longer miss makes the feature.
+fn rr_brief_miss() -> u64 {
+    static MISSES: OnceLock<u64> = OnceLock::new();
+    *MISSES.get_or_init(|| {
+        std::env::var("LARP_RR_BRIEF_MISS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3).min(60)
+    })
+}
+
 static RR_HELD: AtomicU64 = AtomicU64::new(0);
+/// Frames that went up plain in a brief miss ([`rr_brief_miss`]).
+static RR_PLAIN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct RrPicture {
@@ -1181,6 +1197,11 @@ impl RrPicture {
             && output == self.output
             && dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=hold).contains(&gap))
             && present.checked_sub(self.last_rr_present).is_some_and(|gap| gap <= 2)
+    }
+
+    /// Whether a miss at `dispatch` is among the first `most` since.
+    fn missed_briefly(self, most: u64, dispatch: u64) -> bool {
+        dispatch.checked_sub(self.dispatch).is_some_and(|gap| (1..=most).contains(&gap))
     }
 }
 
@@ -1368,6 +1389,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS {
+        crate::rr::make_ahead();
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -2901,20 +2925,21 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
         // Only a guide miss leaves the previous output intact. A failed
         // evaluation may have written part of it and must retry through SR.
-        if missed_guides && !reset && crate::rr::ready() && crate::rr::switching(false) {
+        if missed_guides && crate::rr::ready() && crate::rr::switching(false) {
             let last_rr = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(last) = last_rr
                 && ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none()
             {
                 let present = crate::queue::presented();
-                if last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, true, false) {
+                if !reset && last.can_hold(u64::from(rr_hold_frames()), dispatch, present, out as usize, true, false) {
                     let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                     if held <= 5 || held.is_multiple_of(100) {
                         tracing::info!(held, presents_since_rr = present - last.last_rr_present, "DLSS: held the last RR picture");
                     }
                     return;
                 }
-                if menu::enabled(stale_gap) && let Some(color) = color_res.as_ref() {
+                let brief = last.missed_briefly(rr_brief_miss(), dispatch);
+                if (brief || !reset && menu::enabled(stale_gap)) && let Some(color) = color_res.as_ref() {
                     // SAFETY: the list holds the color input throughout dispatch.
                     let own = unsafe { color.GetDesc() }.Format;
                     let format = if crate::rr::typeless(own.0 as u32) {
@@ -2923,6 +2948,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         own
                     };
                     if menu::plain_upscale(list, color, format, dlss_out, render, upscale) {
+                        if brief {
+                            let plain = RR_PLAIN.fetch_add(1, Relaxed) + 1;
+                            if plain <= 5 || plain.is_multiple_of(100) {
+                                tracing::info!(plain, reset, "DLSS: a frame without Ray Reconstruction's guides went up plain");
+                            }
+                        }
                         state.after_foreign(list);
                         evaluated_reset = Some(reset);
                     }
@@ -3987,5 +4018,9 @@ mod tests {
         assert!(!last.can_hold(0, 101, 201, 1, true, false));
         assert!(!last.can_hold(8, 101, 201, 1, false, false));
         assert!(!last.can_hold(8, 101, 199, 1, true, false));
+        // The first frames of a miss, whatever was presented meanwhile.
+        assert!(last.missed_briefly(3, 101) && last.missed_briefly(3, 103));
+        assert!(!last.missed_briefly(3, 104) && !last.missed_briefly(3, 100) && !last.missed_briefly(3, 99));
+        assert!(!last.missed_briefly(0, 101));
     }
 }

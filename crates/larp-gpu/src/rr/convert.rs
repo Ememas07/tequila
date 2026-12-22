@@ -354,6 +354,14 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
     }
 }
 
+/// Starts making the pass for `kinds` ahead of the first frame that needs it
+/// ([`super::make_ahead`]).
+pub(super) fn make_ahead(kinds: Kinds) {
+    if let Some(host) = crate::host::host() {
+        _ = made(&host.device, kinds);
+    }
+}
+
 pub(super) struct Input<'a> {
     pub texture: &'a ID3D12Resource,
     pub view_format: u32,

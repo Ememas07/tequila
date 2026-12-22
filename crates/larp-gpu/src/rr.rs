@@ -592,6 +592,7 @@ pub(crate) fn release_guides() {
     reset_guides(None);
     TARGETS_LIVE.store(false, Relaxed);
     convert::release_targets();
+    crate::rrhit::release_kept();
 }
 
 /// Lets the converted guide targets go while no Ray Reconstruction feature
@@ -693,6 +694,21 @@ const IDLE_GUIDES_AFTER: u64 = 90;
 /// guide targets go: once a run.
 const fn idle_guides_due(run: u64) -> bool {
     run == IDLE_GUIDES_AFTER
+}
+
+/// Starts making the pass that converts the title's G-buffer, where Ray
+/// Reconstruction is asked for and needs one: at the title's upscaler
+/// context, some 20 s before its first frame. Asked for first by that frame
+/// (some 0.3 s to make), the frames until it was ready took DLSS SR, whose
+/// feature was made for them (50 ms on a recording thread) and stood in the
+/// card's memory (some 800 MB at 4K) until it counted as idle.
+pub(crate) fn make_ahead() {
+    if asked()
+        && let Some(Ok(map)) = map()
+        && map.converts()
+    {
+        convert::make_ahead(convert::Kinds::of(map));
+    }
 }
 
 /// The guides for this dispatch, or `None` where it takes DLSS SR; a long
