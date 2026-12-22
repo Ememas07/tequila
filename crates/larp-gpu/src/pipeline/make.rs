@@ -41,6 +41,7 @@ use crate::list::{WorkerSlot, pack_owner, unpack_owner};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod again;
 mod geometry;
 #[path = "headroom.rs"]
 mod headroom;
@@ -478,7 +479,7 @@ pub(crate) struct Pending {
     preload_tier: AtomicU8,
     /// The host pipeline once made (`Some(None)`: it cannot be made). A
     /// replaceable slot ([`Slot`]) so a cold one can be let go under memory
-    /// pressure and made again from its blob at its next draw ([`cold_sweep`]).
+    /// pressure and made again from its blob ([`cold_sweep`], [`again`]).
     made: Slot<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -516,12 +517,9 @@ pub(crate) struct Pending {
     /// Where it stands with the cold book ([`COLD_UNTRACKED`],
     /// [`COLD_TRACKED`], [`COLD_PINNED`]).
     cold: AtomicU8,
-    /// Its last bind, by the coarse clock ([`coarse_us`]), for the cold book.
+    /// Its last bind, by the coarse clock ([`coarse_us`]), for the cold book
+    /// (0: none).
     last_us: AtomicU64,
-    /// Kept as a startup preload of the drawn tier (drawn in an earlier
-    /// run, bake, cull): never let go, but on a tight card past the
-    /// preload grace if still never drawn ([`unpin_preloads`]).
-    pinned: AtomicBool,
     /// It was let go as cold ([`evict`]): a draw that finds it missing waits
     /// for it to be made again from its blob (milliseconds) instead of being
     /// left out.
@@ -599,7 +597,6 @@ impl Pending {
             shadow: AtomicU8::new(UNKNOWN),
             cold: AtomicU8::new(COLD_UNTRACKED),
             last_us: AtomicU64::new(0),
-            pinned: AtomicBool::new(false),
             evicted: AtomicBool::new(false),
         }
     }
@@ -631,7 +628,6 @@ impl Pending {
             shadow: AtomicU8::new(UNKNOWN),
             cold: AtomicU8::new(COLD_UNTRACKED),
             last_us: AtomicU64::new(0),
-            pinned: AtomicBool::new(false),
             evicted: AtomicBool::new(false),
         }
     }
@@ -804,17 +800,14 @@ impl Pending {
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
-            if prebind_on_worker && (compute || keep_preload) && let Some(p) = made.as_mut() {
-                prebind::record(self, p);
+            if prebind_on_worker && (compute || keep_preload) && let Some(p) = made.as_mut()
+                && prebind::record(self, p)
+            {
+                self.last_us.store(crate::host::now_us(), Ordering::Relaxed);
             }
             let kept = if compute {
                 &KEPT_COMPUTE
             } else if keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX {
-                // A preload of the drawn tier is for draws known to come:
-                // the cold book keeps it ([`cold_register`]). The others
-                // (no depth, predicted, kept extra) are let go once cold
-                // under pressure, as any made pipeline ([`cold_preloaded`]).
-                self.pinned.store(self.preload_tier() == TIER_DRAWN, Ordering::Relaxed);
                 &KEPT_PRELOADED
             } else {
                 &KEPT_FOR_DRAWS
@@ -1227,7 +1220,7 @@ impl Binding {
     #[inline]
     fn cached(&self) -> Option<&HostPipeline> {
         // SAFETY: resolve only publishes a borrow from our own Pending's
-        // boxed slot when eviction is permanently disabled. The Arc keeps
+        // boxed slot when it is never let go as cold. The Arc keeps
         // that slot alive for the lifetime of this borrow. Racing first
         // binds publish the same immutable address.
         unsafe { self.cached.load(Ordering::Acquire).as_ref() }
@@ -1247,9 +1240,8 @@ impl Binding {
     #[inline(never)]
     fn resolve(&self) -> Option<&HostPipeline> {
         let host = ready(&self.pending)?;
-        if super::created::cold::enabled() {
-            cold_touch(&self.pending);
-        } else {
+        // One never let go stays where it is: its later binds skip all this.
+        if cold_touch(&self.pending) {
             self.cached.store(std::ptr::from_ref(host).cast_mut(), Ordering::Release);
         }
         Some(host)
@@ -1326,18 +1318,19 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
     let optional_quad = p.base.is_some() && !culls && !p.lasting() && !wait_all_graphics();
     if culls {
         wait_for(p, frame);
-    } else if optional_quad && !quad_variant_waits() {
-        // Already requested. A quad never consumes the base effect budget.
-        if p.made.get().is_none() {
-            QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        }
-    } else if p.evicted.load(Ordering::Relaxed) && !optional_quad {
-        // Let go as cold and drawn again: its blob is on disk, made again in
-        // milliseconds. Never left out (it was drawn before, and is wanted).
+    } else if p.evicted.load(Ordering::Relaxed) {
+        // Let go as cold and drawn again before a worker made it again
+        // ([`again`]): its blob is on disk, made in milliseconds. Never left
+        // out, nor a fade drawn whole: it was drawn before, and is wanted.
         if waits_for_all() {
             wait_for(p, frame);
         } else {
             wait(p, frame);
+        }
+    } else if optional_quad && !quad_variant_waits() {
+        // Already requested. A quad never consumes the base effect budget.
+        if p.made.get().is_none() {
+            QUAD_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         }
     } else if let Some(budget) = viking_budget(p) {
         // Wave 6H (`crate::viking_drop`): a gunfight's new muzzle flash,
@@ -4077,6 +4070,8 @@ enum Job<'a> {
     Deferred(PipelineOwnerGuard<'a>),
     /// Load one released pipeline from its blob while idle in play (`hydrate`).
     Hydrate(Arc<Pending>),
+    /// Make one again that was let go as cold (`again`).
+    Again(PipelineOwnerGuard<'a>),
 }
 
 fn next<'a>(
@@ -4165,6 +4160,18 @@ fn next<'a>(
                     let slot = &PIPELINE_WORKER_SLOTS.get().unwrap()[worker];
                     return Some(Job::Deferred(PipelineOwnerGuard::begin(p, slot, worker, false, current_bulk)));
                 }
+                continue;
+            }
+        }
+        // With nothing to make in play, one worker makes those let go as cold
+        // again, a few milliseconds apart (`again`).
+        if playing && worker == again::worker(cap, plan.steady) && let Some(due) = again::due() {
+            if due.is_zero() && let Some(p) = again::claim() {
+                let slot = &PIPELINE_WORKER_SLOTS.get().unwrap()[worker];
+                return Some(Job::Again(PipelineOwnerGuard::begin(p, slot, worker, bulk, current_bulk)));
+            }
+            if let Some(due) = again::due() {
+                queue = work.signal().wait_timeout(queue, due.max(again::GAP)).unwrap_or_else(|e| e.into_inner()).0;
                 continue;
             }
         }
@@ -5084,14 +5091,19 @@ fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool) -> Option<s
                         }
                         continue;
                     }
+                    Some(Job::Again(mut job)) => {
+                        job.prepare();
+                        BUSY.fetch_add(1, Ordering::Relaxed);
+                        job.p.make_caught();
+                        BUSY.fetch_sub(1, Ordering::Relaxed);
+                        again::made();
+                        continue;
+                    }
                     Some(Job::Deferred(mut job)) => {
                         job.prepare();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         job.p.make_caught();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
-                        if super::created::cold::enabled() {
-                            cold_preloaded(&job.p, |p| matches!(p.made.get(), Some(Some(_))));
-                        }
                         drop(job);
                         super::maybe_shed_dxil();
                         continue;
@@ -5101,8 +5113,8 @@ fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool) -> Option<s
                 let mut job = job;
                 job.prepare();
                 worker_makes(&job.p, asked, |p| p.make(prebind_on_worker));
-                if super::created::cold::enabled() {
-                    cold_preloaded(&job.p, |p| matches!(p.made.get(), Some(Some(_))));
+                if prebind_on_worker {
+                    cold_prebound(&job.p);
                 }
                 // End any priority donation before periodic cache maintenance.
                 drop(job);
@@ -5126,9 +5138,9 @@ fn spawn_worker(i: usize, plan: WorkerPlan, prebind_on_worker: bool) -> Option<s
 ///
 /// A taken value is not freed with the slot's borrows outstanding: its box
 /// is handed back to the caller, which keeps it ([`evict`]: in [`LIMBO`] for
-/// [`LIMBO_US`] and [`LIMBO_FRAMES`] frames, then `crate::host::retire`
-/// behind the submissions in flight) far longer than any draw holds what
-/// [`Slot::get`] lent it (one list's recording).
+/// [`LIMBO_US`] and [`LIMBO_FRAMES`] frames, then behind the submissions in
+/// flight) far longer than any draw holds what [`Slot::get`] lent it (one
+/// list's recording).
 pub(crate) struct Slot<T> {
     ptr: AtomicPtr<T>,
     owns: std::marker::PhantomData<Box<T>>,
@@ -5190,9 +5202,8 @@ const UNKNOWN: u8 = 0;
 const NO: u8 = 1;
 const YES: u8 = 2;
 
-/// [`Pending::cold`]'s states: not in the cold book (made again, or never
-/// drawn), in it, or never to be let go (compute, lasting, culling chain,
-/// startup preload).
+/// [`Pending::cold`]'s states: not bound since it was made, in the cold book,
+/// or never to be let go ([`cold_pinned`], or no blob to make it from).
 const COLD_UNTRACKED: u8 = 0;
 const COLD_TRACKED: u8 = 1;
 const COLD_PINNED: u8 = 2;
@@ -5217,68 +5228,54 @@ fn coarse_us() -> u64 {
 
 /// A draw bound `p`, made: its last bind for the cold book, a load and a
 /// compare on most binds ([`TOUCH_EVERY_US`]); its first bind puts it in
-/// the book ([`cold_register`]).
+/// the book ([`cold_register`]). Whether it is never let go.
 #[inline]
-fn cold_touch(p: &Arc<Pending>) {
+fn cold_touch(p: &Arc<Pending>) -> bool {
     match p.cold.load(Ordering::Relaxed) {
         COLD_TRACKED => {
             let now = coarse_us();
             if now.saturating_sub(p.last_us.load(Ordering::Relaxed)) >= TOUCH_EVERY_US {
                 p.last_us.store(now, Ordering::Relaxed);
             }
+            false
         }
-        COLD_UNTRACKED => cold_register(p),
-        _ => {}
+        COLD_UNTRACKED => cold_register(p, false),
+        _ => true,
     }
 }
 
 /// Whether the cold book never lets `p` go: compute and lasting pipelines
-/// (slow to make again, and what a dispatch writes is read later), the
-/// culling chain, and startup preloads of the drawn tier ([`Pending::pinned`]).
+/// (slow to make again, and what a dispatch writes is read later) and the
+/// culling chain.
 fn cold_pinned(p: &Pending) -> bool {
-    always_pinned(p) || p.pinned.load(Ordering::Relaxed)
-}
-
-/// [`cold_pinned`] whatever the card: what a tight card's rule for preloads
-/// never drawn ([`unpin_preloads`]) leaves pinned.
-fn always_pinned(p: &Pending) -> bool {
     p.computes() || p.lasting() || p.culls()
 }
 
 /// The cold book (Wave 5L `super::created::cold::Cold`, wired by Wave 6H):
-/// every made graphics pipeline a draw has bound or a worker preloaded, by
-/// key, and the same pipelines in a list to read their last binds from
-/// before a sweep; and the pinned preloads not drawn yet, for a tight card
-/// ([`unpin_preloads`]).
+/// every made graphics pipeline that was bound, by key, and the same
+/// pipelines in a list to read their last binds from before a sweep. One
+/// never bound is not in it: it has nothing on the card.
+#[derive(Default)]
 struct ColdBook {
     cold: super::created::cold::Cold<Arc<Pending>>,
     tracked: Vec<Arc<Pending>>,
-    preloads: Vec<Arc<Pending>>,
 }
 
 static COLD: Mutex<Option<ColdBook>> = Mutex::new(None);
 
-/// Puts `p` (made) in the cold book at its first bind, or marks it pinned
-/// ([`cold_pinned`]). Starts the sweeper ([`cold_sweeper`]) with the first.
-/// A title thread never waits for a sweep: busy, a later bind puts it in
-/// the book.
-fn cold_register(p: &Arc<Pending>) {
-    if super::created::cold::enabled() {
-        cold_register_as(p, false);
-    }
-}
-
-/// [`cold_register`]; `wait`: for the book's lock (a worker's preload, with
-/// no later bind to put it in the book).
-fn cold_register_as(p: &Arc<Pending>, wait: bool) {
-    let pinned = cold_pinned(p);
+/// Puts `p` (made, bound now) in the cold book, or marks it as never to be
+/// let go ([`cold_pinned`], or `LARP_COLD_PSO_EVICT` off): whether it is.
+/// Starts the sweeper ([`cold_sweeper`]) with the first. A title thread never
+/// waits for a sweep: busy, a later bind puts it in the book; `wait`: for the
+/// book's lock (a worker, with no later bind to do it).
+fn cold_register(p: &Arc<Pending>, wait: bool) -> bool {
+    let pinned = !super::created::cold::enabled() || cold_pinned(p);
     let to = if pinned { COLD_PINNED } else { COLD_TRACKED };
     if p.cold.compare_exchange(COLD_UNTRACKED, to, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-        return;
+        return false;
     }
-    // A pinned preload not drawn yet is listed for a tight card's rule.
-    if pinned && (always_pinned(p) || p.asked.load(Ordering::Relaxed) != u64::MAX) {
-        return;
+    if pinned {
+        return true;
     }
     let now = crate::host::now_us();
     p.last_us.store(now, Ordering::Relaxed);
@@ -5291,85 +5288,24 @@ fn cold_register_as(p: &Arc<Pending>, wait: bool) {
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     p.cold.store(COLD_UNTRACKED, Ordering::Relaxed);
-                    return;
+                    return false;
                 }
             }
         };
-        let book =
-            book.get_or_insert_with(|| ColdBook { cold: Default::default(), tracked: Vec::new(), preloads: Vec::new() });
-        if pinned {
-            book.preloads.push(p.clone());
-        } else {
-            book.cold.made(&p.key, p.clone(), now);
-            book.tracked.push(p.clone());
-        }
+        let book = book.get_or_insert_default();
+        book.cold.made(&p.key, p.clone(), now);
+        book.tracked.push(p.clone());
     }
     cold_sweeper();
+    false
 }
 
-/// A worker made `p`: a graphics preload kept for draws not asked for yet
-/// enters the cold book now, its make counting as its last bind: no bind
-/// may ever come to put it there, and a preload never drawn is what the
-/// card can spare first. `made`: whether `p` holds a host pipeline
-/// (`p.made`; a parameter for the tests).
-fn cold_preloaded(p: &Arc<Pending>, made: impl FnOnce(&Pending) -> bool) {
-    if p.computes()
-        || p.cold.load(Ordering::Relaxed) != COLD_UNTRACKED
-        || p.asked.load(Ordering::Relaxed) != u64::MAX
-        || !made(p)
-    {
-        return;
+/// A worker made `p`: bound ahead of its draws (`prebind`), it has its code
+/// on the card as a drawn one has, and stands in the book like one.
+fn cold_prebound(p: &Arc<Pending>) {
+    if p.last_us.load(Ordering::Relaxed) != 0 && p.cold.load(Ordering::Relaxed) == COLD_UNTRACKED {
+        cold_register(p, true);
     }
-    cold_register_as(p, true);
-}
-
-/// Gameplay (`in_play_now`) this long before a tight card's sweep unpins
-/// the drawn tier's preloads no draw has used yet ([`unpin_preloads`]).
-const PRELOAD_GRACE_US: u64 = 120_000_000;
-
-/// When the cold sweeps first saw gameplay ([`played_us`]); `u64::MAX`: not yet.
-static PLAY_SINCE_US: AtomicU64 = AtomicU64::new(u64::MAX);
-
-/// How long gameplay has gone on at `now_us`, by the sweeps' looks: 0 until
-/// `in_play` (`in_play_now`) first holds.
-fn played_us(now_us: u64, in_play: bool) -> u64 {
-    let mut since = PLAY_SINCE_US.load(Ordering::Relaxed);
-    if since == u64::MAX && in_play {
-        since = match PLAY_SINCE_US.compare_exchange(u64::MAX, now_us, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => now_us,
-            Err(set) => set,
-        };
-    }
-    if since == u64::MAX { 0 } else { now_us.saturating_sub(since) }
-}
-
-/// Whether a sweep unpins the drawn tier's preloads never drawn: only on a
-/// `tight` card (`super::created::cold::tight`), past [`PRELOAD_GRACE_US`]
-/// of gameplay. A 16 GB card keeps them all.
-fn unpins_preloads(tight: bool, played_us: u64) -> bool {
-    tight && played_us >= PRELOAD_GRACE_US
-}
-
-/// The tight card's rule (`unpins_preloads`): each listed pinned preload
-/// still made (`made`) and never drawn leaves the list for the cold book,
-/// its last bind its make, and is let go once cold as any other. One drawn
-/// meanwhile stays pinned for good; one no longer made leaves the list.
-/// How many were unpinned.
-fn unpin_preloads(book: &mut ColdBook, made: impl Fn(&Pending) -> bool) -> usize {
-    let ColdBook { cold, tracked, preloads } = book;
-    let mut unpinned = 0;
-    for p in preloads.drain(..) {
-        if p.asked.load(Ordering::Relaxed) != u64::MAX || !made(&p) {
-            continue;
-        }
-        if p.cold.compare_exchange(COLD_PINNED, COLD_TRACKED, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            p.pinned.store(false, Ordering::Relaxed);
-            cold.made(&p.key, p.clone(), p.last_us.load(Ordering::Relaxed));
-            tracked.push(p);
-            unpinned += 1;
-        }
-    }
-    unpinned
 }
 
 /// Pipelines let go as cold ([`evict`]), and those made again since.
@@ -5387,50 +5323,60 @@ pub(crate) fn live_count() -> u64 {
 }
 
 /// How long and how many title frames a let-go host pipeline stays in
-/// [`LIMBO`] before `crate::host::retire` (which then waits for the
-/// submissions in flight): far past any list's recording that may have
-/// bound it just before it was let go. A draw borrows the host pipeline
-/// from its slot ([`Slot::get`]) for the recording, before any submission
-/// names it, so `retire` alone would not cover it.
+/// [`LIMBO`] before it waits for the submissions in flight as well: far past
+/// any list's recording that may have bound it just before it was let go. A
+/// draw borrows the host pipeline from its slot ([`Slot::get`]) for the
+/// recording, before any submission names it, so the submissions alone would
+/// not cover it.
 const LIMBO_US: u64 = 30_000_000;
 const LIMBO_FRAMES: u64 = 8;
+/// The most [`release_limbo`] destroys at a time.
+const RELEASE_MOST: usize = 64;
 
 /// A let-go host pipeline (its box, lent out by [`Slot::get`] until now).
-struct Limbo(#[allow(dead_code)] Box<Option<HostPipeline>>);
+struct Limbo {
+    /// When it was let go, by the clock and in title frames.
+    at_us: u64,
+    at_frame: u64,
+    /// The last submission sent when that was long enough ago.
+    sent: Option<u64>,
+    held: Box<Option<HostPipeline>>,
+    /// What makes it again once it is gone.
+    p: Arc<Pending>,
+}
 // SAFETY: D3D12 objects are free-threaded (as `Pending`).
 unsafe impl Send for Limbo {}
 
-static LIMBO: Mutex<VecDeque<(u64, u64, Limbo)>> = Mutex::new(VecDeque::new());
+static LIMBO: Mutex<VecDeque<Limbo>> = Mutex::new(VecDeque::new());
 
 /// Lets `chosen` go (a sweep chose them, not drawn for `after_us`), under
 /// one hold of the queue's lock for all: empties each one's slot if it is
 /// made and still cold, and stands it as not queued, as a released
-/// pipeline, so its next draw makes it again from its blob
-/// ([`Pending::evicted`]). The host pipelines go to [`LIMBO`]. How many
-/// were let go. Every one leaves the book: a draw puts it back.
+/// pipeline, until it is made again: by a worker once the host pipeline,
+/// which goes to [`LIMBO`], is gone ([`again`]), or by a draw before that
+/// ([`Pending::evicted`]). How many were let go. Every one leaves the book:
+/// its next bind puts it back.
 fn evict(chosen: &[Arc<Pending>], now_us: u64, after_us: u64) -> usize {
+    let at_frame = crate::frame::current();
     let mut taken = Vec::with_capacity(chosen.len());
     {
         let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         for p in chosen {
             if let Some(held) = evict_slot(&p.made, &p.queue_state, p.last_us.load(Ordering::Relaxed), now_us, after_us) {
                 p.evicted.store(true, Ordering::Relaxed);
-                // Made again only for a draw: an ordinary pipeline then.
-                p.pinned.store(false, Ordering::Relaxed);
                 if p.asked.load(Ordering::Relaxed) == u64::MAX {
-                    // Preloaded or hydrated, never drawn: the title's
+                    // Bound ahead of its draws and never drawn: the title's
                     // creation does not queue it.
                     p.warmed.store(true, Ordering::Relaxed);
                 }
-                taken.push(held);
+                taken.push(Limbo { at_us: now_us, at_frame, sent: None, held, p: p.clone() });
             }
             p.cold.store(COLD_UNTRACKED, Ordering::Relaxed);
         }
     }
     let let_go = taken.len();
     if let_go != 0 {
-        let frame = crate::frame::current();
-        LIMBO.lock().unwrap_or_else(|e| e.into_inner()).extend(taken.into_iter().map(|t| (now_us, frame, Limbo(t))));
+        LIMBO.lock().unwrap_or_else(|e| e.into_inner()).extend(taken);
         EVICTED.fetch_add(let_go as u64, Ordering::Relaxed);
     }
     let_go
@@ -5452,51 +5398,51 @@ fn evict_slot<T>(
     Some(taken)
 }
 
-/// Hands what has waited in [`LIMBO`] long enough to `retire`.
-fn release_limbo(now_us: u64, frame: u64, mut retire: impl FnMut(Limbo)) -> usize {
-    let mut limbo = LIMBO.lock().unwrap_or_else(|e| e.into_inner());
-    let mut released = 0;
-    while let Some(&(at, at_frame, _)) = limbo.front() {
-        if now_us.saturating_sub(at) < LIMBO_US || frame < at_frame.saturating_add(LIMBO_FRAMES) {
-            break;
+/// Destroys what has waited in [`LIMBO`] long enough and for the submissions
+/// in flight then (`started` and `finished`: `crate::host`'s), here and not on
+/// the thread that lands submissions; then they may be made again ([`again`]).
+/// How many.
+fn release_limbo(now_us: u64, frame: u64, started: u64, finished: u64) -> usize {
+    let mut done = Vec::new();
+    {
+        let mut limbo = LIMBO.lock().unwrap_or_else(|e| e.into_inner());
+        for l in limbo.iter_mut().filter(|l| l.sent.is_none()) {
+            if now_us.saturating_sub(l.at_us) < LIMBO_US || frame < l.at_frame.saturating_add(LIMBO_FRAMES) {
+                break;
+            }
+            l.sent = Some(started);
         }
-        let (_, _, held) = limbo.pop_front().expect("front");
-        retire(held);
-        released += 1;
+        while done.len() < RELEASE_MOST && limbo.front().is_some_and(|l| l.sent.is_some_and(|sent| sent <= finished)) {
+            done.extend(limbo.pop_front());
+        }
     }
+    let gone: Vec<Arc<Pending>> = done
+        .into_iter()
+        .map(|Limbo { held, p, .. }| {
+            drop(held);
+            p
+        })
+        .collect();
+    let released = gone.len();
+    again::add(gone);
     released
 }
 
-/// One cold sweep's terms ([`cold_sweep`]).
-struct SweepAt {
-    now_us: u64,
-    /// No bind for this long, in microseconds: cold
-    /// (`super::created::cold::after_us`).
-    after_us: u64,
-    /// The tight card's rule for preloads never drawn ([`unpins_preloads`]).
-    unpin: bool,
-}
-
-/// Sweeps the cold book once if memory is short
-/// (`crate::cardmem::cold_pipelines_wanted`), each pipeline chosen let go
-/// ([`evict`]). Nothing is read past an empty book; with no memory pressure
-/// (a 16 GB card at pressure level 0) a sweep looks at nothing.
-fn cold_sweep(at: SweepAt, wanted: impl FnOnce() -> bool) -> usize {
-    let empty = COLD
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_none_or(|b| b.tracked.is_empty() && (!at.unpin || b.preloads.is_empty()));
+/// Sweeps the cold book once if memory is short (`wanted`,
+/// `crate::cardmem::cold_pipelines_wanted`), each pipeline chosen let go
+/// ([`evict`]): not bound for `after_us`, the oldest first, at most `most`.
+/// Nothing is read past an empty book; with no memory pressure (a 16 GB card
+/// at pressure level 0) a sweep looks at nothing.
+fn cold_sweep(now_us: u64, after_us: u64, most: usize, wanted: impl FnOnce() -> bool) -> usize {
+    let empty = COLD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(|b| b.tracked.is_empty());
     // The figures are read with the book free: title threads put their
     // first binds in it meanwhile.
     if empty || !wanted() {
         return 0;
     }
-    let (chosen, unpinned, tracking) = {
+    let (mut chosen, tracking) = {
         let mut held = COLD.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(book) = held.as_mut() else { return 0 };
-        let unpinned = if at.unpin { unpin_preloads(book, |p| matches!(p.made.get(), Some(Some(_)))) } else { 0 };
-        let ColdBook { cold, tracked, .. } = book;
+        let Some(ColdBook { cold, tracked }) = held.as_mut() else { return 0 };
         // Those let go (or made again and put back meanwhile) once each.
         let mut seen = HashSet::with_capacity(tracked.len());
         tracked.retain(|p| p.cold.load(Ordering::Relaxed) == COLD_TRACKED && seen.insert(Arc::as_ptr(p) as usize));
@@ -5504,20 +5450,27 @@ fn cold_sweep(at: SweepAt, wanted: impl FnOnce() -> bool) -> usize {
             cold.drawn(&p.key, p.last_us.load(Ordering::Relaxed));
         }
         let mut chosen = Vec::new();
-        cold.sweep(at.now_us, at.after_us, true, |p| chosen.push(p));
-        (chosen, unpinned, cold.len())
+        cold.sweep(now_us, after_us, most, true, |p| chosen.push(p));
+        (chosen, cold.len())
     };
-    let let_go = evict(&chosen, at.now_us, at.after_us);
-    if let_go != 0 || unpinned != 0 {
+    // One with no blob on disk would be compiled again: kept from now on.
+    chosen.retain(|p| {
+        let on_disk = hydrate::cached(p);
+        if !on_disk {
+            p.cold.store(COLD_PINNED, Ordering::Relaxed);
+        }
+        on_disk
+    });
+    let let_go = evict(&chosen, now_us, after_us);
+    if let_go != 0 {
         tracing::info!(
             let_go,
-            unpinned_preloads = unpinned,
             total = EVICTED.load(Ordering::Relaxed),
             tracking,
             live = live_count(),
-            after_s = at.after_us / 1_000_000,
-            "pipelines: cold host pipelines not drawn for minutes let go under memory pressure (made again from \
-             their blobs at their next draw)"
+            after_s = after_us / 1_000_000,
+            "pipelines: host pipelines not drawn for minutes let go, the card's memory is short (made again in the \
+             background once the driver has given them up)"
         );
     }
     let_go
@@ -5526,12 +5479,12 @@ fn cold_sweep(at: SweepAt, wanted: impl FnOnce() -> bool) -> usize {
 /// The last cold sweep's time (`crate::host::now_us`; `u64::MAX`: none yet).
 static SWEPT_US: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// `super::sweep_cold_now`: hands [`LIMBO`]'s old host pipelines on to
-/// `crate::host::retire` and, with `LARP_COLD_PSO_EVICT` on and memory
-/// short, sweeps the cold book ([`cold_sweep`]) by the card's cold age
-/// (`LARP_COLD_PSO_AFTER_S`) and its rule for preloads. At most once a
-/// second, whoever calls and however often: a load and a clock read
-/// otherwise. Never on a draw thread (the memory figures, the book's lock).
+/// `super::sweep_cold_now`: destroys [`LIMBO`]'s old host pipelines
+/// ([`release_limbo`]) and, unless `LARP_COLD_PSO_EVICT` is off, with memory
+/// short and the last sweep's all gone and made again, sweeps the cold book
+/// ([`cold_sweep`]). At most once a second, whoever calls and however often:
+/// a load and a clock read otherwise. Never on a draw thread (the memory
+/// figures, the book's lock, the driver's part of the let go).
 pub(super) fn sweep_cold() -> usize {
     use super::created::cold;
     let now = crate::host::now_us();
@@ -5541,14 +5494,21 @@ pub(super) fn sweep_cold() -> usize {
     {
         return 0;
     }
-    release_limbo(now, crate::frame::current(), crate::host::retire);
-    let played = played_us(now, in_play_now());
-    if !cold::enabled() {
+    release_limbo(now, crate::frame::current(), crate::host::started(), crate::host::finished());
+    again::wake();
+    // What the last sweep won shows only once those are gone: more at a time
+    // would let go far past what is needed.
+    if again::left() != 0 || !LIMBO.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return 0;
     }
-    let tight = crate::cardmem::figures().is_some_and(|f| cold::tight(f.budget));
-    let at = SweepAt { now_us: now, after_us: cold::after_us(tight), unpin: unpins_preloads(tight, played) };
-    cold_sweep(at, crate::cardmem::cold_pipelines_wanted)
+    match cold::when() {
+        cold::When::Never => 0,
+        cold::When::Short => {
+            let after_us = cold::after_us(crate::cardmem::recovering());
+            cold_sweep(now, after_us, cold::SWEEP_MOST, crate::cardmem::cold_pipelines_wanted)
+        }
+        cold::When::Always => cold_sweep(now, cold::after_us(true), usize::MAX, || true),
+    }
 }
 
 /// Starts the cold book's sweeper once: a thread that calls
@@ -7724,9 +7684,9 @@ mod wave6h_tests {
 
     #[test]
     fn a_cold_pipeline_is_let_go_and_made_again_at_its_next_draw() {
-        use super::super::created::cold::{COLD_AFTER_S, Cold, SWEEP_MOST};
+        use super::super::created::cold::{Cold, SWEEP_MOST};
         const MINUTE_US: u64 = 60_000_000;
-        let after = COLD_AFTER_S * 1_000_000;
+        let after = 5 * MINUTE_US;
         let keys = ["0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210", "00112233445566778899aabbccddeeff"];
         let slots: Vec<Slot<Option<String>>> = (0..3).map(|_| Slot::new()).collect();
         let states: Vec<AtomicU8> = (0..3).map(|_| AtomicU8::new(MAKING)).collect();
@@ -7745,9 +7705,9 @@ mod wave6h_tests {
             cold.drawn(keys[i], at);
         }
         // Level 0 (a 16 GB card, no pressure): nothing is looked at.
-        assert_eq!(cold.sweep(now, after, false, |_| unreachable!()), 0);
+        assert_eq!(cold.sweep(now, after, SWEEP_MOST, false, |_| unreachable!()), 0);
         let mut chosen = Vec::new();
-        assert_eq!(cold.sweep(now, after, true, |i| chosen.push(i)), 2);
+        assert_eq!(cold.sweep(now, after, SWEEP_MOST, true, |i| chosen.push(i)), 2);
         chosen.sort_unstable();
         assert_eq!(chosen, [0, 2]);
         assert!(chosen.len() <= SWEEP_MOST);
@@ -7763,7 +7723,7 @@ mod wave6h_tests {
         }
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].as_deref(), Some("pso 0"));
-        // Kept (LIMBO, then the retire queue): the borrow is still good.
+        // Kept (LIMBO): the borrow is still good.
         assert_eq!(lent, "pso 0");
         assert!(slots[0].get().is_none());
         assert_eq!(states[0].load(Ordering::Relaxed), NOT_QUEUED);
@@ -7801,123 +7761,67 @@ mod wave6h_tests {
         assert!(evict_slot(&empty, &AtomicU8::new(MAKING), 0, after + 1, after).is_none());
     }
 
+    fn tracked_in_the_book(p: &Arc<Pending>) -> usize {
+        let held = COLD.lock().unwrap_or_else(|e| e.into_inner());
+        held.as_ref().map_or(0, |b| b.tracked.iter().filter(|q| Arc::ptr_eq(p, q)).count())
+    }
+
     #[test]
-    fn pinned_pipelines_never_enter_the_cold_book() {
+    fn compute_and_the_culling_chain_never_enter_the_cold_book() {
         let compute = Arc::new(Pending::new(vec![test_shader("compute", "0123456789abcdef")], None));
-        let preload = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        preload.pinned.store(true, Ordering::Relaxed);
-        // Drawn: a pinned preload is pinned for good.
-        preload.asked.store(7, Ordering::Relaxed);
         let mut cull = test_shader("pixel", "0123456789abcdef");
         Arc::get_mut(&mut cull).unwrap().cull = true;
         let culls = Arc::new(Pending::new(vec![cull], None));
-        for p in [&compute, &preload, &culls] {
+        for p in [&compute, &culls] {
             assert!(cold_pinned(p));
-            cold_register_as(p, false);
+            // Every bind is told, the first too: it may keep the address.
+            assert!(cold_touch(p));
             assert_eq!(p.cold.load(Ordering::Relaxed), COLD_PINNED);
-            // A pinned bind costs one load.
-            cold_touch(p);
+            assert!(cold_touch(p));
             assert_eq!(p.last_us.load(Ordering::Relaxed), 0);
+            assert_eq!(tracked_in_the_book(p), 0);
         }
-        assert!(!cold_pinned(&Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None)));
-        // A worker's compute pipeline is never put in the book either.
-        let compute = Arc::new(Pending::new(vec![test_shader("compute", "0123456789abcdef")], None));
-        cold_preloaded(&compute, |_| true);
-        assert_eq!(compute.cold.load(Ordering::Relaxed), COLD_UNTRACKED);
-    }
-
-    /// A book of its own for a test (the static one is the run's).
-    fn test_book() -> ColdBook {
-        ColdBook { cold: Default::default(), tracked: Vec::new(), preloads: Vec::new() }
     }
 
     #[test]
-    fn a_tight_card_unpins_the_preloads_never_drawn_after_the_grace() {
-        use super::super::created::cold::{COLD_AFTER_S, TIGHT_COLD_AFTER_S};
-        // Only a card of at most 12 GiB, only past 120 s of gameplay.
-        assert!(!unpins_preloads(false, u64::MAX));
-        assert!(!unpins_preloads(true, PRELOAD_GRACE_US - 1));
-        assert!(unpins_preloads(true, PRELOAD_GRACE_US));
-
-        let never = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        let drawn = Arc::new(Pending::new(vec![test_shader("pixel", "fedcba9876543210")], None));
-        let gone = Arc::new(Pending::new(vec![test_shader("pixel", "00112233aabbccdd")], None));
-        let mut book = test_book();
-        for p in [&never, &drawn, &gone] {
-            p.pinned.store(true, Ordering::Relaxed);
-            assert!(p.cold.compare_exchange(COLD_UNTRACKED, COLD_PINNED, Ordering::Relaxed, Ordering::Relaxed).is_ok());
-            p.last_us.store(1_000, Ordering::Relaxed);
-            book.preloads.push(p.clone());
-        }
-        drawn.asked.store(42, Ordering::Relaxed);
-        let made = |p: &Pending| !std::ptr::eq(p, &*gone);
-        assert_eq!(unpin_preloads(&mut book, made), 1);
-        assert!(book.preloads.is_empty());
-        // The one never drawn is tracked as any other, its make its last bind.
-        assert_eq!(never.cold.load(Ordering::Relaxed), COLD_TRACKED);
-        assert!(!never.pinned.load(Ordering::Relaxed));
-        assert!(!cold_pinned(&never));
-        assert_eq!(book.tracked.len(), 1);
-        assert_eq!(book.cold.len(), 1);
-        // The drawn one stays pinned; the one no longer made just leaves.
-        assert_eq!(drawn.cold.load(Ordering::Relaxed), COLD_PINNED);
-        assert!(drawn.pinned.load(Ordering::Relaxed));
-        assert_eq!(gone.cold.load(Ordering::Relaxed), COLD_PINNED);
-        // Cold after the tight card's 90 s, not before; a 16 GB card's 180 s later.
-        let tight = TIGHT_COLD_AFTER_S * 1_000_000;
-        let mut chosen = Vec::new();
-        assert_eq!(book.cold.sweep(1_000 + tight, tight, true, |p| chosen.push(p)), 0);
-        assert_eq!(book.cold.sweep(1_000 + tight + 2_000_000, COLD_AFTER_S * 1_000_000, true, |p| chosen.push(p)), 0);
-        assert_eq!(book.cold.sweep(1_000 + tight + 4_000_000, tight, true, |p| chosen.push(p)), 1);
-        assert!(Arc::ptr_eq(&chosen[0], &never));
-        // Drawn once tracked: its bind keeps it (touch notes it).
-        never.cold.store(COLD_TRACKED, Ordering::Relaxed);
-        cold_touch(&never);
-        assert!(never.last_us.load(Ordering::Relaxed) >= 1_000);
-    }
-
-    #[test]
-    fn a_workers_preload_enters_the_book_by_its_tier() {
-        // Not of the drawn tier (no depth, predicted, kept extra): tracked
-        // from its make, let go once cold under pressure.
-        let effect = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        // Not made (refused, released): nothing.
-        cold_preloaded(&effect, |_| false);
-        assert_eq!(effect.cold.load(Ordering::Relaxed), COLD_UNTRACKED);
-        let before = crate::host::now_us();
-        cold_preloaded(&effect, |_| true);
-        assert_eq!(effect.cold.load(Ordering::Relaxed), COLD_TRACKED);
-        assert!(effect.last_us.load(Ordering::Relaxed) >= before);
-        // Once only.
-        cold_preloaded(&effect, |_| true);
-        // The drawn tier's: pinned, listed for a tight card's rule.
+    fn a_preload_enters_the_cold_book_at_its_first_bind_whatever_its_tier() {
+        // Drawn in an earlier run or not: never bound, it has nothing on the
+        // card, and a sweep does not know it.
         let drawn_tier = Arc::new(Pending::new(vec![test_shader("pixel", "fedcba9876543210")], None));
-        drawn_tier.pinned.store(true, Ordering::Relaxed);
-        cold_preloaded(&drawn_tier, |_| true);
-        assert_eq!(drawn_tier.cold.load(Ordering::Relaxed), COLD_PINNED);
-        let held = COLD.lock().unwrap_or_else(|e| e.into_inner());
-        let book = held.as_ref().expect("a book");
-        assert_eq!(book.tracked.iter().filter(|p| Arc::ptr_eq(p, &effect)).count(), 1);
-        assert!(book.preloads.iter().any(|p| Arc::ptr_eq(p, &drawn_tier)));
-        assert!(!book.tracked.iter().any(|p| Arc::ptr_eq(p, &drawn_tier)));
-        // Asked for before its make finished: its draws' binds track it.
-        let asked = Arc::new(Pending::new(vec![test_shader("pixel", "00112233aabbccdd")], None));
-        asked.asked.store(3, Ordering::Relaxed);
-        drop(held);
-        cold_preloaded(&asked, |_| true);
-        assert_eq!(asked.cold.load(Ordering::Relaxed), COLD_UNTRACKED);
+        drawn_tier.mark_preload_drawn();
+        let effect = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
+        for p in [&drawn_tier, &effect] {
+            assert!(!cold_pinned(p));
+            // A worker made it, and did not bind it.
+            cold_prebound(p);
+            assert_eq!(p.cold.load(Ordering::Relaxed), COLD_UNTRACKED);
+            assert_eq!(tracked_in_the_book(p), 0);
+            // Its first draw. (Another test's sweep may hold the book.)
+            let before = crate::host::now_us();
+            while p.cold.load(Ordering::Relaxed) == COLD_UNTRACKED {
+                assert!(!cold_touch(p));
+            }
+            assert_eq!(p.cold.load(Ordering::Relaxed), COLD_TRACKED);
+            assert!(p.last_us.load(Ordering::Relaxed) >= before);
+            assert!(!cold_touch(p));
+            assert_eq!(tracked_in_the_book(p), 1);
+        }
+        // Bound by the worker that made it (`LARP_PSO_PREBIND`): in it then.
+        let prebound = Arc::new(Pending::new(vec![test_shader("pixel", "00112233aabbccdd")], None));
+        prebound.last_us.store(7, Ordering::Relaxed);
+        cold_prebound(&prebound);
+        assert_eq!(prebound.cold.load(Ordering::Relaxed), COLD_TRACKED);
+        cold_prebound(&prebound);
+        assert_eq!(tracked_in_the_book(&prebound), 1);
     }
 
     #[test]
-    fn gameplay_time_counts_from_the_first_sweep_in_play() {
-        // The run's clock (static): only its monotony and start are checked.
-        let start = PLAY_SINCE_US.load(Ordering::Relaxed);
-        if start == u64::MAX {
-            assert_eq!(played_us(5_000_000, false), 0);
-            assert_eq!(played_us(6_000_000, true), 0);
-            assert_eq!(played_us(6_000_000 + PRELOAD_GRACE_US, false), PRELOAD_GRACE_US);
-        } else {
-            assert_eq!(played_us(start + 7, true), 7);
+    fn only_a_pipeline_never_let_go_keeps_its_address_for_the_next_bind() {
+        let compute = Arc::new(Pending::new(vec![test_shader("compute", "aa019efc022798df")], None));
+        let graphics = Arc::new(Pending::new(vec![test_shader("pixel", "aa019efc022798d0")], None));
+        for (p, kept) in [(&compute, true), (&graphics, false)] {
+            assert_eq!(cold_touch(p), kept);
+            assert_eq!(cold_touch(p), kept);
         }
     }
 
@@ -7940,15 +7844,12 @@ mod wave6h_tests {
 
     #[test]
     fn an_empty_cold_book_reads_no_memory_figures() {
-        // A book with nothing tracked and no unpinning: the (costly)
-        // pressure gate is never asked.
-        let at = SweepAt { now_us: u64::MAX, after_us: 0, unpin: false };
+        // A book with nothing tracked: the (costly) pressure gate is never
+        // asked.
         let tracked = COLD.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|b| !b.tracked.is_empty());
         if !tracked {
-            assert_eq!(cold_sweep(at, || unreachable!()), 0);
+            assert_eq!(cold_sweep(u64::MAX, 0, usize::MAX, || unreachable!()), 0);
         }
-        // With the off-switch the sweep never runs: the switch reads as off.
-        assert!(!super::super::created::cold::enabled_from(Some("0")));
     }
 
     #[test]
@@ -7964,18 +7865,28 @@ mod wave6h_tests {
     #[test]
     fn let_go_pipelines_wait_in_limbo_past_every_recording() {
         let base = 1 << 50;
+        let [a, b] = ["00000000000000c1", "00000000000000c2"]
+            .map(|hash| Arc::new(Pending::new(vec![test_shader("pixel", hash)], None)));
         {
             let mut limbo = LIMBO.lock().unwrap_or_else(|e| e.into_inner());
-            limbo.push_back((base, 100, Limbo(Box::new(None))));
-            limbo.push_back((base + 1_000_000, 100, Limbo(Box::new(None))));
+            let let_go = |at_us, p: &Arc<Pending>| Limbo {
+                at_us, at_frame: 100, sent: None, held: Box::new(None), p: p.clone(),
+            };
+            limbo.extend([let_go(base, &a), let_go(base + 1_000_000, &b)]);
         }
-        let mut retired = 0;
-        assert_eq!(release_limbo(base + LIMBO_US - 1, 200, |_| retired += 1), 0);
+        let left = again::left();
+        assert_eq!(release_limbo(base + LIMBO_US - 1, 200, 50, 50), 0);
         // Long enough, but the title has not drawn enough frames since.
-        assert_eq!(release_limbo(base + LIMBO_US, 100 + LIMBO_FRAMES - 1, |_| retired += 1), 0);
-        assert_eq!(release_limbo(base + LIMBO_US, 100 + LIMBO_FRAMES, |_| retired += 1), 1);
-        assert_eq!(release_limbo(base + LIMBO_US + 1_000_000, 200, |_| retired += 1), 1);
-        assert_eq!(retired, 2);
+        assert_eq!(release_limbo(base + LIMBO_US, 100 + LIMBO_FRAMES - 1, 50, 50), 0);
+        // And then for the submissions in flight: 50 was the last sent.
+        assert_eq!(release_limbo(base + LIMBO_US, 100 + LIMBO_FRAMES, 50, 48), 0);
+        assert_eq!(release_limbo(base + LIMBO_US, 100 + LIMBO_FRAMES, 51, 49), 0);
+        assert_eq!(again::left(), left, "not made again while the old one lives");
+        assert_eq!(release_limbo(base + LIMBO_US, 100 + LIMBO_FRAMES, 53, 50), 1);
+        assert_eq!(again::left(), left + 1);
+        // The other, with none in flight.
+        assert_eq!(release_limbo(base + LIMBO_US + 1_000_000, 200, 53, 53), 1);
+        assert_eq!(again::left(), left + 2);
         assert!(LIMBO.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 

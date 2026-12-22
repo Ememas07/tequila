@@ -16,8 +16,8 @@
 //! commit, free RAM and card memory to spare ([`enough_room`]), and never
 //! while the cold book wants pipelines let go; and only a pipeline whose
 //! blob the warm manifest names and is on disk (a load, never a compile).
-//! What it keeps is in the cold book like any drawn pipeline
-//! ([`cold_register`]): let go first under memory pressure, never pinned.
+//! What it keeps enters the cold book at its first bind, like any other
+//! ([`cold_register`]): until then it has nothing on the card.
 
 use super::super::blobs;
 use super::*;
@@ -92,7 +92,7 @@ fn eligible(p: &Pending) -> bool {
 
 /// Its blob, by the warm manifest's name, is on disk: a hydration loads, it
 /// never compiles.
-fn cached(p: &Pending) -> bool {
+pub(super) fn cached(p: &Pending) -> bool {
     super::super::manifest::expected(&p.key).is_some_and(|name| blobs::on_disk(&name))
 }
 
@@ -215,8 +215,6 @@ impl Pass {
             if self.kept.is_power_of_two() {
                 tracing::info!(kept = self.kept, "pipelines: hydrated released graphics pipelines from their blobs");
             }
-            // Let go first under pressure: not drawn, not pinned.
-            cold_register(p);
             return;
         }
         {

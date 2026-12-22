@@ -1145,95 +1145,127 @@ fn read_run_lines(mut reader: impl BufRead) -> (HashMap<Key, u32>, usize) {
     (runs, lines)
 }
 
-/// Wave 5L: host pipelines no draw has used for minutes, let go under memory
-/// pressure.
+/// Wave 5L: host pipelines no draw has used for minutes, let go while the
+/// card's memory is short, and made again in the background.
 ///
-/// Each host pipeline a draw binds holds the driver's shader code in the
-/// card's memory, in no pool: over an hour or two of open-world play 17,000
-/// drawn pipelines became 50,000 and what no pool names grew by 1.5 to 3 GB,
-/// none of it given back though the cutscene, interior and wardrobe
-/// pipelines among them had not been drawn for ten minutes and more.
+/// The driver puts a pipeline's shader code in the card's memory at its
+/// first bind, in no pool, and keeps it there for as long as the pipeline
+/// lives: over an hour or two of open-world play what no pool names grew by
+/// 1.5 to 3 GB, none of it given back. One made and never bound has nothing
+/// on the card.
 ///
-/// [`Cold`] keeps each tracked pipeline's last draw. Its sweep
+/// [`Cold`] keeps each bound pipeline's last draw. Its sweep
 /// ([`Cold::sweep`]) does nothing unless memory is short (`crate::cardmem`
 /// `cold_pipelines_wanted`: streaming pressure 1 or more, a spill recovery,
 /// or what no pool names past 30% of the budget of a card of at most
 /// 12 GiB), at most once a second, and then lets go of at most
 /// [`SWEEP_MOST`] pipelines, oldest first, none drawn within [`after_us`].
-/// Pinned pipelines (compute, lasting, the culling chain, the drawn
-/// preloads) never enter it (`make` `cold_pinned`). `make` holds each made
-/// pipeline in a replaceable slot, empties it for a pipeline let go, keeps
-/// the host pipeline past every recording that may have bound it and hands
-/// it to `crate::host::retire`, which drops it once every submission that
-/// may name it has finished. The blobs on disk stay, so a pipeline let go
-/// and drawn again is made from its blob.
+/// Compute, lasting and the culling chain's never enter it (`make`
+/// `cold_pinned`), nor does one that was never bound: it holds nothing that
+/// could be won, and what an earlier run drew and this one has not yet is
+/// the next night's. (Up to 0.5 those went first, for nothing, and distant
+/// lamps came late at dusk.) `make` holds each made pipeline in a
+/// replaceable slot, empties it for a pipeline let go, keeps the host
+/// pipeline past every recording and submission that may name it, drops it,
+/// and has a worker make it again from its blob, unbound (`make::again`), so
+/// that its next draw finds it made.
 ///
-/// `LARP_COLD_PSO_EVICT` (default off, nothing is let go, as 0.4.3;
-/// `1`/`on`: cold pipelines may be let go) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw:
-/// default [`COLD_AFTER_S`], [`TIGHT_COLD_AFTER_S`] on a card of at most
-/// [`TIGHT_CARD`]; at least [`LEAST_AFTER_S`]).
+/// `LARP_COLD_PSO_EVICT` (default [`cold::UNSET`]; `1`/`on`: while memory is
+/// short; `0`/`off`: nothing is let go; `always`: whatever the card's memory,
+/// for a test) and `LARP_COLD_PSO_AFTER_S` (seconds without a draw: default
+/// [`cold::COLD_AFTER_S`], [`cold::OVER_COLD_AFTER_S`] past the budget; at
+/// least [`cold::LEAST_AFTER_S`]).
 pub(crate) mod cold {
     use crate::host::FastMap;
     use std::sync::OnceLock;
 
     use super::Key;
 
-    /// Seconds without a draw before a pipeline may be let go (180 before
-    /// 0.4.4): at dusk the title makes hundreds of night pipelines (street
-    /// lamps, emissives, night lighting) while the day's stay held; two
-    /// minutes undrawn under pressure is the day's, not a scene's that
-    /// comes back every minute or so.
-    pub(crate) const COLD_AFTER_S: u64 = 120;
-    /// [`COLD_AFTER_S`] on a card of at most [`TIGHT_CARD`].
-    pub(crate) const TIGHT_COLD_AFTER_S: u64 = 90;
+    /// Seconds without a draw before a pipeline may be let go. The title's
+    /// day lasts 48 minutes: short of memory, but within the budget, most of
+    /// a night's are kept through the day.
+    pub(crate) const COLD_AFTER_S: u64 = 1200;
+    /// [`COLD_AFTER_S`] while the card is past its budget, where the system
+    /// moves the title's own memory out instead. Far past a scene that comes
+    /// back every minute or two: each one drawn again costs a first bind.
+    pub(crate) const OVER_COLD_AFTER_S: u64 = 300;
     /// The least `LARP_COLD_PSO_AFTER_S` honoured: below it a pipeline a
     /// scene draws every few minutes would be made again each time.
     pub(crate) const LEAST_AFTER_S: u64 = 30;
-    /// A card's budget at most this is tight (as `crate::cardmem`'s own
-    /// line for cold pipelines).
-    pub(crate) const TIGHT_CARD: u64 = 12 << 30;
-    /// The most a sweep lets go: each one drawn again costs a make from its blob.
-    pub(crate) const SWEEP_MOST: usize = 256;
+    /// The most a sweep lets go. The next one waits until these are gone and
+    /// made again, half a minute and more.
+    pub(crate) const SWEEP_MOST: usize = 512;
     /// The least time between two sweeps that look, in microseconds.
     pub(crate) const SWEEP_EVERY_US: u64 = 1_000_000;
 
-    /// Whether `budget` (bytes; 0: unknown) is a tight card's.
-    pub(crate) fn tight(budget: u64) -> bool {
-        budget != 0 && budget <= TIGHT_CARD
+    /// When cold pipelines are let go (`LARP_COLD_PSO_EVICT`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum When {
+        Never,
+        /// While the card's memory is short.
+        Short,
+        /// At every sweep, all there are: what the driver gives back can be
+        /// read off a card with room.
+        Always,
     }
 
-    /// `LARP_COLD_PSO_EVICT` as `setting`: off unless set to anything but
-    /// `0`/`off`/`false`/`no` (off by default since 0.5 test5: night
-    /// pipelines let go were made again late, distant building lights popped in).
-    pub(crate) fn enabled_from(setting: Option<&str>) -> bool {
-        setting.is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    /// With `LARP_COLD_PSO_EVICT` unset: nothing is let go, as since 0.5
+    /// test5 (then those let go came back late and distant lights popped in).
+    /// [`When::Short`] is meant for the default once the new way, which makes
+    /// them again ahead of their draws, was seen in long sessions.
+    pub(crate) const UNSET: When = When::Never;
+
+    /// `LARP_COLD_PSO_EVICT` as `setting`: [`UNSET`] without one,
+    /// [`When::Never`] for `0`/`off`/`false`/`no`, [`When::Always`] for
+    /// `always`, else [`When::Short`].
+    pub(crate) fn when_from(setting: Option<&str>) -> When {
+        match setting.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") => UNSET,
+            Some("0" | "off" | "false" | "no") => When::Never,
+            Some("always") => When::Always,
+            _ => When::Short,
+        }
     }
 
-    /// Whether cold pipelines may be let go at all (`LARP_COLD_PSO_EVICT`).
-    pub(crate) fn enabled() -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let on = enabled_from(std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref());
-            if !on {
-                tracing::info!("pipelines: cold host pipelines are never let go (LARP_COLD_PSO_EVICT off)");
-            }
-            on
+    /// [`when_from`] with the run's `LARP_COLD_PSO_EVICT`.
+    pub(crate) fn when() -> When {
+        // The unit tests follow what is let go, whatever the default.
+        if cfg!(test) {
+            return When::Short;
+        }
+        static WHEN: OnceLock<When> = OnceLock::new();
+        *WHEN.get_or_init(|| {
+            let when = when_from(std::env::var("LARP_COLD_PSO_EVICT").ok().as_deref());
+            tracing::info!(
+                ?when,
+                after_s = after_us(false) / 1_000_000,
+                past_the_budget_after_s = after_us(true) / 1_000_000,
+                "pipelines: those not drawn for minutes are let go while the card's memory is short, and made again \
+                 in the background (LARP_COLD_PSO_EVICT, LARP_COLD_PSO_AFTER_S)"
+            );
+            when
         })
+    }
+
+    /// Whether cold pipelines may be let go at all.
+    pub(crate) fn enabled() -> bool {
+        when() != When::Never
     }
 
     /// The microseconds without a draw after which a pipeline may be let
     /// go, by `LARP_COLD_PSO_AFTER_S` as `setting` (whole seconds, at least
-    /// [`LEAST_AFTER_S`]) or the default for a `tight` card or not.
-    pub(crate) fn after_us_from(setting: Option<&str>, tight: bool) -> u64 {
-        let default = if tight { TIGHT_COLD_AFTER_S } else { COLD_AFTER_S };
+    /// [`LEAST_AFTER_S`]) or the default, with the card past its budget
+    /// (`over`) or not.
+    pub(crate) fn after_us_from(setting: Option<&str>, over: bool) -> u64 {
+        let default = if over { OVER_COLD_AFTER_S } else { COLD_AFTER_S };
         let seconds = setting.and_then(|v| v.trim().parse::<u64>().ok()).map_or(default, |s| s.max(LEAST_AFTER_S));
         seconds.saturating_mul(1_000_000)
     }
 
     /// [`after_us_from`] with the run's `LARP_COLD_PSO_AFTER_S`.
-    pub(crate) fn after_us(tight: bool) -> u64 {
+    pub(crate) fn after_us(over: bool) -> u64 {
         static SETTING: OnceLock<Option<String>> = OnceLock::new();
-        after_us_from(SETTING.get_or_init(|| std::env::var("LARP_COLD_PSO_AFTER_S").ok()).as_deref(), tight)
+        after_us_from(SETTING.get_or_init(|| std::env::var("LARP_COLD_PSO_AFTER_S").ok()).as_deref(), over)
     }
 
     /// The tracked pipelines by key (module comment): the handle and its
@@ -1271,9 +1303,12 @@ pub(crate) mod cold {
 
         /// One sweep at `now_us` (module comment): with `wanted` false (no
         /// memory pressure) nothing is looked at; else those not drawn for
-        /// more than `after_us` go, oldest first. Each pipeline let go goes
-        /// to `retire`, which must hold it until the card is done with it.
-        pub(crate) fn sweep(&mut self, now_us: u64, after_us: u64, wanted: bool, mut retire: impl FnMut(H)) -> usize {
+        /// more than `after_us` go, oldest first, `most` of them at most.
+        /// Each pipeline let go goes to `retire`, which must hold it until
+        /// the card is done with it.
+        pub(crate) fn sweep(
+            &mut self, now_us: u64, after_us: u64, most: usize, wanted: bool, mut retire: impl FnMut(H),
+        ) -> usize {
             if !wanted || self.swept_us.is_some_and(|at| now_us.saturating_sub(at) < SWEEP_EVERY_US) {
                 return 0;
             }
@@ -1292,9 +1327,9 @@ pub(crate) mod cold {
                 }
             }
             // The oldest first: only their last draws order them.
-            if cold.len() > SWEEP_MOST {
-                cold.select_nth_unstable_by_key(SWEEP_MOST, |&(last_us, _)| last_us);
-                cold.truncate(SWEEP_MOST);
+            if cold.len() > most {
+                cold.select_nth_unstable_by_key(most, |&(last_us, _)| last_us);
+                cold.truncate(most);
             }
             for &(_, key) in cold.iter() {
                 if let Some((handle, _)) = self.entries.remove(&key) {
@@ -2079,12 +2114,12 @@ mod tests {
     }
 
     use super::cold::{
-        COLD_AFTER_S, Cold, LEAST_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, TIGHT_CARD, TIGHT_COLD_AFTER_S,
-        after_us_from, enabled_from, tight,
+        COLD_AFTER_S, Cold, LEAST_AFTER_S, OVER_COLD_AFTER_S, SWEEP_EVERY_US, SWEEP_MOST, When, after_us_from,
+        when_from,
     };
 
     const MINUTE_US: u64 = 60_000_000;
-    const AFTER_US: u64 = COLD_AFTER_S * 1_000_000;
+    const AFTER_US: u64 = 2 * MINUTE_US;
 
     #[test]
     fn no_cold_pipeline_is_let_go_without_memory_pressure() {
@@ -2094,7 +2129,7 @@ mod tests {
         }
         // Level 0 on a card with room: an hour later, nothing.
         let mut retired = Vec::new();
-        assert_eq!(cold.sweep(60 * MINUTE_US, AFTER_US, false, |h| retired.push(h)), 0);
+        assert_eq!(cold.sweep(60 * MINUTE_US, AFTER_US, SWEEP_MOST, false, |h| retired.push(h)), 0);
         assert!(retired.is_empty());
         assert_eq!(cold.len(), 100);
     }
@@ -2115,15 +2150,15 @@ mod tests {
         cold.drawn(&hex_key(1), 0);
         // The retire queue holds what goes until the submissions finish.
         let mut retiring = Vec::new();
-        assert_eq!(cold.sweep(now, AFTER_US, true, |h| retiring.push(h)), 2);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, true, |h| retiring.push(h)), 2);
         retiring.sort_unstable();
         assert_eq!(retiring, ["cutscene", "interior"]);
         assert_eq!(cold.len(), 2);
         // Drawn again, made again from its blob: tracked anew.
         assert!(cold.made(&hex_key(1), "cutscene again", now).is_none());
         assert_eq!(cold.len(), 3);
-        // A tight card's shorter age lets the street's go a second later.
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, TIGHT_COLD_AFTER_S * 1_000_000, true, |h| retiring.push(h)), 1);
+        // A shorter age lets the street's go a second later.
+        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US - MINUTE_US / 2, SWEEP_MOST, true, |h| retiring.push(h)), 1);
         assert_eq!(retiring.last(), Some(&"street"));
     }
 
@@ -2136,18 +2171,18 @@ mod tests {
         }
         let now = AFTER_US + 10 * MINUTE_US;
         let mut retired = Vec::new();
-        assert_eq!(cold.sweep(now, AFTER_US, true, |h| retired.push(h)), SWEEP_MOST);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, true, |h| retired.push(h)), SWEEP_MOST);
         retired.sort_unstable();
         assert_eq!(retired, (0..SWEEP_MOST as u32).collect::<Vec<_>>(), "the oldest draws first");
         // Within a second of the last look: nothing, whatever the pressure.
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US - 1, AFTER_US, true, |_| unreachable!()), 0);
-        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US, true, |h| retired.push(h)), 44);
+        assert_eq!(cold.sweep(now + SWEEP_EVERY_US - 1, AFTER_US, SWEEP_MOST, true, |_| unreachable!()), 0);
+        assert_eq!(cold.sweep(now + SWEEP_EVERY_US, AFTER_US, SWEEP_MOST, true, |h| retired.push(h)), 44);
         assert_eq!(cold.len(), 0);
         // A sweep with no pressure does not count as a look.
         let mut cold = Cold::default();
         cold.made(&hex_key(0), 0, 0);
-        assert_eq!(cold.sweep(now, AFTER_US, false, |_| unreachable!()), 0);
-        assert_eq!(cold.sweep(now, AFTER_US, true, |_| {}), 1);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, false, |_| unreachable!()), 0);
+        assert_eq!(cold.sweep(now, AFTER_US, SWEEP_MOST, true, |_| {}), 1);
     }
 
     #[test]
@@ -2177,9 +2212,9 @@ mod tests {
         let mut sweeps = 0;
         loop {
             let before = retired.len();
-            let gone = cold.sweep(now, AFTER_US, true, |h| retired.push(h));
+            let gone = cold.sweep(now, AFTER_US, SWEEP_MOST, true, |h| retired.push(h));
             assert!(gone <= SWEEP_MOST);
-            assert_eq!(cold.sweep(now + SWEEP_EVERY_US / 2, AFTER_US, true, |_| unreachable!()), 0);
+            assert_eq!(cold.sweep(now + SWEEP_EVERY_US / 2, AFTER_US, SWEEP_MOST, true, |_| unreachable!()), 0);
             if gone == 0 {
                 break;
             }
@@ -2199,24 +2234,23 @@ mod tests {
 
     #[test]
     fn the_cold_switches_read_their_settings() {
-        // LARP_COLD_PSO_EVICT: off unless turned on.
-        assert!(!enabled_from(None));
-        assert!(enabled_from(Some("1")));
-        assert!(enabled_from(Some("on")));
-        for off in ["0", "off", " FALSE ", "no"] {
-            assert!(!enabled_from(Some(off)), "{off}");
+        // LARP_COLD_PSO_EVICT: off unless turned on, then while memory is short.
+        for unset in [None, Some(""), Some(" ")] {
+            assert_eq!(when_from(unset), When::Never, "{unset:?}");
         }
-        // LARP_COLD_PSO_AFTER_S: 120 s, 90 s on a tight card, at least 30 s.
-        assert_eq!(after_us_from(None, false), 120_000_000);
-        assert_eq!(after_us_from(None, true), 90_000_000);
+        for short in ["1", "on", " TRUE "] {
+            assert_eq!(when_from(Some(short)), When::Short, "{short}");
+        }
+        for off in ["0", "off", " FALSE ", "no"] {
+            assert_eq!(when_from(Some(off)), When::Never, "{off}");
+        }
+        assert_eq!(when_from(Some(" Always")), When::Always);
+        // LARP_COLD_PSO_AFTER_S: 20 minutes, 5 past the budget, at least 30 s.
+        assert_eq!(after_us_from(None, false), COLD_AFTER_S * 1_000_000);
+        assert_eq!(after_us_from(None, true), OVER_COLD_AFTER_S * 1_000_000);
         assert_eq!(after_us_from(Some("600"), true), 600_000_000);
         assert_eq!(after_us_from(Some(" 240 "), false), 240_000_000);
         assert_eq!(after_us_from(Some("5"), false), LEAST_AFTER_S * 1_000_000);
-        assert_eq!(after_us_from(Some("soon"), false), 120_000_000);
-        // A 12 GiB card is tight; an unknown budget or a 16 GB one not.
-        assert!(tight(TIGHT_CARD));
-        assert!(tight(8 << 30));
-        assert!(!tight(TIGHT_CARD + 1));
-        assert!(!tight(0));
+        assert_eq!(after_us_from(Some("soon"), false), COLD_AFTER_S * 1_000_000);
     }
 }

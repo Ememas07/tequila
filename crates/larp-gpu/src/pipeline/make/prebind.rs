@@ -231,14 +231,15 @@ struct Pool {
 
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(Mutex::default);
 
-pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
+/// Binds `p` once if it is one of those ([`eligible`]); whether it was bound.
+pub(super) fn record(pending: &Pending, p: &mut HostPipeline) -> bool {
     if !eligible(pending) {
-        return;
+        return false;
     }
     let idle = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.ended || pool.totals.failed != 0 {
-            return;
+            return false;
         }
         pool.active += 1;
         pool.idle.pop()
@@ -289,6 +290,7 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
     if let Some(totals) = summary {
         totals.log();
     }
+    success
 }
 
 /// Drop idle objects outside both locks, including those of sleeping steady
