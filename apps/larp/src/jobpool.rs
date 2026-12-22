@@ -9,7 +9,8 @@
 //! finish gives it back. When every context is taken the next batch
 //! asserts (`int3` at title+0x8F67E7, head index 0x1FFFE): run
 //! play-20261205-204425 died so a few seconds into a screen share, with the
-//! job workers short of CPU while batches kept being started.
+//! job workers short of CPU while batches kept being started. By default it
+//! waits for a context instead.
 //!
 //! - `LARP_JOBPOOL_LOG` (off by default, `1` enables sampling): at boot,
 //!   the count the title's pool-size lookup gives the pool and whether its
@@ -20,14 +21,18 @@
 //!   times the count the lookup gives, at most [`MAX_COUNT`]. Each context
 //!   is 38.5 KB (0x9660 bytes), made once at boot and kept. The default of
 //!   4 is what our play setup ran with after a run whose pool ran out.
+//! - `LARP_JOBPOOL_WAIT` (on by default; `0`, `off`, `false`, `no` or empty:
+//!   the title's assert): a batch that finds every context taken waits up to
+//!   5 s for one ([`larp_loader::enable_frame_batch_take`]).
 //!
 //! The lookup (`sub_1450CEF40`) is the title's for every pool's size (1,326
 //! calls) and its entry is a short `jz`, so it is not detoured: the pool's
 //! maker's one call of it is retargeted ([`larp_loader::call_site`]), and
-//! no other pool's size changes. With neither switch on, nothing is placed.
+//! no other pool's size changes. The wait changes no code of the title: it
+//! is in the handler of the assert's exception.
 
 use crate::poolfix::image;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// The pool maker's single call to the shared size lookup in retail 1.0.2.1.
@@ -206,7 +211,7 @@ impl Window {
     fn text(&self) -> String {
         let full = if self.full > 0 {
             format!(
-                "; every context taken in {} samples (the title asserts at title+0x8f67e7 when one more is asked for)",
+                "; every context taken in {} samples (the next batch then waits, or with LARP_JOBPOOL_WAIT=0 asserts at title+0x8f67e7)",
                 self.full
             )
         } else {
@@ -258,11 +263,34 @@ fn sample(at: usize, element_size: u32) {
     }
 }
 
-/// Retargets the pool maker's size lookup (when either switch is on) and
-/// starts the 5 s lines (when the log is on), in the image at `base`, if it
-/// is a build we have the pool for. Call before the title runs.
+/// Says that batches have waited for a context since the last call. The
+/// exception handler they wait in must not log.
+pub fn say_waits() {
+    static SAID_US: AtomicU64 = AtomicU64::new(0);
+    let (batches, us) = larp_loader::frame_batch_waits();
+    if us != SAID_US.swap(us, Ordering::Relaxed) {
+        tracing::warn!(
+            "job pool: every batch context was taken; {batches} batches so far waited for one, {:.1} ms in all",
+            us as f64 / 1000.0
+        );
+    }
+}
+
+/// Turns the wait for a context on, retargets the pool maker's size lookup
+/// (when the log or the scale is on) and starts the 5 s lines (when the log
+/// is on), in the image at `base`, if it is a build we have the pool for.
+/// Call before the title runs.
 #[allow(dead_code)]
 pub fn install(blake3_hex: &str, base: usize) {
+    if crate::vehfree::on(std::env::var("LARP_JOBPOOL_WAIT").ok().as_deref(), true) {
+        if larp_loader::enable_frame_batch_take(blake3_hex, base) {
+            tracing::info!("job pool: a batch that finds every context taken waits for one (LARP_JOBPOOL_WAIT)");
+        } else {
+            tracing::warn!(
+                "job pool: unsupported build or unexpected code at the take: a batch that finds every context taken asserts"
+            );
+        }
+    }
     let log = log_on(std::env::var("LARP_JOBPOOL_LOG").ok().as_deref());
     let scale = match parse_scale(std::env::var("LARP_JOBPOOL_SCALE").ok().as_deref()) {
         Ok(scale) => scale,

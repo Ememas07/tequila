@@ -412,6 +412,7 @@ pub fn run(
         larp_hle::rtultra::install(image.base());
         let started = std::thread::Builder::new().name("larp-rt-ultra".to_owned()).spawn(|| loop {
             larp_hle::rtultra::frame();
+            crate::jobpool::say_waits();
             std::thread::sleep(std::time::Duration::from_millis(250));
         });
         if let Err(error) = started {
