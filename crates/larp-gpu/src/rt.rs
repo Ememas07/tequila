@@ -703,6 +703,7 @@ fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Opt
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    let _driver = larp_tracy::zone!("driver: a structure's buffer made");
     // SAFETY: plain creation of a buffer.
     let r = unsafe {
         host.device
@@ -2185,6 +2186,7 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
+    let _wait = larp_tracy::zone!("ray tracing: the structures' lock");
     MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -6008,6 +6010,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.flush_pending_barriers();
         l.note_rt_write();
         unsafe {
+            let _driver = larp_tracy::zone!("driver: a structure's copy recorded");
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }

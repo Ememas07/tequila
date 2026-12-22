@@ -1370,6 +1370,7 @@ fn make(shared: bool, capacity: u64) -> Option<ID3D12Heap> {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let _driver = larp_tracy::zone!("driver: a heap made");
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {

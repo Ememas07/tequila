@@ -731,7 +731,10 @@ fn sync_kept_bytes(m: &mut Mips) {
 }
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    let lock = larp_tracy::zone!("mips: wait for the handles' lock");
     let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    drop(lock);
+    let _zone = larp_tracy::zone!("mips: under the handles' lock");
     let m = g.get_or_insert_with(Mips::default);
     drain_sent(m);
     let r = f(m);

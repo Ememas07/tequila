@@ -210,6 +210,7 @@ fn make_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> O
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
+    let _zone = larp_tracy::zone!("driver: sanitize texture made");
     // SAFETY: plain committed resource creation in REST.
     unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, REST, None, &mut made) }.ok()?;
     let made = made?;

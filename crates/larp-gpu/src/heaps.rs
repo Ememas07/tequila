@@ -774,6 +774,7 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             for work in rx {
+                let _zone = larp_tracy::zone!("heap release: one let go");
                 match work {
                     ReleaseWork::Heaps(batch) => drop(batch),
                     ReleaseWork::Backing(item, charge) => {
@@ -895,6 +896,12 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let _driver = match kind {
+        Kind::CardTilesFixed => larp_tracy::zone!("driver: a heap made (ray tracing's tiles)"),
+        Kind::CardGeometryTiles => larp_tracy::zone!("driver: a heap made (geometry's tiles)"),
+        Kind::Card => larp_tracy::zone!("driver: a heap made (the card's buffers)"),
+        Kind::Upload | Kind::ReadBack | Kind::Shared => larp_tracy::zone!("driver: a heap made"),
+    };
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let error = made.as_ref().err().map(|e| e.code());
@@ -1775,6 +1782,7 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
+    let _zone = larp_tracy::zone!("host buffer: made");
     let len = size.max(1).next_multiple_of(STEP);
     if len > MOST {
         return None;
@@ -1792,6 +1800,7 @@ pub(crate) fn buffer(
         ..Default::default()
     };
     let mut made: Option<ID3D12Resource> = None;
+    let _driver = larp_tracy::zone!("driver: a buffer placed");
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {

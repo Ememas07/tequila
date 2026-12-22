@@ -5415,6 +5415,7 @@ fn take_card_const_slab(host: &Host, size: u64) -> Option<ID3D12Resource> {
 /// Detach active slabs before taking the global pool lock or releasing COM
 /// references. This is also used by lists dropped without a final reset.
 fn return_card_constants(constants: &Mutex<CardConstants>) {
+    let _zone = larp_tracy::zone!("list: constant buffers given back");
     let mut slabs = {
         let mut active = constants.lock().unwrap_or_else(|e| e.into_inner());
         active.used = 0;
@@ -5713,6 +5714,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] (or
 /// [`SPARE_MOST_TIGHT`] on tight-budget GPUs) and without the pool.
 fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
+    let _zone = larp_tracy::zone!("list: scratch chunks given back");
     if !chunks.is_empty() {
         let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
@@ -7651,6 +7653,7 @@ impl Deferred {
 /// under the lock, then drop arbitrary holds off-lock before restoring
 /// container capacity for the next recording.
 fn clear_deferred(field: &Mutex<Deferred>, held_lately: &HeldLately) {
+    let _zone = larp_tracy::zone!("list: what a recording held let go");
     let mut retired = {
         let mut deferred = field.lock().unwrap_or_else(|e| e.into_inner());
         if !deferred.copies_held.is_empty() {
@@ -16123,6 +16126,7 @@ impl Host {
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let _zone = larp_tracy::zone!("views: a render target view");
         debug_assert!(slot < TARGET_SLOTS, "render target slot {slot}");
         let raw = resource.map_or(0usize, |r| r.as_raw() as usize);
         let desc_key = match desc {
@@ -16175,6 +16179,7 @@ impl Host {
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let _zone = larp_tracy::zone!("views: a depth view");
         let raw = resource.as_raw() as usize;
         let desc_key = match desc {
             None => Some(None),
@@ -19568,6 +19573,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a read-back buffer made");
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -21714,6 +21720,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let _driver = larp_tracy::zone!("driver: a mapped buffer made");
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -21795,6 +21802,7 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
+        let _driver = larp_tracy::zone!("driver: a mapped buffer made");
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             self.device
@@ -21847,6 +21855,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a card buffer made");
         // SAFETY: plain creation of a device-local buffer.
         let made = unsafe {
             self.device.CreateCommittedResource(
@@ -21893,6 +21902,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a card buffer made");
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
             if let Some((heap, offset)) = placement {
@@ -21979,6 +21989,7 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let _driver = larp_tracy::zone!("driver: a heap made");
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
         let heap = match made.ok().and(heap) {
@@ -22026,6 +22037,7 @@ impl Host {
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
         };
         let mut heap: Option<ID3D12Heap> = None;
+        let _driver = larp_tracy::zone!("driver: a heap made");
         // SAFETY: plain creation.
         let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
         let Some(heap) = made.ok().and(heap) else {
@@ -22067,6 +22079,7 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a buffer placed");
         // SAFETY: plain creation in a live heap.
         let made =
             unsafe { self.device.CreatePlacedResource(heap, from, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) };

@@ -141,6 +141,7 @@ impl Block {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a read-back buffer made (a texture's)");
         // SAFETY: plain creation of a read-back buffer.
         let made = unsafe {
             host.device.CreateCommittedResource(

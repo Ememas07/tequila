@@ -2410,6 +2410,7 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        let _zone = larp_tracy::zone!("mirror: a copy dropped");
         if *self.prefetched.get_mut() {
             crate::bufahead::discarded(self.len);
         }
@@ -4953,6 +4954,7 @@ fn buffers_locked(map: std::sync::RwLockWriteGuard<'static, Buffers>) -> Buffers
         map: std::mem::ManuallyDrop::new(map),
         mirror: std::mem::ManuallyDrop::new(mirror),
         dropped: Vec::new(),
+        _held: larp_tracy::zone!("buffers table: held for a change"),
     }
 }
 
@@ -5015,6 +5017,8 @@ struct BuffersMut {
     mirror: std::mem::ManuallyDrop<std::sync::MutexGuard<'static, RadixMirror>>,
     /// The radix's counts on copies it let go: dropped with both locks let go.
     dropped: Vec<Arc<Shadow>>,
+    /// Diagnostics (`LARP_SLOW_ZONES`): how long the table was held.
+    _held: larp_tracy::Zone,
 }
 
 impl std::ops::Deref for BuffersMut {
@@ -5045,7 +5049,7 @@ impl BuffersMut {
         if !shadow_radix_enabled() {
             return;
         }
-        let Self { map, mirror, dropped } = self;
+        let Self { map, mirror, dropped, .. } = self;
         let mirror: &mut RadixMirror = mirror;
         if let Some(handle) = mirror.handles.remove(&key) {
             dropped.extend(mirror.writer.remove(&RADIX, handle));
@@ -5069,7 +5073,7 @@ impl BuffersMut {
         if !shadow_radix_enabled() {
             return;
         }
-        let Self { map, mirror, dropped } = self;
+        let Self { map, mirror, dropped, .. } = self;
         let mirror: &mut RadixMirror = mirror;
         let (Some(entry), Some(handle)) = (map.get(&key), mirror.handles.get_mut(&key)) else {
             // Not mirrored yet (or gone): mirror it as it is.
@@ -7031,6 +7035,7 @@ fn lookup_inner(
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let needs_card = matches!(plan, Plan::Uploaded(_) | Plan::Owned);
+        let making = larp_tracy::zone!("buffer copy: made");
         let candidate = match plan {
             Plan::Uploaded(object) => Shadow::uploaded_copy(object).map(Arc::new),
             Plan::Owned => Shadow::owned_copy(key.0, bytes, false).map(Arc::new),
@@ -7038,6 +7043,7 @@ fn lookup_inner(
                 .or_else(|| mirrored(key.0, bytes, false).map(Arc::new)),
             Plan::Mirrored => mirrored(key.0, bytes, false).map(Arc::new),
         };
+        drop(making);
         if candidate.is_none() && !needs_card {
             return Ok(None);
         }
@@ -7094,6 +7100,7 @@ fn lookup_inner(
                     Ok(sends) => Some(sends),
                     Err(FirstRetry::Busy) => {
                         drop(map);
+                        let _zone = larp_tracy::zone!("buffer copy: wait for another's upload");
                         drop(OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
                         continue;
                     }
@@ -7137,6 +7144,7 @@ fn lookup_inner(
             entry.shadow = Some(copy.clone());
             map.radix_shadow(key);
             drop(map);
+            let _first = larp_tracy::zone!("buffer copy: first bytes up");
             match (direct, sends) {
                 (Some(write), _) => write.finish(),
                 (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy, Upload::First),
@@ -7814,6 +7822,7 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
 }
 
 fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+    let _zone = larp_tracy::zone!("window copy: made");
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     let mut spilled = false;
     let mapped = window_mapped_for(len, &mut spilled);

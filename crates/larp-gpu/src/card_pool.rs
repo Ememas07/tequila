@@ -244,6 +244,7 @@ fn create_pool_heap(device: &ID3D12Device) -> Option<ID3D12Heap> {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let _driver = larp_tracy::zone!("driver: a heap made (small card buffers)");
     // SAFETY: plain creation of a device-local heap outside `POOL`.
     if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
         tracing::warn!(error = %e, "card_pool: no heap for small buffers; falling back to committed");

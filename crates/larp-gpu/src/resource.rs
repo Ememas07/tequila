@@ -522,6 +522,7 @@ impl Twin {
                     ..Default::default()
                 };
                 let mut texture: Option<ID3D12Resource> = None;
+                let _driver = larp_tracy::zone!("driver: a depth twin made");
                 // SAFETY: the saved description has the host layout, as in
                 // `twin_texture`; the out pointer is ours.
                 let made = unsafe {
@@ -700,6 +701,7 @@ fn twin_texture(
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
+    let _driver = larp_tracy::zone!("driver: a depth twin made");
     // SAFETY: the description has the host layout, as in `host_texture`;
     // the out pointer is ours.
     let made = unsafe {

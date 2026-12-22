@@ -136,6 +136,7 @@ fn set_pageables(device: &ID3D12Device, objects: &[Option<ID3D12Pageable>], prio
     for (out, priority) in raw.iter_mut().zip(priorities) {
         *out = priority.raw();
     }
+    let _driver = larp_tracy::zone!("driver: residency priorities set");
     // SAFETY: one initialized priority per live pageable, bounded above.
     match unsafe { device1.SetResidencyPriority(objects.len() as u32, objects.as_ptr(), raw.as_ptr()) } {
         Ok(()) => {
@@ -375,6 +376,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> Optio
     // this enqueue alone; the paging queue signals `value` once it is resident.
     // Both attempts deny overbudget paging. Never evict active targets to
     // admit a new texture. A second refusal keeps the resident fallback.
+    let _driver = larp_tracy::zone!("driver: a texture made resident");
     let asked = enqueue_with_retry(
         |flags| unsafe { paging_device.EnqueueMakeResident(flags, &objects, &f.fence, value) },
         crate::cardmem::dedicated_bytes,
@@ -1115,6 +1117,7 @@ fn reclaim_batch(
         },
     };
     let value = pf.value + 1;
+    let _driver = larp_tracy::zone!("driver: textures evicted and asked back");
     let outcome = evict_then_make_resident(
         || set_pageables(device, &objects, priorities),
         // SAFETY: idle proof from reclaim_spilled, distinct live pageables.

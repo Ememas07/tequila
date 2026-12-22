@@ -736,6 +736,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             // resource's tile order; ranges as many as their arrays, inside
             // the heap (laid out so).
             unsafe {
+                let _driver = larp_tracy::zone!("driver: tiles mapped");
                 queue.UpdateTileMappings(
                     &m.resource,
                     1,
@@ -1390,6 +1391,7 @@ fn try_layout(
         // `LARP_COMMIT_GIVE_BACK`: one emergency reclaim and a single retry
         // on an out-of-memory refusal (larp-more-better v0.7.0,
         // GPL-3.0-or-later). No pool lock the reclaim takes is held here.
+        let _driver = larp_tracy::zone!("driver: a heap made");
         let made = crate::cardmem::commit::retry_d3d12_oom("alias pool heap", desc.SizeInBytes, || {
             // SAFETY: plain creation.
             unsafe { host.device.CreateHeap(&desc, &mut heap) }

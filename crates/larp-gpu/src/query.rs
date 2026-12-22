@@ -444,6 +444,7 @@ fn chunk() -> Option<Chunk> {
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ..Default::default()
     };
+    let _driver = larp_tracy::zone!("driver: a query heap made");
     // SAFETY: plain object creation; a read-back buffer stays mapped (it
     // is read only after the lists that resolve into it have run).
     let made = unsafe {

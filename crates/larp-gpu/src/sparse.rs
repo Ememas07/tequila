@@ -224,6 +224,7 @@ static SPARSE: Mutex<Registry> =
     Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    let _wait = larp_tracy::zone!("reserved buffers' lock");
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -360,6 +361,7 @@ impl Sparse {
             ..Default::default()
         };
         let mut made: Option<ID3D12Resource> = None;
+        let _driver = larp_tracy::zone!("driver: a reserved buffer made");
         // SAFETY: plain creation of a buffer.
         let r = unsafe { host.device.CreateReservedResource(&desc, state, None, &mut made) };
         let Some(resource) = r.as_ref().ok().and(made) else {
@@ -696,6 +698,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         // SAFETY: our queue, a live reserved buffer and heap. push extends
         // both streams by the same number of tiles within these allocations.
         unsafe {
+            let _driver = larp_tracy::zone!("driver: tiles mapped");
             queue.UpdateTileMappings(
                 &group[0].resource,
                 batch.coords.len() as u32,

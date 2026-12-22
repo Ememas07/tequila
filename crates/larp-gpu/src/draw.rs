@@ -8775,6 +8775,7 @@ impl State {
         pso: &ID3D12PipelineState,
         unk: Option<&windows::core::IUnknown>,
     ) {
+        let _zone = larp_tracy::zone!("draw: host pipeline set");
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         let list_id = list.id();

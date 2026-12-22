@@ -1588,7 +1588,9 @@ extern "system" fn ingame_ticking<const PLACE: bool>(state: usize) -> usize {
     larp_gpu::ticks::calling();
     #[cfg(feature = "diagnostics")]
     let calling = std::time::Instant::now();
+    let tick = larp_tracy::zone!("title: the game tick");
     let result = original(state);
+    drop(tick);
     #[cfg(feature = "diagnostics")]
     let returned = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
