@@ -1973,33 +1973,71 @@ fn verify_spans_no_interior_targets(
     for &(sec_rva, bytes) in code_sections {
         let sec_start = sec_rva as usize;
         let sec_end = sec_start + bytes.len();
-        for &(fb, fe, _) in pdata_entries {
-            let fb_u = fb as usize;
-            let fe_u = fe as usize;
-            if fb_u < sec_start || fe_u > sec_end || fe_u <= fb_u {
-                continue;
-            }
-            // Linear sweep of the function, as `iced-x86` would: stop at the
-            // first invalid or truncated instruction.
-            let slice = &bytes[(fb_u - sec_start)..(fe_u - sec_start)];
-            let mut pos = 0usize;
-            while pos < slice.len() {
-                let ip = (fb_u + pos) as u64;
-                let Some(ins) = x86::decode(&slice[pos..], ip) else {
-                    break;
-                };
-                if let Some(tgt) = ins.target
-                    && let Some((s0, s1)) = hits_interior(tgt, Some(ip))
-                {
-                    return Err(format!(
-                        "branch at {ip:#x} targets {tgt:#x} inside patch span [{s0:#x}, {s1:#x})"
-                    ));
+        check_in_parts(pdata_entries, |functions| {
+            for &(fb, fe, _) in functions {
+                let fb_u = fb as usize;
+                let fe_u = fe as usize;
+                if fb_u < sec_start || fe_u > sec_end || fe_u <= fb_u {
+                    continue;
                 }
-                pos += ins.len;
+                // Linear sweep of the function, as `iced-x86` would: stop at the
+                // first invalid or truncated instruction.
+                let slice = &bytes[(fb_u - sec_start)..(fe_u - sec_start)];
+                let mut pos = 0usize;
+                while pos < slice.len() {
+                    let ip = (fb_u + pos) as u64;
+                    let Some(ins) = x86::decode(&slice[pos..], ip) else {
+                        break;
+                    };
+                    if let Some(tgt) = ins.target
+                        && let Some((s0, s1)) = hits_interior(tgt, Some(ip))
+                    {
+                        return Err(format!(
+                            "branch at {ip:#x} targets {tgt:#x} inside patch span [{s0:#x}, {s1:#x})"
+                        ));
+                    }
+                    pos += ins.len;
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
+}
+
+/// Fewer entries than this for each thread are not worth starting one.
+const CHECK_PART: usize = 8192;
+
+/// `check` over all `entries`, on up to eight threads with a run of them
+/// each: the sweep decodes all of the title's code (about 0.3 s on one
+/// thread) and the title's start stands behind it. Every entry is checked,
+/// and of several findings the one of the first run is returned, which is
+/// the one a single pass over the entries would have met first.
+fn check_in_parts<T: Sync>(
+    entries: &[T],
+    check: impl Fn(&[T]) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(entries.len() / CHECK_PART);
+    if threads < 2 {
+        return check(entries);
+    }
+    let check = &check;
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = entries
+            .chunks(entries.len().div_ceil(threads))
+            .map(|run| {
+                let thread = std::thread::Builder::new().name("larp-patch-check".into());
+                thread.spawn_scoped(scope, move || check(run)).map_err(|_| run)
+            })
+            .collect();
+        runs.into_iter()
+            .map(|run| match run {
+                Ok(thread) => thread.join().unwrap_or_else(|_| Err("the check stopped with a panic".into())),
+                // No thread for it: checked here.
+                Err(run) => check(run),
+            })
+            .collect()
+    })
 }
 
 fn verify_image_cas_targets(base: usize, info: &larp_pe::ImageInfo) -> Result<(), String> {
@@ -3672,6 +3710,30 @@ mod tests {
             })
         };
         assert_eq!((post & !0x1_0000) as u64, final_gen);
+    }
+
+    #[test]
+    fn a_check_in_parts_covers_every_entry_and_returns_the_first_finding() {
+        let entries: Vec<usize> = (0..CHECK_PART * 5 + 3).collect();
+        let last = entries.len() - 1;
+        let finds = |bad: &[usize]| {
+            let seen = std::sync::atomic::AtomicUsize::new(0);
+            let result = check_in_parts(&entries, |run| {
+                for entry in run {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if bad.contains(entry) {
+                        return Err(format!("{entry}"));
+                    }
+                }
+                Ok(())
+            });
+            (result, seen.into_inner())
+        };
+        assert_eq!(finds(&[]), (Ok(()), entries.len()));
+        assert_eq!(finds(&[last]).0, Err(format!("{last}")));
+        assert_eq!(finds(&[last, CHECK_PART * 2, 7]).0, Err("7".into()));
+        assert_eq!(finds(&[last, CHECK_PART * 2]).0, Err(format!("{}", CHECK_PART * 2)));
+        assert_eq!(check_in_parts(&[] as &[usize], |_| Ok(())), Ok(()));
     }
 
     #[test]
