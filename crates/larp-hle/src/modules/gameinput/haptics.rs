@@ -136,7 +136,9 @@ static DESCRIBED: AtomicBool = AtomicBool::new(false);
 static GAIN: AtomicU32 = AtomicU32::new(0);
 static SPEAKER_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
 static SPEAKER: AtomicBool = AtomicBool::new(true);
+static BT_SPEAKER: AtomicBool = AtomicBool::new(true);
 static PLAYING: AtomicBool = AtomicBool::new(false);
+static BT_SPEAKER_LIVE: AtomicBool = AtomicBool::new(false);
 static PAD_GROUP: AtomicUsize = AtomicUsize::new(0);
 static PAD_ROUTE: AtomicU32 = AtomicU32::new(NO_GROUP);
 static PAD_MANAGER: AtomicUsize = AtomicUsize::new(0);
@@ -510,9 +512,22 @@ fn should_hook_pad_speaker(speaker_enabled: bool) -> bool {
     speaker_enabled
 }
 
+pub(super) fn speaker_live_for(bluetooth: bool) -> bool {
+    let output_ready = if bluetooth {
+        BT_SPEAKER_LIVE.load(Ordering::Acquire)
+    } else {
+        PLAYING.load(Ordering::Acquire)
+    };
+    ACTIVE.load(Ordering::Relaxed)
+        && output_ready
+        && SPEAKER.load(Ordering::Relaxed)
+        && PAD_GROUP.load(Ordering::Acquire) != 0
+        && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
+}
+
 pub(super) fn speaker_live() -> bool {
     ACTIVE.load(Ordering::Relaxed)
-        && PLAYING.load(Ordering::Relaxed)
+        && (PLAYING.load(Ordering::Relaxed) || BT_SPEAKER_LIVE.load(Ordering::Relaxed))
         && SPEAKER.load(Ordering::Relaxed)
         && PAD_GROUP.load(Ordering::Acquire) != 0
         && PAD_ROUTE.load(Ordering::Acquire) != NO_GROUP
@@ -544,6 +559,12 @@ fn refresh_route_six() {
 fn set_playing(playing: bool) {
     PLAYING.store(playing, Ordering::Release);
     refresh_route_six();
+}
+
+fn set_bt_speaker_live(live: bool) {
+    if BT_SPEAKER_LIVE.swap(live, Ordering::AcqRel) != live {
+        refresh_route_six();
+    }
 }
 
 extern "system" fn speaker_route(_engine: usize, _route: u32, _flag: u32) -> i32 {
@@ -694,7 +715,7 @@ fn wake_seq() -> u64 {
 }
 
 #[cfg(windows)]
-fn wake_player() {
+pub(super) fn wake_player() {
     let mut seq = WAKE_SEQ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -790,6 +811,49 @@ impl Hum {
 
 const BT_STEP: usize = 16;
 const BT_BLOCK: usize = BT_STEP * super::playstation::HAPTICS_SAMPLES / 2;
+/// DualSense plays each 480-sample Opus frame over one `512 / 48_000 s` tick
+/// (`10.6667 ms`, effectively 45 kHz), so resample `512 -> 480` (ratio 16:15).
+const BT_SPEAKER_FRAMES: usize = 480;
+const BT_SPEAKER_BITRATE: i32 = 160_000;
+/// Number of silence frames (~213 ms) sent after speaker audio ends so the
+/// controller's Opus decoder decays cleanly before dropping back to `0x32`.
+const BT_SPEAKER_TAIL: u32 = 20;
+/// The longest Opus frame that fits report `0x35` beside the haptics (a frame at
+/// [`BT_SPEAKER_BITRATE`] is 200 bytes).
+const BT_SPEAKER_FRAME_MAX: usize = 251;
+
+fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    0.5 * ((2.0 * y1)
+        + (-y0 + y2) * t
+        + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t * t
+        + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t * t * t)
+}
+
+#[derive(Default)]
+struct SpeakerResampler {
+    hist: [f32; 3],
+}
+
+impl SpeakerResampler {
+    fn reset(&mut self) {
+        self.hist = [0.0; 3];
+    }
+
+    fn process(&mut self, input: &[f32; BT_BLOCK], out: &mut [f32; BT_SPEAKER_FRAMES]) {
+        let mut buf = [0.0f32; BT_BLOCK + 3];
+        buf[..3].copy_from_slice(&self.hist);
+        buf[3..].copy_from_slice(input);
+        for (k, dst) in out.iter_mut().enumerate() {
+            let num = k * 16;
+            let idx = num / 15;
+            let t = (num % 15) as f32 / 15.0;
+            let base = 2 + idx;
+            *dst = catmull_rom(buf[base - 1], buf[base], buf[base + 1], buf[base + 2], t)
+                .clamp(-1.0, 1.0);
+        }
+        self.hist.copy_from_slice(&input[BT_BLOCK - 3..]);
+    }
+}
 
 fn bluetooth_samples(
     band: &mut super::band::Band,
@@ -842,7 +906,9 @@ pub(super) fn on_playstation_connected() {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    BLUETOOTH_STREAMING.store(false, Ordering::Release);
     set_playing(false);
+    set_bt_speaker_live(false);
     clear_rings();
     wake_player();
 }
@@ -856,6 +922,8 @@ pub(super) fn player_started_for_test() -> bool {
 pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    BLUETOOTH_STREAMING.store(false, Ordering::Release);
+    set_bt_speaker_live(false);
 }
 
 #[cfg(windows)]
@@ -953,6 +1021,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     );
     let speaker = parse_haptics_setting(std::env::var("LARP_DS_SPEAKER").ok().as_deref());
     SPEAKER.store(speaker != HapticsSetting::Off, Ordering::Relaxed);
+    let bt_speaker = parse_haptics_setting(std::env::var("LARP_DS_BT_SPEAKER").ok().as_deref());
+    BT_SPEAKER.store(bt_speaker != HapticsSetting::Off, Ordering::Relaxed);
     SPEAKER_GAIN.store(speaker_gain_from_env().to_bits(), Ordering::Relaxed);
     let radio = parse_haptics_setting(std::env::var("LARP_DS_POLICE_RADIO").ok().as_deref());
     RADIO.store(radio != HapticsSetting::Off, Ordering::Relaxed);
@@ -1191,12 +1261,13 @@ unsafe fn hook_pad_speaker(base: usize, size: usize) -> bool {
 #[cfg(windows)]
 mod player {
     use super::{
-        BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, GAIN, Hum, LOG, RATE, ROUTED, SPEAKER,
-        SPEAKER_GAIN, STOPPING, bluetooth_samples, clear_rings, interleave, lock, lock_speaker,
-        motors, set_playing,
+        BACKLOG, BAND, BLUETOOTH_STREAMING, BT_BLOCK, BT_SPEAKER, BT_SPEAKER_BITRATE,
+        BT_SPEAKER_FRAME_MAX, BT_SPEAKER_FRAMES, BT_SPEAKER_TAIL, GAIN, Hum, LOG, RATE, ROUTED,
+        SPEAKER, SPEAKER_GAIN, STOPPING, SpeakerResampler, bluetooth_samples, clear_rings,
+        interleave, lock, lock_speaker, motors, set_bt_speaker_live, set_playing,
     };
     use super::super::band::Band;
-    use super::super::playstation::{BluetoothHaptics, haptics_report};
+    use super::super::playstation::{BluetoothHaptics, bluetooth_audio_report, haptics_report};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -1227,6 +1298,29 @@ mod player {
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum AudioTransport {
+        None,
+        Usb,
+        Bluetooth,
+    }
+
+    pub(super) fn select_audio_transport(
+        hid_bt: Option<bool>,
+        usb_endpoint_found: bool,
+        bt_available: bool,
+    ) -> AudioTransport {
+        match hid_bt {
+            Some(true) if bt_available => AudioTransport::Bluetooth,
+            Some(true) => AudioTransport::None,
+            Some(false) if usb_endpoint_found => AudioTransport::Usb,
+            Some(false) => AudioTransport::None,
+            None if usb_endpoint_found => AudioTransport::Usb,
+            None if bt_available => AudioTransport::Bluetooth,
+            None => AudioTransport::None,
+        }
+    }
+
     pub fn run() {
         // SAFETY: COM on this thread of ours.
         if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
@@ -1236,8 +1330,14 @@ mod player {
         let mut announced = false;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
-            // SAFETY: COM calls with parameters built here.
-            match unsafe { find() } {
+            let hid_bt = super::super::playstation::dualsense_transport();
+            // SAFETY: COM calls with parameters built here (skipped while BT owns the pad).
+            let usb = if hid_bt == Some(true) {
+                Ok(None)
+            } else {
+                unsafe { find() }
+            };
+            match usb {
                 Ok(Some((device, name))) => {
                     announced = false;
                     // SAFETY: as above.
@@ -1250,14 +1350,35 @@ mod player {
                     }
                 }
                 Ok(None) => {
-                    if let Some(link) = BluetoothHaptics::open() {
-                        announced = false;
-                        play_bluetooth(&link);
-                    } else if !announced {
-                        tracing::warn!(
-                            "haptics: no 4-channel DualSense audio endpoint and no Bluetooth DualSense; looking again every few seconds"
-                        );
-                        announced = true;
+                    let bt_link = if hid_bt == Some(false) {
+                        None
+                    } else {
+                        BluetoothHaptics::open()
+                    };
+                    match select_audio_transport(hid_bt, false, bt_link.is_some()) {
+                        AudioTransport::Bluetooth => {
+                            if let Some(link) = bt_link {
+                                announced = false;
+                                play_bluetooth(&link);
+                            }
+                        }
+                        AudioTransport::None if !announced => {
+                            if hid_bt == Some(true) {
+                                tracing::warn!(
+                                    "haptics: Bluetooth DualSense open but could not open HID write handle; retrying"
+                                );
+                            } else if hid_bt == Some(false) {
+                                tracing::warn!(
+                                    "haptics: wired DualSense connected without a 4-channel USB audio endpoint yet; retrying"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "haptics: no 4-channel DualSense audio endpoint and no Bluetooth DualSense; looking again every few seconds"
+                                );
+                            }
+                            announced = true;
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
@@ -1407,9 +1528,19 @@ mod player {
             let mut band = Band::new();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
+            let mut usb_polls = 0u32;
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
+                    break;
+                }
+                usb_polls = usb_polls.wrapping_add(1);
+                if usb_polls % 16 == 0
+                    && super::super::playstation::dualsense_transport() == Some(true)
+                {
+                    tracing::info!(
+                        "haptics: DualSense switched to Bluetooth; leaving USB audio endpoint"
+                    );
                     break;
                 }
                 let now = super::super::Feedback::current();
@@ -1536,33 +1667,130 @@ mod player {
     }
 
     fn play_bluetooth(link: &BluetoothHaptics) {
+        use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+
+        struct TimerPeriod(u32);
+        impl Drop for TimerPeriod {
+            fn drop(&mut self) {
+                // SAFETY: balances `timeBeginPeriod` called when creating `self`.
+                unsafe {
+                    timeEndPeriod(self.0);
+                }
+            }
+        }
+
         const PERIOD: Duration = Duration::from_nanos(1_000_000_000 * BT_BLOCK as u64 / RATE as u64);
         const FAILED_MAX: u32 = 20;
+
+        let mut encoder = match larp_opus::Encoder::new(
+            RATE,
+            1,
+            larp_opus::Application::RestrictedLowDelay,
+        ) {
+            Ok(mut enc) => {
+                if let Err(err) = enc
+                    .set_bitrate(BT_SPEAKER_BITRATE)
+                    .and_then(|()| enc.set_vbr(false))
+                {
+                    tracing::warn!(
+                        ?err,
+                        "haptics: failed to configure Bluetooth Opus speaker encoder; continuing with haptics only"
+                    );
+                    None
+                } else {
+                    Some(enc)
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    "haptics: failed to initialize Bluetooth Opus speaker encoder; continuing with haptics only"
+                );
+                None
+            }
+        };
+
+        // SAFETY: balanced by `_timer` drop.
+        let _timer = {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            TimerPeriod(1)
+        };
+
         let mut band = Band::new();
         let mut hum = Hum::default();
+        let mut resampler = SpeakerResampler::default();
         let mut frames = [[0f32; 2]; BT_BLOCK];
+        let mut speaker_frames = [[0f32; 2]; BT_BLOCK];
+        let mut speaker_mono = [0f32; BT_BLOCK];
+        let mut speaker_480 = [0f32; BT_SPEAKER_FRAMES];
+        let mut opus_buf = [0u8; 256];
         let (mut counter, mut failed, mut ticks) = (0u8, 0u32, 0u32);
         let mut flowing = false;
+        let mut speaker_flowing = false;
+        let mut speaker_tail = 0u32;
+        let mut speaker_idle_reset = true;
+        let mut logged = Instant::now();
+        let (mut log_ticks, mut log_audio_pkts, mut log_failed) = (0u64, 0u64, 0u64);
+        let initial_enabled = super::super::Feedback::current().enabled();
+        let initial_want_speaker = encoder.is_some()
+            && initial_enabled
+            && SPEAKER.load(Ordering::Relaxed)
+            && BT_SPEAKER.load(Ordering::Relaxed)
+            && !link.headphones();
+        BLUETOOTH_STREAMING.store(initial_enabled, Ordering::Release);
+        set_bt_speaker_live(initial_want_speaker);
+        // Give the BT reader thread a brief window to send the `0x31` haptics-mode
+        // and speaker-routing report before the first `0x32`/`0x35` stream packet.
+        std::thread::sleep(Duration::from_millis(20));
+
         let mut next = Instant::now();
-        tracing::info!("haptics: playing on the Bluetooth DualSense's actuators (report 0x32)");
+        if encoder.is_some() && SPEAKER.load(Ordering::Relaxed) && BT_SPEAKER.load(Ordering::Relaxed)
+        {
+            tracing::info!(
+                "haptics: playing on the Bluetooth DualSense's actuators (0x32) and speaker (0x35)"
+            );
+        } else {
+            tracing::info!(
+                "haptics: playing on the Bluetooth DualSense's actuators (report 0x32)"
+            );
+        }
         while failed < FAILED_MAX && !STOPPING.load(Ordering::Acquire) {
             let now = Instant::now();
             if next > now {
-                std::thread::sleep(next - now);
+                let rem = next - now;
+                if rem > Duration::from_millis(1) {
+                    std::thread::sleep(rem - Duration::from_millis(1));
+                }
+                while Instant::now() < next {
+                    std::hint::spin_loop();
+                }
             } else if now - next > PERIOD * 4 {
                 next = now;
             }
             next += PERIOD;
             ticks = ticks.wrapping_add(1);
-            if ticks % 100 == 0 && !link.connected() {
+            log_ticks += 1;
+            if ticks % 10 == 0
+                && (!link.connected()
+                    || super::super::playstation::dualsense_transport() == Some(false))
+            {
                 break;
             }
             let enabled = super::super::Feedback::current().enabled();
             BLUETOOTH_STREAMING.store(enabled, Ordering::Release);
+            let headphones = link.headphones();
+            let want_speaker = encoder.is_some()
+                && enabled
+                && SPEAKER.load(Ordering::Relaxed)
+                && BT_SPEAKER.load(Ordering::Relaxed)
+                && !headphones;
+            set_bt_speaker_live(want_speaker);
             if !enabled {
-                if let Some(ring) = lock().as_mut() {
-                    ring.clear();
-                }
+                clear_rings();
+                speaker_flowing = false;
+                speaker_tail = 0;
                 continue;
             }
             let got = {
@@ -1578,13 +1806,136 @@ mod player {
             let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
             hum.add(&mut frames, motors(), 1.0 / gain);
             let samples = bluetooth_samples(&mut band, &frames, gain);
-            failed = if link.send(&haptics_report(counter, &samples, link.length())) {
-                0
+
+            let reset_log = LOG.load(Ordering::Relaxed) && logged.elapsed() >= Duration::from_secs(5);
+            let mut speaker_peak = 0.0f32;
+            let mut sent_audio = false;
+            let pkt = if want_speaker {
+                let got_speaker = {
+                    let mut guard = lock_speaker();
+                    let Some(ring) = guard.as_mut() else {
+                        break;
+                    };
+                    ring.trim(BACKLOG);
+                    speaker_flowing =
+                        ring.len >= if speaker_flowing { 1 } else { BT_BLOCK * 3 / 2 };
+                    let n = if speaker_flowing {
+                        ring.pop_into(&mut speaker_frames)
+                    } else {
+                        0
+                    };
+                    speaker_peak = ring.peak;
+                    if reset_log {
+                        ring.frames = 0;
+                        ring.dropped = 0;
+                        ring.peak = 0.0;
+                    }
+                    n
+                };
+                let encode_audio = if got_speaker > 0 {
+                    let spk_gain = f32::from_bits(SPEAKER_GAIN.load(Ordering::Relaxed));
+                    for (dst, src) in speaker_mono[..got_speaker]
+                        .iter_mut()
+                        .zip(&speaker_frames[..got_speaker])
+                    {
+                        *dst = (src[0] * spk_gain).clamp(-1.0, 1.0);
+                    }
+                    speaker_mono[got_speaker..].fill(0.0);
+                    speaker_tail = BT_SPEAKER_TAIL;
+                    speaker_idle_reset = false;
+                    true
+                } else if speaker_tail > 0 {
+                    speaker_tail -= 1;
+                    speaker_mono.fill(0.0);
+                    true
+                } else {
+                    if !speaker_idle_reset {
+                        resampler.reset();
+                        if let Some(enc) = encoder.as_mut() {
+                            let _ = enc.reset_state();
+                        }
+                        speaker_idle_reset = true;
+                    }
+                    false
+                };
+                if encode_audio
+                    && let Some(enc) = encoder.as_mut()
+                {
+                    resampler.process(&speaker_mono, &mut speaker_480);
+                    match enc.encode_float(&speaker_480, BT_SPEAKER_FRAMES, &mut opus_buf) {
+                        Ok(len @ 1..=BT_SPEAKER_FRAME_MAX) => {
+                            sent_audio = true;
+                            bluetooth_audio_report(
+                                0x35,
+                                counter & 0x0F,
+                                counter,
+                                Some(&samples),
+                                &opus_buf[..len],
+                                link.length(),
+                            )
+                        }
+                        Ok(_) => haptics_report(counter, &samples, link.length()),
+                        Err(err) => {
+                            tracing::warn!(
+                                ?err,
+                                "haptics: Bluetooth Opus encode failed; disabling BT speaker"
+                            );
+                            encoder = None;
+                            set_bt_speaker_live(false);
+                            haptics_report(counter, &samples, link.length())
+                        }
+                    }
+                } else {
+                    haptics_report(counter, &samples, link.length())
+                }
             } else {
-                failed + 1
+                if let Some(ring) = lock_speaker().as_mut() {
+                    ring.clear();
+                    if reset_log {
+                        ring.frames = 0;
+                        ring.dropped = 0;
+                        ring.peak = 0.0;
+                    }
+                }
+                speaker_flowing = false;
+                speaker_tail = 0;
+                if !speaker_idle_reset {
+                    resampler.reset();
+                    if let Some(enc) = encoder.as_mut() {
+                        let _ = enc.reset_state();
+                    }
+                    speaker_idle_reset = true;
+                }
+                haptics_report(counter, &samples, link.length())
             };
+            if sent_audio {
+                log_audio_pkts += 1;
+            }
+            if link.send(&pkt) {
+                failed = 0;
+            } else {
+                failed += 1;
+                log_failed += 1;
+            }
             counter = counter.wrapping_add(1);
+            if reset_log {
+                let secs = logged.elapsed().as_secs_f32();
+                tracing::info!(
+                    bt_ticks_per_s = log_ticks as f32 / secs,
+                    bt_audio_packets_per_s = log_audio_pkts as f32 / secs,
+                    failed = log_failed,
+                    speaker_peak_db = 20.0 * speaker_peak.max(1e-9).log10(),
+                    route6 = ROUTED.swap(0, Ordering::Relaxed),
+                    headphones,
+                    "haptics: bluetooth levels"
+                );
+                logged = Instant::now();
+                log_ticks = 0;
+                log_audio_pkts = 0;
+                log_failed = 0;
+            }
         }
+        set_bt_speaker_live(false);
         BLUETOOTH_STREAMING.store(false, Ordering::Release);
         if failed >= FAILED_MAX {
             tracing::warn!("haptics: the Bluetooth DualSense stopped taking haptics reports");
@@ -2200,6 +2551,25 @@ mod tests {
         assert_ne!(RADIO_GEN.load(Ordering::SeqCst), generation);
         assert_eq!(PAD_ROUTE.load(Ordering::SeqCst), FAKE_PAD_ID);
 
+        // BT speaker live enables route 6 and police radio independently of USB PLAYING.
+        assert!(!speaker_live_for(false));
+        assert!(!speaker_live_for(true));
+        set_bt_speaker_live(true);
+        assert!(!speaker_live_for(false));
+        assert!(speaker_live_for(true));
+        assert!(speaker_live());
+        assert_eq!(route_six(), 6);
+        assert!(radio_on());
+        assert_eq!(route_slot.load(Ordering::SeqCst), 6);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 1);
+        set_bt_speaker_live(false);
+        assert!(!speaker_live_for(true));
+        assert!(!speaker_live());
+        assert_eq!(route_six(), 2);
+        assert!(!radio_on());
+        assert_eq!(route_slot.load(Ordering::SeqCst), 2);
+        assert_eq!(radio_slot.load(Ordering::SeqCst), 0);
+
         set_playing(true);
         SPEAKER.store(false, Ordering::SeqCst);
         assert_eq!(speaker_route(0, 6, 0), 0);
@@ -2412,5 +2782,47 @@ mod tests {
         assert_eq!(out[5], 0.0);
         assert_eq!(out[2], 0.25);
         assert_eq!(out[3], -0.25);
+    }
+
+    #[test]
+    fn speaker_resampler_preserves_pitch_and_boundary_continuity() {
+        const FREQ: f32 = 440.0;
+        let mut resampler = SpeakerResampler::default();
+        let mut input = [0.0f32; BT_BLOCK];
+        let mut output = [0.0f32; BT_SPEAKER_FRAMES];
+        let mut all = Vec::with_capacity(10 * BT_SPEAKER_FRAMES);
+        let mut sample_idx = 0usize;
+        for _ in 0..10 {
+            for s in &mut input {
+                *s = 0.5 * (std::f32::consts::TAU * FREQ * sample_idx as f32 / RATE as f32).sin();
+                sample_idx += 1;
+            }
+            resampler.process(&input, &mut output);
+            all.extend_from_slice(&output);
+        }
+        // Skip first block while Catmull-Rom history warms up from zero.
+        let mut max_err = 0.0f32;
+        for (n, &got) in all.iter().enumerate().skip(BT_SPEAKER_FRAMES) {
+            let src_pos = n as f32 * (16.0 / 15.0) - 1.0;
+            let expected = 0.5 * (std::f32::consts::TAU * FREQ * src_pos / RATE as f32).sin();
+            max_err = max_err.max((got - expected).abs());
+        }
+        assert!(max_err < 0.002, "max_err={max_err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn audio_transport_selection_prevents_usb_bt_split_brain() {
+        use super::player::{AudioTransport, select_audio_transport};
+        // BT pad active + USB charging cable exposing a 4-ch endpoint -> stay on BT.
+        assert_eq!(select_audio_transport(Some(true), true, true), AudioTransport::Bluetooth);
+        assert_eq!(select_audio_transport(Some(true), true, false), AudioTransport::None);
+        // Wired USB pad active -> use USB (never steal another BT pad while wired).
+        assert_eq!(select_audio_transport(Some(false), true, true), AudioTransport::Usb);
+        assert_eq!(select_audio_transport(Some(false), false, true), AudioTransport::None);
+        // SDL/no native HID DualSense -> prefer USB endpoint, else BT.
+        assert_eq!(select_audio_transport(None, true, true), AudioTransport::Usb);
+        assert_eq!(select_audio_transport(None, false, true), AudioTransport::Bluetooth);
+        assert_eq!(select_audio_transport(None, false, false), AudioTransport::None);
     }
 }

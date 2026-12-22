@@ -21,6 +21,22 @@ unsafe extern "C" {
     ) -> c_int;
     fn opus_decoder_ctl(st: *mut c_void, request: c_int, ...) -> c_int;
     fn opus_decoder_destroy(st: *mut c_void);
+
+    fn opus_encoder_create(
+        fs: opus_int32,
+        channels: c_int,
+        application: c_int,
+        error: *mut c_int,
+    ) -> *mut c_void;
+    fn opus_encode_float(
+        st: *mut c_void,
+        pcm: *const f32,
+        frame_size: c_int,
+        data: *mut c_uchar,
+        max_data_bytes: opus_int32,
+    ) -> opus_int32;
+    fn opus_encoder_ctl(st: *mut c_void, request: c_int, ...) -> c_int;
+    fn opus_encoder_destroy(st: *mut c_void);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -53,8 +69,117 @@ extern "C" fn larp_opus_use_avx2() -> c_int {
     }))
 }
 
+/// `OPUS_SET_BITRATE_REQUEST`.
+const SET_BITRATE_REQUEST: c_int = 4002;
+/// `OPUS_SET_VBR_REQUEST`.
+const SET_VBR_REQUEST: c_int = 4006;
+/// `OPUS_SET_COMPLEXITY_REQUEST`.
+const SET_COMPLEXITY_REQUEST: c_int = 4010;
+/// `OPUS_SET_SIGNAL_REQUEST`.
+#[allow(dead_code)]
+const SET_SIGNAL_REQUEST: c_int = 4024;
 /// `OPUS_RESET_STATE`.
 const RESET_STATE: c_int = 4028;
+
+/// Opus encoder application mode (`OPUS_APPLICATION_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Application {
+    Voip = 2048,
+    Audio = 2049,
+    RestrictedLowDelay = 2051,
+}
+
+/// One stream's encoder.
+pub struct Encoder {
+    st: *mut c_void,
+    channels: usize,
+}
+
+// SAFETY: a libopus encoder has no thread affinity; it is used by one thread at a time (`&mut self`).
+unsafe impl Send for Encoder {}
+
+impl Encoder {
+    /// An encoder of `channels` (1 or 2) at `rate` (8, 12, 16, 24 or 48 kHz).
+    pub fn new(rate: u32, channels: usize, application: Application) -> Result<Encoder, Error> {
+        let mut error = 0;
+        // SAFETY: plain arguments and a writable error code slot.
+        let st = unsafe {
+            opus_encoder_create(rate as opus_int32, channels as c_int, application as c_int, &mut error)
+        };
+        if st.is_null() || error != 0 {
+            if !st.is_null() {
+                // SAFETY: the encoder just created.
+                unsafe { opus_encoder_destroy(st) };
+            }
+            return Err(Error(error));
+        }
+        Ok(Encoder { st, channels })
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    pub fn set_bitrate(&mut self, bps: i32) -> Result<(), Error> {
+        // SAFETY: live encoder and `OPUS_SET_BITRATE_REQUEST` takes one `opus_int32`.
+        let r = unsafe { opus_encoder_ctl(self.st, SET_BITRATE_REQUEST, bps as opus_int32) };
+        if r < 0 { Err(Error(r)) } else { Ok(()) }
+    }
+
+    pub fn set_vbr(&mut self, vbr: bool) -> Result<(), Error> {
+        // SAFETY: live encoder and `OPUS_SET_VBR_REQUEST` takes one `opus_int32`.
+        let r = unsafe { opus_encoder_ctl(self.st, SET_VBR_REQUEST, opus_int32::from(vbr)) };
+        if r < 0 { Err(Error(r)) } else { Ok(()) }
+    }
+
+    pub fn set_complexity(&mut self, complexity: i32) -> Result<(), Error> {
+        // SAFETY: live encoder and `OPUS_SET_COMPLEXITY_REQUEST` takes one `opus_int32`.
+        let r = unsafe { opus_encoder_ctl(self.st, SET_COMPLEXITY_REQUEST, complexity as opus_int32) };
+        if r < 0 { Err(Error(r)) } else { Ok(()) }
+    }
+
+    /// Back to the state of an encoder just made.
+    pub fn reset_state(&mut self) -> Result<(), Error> {
+        // SAFETY: live encoder and a request without arguments.
+        let r = unsafe { opus_encoder_ctl(self.st, RESET_STATE) };
+        if r < 0 { Err(Error(r)) } else { Ok(()) }
+    }
+
+    /// Encodes `frame_size` frames per channel from interleaved `pcm` into `out`, returning packet byte length.
+    pub fn encode_float(
+        &mut self,
+        pcm: &[f32],
+        frame_size: usize,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        let Some(needed) = frame_size.checked_mul(self.channels) else {
+            return Err(Error(-1));
+        };
+        if self.channels == 0 || pcm.len() < needed || out.is_empty() {
+            return Err(Error(-1));
+        }
+        let max_bytes = i32::try_from(out.len()).unwrap_or(i32::MAX);
+        // SAFETY: live encoder, validated input slice length for `frame_size * channels`, and writable output buffer.
+        let n = unsafe {
+            opus_encode_float(
+                self.st,
+                pcm.as_ptr(),
+                frame_size as c_int,
+                out.as_mut_ptr(),
+                max_bytes,
+            )
+        };
+        if n < 0 { Err(Error(n)) } else { Ok(n as usize) }
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: the encoder this owns.
+        unsafe { opus_encoder_destroy(self.st) };
+    }
+}
 
 /// A libopus error code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,5 +477,47 @@ mod tests {
                 assert_eq!(pcm, expected);
             }
         }
+    }
+
+    #[test]
+    fn encoder_produces_exact_200_byte_10ms_cbr_frames_and_roundtrips() {
+        const RATE: u32 = 48_000;
+        const FRAME_SIZE: usize = 480;
+        for channels in [1usize, 2] {
+            let mut enc = Encoder::new(RATE, channels, Application::Audio).unwrap();
+            assert_eq!(enc.channels(), channels);
+            enc.set_bitrate(160_000).unwrap();
+            enc.set_vbr(false).unwrap();
+            enc.set_complexity(5).unwrap();
+            let mut dec = Decoder::new(RATE, channels).unwrap();
+            let mut pcm = vec![0.0f32; FRAME_SIZE * channels];
+            let mut decoded = vec![0.0f32; FRAME_SIZE * channels];
+            let mut out = [0u8; 256];
+            let mut max_peak = 0.0f32;
+            for frame in 0..20 {
+                for i in 0..FRAME_SIZE {
+                    let t = (frame * FRAME_SIZE + i) as f32 / RATE as f32;
+                    let s = 0.35 * (std::f32::consts::TAU * 440.0 * t).sin();
+                    for ch in 0..channels {
+                        pcm[i * channels + ch] = s;
+                    }
+                }
+                let len = enc.encode_float(&pcm, FRAME_SIZE, &mut out).unwrap();
+                assert_eq!(len, 200, "channels={channels} frame={frame}");
+                let n = dec.decode(&out[..len], FRAME_SIZE, &mut decoded).unwrap();
+                assert_eq!(n, FRAME_SIZE);
+                assert!(decoded.iter().all(|v| v.is_finite()));
+                if frame >= 5 {
+                    let peak = decoded.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    max_peak = max_peak.max(peak);
+                }
+            }
+            assert!(max_peak > 0.1, "channels={channels} peak={max_peak}");
+        }
+        let mut enc = Encoder::new(RATE, 2, Application::Audio).unwrap();
+        let mut out = [0u8; 256];
+        assert_eq!(enc.encode_float(&[0.0; 10], 480, &mut out), Err(BAD_ARG));
+        assert_eq!(enc.encode_float(&[0.0; 960], 480, &mut []), Err(BAD_ARG));
+        enc.reset_state().unwrap();
     }
 }

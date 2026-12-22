@@ -182,14 +182,14 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dsSpeaker',
-    label: 'DualSense Speaker (USB)',
-    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker when wired over USB without headphones.',
+    label: 'DualSense Speaker',
+    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker over USB or Bluetooth (when no headphones are plugged in).',
     control: 'toggle',
   },
   {
     key: 'dsPoliceRadio',
-    label: 'DualSense Police Radio (USB)',
-    description: 'Routes police dispatch radio audio through the DualSense built-in speaker when wired over USB.',
+    label: 'DualSense Police Radio',
+    description: 'Routes police dispatch radio audio through the DualSense built-in speaker over USB or Bluetooth.',
     control: 'toggle',
   },
   {
@@ -215,7 +215,7 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dsSpeakerGainDb',
-    label: 'Speaker Gain (USB)',
+    label: 'Speaker Gain',
     description: 'Adjusts DualSense built-in speaker and police radio volume (-24 to +24 dB). Leave blank for 0 dB.',
     control: 'integer',
     placeholder: '0',

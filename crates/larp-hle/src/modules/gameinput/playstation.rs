@@ -1097,46 +1097,120 @@ pub(super) fn audio_path(speaker_live: bool, headphones: bool) -> AudioPath {
     }
 }
 
-/// Whether a wired DualSense should receive an explicit audio-path output report.
+/// Whether a DualSense (USB or Bluetooth) should receive an explicit audio-path output report.
 /// Starts with `sent = None` so the first report always sets the controller's hardware
 /// audio path (forcing `AudioPath::Jack` when `LARP_DS_SPEAKER=0`, even if a previous
 /// session left the pad routed to its internal speaker — larp-more-better #163).
 pub(super) fn should_send_audio_path(
-    wired_dualsense: bool,
+    dualsense: bool,
     sent: Option<AudioPath>,
     wanted: AudioPath,
 ) -> bool {
-    wired_dualsense && sent != Some(wanted)
+    dualsense && sent != Some(wanted)
 }
 
 pub(super) fn with_audio_path(report: &mut [u8], pad: Sony, bluetooth: bool, path: AudioPath) {
-    const COMMON: usize = 1;
-    const VOLUME: usize = COMMON + 5;
-    const CONTROL: usize = COMMON + 7;
-    const CONTROL2: usize = COMMON + 37;
     const AUDIO_CONTROL_ENABLE: u8 = 0x80;
     const SPEAKER_VOLUME_ENABLE: u8 = 0x20;
     const AUDIO_CONTROL2_ENABLE: u8 = 0x80;
     const SPEAKER_VOLUME: u8 = 0x64;
     const SPEAKER_OUTPUT_PATH: u8 = 3 << 4;
     const SPEAKER_PREAMP: u8 = 0x02;
-    if pad != Sony::DualSense || bluetooth || report.first() != Some(&0x02) {
+    if pad != Sony::DualSense {
         return;
     }
-    if report.len() <= CONTROL2 {
-        return;
-    }
-    report[COMMON] |= AUDIO_CONTROL_ENABLE;
+    let common = if bluetooth {
+        if report.first() != Some(&0x31) || report.len() < 78 {
+            return;
+        }
+        3
+    } else {
+        if report.first() != Some(&0x02) || report.len() <= 1 + 37 {
+            return;
+        }
+        1
+    };
+    let volume = common + 5;
+    let control = common + 7;
+    let control2 = common + 37;
+    report[common] |= AUDIO_CONTROL_ENABLE;
     match path {
         AudioPath::Speaker => {
-            report[COMMON] |= SPEAKER_VOLUME_ENABLE;
-            report[VOLUME] = SPEAKER_VOLUME;
-            report[CONTROL] = SPEAKER_OUTPUT_PATH;
-            report[COMMON + 1] |= AUDIO_CONTROL2_ENABLE;
-            report[CONTROL2] = SPEAKER_PREAMP;
+            report[common] |= SPEAKER_VOLUME_ENABLE;
+            report[volume] = SPEAKER_VOLUME;
+            report[control] = SPEAKER_OUTPUT_PATH;
+            report[common + 1] |= AUDIO_CONTROL2_ENABLE;
+            report[control2] = SPEAKER_PREAMP;
         }
-        AudioPath::Jack => report[CONTROL] = 0,
+        AudioPath::Jack => report[control] = 0,
     }
+    if bluetooth {
+        let crc = crc32(&[&[0xA2], &report[..74]]);
+        report[74..78].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Applies DualSense speaker audio-routing flags with a custom volume to a
+/// Bluetooth `0x31` output report (`COMMON = 3`) and recomputes the CRC-32.
+#[cfg(test)]
+pub(super) fn with_bt_audio_path(report: &mut [u8], path: AudioPath, speaker_volume: u8) {
+    with_audio_path(report, Sony::DualSense, true, path);
+    if path == AudioPath::Speaker && report.first() == Some(&0x31) && report.len() >= 78 {
+        report[3 + 5] = speaker_volume;
+        let crc = crc32(&[&[0xA2], &report[..74]]);
+        report[74..78].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+/// Builds a Bluetooth DualSense audio/haptics TLV output report (`0x34` = 270 B,
+/// `0x35` = 334 B, `0x36` = 398 B), appends its `0xA2`-seeded CRC-32 at the
+/// protocol boundary, and zero-pads to `length` for Windows `bthhid.sys`.
+pub(super) fn bluetooth_audio_report(
+    report_id: u8,
+    seq: u8,
+    counter: u8,
+    haptics: Option<&[i8; HAPTICS_SAMPLES]>,
+    opus: &[u8],
+    length: usize,
+) -> Vec<u8> {
+    let proto_len = match report_id {
+        0x34 => 270,
+        0x35 => 334,
+        0x36 => 398,
+        _ => panic!("unsupported Bluetooth audio report id: {report_id:#x}"),
+    };
+    let mut r = vec![0u8; proto_len];
+    r[0] = report_id;
+    r[1] = seq << 4;
+    let mut pos = 2;
+    r[pos..pos + 9].copy_from_slice(&[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, counter]);
+    pos += 9;
+    if let Some(samples) = haptics {
+        r[pos] = 0x92;
+        r[pos + 1] = HAPTICS_SAMPLES as u8;
+        pos += 2;
+        for &sample in samples {
+            r[pos] = sample as u8;
+            pos += 1;
+        }
+    }
+    if !opus.is_empty() {
+        let opus_len = u8::try_from(opus.len()).expect("opus frame <= 255");
+        r[pos] = 0x93;
+        r[pos + 1] = opus_len;
+        pos += 2;
+        r[pos..pos + opus.len()].copy_from_slice(opus);
+        pos += opus.len();
+    }
+    assert!(
+        pos <= proto_len - 4,
+        "TLV payload ({pos} B) exceeds report {report_id:#x} body ({} B)",
+        proto_len - 4
+    );
+    let crc = crc32(&[&[0xA2], &r[..proto_len - 4]]);
+    r[proto_len - 4..proto_len].copy_from_slice(&crc.to_le_bytes());
+    r.resize(length.max(proto_len), 0);
+    r
 }
 
 pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
@@ -1149,7 +1223,9 @@ pub(super) fn headphones_in(pad: Sony, report: &[u8], bluetooth: bool) -> bool {
 }
 
 #[cfg(windows)]
-pub(super) use host::{BluetoothHaptics, hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{
+    BluetoothHaptics, dualsense_transport, hid_paths, pads_into, rumble, stop_rumble,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1267,8 +1343,8 @@ fn slots(
 
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -1335,15 +1411,56 @@ mod host {
         /// Set by the reader once it leaves the read loop to send its final
         /// exit release report, so a retry cancel cannot abort that write.
         releasing: bool,
+        /// Whether this pad is a wired USB DualSense (takes priority over BT twins).
+        wired_dualsense: bool,
         /// Whether this pad is a Bluetooth DualSense with an output report
-        /// (eligible for `0x32` Bluetooth haptics streaming).
+        /// (eligible for `0x32` Bluetooth haptics / `0x35` speaker streaming).
         bluetooth_dualsense: bool,
+        /// Latest headphone-jack detect bit read from the pad's input report.
+        headphones: Arc<AtomicBool>,
     }
 
     /// The open pads, in the order they were found.
     static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+    /// Connection id of the Bluetooth DualSense currently owned by [`BluetoothHaptics`], or `u64::MAX`.
+    static ACTIVE_BT_PAD: AtomicU64 = AtomicU64::new(u64::MAX);
     /// Notified whenever a pad reader finishes releasing and leaves [`PADS`].
     static RELEASED: Condvar = Condvar::new();
+    /// Woken when a pad disconnects or on shutdown so a twin on the other transport promotes immediately.
+    static SCAN_WAKE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+    fn wake_scan() {
+        let mut seq = SCAN_WAKE.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *seq = seq.wrapping_add(1);
+        SCAN_WAKE.1.notify_all();
+    }
+
+    fn wait_for_scan(timeout: Duration) {
+        let guard = SCAN_WAKE.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = *guard;
+        let _ = SCAN_WAKE.1.wait_timeout_while(guard, timeout, |seq| {
+            *seq == since && !RELEASING.load(Ordering::Acquire)
+        });
+    }
+
+    /// Active native HID DualSense transport for audio routing:
+    /// `Some(false)` when any wired USB DualSense is open,
+    /// `Some(true)` when only a Bluetooth DualSense is open,
+    /// `None` when no native HID DualSense is open.
+    pub(in super::super) fn dualsense_transport() -> Option<bool> {
+        let pads = lock();
+        if pads.iter().any(|pad| pad.wired_dualsense && !pad.releasing) {
+            Some(false)
+        } else if pads.iter().any(|pad| pad.bluetooth_dualsense && !pad.releasing) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn sort_paths_usb_first(paths: &mut [Vec<u16>]) {
+        paths.sort_by_key(|p| String::from_utf16_lossy(p).to_ascii_lowercase().contains("{00001124-"));
+    }
 
     fn lock() -> std::sync::MutexGuard<'static, Vec<Pad>> {
         PADS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1379,7 +1496,7 @@ mod host {
             std::thread::spawn(|| {
                 while !RELEASING.load(Ordering::Acquire) {
                     scan();
-                    std::thread::sleep(SCAN);
+                    wait_for_scan(SCAN);
                 }
             });
         });
@@ -1406,6 +1523,7 @@ mod host {
     pub(in super::super) fn stop_rumble() -> bool {
         RELEASING.store(true, Ordering::Release);
         CONNECTED_NOW.store(false, Ordering::Release);
+        wake_scan();
         sync_active_hooks();
         clear_effects();
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -1444,13 +1562,14 @@ mod host {
     /// waiting [`stop_rumble`] call, and deactivates PS5-only hooks when no
     /// PlayStation pad remains connected.
     pub(super) fn on_pad_disconnected(id: u64) {
-        let any_open = {
+        let (any_open, spoke) = {
             let mut pads = lock();
+            let spoke = pads.iter().any(|pad| pad.id == id && pad.state.is_some());
             pads.retain(|pad| pad.id != id);
             let any = !pads.is_empty();
             CONNECTED_NOW.store(any, Ordering::Release);
             RELEASED.notify_all();
-            any
+            (any, spoke)
         };
         if !any_open {
             sync_active_hooks();
@@ -1459,6 +1578,36 @@ mod host {
                 super::clear_triggers();
             }
         }
+        // Not after a pad that said nothing: one another program keeps for
+        // itself fails each time it is opened, and would be opened without end.
+        if spoke {
+            wake_scan();
+        }
+        super::super::haptics::wake_player();
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_pads_for_test() {
+        lock().clear();
+        CONNECTED_NOW.store(false, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn insert_transport_test_pad(id: u64, wired: bool, bluetooth: bool) {
+        lock().push(Pad {
+            id,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state: None,
+            touch_pulse: None,
+            rumble: Motors::default(),
+            releasing: false,
+            wired_dualsense: wired,
+            bluetooth_dualsense: bluetooth,
+            headphones: Arc::new(AtomicBool::new(false)),
+        });
+        CONNECTED_NOW.store(true, Ordering::Release);
     }
 
     #[cfg(test)]
@@ -1472,7 +1621,9 @@ mod host {
             touch_pulse: None,
             rumble: super::super::Feedback::current().motors(0x8000, 0x4000),
             releasing,
+            wired_dualsense: false,
             bluetooth_dualsense: false,
+            headphones: Arc::new(AtomicBool::new(false)),
         });
         CONNECTED_NOW.store(true, Ordering::Release);
         sync_active_hooks();
@@ -1494,7 +1645,9 @@ mod host {
             touch_pulse,
             rumble: Motors::default(),
             releasing: false,
+            wired_dualsense: false,
             bluetooth_dualsense: false,
+            headphones: Arc::new(AtomicBool::new(false)),
         };
         let t0 = Instant::now();
         let pads = [
@@ -1623,10 +1776,10 @@ mod host {
     /// The calibration and pairing reports use the same feature buffer; an
     /// output report is written as long as `output`, 0 when the pad
     /// declares none (then it does not rumble).
-    struct Reports {
-        input: Vec<u8>,
-        feature: Vec<u8>,
-        output: usize,
+    pub(super) struct Reports {
+        pub(super) input: Vec<u8>,
+        pub(super) feature: Vec<u8>,
+        pub(super) output: usize,
     }
 
     impl Reports {
@@ -1668,7 +1821,7 @@ mod host {
     /// full reports (DualSense 0x31, DualShock 4 0x11), again after it
     /// reconnected; over USB it changes nothing. `false` when the pad did
     /// not answer.
-    fn full_reports(handle: HANDLE, pad: Sony, buffer: &mut [u8]) -> bool {
+    pub(super) fn full_reports(handle: HANDLE, pad: Sony, buffer: &mut [u8]) -> bool {
         feature(handle, pad.full_reports_feature(), buffer)
     }
 
@@ -1699,7 +1852,7 @@ mod host {
     /// Writes one output report, waiting at most [`WRITE_MS`] for it;
     /// `false` when it did not go out (the reader then notices a pad that
     /// went away on its own).
-    fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+    pub(super) fn write(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
         // SAFETY: plain data; only the event is set.
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event;
@@ -1838,13 +1991,14 @@ mod host {
         }
     }
 
-    /// A Bluetooth DualSense's own write handle for haptics reports, apart
+    /// A Bluetooth DualSense's own write handle for haptics/speaker reports, apart
     /// from its reader's.
     pub(in super::super) struct BluetoothHaptics {
         id: u64,
         handle: HANDLE,
         event: HANDLE,
         length: usize,
+        headphones: Arc<AtomicBool>,
     }
 
     impl BluetoothHaptics {
@@ -1853,10 +2007,10 @@ mod host {
             if RELEASING.load(Ordering::Acquire) {
                 return None;
             }
-            let (id, path) = lock()
+            let (id, path, headphones) = lock()
                 .iter()
                 .find(|pad| pad.bluetooth_dualsense && !pad.releasing)
-                .map(|pad| (pad.id, pad.path.clone()))?;
+                .map(|pad| (pad.id, pad.path.clone(), Arc::clone(&pad.headphones)))?;
             let (handle, reports, _, _) = open(&path)?;
             // SAFETY: unnamed manual-reset event; no security attributes.
             let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
@@ -1870,11 +2024,13 @@ mod host {
                 }
                 return None;
             }
+            ACTIVE_BT_PAD.store(id, Ordering::Release);
             Some(BluetoothHaptics {
                 id,
                 handle,
                 event,
                 length: reports.output,
+                headphones,
             })
         }
 
@@ -1882,6 +2038,12 @@ mod host {
             self.length
         }
 
+        pub(in super::super) fn headphones(&self) -> bool {
+            self.headphones.load(Ordering::Acquire)
+        }
+
+        /// Waits for the report to go out, and for nothing else: the reader's
+        /// own ([`Output`]) are queued by Windows beside these.
         pub(in super::super) fn send(&self, report: &[u8]) -> bool {
             write(self.handle, self.event, report)
         }
@@ -1894,6 +2056,12 @@ mod host {
 
     impl Drop for BluetoothHaptics {
         fn drop(&mut self) {
+            let _ = ACTIVE_BT_PAD.compare_exchange(
+                self.id,
+                u64::MAX,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             // SAFETY: owned exclusively by this struct.
             unsafe {
                 CloseHandle(self.event);
@@ -1907,7 +2075,8 @@ mod host {
         if RELEASING.load(Ordering::Acquire) {
             return;
         }
-        let paths = hid_paths();
+        let mut paths = hid_paths();
+        sort_paths_usb_first(&mut paths);
         {
             let pads = lock();
             // A twin whose pad went away is opened again: over USB, say,
@@ -1979,9 +2148,11 @@ mod host {
                             touch_pulse: None,
                             rumble: Motors::default(),
                             releasing: false,
+                            wired_dualsense: pad == Sony::DualSense && !bluetooth,
                             bluetooth_dualsense: pad == Sony::DualSense
                                 && bluetooth
                                 && reports.output > 0,
+                            headphones: Arc::new(AtomicBool::new(false)),
                         });
                         id
                     })
@@ -2084,8 +2255,13 @@ mod host {
         let mut light_again = false;
         let mut sent_path: Option<AudioPath> = None;
         let mut sent_haptics_mode: Option<bool> = None;
+        let pad_headphones = lock()
+            .iter()
+            .find(|pad| pad.id == id)
+            .map(|pad| Arc::clone(&pad.headphones))
+            .unwrap_or_default();
         let mut headphones = false;
-        let wired_dualsense = kind == Sony::DualSense && !bluetooth;
+        let is_dualsense = kind == Sony::DualSense;
         let mut write_failed = false;
         let mut output = Output::new(handle, wrote);
         // Clear any leftover adaptive-trigger resistance from a previous
@@ -2113,12 +2289,18 @@ mod host {
             light_again = lightbar.is_some() && (light_again || due);
             let need_lightbar =
                 clearing_title || lightbar.is_some() && (lightbar != sent_lightbar || light_again);
-            let wanted_path = if wired_dualsense {
-                audio_path(super::super::haptics::speaker_live(), headphones)
+            let speaker_active = if bluetooth {
+                ACTIVE_BT_PAD.load(Ordering::Acquire) == id
+                    && super::super::haptics::speaker_live_for(true)
+            } else {
+                super::super::haptics::speaker_live_for(false)
+            };
+            let wanted_path = if is_dualsense {
+                audio_path(speaker_active, headphones)
             } else {
                 AudioPath::Jack
             };
-            let need_path = should_send_audio_path(wired_dualsense, sent_path, wanted_path);
+            let need_path = should_send_audio_path(is_dualsense, sent_path, wanted_path);
             let haptics_mode =
                 kind == Sony::DualSense && super::super::haptics::streaming(bluetooth);
             if haptics_mode {
@@ -2245,6 +2427,7 @@ mod host {
             }
             let report = &reports.input[..got as usize];
             headphones = headphones_in(kind, report, bluetooth);
+            pad_headphones.store(headphones, Ordering::Release);
             // The adapter without a pad: nothing held, and no pad listed.
             let mut pulse_update: Option<Option<(u32, Instant)>> = None;
             let state = if dongle && dongle_empty(report) {
@@ -2302,7 +2485,7 @@ mod host {
             if reports.output > 0 && !wrote.is_null() {
                 let mut report =
                     release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
-                if wired_dualsense {
+                if is_dualsense {
                     with_audio_path(&mut report, kind, bluetooth, AudioPath::Jack);
                 }
                 let _ = write(handle, wrote, &report);
@@ -2358,7 +2541,7 @@ mod host {
     /// The pad at `path` opened for reading and writing, which pad it is and
     /// whether it is the DualShock 4 adapter; `None` when it is something
     /// else or cannot be opened.
-    fn open(path: &[u16]) -> Option<(HANDLE, Reports, Sony, bool)> {
+    pub(super) fn open(path: &[u16]) -> Option<(HANDLE, Reports, Sony, bool)> {
         let mut name = path.to_vec();
         name.push(0);
         // SAFETY: a terminated path; no security attributes or template.
@@ -3361,9 +3544,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_wired_dualsense_report_gets_an_audio_path() {
+    fn only_a_dualsense_report_gets_an_audio_path() {
         for (pad, bluetooth, length) in [
-            (Sony::DualSense, true, 78),
             (Sony::DualShock4, false, 32),
             (Sony::DualShock4, true, 78),
         ] {
@@ -3372,13 +3554,27 @@ mod tests {
             with_audio_path(&mut r, pad, bluetooth, AudioPath::Speaker);
             assert_eq!(r, before, "{pad:?} bluetooth={bluetooth}");
         }
-        let mut short = vec![0x02; 32];
-        with_audio_path(&mut short, Sony::DualSense, false, AudioPath::Speaker);
-        assert_eq!(short, vec![0x02; 32]);
+        let mut short_usb = vec![0x02; 32];
+        with_audio_path(&mut short_usb, Sony::DualSense, false, AudioPath::Speaker);
+        assert_eq!(short_usb, vec![0x02; 32]);
+        let mut short_bt = vec![0x31; 70];
+        with_audio_path(&mut short_bt, Sony::DualSense, true, AudioPath::Speaker);
+        assert_eq!(short_bt, vec![0x31; 70]);
+        let mut wrong_bt_id = vec![0x32; 78];
+        with_audio_path(&mut wrong_bt_id, Sony::DualSense, true, AudioPath::Speaker);
+        assert_eq!(wrong_bt_id, vec![0x32; 78]);
+        let mut bt = output_report(Sony::DualSense, true, 547, None, Triggers::default(), None);
+        with_audio_path(&mut bt, Sony::DualSense, true, AudioPath::Speaker);
+        assert_eq!(bt[3] & 0xA0, 0xA0);
+        assert_eq!(bt[4] & 0x80, 0x80);
+        assert_eq!(bt[8], 0x64);
+        assert_eq!(bt[10], 0x30);
+        assert_eq!(bt[40], 0x02);
+        assert_eq!(&bt[74..78], &crc32(&[&[0xA2], &bt[..74]]).to_le_bytes());
     }
 
     #[test]
-    fn should_send_audio_path_only_on_wired_dualsense_changes() {
+    fn should_send_audio_path_only_on_dualsense_changes() {
         assert!(should_send_audio_path(true, None, AudioPath::Jack));
         assert!(should_send_audio_path(true, None, AudioPath::Speaker));
         assert!(!should_send_audio_path(true, Some(AudioPath::Jack), AudioPath::Jack));
@@ -3402,5 +3598,365 @@ mod tests {
         assert_eq!(audio_path(true, false), AudioPath::Speaker);
         assert_eq!(audio_path(true, true), AudioPath::Jack);
         assert_eq!(audio_path(false, false), AudioPath::Jack);
+    }
+
+    #[test]
+    fn bt_audio_path_sets_common3_offsets_and_recomputes_crc() {
+        let mut r = output_report(Sony::DualSense, true, 547, None, Triggers::default(), None);
+        let before = r.clone();
+        with_bt_audio_path(&mut r, AudioPath::Speaker, 0x64);
+        assert_eq!(r.len(), 547);
+        assert_eq!(r[3], before[3] | 0x80 | 0x20);
+        assert_eq!(r[4], before[4] | 0x80);
+        assert_eq!(r[8], 0x64);
+        assert_eq!(r[10], 0x30);
+        assert_eq!(r[40], 0x02);
+        let expected_crc = crc32(&[&[0xA2], &r[..74]]).to_le_bytes();
+        assert_eq!(&r[74..78], &expected_crc);
+        assert!(r[78..].iter().all(|&b| b == 0));
+
+        let mut jack = r.clone();
+        with_bt_audio_path(&mut jack, AudioPath::Jack, 0x64);
+        assert_eq!(jack[3] & 0x80, 0x80);
+        assert_eq!(jack[10], 0x00);
+        let expected_jack_crc = crc32(&[&[0xA2], &jack[..74]]).to_le_bytes();
+        assert_eq!(&jack[74..78], &expected_jack_crc);
+        assert!(jack[78..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn bluetooth_audio_report_packs_0x35_and_0x36_tlvs_with_crc_and_padding() {
+        let opus: Vec<u8> = (0u8..200).collect();
+        let r35 = bluetooth_audio_report(0x35, 0x0A, 7, None, &opus, 547);
+        assert_eq!(r35.len(), 547);
+        assert_eq!(r35[0], 0x35);
+        assert_eq!(r35[1], 0xA0);
+        assert_eq!(&r35[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 7]);
+        assert_eq!(r35[11], 0x93);
+        assert_eq!(r35[12], 0xC8);
+        assert_eq!(&r35[13..213], opus.as_slice());
+        assert_eq!(
+            &r35[330..334],
+            &crc32(&[&[0xA2], &r35[..330]]).to_le_bytes()
+        );
+        assert!(r35[334..].iter().all(|&b| b == 0));
+
+        let mut haptics = [0i8; HAPTICS_SAMPLES];
+        haptics[0] = 33;
+        haptics[HAPTICS_SAMPLES - 1] = -44;
+        for (report_id, proto_len) in [(0x35u8, 334usize), (0x36u8, 398usize)] {
+            let r = bluetooth_audio_report(report_id, 0x03, 9, Some(&haptics), &opus, 547);
+            assert_eq!(r.len(), 547);
+            assert_eq!(r[0], report_id);
+            assert_eq!(r[1], 0x30);
+            assert_eq!(&r[2..11], &[0x91, 7, 0xFE, 0, 0, 0, 0, 0xFF, 9]);
+            assert_eq!(r[11], 0x92);
+            assert_eq!(r[12], 0x40);
+            assert_eq!(r[13], 33u8);
+            assert_eq!(r[76], (-44i8) as u8);
+            assert_eq!(r[77], 0x93);
+            assert_eq!(r[78], 0xC8);
+            assert_eq!(&r[79..279], opus.as_slice());
+            let crc_at = proto_len - 4;
+            assert_eq!(
+                &r[crc_at..proto_len],
+                &crc32(&[&[0xA2], &r[..crc_at]]).to_le_bytes()
+            );
+            assert!(r[proto_len..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a Bluetooth DualSense: cargo test -p larp-hle --lib bt_speaker_tone_poc -- --ignored --nocapture"]
+    fn bt_speaker_tone_poc() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+
+        struct TimerPeriod(u32);
+        impl Drop for TimerPeriod {
+            fn drop(&mut self) {
+                // SAFETY: balances the `timeBeginPeriod` call made when constructing `self`.
+                unsafe {
+                    timeEndPeriod(self.0);
+                }
+            }
+        }
+
+        let seconds: u64 = std::env::var("DS_BT_POC_SECONDS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(3);
+        let freq: f32 = std::env::var("DS_BT_POC_FREQ")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(440.0);
+        let channels: usize = std::env::var("DS_BT_POC_CHANNELS")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1);
+        let bitrate: i32 = std::env::var("DS_BT_POC_BITRATE")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(160_000);
+        let report_id: u8 = std::env::var("DS_BT_POC_REPORT")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u8::from_str_radix(hex, 16).ok()
+                } else {
+                    t.parse().ok()
+                }
+            })
+            .unwrap_or(0x35);
+        assert!(
+            matches!(report_id, 0x34 | 0x35 | 0x36),
+            "DS_BT_POC_REPORT must be 0x34, 0x35, or 0x36 (got {report_id:#x})"
+        );
+        let mode = std::env::var("DS_BT_POC_MODE").unwrap_or_else(|_| "speaker".to_string());
+        let combined = mode.trim().eq_ignore_ascii_case("combined");
+        let volume: u8 = std::env::var("DS_BT_POC_VOLUME")
+            .ok()
+            .and_then(|s| {
+                let t = s.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    u8::from_str_radix(hex, 16).ok()
+                } else {
+                    t.parse().ok()
+                }
+            })
+            .unwrap_or(0x64);
+        let app_name = std::env::var("DS_BT_POC_APP").unwrap_or_else(|_| "lowdelay".to_string());
+        let (app, app_label) = match app_name.trim().to_ascii_lowercase().as_str() {
+            "lowdelay" => (larp_opus::Application::RestrictedLowDelay, "lowdelay"),
+            "voip" => (larp_opus::Application::Voip, "voip"),
+            _ => (larp_opus::Application::Audio, "audio"),
+        };
+        let period_us: u64 = std::env::var("DS_BT_POC_PERIOD_US")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(10_667);
+
+        let mut found = None;
+        for path in host::hid_paths() {
+            let lower = String::from_utf16_lossy(&path).to_ascii_lowercase();
+            if !lower.contains("054c") {
+                continue;
+            }
+            let Some((handle, mut reports, pad, _dongle)) = host::open(&path) else {
+                continue;
+            };
+            let bluetooth = lower.contains("{00001124-") || reports.input.len() > 64;
+            if pad == Sony::DualSense && bluetooth && reports.output > 0 {
+                if host::full_reports(handle, pad, &mut reports.feature) {
+                    found = Some((handle, reports, lower));
+                    break;
+                }
+            }
+            // SAFETY: handle opened above and not retained.
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+
+        let Some((handle, reports, device_path)) = found else {
+            panic!(
+                "No awake Bluetooth DualSense found — unplug USB, pair/connect DualSense over Bluetooth, and re-run."
+            );
+        };
+        let input_len = reports.input.len();
+        let output_len = reports.output;
+
+        // SAFETY: unnamed manual-reset event; no security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null(), "CreateEventW failed");
+
+        const RATE: u32 = 48_000;
+        const FRAME_SIZE: usize = 480;
+        let period = Duration::from_micros(period_us);
+        const TAIL_FRAMES: u64 = 20;
+
+        let mut encoder = larp_opus::Encoder::new(RATE, channels, app).unwrap();
+        encoder.set_bitrate(bitrate).unwrap();
+        encoder.set_vbr(false).unwrap();
+
+        let mut enable_report =
+            output_report(Sony::DualSense, true, output_len, None, Triggers::default(), None);
+        with_bt_audio_path(&mut enable_report, AudioPath::Speaker, volume);
+        let enable_ok = host::write(handle, event, &enable_report);
+        eprintln!(
+            "BT DualSense PoC: path={device_path} in={input_len} out={output_len} \
+             report={report_id:#x} mode={} ch={channels} app={app_label} bitrate={bitrate} \
+             period_us={period_us} freq={freq}Hz vol={volume:#x} enable_0x31={enable_ok}",
+            if combined { "combined" } else { "speaker" }
+        );
+        std::thread::sleep(Duration::from_millis(20));
+
+        // SAFETY: balanced by `_timer` drop.
+        let _timer = {
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            TimerPeriod(1)
+        };
+
+        let total_frames = seconds * 100;
+        let mut pcm = vec![0.0f32; FRAME_SIZE * channels];
+        let mut opus_buf = [0u8; 256];
+        let mut haptics_buf = [0i8; HAPTICS_SAMPLES];
+        let mut seq = 0u8;
+        let mut counter = 0u8;
+        let mut sent = 0u64;
+        let mut failed = 0u64;
+        let mut opus_min = usize::MAX;
+        let mut opus_max = 0usize;
+        let mut tocs = Vec::<u8>::new();
+        let mut dt_min_us = u128::MAX;
+        let mut dt_max_us = 0u128;
+        let mut dt_sum_us = 0u128;
+        let mut dt_count = 0u64;
+        let mut sample_idx = 0u64;
+        let mut haptic_idx = 0u64;
+        let mut prev_send = None::<Instant>;
+        let mut next = Instant::now();
+
+        for frame_idx in 0..(total_frames + TAIL_FRAMES) {
+            let now = Instant::now();
+            if next > now {
+                let rem = next - now;
+                if rem > Duration::from_millis(1) {
+                    std::thread::sleep(rem - Duration::from_millis(1));
+                }
+                while Instant::now() < next {
+                    std::hint::spin_loop();
+                }
+            } else if now - next > period * 4 {
+                next = now;
+            }
+            next += period;
+
+            if frame_idx < total_frames {
+                for i in 0..FRAME_SIZE {
+                    let t = sample_idx as f32 / RATE as f32;
+                    let s = 0.35 * (std::f32::consts::TAU * freq * t).sin();
+                    for ch in 0..channels {
+                        pcm[i * channels + ch] = s;
+                    }
+                    sample_idx += 1;
+                }
+            } else {
+                pcm.fill(0.0);
+            }
+
+            let len = encoder.encode_float(&pcm, FRAME_SIZE, &mut opus_buf).unwrap();
+            opus_min = opus_min.min(len);
+            opus_max = opus_max.max(len);
+            if frame_idx < total_frames && len > 0 && !tocs.contains(&opus_buf[0]) {
+                tocs.push(opus_buf[0]);
+            }
+
+            let haptics_opt = if combined && frame_idx < total_frames {
+                for pair in haptics_buf.chunks_exact_mut(2) {
+                    let t = haptic_idx as f32 / 3_000.0;
+                    let h = (0.35 * 127.0 * (std::f32::consts::TAU * 60.0 * t).sin()).round() as i8;
+                    pair[0] = h;
+                    pair[1] = h;
+                    haptic_idx += 1;
+                }
+                Some(&haptics_buf)
+            } else {
+                None
+            };
+
+            let pkt = bluetooth_audio_report(
+                report_id,
+                seq,
+                counter,
+                haptics_opt,
+                &opus_buf[..len],
+                output_len,
+            );
+            let send_time = Instant::now();
+            if let Some(prev) = prev_send {
+                let dt_us = send_time.duration_since(prev).as_micros();
+                dt_min_us = dt_min_us.min(dt_us);
+                dt_max_us = dt_max_us.max(dt_us);
+                dt_sum_us += dt_us;
+                dt_count += 1;
+            }
+            prev_send = Some(send_time);
+
+            if host::write(handle, event, &pkt) {
+                sent += 1;
+            } else {
+                failed += 1;
+            }
+            seq = (seq + 1) & 0x0F;
+            counter = counter.wrapping_add(1);
+        }
+
+        let mut restore_report =
+            output_report(Sony::DualSense, true, output_len, None, Triggers::default(), None);
+        with_bt_audio_path(&mut restore_report, AudioPath::Jack, volume);
+        let restore_ok = host::write(handle, event, &restore_report);
+
+        // SAFETY: owned exclusively by this test.
+        unsafe {
+            CloseHandle(event);
+            CloseHandle(handle);
+        }
+
+        let avg_ms = if dt_count > 0 {
+            (dt_sum_us as f64 / dt_count as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let min_ms = if dt_count > 0 {
+            dt_min_us as f64 / 1000.0
+        } else {
+            0.0
+        };
+        let max_ms = if dt_count > 0 {
+            dt_max_us as f64 / 1000.0
+        } else {
+            0.0
+        };
+        eprintln!(
+            "Summary: app={app_label} period_us={period_us} tocs={tocs:#04x?} \
+             opus_bytes={opus_min}..={opus_max} sent={sent} failed={failed} \
+             interval_ms={min_ms:.2}/{avg_ms:.2}/{max_ms:.2} (min/avg/max) restore_0x31={restore_ok}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_prefers_usb_paths_and_reports_active_dualsense_transport() {
+        let bt_path: Vec<u16> = r"\\?\hid#{00001124-0000-1000-8000-00805f9b34fb}_vid&0002054c_pid&0ce6#b&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            .encode_utf16()
+            .collect();
+        let usb_path: Vec<u16> = r"\\?\hid#vid_054c&pid_0ce6&mi_03#8&1&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            .encode_utf16()
+            .collect();
+        let mut paths = vec![bt_path.clone(), usb_path.clone()];
+        host::sort_paths_usb_first(&mut paths);
+        assert_eq!(paths[0], usb_path);
+        assert_eq!(paths[1], bt_path);
+
+        let _guard = STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        host::clear_pads_for_test();
+        assert_eq!(host::dualsense_transport(), None);
+        host::insert_transport_test_pad(7001, false, true);
+        assert_eq!(host::dualsense_transport(), Some(true));
+        host::insert_transport_test_pad(7002, true, false);
+        assert_eq!(host::dualsense_transport(), Some(false));
+        host::on_pad_disconnected(7002);
+        assert_eq!(host::dualsense_transport(), Some(true));
+        host::on_pad_disconnected(7001);
+        assert_eq!(host::dualsense_transport(), None);
     }
 }

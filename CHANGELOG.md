@@ -4,6 +4,9 @@
 
 What changed since 0.6.0-test.1. The list of what is new in 0.6 is below.
 
+### New
+- **DualSense speaker over Bluetooth (by Ememas07):** phone calls, the police radio and interface sounds now play on the controller without a cable too, together with the haptics. With headphones in the controller they stay on your normal sound output. Plugging the cable in or out no longer loses the sound.
+
 ### Fixed — F9 panel and alerts
 - **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last. The graphics card counts as full once it is past what Windows gives the game, or almost there with textures already lowered for it. Memory counts as low once Windows cannot make its page file longer either. When nothing is wrong, F9 shows its figures and nothing else.
 - **F11 dismisses an alert everywhere:** the bar at the top and the red block in F9 both go, for the rest of the session. Before, only the bar did, and without a bar the key did nothing.
