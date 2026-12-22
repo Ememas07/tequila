@@ -3834,6 +3834,10 @@ pub(crate) struct HostList {
     /// memory (barriers, dispatches, copies, clears, foreign passes); scopes
     /// `draw::State`'s cached zero-GS indirect argument expansion.
     indirect_epoch: std::sync::atomic::AtomicU64,
+    /// The title address of the dispatch record last split on this list
+    /// (`LARP_CLAMP_REUSE`), while nothing recorded since can have changed it;
+    /// else 0 ([`HostList::split_record`]).
+    split_record: std::sync::atomic::AtomicU64,
     /// Whether at least one GPU-observable command (draw, dispatch, indirect,
     /// barrier, copy, clear, resolve, occlusion query, or foreign pass) was
     /// recorded since the list opened. Empty / state-only lists are skipped
@@ -11968,6 +11972,7 @@ impl Host {
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
+                split_record: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
                 due: Mutex::default(),
@@ -17001,6 +17006,7 @@ impl HostList {
             *self.due.lock().unwrap_or_else(|e| e.into_inner()) = TwinsDue::default();
         }
         self.indirect_epoch.store(0, Ordering::Relaxed);
+        self.split_record.store(0, Ordering::Relaxed);
         clear_deferred(&self.deferred, &self.held_lately);
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -17253,7 +17259,30 @@ impl HostList {
     /// indirect argument buffers.
     #[inline(always)]
     pub(crate) fn bump_indirect_epoch(&self) {
+        self.split_record.store(0, Ordering::Relaxed);
         self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// [`HostList::bump_indirect_epoch`] for a dispatch of the title. What it
+    /// stores reaches an indirect execution, or the clamp's read of the
+    /// record, only behind a title barrier that names the buffer: the last
+    /// split record stands until one does (`crate::barriers::split_record_kept`).
+    #[inline(always)]
+    pub(crate) fn bump_dispatch_epoch(&self) {
+        self.indirect_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The title address of the dispatch record last split on this list
+    /// while it stands: whoever dispatches it again may take the same parts.
+    /// 0: none.
+    #[inline(always)]
+    pub(crate) fn split_record(&self) -> u64 {
+        self.split_record.load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    pub(crate) fn set_split_record(&self, record: u64) {
+        self.split_record.store(record, Ordering::Relaxed);
     }
 
     /// Current indirect-argument invalidation epoch for this recording.
@@ -27018,6 +27047,10 @@ impl MeterReport {
                 late[1],
                 late[2],
             );
+        }
+        let reused = crate::indirect::SPLITS_REUSED.load(Ordering::Relaxed);
+        if reused != 0 {
+            tracing::info!("split dispatch records run again from their last clamp (LARP_CLAMP_REUSE), so far: {reused}");
         }
         tracing::debug!(
             "list upload buffers (LARP_UPLOAD_POOL), so far: {} taken from the pool, {} made for it, {} given \

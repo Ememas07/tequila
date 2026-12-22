@@ -3533,7 +3533,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count > 0
         && let Some(list) = inline_host(this)
     {
+        let split = crate::barriers::split_record_kept(list, count, groups);
         let _orders = crate::barriers::title_groups(list, count, groups);
+        list.set_split_record(split);
         #[cfg(feature = "diagnostics")]
         if _orders {
             crate::barriers::title_ordered_indirect(list);

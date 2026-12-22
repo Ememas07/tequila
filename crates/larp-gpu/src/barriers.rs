@@ -969,6 +969,47 @@ pub(crate) struct Read {
     entries: Vec<(Global, Option<usize>)>,
 }
 
+/// The dispatch record that stands split on `list` ([`HostList::split_record`])
+/// if the title call `(count, groups)` leaves it standing, else 0. The call's
+/// own epoch bump ends it either way: the caller puts it back.
+pub(crate) fn split_record_kept(list: &HostList, count: u32, groups: *const u8) -> u64 {
+    let record = list.split_record();
+    let bytes = |object| crate::resource::buffer_bytes(object as crate::object::This).map(|(at, size)| (at as u64, size));
+    if record == 0 || call_names(count, groups, record, bytes) { 0 } else { record }
+}
+
+/// Whether the title call `(count, groups)` may order a write of the dispatch
+/// record at title address `record`: an entry names a buffer that reaches
+/// into the record (`bytes`: a buffer's address and size), or one that
+/// [`read`] makes [`FULL`]. An entry's syncs and accesses do not matter.
+fn call_names(count: u32, groups: *const u8, record: u64, bytes: impl Fn(usize) -> Option<(u64, u64)>) -> bool {
+    if groups.is_null() || count > MOST_GROUPS {
+        return true;
+    }
+    // SAFETY: the title passes `count` groups.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    groups.iter().any(|group| {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            return true;
+        }
+        match group.kind {
+            GROUP_TEXTURE => false,
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `count` buffer barriers.
+                let records =
+                    unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+                records.iter().any(|r| {
+                    !Global { sync: r.sync, access: r.access }.known()
+                        || bytes(r.resource).is_none_or(|(at, size)| {
+                            at < record.saturating_add(crate::indirect::PART_BYTES) && record < at.saturating_add(size)
+                        })
+                })
+            }
+            _ => true,
+        }
+    })
+}
+
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
 /// first). A group of an unknown type or with a record count outside
 /// 1..=1024, a call of more than 256 groups, and an entry with a value
@@ -5679,6 +5720,43 @@ mod sorted_rt_range_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_names_a_dispatch_record_through_its_buffer_or_when_it_cannot_be_read() {
+        const RECORD: u64 = 0x1_0000;
+        // Each buffer object stands for its number: where it lies, its size.
+        let bytes = |object| match object {
+            1 => Some((RECORD - 0x100, 0x200)), // holds the record
+            2 => Some((RECORD - 0x100, 0x100)), // ends where it starts
+            3 => Some((RECORD + 12, 0x100)),    // starts where it ends
+            4 => Some((RECORD + 8, 4)),         // holds its last word
+            _ => None,
+        };
+        let buffer = |resource| BufferRecord {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            resource,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let group = |kind, records: &[BufferRecord]| Group { kind, count: records.len() as u32, records: records.as_ptr().cast() };
+        let names = |groups: &[Group]| call_names(groups.len() as u32, groups.as_ptr().cast(), RECORD, bytes);
+        for (object, named) in [(1, true), (2, false), (3, false), (4, true), (5, true)] {
+            let records = [buffer(2), buffer(object)];
+            assert_eq!(names(&[group(GROUP_BUFFER, &records)]), named, "{object}");
+        }
+        // An entry that ends the buffer's use names it as well.
+        let ends = [BufferRecord { sync: [SYNC_COMPUTE_SHADING, 0], access: [ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS], ..buffer(1) }];
+        assert!(names(&[group(GROUP_BUFFER, &ends)]));
+        let (left, textures) = ([buffer(2), buffer(3)], [buffer(1)]);
+        assert!(!names(&[group(GROUP_BUFFER, &left), group(GROUP_TEXTURE, &textures)]));
+        assert!(names(&[group(GROUP_BUFFER, &left), group(0, &textures)]), "a group of a kind not known");
+        let strange = [BufferRecord { sync: [SYNC_COMPUTE_SHADING, 1 << 30], ..buffer(2) }];
+        assert!(names(&[group(GROUP_BUFFER, &strange)]), "a value outside the title's mappings");
+        assert!(names(&[Group { records: std::ptr::null(), ..group(GROUP_BUFFER, &left) }]));
+        assert!(names(&[Group { count: MOST_RECORDS + 1, ..group(GROUP_BUFFER, &left) }]));
+        assert!(call_names(1, std::ptr::null(), RECORD, bytes));
+    }
 
     fn transition(mip: u32, slice: u32) -> Texture {
         Texture {

@@ -650,6 +650,21 @@ pub(crate) fn adaptive_split_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_INDIRECT_ADAPTIVE_SPLIT").is_ok_and(|s| s.trim() == "1"))
 }
 
+/// `LARP_CLAMP_REUSE=1` (opt-in): dispatches of one list that read the same
+/// record run from the parts [`bound_split`] made for the first of them, as
+/// long as nothing recorded in between can have changed the record
+/// (`HostList::split_record`): no second clamp, and no second wait for all
+/// compute work before it. The list's budget is charged once for them. Not
+/// for the final gathers, whose split is their own ([`split_flags`]).
+pub(crate) fn reuses_split(hash: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_CLAMP_REUSE"))
+        && !matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4")
+}
+
+/// Dispatches run from the parts of an earlier one ([`reuses_split`]).
+pub(crate) static SPLITS_REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Only one-dimensional lists with a known entry layout. A texture by
 /// itself says nothing about how many times the writer can append a tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

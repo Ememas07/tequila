@@ -1193,6 +1193,9 @@ pub(crate) struct State {
     index_copy: Option<MemoCopy>,
     /// The most recent zero-GS rectangle expansion and its valid range.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// The dispatch record last split on this list, and its parts
+    /// (`LARP_CLAMP_REUSE`).
+    split_clamp: Option<SplitClamp>,
     /// Host list on which `Wait::WindowMask` has already drained prior compute
     /// writes with no intervening compute dispatch (`#4360`).
     window_mask_synced: Option<u64>,
@@ -1327,6 +1330,36 @@ struct RectIndirectCache {
 }
 // SAFETY: D3D12 resources are free-threaded COM objects.
 unsafe impl Send for RectIndirectCache {}
+
+/// What the parts of a split dispatch record were made from: the list and
+/// its refreshes ([`HostList::refresh_key`]), the host copy's id and the
+/// record's title address.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SplitSource {
+    refresh: (u64, u64),
+    shadow: u64,
+    arguments: u64,
+}
+
+impl SplitSource {
+    /// Whether parts made from it are those of `now`. `standing`: the record
+    /// the list says nothing recorded since can have changed
+    /// ([`HostList::split_record`]).
+    fn serves(&self, now: &Self, standing: u64) -> bool {
+        self == now && standing == now.arguments
+    }
+}
+
+/// The parts of a dispatch record in the list's scratch buffer
+/// ([`crate::indirect::bound_split`]). No later clamp of the recording
+/// writes there ([`HostList::indirect_slot`]).
+struct SplitClamp {
+    source: SplitSource,
+    buffer: ID3D12Resource,
+    offset: u64,
+}
+// SAFETY: D3D12 resources are free-threaded COM objects.
+unsafe impl Send for SplitClamp {}
 
 /// What a recording of the vertex buffers or the index buffer on a host list
 /// rests on, beside the title's own set calls (which empty the note): the
@@ -6858,6 +6891,7 @@ impl State {
             input_index,
             index_copy,
             rect_indirect_cache,
+            split_clamp,
             window_mask_synced,
             fed_held,
             kept_list,
@@ -6981,6 +7015,7 @@ impl State {
         *input_index = None;
         *index_copy = None;
         *rect_indirect_cache = None;
+        *split_clamp = None;
         *window_mask_synced = None;
         *fed_held = (0, 0);
         *kept_list = 0;
@@ -10147,7 +10182,7 @@ impl State {
         // A dispatch proven to store nothing at all alters no buffer an
         // indirect execution (or a bind's snapshot) reads.
         if !dispatch_read_only(p) {
-            list.bump_indirect_epoch();
+            list.bump_dispatch_epoch();
         }
         // The exposure histogram sums read what the clear dispatched just
         // before wrote: order them (`LARP_EXPOSURE_UAV_BARRIER`).
@@ -15120,6 +15155,10 @@ impl State {
                 s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             let mut ran_compute = false;
+            // `LARP_CLAMP_REUSE`: the parts that the last clamp of this list
+            // made, where it was of the same record.
+            let reuses = parts.is_some() && water.is_none() && crate::indirect::reuses_split(hash.unwrap_or_default());
+            let source = SplitSource { refresh: list.refresh_key(), shadow: args.id(), arguments };
             let resolved = if expand_rects {
                 let range = RectRange {
                     refresh: list.refresh_key(),
@@ -15160,6 +15199,13 @@ impl State {
                         None => None,
                     }
                 }
+            } else if reuses
+                && let Some(c) = self.split_clamp.as_ref().filter(|c| c.source.serves(&source, list.split_record()))
+            {
+                crate::indirect::SPLITS_REUSED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("the parts of {arguments:#x} from the last clamp again (ours, no clamp)"));
+                Some((Some(c.buffer.clone()), c.offset, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
                 crate::indirect::bound_split(list, (&args.buffer, offset), hash.unwrap_or_default())
@@ -15185,6 +15231,13 @@ impl State {
                 setup_failed("not bounded (no clamp, or arguments not 4-byte aligned)");
                 return false;
             };
+            if reuses
+                && ran_compute
+                && let Some(buffer) = &clamped
+            {
+                self.split_clamp = Some(SplitClamp { source, buffer: buffer.clone(), offset: at });
+                list.set_split_record(arguments);
+            }
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
             // Diagnostics: whether a record executed as made by its count's
@@ -15239,7 +15292,11 @@ impl State {
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
-            list.bump_indirect_epoch();
+            if kind == DISPATCH {
+                list.bump_dispatch_epoch();
+            } else {
+                list.bump_indirect_epoch();
+            }
             self.rect_indirect_cache = None;
         }
         if kind == DISPATCH {
@@ -16623,6 +16680,24 @@ mod tests {
         assert_eq!(counted.first_record(RectRange { count: Some((3, 4)), ..counted }), None);
         assert_eq!(counted.first_record(RectRange { count: Some((2, 8)), ..counted }), None);
         assert_eq!(counted.first_record(batch), None);
+    }
+
+    #[test]
+    fn split_parts_serve_the_same_standing_record_only() {
+        let made = SplitSource { refresh: (5, 1), shadow: 7, arguments: 0x1000 };
+        assert!(made.serves(&made, 0x1000));
+        // Something recorded since may have changed the record, or another
+        // one was split since.
+        assert!(!made.serves(&made, 0));
+        assert!(!made.serves(&made, 0x1020));
+        for other in [
+            SplitSource { refresh: (6, 1), ..made },
+            SplitSource { refresh: (5, 2), ..made },
+            SplitSource { shadow: 8, ..made },
+            SplitSource { arguments: 0x1020, ..made },
+        ] {
+            assert!(!made.serves(&other, other.arguments));
+        }
     }
 
     #[test]
