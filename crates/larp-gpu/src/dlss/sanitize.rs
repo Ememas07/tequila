@@ -6,6 +6,11 @@
 //! the render area, with each non-finite component replaced by 0 (and, for the
 //! colour, each negative one by 0), and DLSS reads that copy instead.
 //!
+//! A colour with a non-finite component takes the mean of the finite ones around
+//! it instead: black, in the brightest place of the picture, is a dark dot that
+//! DLSS keeps. `LARP_DLSS_SANITIZE_FILL=0` puts the black back. A motion vector
+//! has no such mean (the ones around it can be of another object) and stays 0.
+//!
 //! Only float formats are copied; a unorm input cannot hold a NaN and is passed
 //! through. `LARP_DLSS_SANITIZE=0` (or `off`, `false`, `no`) binds the title's
 //! textures as before, with nothing recorded, made or looked up.
@@ -58,6 +63,8 @@ const VIEWS: u32 = 4;
 const PASS_VIEWS: usize = 2;
 const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 const NON_NEGATIVE: u32 = 1;
+/// A broken colour takes the mean of those around it ([`fill`]).
+const FILL: u32 = 2;
 
 const ROOT: &str = "RootConstants(num32BitConstants=3, b0), DescriptorTable(SRV(t0, numDescriptors=1), UAV(u0, numDescriptors=1))";
 
@@ -77,7 +84,8 @@ void larp_dlss_sanitize(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
-    clean_out[id.xy] = larp_clean(source_in.Load(int3(id.xy, 0)), (flags & 1u) != 0u);
+    float4 v = larp_texel(source_in, int2(id.xy), int2(width, height), (flags & 2u) != 0u);
+    clean_out[id.xy] = larp_clean(v, (flags & 1u) != 0u);
 }
 "#;
 
@@ -94,6 +102,46 @@ float4 larp_clean(float4 v, bool non_negative)
     return float4(clean(v.x, non_negative), clean(v.y, non_negative),
                   clean(v.z, non_negative), clean(v.w, non_negative));
 }
+
+// What stands in for the broken colour at `at`: the mean of the finite ones
+// around it, one texel away, else two, else four; 0 where all of them are
+// broken. The brightest of three or more is left out, so a lone spark beside it
+// is not made wider; it never goes into the sum, where it would round the
+// colours of a dark place away. `size` texels of `from` are in use.
+float3 larp_around(Texture2D<float4> from, int2 at, int2 size)
+{
+    float4 sum = 0.0;
+    [loop] for (int reach = 1; reach <= 4 && sum.w == 0.0; reach *= 2)
+    {
+        float3 top = 0.0;
+        [loop] for (uint i = 0; i < 9; i++)
+        {
+            int2 beside = at + reach * (int2(i % 3, i / 3) - 1);
+            if (all(beside >= 0) && all(beside < size))
+            {
+                float3 v = from.Load(int3(beside, 0)).rgb;
+                if (all(isfinite(v)))
+                {
+                    v = max(v, 0.0);
+                    bool brighter = dot(v, 1.0) > dot(top, 1.0);
+                    sum += float4(brighter ? top : v, 1.0);
+                    top = brighter ? v : top;
+                }
+            }
+        }
+        sum += sum.w > 2.0 ? float4(0.0, 0.0, 0.0, -1.0) : float4(top, 0.0);
+    }
+    return sum.rgb / max(sum.w, 1.0);
+}
+
+// The texel at `at`; with `fill`, a broken colour takes those around it.
+float4 larp_texel(Texture2D<float4> from, int2 at, int2 size, bool fill)
+{
+    float4 v = from.Load(int3(at, 0));
+    [branch] if (fill && !all(isfinite(v.rgb)))
+        v.rgb = larp_around(from, at, size);
+    return v;
+}
 "#;
 
 /// What is cleaned: the colour (no negatives) or the motion vectors (signed).
@@ -109,11 +157,12 @@ static PASSED: AtomicU64 = AtomicU64::new(0);
 /// Whether the copies are made (`LARP_DLSS_SANITIZE`, default on).
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = *ON.get_or_init(|| {
         let on = crate::renderopt::enabled_by_default("LARP_DLSS_SANITIZE");
         tracing::info!(on, "DLSS: non-finite colour and motion vectors are cleaned before DLSS and RR (LARP_DLSS_SANITIZE)");
         on
-    })
+    });
+    crate::abtest::pick("LARP_DLSS_SANITIZE", on)
 }
 
 /// Whether Ray Reconstruction's guide conversion makes the copies
@@ -131,6 +180,26 @@ pub(crate) fn fold() -> bool {
 #[allow(dead_code)]
 pub(super) fn counts() -> (u64, u64) {
     (CLEANED.load(Relaxed), PASSED.load(Relaxed))
+}
+
+/// Whether a broken colour takes the mean of those around it, and not black
+/// (`LARP_DLSS_SANITIZE_FILL`, default on).
+fn fill() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = crate::renderopt::enabled_by_default("LARP_DLSS_SANITIZE_FILL");
+        tracing::info!(on, "DLSS: a non-finite colour is filled from the texels around it (LARP_DLSS_SANITIZE_FILL)");
+        on
+    });
+    crate::abtest::pick("LARP_DLSS_SANITIZE_FILL", on)
+}
+
+/// The pass's flags for an input of `kind`.
+fn flags(kind: Kind, fill: bool) -> u32 {
+    match kind {
+        Kind::Color => NON_NEGATIVE | if fill { FILL } else { 0 },
+        Kind::Vectors => 0,
+    }
 }
 
 fn source() -> String {
@@ -358,6 +427,11 @@ impl Pair {
         self.0.iter().flatten().map(move |job| crate::host::transition(&job.out, from, to))
     }
 
+    /// Whether a broken colour takes those around it.
+    pub(crate) fn fills(&self) -> bool {
+        self.0[0].as_ref().is_some_and(|job| job.words[2] & FILL != 0)
+    }
+
     /// Counts the copies as made, on `list`, which holds them until it has run.
     pub(crate) fn made_on(&self, list: &crate::host::HostList) {
         for job in self.0.iter().flatten() {
@@ -400,7 +474,7 @@ fn plan(
     let size = [desc.Width as u32, desc.Height];
     let out = acquire_output(device, Key { kind, compute, format, size })?;
     let [width, height] = area(render, size);
-    let words = [width, height, if kind == Kind::Color { NON_NEGATIVE } else { 0 }];
+    let words = [width, height, flags(kind, fill())];
     Some(Job { source, out, format, words })
 }
 
@@ -584,5 +658,188 @@ mod tests {
         }
         let device = device.unwrap();
         assert!(make_for_device(&device).is_some(), "sanitize PSO");
+    }
+
+    #[test]
+    fn only_the_colour_is_filled() {
+        assert_eq!(flags(Kind::Color, true), NON_NEGATIVE | FILL);
+        assert_eq!(flags(Kind::Color, false), NON_NEGATIVE);
+        assert_eq!(flags(Kind::Vectors, true), 0);
+    }
+
+    /// The software device: the pass asks nothing of a card.
+    fn warp_device() -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a private software adapter and a live typed out-parameter.
+        unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>().ok()?.EnumWarpAdapter::<IDXGIAdapter>().ok()?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+        }
+        device
+    }
+
+    const SIDE: usize = 8;
+    type Picture = [[[f32; 4]; SIDE]; SIDE];
+
+    /// `picture` through the pass, as RGBA32F.
+    fn cleaned(device: &ID3D12Device, picture: &Picture, flags: u32) -> windows::core::Result<Picture> {
+        use std::mem::ManuallyDrop;
+        const ROW: usize = 256;
+        let pass = make_for_device(device).expect("sanitize pass");
+        // SAFETY: every object lives through the blocking fence wait; the
+        // buffers hold SIDE rows of ROW bytes, which the copies name.
+        unsafe {
+            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            let queue: ID3D12CommandQueue =
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: direct, ..Default::default() })?;
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(direct)?;
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, direct, &allocator, None)?;
+            let make = |heap, desc: &D3D12_RESOURCE_DESC, state| {
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made)
+                    .map(|()| made.expect("a resource"))
+            };
+            let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            let texture = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: SIDE as u64,
+                Height: SIDE as u32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let bytes = D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..crate::poolheap::buffer_desc((ROW * SIDE) as u64)
+            };
+            let (copied, ua) = (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let source = make(D3D12_HEAP_TYPE_DEFAULT, &texture, copied)?;
+            let out = make(D3D12_HEAP_TYPE_DEFAULT, &texture, ua)?;
+            let upload = make(D3D12_HEAP_TYPE_UPLOAD, &bytes, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let back = make(D3D12_HEAP_TYPE_READBACK, &bytes, copied)?;
+
+            let mut data = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut data))?;
+            for (y, row) in picture.iter().enumerate() {
+                data.cast::<u8>().add(y * ROW).cast::<[[f32; 4]; SIDE]>().write_unaligned(*row);
+            }
+            upload.Unmap(0, None);
+
+            let copy = |to: &ID3D12Resource, from: &ID3D12Resource, upload: bool| {
+                let buffer = |of: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(of.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format,
+                                Width: SIDE as u32,
+                                Height: SIDE as u32,
+                                Depth: 1,
+                                RowPitch: ROW as u32,
+                            },
+                        },
+                    },
+                };
+                let picture = |of: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: ManuallyDrop::new(Some(of.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let (dst, src) = if upload { (picture(to), buffer(from)) } else { (buffer(to), picture(from)) };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                drop(ManuallyDrop::into_inner(dst.pResource));
+                drop(ManuallyDrop::into_inner(src.pResource));
+            };
+            copy(&source, &upload, true);
+            list.ResourceBarrier(&[crate::host::transition(&source, copied, REST)]);
+            let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: PASS_VIEWS as u32,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let at = heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateShaderResourceView(&source, None, at);
+            let next = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at.ptr + step };
+            device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, None, next);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&pass.root);
+            list.SetPipelineState(&pass.pso);
+            let words = [SIDE as u32, SIDE as u32, flags];
+            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(&out, ua, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            copy(&back, &out, false);
+            list.Close()?;
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(&fence, 1)?;
+            fence.SetEventOnCompletion(1, Default::default())?;
+
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data))?;
+            let read = std::array::from_fn(|y| data.cast::<u8>().add(y * ROW).cast::<[[f32; 4]; SIDE]>().read_unaligned());
+            back.Unmap(0, None);
+            Ok(read)
+        }
+    }
+
+    #[test]
+    fn a_broken_colour_takes_its_surroundings_and_makes_no_black_dot() {
+        let Some(device) = warp_device() else { return };
+        let road = [40.0, 30.0, 20.0, 1.0];
+        let mut picture: Picture = [[road; SIDE]; SIDE];
+        picture[2][2] = [f32::INFINITY, 30.0, 20.0, 1.0];
+        // A lone spark beside it.
+        picture[2][3] = [65504.0, 65504.0, 65504.0, 1.0];
+        picture[0][7] = [f32::NAN; 4];
+        picture[5][5] = [-1.0, 30.0, 20.0, 1.0];
+        // Three by three: the middle one has no finite neighbour.
+        for row in &mut picture[5..8] {
+            row[0..3].fill([f32::NAN, 1.0, 1.0, 1.0]);
+        }
+        let seen = cleaned(&device, &picture, NON_NEGATIVE | FILL).expect("the pass runs");
+        assert_eq!(seen[2][2], road, "as bright as the road beside it, not as the spark");
+        assert_eq!(seen[0][7], [40.0, 30.0, 20.0, 0.0], "in the corner of the picture");
+        assert_eq!(seen[6][1], road, "in the middle of a broken block");
+        assert_eq!(seen[5][5], [0.0, 30.0, 20.0, 1.0]);
+        assert_eq!(seen[2][3], picture[2][3], "a finite colour passes as it is");
+        assert_eq!(seen[4][4], road);
+        assert!(seen.iter().flatten().flatten().all(|v| v.is_finite()));
+
+        // Too dark to be left of a sum that had the spark in it.
+        let dark = [1.0 / 1024.0, 1.0 / 2048.0, 0.0, 1.0];
+        let mut night: Picture = [[dark; SIDE]; SIDE];
+        night[2][2] = [f32::NAN, 0.0, 0.0, 1.0];
+        night[2][3] = [65504.0, 65504.0, 65504.0, 1.0];
+        let seen = cleaned(&device, &night, NON_NEGATIVE | FILL).expect("the pass runs");
+        assert_eq!(seen[2][2], dark, "as dark as the road beside it");
+
+        let black = cleaned(&device, &picture, NON_NEGATIVE).expect("the pass runs");
+        assert_eq!(black[2][2], [0.0, 30.0, 20.0, 1.0], "with the fill off");
+
+        let nothing = cleaned(&device, &[[[f32::NAN; 4]; SIDE]; SIDE], NON_NEGATIVE | FILL).expect("the pass runs");
+        assert_eq!(nothing, [[[0.0; 4]; SIDE]; SIDE], "nothing finite to take");
+    }
+
+    #[test]
+    fn a_broken_vector_is_still_and_a_negative_one_is_kept() {
+        let Some(device) = warp_device() else { return };
+        let mut picture: Picture = [[[-3.0, 2.0, 0.0, 0.0]; SIDE]; SIDE];
+        picture[3][3] = [f32::NAN, 2.0, 0.0, 0.0];
+        let seen = cleaned(&device, &picture, flags(Kind::Vectors, true)).expect("the pass runs");
+        assert_eq!(seen[3][3], [0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(seen[3][4], [-3.0, 2.0, 0.0, 0.0]);
     }
 }

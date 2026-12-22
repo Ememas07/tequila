@@ -92,7 +92,7 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     // bit 0: a hit distance snapshot is bound; 1: mask output; 2: depth; 3: depth inverted; 4: title mask; 5: glass;
-    // 6: a clean copy of the colour; 7: of the motion vectors
+    // 6: a clean copy of the colour; 7: of the motion vectors; 8: a broken colour takes those around it
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -160,7 +160,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 #if FOLD_CLEAN
     if ((flags & 64u) != 0u) {
-        clean_color_out[id.xy] = larp_clean(color_in[id.xy], true);
+        float4 color = larp_texel(color_in, int2(id.xy), int2(width, height), (flags & 256u) != 0u);
+        clean_color_out[id.xy] = larp_clean(color, true);
     }
     if ((flags & 128u) != 0u) {
         clean_vectors_out[id.xy] = larp_clean(vectors_in[id.xy], false);
@@ -257,6 +258,8 @@ const SRVS: u32 = 10;
 const UAVS: u32 = 7;
 /// Bits 6 and 7 of the shader's `flags`: the clean copy of the colour and of the motion vectors is written.
 const FLAG_CLEAN: [u32; 2] = [1 << 6, 1 << 7];
+/// Bit 8: a broken colour takes those around it in the clean copy, as in the copies' own pass.
+const FLAG_FILL: u32 = 1 << 8;
 
 /// The root table's ranges, in the order the descriptor slot is filled.
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -795,6 +798,7 @@ pub(super) fn record(
         for (job, flag) in pair.0.iter().zip(FLAG_CLEAN) {
             words[15] |= if job.is_some() { flag } else { 0 };
         }
+        words[15] |= if pair.fills() { FLAG_FILL } else { 0 };
         pair.made_on(list);
     }
     for tex in present.iter().flatten() {
@@ -888,7 +892,7 @@ mod tests {
         use crate::rrdecode::{FLAG_DEPTH, FLAG_DEPTH_INVERTED, FLAG_HIT, FLAG_REACTIVE};
         let used = FLAG_HIT | FLAG_REACTIVE | FLAG_DEPTH | FLAG_DEPTH_INVERTED | 16 | 32;
         for (flag, write) in FLAG_CLEAN.into_iter().zip([
-            "clean_color_out[id.xy] = larp_clean(color_in[id.xy], true);",
+            "clean_color_out[id.xy] = larp_clean(color, true);",
             "clean_vectors_out[id.xy] = larp_clean(vectors_in[id.xy], false);",
         ]) {
             assert_eq!(flag & used, 0);
@@ -898,6 +902,9 @@ mod tests {
             let before = &SOURCE[SOURCE.find("void main(").unwrap()..SOURCE.find(write).unwrap()];
             assert_eq!(before.matches("return").count(), 1);
         }
+        assert_eq!(FLAG_FILL & (used | FLAG_CLEAN[0] | FLAG_CLEAN[1]), 0);
+        let filled = format!("larp_texel(color_in, int2(id.xy), int2(width, height), (flags & {FLAG_FILL}u) != 0u)");
+        assert_eq!(SOURCE.matches(&filled).count(), 1);
         let plain = Kinds { fold_clean: false, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
         assert!(plain.source().contains("#define FOLD_CLEAN 0") && !plain.source().contains("larp_clean(float4"));
     }
