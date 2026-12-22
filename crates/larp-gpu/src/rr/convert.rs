@@ -10,6 +10,7 @@
 //! Every input is sanitized (NaN, infinity, negative) before NGX sees it. With
 //! `LARP_RR_FOLD_CLEAN` the pass writes the clean copies of the colour and the
 //! motion vectors too, in place of a pass of their own (`crate::dlss`, `sanitize`).
+//! With `LARP_RR_WATER` the title's water has guides of its own where it lies in front ([`super::water`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -38,6 +39,8 @@ pub(super) struct Kinds {
     pub specular: u32,
     /// The pass can write DLSS's clean input copies.
     pub fold_clean: bool,
+    /// The pass can write the guides of the title's water.
+    pub water: bool,
 }
 
 impl Kinds {
@@ -52,19 +55,21 @@ impl Kinds {
                 Specular::F0Squared => 2,
             },
             fold_clean: crate::dlss::fold_clean(),
+            water: super::water::compiled(),
         }
     }
 
     fn defines(&self) -> String {
         format!(
             "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n\
-             #define FOLD_CLEAN {}\n{}",
+             #define FOLD_CLEAN {}\n#define WATER {}\n{}",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN,
             u32::from(self.fold_clean),
+            u32::from(self.water),
             crate::rrdecode::defines(),
         )
     }
@@ -72,7 +77,8 @@ impl Kinds {
     /// The pass's whole source for these kinds.
     fn source(&self) -> String {
         let clean = if self.fold_clean { crate::dlss::CLEAN_HLSL } else { "" };
-        format!("{}{}{clean}{SOURCE}", self.defines(), crate::rrdecode::HLSL)
+        let water = if self.water { super::water::LAYOUT } else { "" };
+        format!("{}{}{clean}{water}{SOURCE}", self.defines(), crate::rrdecode::HLSL)
     }
 }
 
@@ -92,12 +98,14 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     // bit 0: a hit distance snapshot is bound; 1: mask output; 2: depth; 3: depth inverted; 4: title mask; 5: glass;
-    // 6: a clean copy of the colour; 7: of the motion vectors; 8: a broken colour takes those around it
+    // 6: a clean copy of the colour; 7: of the motion vectors; 8: a broken colour takes those around it; 9: the water
     uint flags;
     uint hit_width;
     uint hit_height;
     float near_plane;
     float far_plane;
+    // The count of the frame, for the water's.
+    uint frame;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
@@ -118,6 +126,9 @@ RWTexture2D<unorm float> reactive_out : register(u4);
 Texture2D<float4> vectors_in : register(t9);
 RWTexture2D<float4> clean_color_out : register(u5);
 RWTexture2D<float4> clean_vectors_out : register(u6);
+#endif
+#if WATER
+RWByteAddressBuffer water : register(u7);
 #endif
 
 float3 oct24(float3 gba) {
@@ -153,6 +164,46 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
 
+// N.V at `pixel`, from the camera if there is one.
+float view_angle(uint2 pixel, float3 n) {
+    float n_dot_v = nov;
+    if (camera != 0) {
+        float2 ndc = float2(((float)pixel.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)pixel.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        n_dot_v = dot(n, -ray);
+    }
+    return n_dot_v;
+}
+
+#if WATER
+// Writes the guides of the title's water (`rr/water.rs`) where it lies in front of the scene; false where it does not.
+bool water_guides(uint2 pixel) {
+    uint2 size = uint2(width, height);
+    // The lists of a frame are recorded two counts apart at most: water older than that was left by an earlier one.
+    if ((int)(frame - water.Load(larp_water_tile(pixel, size) * 4)) > 2) {
+        return false;
+    }
+    uint at = larp_water_texel(pixel, size);
+    uint2 texel = water.Load2(at);
+    if (texel.y == 0) {
+        return false;
+    }
+    // Used up: the next frame's conversion finds water here only if its own frame's was kept.
+    water.Store(at + 4, 0);
+    // The nearer depth is the larger one. A little behind is the same surface, in a depth that has the water in it.
+    if (!(asfloat(texel.y) >= depth_in[pixel] * 0.999)) {
+        return false;
+    }
+    float3 n = normalize(oct24(float3(texel.x & 255, (texel.x >> 8) & 255, (texel.x >> 16) & 255) / 255.0));
+    float roughness = (texel.x >> 24) / 255.0;
+    albedo_out[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+    specular_out[pixel] = float4(EnvBRDFApprox2(float3(0.02, 0.02, 0.02), roughness * roughness, view_angle(pixel, n)), 1.0);
+    normals_out[pixel] = float4(n, roughness);
+    hit_out[pixel] = 0.0;
+    return true;
+}
+#endif
+
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
@@ -182,6 +233,11 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
         reactive_out[id.xy] = bias;
     }
+#if WATER
+    if ((flags & 512u) != 0u && water_guides(id.xy)) {
+        return;
+    }
+#endif
     float4 normal_texel = normals_in[id.xy];
     float4 albedo_texel = albedo_in[id.xy];
     float3 albedo = albedo_texel.rgb;
@@ -233,12 +289,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         specular = (0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))).xxx;
     }
 #endif
-    float n_dot_v = nov;
-    if (camera != 0) {
-        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
-        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-        n_dot_v = dot(n, -ray);
-    }
+    float n_dot_v = view_angle(id.xy, n);
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
 #endif
@@ -293,15 +344,17 @@ void main_shared(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3
 "#;
 
 /// The 32-bit root constants at `b0` (the `Constants` cbuffer).
-const CONSTANTS: u32 = 20;
+const CONSTANTS: u32 = 21;
 /// The table's shader resource views, `t0..t9`, from its start.
 const SRVS: u32 = 10;
-/// The table's unordered access views, `u0..u6`, after the SRVs.
-const UAVS: u32 = 7;
+/// The table's unordered access views, `u0..u7`, after the SRVs.
+const UAVS: u32 = 8;
 /// Bits 6 and 7 of the shader's `flags`: the clean copy of the colour and of the motion vectors is written.
 const FLAG_CLEAN: [u32; 2] = [1 << 6, 1 << 7];
 /// Bit 8: a broken colour takes those around it in the clean copy, as in the copies' own pass.
 const FLAG_FILL: u32 = 1 << 8;
+/// Bit 9: the title's water is bound.
+const FLAG_WATER: u32 = 1 << 9;
 
 /// The root table's ranges, in the order the descriptor slot is filled.
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -397,19 +450,19 @@ impl Made {
 /// wait for it. The conversion pass is first asked for on one of the title's
 /// threads, and the driver can take longer to make its pipeline than the
 /// title's watchdog (30 s) allows.
-struct Behind<T> {
+pub(super) struct Behind<T> {
     asked: AtomicBool,
     made: OnceLock<Result<T, String>>,
 }
 
 impl<T: Send + Sync + 'static> Behind<T> {
-    const fn new() -> Behind<T> {
+    pub(super) const fn new() -> Behind<T> {
         Behind { asked: AtomicBool::new(false), made: OnceLock::new() }
     }
 
     /// What `make` made, or why it failed (a panic is a failure too); `None`
     /// until it is done. The first call starts it, and no call waits for it.
-    fn get(&'static self, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<&'static Result<T, String>> {
+    pub(super) fn get(&'static self, make: impl FnOnce() -> Result<T, String> + Send + 'static) -> Option<&'static Result<T, String>> {
         if let Some(made) = self.made.get() {
             return Some(made);
         }
@@ -486,7 +539,7 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the ten inputs' and the seven outputs'.
+/// The views of one conversion: the ten inputs', the seven outputs' and the water's.
 const VIEWS: u32 = SRVS + UAVS;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
@@ -682,6 +735,7 @@ pub(super) fn release_targets() {
     // Lists that still name the ring's heap keep it.
     let ring = RING.lock().unwrap_or_else(|e| e.into_inner()).0.take();
     drop(ring);
+    super::water::release();
 }
 
 const DEFAULT_HEAP: D3D12_HEAP_PROPERTIES = D3D12_HEAP_PROPERTIES {
@@ -747,6 +801,7 @@ fn make_views(
     depth: Option<&DepthInput<'_>>,
     masks: &crate::dlss::RrMasks,
     clean: Option<&crate::dlss::CleanPair>,
+    water: Option<&ID3D12Resource>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -788,6 +843,18 @@ fn make_views(
             };
             device.CreateUnorderedAccessView(output, None, Some(&desc), at(SRVS as usize + i));
         }
+        let raw = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    NumElements: water.map_or(1, |buffer| (buffer.GetDesc().Width / 4) as u32),
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        device.CreateUnorderedAccessView(water, None, Some(&raw), at((VIEWS - 1) as usize));
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
 }
@@ -795,14 +862,14 @@ fn make_views(
 /// The outputs in the order of the shader's `u0..u4`.
 const GUIDES: [Guide; 5] = [Guide::Albedo, Guide::Specular, Guide::Normals, Guide::Hit, Guide::Reactive];
 
-/// The pass's 20 root constants (the shader's `Constants`).
+/// The pass's 21 root constants (the shader's `Constants`); the last, the water's, is [`record`]'s.
 fn constants(
     render: [u32; 2],
     view: Option<super::View>,
     hit: Option<[u32; 2]>,
     reactive: bool,
     depth: Option<([f32; 2], bool)>,
-) -> [u32; 20] {
+) -> [u32; 21] {
     use crate::rrdecode::{FLAG_DEPTH, FLAG_DEPTH_INVERTED, FLAG_HIT, FLAG_REACTIVE};
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
     let hit = hit.filter(|s| s[0] > 0 && s[1] > 0);
@@ -814,7 +881,7 @@ fn constants(
     let [hit_w, hit_h] = hit.unwrap_or([0, 0]);
     let mut words = [
         render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags,
-        hit_w, hit_h, near.to_bits(), far.to_bits(),
+        hit_w, hit_h, near.to_bits(), far.to_bits(), 0,
     ];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
@@ -855,7 +922,8 @@ pub(super) fn record(
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
     // Nothing below fails: copies taken here are written, and copies left are cleaned by their own pass.
     let clean = if kinds.fold_clean { crate::dlss::take_rr_clean() } else { None };
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth, &masks, clean.as_ref(), &present);
+    let water = depth.filter(|d| kinds.water && d.inverted).and_then(|_| super::water::ask(list, render));
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth, &masks, clean.as_ref(), water.as_ref(), &present);
     let mut words = constants(render, view, hit.map(|h| h.size), reactive, depth.map(|d| (d.planes, d.inverted)));
     if made.hit_shared
         && crate::abtest::pick("LARP_RR_HIT_SHARED", hit_shared())
@@ -876,6 +944,11 @@ pub(super) fn record(
         }
         words[15] |= if pair.fills() { FLAG_FILL } else { 0 };
         pair.made_on(list);
+    }
+    if let Some(kept) = &water {
+        words[15] |= FLAG_WATER;
+        words[20] = crate::rrhit::current_frame() as u32;
+        list.keep(kept);
     }
     for tex in present.iter().flatten() {
         list.keep(*tex);
@@ -901,6 +974,14 @@ pub(super) fn record(
         }
     };
     copies(false);
+    // Behind the list that kept the water, and ahead of the one that keeps the next: this pass uses it up.
+    let ordered = || {
+        if let Some(kept) = &water {
+            // SAFETY: an open host list and a live buffer, which the list holds.
+            unsafe { list.list.ResourceBarrier(&[crate::host::uav_barrier_for(kept)]) };
+        }
+    };
+    ordered();
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -912,8 +993,12 @@ pub(super) fn record(
     }
     record_textures(&list.list, &to_srv);
     copies(true);
+    ordered();
     Ok(outputs)
 }
+
+#[cfg(test)]
+mod water_tests;
 
 #[cfg(test)]
 mod tests {
@@ -955,10 +1040,10 @@ mod tests {
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        for fold_clean in [false, true] {
-            let source = Kinds { fold_clean, ..Kinds::of(&map) }.source();
+        for (fold_clean, water) in [(false, false), (true, false), (false, true), (true, true)] {
+            let source = Kinds { fold_clean, water, ..Kinds::of(&map) }.source();
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .unwrap_or_else(|e| panic!("RR convert HLSL (fold_clean {fold_clean}) must compile under FXC cs_5_1: {e}"));
+                .unwrap_or_else(|e| panic!("RR convert HLSL (fold_clean {fold_clean}, water {water}) must compile under FXC cs_5_1: {e}"));
             assert!(!code.is_empty());
         }
     }
@@ -983,6 +1068,22 @@ mod tests {
         assert_eq!(SOURCE.matches(&filled).count(), 1);
         let plain = Kinds { fold_clean: false, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
         assert!(plain.source().contains("#define FOLD_CLEAN 0") && !plain.source().contains("larp_clean(float4"));
+    }
+
+    #[test]
+    fn the_water_takes_the_place_of_the_scene_and_leaves_the_clean_copies_and_the_mask() {
+        use crate::rrdecode::{FLAG_DEPTH, FLAG_DEPTH_INVERTED, FLAG_HIT, FLAG_REACTIVE};
+        let used = FLAG_HIT | FLAG_REACTIVE | FLAG_DEPTH | FLAG_DEPTH_INVERTED | 16 | 32 | FLAG_CLEAN[0] | FLAG_CLEAN[1] | FLAG_FILL;
+        assert_eq!(FLAG_WATER & used, 0);
+        let test = format!("if ((flags & {FLAG_WATER}u) != 0u && water_guides(id.xy)) {{");
+        assert_eq!(block_after(&test).trim(), "return;");
+        let main = &SOURCE[SOURCE.find("void main(").unwrap()..];
+        let at = |text: &str| main.find(text).unwrap_or_else(|| panic!("no `{text}` in the pass"));
+        assert!(at("clean_vectors_out[id.xy] =") < at(&test) && at("reactive_out[id.xy] =") < at(&test));
+        assert!(at(&test) < at("normals_in[id.xy]"));
+        // Without the switch the shader is made as it was, without the buffer.
+        let plain = Kinds { water: false, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
+        assert!(plain.source().contains("#define WATER 0") && !plain.source().contains("uint larp_water_tile("));
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
@@ -1025,7 +1126,7 @@ mod tests {
     fn constants_carry_the_active_hit_size_depth_planes_and_flags() {
         use crate::rrdecode::{FLAG_DEPTH, FLAG_DEPTH_INVERTED, FLAG_HIT, FLAG_REACTIVE};
         let words = constants([1920, 1080], None, Some([960, 540]), true, Some(([0.1, 1000.0], true)));
-        assert_eq!(words.len(), 20);
+        assert_eq!(words.len(), 21);
         assert_eq!(words[15], FLAG_HIT | FLAG_REACTIVE | FLAG_DEPTH | FLAG_DEPTH_INVERTED);
         assert_eq!((words[16], words[17]), (960, 540));
         assert_eq!((f32::from_bits(words[18]), f32::from_bits(words[19])), (0.1, 1000.0));
@@ -1075,7 +1176,7 @@ mod tests {
         assert!(f0.contains("if (mat_id == 19u || mat_id == 21u || mat_id == 22u)"));
         assert!(f0.contains("0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))"));
         for (oct24, specular) in [(false, 0), (true, 2), (false, 2), (true, 1)] {
-            let kinds = Kinds { oct24, rough_channel: 3, gloss: false, specular, fold_clean: oct24 };
+            let kinds = Kinds { oct24, rough_channel: 3, gloss: false, specular, fold_clean: oct24, water: !oct24 };
             let code = crate::host::compile(&kinds.source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("RR convert HLSL (oct24 {oct24}, specular {specular}) must compile: {e}"));
             assert!(!code.is_empty());
@@ -1186,7 +1287,7 @@ mod tests {
         let heap = view_heap(device, VIEWS)?;
         let present = outs.each_ref().map(Some);
         let table =
-            make_views(device, &heap, 0, &inputs, Some(&hit), Some(&made[0]), Some(&depth), &[None, None], None, &present);
+            make_views(device, &heap, 0, &inputs, Some(&hit), Some(&made[0]), Some(&depth), &[None, None], None, None, &present);
         let mut words = constants(size, None, Some(hit_size), true, Some((planes, inverted)));
         words[15] |= if shared && half_each_way(size, hit_size) { FLAG_HIT_SHARED } else { 0 };
         let kinds = Kinds { fold_clean: false, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
@@ -1280,18 +1381,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_seventeen_views_a_slot() {
-        assert_eq!(VIEWS, 17);
-        assert_eq!(ring_descriptors(RING_SLOTS), 17 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 34 * RING_SLOTS as u32);
+    fn ring_holds_eighteen_views_a_slot() {
+        assert_eq!(VIEWS, 18);
+        assert_eq!(ring_descriptors(RING_SLOTS), 18 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 36 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 17 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 17 * 32);
+        assert_eq!(slot_offset(1, step), 18 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 18 * 32);
     }
 
     #[test]

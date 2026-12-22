@@ -8,6 +8,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod water;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};

@@ -11190,6 +11190,51 @@ impl State {
             crate::rr::note_hit_distance(resource);
         }
     }
+
+    /// Keeps the water that the title's water ray pass, just recorded, has read, for Ray Reconstruction's guides
+    /// (`crate::rr::water`). `groups`: where the arguments the pass ran with lie.
+    #[cold]
+    fn keep_water(&mut self, list: &HostList, groups: (&ID3D12Resource, u64)) {
+        let Some(read) = self.water_read(list) else {
+            crate::rr::water::not_kept(format_args!("its textures are not where they were looked for"));
+            return;
+        };
+        let dispatch = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
+        let Some(signature) = host_signature_cloned(dispatch, crate::indirect::PART_BYTES as u32) else { return };
+        if crate::rr::water::keep(list, &read, &signature, groups) {
+            // The heaps are the title's still.
+            self.host_compute_lost();
+        }
+    }
+
+    /// What the title's water ray pass has just read: the slots of its water's surface and depth, two whole textures
+    /// of one size, in the heap that is set, and its constants.
+    fn water_read(&mut self, list: &HostList) -> Option<crate::rr::water::Read> {
+        use crate::rr::water::{CONSTANTS, CONSTANTS_BYTES, DEPTH, SURFACE};
+        let (_, heap) = self.view_heap()?;
+        let host = heap.host()?;
+        let record = |(slot, dwords): (usize, u64)| {
+            let &Root::Table(base) = self.compute.get(slot)? else { return None };
+            let handle = crate::rrhit::checked_descriptor_handle(base, dwords, heap.start, heap.end())?;
+            crate::host::read_title(handle as *const u8, &mut [0; 16]).then_some(handle)
+        };
+        let texture = |at| {
+            let handle = record(at)?;
+            let index = heap.index(handle)?;
+            let (width, height) = split_texture(host.mirror(index, handle, true)?, ResourceType::Srv)?;
+            Some((host.gpu_handle(index), [width, height]))
+        };
+        let ((surface, size), (depth, depth_size)) = (texture(SURFACE)?, texture(DEPTH)?);
+        let Some(View::Constant(_, bytes)) = crate::descriptor::view(record(CONSTANTS)?) else { return None };
+        if size != depth_size || bytes < CONSTANTS_BYTES {
+            return None;
+        }
+        // (As a table's constants are bound, 32 bytes a descriptor.)
+        let entry = (CONSTANTS.1 / 8) as u32;
+        let constants = self.promoted_cbv_gpu_tracked(list, true, CONSTANTS.0 as u8, entry, &[], &mut true).ok()?;
+        Some(crate::rr::water::Read { surface, depth, constants, size })
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -15404,6 +15449,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            if p.stages.first().is_some_and(|s| crate::rr::water::wanted(list, &s.shader.hash)) {
+                self.keep_water(list, (bounded, at));
+            }
         } else {
             inc_drawn();
         }
