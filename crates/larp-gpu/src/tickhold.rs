@@ -23,10 +23,10 @@
 //! chase its own tail. Only where the line in front of the card held up the
 //! title's threads themselves (a present stood, [`blocked`]) does it say too
 //! much: such frames do not count, and while presents stand the ticks begin
-//! a little later each time ([`EASE`]) until they no longer do. With the
+//! a little later each time ([`Hold::ease`]) until they no longer do. With the
 //! title's threads as the limit the need outgrows what can be held and the
 //! ticks go one after the other. Nothing here can hold a tick for longer than
-//! [`Hold::MOST`], whatever the clocks say. Where presents stand however late
+//! [`Hold::most`], whatever the clocks say. Where presents stand however late
 //! the ticks begin (something else than the card's line holds them: the
 //! screen's refresh, a limit set in the driver), the hold gives up for a while
 //! ([`given_up`]) and the pacing is the driver's again.
@@ -53,10 +53,13 @@ const FLIGHTS: usize = 1024;
 const AHEAD: u64 = 5;
 /// A present that takes this long stood behind the line, in microseconds.
 const STOOD: i64 = 1_500;
-/// How much later than the one before a tick begins while presents stand.
+/// How much later than the one before a tick begins while presents stand, at
+/// least. [`EASE_PART`]: this part of the card's work on a frame, if that is
+/// more.
 const EASE: i64 = 700;
+const EASE_PART: i64 = 16;
 /// Held ticks behind standing presents, less twice those behind none, after
-/// which the hold gives up: a line of two frames is out after 100 at most.
+/// which the hold gives up: a line of two frames is out after 40 or so.
 const STUCK: u32 = 300;
 /// How long it gives up for the first time, in milliseconds. Twice as long
 /// each time after.
@@ -110,6 +113,12 @@ struct Hold {
     /// [`STUCK`]'s count.
     stuck: u32,
     margin: i64,
+    /// `LARP_TICK_HOLD_KEEP`: a tick nothing is known for begins as early as
+    /// the one before it, not at once ([`Hold::plan`]).
+    keep: bool,
+    /// `LARP_TICK_HOLD_BY_FRAME`: [`Hold::ease`] and [`Hold::most`] go by how
+    /// long the frames take.
+    by_frame: bool,
     counts: Counts,
 }
 
@@ -150,16 +159,37 @@ fn middle(of: &VecDeque<i64>) -> Option<i64> {
 }
 
 impl Hold {
-    /// The longest a tick is ever held.
+    /// The longest a tick is held where frames take no longer than that, and
+    /// the longest it ever is.
     const MOST: i64 = 40_000;
+    const EVER: i64 = 100_000;
 
     fn new(margin: i64) -> Self {
-        Self { margin, ..Self::default() }
+        Self { margin, keep: true, by_frame: true, ..Self::default() }
     }
 
     /// The title stood still or the mode changed: nothing before counts.
     fn forget(&mut self) {
-        *self = Self { margin: self.margin, counts: self.counts, free: self.free, ..Self::default() };
+        let Self { margin, keep, by_frame, counts, free, .. } = *self;
+        *self = Self { margin, keep, by_frame, counts, free, ..Self::default() };
+    }
+
+    /// The longest the next tick is held. Ticks follow one another by a
+    /// frame's time, and a held one stands for all of that but what the tick
+    /// itself takes: with frames of 60 ms and ticks of 12 it has to be 48.
+    /// Held for less, each begins earlier before the card is free than the
+    /// last, until the whole line is there again.
+    fn most(&self) -> i64 {
+        let period = if self.by_frame { self.period() } else { None };
+        period.unwrap_or(0).clamp(Self::MOST, Self::EVER)
+    }
+
+    /// How much later than the one before a tick begins while presents stand:
+    /// by the card's work on a frame, so that a line of slow frames takes no
+    /// more of them to be let out than one of fast frames.
+    fn ease(&self) -> i64 {
+        let work = if self.by_frame { self.work() } else { None };
+        EASE.max(work.unwrap_or(0) / EASE_PART)
     }
 
     fn period(&self) -> Option<i64> {
@@ -204,14 +234,21 @@ impl Hold {
         let lead = if self.pressed() {
             // Later than the one before, but not later than is known to be
             // too late.
-            (self.lead? - EASE).max(need.unwrap_or(0))
+            (self.lead? - self.ease()).max(need.unwrap_or(0))
         } else if self.needs.len() < WINDOW {
             return None;
+        } else if self.keep {
+            // No need is known where presents stood in all of the last frames
+            // and only now do no more: the line is just out. A tick that began
+            // at once would bring it back, and the next ones too, until the
+            // first of these frames is done. Where the last one began with the
+            // card free already there is no line to come back.
+            need.or(self.lead.filter(|&lead| lead > 0))?
         } else {
             need?
         };
         let at = free - lead;
-        (at > now).then(|| at.min(now + Self::MOST))
+        (at > now).then(|| at.min(now + self.most()))
     }
 
     /// A tick is held or could be: whether it is time to give up.
@@ -322,7 +359,10 @@ fn hold() -> std::sync::MutexGuard<'static, Hold> {
     HOLD.get_or_init(|| {
         origin();
         let margin = std::env::var("LARP_TICK_HOLD_MARGIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(MARGIN_US);
-        Mutex::new(Hold::new(margin.clamp(0, 20_000)))
+        let on = crate::renderopt::enabled_by_default;
+        let mut hold = Hold::new(margin.clamp(0, 20_000));
+        (hold.keep, hold.by_frame) = (on("LARP_TICK_HOLD_KEEP"), on("LARP_TICK_HOLD_BY_FRAME"));
+        Mutex::new(hold)
     })
     .lock()
     .unwrap_or_else(PoisonError::into_inner)
@@ -468,7 +508,7 @@ mod tests {
             let ready = self.free[0];
             self.tell(ready);
             let began = if keep { self.hold.plan(frame, ready).unwrap_or(ready) } else { ready };
-            assert!(began - ready <= Hold::MOST);
+            assert!(began - ready <= self.hold.most());
             self.hold.began(frame, began, began - ready);
             self.begun.push(began);
             // The tick ends once the render thread took the frame before.
@@ -538,6 +578,81 @@ mod tests {
         let worst = t.shown[from - 1..].windows(2).map(|w| w[1] - w[0]).max().unwrap();
         assert!(worst < 26_050, "{worst}");
         assert!(t.age(50) + 25_000 < old, "{} {old}", t.age(50));
+    }
+
+    /// A line of `card` frames, then the hold for `held` more: how long before
+    /// the card is free each of their ticks began, and how often it would
+    /// have given up.
+    fn let_out(t: &mut Title, card: i64, held: usize) -> (Vec<i64>, u32) {
+        for i in 0..200 {
+            t.frame(12_800 + jitter(i, 800), 17_000, card, false);
+        }
+        let mut stuck = 0;
+        let leads = (0..held).map(|i| {
+            t.frame(12_800 + jitter(i, 800), 17_000, card, true);
+            stuck += u32::from(t.hold.stuck());
+            t.hold.lead.unwrap()
+        });
+        (leads.collect(), stuck)
+    }
+
+    #[test]
+    fn a_line_that_was_let_out_does_not_come_back() {
+        for card in [26_000, 34_000, 41_500] {
+            let mut t = Title::new(3_000);
+            let from = 200;
+            let (leads, stuck) = let_out(&mut t, card, 400);
+            // Later and later, but for what the ticks differ by.
+            let back = leads.windows(2).map(|l| l[1] - l[0]).max().unwrap();
+            assert!(back < 3_000, "{card}: {back} {leads:?}");
+            assert_eq!(stuck, 0, "{card}");
+            let worst = t.shown[from - 1..].windows(2).map(|w| w[1] - w[0]).max().unwrap();
+            assert!(worst < card + 50, "{card}: {worst}");
+            assert!(t.age(100) < card + 25_000, "{card}: {}", t.age(100));
+        }
+    }
+
+    #[test]
+    fn a_tick_nothing_is_known_for_is_never_held_past_the_card() {
+        // Presents stood in all of the last frames and do no more. The card
+        // is done with the frame ahead at 100 ms, the title ready at 60.
+        let plan = |lead: i64, keep: bool| {
+            let last = Way { frame: 40, done: 100_000, ..Way::default() };
+            let mut hold = Hold { last: Some(last), lead: Some(lead), keep, ..Hold::new(2_000) };
+            hold.needs.extend([None; WINDOW]);
+            hold.works.extend([42_000; PERIODS]);
+            hold.presents.extend([(38, 9_000), (39, 100), (40, 100)]);
+            hold.plan(41, 60_000)
+        };
+        assert_eq!(plan(25_000, true), Some(75_000));
+        // The last tick took long and the next one is to catch up.
+        assert_eq!((plan(0, true), plan(-15_000, true)), (None, None));
+        assert_eq!(plan(25_000, false), None);
+    }
+
+    #[test]
+    fn a_line_of_slow_frames_is_let_out_as_well() {
+        for card in [56_000, 60_000, 80_000] {
+            let mut t = Title::new(3_000);
+            let (leads, stuck) = let_out(&mut t, card, 200);
+            let out = leads.iter().position(|&l| l < 40_000);
+            assert!(out.is_some_and(|n| n < 60), "{card}: {out:?}");
+            assert_eq!(stuck, 0, "{card}");
+            assert!((t.period(100) - card).abs() < 50, "{card}: {}", t.period(100));
+            assert!(t.age(100) < card + 25_000, "{card}: {}", t.age(100));
+        }
+    }
+
+    #[test]
+    fn the_longest_hold_goes_by_the_frames() {
+        let of = |period: i64, by_frame: bool| {
+            let mut hold = Hold { by_frame, ..Hold::new(0) };
+            hold.periods.extend([period; PERIODS]);
+            hold.most()
+        };
+        assert_eq!(Hold::new(0).most(), Hold::MOST);
+        assert_eq!((of(26_000, true), of(60_000, true), of(240_000, true)), (Hold::MOST, 60_000, Hold::EVER));
+        assert_eq!(of(60_000, false), Hold::MOST);
     }
 
     #[test]
