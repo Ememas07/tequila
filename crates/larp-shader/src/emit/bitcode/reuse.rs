@@ -1085,12 +1085,16 @@ pub(super) fn reuse_fixed_reads(m: &mut Module) -> bool {
     };
     let mut changed = false;
     for (first, later) in windows.into_iter().take(MOST_WINDOWS) {
+        let mut after = limit;
         let kept = m.checked_rewrite(|m| {
             join_fixed_reads(m, &cfg, &pinned, first, &later)
-                && peaks(m).is_some_and(|(regs, values)| regs <= limit.0 && values <= limit.1)
+                && peaks(m).is_some_and(|(regs, values)| {
+                    after = (regs, values);
+                    regs <= limit.0 && values <= limit.1
+                })
         });
         if kept {
-            limit = peaks(m).unwrap_or(limit);
+            limit = after;
             changed = true;
         }
     }

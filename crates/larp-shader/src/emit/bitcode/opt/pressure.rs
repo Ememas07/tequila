@@ -118,18 +118,18 @@ pub(in crate::emit::bitcode) fn keeps_occupancy(before: usize, after: usize) -> 
 
 /// Per block: the peak of [`Pressure`] in half registers (`None`: an empty module).
 pub(in crate::emit::bitcode) fn block_register_peaks(m: &Module) -> Option<Vec<usize>> {
-    Pressure::new(m).map(|p| p.peaks)
+    Pressure::analyze_with(m, false, false, false).map(|p| p.peaks)
 }
 
 pub(in crate::emit::bitcode) fn widening_peaks(m: &Module) -> Option<Vec<usize>> {
-    Pressure::analyze(m, true).map(|p| p.peaks)
+    Pressure::analyze_with(m, true, false, false).map(|p| p.peaks)
 }
 
 /// The most SSA values live at once, one per value whatever its type
 /// (predicates and aggregates included): the scalar estimate the late
 /// passes and the offline audits read beside the half-register peak.
 pub(in crate::emit::bitcode) fn scalar_peak(m: &Module) -> Option<usize> {
-    Pressure::analyze_with(m, false, true).map(|p| p.peak)
+    Pressure::analyze_with(m, false, true, false).map(|p| p.peak)
 }
 
 pub(super) const HOT_WINDOW: usize = 24 * HALF_REG;
@@ -140,9 +140,19 @@ pub(super) struct Use {
     pub instruction: Option<u32>,
 }
 
+/// The numbers of the bits set in a row of them.
+fn set_bits(row: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    row.iter().enumerate().flat_map(|(w, &bits)| {
+        let next = |bits: u64| (bits != 0).then_some(bits);
+        std::iter::successors(next(bits), move |&b| next(b & (b - 1)))
+            .map(move |b| w * 64 + b.trailing_zeros() as usize)
+    })
+}
+
 /// Half-register liveness of reachable SSA values. Point k is just before
 /// body[k], with a final point for the terminator. PHIs consume their
 /// incoming operands at the predecessor terminator, not at the join.
+/// `uses`, `live_in` and `spans` are filled by [`Pressure::new`] only.
 pub(super) struct Pressure {
     pub tree: Tree,
     pub defs: Vec<usize>,
@@ -157,15 +167,12 @@ pub(super) struct Pressure {
 
 impl Pressure {
     pub fn new(m: &Module) -> Option<Self> {
-        Self::analyze(m, false)
+        Self::analyze_with(m, false, false, true)
     }
 
-    fn analyze(m: &Module, scalarize_loads: bool) -> Option<Self> {
-        Self::analyze_with(m, scalarize_loads, false)
-    }
-
-    /// `units`: weigh every value 1 (see [`scalar_peak`]).
-    fn analyze_with(m: &Module, scalarize_loads: bool, units: bool) -> Option<Self> {
+    /// `units`: weigh every value 1 (see [`scalar_peak`]). `places`: note
+    /// where each value is read and lives too, not only the counts.
+    fn analyze_with(m: &Module, scalarize_loads: bool, units: bool, places: bool) -> Option<Self> {
         if m.blocks.is_empty() {
             return None;
         }
@@ -176,25 +183,29 @@ impl Pressure {
         let demanded = |i: u32| live.as_ref().is_none_or(|v| v[i as usize]);
         let n = m.blocks.len();
         let mut defs = vec![usize::MAX; m.insts.len()];
-        let mut uses = vec![Vec::new(); m.insts.len()];
+        let noted = |on: bool| if on { m.insts.len() } else { 0 };
+        let mut uses = vec![Vec::new(); noted(places || scalarize_loads)];
         for &b in &tree.order {
             for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
                 defs[i as usize] = b;
             }
         }
 
-        let mut edge = vec![BTreeSet::new(); n];
-        let mut local = vec![BTreeSet::new(); n];
+        let mut edge = Vec::new();
+        let mut local = Vec::new();
         for &b in &tree.order {
             let block = &m.blocks[b];
             let mut note = |v, at: usize, instruction| {
                 if let V::Inst(i) = v {
-                    uses[i as usize].push(Use {
-                        block: at,
-                        instruction,
-                    });
+                    // (without `places` only the readers of loads are asked for)
+                    if places || scalarize_loads && matches!(m.insts[i as usize].op, Op::Call(..)) {
+                        uses[i as usize].push(Use {
+                            block: at,
+                            instruction,
+                        });
+                    }
                     if defs[i as usize] != at {
-                        local[at].insert(i);
+                        local.push((at, i));
                     }
                 }
             };
@@ -214,25 +225,62 @@ impl Pressure {
                         if tree.idom[pred] != usize::MAX {
                             note(v, pred, None);
                             if let V::Inst(source) = v {
-                                edge[pred].insert(source);
+                                edge.push((pred, source));
                             }
                         }
                     }
                 }
             }
         }
-        let mut live_in = local;
-        let mut live_out = edge;
+        // Only a value read in another block or on an edge can be live where
+        // a block begins or ends. Those are numbered, and a block's set of
+        // them is a row of bits: a value can live through many blocks, and
+        // trials ask for the peaks of a whole module again and again.
+        let mut number = vec![usize::MAX; m.insts.len()];
+        let mut crossing = Vec::new();
+        for &(_, i) in local.iter().chain(&edge) {
+            if number[i as usize] == usize::MAX {
+                number[i as usize] = crossing.len();
+                crossing.push(i);
+            }
+        }
+        let words = crossing.len().div_ceil(64);
+        let row = |b: usize| b * words..(b + 1) * words;
+        let place = |b: usize, i: u32| {
+            let at = number[i as usize];
+            (b * words + at / 64, 1u64 << (at % 64))
+        };
+        let mut live_in = vec![0u64; n * words];
+        let mut live_out = vec![0u64; n * words];
+        for (b, i) in local {
+            let (w, bit) = place(b, i);
+            live_in[w] |= bit;
+        }
+        for (b, i) in edge {
+            let (w, bit) = place(b, i);
+            live_out[w] |= bit;
+        }
+        // By block: all but the values it makes itself.
+        let mut others = vec![u64::MAX; n * words];
+        for &i in &crossing {
+            if defs[i as usize] != usize::MAX {
+                let (w, bit) = place(defs[i as usize], i);
+                others[w] &= !bit;
+            }
+        }
         loop {
             let mut changed = false;
             for &b in tree.order.iter().rev() {
+                let out = &mut live_out[row(b)];
                 for &s in successors(m.blocks[b].term).iter() {
-                    live_out[b].extend(&live_in[s]);
-                }
-                for &i in &live_out[b] {
-                    if defs[i as usize] != b {
-                        changed |= live_in[b].insert(i);
+                    for (o, &i) in out.iter_mut().zip(&live_in[row(s)]) {
+                        *o |= i;
                     }
+                }
+                for ((i, &o), &other) in live_in[row(b)].iter_mut().zip(&*out).zip(&others[row(b)]) {
+                    let now = *i | (o & other);
+                    changed |= now != *i;
+                    *i = now;
                 }
             }
             if !changed {
@@ -283,7 +331,7 @@ impl Pressure {
                 }
             }
         }
-        let mut spans = vec![Vec::new(); m.insts.len()];
+        let mut spans = vec![Vec::new(); noted(places)];
         let mut peaks = vec![0; n];
         let mut points = vec![Vec::new(); n];
         let mut ends = vec![0; m.insts.len()];
@@ -301,8 +349,8 @@ impl Pressure {
                     ends[i] = end.max(ends[i]);
                 }
             };
-            for &i in &live_out[b] {
-                note(V::Inst(i), last);
+            for at in set_bits(&live_out[row(b)]) {
+                note(V::Inst(crossing[at]), last);
             }
             if let Some(Term::CondBr(v, _, _)) = block.term {
                 note(v, last);
@@ -318,7 +366,9 @@ impl Pressure {
                     let w = weights[i] as isize;
                     delta[start] += w;
                     delta[end] -= w;
-                    spans[i].push((b, start..end));
+                    if places {
+                        spans[i].push((b, start..end));
+                    }
                 }
             };
             for (at, &i) in block.body.iter().enumerate() {
@@ -343,6 +393,8 @@ impl Pressure {
             peaks[b] = *points[b].iter().max().unwrap();
         }
         let peak = *peaks.iter().max().unwrap();
+        let members = |b: usize| set_bits(&live_in[row(b)]).map(|at| crossing[at]).collect();
+        let live_in = if places { (0..n).map(members).collect() } else { Vec::new() };
         Some(Self {
             tree,
             defs,
@@ -653,4 +705,67 @@ fn scalar_peak_counts_predicates_the_register_peak_leaves_out() {
     // `x` and `c` cross into `next`: one register, two values.
     assert_eq!(Pressure::new(&m).unwrap().peak, HALF_REG);
     assert_eq!(scalar_peak(&m), Some(2));
+}
+
+/// Of random programs, with loops and joins: a value is live wherever a walk
+/// back from one of its reads passes on the way to the block that makes it.
+#[test]
+fn liveness_is_what_a_walk_back_from_each_read_finds() {
+    for seed in 1..=200 {
+        let m = super::pr3145_tests::random_program(seed);
+        let p = Pressure::new(&m).unwrap();
+        let reached = |b: usize| p.tree.idom[b] != usize::MAX;
+        // (value, block, point): the last point the read needs it at.
+        let mut reads = Vec::new();
+        for b in (0..m.blocks.len()).filter(|&b| reached(b)) {
+            let block = &m.blocks[b];
+            let mut read = |v, b, point| {
+                if let V::Inst(i) = v {
+                    reads.push((i, b, point));
+                }
+            };
+            for (at, &i) in block.body.iter().enumerate() {
+                for_each_operand(&m.insts[i as usize].op, |v| read(v, b, at));
+            }
+            if let Some(Term::CondBr(v, _, _)) = block.term {
+                read(v, b, block.body.len());
+            }
+            for &i in &block.phis {
+                let Op::Phi(incoming) = &m.insts[i as usize].op else { unreachable!() };
+                for &(v, from) in incoming.iter().filter(|(_, from)| reached(*from)) {
+                    read(v, from, m.blocks[from].body.len());
+                }
+            }
+        }
+        let mut live_in = vec![BTreeSet::new(); m.blocks.len()];
+        let mut live_out = live_in.clone();
+        for &(i, b, _) in &reads {
+            let mut work = vec![b];
+            while let Some(b) = work.pop() {
+                if p.defs[i as usize] != b && live_in[b].insert(i) {
+                    for &above in &p.tree.preds[b] {
+                        live_out[above].insert(i);
+                        work.push(above);
+                    }
+                }
+            }
+        }
+        assert_eq!(p.live_in, live_in, "seed {seed}");
+        let (mut most, mut values) = (0, 0);
+        for &b in &p.tree.order {
+            let body = &m.blocks[b].body;
+            for point in 0..=body.len() {
+                let mut live = live_out[b].clone();
+                live.extend(reads.iter().filter(|r| r.1 == b && r.2 >= point).map(|r| r.0));
+                live.retain(|i| !body[point..].contains(i));
+                let sum: usize = live.iter().map(|&i| weight(&m, m.insts[i as usize].ty)).sum();
+                assert_eq!(p.points[b][point], sum, "seed {seed}, block {b}, point {point}");
+                (most, values) = (most.max(sum), values.max(live.len()));
+            }
+        }
+        assert_eq!(p.peak, most);
+        // The counts alone are the same without the places.
+        assert_eq!(block_register_peaks(&m), Some(p.peaks));
+        assert_eq!(scalar_peak(&m), Some(values));
+    }
 }

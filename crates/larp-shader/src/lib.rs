@@ -96,6 +96,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/lanes.rs"),
         include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
         include_str!("emit/bitcode/opt/pressure.rs"),
+        include_str!("emit/bitcode/opt/promoted_rows.rs"),
         include_str!("emit/bitcode/opt/trial.rs"),
         include_str!("emit/bitcode/opt/widen.rs"),
         // A single-wave compute group with a divergent loop barrier can need

@@ -330,12 +330,15 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
 /// every other user-data read of a graphics stage adds it to its row
-/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// (`lower.rs` `user_at`, `user_zero_wanted`), and so does every read of a table's
+/// constant buffer promoted to a root CBV ([`Shader::row_zero`]), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
-/// programs of mesh-shader pipelines (objects drawn black or flashing). The
-/// same rows read at an unknown row are always right. Ported from LarpCity #2811.
+/// programs of mesh-shader pipelines (objects drawn black or flashing), and of
+/// promoted constant buffers (clothing, facades and shadows that flicker). The
+/// same rows read at an unknown row are always right. Ported from LarpCity #2811
+/// and VODKA v0.9.0 (b66448fd9, #3894), GPL-3.0-or-later.
 pub const USER_ZERO: u32 = 0x10a;
 /// `RootType::Other` code of a packed 32-bit user-data dword holding 2-bit
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16
@@ -445,6 +448,9 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
+    /// The index of the [`USER_ZERO`] dword that [`Self::finish`] adds to the row of
+    /// every read of a promoted constant buffer (none: the code names the rows).
+    pub row_zero: Option<u32>,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -559,6 +565,7 @@ impl Shader {
             mesh: None,
             geometry: None,
             user_data: 0,
+            row_zero: None,
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
@@ -1270,6 +1277,12 @@ impl Shader {
                 self.flags |= flags::EARLY_DEPTH;
             }
         }
+        // After the passes, which share, join and place constant reads by the rows the code names.
+        if let Some(index) = self.row_zero
+            && self.m.reads_promoted_rows()
+        {
+            self.hide_promoted_rows(index);
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1833,6 +1846,18 @@ impl Shader {
             && !used.uav_writes
             && !used.rovs
             && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
+    /// Adds user-data dword `index`, the host's zero, to the row of every read of a promoted
+    /// constant buffer ([`USER_ZERO`]).
+    pub fn hide_promoted_rows(&mut self, index: u32) {
+        let block = self.entry;
+        let before = self.m.body_len(block);
+        let h = self.user_data_handle();
+        let row = self.m.i32(index / 4);
+        let r = self.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.t.cbuf_ret, 59, &[h, row]);
+        let zero = self.m.extract(block, r, index % 4);
+        self.m.hide_promoted_rows(block, before, zero);
     }
 
     fn fix_user_data_size(&mut self, size: u32) {

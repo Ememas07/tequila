@@ -4763,7 +4763,7 @@ thread_local! {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
 /// and other GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -4774,6 +4774,15 @@ fn user_zero_wanted(stage: HwStage) -> bool {
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
     nvidia && stage != HwStage::Cs
+}
+
+/// `LARP_PROMOTED_ROW_ZERO` (default on; `0`, `off` or `false`: the code names their rows): the
+/// reads of promoted constant buffers and of the quad mask ([`super::quad_mask_ps`]) add the
+/// host's zero too, where [`user_zero_wanted`]. Not in [`crate::SWITCHES`]:
+/// `by_hash::rules_for` keys it, for the programs it can change.
+pub(super) fn promoted_row_zero() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PROMOTED_ROW_ZERO"))
 }
 
 fn vacant_user_word(layout: &[crate::RootParam], end: u32, reads: &BTreeMap<u32, UserData>) -> Option<u32> {
@@ -6935,6 +6944,15 @@ impl<'a> Lower<'a> {
                 .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
                 .count()
                 >= 2;
+        // The title's own root constant buffers go without: no stale read of one is known.
+        if self.s.root_cbvs.iter().any(|r| r.0 >= super::shader::PROMOTED_CBV_BASE)
+            && user_zero_wanted(self.x.native.stage)
+            && promoted_row_zero()
+        {
+            let index = self.host_word_index(RootType::Other(super::shader::USER_ZERO), 0, 0);
+            self.s.user_data = self.s.user_data.max(index + 1);
+            self.s.row_zero = Some(index);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -7435,12 +7453,18 @@ impl<'a> Lower<'a> {
     /// computes when it binds (`root` says what, an `Other` code of
     /// `shader.rs`), placed after the layout's own dwords.
     fn host_word(&mut self, root: RootType, slot: u8, dword: u32) -> V {
+        let index = self.host_word_index(root, slot, dword);
+        self.user_at(index)
+    }
+
+    /// The index of that dword, given one if it has none yet.
+    fn host_word_index(&mut self, root: RootType, slot: u8, dword: u32) -> u32 {
         let known = self
             .user_reads
             .values()
             .find(|u| u.root == root && u.slot == slot && u.dword == dword)
             .map(|u| u.index);
-        let index = match known {
+        match known {
             Some(index) => index,
             None => {
                 let first = self.user_first();
@@ -7473,8 +7497,7 @@ impl<'a> Lower<'a> {
                 );
                 index
             }
-        };
-        self.user_at(index)
+        }
     }
 
     /// User-data dword `index`, loaded in the entry block.
@@ -22868,6 +22891,11 @@ mod s_buffer_load_tests {
     /// clamp (`UMin`), `view_shift` guard (`UMax` or `share_view_shift_bounds`),
     /// and constant byte offset.
     fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
+        inspect_loads(dxil).0
+    }
+
+    /// Those, and the row of each `dx.op.cbufferLoadLegacy.i32` (none: the code computes it).
+    fn inspect_loads(dxil: &[u8]) -> (Vec<RawLoadInfo>, Vec<Option<i64>>) {
         let start = dxil
             .windows(4)
             .position(|w| w == b"BC\xc0\xde")
@@ -22931,6 +22959,7 @@ mod s_buffer_load_tests {
         let mut symtab: HashMap<u32, String> = HashMap::new();
         let mut defs: HashMap<u32, Def> = HashMap::new();
         let mut raw_loads: Vec<(u32, u32)> = Vec::new();
+        let mut cbuffer_rows: Vec<u32> = Vec::new();
         let mut inst_id = 0u32;
 
         while b.pos + 2 <= bc.len() * 8 {
@@ -23015,6 +23044,8 @@ mod s_buffer_load_tests {
                                 let name = symtab.get(&callee).cloned().unwrap_or_default();
                                 if name == "dx.op.rawBufferLoad.f32" {
                                     raw_loads.push((args[2], args[4]));
+                                } else if name == "dx.op.cbufferLoadLegacy.i32" {
+                                    cbuffer_rows.push(args[2]);
                                 }
                                 if !func_void.get(&callee).copied().unwrap_or(false) {
                                     defs.insert(inst_id, Def::Call(name, args));
@@ -23033,7 +23064,8 @@ mod s_buffer_load_tests {
             }
         }
 
-        raw_loads
+        let rows = cbuffer_rows.iter().map(|row| const_int.get(row).copied()).collect();
+        let raw = raw_loads
             .into_iter()
             .map(|(addr_id, mask_id)| {
                 let mask = *const_int.get(&mask_id).expect("constant rawBufferLoad mask") as u8;
@@ -23125,7 +23157,8 @@ mod s_buffer_load_tests {
                     const_offset,
                 }
             })
-            .collect()
+            .collect();
+        (raw, rows)
     }
 
     enum OffsetKind {
@@ -23146,6 +23179,17 @@ mod s_buffer_load_tests {
         offset_kind: OffsetKind,
         resource_heap: bool,
     ) -> Vec<RawLoadInfo> {
+        inspect_raw_f32_loads(&s_buffer_load_dxil(op, count, offset, offset_kind, resource_heap, ResourceType::Srv))
+    }
+
+    fn s_buffer_load_dxil(
+        op: u8,
+        count: u8,
+        offset: u32,
+        offset_kind: OffsetKind,
+        resource_heap: bool,
+        kind: ResourceType,
+    ) -> Vec<u8> {
         // s0..s3: root constants (s0 = dynamic index)
         // s4: UAV output table -> s[8:11]
         // s6: SRV table or ResourceHeap -> s[16:19]
@@ -23185,7 +23229,7 @@ mod s_buffer_load_tests {
         }];
         if !resource_heap {
             used.push(UsedResource {
-                kind: ResourceType::Srv,
+                kind,
                 root: RootType::Table,
                 table_offset_dwords: 0,
                 lower_bound: 0,
@@ -23260,7 +23304,63 @@ mod s_buffer_load_tests {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
-        inspect_raw_f32_loads(&shader.dxil)
+        shader.dxil
+    }
+
+    fn with_user_zero<T>(wanted: bool, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_USER_ZERO.set(self.0);
+            }
+        }
+        let _restore = Restore(super::TEST_USER_ZERO.replace(Some(wanted)));
+        f()
+    }
+
+    /// The tests of the rows are adapted from VODKA v0.9.0 (b66448fd9, 1b022a53a),
+    /// GPL-3.0-or-later.
+    #[test]
+    fn promoted_cbv_rows_are_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        let rows = |zero| with_user_zero(zero, || {
+            // A vector of four from row 2 of the table's constant buffer.
+            inspect_loads(&s_buffer_load_dxil(0x0a, 4, 32, OffsetKind::Constant, false, ResourceType::Cbv)).1
+        });
+        let (plain, zeroed) = (rows(false), rows(true));
+        // Without the zero the code names row 2: what NVIDIA's driver may answer stale.
+        assert!(plain.contains(&Some(2)), "{plain:?}");
+        // With it the one row the code still names is the zero's own, for the title's user
+        // data and for the promoted rows.
+        let named: Vec<i64> = zeroed.iter().flatten().copied().collect();
+        assert!(matches!(named[..], [_]) || matches!(named[..], [a, b] if a == b), "{zeroed:?}");
+        // Its loads are the only ones more: a row's dwords still share one.
+        assert_eq!(zeroed.len(), plain.len() + named.len(), "{plain:?} {zeroed:?}");
+    }
+
+    #[test]
+    fn the_quad_mask_row_is_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        // A container whose one part, `OSG1`, writes SV_Position (float4) at row 0.
+        let mut part: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        for v in [1, 44 + part.len() as u32, 1, 36] {
+            first.extend(v.to_le_bytes());
+        }
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+        let emit = |zero| with_user_zero(zero, || crate::emit::quad_mask_ps(&first).unwrap());
+        let (plain, zeroed) = (emit(false), emit(true));
+        assert_eq!(inspect_loads(&plain.dxil).1, [Some(0)]);
+        assert_eq!(inspect_loads(&zeroed.dxil).1, [Some(0), None]);
+        let dwords = |h: &crate::emit::HostShader| h.user_data.iter().map(|u| (u.index, u.root)).collect::<Vec<_>>();
+        let (mask, zero) = (RootType::Other(super::super::shader::USER_QUAD_MASK), RootType::Other(super::super::shader::USER_ZERO));
+        assert_eq!(dwords(&plain), [(0, mask)]);
+        assert_eq!(dwords(&zeroed), [(0, mask), (1, zero)]);
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut zeroed.dxil.clone()).expect("DXIL validation failed");
+        }
     }
 
     #[test]

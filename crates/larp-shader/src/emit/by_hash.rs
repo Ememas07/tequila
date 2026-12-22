@@ -1428,6 +1428,42 @@ fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
+/// The asphalt road's material pixel program, whose layers' normals take gradients made above
+/// their branches (`bitcode::opt` `road_normal_gradients`).
+pub(super) const ROAD_MATERIAL: u64 = 0xd4f7_cbbb_f181_e452;
+
+/// [`rules_for`]'s tag of [`road_gradients_of`].
+const ROAD_GRADIENTS_TAG: u64 = u64::from_le_bytes(*b"roadgrad");
+/// [`rules_for`]'s tag of the programs whose reads of promoted constant buffers would add the
+/// host's zero, but for `LARP_PROMOTED_ROW_ZERO=0`.
+const NAMED_ROWS_TAG: u64 = u64::from_le_bytes(*b"rownamed");
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether `LARP_ROAD_GRADIENTS` is on.
+    pub(super) static TEST_ROAD_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether program `h` is [`ROAD_MATERIAL`] and `LARP_ROAD_GRADIENTS` is `1`, `on`, `true` or
+/// `yes`: off until the road's picture and card time are compared. Not in [`crate::SWITCHES`]:
+/// [`rules_for`] keys it, for this one program.
+fn road_gradients_of(h: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if h != ROAD_MATERIAL {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_ROAD_GRADIENTS.get() {
+        return on;
+    }
+    *ON.get_or_init(|| super::lower::env_opt_in("LARP_ROAD_GRADIENTS"))
+}
+
+/// [`road_gradients_of`] the current program.
+pub(super) fn road_gradients() -> bool {
+    road_gradients_of(current_hash())
+}
+
 /// [`rules_for`]'s tag of a program that leaves the cautious stall guard out ([`loops_open_of`]):
 /// a number of its own, apart from every other tag and sub-tag of the digest.
 const LOOPS_OPEN_TAG: u64 = 0x6c6f_6f70_735f_6f70;
@@ -1452,8 +1488,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>) -> [u8; 32] {
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
-    let mut any = super::translated_program(c)
-        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    let program = super::translated_program(c);
+    let mut any = program.as_ref().is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    if !super::lower::promoted_row_zero() && program.is_ok_and(|p| super::lower::user_zero_wanted(p.stage)) {
+        f.u64(NAMED_ROWS_TAG);
+        any = true;
+    }
+    if road_gradients_of(h) {
+        f.u64(ROAD_GRADIENTS_TAG);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     let r = rules(c);
     if r != Rules::default() {
@@ -2526,6 +2570,23 @@ mod wave5_tests {
             }
             assert_eq!(rules_for_tune(&container, h ^ 1, None), NO_RULES);
         }
+    }
+
+    #[test]
+    fn the_road_switch_keys_only_its_program() {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24] = 32;
+        let container = Container::parse(&bytes).unwrap();
+        let keys = |on| {
+            TEST_ROAD_GRADIENTS.set(Some(on));
+            let keys = [ROAD_MATERIAL, ROAD_MATERIAL ^ 1].map(|h| rules_for_tune(&container, h, None));
+            TEST_ROAD_GRADIENTS.set(None);
+            keys
+        };
+        let (off, on) = (keys(false), keys(true));
+        assert_ne!(on[0], off[0]);
+        assert_eq!(on[1], off[1]);
     }
 
     #[test]
