@@ -2725,7 +2725,12 @@ fn streamline_frame(
         static MENU_ASIDE: AtomicU64 = AtomicU64::new(0);
         return off(&MENU_ASIDE, "menu");
     }
-    let Some(inputs) = inputs else { return untagged(&NO_INPUTS, "no_inputs") };
+    let Some(inputs) = inputs else {
+        let shown = untagged(&NO_INPUTS, "no_inputs");
+        // (Behind it: Streamline has DLSS-G's options by now.)
+        slfg::make_ahead(&mut side, finished, host, swap_chain, (window, format));
+        return shown;
+    };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return untagged(&NO_CAMERA, "no_camera");
     };
