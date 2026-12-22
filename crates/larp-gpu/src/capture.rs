@@ -299,6 +299,10 @@ fn pq_to_nits(v: f32) -> f32 {
     10_000.0 * (num / den).powf(1.0 / M1)
 }
 
+/// [`pq_to_nits`] of each 10-bit code: a frame has millions of them.
+static PQ_NITS: std::sync::LazyLock<Vec<f32>> =
+    std::sync::LazyLock::new(|| (0..1024).map(|code| pq_to_nits(code as f32 / 1023.0)).collect());
+
 fn linear_to_srgb_u8(v: f32) -> u8 {
     let c = v.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
@@ -321,9 +325,7 @@ fn decode_rgb(pixel: &[u8], fmt: PixelFormat) -> [u8; 3] {
         PixelFormat::Rgb10A2Hdr10 { paper_white } => {
             let w = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
             let norm = 1.0 / paper_white.max(80.0);
-            let r = pq_to_nits((w & 0x3FF) as f32 / 1023.0) * norm;
-            let g = pq_to_nits(((w >> 10) & 0x3FF) as f32 / 1023.0) * norm;
-            let b = pq_to_nits(((w >> 20) & 0x3FF) as f32 / 1023.0) * norm;
+            let [r, g, b] = [w, w >> 10, w >> 20].map(|code| PQ_NITS[(code & 0x3FF) as usize] * norm);
             // ITU-R BT.2020 linear -> BT.709 linear, then Reinhard roll-off and sRGB OETF.
             let r709 = (1.660_491 * r - 0.587_641 * g - 0.072_850 * b).max(0.0);
             let g709 = (-0.124_550 * r + 1.132_900 * g - 0.008_349 * b).max(0.0);
@@ -357,7 +359,10 @@ fn save_as_fmt(name: &str, width: u32, height: u32, pitch: usize, fmt: PixelForm
     save_png(folder.join(format!("{name}.png")), width, height, pitch, fmt, rows, step, false);
 }
 
-/// Encodes rows to an 8-bit RGB PNG at `path` on a background thread.
+/// Encodes rows to an 8-bit RGB PNG at `path`. Only the rows are taken here;
+/// a thread of its own reads their colours, compresses and writes: on the
+/// presenting thread that held the game up, most of a second for the light
+/// of a large HDR picture.
 fn save_png(
     path: PathBuf,
     width: u32,
@@ -369,17 +374,23 @@ fn save_png(
     notify: bool,
 ) {
     let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
-    // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    // Every `step`-th row, without the padding between them.
+    let mut kept = Vec::with_capacity(width as usize * 4 * h as usize);
     for y in 0..h as usize {
-        raw.push(0);
         let row = &rows[(step * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(step * x).min(width as usize - 1) * 4..][..4];
-            raw.extend_from_slice(&decode_rgb(p, fmt));
-        }
+        kept.extend_from_slice(&row[..width as usize * 4]);
     }
     let write = move || {
+        // Filter byte 0 per row, then RGB of every `step`-th pixel.
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for row in kept.chunks_exact(width as usize * 4) {
+            raw.push(0);
+            for x in 0..w as usize {
+                let p = &row[(step * x).min(width as usize - 1) * 4..][..4];
+                raw.extend_from_slice(&decode_rgb(p, fmt));
+            }
+        }
+        drop(kept);
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         let mut header = Vec::new();
         header.extend(w.to_be_bytes());
@@ -398,8 +409,8 @@ fn save_png(
         }
         match std::fs::write(&path, png) {
             Ok(()) => {
-                tracing::info!(path = %path.display(), "capture: picture saved");
                 if notify {
+                    tracing::info!(path = %path.display(), "capture: picture saved");
                     let is_hdr = matches!(fmt, PixelFormat::Rgb10A2Hdr10 { .. });
                     let badge = if is_hdr { "HDR" } else { "PNG" };
                     let label = format_toast_path(&path);
@@ -408,6 +419,8 @@ fn save_png(
                     {
                         std::thread::sleep(std::time::Duration::from_secs(4));
                     }
+                } else {
+                    tracing::trace!(path = %path.display(), "capture: picture saved");
                 }
             }
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
