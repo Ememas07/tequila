@@ -3533,6 +3533,21 @@ impl Shadow {
         self.lines.is_some()
     }
 
+    /// Whether a descriptor slot shows this copy that keeps the buffer
+    /// `buffer` (its COM pointer) and of it the slab slice `slice`
+    /// (`crate::directslab::DirectLease::key`): the copy's own buffer, or
+    /// one with its bytes on another element grid ([`Shadow::on_element`]).
+    pub(crate) fn shown_by(&self, buffer: usize, slice: Option<usize>) -> bool {
+        use windows::core::Interface;
+        if self.buffer.as_raw() as usize == buffer {
+            return self.direct_slab.as_ref().map(crate::directslab::DirectLease::key) == slice;
+        }
+        self.lines.as_ref().is_some_and(|lines| {
+            let made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
+            made.iter().any(|(_, alias)| alias.as_raw() as usize == buffer)
+        })
+    }
+
     /// A host buffer showing the copy's bytes in which title address
     /// `address` lies a whole number of `element`s from the buffer's first
     /// byte: the buffer, the offset of `address` in it, and its bytes.

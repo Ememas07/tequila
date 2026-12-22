@@ -487,6 +487,96 @@ pub(crate) fn retry_paging_slots() {
     }
 }
 
+/// The wait of a title slot whose memory another host copy answers for now,
+/// before the slot is made again ([`HostHeap::follow_copy`]): until no list
+/// runs any more that was recorded before the pass that first brought the
+/// other copy up to date. Such a list could read the slot, and with it
+/// bytes the copy does not hold yet.
+#[derive(Clone, Copy)]
+struct Follow {
+    /// The copy the slot waits for (`crate::shadow::Shadow::id`).
+    copy: u64,
+    /// The frame a heap pass last found it waiting in.
+    seen: u64,
+    /// From this frame on those lists have been sent.
+    sent: u64,
+    /// The last submission started by then.
+    until: Option<u64>,
+}
+
+/// The title slots in that wait, by heap and slot.
+struct Following {
+    waits: std::collections::BTreeMap<PagingKey, Follow>,
+    /// The frame waits no pass asks about were last dropped in.
+    swept: u64,
+}
+
+static FOLLOWING: Mutex<Following> = Mutex::new(Following::new());
+
+/// Frames after which a wait no heap pass asked about is dropped: the title
+/// wrote the slot's record meanwhile, or let the heap go.
+const FOLLOW_FORGET: u64 = 8;
+
+/// `LARP_HEAP_SLOT_FOLLOW` (on unless `0`, `off`, `false` or `no`): a buffer
+/// view's slot is made again when its memory gets another host copy
+/// ([`HostHeap::follow_copy`]). Read once.
+fn slots_follow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::abtest::pick("LARP_HEAP_SLOT_FOLLOW", *ON.get_or_init(|| crate::optimization("LARP_HEAP_SLOT_FOLLOW")))
+}
+
+impl Following {
+    const fn new() -> Self {
+        Self { waits: std::collections::BTreeMap::new(), swept: 0 }
+    }
+
+    /// Whether the wait of slot `key` for the copy `copy` is over at `frame`,
+    /// with the swap chain's `buffers` and the submissions started and
+    /// finished (`crate::host::submissions`). As a piece's storage waits
+    /// (`crate::pieces`): the lists recorded a frame or two earlier are sent
+    /// first, then what was sent by then finishes. Another copy than the one
+    /// it waited for begins the wait anew.
+    fn due(&mut self, key: PagingKey, copy: u64, frame: u64, buffers: u64, (started, finished): (u64, u64)) -> bool {
+        if self.swept != frame {
+            self.swept = frame;
+            self.waits.retain(|_, wait| frame.saturating_sub(wait.seen) <= FOLLOW_FORGET);
+        }
+        let anew = Follow { copy, seen: frame, sent: frame.saturating_add(buffers.max(3)), until: None };
+        let wait = self.waits.entry(key).or_insert(anew);
+        if wait.copy != copy {
+            *wait = anew;
+        }
+        wait.seen = frame;
+        let due = frame >= wait.sent && *wait.until.get_or_insert(started) <= finished;
+        if due {
+            self.waits.remove(&key);
+        }
+        due
+    }
+}
+
+/// Title slot `index` was made again and shows the copy of `[address,
+/// address + len)` now (`empty`: it showed nothing before). Counted, and
+/// said at 1, 2, 4, 8 ...: without it a shader that picks the slot would have
+/// read old bytes until the title wrote the record again. (Whether one still
+/// picks it is not known here: the title may have let go of the memory.)
+#[cold]
+fn followed(index: u32, address: u64, len: u64, empty: bool) {
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            slot = index,
+            address = format_args!("{address:#x}"),
+            len,
+            empty,
+            "buffer views picked by index: the memory of a slot's view had another host copy than the one the slot \
+             showed, made again (said at 1, 2, 4, 8 ...)"
+        );
+    }
+}
+
 /// The title slot making on this thread ([`HostHeap::make_from`]) and
 /// whether a texture of it is still paging in ([`settle_view`]).
 #[derive(Default)]
@@ -3838,7 +3928,78 @@ impl HostHeap {
         index: u32,
         handle: u64,
     ) -> (Mirrored, Option<WatchedBufferCopy>) {
-        self.make_from_inner(index, handle, By::HeapPass, false, None, true)
+        let (made, watched) = self.make_from_inner(index, handle, By::HeapPass, false, None, true);
+        match made {
+            // (With the copy given the slot was made on it just now.)
+            Mirrored::Resolved(Some(view)) if watched.is_none() && slots_follow() => {
+                self.follow_copy(index, handle, view)
+            }
+            made => (made, watched),
+        }
+    }
+
+    /// The heap pass's answer for slot `index`, whose record stands and
+    /// names `view`: the copy that answers for the view's memory now, as
+    /// [`buffer_copy_watched`] gives it, with the slot made again where it
+    /// shows another one.
+    ///
+    /// The copy can change under a record that stands: the title registers
+    /// or releases a buffer there, a window of loose memory is cut where the
+    /// GPU's buffer begins, a copy moves into the card's memory. From then on
+    /// the pass brings the new copy up to date and lets go of the old one,
+    /// whose buffer the slot went on showing with the bytes of that moment
+    /// (or nothing, if there was no copy when it was made) until the title
+    /// wrote the record again: for an object it loads once, until the next
+    /// load. The slot waits first ([`Follow`]), so no list reads the new copy
+    /// before it holds the title's bytes.
+    fn follow_copy(&self, index: u32, handle: u64, view: View) -> (Mirrored, Option<WatchedBufferCopy>) {
+        let found = match buffer_copy_watched(&view) {
+            Ok(Some(found)) => found,
+            Ok(None) => return (Mirrored::Resolved(Some(view)), None),
+            // No memory for its copy now. The pass keeps nothing of the slot
+            // then, so no change of its memory names it: it is looked at
+            // again at the next pass.
+            Err(_) => {
+                queue_buffer_change(&self.changed, index, None);
+                return (Mirrored::Resolved(Some(view)), None);
+            }
+        };
+        let Some((copy, address, len)) = &found.0 else {
+            return (Mirrored::Resolved(Some(view)), Some(found));
+        };
+        if self.shows_copy(index, copy) {
+            return (Mirrored::Resolved(Some(view)), Some(found));
+        }
+        let due = FOLLOWING.lock().unwrap_or_else(|e| e.into_inner()).due(
+            (self.paging_id, index),
+            copy.id(),
+            crate::frame::current(),
+            crate::slotfree::swap_buffers(),
+            crate::host::submissions(),
+        );
+        if !due {
+            queue_buffer_change(&self.changed, index, None);
+            return (Mirrored::Resolved(Some(view)), Some(found));
+        }
+        let empty = !self.kept_title.contains(index);
+        let again = self.make_from_inner(index, handle, By::HeapPass, true, None, true);
+        // (A view the host refuses shows nothing still.)
+        if self.shows_copy(index, copy) {
+            followed(index, *address, *len, empty);
+        }
+        again
+    }
+
+    /// Whether host slot `index` shows the host copy `copy`; not if it
+    /// shows nothing.
+    fn shows_copy(&self, index: u32, copy: &crate::shadow::Shadow) -> bool {
+        use windows::core::Interface;
+        let shown = self.kept.get(index as usize).and_then(|kept| {
+            let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = kept.as_ref()?;
+            Some((kept.resource.as_raw() as usize, kept.lease.as_ref().map(crate::directslab::DirectLease::key)))
+        });
+        shown.is_some_and(|(buffer, slice)| copy.shown_by(buffer, slice))
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -8133,6 +8294,32 @@ mod tests {
         assert!(Mirrored::Resolved(None).recorded_view().is_none());
         let live = Mirrored::Resolved(Some(View::Constant(256, 64)));
         assert!(matches!(live.recorded_view(), Some(View::Constant(256, 64))));
+    }
+
+    #[test]
+    fn a_slot_follows_another_copy_once_the_lists_from_before_have_run() {
+        let mut following = Following::new();
+        let waiting = |f: &Following| f.waits.keys().copied().collect::<Vec<_>>();
+        let (slot, elsewhere) = ((1, 7), (2, 7));
+        assert!(!following.due(slot, 40, 100, 2, (50, 50)));
+        assert!(!following.due(slot, 40, 102, 2, (60, 60)));
+        // Yet another copy: the wait for it begins when it is found.
+        assert!(!following.due(slot, 41, 103, 2, (63, 63)));
+        assert!(!following.due(elsewhere, 41, 104, 4, (66, 66)));
+        // Three frames on the lists from before are sent; 72 is the last.
+        assert!(!following.due(slot, 41, 106, 2, (72, 70)));
+        assert!(!following.due(slot, 41, 107, 2, (75, 71)));
+        // (With four buffers a list may be sent a frame later.)
+        assert!(!following.due(elsewhere, 41, 107, 4, (75, 75)));
+        assert!(following.due(slot, 41, 108, 2, (78, 72)));
+        assert_eq!(waiting(&following), [elsewhere]);
+        assert!(following.due(elsewhere, 41, 108, 4, (78, 78)));
+        assert!(waiting(&following).is_empty());
+        // A wait that ended another way counts for nothing later.
+        assert!(!following.due(slot, 41, 200, 2, (300, 300)));
+        assert!(!following.due(elsewhere, 41, 201 + FOLLOW_FORGET, 2, (330, 330)));
+        assert_eq!(waiting(&following), [elsewhere]);
+        assert!(!following.due(slot, 41, 202 + FOLLOW_FORGET, 2, (333, 333)));
     }
 
     #[test]
