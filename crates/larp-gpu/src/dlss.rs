@@ -1221,6 +1221,15 @@ struct Context {
     xess: Option<crate::xess::Context>,
 }
 
+/// The contexts the title has now.
+static OPEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title has an upscaler context, so that a frame may come that
+/// is dispatched through one.
+fn has_context() -> bool {
+    OPEN.load(Relaxed) != 0
+}
+
 /// Since the start: features made and released, the detour's answers that
 /// were not the title's.
 static CREATED: AtomicU64 = AtomicU64::new(0);
@@ -1396,6 +1405,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    OPEN.fetch_add(1, Relaxed);
     code
 }
 
@@ -1423,6 +1433,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     sanitize::clear();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
+    OPEN.fetch_sub(1, Relaxed);
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
 }

@@ -569,6 +569,13 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT, store: bool, sample: bool)
                 && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0))
 }
 
+/// Whether the device takes our passes' views of `picture`.
+fn takes(device: &ID3D12Device, picture: Picture) -> bool {
+    usable(device, picture.view, false, false)
+        && usable(device, picture.store, true, false)
+        && usable(device, PROXY_FORMAT, true, true)
+}
+
 /// Lower bound for the two proxy-sized textures and full-size resolve.
 /// NGX can still refuse creation if its own allocations do not fit.
 fn texture_bytes(size: [u32; 2], work: [u32; 2]) -> u64 {
@@ -944,6 +951,8 @@ struct State {
     /// the frame before this one.
     gap: bool,
     failures: u32,
+    /// The session marker is on disk for us ([`State::mark`]).
+    marked: bool,
 }
 
 // SAFETY: host objects that are free-threaded, used by whoever holds the lock.
@@ -1232,7 +1241,39 @@ impl State {
             timer: timing::Timer::new(host),
             gap: true,
             failures: 0,
+            marked: false,
         })
+    }
+
+    /// Writes the session marker, if it is not on disk for us yet: before
+    /// the backend's first call, and before the first evaluation after
+    /// [`make_ahead`] took it away. False if it cannot be, and then neural
+    /// rendering is given up.
+    fn mark(&mut self, evidence: &runtime::Evidence) -> bool {
+        if self.marked || !guardrails() {
+            return true;
+        }
+        let Some(run) = RUN.get() else {
+            give_up("Cannot own the NR session lock".into());
+            return false;
+        };
+        if let Err(e) = held(run).arm(&evidence.describe()) {
+            session_error("Cannot persist the NR session marker", e);
+            return false;
+        }
+        self.marked = true;
+        true
+    }
+
+    /// Takes the marker away again: the backend has nothing to do until the
+    /// next [`State::mark`].
+    fn unmark(&mut self) {
+        if std::mem::take(&mut self.marked)
+            && let Some(run) = RUN.get()
+            && let Err(e) = held(run).disarm()
+        {
+            session_error("Cannot clear the NR session marker", e);
+        }
     }
 
     /// Lets go of what lists that have finished named; our fence's value.
@@ -1557,6 +1598,139 @@ pub(crate) fn make_room() {
     }
 }
 
+/// Presents of one picture in a row, with nothing to evaluate, before all
+/// this needs is made for it ([`ask_ahead`]).
+const AHEAD_AFTER: u32 = 60;
+/// What must be free below the card's target for that: the model's own
+/// memory (1.2 GB at 3840x2160) and room for what is still loading.
+const AHEAD_ROOM: u64 = 2 << 30;
+
+/// When to make things ahead, and whether a thread is at it.
+struct Ahead {
+    seen: Option<Made>,
+    presents: u32,
+    /// The activation ([`epoch`]) it was last decided for: once for each.
+    decided: u64,
+    /// A thread makes them now: the presenter must not make them as well.
+    busy: bool,
+}
+
+impl Ahead {
+    const NEW: Self = Self { seen: None, presents: 0, decided: 0, busy: false };
+
+    /// A present with nothing to evaluate, of a picture that needs `made`
+    /// (`None`: of one that is not taken). What to make now, if anything.
+    fn due(&mut self, made: Option<Made>, epoch: u64) -> Option<Made> {
+        if self.busy || self.decided == epoch {
+            return None;
+        }
+        if self.seen != made {
+            self.seen = made;
+            self.presents = 0;
+        }
+        self.presents = self.presents.saturating_add(1);
+        let made = made.filter(|_| self.presents >= AHEAD_AFTER)?;
+        self.decided = epoch;
+        Some(made)
+    }
+}
+
+static AHEAD: Mutex<Ahead> = Mutex::new(Ahead::NEW);
+
+/// The card has [`AHEAD_ROOM`] below its target. No figures: no room known.
+fn room_ahead(memory: Option<crate::cardmem::Figures>) -> bool {
+    memory.is_some_and(|f| f.budget != 0 && f.used.saturating_add(AHEAD_ROOM) <= f.target())
+}
+
+/// A present with no guides and nothing made yet: a menu or a loading
+/// screen. The first frame of the world would wait inside its present for
+/// everything made here (347 to 478 ms at 3840x2160 in the runs measured),
+/// and the title behind it. So once the title has an upscaler context and
+/// has shown the same picture for a while, a thread of its own makes it.
+/// `LARP_NR_AHEAD=0` leaves it to that first frame.
+fn ask_ahead(
+    shown: &HostTexture,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    current: u64,
+    evidence: &'static runtime::Evidence,
+) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::optimization("LARP_NR_AHEAD")) || !super::has_context() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let desc = unsafe { shown.texture.GetDesc() };
+    let made = picture(desc.Format, crate::hdr::hdr_active())
+        .filter(|p| valid_surface(&desc, size, format, *p))
+        .map(|picture| Made { size, work: work_size(size, scale()), picture });
+    let mut ahead = held(&AHEAD);
+    let Some(made) = ahead.due(made, current) else { return };
+    if !room_ahead(crate::cardmem::fresh_figures()) {
+        tracing::info!("DLSS neural rendering: not made ahead, the card has less than 2 GB to spare");
+        return;
+    }
+    ahead.busy = true;
+    drop(ahead);
+    let thread = crate::pipeline::worker_builder()
+        .name("larp-nr-ahead".into())
+        .spawn(move || make_ahead(made, format, evidence));
+    if let Err(error) = thread {
+        tracing::warn!(%error, "DLSS neural rendering: no thread to make it ahead on");
+        held(&AHEAD).busy = false;
+    }
+}
+
+/// Makes everything for `made` and hands it to the presenter once the card
+/// has run the list that makes the feature. NGX is called under its lock and
+/// the list is sent under the submission lock, as from the presenter.
+fn make_ahead(made: Made, format: DXGI_FORMAT, evidence: &'static runtime::Evidence) {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                give_up("Panicked while it was made ahead".into());
+            }
+            held(&AHEAD).busy = false;
+        }
+    }
+    // (Dropped last: until then the presenter makes nothing of its own.)
+    let _done = Done;
+    let start = Instant::now();
+    let Some(host) = crate::host::host() else { return };
+    let mut state = State::new(host);
+    if let Some(s) = &mut state {
+        if takes(&host.device, made.picture) {
+            make(host, s, made, format, evidence);
+        }
+        while s.reap() < s.sent {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Nothing of it runs until the first evaluation: a run that ends
+        // before then did not end in the backend.
+        s.unmark();
+    }
+    let mut presenter = held(&STATE);
+    if presenter.state.is_none()
+        && asked()
+        && PAUSE.load(Relaxed) == 0
+        && GIVEN_UP.get().is_none()
+        && state.as_ref().is_some_and(|s| s.feature.is_some())
+    {
+        NEEDS_CLEANUP.store(true, Relaxed);
+        presenter.state = state.take();
+        tracing::info!(
+            ms = start.elapsed().as_millis() as u64,
+            "DLSS neural rendering: made ahead, before the first frame with depth and motion vectors (LARP_NR_AHEAD)"
+        );
+    }
+    drop(presenter);
+    // Not wanted any more, or not all of it could be made.
+    while state.is_some() {
+        release(&mut state);
+    }
+}
+
 /// Called under the presenter lock. All consumers submit their reads to
 /// the graphics queue before the next resolve can overwrite this surface.
 /// Each consumer retains the resource to its own fence, including when
@@ -1669,7 +1843,7 @@ fn evaluate(
     size: [u32; 2],
     format: DXGI_FORMAT,
     guard: &mut Option<State>,
-    evidence: &runtime::Evidence,
+    evidence: &'static runtime::Evidence,
     enhanced: &mut Option<Arc<HostTexture>>,
 ) {
     let current = epoch();
@@ -1679,6 +1853,11 @@ fn evaluate(
     let inputs = crate::dlssfg::peek_for_nr(current);
     if guard.is_none() && inputs.is_none() {
         NO_INPUTS.fetch_add(1, Relaxed);
+        return ask_ahead(shown, size, format, current, evidence);
+    }
+    if guard.is_none() && held(&AHEAD).busy {
+        // Shown as it is until the thread is done, not waited for.
+        BUSY.fetch_add(1, Relaxed);
         return;
     }
     if guard.is_none() {
@@ -1694,10 +1873,6 @@ fn evaluate(
         s.gap = true;
     }
     let applied = s.resolution.update(scale(), Instant::now());
-    let aside = |s: &mut State, counter: &AtomicU64| {
-        counter.fetch_add(1, Relaxed);
-        s.gap = true;
-    };
     let Some(inputs) = inputs.filter(|i| fresh_dispatch(i.serial, s.last_serial)) else {
         return aside(s, &NO_INPUTS);
     };
@@ -1707,10 +1882,7 @@ fn evaluate(
     let hdr = crate::hdr::hdr_active();
     let kind = picture(desc.Format, hdr).filter(|p| valid_surface(&desc, size, format, *p));
     let Some(kind) = kind.filter(|p| {
-        s.made_for.is_some_and(|m| m.picture == *p)
-            || (usable(&host.device, p.view, false, false)
-                && usable(&host.device, p.store, true, false)
-                && usable(&host.device, PROXY_FORMAT, true, true))
+        s.made_for.is_some_and(|m| m.picture == *p) || takes(&host.device, *p)
     }) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1725,6 +1897,29 @@ fn evaluate(
         }
         return aside(s, &NOT_THIS_PICTURE);
     };
+    let made = Made {
+        size,
+        work: work_size(size, applied),
+        picture: kind,
+    };
+    if s.feature.is_none() || s.made_for != Some(made) {
+        // Evaluated only once the list that makes the feature has run, so
+        // this frame is shown as it is.
+        return make(host, s, made, format, evidence);
+    }
+    apply(host, shown, s, made, inputs, evidence, enhanced)
+}
+
+/// A frame that is not evaluated: the model's history ends here.
+fn aside(s: &mut State, counter: &AtomicU64) {
+    counter.fetch_add(1, Relaxed);
+    s.gap = true;
+}
+
+/// Makes what `s` does not have yet for `made`: our passes, the textures,
+/// the session and the feature, that one on a list of its own.
+fn make(host: &Host, s: &mut State, made: Made, format: DXGI_FORMAT, evidence: &runtime::Evidence) {
+    let Made { size, work, picture: kind } = made;
     if s.pass.is_none() {
         match Pass::new(&host.device) {
             Ok(pass) => s.pass = Some(pass),
@@ -1732,12 +1927,6 @@ fn evaluate(
         }
     }
     let tuning = Tuning::DEFAULT;
-    let work = work_size(size, applied);
-    let made = Made {
-        size,
-        work,
-        picture: kind,
-    };
     if s.made_for != Some(made) {
         // Another picture or working size: the feature and the textures
         // are made again. Asked while the old textures are still resident
@@ -1773,17 +1962,10 @@ fn evaluate(
         }
     }
     if s.feature.is_none() {
-        // Made on a list of its own: it is evaluated only once that list
-        // has run, so this frame is shown as it is.
+        if !s.mark(evidence) {
+            return;
+        }
         if s.session.is_none() {
-            if guardrails() {
-                let Some(run) = RUN.get() else {
-                    return give_up("Cannot own the NR session lock".into());
-                };
-                if let Err(e) = held(run).arm(&evidence.describe()) {
-                    return session_error("Cannot persist the NR session marker", e);
-                }
-            }
             match runtime::Backend::open(host) {
                 Ok(Some(session)) => s.session = Some(Arc::new(session)),
                 Ok(None) => return pause(DIRECT),
@@ -1828,14 +2010,29 @@ fn evaluate(
         );
         s.feature = Some(feature);
         s.gap = true;
-        return;
     }
+}
+
+/// Evaluates the frame with what [`make`] made, on a list of ours.
+fn apply(
+    host: &Host,
+    shown: &HostTexture,
+    s: &mut State,
+    Made { size, work, picture: kind }: Made,
+    inputs: crate::dlssfg::NrInputs,
+    evidence: &runtime::Evidence,
+    enhanced: &mut Option<Arc<HostTexture>>,
+) {
+    let tuning = Tuning::DEFAULT;
     let finished = s.reap();
     let next = s.sent + 1;
     if !slot_available(next, finished) {
         // This frame's views take the slot of the list sent `VIEW_RING`
         // lists before it, which has not run yet.
         return aside(s, &BUSY);
+    }
+    if !s.mark(evidence) {
+        return;
     }
     let (Some(feature), Some(textures)) = (s.feature.as_ref(), s.textures.as_ref()) else {
         return;
@@ -1971,7 +2168,7 @@ fn evaluate(
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::info!(
-                    picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                    picture = format_args!("{}x{} format {}", size[0], size[1], kind.store.0),
                     depth = ?frame_region(&frame, false),
                     motion_vectors = ?frame_region(&frame, true),
                     "DLSS neural rendering: the first frame was evaluated"
@@ -2154,6 +2351,62 @@ mod tests {
             });
             assert!(!path.exists());
             assert!(held(&run).arm("late").is_err());
+        });
+    }
+
+    #[test]
+    fn made_ahead_once_for_an_activation_after_steady_presents_of_one_picture() {
+        let picture = |format| picture(DXGI_FORMAT(format), false).unwrap();
+        let of = |size, format| Some(Made { size, work: size, picture: picture(format) });
+        let (a, b) = (of([128, 128], 24), of([256, 128], 24));
+        let mut ahead = Ahead::NEW;
+        for _ in 1..AHEAD_AFTER {
+            assert_eq!(ahead.due(a, 2), None);
+        }
+        // Another picture, or one not taken, starts the count again.
+        assert_eq!(ahead.due(b, 2), None);
+        assert_eq!(ahead.due(None, 2), None);
+        for _ in 1..AHEAD_AFTER {
+            assert_eq!(ahead.due(a, 2), None);
+        }
+        assert_eq!(ahead.due(a, 2), a);
+        // Decided for this activation, whatever comes of it.
+        for _ in 0..2 * AHEAD_AFTER {
+            assert_eq!(ahead.due(a, 2), None);
+        }
+        // Turned off and on again: not beside a thread still at work.
+        ahead.busy = true;
+        assert_eq!(ahead.due(a, 3), None);
+        ahead.busy = false;
+        assert_eq!(ahead.due(a, 3), a);
+        // A picture that is not taken never starts it.
+        let mut ahead = Ahead::NEW;
+        assert!((0..2 * AHEAD_AFTER).all(|_| ahead.due(None, 2).is_none()));
+    }
+
+    #[test]
+    fn made_ahead_only_with_room_on_the_card() {
+        let budget = 14 << 30;
+        assert!(room_ahead(figures(budget, 4 << 30)));
+        assert!(!room_ahead(figures(budget, budget - AHEAD_ROOM)));
+        assert!(!room_ahead(figures(0, 0)));
+        assert!(!room_ahead(None));
+    }
+
+    #[test]
+    fn the_marker_can_be_taken_away_and_written_again_in_one_run() {
+        with_marker(|path| {
+            let mut run = Run::acquire(path.clone(), "build").unwrap();
+            assert!(run.start().unwrap());
+            // Made ahead, then nothing of it runs until the world.
+            run.arm("ahead").unwrap();
+            run.disarm().unwrap();
+            assert!(!path.exists());
+            run.disarm().unwrap();
+            run.arm("first evaluation").unwrap();
+            assert!(path.exists());
+            run.exit(0).unwrap();
+            assert!(!path.exists());
         });
     }
 
