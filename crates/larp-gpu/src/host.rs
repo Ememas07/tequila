@@ -15813,11 +15813,13 @@ impl Host {
         // bytes as they are now go up ahead of this submission, as the
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
-        // upload lands ahead of all of them and reads the same title memory.
+        // upload lands ahead of all of them and reads the same title memory. Nor again
+        // if an earlier submission's read covers this one.
         thread_local! {
             static SENT_OBJECTS: std::cell::RefCell<FastSet<usize>> =
                 std::cell::RefCell::new(FastSet::default());
         }
+        let call = crate::submitahead::sending();
         SENT_OBJECTS.with(|cell| {
             let mut sent_objects = cell.borrow_mut();
             sent_objects.reuse();
@@ -15834,10 +15836,7 @@ impl Host {
                     if !sent_objects.insert(std::sync::Arc::as_ptr(object) as usize) {
                         continue;
                     }
-                    crate::bufobj::lock_event(object);
-                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                        crate::bufobj::sent_at_submission(object.len as u64);
-                    }
+                    crate::bufobj::send_at_submission(object, call);
                 }
                 #[cfg(feature = "diagnostics")]
                 if !used.is_empty() {
@@ -21196,6 +21195,7 @@ impl Meter {
         crate::heaps::second();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
+        crate::bufobj::line(frames);
         copy_line(frames);
         presents_ahead_line();
         crate::shadow::back_line(frames);

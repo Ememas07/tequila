@@ -327,6 +327,60 @@ static DRAIN_AT: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
+    /// The call the worker runs, by its place in [`Line::pushed`] (0: none).
+    static CALL: Cell<u64> = const { Cell::new(0) };
+    /// [`CALL`] while its own lists are sent ([`own_lists`]), else 0.
+    static SENDING: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Waits of the title's queues passed so far ([`wait_passed`]).
+static PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// A queue of the title's passed a wait: the title may have written what the
+/// lists behind it read until then.
+pub(crate) fn wait_passed() {
+    PASSED.fetch_add(1, Release);
+}
+
+/// A point in what the title gives its queues: the calls queued and the waits
+/// passed so far. Title memory read after it holds what the title wrote
+/// before each of them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Moment {
+    calls: u64,
+    passed: u64,
+}
+
+impl Moment {
+    pub(crate) fn now() -> Self {
+        Self { calls: PUSHED.load(Acquire), passed: PASSED.load(Acquire) }
+    }
+
+    /// Whether title memory read after this moment holds what the lists of
+    /// call `call` ([`sending`]) read, sent now: the call was queued, and
+    /// each wait passed since, any queue's, was passed.
+    pub(crate) fn covers(self, call: u64) -> bool {
+        self.covers_at(call, PASSED.load(Acquire))
+    }
+
+    fn covers_at(self, call: u64, passed: u64) -> bool {
+        call != 0 && self.calls >= call && self.passed == passed
+    }
+}
+
+/// Sends the lists the title gave with the call the worker runs now, no wait
+/// before them in their queue.
+pub(crate) fn own_lists<R>(send: impl FnOnce() -> R) -> R {
+    SENDING.set(CALL.get());
+    let sent = send();
+    SENDING.set(0);
+    sent
+}
+
+/// The title's call whose own lists this thread sends now (0: none, or not
+/// known), for [`Moment::covers`].
+pub(crate) fn sending() -> u64 {
+    SENDING.get()
 }
 
 fn lock() -> std::sync::MutexGuard<'static, Line> {
@@ -928,6 +982,7 @@ fn worker() {
             delay_max = delay_max.max(delay);
             late += u64::from(delay > LATE_US);
             let lists = work.submits();
+            CALL.set(base + ran as u64);
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
                 // Mirror the title-thread FFI boundary where unwinding is impossible.
                 tracing::error!(
@@ -1044,7 +1099,7 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        CALL_GROUP_MOST, DEFAULT_ON, Drain, Line, MISSES_TO_PARK, Prewait, REARM, Spin, Turn, Work, default_off,
+        CALL_GROUP_MOST, DEFAULT_ON, Drain, Line, MISSES_TO_PARK, Moment, Prewait, REARM, Spin, Turn, Work, default_off,
         default_on, finish_early, opted_out, push, spin_until, switch, take_group, wait_all,
     };
     use std::time::Duration;
@@ -1296,6 +1351,92 @@ mod tests {
         assert!(line.finish(1));
         assert!(line.finish(1));
         assert!(line.drains.is_empty());
+    }
+
+    /// Each call sends its own lists under its place in the line, and
+    /// anything else under none.
+    #[test]
+    fn own_lists_are_sent_under_their_calls_place() {
+        let _guard = crate::queue::QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let before = Moment::now().calls;
+        for i in 0..20 {
+            let seen = Arc::clone(&seen);
+            push(Work::Call(Box::new(move || {
+                if i == 0 {
+                    // The rest go in one group behind this one.
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let own = super::own_lists(super::sending);
+                seen.lock().unwrap().push((own, super::sending(), Moment::now().calls));
+            })));
+        }
+        wait_all(Drain::Other);
+        let seen = seen.lock().unwrap();
+        for (at, &(own, other, queued)) in (before + 1..).zip(seen.iter()) {
+            assert_eq!((own, other), (at, 0));
+            assert!(queued >= at);
+        }
+        assert_eq!(seen.len(), 20);
+        assert_eq!(super::own_lists(super::sending), 0, "not on the worker");
+    }
+
+    #[test]
+    fn a_moment_covers_the_calls_queued_by_then_until_a_wait_is_passed() {
+        let then = Moment { calls: 5, passed: 2 };
+        assert!(then.covers_at(4, 2) && then.covers_at(5, 2));
+        assert!(!then.covers_at(6, 2), "queued later");
+        assert!(!then.covers_at(4, 3), "written before the wait was let go");
+        assert!(!then.covers_at(0, 2), "a call that is not known");
+    }
+
+    /// The title writes a buffer and queues a call that reads it; for every
+    /// third call it writes behind the call and then lets go of a wait
+    /// before it. The buffer is read again only when no earlier read covers
+    /// the call, and each call finds its bytes.
+    #[test]
+    fn a_covered_call_finds_what_the_title_wrote_for_it() {
+        use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+        const CALLS: u64 = 30_000;
+        let [title, queued, let_go, passed] = [const { AtomicU64::new(0) }; 4];
+        let mut covered = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for call in 1..=CALLS {
+                    if call % 3 != 0 {
+                        title.store(call, Relaxed);
+                    }
+                    queued.store(call, Release);
+                    if call % 3 == 0 {
+                        title.store(call, Relaxed);
+                        let_go.store(call, Release);
+                    }
+                    if call % 64 == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+            });
+            let (mut read, mut card) = (Moment::default(), 0);
+            for call in 1..=CALLS {
+                while queued.load(Acquire) < call {
+                    std::hint::spin_loop();
+                }
+                if call % 3 == 0 {
+                    while let_go.load(Acquire) < call {
+                        std::hint::spin_loop();
+                    }
+                    passed.fetch_add(1, Release);
+                }
+                if read.covers_at(call, passed.load(Acquire)) {
+                    covered += 1;
+                } else {
+                    read = Moment { calls: queued.load(Acquire), passed: passed.load(Acquire) };
+                    card = title.load(Relaxed);
+                }
+                assert!(card >= call, "call {call} finds {card}");
+            }
+        });
+        assert!(covered < CALLS);
     }
 
     /// Calls run in strict FIFO order even past a full line, and `wait_all` waits for completion.

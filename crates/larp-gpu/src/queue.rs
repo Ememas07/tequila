@@ -506,7 +506,9 @@ impl Ahead {
         let mut behind = self.head;
         if held.is_empty() && let Some((taken, order)) = behind.take() {
             drop(held);
-            crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to, prepared);
+            crate::submitahead::own_lists(|| {
+                crate::host::sendprep::execute_ahead(host, taken, order, self.counts, self.to, prepared);
+            });
             if self.tail.is_empty() {
                 release_held(false, Releaser::Queue);
                 return;
@@ -995,12 +997,14 @@ fn drain_held(all: bool) {
                 match held.pop_front().expect("the queue holds the entry just checked") {
                     Held::Sending => unreachable!("only the sending pass consumes this queue"),
                     Held::Wait(fence, _, stood) => {
+                        crate::submitahead::wait_passed();
                         run_behind = false;
                         if let Some(since) = stood {
                             fence_waited(host_queue, fence.addr(), since);
                         }
                     }
                     Held::Value(wait) => {
+                        crate::submitahead::wait_passed();
                         // Met in memory, the part behind may join the run
                         // before; behind a mark or forced, it may not.
                         if met != Some([0; 2]) {
@@ -1045,6 +1049,7 @@ fn drain_held(all: bool) {
                             while let Some(values) = joinable(held.iter().map(look), order.len(), HELD_RUN_MERGE_MOST) {
                                 // Waits met in memory: nothing to carry.
                                 held.drain(..values);
+                                crate::submitahead::wait_passed();
                                 let Some(Held::Run(more, more_order, _)) = held.pop_front() else {
                                     unreachable!("joinable stops at a run");
                                 };
@@ -1544,6 +1549,8 @@ fn wait_now(this: This, fence: This, value: u64, retained: Option<crate::fence::
         if behind {
             // The fence may have got there meanwhile.
             release_held(false, Releaser::Queue);
+        } else {
+            crate::submitahead::wait_passed();
         }
     }
     let _ = (this, value);
