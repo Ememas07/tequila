@@ -787,6 +787,22 @@ fn local_wave_body() -> bool {
 // Ported from larp-more-better (GPL-3.0-or-later), PR #4426 and issue #90.
 /// Immediate point samples that round coordinates on a 1/256 texel grid.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+/// Compute programs of one console wave per host wave whose light loops, scalarised over a wave
+/// OR of the lanes' light masks, each lane goes through alone, at its own lights
+/// (`own_bits::find_alone`, which proves for each OR that this gives the lane the same run): the
+/// lanes of a wave are rays that hit unrelated places, so their masks have little in common, and
+/// the wave stood in each light's round with the few lanes that have it. A light's texture is then
+/// each lane's own (`Lower::cached_heap_handle`).
+///
+/// `LARP_OWN_LIGHT_WALKS=0` turns it off. The switch is not in [`crate::SWITCHES`]: it moves the
+/// keys of these programs alone ([`rules_for`]), so trying it translates nothing else again.
+const OWN_WALKS: &[u64] = include!("by_hash/own_walks.rs");
+
+fn own_light_walks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_OWN_LIGHT_WALKS"))
+}
+
 /// Partition the froxel columns between adjacent 8x8 groups.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
@@ -840,6 +856,8 @@ pub(super) struct Lowering {
     /// [`SORT_RAY_TILES`]: LDS accesses at addresses made of the group's id stay inside the
     /// title's dwords (`lower::group_derived`).
     pub lds_title_bounds: bool,
+    /// [`OWN_WALKS`].
+    pub own_walks: bool,
 }
 
 /// The two ray-tile radix sorts (CS_SortRayTiles: a1bf269d5b19f025 without skips, and its
@@ -879,6 +897,7 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
             .map(|e| (e.1, e.2)),
         uint_buffer: classifier_flags(h, classifier_uint()),
         lds_title_bounds: SORT_RAY_TILES.contains(&h),
+        own_walks: OWN_WALKS.contains(&h) && own_light_walks(),
     }
 }
 
@@ -955,6 +974,7 @@ thread_local! {
             local_wave_body: None,
             uint_buffer: None,
             lds_title_bounds: false,
+            own_walks: false,
         }) };
 }
 
@@ -1530,7 +1550,7 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
-            lds_title_bounds, cube_array_sample, decal_guarded_reciprocals,
+            lds_title_bounds, cube_array_sample, decal_guarded_reciprocals, own_walks,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1576,6 +1596,9 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         }
         if lds_title_bounds {
             f.u64(LDS_TITLE_BOUNDS_TAG);
+        }
+        if own_walks {
+            f.u64(u64::from_le_bytes(*b"own_walk"));
         }
         any = true;
     }
@@ -2025,7 +2048,7 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 24] = [
+        let tables: [(&str, Vec<u64>); 25] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
             ("DECAL_GUARDED_RECIPROCALS", DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect()),
             ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
@@ -2038,6 +2061,7 @@ mod loops_open_tests {
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("OWN_WALKS", OWN_WALKS.to_vec()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
             ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
@@ -2071,6 +2095,15 @@ mod loops_open_tests {
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+
+    #[test]
+    fn own_light_walks_change_the_probe_rays_alone() {
+        let rays = 0x5a51_983c_7d66_607b;
+        let on = Lowering { own_walks: own_light_walks(), ..Lowering::default() };
+        assert_eq!(lowering_of(rays), on);
+        assert!(!lowering_of(rays ^ 1).own_walks);
+        assert_eq!(OWN_WALKS, [rays]);
     }
 }
 

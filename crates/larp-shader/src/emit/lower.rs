@@ -5771,6 +5771,10 @@ impl<'a> Lower<'a> {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
                 super::own_bits::find(p, x.st)
             }
+            // a native wave: each lane alone, in the programs that ask (`by_hash::OWN_WALKS`)
+            None if super::by_hash::current_lowering().own_walks => {
+                super::own_bits::find_alone(p, x.st, &x.res.waterfall.reads)
+            }
             _ => Default::default(),
         };
         let made_of = match &exchange {
@@ -6278,7 +6282,7 @@ impl<'a> Lower<'a> {
     ///
     /// `own`: a wave OR that only steers a loop over each lane's own bits
     /// ([`super::own_bits`]); where two host waves cannot exchange their halves' ORs it is
-    /// this host wave's.
+    /// this host wave's, and the lane's own mask where each lane goes through the loop alone.
     fn shape(&mut self, shape: super::wave::Shape, own: bool) -> Result<V, Why> {
         use super::wave::{Op, Shape};
         let (op, src, mask, ident, prefix) = match shape {
@@ -6330,6 +6334,9 @@ impl<'a> Lower<'a> {
         let x = self.i32_of(src)?;
         let id = self.s.m.i32(ident);
         let x = self.s.m.select(c, on, x, id);
+        if own && !self.own_bits.alone.is_empty() {
+            return Ok(x);
+        }
         self.s.flags |= flags::WAVE_OPS;
         if op == Op::AddH {
             return match prefix {
@@ -13484,6 +13491,8 @@ impl<'a> Lower<'a> {
             self.entry_handles.insert(key, h);
             return h;
         }
+        // (a loop each lane goes through alone: what the wave's scalars index is the lane's own)
+        let per_lane = per_lane || self.own_bits.alone.contains(&self.cur_ir);
         let key = (self.cur, self.s.m.heap_index_key(index), sampler, per_lane, props);
         // Avoid extending a descriptor across a long run of unrelated
         // arithmetic. Count from creation, not the most recent cache hit.
