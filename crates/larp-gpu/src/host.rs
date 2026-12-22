@@ -2649,6 +2649,55 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The device being made on a thread of its own ([`make_device_ahead`]).
+/// Dropping this waits until it is made or has failed: a start that ends for
+/// another reason does not end the process while the driver is being set up.
+#[must_use]
+pub struct DeviceAhead(Option<std::sync::mpsc::Receiver<()>>);
+
+impl Drop for DeviceAhead {
+    fn drop(&mut self) {
+        if let Some(made) = &self.0 {
+            // Nothing is sent: the thread's end of the channel goes.
+            let _ = made.recv();
+        }
+    }
+}
+
+/// Begins to make the device while the caller readies the title: both take
+/// seconds (Streamline's set-up alone more than three), and neither needs
+/// the other. [`host`] and [`require_gameplay_device`] wait for a device
+/// that is being made, and get the one failure if there is none. Call it
+/// once the settings are loaded and the title's image and low addresses have
+/// their places, which the driver's libraries could take.
+/// `LARP_DEVICE_AHEAD=0`: the first caller that needs the device makes it.
+pub fn make_device_ahead() -> DeviceAhead {
+    if !crate::enabled_by_default("LARP_DEVICE_AHEAD") {
+        return DeviceAhead(None);
+    }
+    let (making, made) = std::sync::mpsc::channel::<()>();
+    let started = std::thread::Builder::new().name("larp-device".to_owned()).spawn(move || {
+        {
+            let _zone = larp_tracy::zone!("host device: made ahead");
+            // A failure is kept, and stops the start in `require_gameplay_device`.
+            let _ = host_for(HostUse::Gameplay);
+        }
+        drop(making);
+        // Kept for the run, as the main thread is, which made the device
+        // before: the driver's libraries were set up on this thread.
+        loop {
+            std::thread::park();
+        }
+    });
+    match started {
+        Ok(_) => DeviceAhead(Some(made)),
+        Err(error) => {
+            tracing::warn!(%error, "host device: no thread to make it ahead; the first caller makes it");
+            DeviceAhead(None)
+        }
+    }
+}
+
 struct DeviceFailure {
     error: windows::core::Error,
     missing_barriers: bool,
@@ -2756,6 +2805,45 @@ mod device_startup_tests {
         let probe = initialize_once(&slot, || Ok(42)).unwrap();
         let required = initialize_once(&slot, || panic!("created a second device")).unwrap();
         assert!(std::ptr::eq(probe, required));
+    }
+
+    #[test]
+    fn a_caller_waits_for_a_device_being_made_on_another_thread_and_gets_its_result() {
+        for (made, expected) in
+            [(true, Ok(&42)), (false, Err("VODKA could not initialize Direct3D 12 (0x80004005)."))]
+        {
+            let slot = OnceLock::new();
+            let (begun, begins) = std::sync::mpsc::channel();
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    let _ = initialize_once(&slot, || {
+                        begun.send(()).unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        if made { Ok(42) } else { Err(failure(0x8000_4005)) }
+                    });
+                });
+                begins.recv().unwrap();
+                assert!(slot.get().is_none(), "the device is still being made");
+                assert_eq!(initialize_once(&slot, || panic!("made a second device")), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn a_start_that_ends_early_waits_for_the_device_being_made() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (making, made) = std::sync::mpsc::channel::<()>();
+        let ready = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                ready.store(true, Relaxed);
+                drop(making);
+            });
+            drop(DeviceAhead(Some(made)));
+            assert!(ready.load(Relaxed));
+        });
+        drop(DeviceAhead(None));
     }
 }
 

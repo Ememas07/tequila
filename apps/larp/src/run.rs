@@ -143,7 +143,39 @@ pub fn run(
         Ok(dir) => larp_hle::modules::dstorage::use_cache(dir),
         Err(error) => tracing::warn!(%error, "dstorage store: cache unavailable, decoding directly"),
     }
-    let image = larp_loader::load(&prepared, &images)?;
+    // The image takes its place first: the libraries that come with the
+    // device would take addresses and TLS indices before it.
+    let mapped = larp_loader::map(&prepared, &images)?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
+    println!(
+        "title          {:08X}, storage {} ({} MB)",
+        title.id,
+        storage.display(),
+        title.storage_bytes >> 20
+    );
+    // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    larp_hle::modules::files::mount_at('G', title_dir);
+    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    larp_hle::modules::files::mount_at('T', &temp);
+    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    larp_hle::console::set(match console {
+        Console::SeriesX => larp_hle::console::Console::SeriesX,
+        Console::SeriesS => larp_hle::console::Console::SeriesS,
+    });
+    println!("console        {}", larp_hle::console::current().name());
+    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
+    // Made on its own thread while this one readies the title's code and
+    // hooks; the upscalers' set-up below waits for it.
+    let _device = execute.then(|| {
+        before_the_device(&temp);
+        larp_gpu::make_device_ahead()
+    });
+    let image = mapped.finish()?;
     if execute {
         // SAFETY: load finished TLS redirection and clzero patching. This
         // thread exclusively owns the mapped image until the hooks below.
@@ -175,29 +207,6 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
-    println!(
-        "title          {:08X}, storage {} ({} MB)",
-        title.id,
-        storage.display(),
-        title.storage_bytes >> 20
-    );
-    // The console's fixed drives: the package as `G:`, temporary files `T:`.
-    larp_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
-    larp_hle::modules::files::mount_at('T', &temp);
-    larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
-    larp_hle::console::set(match console {
-        Console::SeriesX => larp_hle::console::Console::SeriesX,
-        Console::SeriesS => larp_hle::console::Console::SeriesS,
-    });
-    println!("console        {}", larp_hle::console::current().name());
-    larp_hle::cardmem::ask(card_budget.map(|mb| mb << 20));
     let dlls = larp_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
@@ -232,34 +241,6 @@ pub fn run(
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
-    }
-    larp_core::thread_policy::init();
-    // Register before placement::start's legacy background callback. Priority
-    // only and disabled modes preserve the existing worker placement.
-    if larp_core::thread_policy::soft_background_enabled() {
-        larp_gpu::on_background_thread(background_worker);
-    }
-    #[cfg(feature = "pgo-flush")]
-    start_pgo_flusher();
-    // Host device creation (including upscaler setup) can map driver caches
-    // before the title has a chance to reserve its 32-bit graphics heap.
-    larp_hle::modules::xmem::reserve_low4g_cushion();
-    #[cfg(windows)]
-    {
-        // mimalloc reads its Windows page-size options before main. Supply
-        // a dedicated arena after the low-address guest reservation instead.
-        unsafe extern "C" {
-            fn mi_manage_os_memory(
-                start: *mut std::ffi::c_void,
-                size: usize,
-                committed: bool,
-                pinned: bool,
-                zero: bool,
-                numa_node: i32,
-            ) -> bool;
-        }
-        // SAFETY: the global allocator links mimalloc v3 with this exact ABI.
-        unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
     }
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
@@ -381,11 +362,6 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
-    // Which processors title threads run on, before anything starts one.
-    larp_hle::modules::placement::start();
-    // The settings file before the hooks that read it.
-    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
-    larp_loader::report_crashes();
     if std::env::var_os("LARP_PARACHUTE_GUARD").is_some_and(|value| value == "1") {
         if larp_loader::enable_parachute_guard(&hash, image.base()) {
             tracing::info!("parachute mission guard enabled");
@@ -393,10 +369,7 @@ pub fn run(
             tracing::warn!("parachute mission guard unavailable for this title image");
         }
     }
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
-    larp_hle::modules::kernel::report_host_aborts();
     larp_hle::modules::kernel::save_pipelines_on_console_close();
-    larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -519,6 +492,48 @@ pub fn run(
     larp_hle::modules::lifecycle::drain_saves();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// What must be in place before the device is made: the settings, the
+/// placement of threads, the reports of a crash inside the driver, the low
+/// addresses the driver could take, and the timers.
+fn before_the_device(temp: &Path) {
+    larp_core::thread_policy::init();
+    // Register before placement::start's legacy background callback. Priority
+    // only and disabled modes preserve the existing worker placement.
+    if larp_core::thread_policy::soft_background_enabled() {
+        larp_gpu::on_background_thread(background_worker);
+    }
+    #[cfg(feature = "pgo-flush")]
+    start_pgo_flusher();
+    // Host device creation (including upscaler setup) can map driver caches
+    // before the title has a chance to reserve its 32-bit graphics heap.
+    larp_hle::modules::xmem::reserve_low4g_cushion();
+    #[cfg(windows)]
+    {
+        // mimalloc reads its Windows page-size options before main. Supply
+        // a dedicated arena after the low-address guest reservation instead.
+        unsafe extern "C" {
+            fn mi_manage_os_memory(
+                start: *mut std::ffi::c_void,
+                size: usize,
+                committed: bool,
+                pinned: bool,
+                zero: bool,
+                numa_node: i32,
+            ) -> bool;
+        }
+        // SAFETY: the global allocator links mimalloc v3 with this exact ABI.
+        unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
+    }
+    // Which processors title threads run on, before anything starts one.
+    larp_hle::modules::placement::start();
+    // The settings file before the hooks that read it.
+    larp_hle::settings::load(larp_hle::runtime::title().settings_file());
+    larp_loader::report_crashes();
+    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::runtime::use_console_timers();
 }
 
 /// The title's calls into the console's ray-tracing structure builder
