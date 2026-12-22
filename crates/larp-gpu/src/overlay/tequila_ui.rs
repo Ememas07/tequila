@@ -222,7 +222,7 @@ pub(crate) fn is_settings_menu(panel: &Panel) -> bool {
     is_f10(panel) || is_achievement(panel)
 }
 
-fn is_f10(panel: &Panel) -> bool {
+pub(crate) fn is_f10(panel: &Panel) -> bool {
     panel.columns >= 70
         && panel.rows.first().is_some_and(|r| {
             r.band == Band::Title
