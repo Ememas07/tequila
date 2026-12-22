@@ -1153,7 +1153,7 @@ pub(crate) fn rr_broken() -> bool {
 /// Whether Ray Reconstruction is actually denoising: wanted, usable, and the
 /// last evaluation was taken by RR rather than SR.
 pub(crate) fn rr_denoising() -> bool {
-    crate::rr::ready() && crate::rr::took_rr_last()
+    crate::rr::ready() && crate::rr::denoising_sustained()
 }
 
 /// The live render and output sizes of the running upscaler.
@@ -2575,6 +2575,8 @@ impl Drop for RawExit {
 }
 
 const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
+/// How many presents old the title's view may be for a raw frame that has none of its own.
+const RAW_STOCK_CAMERA_PRESENTS: u64 = 4;
 
 fn raw_rr_failed(why: &'static str) {
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -2603,6 +2605,20 @@ fn record_raw_guides(
     let hit = guides.hit.as_ref().ok_or("the raw evaluate has no hit distance target")?;
     let depth = input_resource(list, depth).ok_or("the raw evaluate has no scene depth")?;
     let trace_camera = crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter);
+    // A frame without the title's view takes the last one seen a few presents ago rather than
+    // falling back to SR, which would restart Ray Reconstruction's history.
+    static LAST_STOCK: Mutex<Option<(([[f32; 4]; 4], [[f32; 4]; 4]), u64)>> = Mutex::new(None);
+    let now = crate::queue::presented();
+    let stock = {
+        let mut last = LAST_STOCK.lock().unwrap_or_else(|e| e.into_inner());
+        match stock {
+            Some(view) => {
+                *last = Some((view, now));
+                Some(view)
+            }
+            None => last.filter(|&(_, at)| now.saturating_sub(at) <= RAW_STOCK_CAMERA_PRESENTS).map(|(view, _)| view),
+        }
+    };
     let camera = trace_camera
         .or_else(|| stock.map(|(wtv, vtc)| crate::rrraw::hit::Camera::from_lh([wtv, vtc])))
         .ok_or(RR_NO_CAMERA)?;
