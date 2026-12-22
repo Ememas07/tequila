@@ -604,7 +604,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_VOLUMETRICS_UNCLAMPED_ALLOW",
     // Wave A H5: opt-in CPU-side title, loader and tupdate patches. None of
     // them changes a pipeline description (`LARP_SHADER_REPLACE_SKIP` does,
-    // through `shader_replace::identity`, and stays out of this list).
+    // through `shader_replace::identity`, and stays out of this list; so does
+    // `LARP_STEADY_SHADOW_EDGES`).
     "LARP_RECOMP",
     "LARP_TLS_ELIDE",
     "LARP_TLS_KEEP_INDEX",
@@ -1712,6 +1713,7 @@ mod tests {
             "LARP_XMEM_LAZY_COMMIT_UNKNOWN", "LARP_ALLOCATOR_RETIRE_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
             "LARP_SHADER_REPLACE_SKIP", crate::pipeline::PROMOTED_CBV_BOUNDS_ENV, "LARP_MESH_TRIM",
+            "LARP_SHADER_REPLACE_SKIP", "LARP_STEADY_SHADOW_EDGES", crate::pipeline::PROMOTED_CBV_BOUNDS_ENV,
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }

@@ -6,6 +6,7 @@
 //!
 //! `LARP_SHADER_REPLACE_SKIP=<hex>,<hex>,...` skips individual replacement
 //! shader hashes at runtime (leaving their translation in place).
+//! `LARP_STEADY_SHADOW_EDGES=0` skips those that steady the edge of the sun's shadow.
 //!
 //! Ordered, consecutive `.tsrvs` registers starting at t0 can share one root
 //! table when opted in via `LARP_REPLACE_TSRV_BUNDLE=1` (default off).
@@ -202,6 +203,7 @@ const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("ab5455fc6abb804f.compute"),
     promotion_contract!("be6ce5d849d51127.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
@@ -427,6 +429,10 @@ impl File {
 // #585 (KleynArt): compiling the old flat tiled-shadow shader can exhaust
 // system memory on Blackwell with the 616-620 Windows drivers (#552, #576).
 const SHADOW: ReplacementKey = (ReplacementHash(0x191e_caed_66ee_a3b1), "compute");
+
+// The same shadow for tiles with coloured casters, as long a program. The drivers
+// above have not compiled it yet, so its translation runs on those hosts.
+const SHADOW_ALPHA: ReplacementKey = (ReplacementHash(0xab54_55fc_6abb_804f), "compute");
 
 // iws322112 via lucasreis1 (vodka-rdna #51) and m0rsec (VODKA #1192,
 // RX 7900 GRE on RADV). The portable CS_FormulaOperation uses the
@@ -661,6 +667,22 @@ fn parse_skip_list(value: Option<&std::ffi::OsStr>) -> Vec<u64> {
     out
 }
 
+/// The replacements that average the sun shadow's edge over two or four angles in each frame
+/// (`edge_pair` in their sources). The title takes one angle a frame and leaves the rest to its
+/// temporal filter, so the edge flickers under a moving car. `LARP_STEADY_SHADOW_EDGES=0` runs
+/// the translations of these programs, the title's own edge, instead.
+const STEADY_SHADOW_EDGES: [u64; 4] = [
+    0x191e_caed_66ee_a3b1,
+    0x922e_1d0e_e1e1_9a85,
+    0xab54_55fc_6abb_804f,
+    0xbe6c_e5d8_49d5_1127,
+];
+
+/// Whether `LARP_STEADY_SHADOW_EDGES` asks for the title's own edge.
+fn title_shadow_edges(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
 // #939 (ly05010419, LarpCity #5603): only bypass the Blackwell workaround
 // for the known structured -O3 build (DXC 1.8.2502.11, cs_6_6, -Qstrip_reflect).
 // load() validates the container and recalculates this digest. Older packs,
@@ -764,10 +786,15 @@ pub fn open() -> Result<(), String> {
             tracing::info!("LARP_SHADER_REPLACE=0: shader replacements are off, every program uses its translation");
             return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() });
         }
-        let skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
+        let mut skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
         if !skipped.is_empty() {
             let names: Vec<String> = skipped.iter().map(|h| format!("{h:016x}")).collect();
             tracing::info!(count = names.len(), hashes = %names.join(","), "LARP_SHADER_REPLACE_SKIP: skipping replacement shaders");
+        }
+        if title_shadow_edges(std::env::var_os("LARP_STEADY_SHADOW_EDGES").as_deref()) {
+            tracing::info!("LARP_STEADY_SHADOW_EDGES=0: the edge of the sun's shadow is sampled once a frame, as the title does");
+            skipped.extend(STEADY_SHADOW_EDGES);
+            skipped.sort_unstable();
         }
         let dir = folder()?;
         read_with_skip(&dir, bundled_dir(&dir), skipped)
@@ -828,6 +855,9 @@ impl Replacements {
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::heap_view_slot(),
         ) {
+            return None;
+        }
+        if key == SHADOW_ALPHA && use_od {
             return None;
         }
         if !self.needs_sidecar(key, use_od) {
@@ -2482,6 +2512,29 @@ mod tests {
         assert_eq!(folder.identity(true), *blake3::hash(&0u64.to_le_bytes()).as_bytes());
     }
 
+    // The switch must name every program with the steady edge and no other.
+    #[test]
+    fn steady_shadow_edges_name_the_sources() {
+        use super::{STEADY_SHADOW_EDGES, title_shadow_edges};
+        use std::ffi::OsStr;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut sources: Vec<u64> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "hlsl"))
+            .filter(|p| std::fs::read_to_string(p).is_ok_and(|text| text.contains("bool edge_pair(")))
+            .map(|p| {
+                let name = p.file_name().unwrap().to_str().unwrap().to_owned();
+                u64::from_str_radix(name.strip_suffix(".compute.hlsl").unwrap(), 16).unwrap()
+            })
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(sources, STEADY_SHADOW_EDGES);
+        for (value, off) in [(None, false), (Some("1"), false), (Some(""), false), (Some("0"), true), (Some("OFF"), true)] {
+            assert_eq!(title_shadow_edges(value.map(OsStr::new)), off, "{value:?}");
+        }
+    }
+
     #[test]
     fn skip_list_parses_and_skips_individual_hashes() {
         use super::{TEST_HOST, WAVE32_ONLY, parse_skip_list};
@@ -2690,6 +2743,16 @@ mod tests {
                 assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
                 check_rejected_shadow_variants(&normal.bytes, name);
             }
+            // The steadied edge: the drivers above have not compiled its -O3 build
+            // yet, so it is no known build and they get the -Od one.
+            37_668 => {
+                assert_eq!(normal.bytes[4..20], 0x7c238accad5303d284711735eb6c25a8u128.to_be_bytes());
+                let guarded = guarded.expect("load the -Od build");
+                assert_eq!(guarded.path, dir.join("nvidia-od").join(name));
+                assert_eq!(guarded.bytes.len(), 102_428);
+                assert_eq!(guarded.bytes[4..20], 0xa046dc28d86df555d17b3eab0603661au128.to_be_bytes());
+                assert_ne!(replacements.identity(selected(1692)), replacements.identity(selected(2147)));
+            }
             size => panic!("unexpected shadow fixture ({size} bytes), verify compiler version"),
         }
     }
@@ -2876,6 +2939,18 @@ mod tests {
         }
     }
 
+    // Over 64 root DWORDs the pipeline would fall back to a slow layout.
+    #[test]
+    fn coloured_shadow_fits_the_root_signature() {
+        let (_, [cbvs, srvs, tsrvs, tuavs]) =
+            super::PROMOTIONS.iter().find(|(stem, _)| *stem == "ab5455fc6abb804f.compute").unwrap();
+        let views = super::cbvs_of(cbvs).unwrap().len() + super::srvs_of(srvs).unwrap().1.len();
+        assert!(!super::tuavs_of(tuavs).unwrap().1.is_empty());
+        // Twelve of user data, the list of table 1's views, one table for the UAVs.
+        let dwords = 12 + 1 + 1 + 2 * views + super::tsrvs_of(tsrvs).unwrap().1.len();
+        assert!(dwords <= larp_shader::emit::ROOT_SIGNATURE_DWORDS as usize, "{dwords}");
+    }
+
     #[test]
     fn bundled_sidecars_must_match_in_both_directions() {
         let mut file = test_file(1);
@@ -2911,6 +2986,10 @@ mod tests {
             portable.identity(false) != without_face,
             portable.active(super::FACE_RIG, false).is_some()
         );
+        let mut alpha = folder(1, None);
+        alpha.files.insert(super::SHADOW_ALPHA, file(5));
+        assert_eq!(alpha.active(super::SHADOW_ALPHA, false).unwrap().bytes, [5]);
+        assert!(alpha.active(super::SHADOW_ALPHA, true).is_none());
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
         base.bytes.resize(40_636, 0);

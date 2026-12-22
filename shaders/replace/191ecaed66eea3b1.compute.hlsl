@@ -17,6 +17,7 @@
 //   (0x3f88 and 0x7610) remain isolated in wave_flags[0..3] vs wave_flags[4..7] across one top-level
 //   threadgroup-uniform GroupMemoryBarrierWithGroupSync().
 // - 12-tap PCSS blocker search + penumbra rings (0x1d80..0x2558) re-rolled with [loop].
+// - The shadow map's edge is averaged over two or four angles a frame, not one (edge_pair), against flicker.
 // - Contact-shadow depth march (0x3100..0x4688: Mode 0 12-step and Mode 1 4-step + wave exchange + 8-step)
 //   unified into two [loop] marches (steps 0..3 pre-barrier, steps 4..11 post-barrier).
 // - Interface: user data b0 space0 (8 dwords), t252/t253 space1, immediate samplers s0..s4 space0,
@@ -312,6 +313,99 @@ float eval_contact_step(
         float diff = fsub(ray_mid, depth_abs);
         return (abs(diff) < half_w) ? fsub(1.0f, opacity) : 1.0f;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The shadow map's edge.
+
+struct ShadowEdge
+{
+    uint map;            // the cascades' depth (table 0 +0x360)
+    float2 at;           // the receiver in it
+    float2 texel;        // table 1 +0xe0, floats 86 and 87
+    float vscale;        // a quarter of texel.y
+    float pen_r;         // the search's radius in texels
+    float z_mul;         // from a difference in depth to a penumbra
+    float blend;
+    float z_step;        // table 1 +0xe0, float 68 + cascade
+    bool wide;           // the title searches here: neither cascade 3 nor a narrow penumbra
+    bool away;           // the surface is turned away from the sun
+};
+
+float2 fmad2(float2 a, float2 b, float2 c) { precise float2 r = mad(a, b, c); return r; }
+float2 fmul2(float2 a, float2 b) { precise float2 r = a * b; return r; }
+float2 fadd2(float2 a, float2 b) { precise float2 r = a + b; return r; }
+
+float edge_compare(ShadowEdge e, float2 d, float z)
+{
+    return tex(e.map).SampleCmpLevelZero(samp_3, fmad2(e.texel, d, e.at), z);
+}
+
+// The title's three compares (0x1cb0..0x1d60) and, for a wide penumbra, its search with 12 samples and their rings
+// (0x1d64..0x2564), at the angle s = sin, c = cos (light.x) and half a turn on (light.y). z: the depth to compare at each.
+// Returns whether the two hold more than light alone or shadow alone.
+bool edge_pair(ShadowEdge e, float s, float c, float2 z, out float2 light)
+{
+    float2 d0 = float2(fadd(s, s), fmul(0.5f, c));
+    float2 d1 = float2(fneg(c), fmul(0.25f, s));
+    float2 d2 = float2(fmul(0.5f, s), fmul(-0.125f, c));
+    float2 cmp_sum = float2(
+        fadd(fadd(edge_compare(e, d0, z.x), edge_compare(e, d1, z.x)), edge_compare(e, d2, z.x)),
+        fadd(fadd(edge_compare(e, -d0, z.y), edge_compare(e, -d1, z.y)), edge_compare(e, -d2, z.y)));
+    light = fmul2(0.333333343f, cmp_sum);
+    uint hit_mask = 0u;
+    bool2 lit = or(!e.away, 0.0001f <= light);
+    if (e.wide && any(lit))
+    {
+        float r_scale = fmul(fmad(e.blend, 0.5f, 0.5f), 2.0f);
+        float sc_sin = fmul(e.pen_r, s);
+        float sc_cos = fmul(e.pen_r, c);
+        float dz_scale = fmul(fmul(e.pen_r, r_scale), e.z_step);
+        float sx = fmul(e.texel.x, sc_sin);
+        float sy = fmul(e.texel.x, sc_cos);
+        float tx = fmul(sc_sin, e.vscale);
+        float ty = fmul(sc_cos, e.vscale);
+
+        float2 sum_wd = 0.0f;
+        float2 sum_w = 0.0f;
+        [loop]
+        for (uint k = 0u; k < 12u; ++k)
+        {
+            float4 tap = PCSS_TAPS[k];
+            float2 d = float2(fmad(tap.y, sy, fmul(tap.x, sx)), fmad(tap.y, tx, fneg(fmul(tap.x, ty))));
+            float2 d_s = float2(
+                tex(e.map).SampleLevel(samp_2, fmad2(tap.z, d, e.at), 0.0f).x,
+                tex(e.map).SampleLevel(samp_2, fmad2(-tap.z, d, e.at), 0.0f).x);
+            bool2 hit = fmad2(-tap.z, dz_scale, z) > d_s;
+            hit_mask |= (hit.x ? 1u << k : 0u) | (hit.y ? 0x1000u << k : 0u);
+            float2 wt = select(hit, tap.w, 0.0f);
+            sum_wd = fmad2(wt, d_s, sum_wd);
+            sum_w = fadd2(sum_w, wt);
+        }
+
+        float2 avg_z = fmad2(1.0f / max(0.000010f, sum_w), -sum_wd, z);
+        float2 pen = select(sum_w != 0.0f, fmul2(avg_z, e.z_mul), 0.0f);
+        pen = max(0.031250f, saturate(fmul2(pen, rcp_(e.pen_r))));
+        float2 pen_r2 = fmul2(pen, pen);
+        float2 acc_lit = e.away ? (float2)asfloat(0x3a800000u) : fmul2(0.000325520843f, cmp_sum);
+        [loop]
+        for (uint k2 = 0u; k2 < 12u; ++k2)
+        {
+            float2 rb = PCSS_RINGS[k2];
+            float2 ring = saturate(fadd2(rb.x, min(rb.y, pen_r2)));
+            acc_lit = fadd2(acc_lit, select(bool2(hit_mask & (1u << k2), hit_mask & (0x1000u << k2)), 0.0f, ring));
+        }
+
+        float2 vis = fmul2(acc_lit, 1.0f / pen_r2);
+        if (e.away)
+            vis = fmul2(vis, light);
+        float2 vis2 = fmul2(vis, vis);
+        float2 blend_k = fmul2(saturate(fmul2(3.0f, pen)), e.blend);
+        light = fmad2(blend_k, fmad2(vis2, fmad2(vis, -2.0f, 3.0f), -vis2), vis2);
+    }
+    if (e.wide)
+        light = select(lit, light, 0.0f);
+    return any(light != 0.0f) && (hit_mask != 0u || any(cmp_sum != 3.0f));
 }
 
 [numthreads(256, 1, 1)]
@@ -1015,13 +1109,15 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                     sm_z = fmad(fneg(mul_legacy(inv_cas_scale, recv_bias)), cas_z_scale, sm_z);
                     float bias_mul = jitter;
                     float extra_bias = b_lo;
+                    float k_ang = 0.0f;
                     if (is_c0 && (ent_f1 != 0u) && lit_side_m8)
                     {
-                        float k_ang = fmad(7.0f, fsub(1.0f, abs(ndotl_pos)), 2.0f);
+                        k_ang = fmad(7.0f, fsub(1.0f, abs(ndotl_pos)), 2.0f);
                         bias_mul = fadd(k_ang, jitter);
                         extra_bias = mul_legacy(k_ang, b_lo);
                     }
-                    sm_z = fmad(fneg(slope_bias), bias_mul, fsub(sm_z, extra_bias));
+                    float sm_z0 = fsub(sm_z, extra_bias);
+                    sm_z = fmad(fneg(slope_bias), bias_mul, sm_z0);
 
                     // ---- Atmospheric / cloud-layer shadow attenuation (0x17dc..0x1b1c) ----
                     float soft_att = saturate(fmul(1.33333337f, fsub(1.0f, out_v8)));
@@ -1152,88 +1248,42 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
                             skip_pcss = true;
                     }
 
-                    // ---- 3-tap hardware PCF compare (0x1cb0..0x1d60) ----
-                    float cmp0 = tex(e_0_360).SampleCmpLevelZero(samp_3,
-                        float2(fmad(p336_2, fadd(j_sin, j_sin), sm_u), fmad(p336_3, fmul(0.5f, j_cos), sm_v)), sm_z);
-                    float cmp1 = tex(e_0_360).SampleCmpLevelZero(samp_3,
-                        float2(fmad(p336_2, fneg(j_cos), sm_u), fmad(p336_3, fmul(0.25f, j_sin), sm_v)), sm_z);
-                    float cmp2 = tex(e_0_360).SampleCmpLevelZero(samp_3,
-                        float2(fmad(p336_2, fmul(0.5f, j_sin), sm_u), fmad(p336_3, fmul(-0.125f, j_cos), sm_v)), sm_z);
-                    float cmp_sum = fadd(fadd(cmp0, cmp1), cmp2);
-                    float sm_vis = fmul(0.333333343f, cmp_sum);
-
-                    // ---- 12-tap PCSS blocker search + penumbra rings (0x1d64..0x2564) ----
+                    // ---- The shadow map's edge (0x1cb0..0x2564) ----
+                    // The title takes its few samples at one angle, another in each pixel and frame, and leaves the averaging
+                    // to the frames that follow. A pixel a moving car has just left or covered has no such frames, and the
+                    // edge of its shadow flickers there. So average angles a quarter turn apart in the frame itself: the
+                    // light, the width and the place of the edge stay the title's, only its noise goes. Two angles are
+                    // enough where they find nothing but light or nothing but shadow. The other two count on the same
+                    // terms, so that the mean over all angles is still the title's.
                     if (!skip_pcss)
-                    {
                         used_pcss = true;
-                        float pcss_out = 0.0f;
-                        if (!lit_side_m8 || (0.0001f <= sm_vis))
-                        {
-                            float r_scale = fmul(fmad(pcss_blend, 0.5f, 0.5f), 2.0f);
-                            float sc_sin = mul_legacy(pen_r, j_sin);
-                            float inv_pen_r = rcp_(pen_r);
-                            float sc_cos = mul_legacy(pen_r, j_cos);
-                            float dz_scale = mul_legacy(mul_legacy(pen_r, r_scale), b_lo);
-                            float sx = mul_legacy(p336_2, sc_sin);
-                            float sy = mul_legacy(p336_2, sc_cos);
-                            float tx = mul_legacy(sc_sin, pcss_vscale);
-                            float ty = mul_legacy(sc_cos, pcss_vscale);
-
-                            float sum_wd = 0.0f;
-                            float sum_w = 0.0f;
-                            uint hit_mask = 0u;
-
-                            [loop]
-                            for (uint k = 0u; k < 12u; ++k)
-                            {
-                                float4 tap = PCSS_TAPS[k];
-                                float dx = fmad(tap.y, sy, fmul(tap.x, sx));
-                                float dy = fmad(tap.y, tx, fneg(fmul(tap.x, ty)));
-                                float u = fmad(tap.z, dx, sm_u);
-                                float v = fmad(tap.z, dy, sm_v);
-                                float d_s = tex(e_0_360).SampleLevel(samp_2, float2(u, v), 0.0f).x;
-                                float cmp_z = fmad(fneg(tap.z), dz_scale, sm_z);
-                                bool hit = (cmp_z > d_s);
-                                if (hit)
-                                    hit_mask |= (1u << k);
-                                float wt = hit ? tap.w : 0.0f;
-                                if (k == 0u)
-                                {
-                                    sum_wd = mul_legacy(wt, d_s);
-                                    sum_w = wt;
-                                }
-                                else
-                                {
-                                    sum_wd = fmad(wt, d_s, sum_wd);
-                                    sum_w = fadd(sum_w, wt);
-                                }
-                            }
-
-                            float avg_z = fmad(rcp_(pmax(0.000010f, sum_w)), fneg(sum_wd), sm_z);
-                            float pen = ((0.0f < sum_w) || (0.0f > sum_w)) ? mul_legacy(avg_z, pcss_z_mul) : 0.0f;
-                            pen = pmax(0.031250f, saturate(mul_legacy(pen, inv_pen_r)));
-                            float pen_r2 = mul_legacy(pen, pen);
-                            float inv_pen_r2 = rcp_(pen_r2);
-                            float blend_k = mul_legacy(saturate(fmul(3.0f, pen)), pcss_blend);
-                            float acc_lit = lit_side_m8 ? asfloat(0x3a800000u) : fmul(0.000325520843f, cmp_sum);
-
-                            [loop]
-                            for (uint k2 = 0u; k2 < 12u; ++k2)
-                            {
-                                float2 rb = PCSS_RINGS[k2];
-                                float ring = saturate(fadd(rb.x, pmin(rb.y, pen_r2)));
-                                if ((hit_mask & (1u << k2)) == 0u)
-                                    acc_lit = fadd(acc_lit, ring);
-                            }
-
-                            float vis = mul_legacy(acc_lit, inv_pen_r2);
-                            if (lit_side_m8)
-                                vis = mul_legacy(vis, sm_vis);
-                            float vis2 = mul_legacy(vis, vis);
-                            float sm_v2 = fmad(vis, -2.0f, 3.0f);
-                            pcss_out = fmad(blend_k, fmad(vis2, sm_v2, fneg(vis2)), vis2);
-                        }
-                        sm_vis = pcss_out;
+                    ShadowEdge edge;
+                    edge.map = e_0_360;
+                    edge.at = float2(sm_u, sm_v);
+                    edge.texel = float2(p336_2, p336_3);
+                    edge.vscale = pcss_vscale;
+                    edge.pen_r = pen_r;
+                    edge.z_mul = pcss_z_mul;
+                    edge.blend = pcss_blend;
+                    edge.z_step = b_lo;
+                    edge.wide = !skip_pcss;
+                    edge.away = lit_side_m8;
+                    float sm_vis = 0.0f;
+                    [loop]
+                    for (uint q = 0u; q < 2u; ++q)
+                    {
+                        // The angle and the dither of the depth bias are one number: turn both.
+                        float2 bias_q = float2(fract_(fadd(jitter, 0.25f * q)), fract_(fadd(jitter, 0.25f * q + 0.5f)));
+                        float2 z_q = fmad2(-slope_bias, fadd2(k_ang, bias_q), sm_z0);
+                        float2 light_q;
+                        bool mixed = edge_pair(edge, q == 0u ? j_sin : j_cos, q == 0u ? j_cos : fneg(j_sin), z_q, light_q);
+                        float mean_q = fmul(0.5f, fadd(light_q.x, light_q.y));
+                        if (q == 0u)
+                            sm_vis = mean_q;
+                        else if (mixed)
+                            sm_vis = fmul(0.5f, fadd(sm_vis, mean_q));
+                        if (!mixed)
+                            break;
                     }
 
                     // ---- Colored shadow tint (0x2568..0x25b4) ----
