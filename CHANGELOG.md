@@ -8,10 +8,10 @@
 
 ### New
 - **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction now gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. Off by default.
-- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page.
+- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page. For cards with 12 GB or more.
 
 ### Smoother
-- **Fewer stutters:** upscaler features, ray tracing passes, texture heaps and frame generation buffers are made ahead of time instead of in the middle of play, copies back to system memory have a queue of their own, and F10 no longer holds the picture while it is painted.
+- **Fewer stutters:** upscaler features, ray tracing passes and texture heaps are made ahead of time instead of in the middle of play, and F10 no longer holds the picture while it is painted.
 - **Less work for the graphics card:** 50 new and about 100 revised hand-written shaders for lighting, sun shadows, fog, clouds and ray tracing.
 - **Less video memory:** heaps that are no longer needed are given back, small textures and buffers share heaps, and old render targets go before a quality change makes the new ones. Trimming on 12 GB cards no longer has gaps.
 - **Intel P+E processors:** the launcher's "Intel P+E cores" profile records on eight threads instead of five. In a busy city scene this gave 36 instead of 31 fps on an i5-14600KF.
@@ -19,8 +19,7 @@
 
 ### Fixed — picture
 - **Shimmering edge of the sun's shadow**, most visible behind moving cars.
-- **Interface smeared in generated frames:** DLSS Frame Generation is now told where the interface is.
-- **Interface too dark or too bright in HDR10:** it is laid over the picture at the brightness the game asks for.
+- **Interface smeared in generated frames:** DLSS Frame Generation is now told where the interface is (not yet in HDR at 4K).
 - **Black dots:** a broken pixel in the picture given to DLSS is filled from the pixels around it. FSR and XeSS now get the same cleaned picture.
 - **Shadow stripes from headlights and lamps**, and layers of dirt or paint that showed through where they are painted over.
 
@@ -37,12 +36,13 @@
 - The mouse comes back at full rate after an overlay such as NVIDIA's (Alt+Z) is closed.
 - Saving no longer fails while a virus scanner or a sync client looks at the new files, or while DLSS 5 is on.
 - A launcher setting this version does not know no longer blocks Save and Play.
+- The launcher's window buttons are inside the window in every language (in French and German, among others, the close button was cut off).
 
 ### DualSense, controller lights, photos and Discord (by Ememas07)
 - **DualSense haptics** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls and the police radio over USB. Each has its own volume.
 - **Light bar:** it no longer turns off or stays on one colour after switching windows. DualSense and Xbox / other controllers have separate settings.
 - **RGB lights of other controllers** such as GameSir (PadLights). Your own can be added in `PadLights.ini`.
-- **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, in SDR and HDR10.
+- **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, with HDR on too.
 - **Discord Rich Presence:** friends see that you are playing and what you are doing. It is on by default: Settings → Game & Paths → Discord Rich Presence turns it off.
 
 ### Known issues

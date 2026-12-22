@@ -303,7 +303,7 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  min-width: 0;
+  min-width: max-content;
 }
 
 .brand-home {
@@ -563,6 +563,7 @@
   font-size: 11px;
   font-weight: 700;
   color: inherit;
+  white-space: nowrap;
 }
 
 .top-nav .win-controls {
@@ -576,6 +577,46 @@
 .top-nav .win-btn {
   width: 42px;
   height: 100%;
+}
+
+/* Denser step by step, until the window's own buttons are inside the window (fitHeader). */
+.top-nav[data-dense]:not([data-dense="0"]) {
+  gap: 10px;
+  padding-left: 14px;
+}
+
+.top-nav[data-dense]:not([data-dense="0"]) .top-tabs {
+  gap: 0;
+}
+
+.top-nav[data-dense]:not([data-dense="0"]) .top-tab {
+  gap: 6px;
+  padding: 0 10px;
+  letter-spacing: 0.05em;
+}
+
+.top-nav:is([data-dense="2"], [data-dense="3"], [data-dense="4"]) .top-tab > svg {
+  display: none;
+}
+
+.top-nav:is([data-dense="3"], [data-dense="4"]) :is(.top-fluxer-btn, .top-bmc-btn) span {
+  display: none;
+}
+
+.top-nav[data-dense="4"] {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.top-nav[data-dense="4"] .top-tabs {
+  justify-self: stretch;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.top-nav[data-dense="4"] .top-tab {
+  padding: 0 5px;
+  font-size: 9.5px;
+  letter-spacing: 0;
 }
 
 /* ---------------------------------------------------------------------------

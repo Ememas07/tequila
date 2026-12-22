@@ -303,6 +303,14 @@ fn pq_to_nits(v: f32) -> f32 {
 static PQ_NITS: std::sync::LazyLock<Vec<f32>> =
     std::sync::LazyLock::new(|| (0..1024).map(|code| pq_to_nits(code as f32 / 1023.0)).collect());
 
+/// Light on an HDR10 picture, 1 being its paper white, for a picture that has no more than that: as it is up to half
+/// of it, then bent so that what is brighter still differs. The whole range bent the same way (`v / (1 + v)`) would
+/// leave paper white at half its light and the whole picture dull.
+fn roll_off(v: f32) -> f32 {
+    const KNEE: f32 = 0.5;
+    if v <= KNEE { v } else { KNEE + (1.0 - KNEE) * (v - KNEE) / (1.0 - 2.0 * KNEE + v) }
+}
+
 fn linear_to_srgb_u8(v: f32) -> u8 {
     let c = v.clamp(0.0, 1.0);
     let s = if c <= 0.003_130_8 {
@@ -326,15 +334,11 @@ fn decode_rgb(pixel: &[u8], fmt: PixelFormat) -> [u8; 3] {
             let w = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], pixel[3]]);
             let norm = 1.0 / paper_white.max(80.0);
             let [r, g, b] = [w, w >> 10, w >> 20].map(|code| PQ_NITS[(code & 0x3FF) as usize] * norm);
-            // ITU-R BT.2020 linear -> BT.709 linear, then Reinhard roll-off and sRGB OETF.
+            // ITU-R BT.2020 linear -> BT.709 linear, then the roll-off and the sRGB OETF.
             let r709 = (1.660_491 * r - 0.587_641 * g - 0.072_850 * b).max(0.0);
             let g709 = (-0.124_550 * r + 1.132_900 * g - 0.008_349 * b).max(0.0);
             let b709 = (-0.018_151 * r - 0.100_579 * g + 1.118_730 * b).max(0.0);
-            [
-                linear_to_srgb_u8(r709 / (1.0 + r709)),
-                linear_to_srgb_u8(g709 / (1.0 + g709)),
-                linear_to_srgb_u8(b709 / (1.0 + b709)),
-            ]
+            [r709, g709, b709].map(|light| linear_to_srgb_u8(roll_off(light)))
         }
     }
 }
@@ -1820,14 +1824,27 @@ mod packed_bgr_tests {
     #[test]
     fn rgb10a2_hdr10_tonemaps_paper_white_and_black() {
         let fmt = super::PixelFormat::Rgb10A2Hdr10 { paper_white: 150.0 };
-        let black = 0u32.to_le_bytes();
-        assert_eq!(super::decode_rgb(&black, fmt), [0, 0, 0]);
-        // Code ~552/1023 in ST.2084 PQ is ~150 nits -> linear 1.0 -> Reinhard 0.5 -> sRGB ~188.
-        let pq_white = (552u32 | (552u32 << 10) | (552u32 << 20)).to_le_bytes();
-        let rgb = super::decode_rgb(&pq_white, fmt);
-        for c in rgb {
-            assert!((175..=200).contains(&c), "unexpected paper-white channel {c}: {rgb:?}");
+        // The 10-bit code nearest to a brightness, on all three channels.
+        let grey = |nits: f32| {
+            let near = |code: &usize| (super::PQ_NITS[*code] - nits).abs();
+            let code = (0..1024usize).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap() as u32;
+            super::decode_rgb(&(code | code << 10 | code << 20).to_le_bytes(), fmt)
+        };
+        assert_eq!(grey(0.0), [0, 0, 0]);
+        // Up to half of paper white the light is kept: an 18 % grey is that of an SDR picture (sRGB 118).
+        for (nits, want) in [(27.0, 118), (75.0, 188), (150.0, 225), (450.0, 245), (1000.0, 251)] {
+            for c in grey(nits) {
+                assert!(c.abs_diff(want) <= 2, "{nits} nits: {c}, not {want}");
+            }
         }
+    }
+
+    #[test]
+    fn the_roll_off_rises_all_the_way_and_has_no_step() {
+        let at: Vec<f32> = (0..=20_000).map(|i| super::roll_off(i as f32 / 200.0)).collect();
+        assert!(at.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] <= 0.0051), "a step or a fall");
+        assert!(at.iter().all(|v| (0.0..1.0).contains(v)));
+        assert_eq!(super::roll_off(0.5), 0.5);
     }
 
     #[test]

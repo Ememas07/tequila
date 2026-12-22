@@ -24,7 +24,7 @@ Shaders are rebuilt once.
 - **Beer RR:** sharper ray traced reflections with DLSS Ray Reconstruction, and a **PS5 Pro Max** preset that turns it on.
 - **Smoother:** fewer stutters, less work for the graphics card, less video memory, faster loading.
 - **Intel P+E processors:** better performance in busy scenes with the "Intel P+E cores" profile.
-- **Picture:** steadier sun shadow edges, a clean interface with Frame Generation and in HDR10.
+- **Picture:** steadier sun shadow edges and a cleaner interface with Frame Generation.
 - **DualSense:** PS5 haptics over USB and Bluetooth, speaker and police radio over USB; lights of GameSir and other RGB controllers.
 - **Photo Mode pictures** saved to your Pictures folder, and **Discord Rich Presence** (can be turned off).
 

@@ -5182,6 +5182,23 @@ function renderUiScaleControl(): string {
   ).join('')}</div>`
 }
 
+/** The labels are longer in some languages, and so is the version of a test build. The header goes denser step by
+ *  step until all of it is inside the window: in French the maximize and close buttons were not. */
+function fitHeader(): void {
+  const nav = document.querySelector<HTMLElement>('.top-nav')
+  if (!nav) return
+  for (let step = 0; step <= 4; step++) {
+    nav.dataset.dense = String(step)
+    if (nav.scrollWidth <= nav.clientWidth) return
+  }
+}
+
+function watchHeader(): void {
+  // (Settles at once: a second look at the same labels ends at the same step.)
+  const observer = new ResizeObserver(fitHeader)
+  for (const part of document.querySelectorAll('.top-nav, .top-tabs, .top-nav-right')) observer.observe(part)
+}
+
 async function syncWindowMaxState(): Promise<void> {
   try {
     const maximized = await getCurrentWindow().isMaximized()
@@ -5306,6 +5323,7 @@ async function main(): Promise<void> {
   watchDom()
   await setLanguage(readLanguagePreference()).catch(() => setLanguage('en'))
   mountShell()
+  watchHeader()
   boot = await invoke<Bootstrap>('bootstrap')
   config = boot.config
   definitions = new Map(boot.definitions.map(def => [def.key, def]))
