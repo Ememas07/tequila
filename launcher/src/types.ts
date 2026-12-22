@@ -70,6 +70,9 @@ export interface LaunchOptions {
   dsSpeaker: boolean
   dsPoliceRadio: boolean
   dsPs5Feel: string
+  dsHapticsGainDb: number | null
+  dsSpeakerGainDb: number | null
+  dsHapticsLog: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string

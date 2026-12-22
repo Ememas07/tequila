@@ -188,6 +188,32 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'dsHapticsGainDb',
+    label: 'Haptics Gain',
+    description: 'Adjusts DualSense actuator strength (-24 to +24 dB). Leave blank for automatic (0 dB with PS5 feel, +8 dB without).',
+    control: 'integer',
+    placeholder: 'Auto',
+    unit: 'dB',
+    min: -24,
+    max: 24,
+  },
+  {
+    key: 'dsSpeakerGainDb',
+    label: 'Speaker Gain (USB)',
+    description: 'Adjusts DualSense built-in speaker and police radio volume (-24 to +24 dB). Leave blank for 0 dB.',
+    control: 'integer',
+    placeholder: '0',
+    unit: 'dB',
+    min: -24,
+    max: 24,
+  },
+  {
+    key: 'dsHapticsLog',
+    label: 'Haptics Diagnostic Log',
+    description: 'Writes DualSense haptics, speaker, and police radio mixing levels and frame counts to the log.',
+    control: 'toggle',
+  },
+  {
     key: 'ultrawide',
     label: 'Ultrawide',
     description: 'Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
@@ -459,9 +485,12 @@ export const dualsenseFields: string[] = [
   'dsTriggerStrength',
   'dsLightbar',
   'dsHaptics',
+  'dsHapticsGainDb',
   'dsSpeaker',
+  'dsSpeakerGainDb',
   'dsPoliceRadio',
   'dsPs5Feel',
+  'dsHapticsLog',
 ]
 
 /** Post-processing & screen effect toggles shown under Graphics. */
