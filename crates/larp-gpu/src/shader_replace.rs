@@ -445,7 +445,7 @@ const WAVE7_NVIDIA: u64 = 0x5772_4872_8544_d74b;
 // These replacements declare `[WaveSize(32)]`. A host whose largest wave is
 // narrower (some Intel Arc drivers report 8-16) cannot create the pipeline, so
 // these programs keep their translation there. RDNA (32-64) and NVIDIA (32) pass.
-const WAVE32_ONLY: [u64; 84] = [
+const WAVE32_ONLY: [u64; 85] = [
     0x002e_93a6_cc2a_a355,
     0x0273_7aba_304c_298a,
     0x07c9_3bfb_77fe_cebb,
@@ -480,6 +480,7 @@ const WAVE32_ONLY: [u64; 84] = [
     0x534b_3645_dd34_4ab2,
     0x559d_9f01_84e1_5fe3,
     0x5772_4872_8544_d74b,
+    0x5e19_7ce9_5da2_d6ad,
     0x5f13_c955_0dc4_ab39,
     0x645f_9200_02a6_a43f,
     0x693d_1d78_7d4a_22eb,
