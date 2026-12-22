@@ -2374,6 +2374,20 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rrraw::state::boot_refused(frame, why);
                     raw_rr_failed(why);
                     state.after_foreign(list);
+                    // Tequila has no camera hook: a frame without any camera still goes to Ray
+                    // Reconstruction (stock hit distance) rather than to DLSS SR, which would show
+                    // the raw frame undenoised and restart RR's history on the way back.
+                    // The raw frame itself stays unevaluated, as on the SR path.
+                    if why == RR_NO_CAMERA {
+                        if let Some(frame) = raw_exit.0.take() {
+                            crate::rrraw::state::boot_evaluated(frame, false, false, false);
+                        }
+                        let n = RAW_NO_CAMERA_KEPT_RR.fetch_add(1, Relaxed) + 1;
+                        if n.is_power_of_two() {
+                            tracing::info!(n, "Beer RR: frames without a camera kept on Ray Reconstruction");
+                        }
+                        return Ok(None);
+                    }
                 }
                 raw_guides
             });
@@ -2575,6 +2589,8 @@ impl Drop for RawExit {
 }
 
 const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
+/// Beer RR frames without any camera that Ray Reconstruction still denoised (stock hit distance).
+static RAW_NO_CAMERA_KEPT_RR: AtomicU64 = AtomicU64::new(0);
 /// How many presents old the title's view may be for a raw frame that has none of its own.
 const RAW_STOCK_CAMERA_PRESENTS: u64 = 4;
 
