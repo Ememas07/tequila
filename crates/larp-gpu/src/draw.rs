@@ -11474,14 +11474,13 @@ impl State {
         Some((key, copy.texture.clone()))
     }
 
+    /// Whether [`State::reused_view`] finds `slot` from now on.
     #[inline]
-    fn made_typed_view(&mut self, key: Option<(HostViewKey, ID3D12Resource)>, kind: HeldViewKind, slot: u32) {
-        if let Some((key, texture)) = key
-            && kind == HeldViewKind::Made
-        {
-            self.held.push(HeldResource(texture.into()));
-            self.made_view(key, slot);
-        }
+    fn made_typed_view(&mut self, key: Option<(HostViewKey, ID3D12Resource)>, kind: HeldViewKind, slot: u32) -> bool {
+        let Some((key, texture)) = key.filter(|_| kind == HeldViewKind::Made) else { return false };
+        self.held.push(HeldResource(texture.into()));
+        self.made_view(key, slot);
+        true
     }
 
     /// Keeps a raw view into the fed graphics heap in `fed_table_srv_cache`
@@ -12736,8 +12735,8 @@ impl State {
             }
         }
         let typed = if is_raw_uav { None } else { self.typed_view_key(heap_key, &view) };
-        let (slot, made) = match typed.as_ref().and_then(|(key, _)| self.reused_view(key)) {
-            Some(slot) => (slot, HeldViewKind::Made),
+        let (slot, made, named) = match typed.as_ref().and_then(|(key, _)| self.reused_view(key)) {
+            Some(slot) => (slot, HeldViewKind::Made, true),
             None => {
                 let slot = self.single(heap_key, host)?;
                 let made = if is_raw_uav {
@@ -12746,8 +12745,8 @@ impl State {
                     host.make_held(slot, &view)
                 };
                 let made = self.finish_held_view(heap_key, slot, made).ok()?;
-                self.made_typed_view(typed, made, slot);
-                (slot, made)
+                let named = self.made_typed_view(typed, made, slot);
+                (slot, made, named)
             }
         };
         // The staged path tracks its own readiness in Seen.
@@ -12763,6 +12762,11 @@ impl State {
         note_shape_mismatch(uav, base_shape, actual);
         // A view made just now that shows another shape (e.g. a placeholder
         // for a view the host could not make yet): resolve again next bind.
+        // Its slot goes back if nothing names it, or every bind would take
+        // another. Adapted from VODKA v0.9.0 (f00685be4), GPL-3.0-or-later.
+        if !named {
+            self.return_single(heap_key, slot);
+        }
         self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Missed, steady_out)
     }
 
@@ -18154,6 +18158,22 @@ mod tests {
             assert_eq!(state.singles.remaining, 13..13);
         }
         assert_eq!(state.bundle_slots.run(7, 2), Some(41));
+    }
+
+    #[test]
+    fn a_view_nothing_names_gives_its_slot_back() {
+        let mut state = State::default();
+        state.singles = SingleSlots { heap: 7, remaining: 12..14 };
+        for kind in [HeldViewKind::Made, HeldViewKind::DescribedNull, HeldViewKind::Placeholder] {
+            for _ in 0..3 {
+                let slot = state.singles.take(7).unwrap();
+                assert!(state.finish_held_view(7, slot, Ok((None, kind))).is_ok());
+                assert!(!state.made_typed_view(None, kind, slot));
+                state.return_single(7, slot);
+                assert_eq!(state.singles.remaining, 12..14);
+            }
+        }
+        assert!(state.host_views.is_empty());
     }
 
     #[test]

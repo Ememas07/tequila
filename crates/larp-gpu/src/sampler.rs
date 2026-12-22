@@ -26,10 +26,11 @@ pub(crate) fn aniso16_enabled() -> bool {
     *ON.get_or_init(|| parse_aniso16(std::env::var("LARP_ANISO_16").ok().as_deref()))
 }
 
-/// Keep the filter and reduction mode intact. Only existing anisotropic
-/// filters have the anisotropic bit set, including comparison filters.
+/// Raises plain anisotropic samplers only: comparison, minimum and maximum
+/// ones keep the title's ratio (VODKA v0.9.0 951d0324e, larp-more-better,
+/// GPL-3.0-or-later).
 pub(crate) fn promote(mut desc: D3D12_SAMPLER_DESC, enabled: bool) -> D3D12_SAMPLER_DESC {
-    if enabled && desc.Filter.0 & 0x40 != 0 {
+    if enabled && desc.Filter == D3D12_FILTER_ANISOTROPIC {
         desc.MaxAnisotropy = 16;
     }
     desc
@@ -418,6 +419,29 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     promote(desc, aniso16_enabled())
 }
 
+/// `desc`, made of `words` and biased, as a point sampler if the title asks
+/// for anisotropic point with one tap: that reads one texel, where an
+/// anisotropic sampler of the host smooths. None for every other sampler.
+fn as_point(words: &[u32; 27], mut desc: D3D12_SAMPLER_DESC) -> Option<D3D12_SAMPLER_DESC> {
+    if words[1] != 2 || words[2] != 2 || words[13] > 1 {
+        return None;
+    }
+    desc.Filter.0 = desc.Filter.0 & !0x7f | i32::from(words[3] == 2);
+    desc.MaxAnisotropy = 1;
+    Some(desc)
+}
+
+/// `LARP_SAMPLER_ONE_TAP=1`: [`as_point`], off until its pictures are
+/// compared. The switch is read, and so logged, only if the title has such a
+/// sampler. After the bias, which `crate::mip_bias` keeps from point
+/// samplers: the title's bias for its upscaler still picks the mip.
+/// Adapted from VODKA v0.9.0 (951d0324e) and larp-more-better, GPL-3.0-or-later.
+pub(crate) fn one_tap(words: &[u32; 27], desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = || crate::perf_flags::env_bool_default_off(&ON, "LARP_SAMPLER_ONE_TAP", "one-tap anisotropic point samplers read one texel");
+    as_point(words, desc).filter(|_| on()).unwrap_or(desc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -540,7 +564,9 @@ mod tests {
             (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 4),
             (D3D12_FILTER_MIN_MAG_MIP_POINT, 4),
             (D3D12_FILTER_ANISOTROPIC, 16),
-            (D3D12_FILTER_COMPARISON_ANISOTROPIC, 16),
+            (D3D12_FILTER_COMPARISON_ANISOTROPIC, 4),
+            (D3D12_FILTER_MINIMUM_ANISOTROPIC, 4),
+            (D3D12_FILTER_MAXIMUM_ANISOTROPIC, 4),
         ] {
             let d = D3D12_SAMPLER_DESC {
                 Filter: filter,
@@ -550,6 +576,31 @@ mod tests {
             assert_eq!(promote(d, false).MaxAnisotropy, 4);
             assert_eq!(promote(d, true).MaxAnisotropy, expected);
             assert_eq!(promote(d, true).Filter, filter);
+        }
+    }
+
+    #[test]
+    fn an_anisotropic_point_sampler_with_one_tap_reads_one_texel() {
+        let mut words = [0; 27];
+        words[10] = 12.0f32.to_bits();
+        for (mip, compare, filter) in [
+            (1, 0, D3D12_FILTER_MIN_MAG_MIP_POINT),
+            (2, 0, D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR),
+            (2, 4, D3D12_FILTER_COMPARISON_MIN_MAG_POINT_MIP_LINEAR),
+        ] {
+            words[1..4].copy_from_slice(&[2, 2, mip]);
+            words[16] = compare;
+            for taps in [0, 1] {
+                words[13] = taps;
+                // Its bias stays: it still picks the mip.
+                let point = as_point(&words, D3D12_SAMPLER_DESC { MipLODBias: -0.75, ..console(&words) }).unwrap();
+                assert_eq!((point.Filter, point.MaxAnisotropy), (filter, 1));
+                assert_eq!((point.MipLODBias, point.MinLOD, point.MaxLOD), (-0.75, 0.0, 12.0));
+            }
+        }
+        for (mag, min, taps) in [(2, 2, 2), (2, 1, 1), (1, 2, 1), (2, 3, 1), (3, 3, 1), (0, 0, 1), (1, 1, 1)] {
+            (words[1], words[2], words[13]) = (mag, min, taps);
+            assert!(as_point(&words, console(&words)).is_none(), "{mag} {min} {taps}");
         }
     }
 
