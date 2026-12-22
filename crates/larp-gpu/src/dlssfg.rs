@@ -551,6 +551,9 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
+    /// The number of its last write ([`in_turn`]), 0 where that was not on
+    /// the graphics queue.
+    written: AtomicU64,
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -578,6 +581,30 @@ struct Inputs {
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
 const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+/// The pairs of a shape after which they are written in turn ([`in_turn`]):
+/// the one of the frame before stays whole beside the one being recorded.
+const PAIRS_IN_TURN: usize = 2;
+
+/// Opt-in `LARP_FG_PAIRS_IN_TURN=1`: with no idle pair, the pair written
+/// longest ago is written again ([`in_turn`]) instead of a further one made.
+fn pairs_in_turn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_PAIRS_IN_TURN"))
+}
+
+/// The pair that fits and was written longest ago, once there are
+/// [`PAIRS_IN_TURN`]. It may still be held by a list or a present in flight:
+/// those are on the graphics queue, as the new write is, and were sent
+/// before it, so the queue's order alone keeps them apart. Pairs last
+/// written elsewhere (`written` 0) are left to [`copy_slot`].
+fn in_turn<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool, written: impl Fn(&T) -> u64) -> Option<usize> {
+    let fitting = || pool.iter().enumerate().filter(|(_, pair)| fits(pair) && written(pair) != 0);
+    if fitting().count() < PAIRS_IN_TURN {
+        return None;
+    }
+    fitting().min_by_key(|(_, pair)| written(pair)).map(|(index, _)| index)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum CopySlot {
@@ -764,7 +791,8 @@ fn guide_pair<T>(
 
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all slots are held by lists or presents, this frame skips generation.
-fn input_copies(epoch: u64, descs: [D3D12_RESOURCE_DESC; 2]) -> Option<Arc<InputCopies>> {
+/// `ordered`: every use of them is on the graphics queue ([`in_turn`]).
+fn input_copies(epoch: u64, descs: [D3D12_RESOURCE_DESC; 2], ordered: bool) -> Option<Arc<InputCopies>> {
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -779,8 +807,19 @@ fn input_copies(epoch: u64, descs: [D3D12_RESOURCE_DESC; 2]) -> Option<Arc<Input
     }
     // Arm before allocation, including reuse and failed or stale recordings.
     TRIM.store(true, Release);
-    let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
-        CopySlot::Reuse(index) => return Some(pool[index].clone()),
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let written = if ordered { WRITES.fetch_add(1, Relaxed) + 1 } else { 0 };
+    let fits = |copies: &InputCopies| copies.made_for == made_for;
+    let turn = if ordered && pairs_in_turn() { in_turn(&pool, fits, |copies| copies.written.load(Relaxed)) } else { None };
+    let slot = match turn {
+        Some(index) => CopySlot::Reuse(index),
+        None => copy_slot(&pool, fits)?,
+    };
+    let replace = match slot {
+        CopySlot::Reuse(index) => {
+            pool[index].written.store(written, Relaxed);
+            return Some(pool[index].clone());
+        }
         CopySlot::Replace(index) => Some(index),
         CopySlot::New => None,
     };
@@ -788,6 +827,7 @@ fn input_copies(epoch: u64, descs: [D3D12_RESOURCE_DESC; 2]) -> Option<Arc<Input
         depth: texture(&made_for[0], INPUT_REST)?,
         vectors: texture(&made_for[1], INPUT_REST)?,
         made_for,
+        written: AtomicU64::new(written),
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
@@ -857,7 +897,10 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             ([describe(&depth.texture).0, describe(&vectors.texture).0], depth.texture != vectors.texture)
         })
     });
-    let Some(copies) = input_copies(epoch, descs) else {
+    // Intel's generation reads them on a queue of its own, and the compute
+    // queue's lists are told only where they have a type of their own.
+    let ordered = !list.compute && crate::queues::async_compute() && !crate::xefg::presents();
+    let Some(copies) = input_copies(epoch, descs, ordered) else {
         missed_upscale_for(epoch, Some(title_list));
         return;
     };
@@ -3794,6 +3837,17 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    #[test]
+    fn pairs_in_turn_take_the_one_written_longest_ago() {
+        // Shape and number of the last write.
+        let pool = [(1, 5), (1, 4), (2, 1), (1, 0)].map(|pair: (u32, u64)| Arc::new(pair));
+        let turn = |pairs: usize, shape| super::in_turn(&pool[..pairs], |pair| pair.0 == shape, |pair| pair.1);
+        assert_eq!(turn(1, 1), None, "a second pair is made first");
+        assert_eq!(turn(2, 1), Some(1));
+        assert_eq!(turn(4, 1), Some(1), "one written on another queue is not taken by order");
+        assert_eq!(turn(4, 2), None);
     }
 
     #[test]
