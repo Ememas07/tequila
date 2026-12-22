@@ -677,7 +677,8 @@ pub(crate) fn now() -> Account {
     let free_of = |i: usize| HEAPS[i].load(Ordering::Relaxed).saturating_sub(IN_HEAPS[i].load(Ordering::Relaxed));
     let mut free = [free_of(0), free_of(1)];
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
-    let streamed_free = heaps.saturating_sub(taken);
+    // With those made ahead: the system's count has them too.
+    let streamed_free = heaps.saturating_sub(taken) + crate::texheap::ready();
     pools[Pool::Streamed as usize][Place::Card as usize] += taken;
     free[Place::Card as usize] += streamed_free;
     Account { pools, free, streamed_free }

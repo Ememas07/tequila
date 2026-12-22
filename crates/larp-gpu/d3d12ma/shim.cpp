@@ -11,6 +11,11 @@
 // texture is a heap. A pool with a fixed heap size has no such path. Whether a pool may make a heap
 // is the caller's word (`grow`).
 //
+// The allocator makes a heap with its pool locked, and while the system makes one (up to 40 ms seen)
+// every other texture of the pool waits, those there is room for and those given back too. With
+// `LARP_D3D12MA_HEAPS_AHEAD` heaps are made here with the pool's lock let go (`AddEmptyBlock`), as a
+// rule before a texture needs one (`larp_d3d12ma_ahead`).
+//
 // A small texture is placed on 4 KiB where the host allows it (`on_4k`): at the default alignment
 // every texture takes a multiple of 64 KiB, and most streamed textures are smaller than that. The
 // allocator asks for it only on its own `CreateResource` path, which would own the texture; here
@@ -78,6 +83,7 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_HEAPS_AHEAD = 4;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -111,6 +117,9 @@ static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
 
 struct Heaps {
     bool cache = false;
+    // Heaps are made with the pools' locks let go, the makers of one pool's in turn.
+    bool ahead = false;
+    std::mutex making[5];
     std::mutex trim;
     D3D12MA::Allocator* allocator;
     // Size-segregated pools to bound external fragmentation:
@@ -248,6 +257,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    made->ahead = (flags & LARP_D3D12MA_HEAPS_AHEAD) != 0;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
@@ -364,6 +374,28 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     return hr;
 }
 
+// Whether `pool` should have its next heap now: it holds streamed textures (the targets' pool grows
+// at a change of the settings, not while playing), and no heap of it has half its space free.
+static bool runs_short(Heaps* heaps, int pool) {
+    return pool != 1 && !heaps->pools[pool]->HasBlockWithFree(heaps->sizes[pool] / 2);
+}
+
+// A piece for `in` of a heap made for it, as there was no room in its pool's. Those that find none at
+// the same time wait here for one heap, and look again.
+static HRESULT in_a_new_heap(Heaps* heaps, int pool, const D3D12MA::ALLOCATION_DESC* in,
+                             const D3D12_RESOURCE_ALLOCATION_INFO* info, D3D12MA::Allocation** allocation, UINT32* how) {
+    std::lock_guard<std::mutex> g(heaps->making[pool]);
+    HRESULT hr = heaps->allocator->AllocateMemory(in, info, allocation);
+    // (Others may fill the new heap first; hardly ever, and not three times.)
+    for (int made = 0; hr == E_OUTOFMEMORY && made < 3; ++made) {
+        hr = heaps->pools[pool]->AddEmptyBlock(FALSE);
+        if (FAILED(hr)) return hr;
+        *how |= 16;
+        hr = heaps->allocator->AllocateMemory(in, info, allocation);
+    }
+    return hr;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
@@ -390,15 +422,19 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+                   (grow && !heaps->ahead ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
+        if (FAILED(hr) && heaps->ahead) {
+            *how = grow ? 0 : 1;
+            hr = in_a_new_heap(heaps, pool, &in, info, &allocation, how);
+        } else if (FAILED(hr) && !grow) {
             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
             hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
             *how = 1;
         }
     }
     if (FAILED(hr)) return hr;
+    if (pool >= 0 && heaps->ahead && runs_short(heaps, pool)) *how |= 8;
     Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) return E_OUTOFMEMORY;
     return made_at(heaps, device, piece, desc, state, texture);
@@ -409,7 +445,9 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
-// device said it places on 4 KiB and then does not is placed at the default alignment.
+// device said it places on 4 KiB and then does not is placed at the default alignment. With the
+// heaps made ahead `how` has 8 added where its pool wants the next one (`larp_d3d12ma_ahead`), and
+// 16 where the texture waited for one.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
                               UINT64* bytes, UINT32* how, UINT64* saved) {
@@ -445,10 +483,10 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
-    D3D12MA::Budget own = {};
-    heaps->allocator->GetBudget(&own, nullptr);
-    *all = own.Stats.BlockBytes;
-    *taken = own.Stats.AllocationBytes;
+    D3D12MA::Statistics own = {};
+    heaps->allocator->GetLocalStatistics(&own);
+    *all = own.BlockBytes;
+    *taken = own.AllocationBytes;
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
@@ -645,7 +683,8 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
     }
 }
 
-// Pool sizes differ. Count retained bytes without walking the individual heaps.
+// Pool sizes differ. Count retained bytes without walking the individual heaps. (Those of
+// `larp_d3d12ma_ahead_bytes` are not among them.)
 extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) noexcept {
     UINT64 empty = 0;
     guarded([&]() -> HRESULT {
@@ -656,10 +695,43 @@ extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) noexcept {
     return empty;
 }
 
-extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 idle_ms) noexcept {
+// The bytes of the next heap `pool` wants (`runs_short`), 0 where it wants none. With `make` it is
+// made, empty: 0 then also where it could not be.
+extern "C" UINT64 larp_d3d12ma_ahead(Heaps* heaps, UINT32 pool, BOOL make) noexcept {
+    UINT64 bytes = 0;
+    guarded([&]() -> HRESULT {
+        if (pool >= 5) return E_INVALIDARG;
+        if (!make) {
+            if (runs_short(heaps, pool)) bytes = heaps->sizes[pool];
+            return S_OK;
+        }
+        // A texture that found no room may have made it meanwhile.
+        std::lock_guard<std::mutex> g(heaps->making[pool]);
+        if (!runs_short(heaps, pool)) return S_OK;
+        const HRESULT hr = heaps->pools[pool]->AddEmptyBlock(TRUE);
+        if (SUCCEEDED(hr)) bytes = heaps->sizes[pool];
+        return hr;
+    });
+    return bytes;
+}
+
+// The bytes of the heaps made ahead that nothing was placed in yet. Takes no lock.
+extern "C" UINT64 larp_d3d12ma_ahead_bytes(Heaps* heaps) noexcept {
+    UINT64 ahead = 0;
+    for (int i = 0; i < 5; ++i)
+        ahead += heaps->pools[i]->GetAheadBlockCount() * heaps->sizes[i];
+    return ahead;
+}
+
+// Gives the longest empty heaps back until `max_bytes` of them are left, none of them empty for
+// `idle_ms`. Those made ahead that nothing was placed in yet are no part of that; with `ahead` they
+// all go first.
+extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 idle_ms, BOOL ahead) noexcept {
     UINT64 released = 0;
     guarded([&]() -> HRESULT {
         std::lock_guard<std::mutex> g(heaps->trim);
+        for (int i = 0; ahead && i < 5; ++i)
+            while (heaps->pools[i]->ReleaseOldestEmptyBlock(TRUE)) released += heaps->sizes[i];
         for (;;) {
             const UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
             if (!empty || (empty <= max_bytes && idle_ms == UINT64_MAX)) break;
@@ -673,7 +745,7 @@ extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64
                 }
             }
             if (oldest < 0 || (empty <= max_bytes && GetTickCount64() - since < idle_ms)) break;
-            if (!heaps->pools[oldest]->ReleaseOldestEmptyBlock()) break;
+            if (!heaps->pools[oldest]->ReleaseOldestEmptyBlock(FALSE)) break;
             released += heaps->sizes[oldest];
         }
         return S_OK;

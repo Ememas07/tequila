@@ -119,7 +119,8 @@ pub(crate) struct Figures {
     pub(crate) budget: u64,
     /// The system's own budget.
     pub(crate) system: u64,
-    /// The card's own memory in use, by the system's count.
+    /// The card's own memory in use, by the system's count, without the
+    /// textures' heaps made ahead (`crate::texheap::ready`).
     pub(crate) used: u64,
 }
 
@@ -281,6 +282,9 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
+    // Before the system's count: with a heap given back in between the use is
+    // too low for a moment. Too high, it would thin far textures.
+    let ready = crate::texheap::ready();
     crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| {
         // One relaxed store per look: the PC memory the system moved the
         // process's allocations to (and its system-memory heaps), for the
@@ -288,7 +292,7 @@ pub(crate) fn fresh_figures() -> Option<Figures> {
         SHARED_USED.store(shared, Relaxed);
         let budget = if asked == 0 { system } else { system.min(asked) };
         LAST_BUDGET.store(budget, Relaxed);
-        Figures { budget, system, used }
+        Figures { budget, system, used: used.saturating_sub(ready) }
     })
 }
 
@@ -1059,6 +1063,12 @@ fn texture_heap_room([heaps, taken]: [u64; 2]) -> u64 {
     heaps.saturating_sub(taken).saturating_sub(crate::texheap::block())
 }
 
+/// What the account `a` names on the card, as [`Figures::used`] counts it:
+/// without the textures' heaps made ahead.
+fn named(a: &crate::hostmem::Account) -> u64 {
+    a.total(crate::hostmem::Place::Card).saturating_sub(crate::texheap::ready())
+}
+
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
 
@@ -1107,7 +1117,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
     // The HUD's "named by no pool": the driver's own (host pipelines'
     // code among it), the runtime's, and what no account names.
-    let named = a.total(crate::hostmem::Place::Card);
+    let named = named(&a);
     let no_pool = f.used.saturating_sub(named);
     let pipelines = crate::pipeline::live_host_count();
     let rt = crate::rt::memory();
@@ -1181,6 +1191,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         small_textures = ?crate::texslab::summary(),
         object_copies_made = ?crate::shadow::object_copies(),
         scratch_chunks = ?crate::host::scratch_figures(),
+        // Made before a texture needed them, and while one waited; and those
+        // nothing was placed in yet, which `card_mb` leaves out.
+        texture_heaps_made = ?crate::texheap::heaps_made(),
+        texture_heaps_ready_mb = mb(crate::texheap::ready()),
         copies_mapped_windows_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
         // (Each host pipeline's code lies in the card's memory in no pool:
@@ -1214,7 +1228,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // What owns `NoPool!`, for support logs: the tagged kinds
         // (`crate::hostmem` `tag_nopool`), the live pipelines and what no
         // tag names.
-        let hint = crate::hostmem::nopool_hint(&a, f.used, f.system, pipelines);
+        let hint = crate::hostmem::nopool_hint(&a, f.used + crate::texheap::ready(), f.system, pipelines);
         tracing::info!(no_pool_mb = mb(no_pool), "card memory: in no pool{}", hint.format_summary());
     }
     if cold_pipelines_wanted_for(level, recovering(), f, named) {
@@ -1267,7 +1281,7 @@ pub(crate) fn cold_pipelines_wanted() -> bool {
     figures().is_some_and(|f| {
         // Level and recovery decide without reading the account.
         f.budget != 0 && (level >= 1 || recovering) || {
-            let named = crate::hostmem::now().total(crate::hostmem::Place::Card);
+            let named = named(&crate::hostmem::now());
             cold_pipelines_wanted_for(level, recovering, f, named)
         }
     })
@@ -1918,7 +1932,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::TitleDemand as usize] -= kept;
     by[Class::Cache as usize] += kept + a.free[crate::hostmem::Place::Card as usize];
     let named: u64 = by.iter().sum();
-    by[Class::Required as usize] += f.used.saturating_sub(named);
+    by[Class::Required as usize] += (f.used + crate::texheap::ready()).saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all, taken]| {
         let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
