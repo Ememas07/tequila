@@ -551,8 +551,43 @@ fn run_loop(
             break;
         }
 
-        regions.reload_if_changed();
-        let snap = game_state::sample(child_pid, &regions);
+        // Switched off, nothing is looked at: not Discord, and not the game.
+        if !config.enabled {
+            if let Some(mut c) = client.take() {
+                let _ = c.clear_activity(std::process::id(), &mut nonce);
+                c.close();
+            }
+            connected_client_id.clear();
+            last_payload = None;
+            emit_status(
+                &app,
+                &inner,
+                RpcStatus {
+                    state: "disabled",
+                    message: "Disabled".into(),
+                    app_id_source: None,
+                    details: None,
+                    activity_state: None,
+                    started_at: None,
+                    game_running: false,
+                    telemetry_available: false,
+                    on_mission: false,
+                    coords: None,
+                    region: None,
+                    travel: None,
+                    regions_file: regions_file.clone(),
+                },
+            );
+            wait_or_wake(&inner, POLL_INTERVAL);
+            continue;
+        }
+
+        let snap = if config.show_activity {
+            regions.reload_if_changed();
+            game_state::sample(child_pid, Some(&regions))
+        } else {
+            game_state::sample(child_pid, None)
+        };
         let payload = match &snap {
             Some(s) => build_game_presence(s, config.show_activity),
             None => build_launcher_presence(launcher_started_at, active_job),
@@ -563,28 +598,16 @@ fn run_loop(
             .and_then(|s| s.coords)
             .map(|[x, y, z]| [x.round() as i32, y.round() as i32, z.round() as i32]);
 
-        let resolved = if config.enabled {
-            let needs_remote = config.client_id.trim().is_empty()
-                && BUILD_APP_ID.is_none_or(|id| !is_valid_app_id(id));
-            if needs_remote {
-                let url = effective_remote_url(&config);
-                remote_cache.refresh_if_due(&url);
-            }
-            resolve_app(&config, remote_cache.cached.as_ref())
-        } else {
-            None
-        };
+        let needs_remote = config.client_id.trim().is_empty()
+            && BUILD_APP_ID.is_none_or(|id| !is_valid_app_id(id));
+        if needs_remote {
+            let url = effective_remote_url(&config);
+            remote_cache.refresh_if_due(&url);
+        }
+        let resolved = resolve_app(&config, remote_cache.cached.as_ref());
         let app_id_source = resolved.as_ref().map(|r| r.source);
 
-        let (conn_state, conn_message) = if !config.enabled {
-            if let Some(mut c) = client.take() {
-                let _ = c.clear_activity(std::process::id(), &mut nonce);
-                c.close();
-            }
-            connected_client_id.clear();
-            last_payload = None;
-            ("disabled", "Disabled".to_owned())
-        } else if let Some(resolved_app) = resolved {
+        let (conn_state, conn_message) = if let Some(resolved_app) = resolved {
             let client_id = resolved_app.client_id;
             if client.is_some() && connected_client_id != client_id {
                 if let Some(mut c) = client.take() {

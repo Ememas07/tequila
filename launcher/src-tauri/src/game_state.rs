@@ -178,7 +178,7 @@ pub fn now_unix_secs() -> u64 {
 
 #[cfg(windows)]
 mod win {
-    use std::ffi::c_void;
+    use std::{ffi::c_void, sync::Mutex};
 
     use super::{GameSnapshot, RegionTable, ScreenState, TravelMode};
 
@@ -660,7 +660,22 @@ mod win {
         }
     }
 
-    pub fn sample(preferred_pid: Option<u32>, regions: &RegionTable) -> Option<GameSnapshot> {
+    /// Where the title's image is in the game's process: it stays there as
+    /// long as the process runs, and finding it lists all its modules.
+    fn image_base(pid: u32, started_at: u64) -> Option<u64> {
+        static FOUND: Mutex<Option<(u32, u64, u64)>> = Mutex::new(None);
+        let mut found = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((of, since, base)) = *found
+            && (of, since) == (pid, started_at)
+        {
+            return Some(base);
+        }
+        let base = find_image_base(pid)?;
+        *found = Some((pid, started_at, base));
+        Some(base)
+    }
+
+    pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Option<GameSnapshot> {
         let pid = preferred_pid
             .filter(|&p| process_start_time(p).is_some())
             .or_else(find_game_pid)?;
@@ -677,7 +692,11 @@ mod win {
             region: None,
             parent_region: None,
         };
-        let Some(base) = find_image_base(pid) else {
+        // Only that a game runs is asked for: its memory is left alone.
+        let Some(regions) = regions else {
+            return Some(base_snapshot);
+        };
+        let Some(base) = image_base(pid, started_at) else {
             return Some(base_snapshot);
         };
         let Some(mem) = Mem::open(pid) else {
@@ -744,12 +763,14 @@ mod win {
 #[cfg(not(windows))]
 mod win {
     use super::{GameSnapshot, RegionTable};
-    pub fn sample(_preferred_pid: Option<u32>, _regions: &RegionTable) -> Option<GameSnapshot> {
+    pub fn sample(_preferred_pid: Option<u32>, _regions: Option<&RegionTable>) -> Option<GameSnapshot> {
         None
     }
 }
 
-pub fn sample(preferred_pid: Option<u32>, regions: &RegionTable) -> Option<GameSnapshot> {
+/// The running game, if one is. Its memory is read for what the player is
+/// doing only with `regions`.
+pub fn sample(preferred_pid: Option<u32>, regions: Option<&RegionTable>) -> Option<GameSnapshot> {
     win::sample(preferred_pid, regions)
 }
 
