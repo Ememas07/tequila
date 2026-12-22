@@ -41,7 +41,9 @@
 //! otherwise make and release a heap at the boundary. When memory use
 //! reaches the target through 12 GiB, or pressure rises on any card,
 //! the sweep can release each idle card spare. Past the budget it
-//! shortens the wait. Large cards shed surplus spares after twelve idle seconds.
+//! shortens the wait. Large cards shed surplus spares after twelve idle seconds,
+//! those of the frame's buffers after a minute and down to what the run was
+//! seen to need ([`card_fit`]).
 //! A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -239,22 +241,49 @@ fn selected_heap_size_with(
 }
 
 fn heap_size_of(kind: Kind) -> u64 {
-    static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let card = if kind == Kind::Card {
-        *CARD.get_or_init(|| {
-            let raw = std::env::var("LARP_CARD_HEAP_MB").ok()?;
-            let size = card_heap_override(&raw);
-            if let Some(bytes) = size {
-                tracing::info!("card buffer heap override: {} MiB", bytes >> 20);
-            } else {
-                tracing::warn!("LARP_CARD_HEAP_MB expects 32, 64 or 128, using automatic sizing");
-            }
-            size
-        })
-    } else {
-        None
-    };
+    if kind == Kind::Card && card_fit() {
+        return SMALL_CARD_HEAP;
+    }
+    let card = if kind == Kind::Card { card_heap_asked() } else { None };
     selected_heap_size(kind, heap_size, card)
+}
+
+/// The size `LARP_CARD_HEAP_MB` asks for the heaps of [`Kind::Card`].
+fn card_heap_asked() -> Option<u64> {
+    static CARD: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CARD.get_or_init(|| {
+        let raw = std::env::var("LARP_CARD_HEAP_MB").ok()?;
+        let size = card_heap_override(&raw);
+        if let Some(bytes) = size {
+            tracing::info!("card buffer heap override: {} MiB", bytes >> 20);
+        } else {
+            tracing::warn!("LARP_CARD_HEAP_MB expects 32, 64 or 128, using automatic sizing");
+        }
+        size
+    })
+}
+
+/// `LARP_CARD_HEAPS_FIT` (on by default, `0|off|false|no` turns it off): on a
+/// card of more than 12 GiB too the frame's buffers ([`Kind::Card`]) lie in
+/// heaps of [`SMALL_CARD_HEAP`], which can empty and go back. Of [`HEAP`]'s
+/// size two or three stayed for good: 66 to 132 MB of buffers held 114 to
+/// 317 MB more that nothing else could use, on a card that has textures
+/// thinned out for want of memory. As much as before is made ahead
+/// ([`card_ready`]), and how many empty heaps stay is learned from what had to
+/// be made again ([`card_kept`]): let go of and made all the time, they would
+/// hold up every other call into the driver.
+fn card_fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = crate::optimization("LARP_CARD_HEAPS_FIT");
+        tracing::info!(on, "placed buffer heaps: small card heaps on a large card too (LARP_CARD_HEAPS_FIT)");
+        on
+    });
+    card_fit_with(on, card_heap_asked(), heap_size())
+}
+
+fn card_fit_with(on: bool, asked: Option<u64>, automatic: u64) -> bool {
+    on && asked.is_none() && automatic == HEAP
 }
 
 impl Kind {
@@ -629,7 +658,8 @@ const CARD_PREFILL_HEADROOM: u64 = 2 << 30;
 /// whole session, where the room above is never there: each heap was then
 /// made by the thread that found none.
 const CARD_PREFILL_SMALL_HEADROOM: u64 = 256 << 20;
-/// The least time between two card heaps asked for ahead.
+/// The least time between two card heaps asked for ahead. Small ones
+/// ([`card_fit`]) wait that long only behind a time that none was made.
 const CARD_PREFILL_EVERY_MS: u64 = 1_000;
 
 /// Whether the card has room for a heap of `heap` bytes made ahead: figures
@@ -689,13 +719,59 @@ static CARD_PREFILL_ASKED: AtomicU64 = AtomicU64::new(0);
 /// Card heaps made ahead.
 static CARD_PREFILLED: AtomicU64 = AtomicU64::new(0);
 
+/// What is to be free in the card pool for the next buffers: a heap's worth.
+/// Of small ones ([`card_fit`]) that is a [`HEAP`]'s while the card has room for
+/// it, else one of theirs ([`trim_idle_card_spare`] looks, once a second).
+fn card_ready() -> u64 {
+    if card_fit() { CARD_READY.load(Ordering::Relaxed) } else { heap_size_of(Kind::Card) }
+}
+static CARD_READY: AtomicU64 = AtomicU64::new(HEAP);
+
+/// How many small card heaps with nothing in them stay ([`card_fit`]): as many
+/// as make up a [`HEAP`] while the card has `room`, else [`CARD_KEPT`]. A card
+/// that is short of memory keeps one ([`trim_idle_card_spare`]).
+fn card_kept(room: bool) -> usize {
+    if room { CARD_KEPT_MOST } else { CARD_KEPT.load(Ordering::Relaxed) }
+}
+const CARD_KEPT_MOST: usize = (HEAP / SMALL_CARD_HEAP) as usize;
+/// Two at first, what these buffers come and go by while the title stands
+/// still, and one more ([`kept_after`]) each time that heaps have to be made
+/// within [`CARD_AGAIN_MS`] of one let go of.
+static CARD_KEPT: AtomicUsize = AtomicUsize::new(2);
+/// When the last one was let go of ([`crate::host::now_ms`]; 0: none yet).
+static CARD_LET_GO: AtomicU64 = AtomicU64::new(0);
+const CARD_AGAIN_MS: u64 = 600_000;
+/// A small card heap past those that stay goes once nothing lay in it for so long.
+const CARD_IDLE_MS: u64 = 60_000;
+
+/// How many of `kept` empty heaps stay from now on, as one is made.
+fn kept_after(kept: usize, let_go: u64, now: u64) -> usize {
+    let again = let_go != 0 && now.saturating_sub(let_go) < CARD_AGAIN_MS;
+    (kept + usize::from(again)).min(CARD_KEPT_MOST)
+}
+
+/// A small card heap is made (by one thread at a time, [`GROWTH`]). What was
+/// let go of counts once, or the next load, which makes several in a row,
+/// would have the most of them stay for good.
+fn card_heap_made() {
+    let kept = CARD_KEPT.load(Ordering::Relaxed);
+    let more = kept_after(kept, CARD_LET_GO.swap(0, Ordering::Relaxed), crate::host::now_ms());
+    if more != kept {
+        CARD_KEPT.store(more, Ordering::Relaxed);
+        tracing::info!(
+            kept = more,
+            "placed buffer heaps: a card heap let go of had to be made again, one more stays (LARP_CARD_HEAPS_FIT)"
+        );
+    }
+}
+
 /// Whether a take of the card pool asks for a heap ahead (under the pool
 /// lock: the cheap checks first).
 fn should_prefill_card(one: bool, kind: Kind, pool: &Pool) -> bool {
     one && kind == Kind::Card
         && card_prefill_on()
         && crate::host::now_ms().saturating_sub(CARD_PREFILL_ASKED.load(Ordering::Relaxed)) >= CARD_PREFILL_EVERY_MS
-        && card_needs_room(pool.growth, &pool.heaps, heap_size_of(Kind::Card))
+        && card_needs_room(pool.growth, &pool.heaps, card_ready())
 }
 
 /// Asks the card heaps' thread for a heap ahead. It looks again, with the
@@ -716,24 +792,15 @@ fn request_card_growth(device: &ID3D12Device) {
         let device = device.clone();
         let work = move || {
             while rx.recv().is_ok() {
-                let _growth = GROWTH[Kind::Card as usize].0.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(heap) = card_prefill_size(
-                    crate::cardmem::fresh_figures(), heap_size_of(Kind::Card), crate::cardmem::tight_budget(), card_held(),
-                ) else {
-                    continue;
-                };
-                let needed = {
-                    let pool = pool(Kind::Card);
-                    card_needs_room(pool.growth, &pool.heaps, heap)
-                };
-                if needed && grow_of(&device, Kind::Card, heap, 0).is_some() {
-                    let made = CARD_PREFILLED.fetch_add(1, Ordering::Relaxed) + 1;
-                    if made == 1 {
-                        tracing::info!(
-                            heap_mb = heap >> 20,
-                            "placed buffer heaps: a card heap was made ahead of a miss (the first; LARP_CARD_HEAP_PREFILL)"
-                        );
-                    }
+                let mut made = false;
+                while make_card_heap_ahead(&device) && card_fit() {
+                    made = true;
+                }
+                if made {
+                    // Small ones are used up within milliseconds as the title
+                    // loads: the next may be asked for at once, or its own
+                    // threads make them (one took 42 ms).
+                    CARD_PREFILL_ASKED.store(0, Ordering::Relaxed);
                 }
             }
         };
@@ -742,6 +809,36 @@ fn request_card_growth(device: &ID3D12Device) {
     if let Some(tx) = worker {
         let _ = tx.try_send(());
     }
+}
+
+/// Makes one card heap if the room is low and the card can spare it: whether
+/// it was made. The growth lock is held for this one only, so that a miss
+/// never waits for all the small ones that make up what is wanted.
+fn make_card_heap_ahead(device: &ID3D12Device) -> bool {
+    let _growth = GROWTH[Kind::Card as usize].0.lock().unwrap_or_else(|e| e.into_inner());
+    let size = heap_size_of(Kind::Card);
+    let whole = if card_fit() { HEAP } else { size };
+    let Some(ready) = card_prefill_size(
+        crate::cardmem::fresh_figures(), whole, crate::cardmem::tight_budget(), card_held(),
+    ) else {
+        return false;
+    };
+    let needed = {
+        let pool = pool(Kind::Card);
+        card_needs_room(pool.growth, &pool.heaps, ready)
+    };
+    let heap = size.min(ready);
+    if !needed || grow_of(device, Kind::Card, heap, 0).is_none() {
+        return false;
+    }
+    let made = CARD_PREFILLED.fetch_add(1, Ordering::Relaxed) + 1;
+    if made == 1 {
+        tracing::info!(
+            heap_mb = heap >> 20,
+            "placed buffer heaps: a card heap was made ahead of a miss (the first; LARP_CARD_HEAP_PREFILL)"
+        );
+    }
+    true
 }
 
 /// Runs `work` on the heaps' thread, for what makes a heap before it is
@@ -806,8 +903,14 @@ fn mapped_room(figures: Option<crate::cardmem::Figures>, heap: u64, held: bool) 
     !held && figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(heap) <= f.target())
 }
 
-/// How many heaps of `kind` with nothing in them stay for the next pieces.
+/// How many heaps of `kind` with nothing in them stay for the next pieces. Of
+/// the small ones of the frame's buffers ([`card_fit`]) as many as make up a
+/// large one. The sweep thins those out, but it does nothing without figures
+/// to go by, nor on a large card with a small budget that is not used up.
 fn spares_kept(kind: Kind) -> usize {
+    if kind == Kind::Card && card_fit() {
+        return CARD_KEPT_MOST;
+    }
     spares_kept_with(kind, WHOLE_KEPT.load(Ordering::Relaxed), AMPLE_CARD.load(Ordering::Relaxed))
 }
 
@@ -1201,9 +1304,13 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
                     ReleaseWork::TrimCard { kind, idle_ms, keep } => {
                         // One a sweep, and what was kept for a card with room
                         // at once when it has none left.
-                        let most = if idle_ms < SURPLUS_IDLE_MS && kind != Kind::Card { 8 } else { 1 };
+                        let small = kind != Kind::Card || card_fit();
+                        let most = if idle_ms < SURPLUS_IDLE_MS && small { 8 } else { 1 };
                         for _ in 0..most {
                             let Some(spare) = take_spare(kind, crate::host::now_ms(), idle_ms, keep) else { break };
+                            if kind == Kind::Card {
+                                CARD_LET_GO.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+                            }
                             release(kind, Some(spare));
                         }
                     }
@@ -1366,6 +1473,9 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
         return None;
     };
     crate::made::at("heap of placed buffers", size);
+    if kind == Kind::Card && card_fit() {
+        card_heap_made();
+    }
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || heap_name(kind, size));
     let mapped = if kind.mapped() {
@@ -1388,7 +1498,8 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
     if len == 0 && match kind {
         Kind::Upload => !upload_growth_allowed()
             || pool.heaps.iter().flatten().filter(|h| h.empty()).count() >= UPLOAD_SPARES.load(Ordering::Relaxed),
-        Kind::Card => card_held() || !card_needs_room(pool.growth, &pool.heaps, size),
+        // (a small one that came too late stays as a spare)
+        Kind::Card => card_held() || (!card_fit() && !card_needs_room(pool.growth, &pool.heaps, size)),
         _ => kind.mapped() && card_held(),
     } {
         drop(pool);
@@ -1543,14 +1654,19 @@ fn take_cold_spare<H>(
 /// either gets the heap and clears its age or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
     let Some(f) = crate::cardmem::figures() else { return };
+    let room = card_prefill_room(Some(f), HEAP, crate::cardmem::tight_budget());
+    CARD_READY.store(if room { HEAP } else { SMALL_CARD_HEAP }, Ordering::Relaxed);
     let idle_ms = match card_trim(f, crate::cardmem::tight_budget(), crate::cardmem::recovering(), crate::cardmem::pressure_level()) {
         None => return,
         Some(CardTrim::Surplus) => {
             // This sweep runs under the submission lock. Let the reaper
             // check the pool and release any surplus without blocking it.
             if let Some(tx) = reaper() {
-                let _ = tx.try_send(ReleaseWork::TrimCard { kind: Kind::Card, idle_ms: SURPLUS_IDLE_MS, keep: 1 });
-                if !AMPLE_CARD.load(Ordering::Relaxed) {
+                let ample = AMPLE_CARD.load(Ordering::Relaxed);
+                let (idle_ms, keep) =
+                    if card_fit() { (CARD_IDLE_MS, card_kept(room || ample)) } else { (SURPLUS_IDLE_MS, 1) };
+                let _ = tx.try_send(ReleaseWork::TrimCard { kind: Kind::Card, idle_ms, keep });
+                if !ample {
                     for kind in CARD_KINDS.into_iter().filter(|&k| k != Kind::Card) {
                         let _ = tx.try_send(ReleaseWork::TrimCard { kind, idle_ms: SURPLUS_IDLE_MS, keep: spares_kept(kind) });
                     }
@@ -1567,8 +1683,13 @@ pub(crate) fn trim_idle_card_spare() {
     let small = usize::from(!crate::cardmem::tight_budget());
     for kind in CARD_KINDS {
         // A spare for tiles is 4 or 32 MiB: on a card of 10 GB and more it
-        // stays, for what is streamed in next ([`tiles_ahead`]).
-        let keep = if kind == Kind::Card || kind.mapped() { 0 } else { small * spares_kept(kind) };
+        // stays, for what is streamed in next ([`tiles_ahead`]). So does one
+        // of the small ones of the frame's buffers: none is made ahead now.
+        let keep = match kind {
+            Kind::Card if card_fit() => small,
+            Kind::Card | Kind::CardMapped | Kind::CardObjects => 0,
+            _ => small * spares_kept(kind),
+        };
         let _ = tx.try_send(ReleaseWork::TrimCard { kind, idle_ms, keep });
     }
 }
@@ -2169,6 +2290,75 @@ mod tests {
         assert!(heaps[0].is_some());
         assert!(take_cold_spare(&mut heaps, Growth::Ready, 30_000, OVER_BUDGET_IDLE_MS, 0).is_some());
         assert_eq!(heaps[3].as_ref().unwrap().free_bytes, MOST);
+    }
+
+    #[test]
+    fn small_card_heaps_are_for_large_cards_and_give_way_to_the_size_asked_for() {
+        for dedicated in [0, 6 << 30, SMALL_CARD, 12 << 30, (12 << 30) + 1, 16 << 30, 24 << 30] {
+            let automatic = heap_size_for(dedicated);
+            assert_eq!(card_fit_with(true, None, automatic), dedicated == 0 || dedicated > 12 << 30, "{dedicated}");
+            assert!(!card_fit_with(false, None, automatic));
+            assert!(!card_fit_with(true, Some(SMALL_CARD_HEAP), automatic));
+        }
+        // The largest buffer placed fits one, and four are as much as one was.
+        const { assert!(SMALL_CARD_HEAP >= MOST && CARD_KEPT_MOST as u64 * SMALL_CARD_HEAP == HEAP) };
+    }
+
+    #[test]
+    fn small_card_heaps_that_stay_are_as_many_as_would_be_made_ahead() {
+        let empty = |n: usize| (0..n).map(|_| card_heap(SMALL_CARD_HEAP, &[(0, SMALL_CARD_HEAP)])).collect::<Vec<_>>();
+        let short = |n, ready| card_needs_room(Growth::Ready, &empty(n), ready);
+        // Making them ahead ends, and the sweep leaves nothing to be made again.
+        assert!(short(CARD_KEPT_MOST - 1, HEAP) && !short(CARD_KEPT_MOST, HEAP));
+        assert!(short(0, SMALL_CARD_HEAP) && !short(1, SMALL_CARD_HEAP));
+        assert_eq!(card_kept(true), CARD_KEPT_MOST);
+        assert!((1..=CARD_KEPT_MOST).contains(&card_kept(false)));
+        // One emptied beside that many goes at once, swept or not.
+        assert_eq!(spares_kept(Kind::Card), if card_fit() { CARD_KEPT_MOST } else { 1 });
+        // One a sweep, behind a minute with nothing in it.
+        let mut heaps = empty(4);
+        heaps.push(card_heap(SMALL_CARD_HEAP, &[(0, SMALL_CARD_HEAP - STEP)]));
+        for (i, h) in heaps[..4].iter_mut().flatten().enumerate() {
+            h.empty_since = Some(1 + i as u64);
+        }
+        let mut sweep = |now| take_cold_spare(&mut heaps, Growth::Ready, now, CARD_IDLE_MS, 2).map(|h| h.empty_since);
+        assert_eq!(sweep(CARD_IDLE_MS), None);
+        assert_eq!(sweep(CARD_IDLE_MS + 9), Some(Some(1)));
+        assert_eq!(sweep(CARD_IDLE_MS + 9), Some(Some(2)));
+        assert_eq!(sweep(u64::MAX), None);
+    }
+
+    #[test]
+    fn a_card_heap_made_again_leaves_one_more_to_stay_and_no_more_than_a_large_one() {
+        assert_eq!(kept_after(2, 0, 5), 2, "none was let go of yet");
+        assert_eq!(kept_after(2, 1_000, 1_000), 3);
+        assert_eq!(kept_after(2, 1_000, 999 + CARD_AGAIN_MS), 3);
+        assert_eq!(kept_after(2, 1_000, 1_000 + CARD_AGAIN_MS), 2, "long ago");
+        assert_eq!(kept_after(CARD_KEPT_MOST, 1_000, 1_001), CARD_KEPT_MOST);
+        // Buffers that come and go by three heaps every other minute: made
+        // again until that many stay, and never after that.
+        let (mut kept, mut held, mut let_go, mut made) = (2, 4_usize, 0, 0);
+        for minute in 1..60_u64 {
+            let wanted = if minute % 2 == 0 { 4 } else { 1 };
+            while held < wanted {
+                held += 1;
+                made += 1;
+                kept = kept_after(kept, std::mem::take(&mut let_go), minute * 60_000);
+            }
+            if held > wanted + kept {
+                held = wanted + kept;
+                let_go = minute * 60_000;
+            }
+        }
+        assert_eq!((kept, made), (3, 1));
+        // A load makes several in a row: one more stays, not one for each.
+        CARD_KEPT.store(2, Ordering::Relaxed);
+        CARD_LET_GO.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+        for _ in 0..3 {
+            card_heap_made();
+            assert_eq!(CARD_KEPT.load(Ordering::Relaxed), 3);
+        }
+        CARD_KEPT.store(2, Ordering::Relaxed);
     }
 
     #[test]

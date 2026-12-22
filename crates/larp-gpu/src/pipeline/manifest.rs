@@ -373,6 +373,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_COMPACT_MOST",
     "LARP_RT_SLAB_HEAPS",
+    "LARP_CARD_HEAPS_FIT",
     "LARP_DISCARD_ZERO",
     "LARP_EXPOSURE_UAV_BARRIER",
     // Wave 13C (LMB v0.7.0) + Wave A runtime-only switches (none change a pipeline description).
