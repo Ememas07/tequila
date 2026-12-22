@@ -1105,7 +1105,9 @@ mod slots {
     pub(super) const FREED: u64 = 4;
     pub(super) const WRITTEN: u64 = 8;
     pub(super) const CHANGING: u64 = 16;
-    const FLAGS: u64 = SHOWN | HELD | FREED | WRITTEN | CHANGING;
+    /// With [`SHOWN`]: the texture's memory was released.
+    pub(super) const LINGERS: u64 = 32;
+    const FLAGS: u64 = SHOWN | HELD | FREED | WRITTEN | CHANGING | LINGERS;
     const BITS: u32 = 15;
 
     // Multiplication by an odd number permutes u64. The bucket takes the
@@ -1245,8 +1247,10 @@ struct Registry {
 impl Registry {
     fn publish_slot(&self, handle: u64) {
         let mut flags = 0;
-        if self.by_handle.contains_key(&handle) || self.lingering.contains_key(&handle) {
+        if self.by_handle.contains_key(&handle) {
             flags |= slots::SHOWN;
+        } else if self.lingering.contains_key(&handle) {
+            flags |= slots::SHOWN | slots::LINGERS;
         }
         if self.held.contains_key(&handle) {
             flags |= slots::HELD;
@@ -3010,10 +3014,9 @@ fn waits_report(frames: f64) {
     );
 }
 
-/// Diagnostics: whether the registry's entry for `view` (at its address,
-/// of its description) has had its first copy drained; `None`: no such
-/// entry. Counts nothing, unlike [`lookup`].
-#[cfg(feature = "diagnostics")]
+/// Whether the registry's entry for `view` (at its address, of its
+/// description) has had its first copy drained; `None`: no such entry.
+/// Counts nothing, unlike [`lookup`].
 pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     let View::Placed(false, resource, desc) = view else { return None };
     let key = crate::resource::placed_desc_key(resource);
@@ -3868,6 +3871,19 @@ pub(crate) fn linger_over(handle: u64) -> bool {
     })
 }
 
+/// Whether the host slot of the title slot at `handle` still shows a texture
+/// whose memory the title released ([`linger`]) although one of the same
+/// description is placed at its address since: the words the slot was made
+/// from name that one now.
+pub(crate) fn placed_again(handle: u64) -> bool {
+    slots::may_have(handle, slots::LINGERS)
+        && with_registry(|r| {
+            r.lingering
+                .get(&handle)
+                .is_some_and(|(shown, _)| r.entries.get(&shown.address).is_some_and(|e| e.key == shown.key))
+        })
+}
+
 /// A making of the slot at `handle` off a bind found its record as the slot
 /// was made (`crate::descriptor::host` `HostHeap::mirror`): the title wrote
 /// back the view the slot shows, and a hold of the slot for another record
@@ -4266,6 +4282,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 // Still SHOWN: no membership change during the handover.
                 if let Some(shown) = r.by_handle.remove(&handle) {
                     r.lingering.insert(handle, (shown, hosted.clone()));
+                    r.publish_slot(handle);
                 }
                 unbind.push((handle, hosted));
             }
@@ -8148,6 +8165,35 @@ mod registry_tests {
             r.remove_entry(address);
             r.remove_entry(address + 1);
         });
+    }
+
+    #[test]
+    fn a_slot_on_a_released_texture_is_told_of_the_one_placed_there_since() {
+        let address = crate::mips::HANDLE | 0x200_0c01;
+        let view = slot_texture(address, true);
+        let [slot, other] = slots::collisions::<2>(0x3000_0000_0000_0000);
+        assert!(matches!(hold(slot, 1, &view, false), Hold::Make(..)));
+        assert_eq!(slots::get(slot), slots::SHOWN);
+        // It shows the texture there is.
+        assert!(!placed_again(slot));
+        assert_eq!(release(address, 1, at::HANDLE_RELEASES), 1);
+        assert_eq!(slots::get(slot), slots::SHOWN | slots::LINGERS);
+        // Nothing is there: the slot keeps the released one, and its record
+        // names no texture.
+        assert!(!placed_again(slot));
+        assert!(peek_ready(&view).is_none());
+        // The same view placed there again: the record's words are the same.
+        let view = slot_texture(address, true);
+        assert!(placed_again(slot) && !placed_again(other));
+        assert_eq!(peek_ready(&view), Some(true));
+        // Made of it, the slot lingers no more.
+        assert!(matches!(hold(slot, 1, &view, false), Hold::Make(..)));
+        assert_eq!(slots::get(slot), slots::SHOWN);
+        assert!(!placed_again(slot));
+        with_queue(|q| q.unbind.retain(|(h, _)| *h != slot));
+        not_shown(slot);
+        assert_eq!(slots::get(slot), 0);
+        with_registry(|r| r.remove_entry(address));
     }
 
     #[test]

@@ -548,18 +548,74 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
     }
 }
 
+/// `LARP_COPIED_VIEW_REMAKE` (on by default; `0`: as before): a slot that
+/// still shows a texture whose memory the title released is made of the one
+/// placed there since, when the record is copied into it again
+/// (`host::HostHeap::mirror_by`), and at the latest at the end of its linger
+/// ([`unmake_shown`]). Read once.
+///
+/// A texture streamed out and in again at one address, or another of its
+/// shape, gets the words the slot was made from ([`placed_record`]). Copied
+/// from a CPU-only heap they looked like nothing new: the slot kept the
+/// released texture, was made null with it, and a shader that picks it by
+/// its index read black until the title wrote another record there.
+pub(crate) fn copied_view_remake() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_COPIED_VIEW_REMAKE",
+        "slots showing a released texture are made of the one placed there since",
+    )
+}
+
+/// Says a slot of [`copied_view_remake`], made again at `when`.
+#[cold]
+pub(crate) fn placed_again_made(handle: u64, when: &'static str) {
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            n,
+            slot = format_args!("{handle:#x}"),
+            when,
+            "host views: a slot showing a released texture made of the one placed there since (said at 1, 2, 4, 8 ...)"
+        );
+    }
+}
+
 /// Makes the host slot behind `handle` null if it shows `texture`, a
 /// texture whose memory the title released, at the end of the slot's
 /// linger (`crate::texevents::lingered`), and the linger is still over
-/// (`host::HostHeap::unmake_shown`). True if it did.
+/// (`host::HostHeap::unmake_shown`). True if it did, and the slot is left so:
+/// one whose record names a texture placed there since is made of that one,
+/// which the console's slot shows ([`copied_view_remake`]).
 pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
         return false;
     };
     match heap.host.get() {
-        Some(host) => host.unmake_shown(index, handle, texture),
+        Some(host) => host.unmake_shown(index, handle, texture) && !made_of_placed(host, index, handle),
         None => false,
     }
+}
+
+/// Makes slot `index` (title slot `handle`), just made null at the end of its
+/// linger, of the texture placed since at the address its record names;
+/// whether there is one ([`copied_view_remake`]). As any slot that shows
+/// nothing: held until the texture's copy has run, where that is not yet
+/// (`crate::texevents::hold`).
+fn made_of_placed(host: &host::HostHeap, index: u32, handle: u64) -> bool {
+    if !copied_view_remake() {
+        return false;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    let named = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+    if named.is_none_or(|view| crate::texevents::peek_ready(&view).is_none()) {
+        return false;
+    }
+    let _ = host.mirror_by(index, handle, host::By::Drain);
+    placed_again_made(handle, "its linger ended");
+    true
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at

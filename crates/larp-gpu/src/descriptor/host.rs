@@ -4217,6 +4217,18 @@ impl HostHeap {
             return (Mirrored::Resolved(None), None);
         };
         let mut watched = None;
+        // The words the slot was made from, copied into it while it shows a
+        // texture released since: they name the one placed there now
+        // (`super::copied_view_remake`).
+        let stale = !again
+            && !for_draw
+            && made.get() == key
+            && super::copied_view_remake()
+            && crate::texevents::placed_again(handle);
+        if stale {
+            super::placed_again_made(handle, "its record was copied again");
+        }
+        let again = again || stale;
         if !again && made.get() == key {
             // The title wrote back the view the slot shows: a hold of the
             // slot for another record is over.
