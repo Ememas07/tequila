@@ -441,7 +441,9 @@ fn led_due(last: Option<(Rgb, Instant)>, rgb: Rgb, now: Instant) -> bool {
 impl Pad {
     fn update_led(&mut self) {
         let Some(set) = self.led else { return };
-        let rgb @ [r, g, b] = xbox_led::color(self.is_playstation);
+        let Some(rgb @ [r, g, b]) = xbox_led::desired_color(self.is_playstation) else {
+            return;
+        };
         let now = Instant::now();
         let force = self
             .focus_resync

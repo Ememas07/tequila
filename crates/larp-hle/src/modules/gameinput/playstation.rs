@@ -517,7 +517,7 @@ pub(super) fn set_live_lightbar(spec: Option<&str>) {
 }
 
 pub(super) fn lightbar() -> Option<[u8; 3]> {
-    Some(xbox_led::color(true))
+    xbox_led::desired_color(true)
 }
 
 pub(super) const LIGHTBAR_DEFAULT: [u8; 3] = [0, 0, 0x40];
@@ -692,6 +692,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void, triggers_active: b
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
         if target == 4 {
+            note_target(ty, target);
             match ty {
                 1 => {
                     // SAFETY: a type 1 light effect contains RGB at +0x10.
@@ -1734,9 +1735,17 @@ mod host {
             let wanted = request.speeds();
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some()
-                && (lightbar != sent_lightbar
-                    || focus_resync.take_due(super::super::xbox_led::focus_resync_gen(), Instant::now()));
+            let clearing_title = lightbar.is_none() && sent_lightbar.is_some();
+            let outgoing_lightbar = if clearing_title {
+                Some(super::LIGHTBAR_DEFAULT)
+            } else {
+                lightbar
+            };
+            let need_lightbar = clearing_title
+                || (lightbar.is_some()
+                    && (lightbar != sent_lightbar
+                        || focus_resync
+                            .take_due(super::super::xbox_led::focus_resync_gen(), Instant::now())));
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
@@ -1752,7 +1761,7 @@ mod host {
                     wanted.0,
                     wanted.1,
                     outgoing_triggers,
-                    lightbar,
+                    outgoing_lightbar,
                 );
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
                 {
@@ -2644,7 +2653,7 @@ mod tests {
             unsafe { capture(base, list.as_ptr().cast(), false) };
             assert_eq!(
                 lightbar(),
-                Some(if ty == 1 { [7, 8, 9] } else { LIGHTBAR_DEFAULT })
+                if ty == 1 { Some([7, 8, 9]) } else { None }
             );
             assert_eq!(lock_triggers(&HOOKED), before);
         }
@@ -2684,7 +2693,7 @@ mod tests {
         set_live_lightbar(Some("blue"));
         assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
         set_live_lightbar(Some("dynamic"));
-        assert_eq!(lightbar(), Some(LIGHTBAR_DEFAULT));
+        assert_eq!(lightbar(), None);
         xbox_led::title(Some(title_presets::LIGHTBAR_RED));
         assert_eq!(lightbar(), Some(title_presets::LIGHTBAR_RED));
     }
