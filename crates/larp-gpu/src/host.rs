@@ -2643,6 +2643,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
         crate::query::prewarm(8);
         crate::detile_gpu::prewarm();
         crate::indirect::prewarm();
+        crate::copyback::staged::prewarm();
         crate::allocators::prewarm();
     });
     Ok(())
@@ -8438,6 +8439,10 @@ struct Sent {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// The value of the copies' fence it has run at, where copies back go on
+    /// from the card's memory behind its lists (`crate::copyback::staged`);
+    /// 0: none do, and it has run at `fence`.
+    copied: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// Ranges its card copies wrote from other copies ([`Closed`]).
@@ -8467,6 +8472,8 @@ struct Flight {
     /// signalled on that queue's fence behind them.
     queue: usize,
     fence: u64,
+    /// As [`Sent`]'s.
+    copied: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
     card: Option<CardPlan>,
@@ -8484,7 +8491,18 @@ struct Flight {
     at: std::time::Instant,
 }
 
+/// In place of a host queue in [`Flight::done_at`]: the copy queue of the
+/// copies back that go by way of the card's memory.
+const STAGED: usize = 2;
+
 impl Flight {
+    /// Whose fence tells that all of it has run, and at which value. Its
+    /// copies on from the card's memory run behind its lists: their fence
+    /// alone tells both.
+    fn done_at(&self) -> (usize, u64) {
+        if self.copied == 0 { (self.queue, self.fence) } else { (STAGED, self.copied) }
+    }
+
     /// What this flight touches, materialized once on first cross-queue query.
     fn touch_ref(&self) -> Option<&Touch> {
         Some(self.touch.as_ref()?.get_or_build(|noted, from| {
@@ -9033,13 +9051,14 @@ impl Line {
         let mut ready = self.line.len();
         // Query each queue at most once and only if the ordered prefix
         // reaches it. A signal-only landing needs no fence query at all.
-        let mut seen = [None; 2];
+        let mut seen = [None; 3];
         for (i, item) in self.line.iter().enumerate() {
             if let Late::Run(flight) = item
-                && flight.fence > *seen[flight.queue].get_or_insert_with(|| completed(flight.queue))
+                && let (queue, value) = flight.done_at()
+                && value > *seen[queue].get_or_insert_with(|| completed(queue))
             {
                 if i == 0 {
-                    return Err((flight.queue, flight.fence));
+                    return Err((queue, value));
                 }
                 ready = i;
                 break;
@@ -10489,6 +10508,7 @@ fn publish_flight(sent: Sent, lists: Vec<crate::list::Detached>, order: Vec<usiz
             number: sent.number,
             queue: sent.queue,
             fence: sent.fence,
+            copied: sent.copied,
             lists,
             order,
             card: sent.card,
@@ -10871,15 +10891,23 @@ fn relay_worker() {
                 let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                 line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
-            line.take_ready(|q| host.completed_through(q, host.signalled[q].load(Ordering::Acquire)), &mut items)
+            line.take_ready(
+                |q| match q {
+                    // SAFETY: a plain query.
+                    STAGED => unsafe { crate::copyback::staged::fence().GetCompletedValue() },
+                    q => host.completed_through(q, host.signalled[q].load(Ordering::Acquire)),
+                },
+                &mut items,
+            )
         };
         match next {
             Ok(()) => host.relay_land(&mut items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
+                let fence = if queue == STAGED { crate::copyback::staged::fence() } else { &host.fences[queue] };
+                // SAFETY: the fence the flight is done at and this thread's event.
                 let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
+                    fence.SetEventOnCompletion(target, event).map(|()| {
                         wait_card(event, "the relay");
                     })
                 };
@@ -12380,7 +12408,7 @@ impl Host {
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
-    fn copy_list(&self) -> Option<Small> {
+    pub(crate) fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
         let (leases, kept) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -12399,6 +12427,30 @@ impl Host {
                 tracing::warn!(error = %e, "copy queue: no list");
                 None
             }
+        }
+    }
+
+    /// Host queue `queue` runs nothing sent to it from here on before the
+    /// copies back on their way from the card's memory have reached `value`
+    /// of their `fence`, signalled already (`crate::copyback::staged`).
+    pub(crate) fn behind_staged(&self, queue: usize, fence: &ID3D12Fence, value: u64) {
+        // SAFETY: our queue and fence.
+        if let Err(e) = unsafe { self.queues[queue].Wait(fence, value) } {
+            fail(format_args!("a host queue could not be told to wait for the copies back ({e})"));
+        }
+        crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
+    }
+
+    /// Submission `number`'s lists were sent to host queue `queue`, `fence`
+    /// signalled behind them: its copies back in the card's memory are sent
+    /// on. The value of their own fence the submission has run at.
+    fn send_staged(&self, batch: crate::copyback::staged::Batch, queue: usize, fence: u64, number: u64) -> u64 {
+        match crate::submitzones::host(|| batch.send(&self.fences[queue], fence)) {
+            Ok((value, list)) => {
+                keep_copy(number, list);
+                value
+            }
+            Err(e) => fail(format_args!("copies back could not be sent on from the card's memory ({e})")),
         }
     }
 
@@ -15586,10 +15638,11 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        let mut staged = None;
         if !own {
             stages.clock_to(Stage::Copyback);
             noted.unreached = crate::barriers::copyback_scope(queue == crate::queues::COMPUTE, || {
-                crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+                staged = crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail, late.then_some(queue));
             });
         }
         stages.to(crate::submitzones::Place::Flush);
@@ -15888,6 +15941,7 @@ impl Host {
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             self.card_sent_at(queue, fence);
+            let copied = staged.map_or(0, |batch| self.send_staged(batch, queue, fence, this_submission));
             for list in budget_primes.drain(..) {
                 list.card_budget_submitted(queue, fence);
             }
@@ -15926,6 +15980,7 @@ impl Host {
                 number: this_submission,
                 queue,
                 fence,
+                copied,
                 card,
                 back,
                 closed,
@@ -24308,10 +24363,15 @@ mod relay_tests {
     use crate::queues::{COMPUTE, GRAPHICS};
 
     fn run(queue: usize, fence: u64) -> Late {
+        run_copied(queue, fence, 0)
+    }
+
+    fn run_copied(queue: usize, fence: u64, copied: u64) -> Late {
         Late::Run(Flight {
             number: fence,
             queue,
             fence,
+            copied,
             lists: Vec::new(),
             order: Vec::new(),
             card: None,
@@ -24433,6 +24493,31 @@ mod relay_tests {
             [Late::Run(a), Late::Write(32, ..), Late::Run(b)] if a.queue == COMPUTE && b.queue == GRAPHICS
         ));
         assert!(matches!(&line.in_hand[..], [(32, Written::Value(2), 8)]));
+        assert!(line.line.is_empty());
+    }
+
+    #[test]
+    fn a_flight_lands_only_once_its_copies_have_gone_on() {
+        let mut line = Line::new();
+        let mut batch = Vec::new();
+        line.line = vec![
+            run(GRAPHICS, 1),
+            run_copied(GRAPHICS, 2, 7),
+            Late::Write(16, Written::Value(1), 4, 2),
+            run(GRAPHICS, 3),
+        ];
+        // The card has run every list, and the copy queue is at the second's.
+        let at = |copied: u64| move |q: usize| if q == STAGED { copied } else { 3 };
+        line.take_ready(at(6), &mut batch).unwrap();
+        assert!(matches!(&batch[..], [Late::Run(f)] if f.fence == 1));
+        // Neither its value nor the flight behind it goes ahead of the copies.
+        assert!(line.in_hand.is_empty());
+        batch.clear();
+        line.settling = false;
+        assert_eq!(line.take_ready(at(6), &mut batch), Err((STAGED, 7)));
+        assert!(batch.is_empty() && line.line.len() == 3);
+        line.take_ready(at(7), &mut batch).unwrap();
+        assert!(matches!(&batch[..], [Late::Run(a), Late::Write(16, ..), Late::Run(b)] if a.copied == 7 && b.fence == 3));
         assert!(line.line.is_empty());
     }
 

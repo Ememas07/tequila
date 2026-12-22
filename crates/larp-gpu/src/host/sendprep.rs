@@ -1343,7 +1343,7 @@ mod tests {
                             let fence = previous + 1;
                             fences.push(fence);
                             let sent = super::super::Sent {
-                                number: fence, queue: 0, fence, card: None, back: Vec::new(),
+                                number: fence, queue: 0, fence, copied: 0, card: None, back: Vec::new(),
                                 closed: Vec::new(), backs: Vec::new(), writes: Vec::new(),
                                 touch: None, layers: Vec::new(), sent_at: Default::default(),
                             };
@@ -1390,7 +1390,7 @@ mod tests {
                     calls.push(group);
                     *guard += 1;
                     let sent = super::super::Sent {
-                        number: *guard, queue: 0, fence: *guard, card: None,
+                        number: *guard, queue: 0, fence: *guard, copied: 0, card: None,
                         back: Vec::new(), closed: Vec::new(), backs: Vec::new(),
                         writes: Vec::new(), touch: None, layers: Vec::new(), sent_at: Default::default(),
                     };
@@ -1476,7 +1476,7 @@ mod tests {
                 calls.push(group);
                 *guard += 1;
                 let sent = super::super::Sent {
-                    number: *guard, queue: 0, fence: *guard, card: None,
+                    number: *guard, queue: 0, fence: *guard, copied: 0, card: None,
                     back: Vec::new(), closed: Vec::new(), backs: Vec::new(),
                     writes: Vec::new(), touch: None, layers: Vec::new(), sent_at: Default::default(),
                 };

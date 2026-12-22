@@ -445,6 +445,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_FSR_AUTO_EXPOSURE",
     "LARP_FSR_PRE_EXPOSURE",
     "LARP_COPYBACK_INLINE",
+    "LARP_COPYBACK_STAGED",
     "LARP_FG_SPIN_US",
     // Native 4K FPS Wave 6 (LMB v0.6.3 1%/0.1%-low, CPU locks, streaming, RT, bubbles, packfile)
     "LARP_D3D_BG_WORK",

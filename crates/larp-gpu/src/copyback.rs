@@ -51,6 +51,7 @@ use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
+pub(crate) mod staged;
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -375,15 +376,18 @@ fn unique_sources<K, T>(work: &[(K, Arc<T>)]) -> impl Iterator<Item = &Arc<T>> {
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. `ahead`: the host queue of a submission that is
+/// not waited for, whose textures' copies may go by way of the card's memory
+/// (`staged`): what comes back is then to be sent on behind its lists.
 pub(crate) fn behind<'a>(
     host: &Host,
     runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
     tail: &mut Option<SubmissionTail<'a>>,
-) {
-    let Some(&last) = runs.last() else { return };
+    ahead: Option<usize>,
+) -> Option<staged::Batch> {
+    let &last = runs.last()?;
     // One list-lock pass for both kinds of work. A texture can be owed
     // its first copy even on an otherwise empty submission. will_copy
     // checks that debt too, including retries from a failed recording.
@@ -410,7 +414,7 @@ pub(crate) fn behind<'a>(
         readbacks::copies(host, &writers, number)
     };
     if kept.is_empty() && buffer_copies.is_empty() {
-        return;
+        return None;
     }
     if tail.is_none() {
         *tail = last.open_behind();
@@ -418,9 +422,10 @@ pub(crate) fn behind<'a>(
     let Some(tail) = tail else {
         buffers::not_recorded(&kept);
         readbacks::not_recorded(&buffer_copies);
-        return;
+        return None;
     };
     TAILS[tail_kind(tail)].fetch_add(1, Relaxed);
+    let staged = ahead.and_then(|queue| staged::plan(host, queue, buffers::destinations(&kept)));
     let frame = crate::frame::current();
     // Behind the runs' lists each is in the layouts they leave it in
     // (`crate::host` applied them as it took the lists): taken to where a
@@ -439,12 +444,16 @@ pub(crate) fn behind<'a>(
             moved.push(Arc::as_ptr(copy) as usize);
         }
     }
-    tail.mark("layer: copies back behind the lists");
+    tail.mark(if staged.is_none() {
+        "layer: copies back behind the lists"
+    } else {
+        "layer: copies back, first into the card's memory"
+    });
     let list = tail.list();
     // Publish both kinds of sources together. Finish the texture
     // brackets before staging independent card-buffer intervals.
     crate::barriers::record_copyback(list, &mut to, &mut from, buffer_copies.iter().map(readbacks::Back::source), || {
-        buffers::record(list, &kept);
+        buffers::record(list, &kept, staged.as_ref());
     });
     readbacks::record(list, &buffer_copies);
     tail.finish_mark();
@@ -458,6 +467,7 @@ pub(crate) fn behind<'a>(
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(buffer, source)| Back { buffer, _source: source, frame }).collect());
     }
+    staged
 }
 
 /// Accumulate locally so the relay updates shared counters once per batch.
@@ -595,6 +605,7 @@ pub(crate) fn report(frames: f64) {
             t[TAIL_OWN],
         );
     }
+    staged::report(frames);
     buffers::report(frames);
     readbacks::report(frames);
     tracing::debug!(
