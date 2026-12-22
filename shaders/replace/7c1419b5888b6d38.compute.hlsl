@@ -41,7 +41,7 @@ uint lut75(uint idx)
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };      // ud[1].z raw SRV shifts, .w Other(260)
 cbuffer CbMedium : register(b128, space1) { uint4 cbMedium[186]; }; // tbl0 entry 101 (off 3232)
 cbuffer CbShadow : register(b129, space1) { uint4 cbShadow[36]; };  // tbl1 entry 19  (off 608)
-cbuffer CbAtmo   : register(b130, space1) { uint4 cbAtmo[7]; };     // tbl0 entry 99  (off 3168)
+cbuffer CbAtmo   : register(b130, space1) { uint4 cbAtmo[15]; };    // tbl0 entry 99  (off 3168)
 cbuffer CbCam    : register(b131, space1) { uint4 cbCam[30]; };     // tbl1 entry 20  (off 640)
 cbuffer CbFrame  : register(b132, space1) { uint4 cbFrame[1]; };    // tbl0 entry 100 (off 3200)
 
@@ -418,7 +418,8 @@ void comp_main()
     float _833 = _801.y + _822;
     float _841 = _832 * _832;
     float _861 = mad(_832, _579, mad(_830, _577, (_828 == 0.0f || _697) ? 0.0f : (_828 * _578))) * 2.0f;
-    float _862 = (_841 + ((_828 * _828) + (_830 * _830))) - (_833 * _833);
+    // Fused as in the translation: the last bits of squares of the planet's size move the end of a grazing ray.
+    float _862 = mad(_832, _832, mad(_828, _828, _830 * _830)) - (_833 * _833);
     float _868 = (-0.0f) - v_mul_legacy(_862, _704);
     float _869 = mad(_861, _861, _868);
     bool _873 = _705 ? false : (!(0.0f > _869));
@@ -440,7 +441,7 @@ void comp_main()
     float _962 = v_mul_lit(_851, 0.001000000047497451305389404296875f) - _955.z;
     float _964 = _956 + _960;
     float _984 = mad(_964, _579, mad(_961, _577, (_962 == 0.0f || _697) ? 0.0f : (_962 * _578))) * 2.0f;
-    float _985 = ((_964 * _964) + ((_962 * _962) + (_961 * _961))) - (_956 * _956);
+    float _985 = mad(_964, _964, mad(_962, _962, _961 * _961)) - (_956 * _956);
     float _989 = v_mul_legacy(_985, _704);
     uint _990 = asuint(_989);
     float _992 = mad(_984, _984, (-0.0f) - _989);
@@ -1036,8 +1037,8 @@ void comp_main()
             float _1968 = (0.0f < _1879) ? 1.0f : 0.0f;
             float _1979 = max(_1968, saturate((1.0f - _956) + sqrt(mad(_1901, _1901, mad(_1900, _1900, _1899 * _1899)))));
 
-            float3 k_1935 = asfloat(cbMedium[11u].yzw);
-            float3 k_1963 = asfloat(cbMedium[14u].xyz);
+            float3 k_1935 = asfloat(cbAtmo[11u].yzw);
+            float3 k_1963 = asfloat(cbAtmo[14u].xyz);
             float _1984 = saturate(v_mul_legacy(k_1963.x, _1677));
             float _1991 = v_mul_legacy(k_1935.z, k_1935.y - _1984);
 
@@ -1057,7 +1058,7 @@ void comp_main()
             }
 
             float _2105 = mad((k_1935.x - 1.0f), saturate(_2093), 1.0f) * 9.9999997473787516355514526367188e-05f;
-            float2 p_1948 = asfloat(cbMedium[12u].xy);
+            float2 p_1948 = asfloat(cbAtmo[12u].xy);
             float4 p_2158 = asfloat(cbMedium[162u]);
             float _2163 = mad(p_1948.y - p_1948.x, saturate(mad(_1705, k_1963.y, k_1963.z)), p_1948.x);
             float _2164 = v_mul_legacy(_1872.x, _1576) + v_mul_legacy(_1866.x, _1562);
@@ -1422,9 +1423,9 @@ void comp_main()
                 _6696 = t_1088.SampleLevel(samp0, float2(_3298 * 0.3125f, _1541), 0.0f).xyz;
             }
 
-            float _6380 = v_mul_legacy(_6336, _3862);
-            float _6390 = v_mul_legacy(_6382, _3862);
-            float _6395 = v_mul_legacy(_6383, _3862);
+            float _6380 = v_mul_legacy(_6336, _3268);
+            float _6390 = v_mul_legacy(_6382, _3268);
+            float _6395 = v_mul_legacy(_6383, _3268);
             float _6399 = sqrt(mad(_6395, _6395, mad(_6390, _6390, _6380 * _6380)));
 
             float _6541;
@@ -1440,9 +1441,9 @@ void comp_main()
                 float _6523 = mad(mad(p_6506, _6497, _6383), _6475, v_mul_legacy(p_6437, _6497));
                 float _6524 = mad(mad(p_6506, _6501, _6336), _6475, v_mul_legacy(p_6437, _6501));
                 float _6525 = mad(mad(p_6506, _6505, _6382), _6475, v_mul_legacy(p_6437, _6505));
-                _6541 = v_mul_legacy(_6524, _3862);
-                _6542 = v_mul_legacy(_6525, _3862);
-                _6543 = v_mul_legacy(_6523, _3862);
+                _6541 = v_mul_legacy(_6524, _3268);
+                _6542 = v_mul_legacy(_6525, _3268);
+                _6543 = v_mul_legacy(_6523, _3268);
             }
             else
             {
@@ -1566,16 +1567,16 @@ void comp_main()
             float _7177 = s7122 + _6663;
             float _7195 = s7127 + _6672;
             float _7203 = s7131 + _6668;
-            float _7280 = b_2650 ? mad(1.0f, s7245, mad(mad(_7115, _6401, s7127) + _6647, _6542, v_mul_legacy(_7195, _2184))) : 0.0f;
-            float _7282 = b_2650 ? mad(1.0f, s7254, mad(mad(_7151, _6400, s7122) + _6652, _6541, v_mul_legacy(_7177, _2179))) : 0.0f;
-            float _7283 = b_2650 ? mad(1.0f, s7263, mad(mad(_7152, _6260, s7131) + _6657, _6543, v_mul_legacy(_7203, _2189))) : 0.0f;
+            float _7280 = b_2650 ? mad(1.0f, s7245, mad(mad(_7115, _6401, s7127) + _6647, _3619, v_mul_legacy(_7195, _2184))) : 0.0f;
+            float _7282 = b_2650 ? mad(1.0f, s7254, mad(mad(_7151, _6400, s7122) + _6652, _3618, v_mul_legacy(_7177, _2179))) : 0.0f;
+            float _7283 = b_2650 ? mad(1.0f, s7263, mad(mad(_7152, _6260, s7131) + _6657, _3617, v_mul_legacy(_7203, _2189))) : 0.0f;
 
             float _7271 = _1668 + _1649;
             _1609 = asuint(_7271);
             // Consume _6541..6543 and _2184/_2179/_2189 early so all 6 die before Beer-Lambert and slice writes.
             if (!(_7271 > _1249))
             {
-                float _7298 = max(max(_6542 + _2184, _6541 + _2179), _6543 + _2189);
+                float _7298 = max(max(_3619 + _2184, _3618 + _2179), _3617 + _2189);
                 _1611 = asuint(max(asfloat(_1610), _7298));
             }
             else
