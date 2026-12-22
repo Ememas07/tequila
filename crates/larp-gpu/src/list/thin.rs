@@ -2710,6 +2710,7 @@ pub(crate) fn for_external(this: This) -> This {
         front.recording.clone()
     };
     let Some(recording) = recording else { return std::ptr::null() };
+    let _wait = larp_tracy::zone!("list: translated up to a call made outside it");
     recording.wait(false);
     recording.back()
 }
