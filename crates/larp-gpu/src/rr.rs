@@ -496,7 +496,7 @@ fn hit_snapshot(list: &HostList, fresh: &std::ops::RangeInclusive<u64>, held: &m
     if hit_off() || !crate::rrhit::wanted() {
         return None;
     }
-    if let Some(snap) = crate::rrhit::newest() {
+    if let Some(snap) = crate::rrhit::newest(list) {
         return Some(snap);
     }
     let (resource, frame) = (*HIT.lock().unwrap_or_else(|e| e.into_inner()))?;
@@ -507,7 +507,7 @@ fn hit_snapshot(list: &HostList, fresh: &std::ops::RangeInclusive<u64>, held: &m
     let this = pinned.get();
     held.push(pinned);
     crate::rrhit::snapshot(list, this as usize, None, crate::rrhit::current_frame());
-    crate::rrhit::newest()
+    crate::rrhit::newest(list)
 }
 
 pub(crate) fn note_hit_distance(resource: usize) {

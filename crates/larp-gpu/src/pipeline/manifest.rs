@@ -502,6 +502,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Tequila v0.4.0 runtime stability, pacing, VRAM & visual clamp switches
     "LARP_HEAP_RECOVER",
     "LARP_RR_FORCE",
+    "LARP_RR_HIT_ONE",
     "LARP_CHILD_GUARD",
     "LARP_MODS_KEEP_JOB_HOOKS",
     "LARP_RECSET_GUARD",

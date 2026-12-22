@@ -21,6 +21,13 @@
 //! `crate::rr` notes (`R16F` / `R32F`, the whole texture active) is snapshotted the same way as the
 //! resolve's `RGBA16F` one; [`crate::rrdecode`] filters either, reading red. Where the resolve's dispatch is
 //! not hooked, [`crate::rr::gather`] takes the snapshot of the noted texture on the evaluation's list.
+//!
+//! The title records its lists on many threads, up to a whole present ahead: the evaluation can be recorded
+//! before its own frame's resolve, and the frame count can move between the two. The ring has nothing for the
+//! evaluation then, which copies the noted texture again: a second copy, and a guide that changes between the
+//! resolve's filtered distances and the raw ones of the rays from frame to frame. With `LARP_RR_HIT_ONE=1`
+//! (default off) the resolve's snapshot is one texture ([`One`]): the queue runs the two lists in the title's
+//! order, whichever was recorded first, so the evaluation reads its own frame's resolve.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -325,6 +332,74 @@ impl<T: Clone> RingState<T> {
     }
 }
 
+/// Frame counts an evaluation may be past the resolve recorded last and still read [`One`]: recorded ahead of
+/// its own frame's resolve, the last one is the frame before's, and each count may be one short of its frame.
+const ONE_FRAMES: u64 = 2;
+
+/// The resolve's snapshot as one texture (`LARP_RR_HIT_ONE`), for lists of the direct queue only: the resolve's
+/// list writes it, the evaluation's reads it, and both leave it in [`REST`], so the queue's order keeps a frame's
+/// copy behind the read of the frame before.
+struct One<T> {
+    texture: T,
+    size: [u32; 2],
+    format: u32,
+    /// The frame count at the last copy into it, none before the first and after a resolve without one.
+    frame: Option<u64>,
+}
+
+impl<T: Clone> One<T> {
+    fn of(&self, size: [u32; 2], format: u32) -> bool {
+        self.size == size && self.format == format
+    }
+
+    /// The resolve recorded at frame count `now` left no copy (ignored behind a later one's).
+    fn invalidate(&mut self, now: u64) {
+        self.frame.take_if(|last| *last <= now);
+    }
+
+    /// The texture for an evaluation recorded at frame count `now`.
+    fn fresh(&self, now: u64) -> Option<(T, [u32; 2])> {
+        let last = self.frame?;
+        (now.saturating_sub(last) <= ONE_FRAMES).then(|| (self.texture.clone(), self.size))
+    }
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for One<ID3D12Resource> {}
+
+static ONE: Mutex<Option<One<ID3D12Resource>>> = Mutex::new(None);
+
+/// Whether the resolve's snapshot is one texture for `list`: not where a list's type does not tell its queue.
+fn one(list: &HostList) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !list.compute
+        && *ON.get_or_init(|| {
+            let on = crate::renderopt::enabled("LARP_RR_HIT_ONE") && crate::queues::async_compute();
+            tracing::info!(on, "DLSS Ray Reconstruction: one hit distance snapshot in the queue's order (LARP_RR_HIT_ONE)");
+            on
+        })
+}
+
+/// The one texture of `size` and `format`, made if there is none; one of another size or format goes.
+fn one_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let have = || {
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        one.as_ref().filter(|one| one.of(size, format.0 as u32)).map(|one| one.texture.clone())
+    };
+    if let Some(texture) = have() {
+        return Some(texture);
+    }
+    let texture = snapshot_texture(device, size, format)?;
+    tracing::info!(active = format_args!("{}x{}", size[0], size[1]), format = format.0,
+        "DLSS Ray Reconstruction: the one hit distance snapshot made");
+    let made = One { texture: texture.clone(), size, format: format.0 as u32, frame: None };
+    // Lists that name the old one keep it.
+    if let Some(old) = ONE.lock().unwrap_or_else(|e| e.into_inner()).replace(made) {
+        crate::host::retire(old.texture);
+    }
+    Some(texture)
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for RingState<ID3D12Resource> {}
 
@@ -470,6 +545,9 @@ pub(crate) fn copy_box(active: [u32; 2]) -> D3D12_BOX {
 }
 
 pub(crate) fn invalidate_for_frame(frame: u64) {
+    if let Some(one) = ONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        one.invalidate(frame);
+    }
     let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
     rings.invalidate_for_frame(frame);
 }
@@ -480,6 +558,10 @@ pub(crate) fn invalidate() {
 
 /// Ray Reconstruction went: no frame comes back to the ring set aside.
 pub(crate) fn release_kept() {
+    let one = ONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(one) = one {
+        crate::host::retire(one.texture);
+    }
     let kept = RINGS.lock().unwrap_or_else(|e| e.into_inner()).kept.take();
     if let Some((ring, _)) = kept {
         crate::host::retire(ring.into_textures());
@@ -568,6 +650,17 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
         invalidate_for_frame(frame);
         return;
     };
+    if resolve_texture == Some(true) && one(list) {
+        let Some(snap) = one_texture(&host.device, active, desc.Format) else {
+            invalidate_for_frame(frame);
+            return;
+        };
+        record_copy(list, copy, layout, &snap, active);
+        if let Some(one) = ONE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|one| one.texture == snap) {
+            one.frame = Some(frame);
+        }
+        return;
+    }
     let (step, swaps) = {
         let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
         let before = rings.swaps;
@@ -612,30 +705,7 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
     // Hold the per-slot busy lease on this command list so ring wrap never overwrites `snap`
     // while this recording or GPU submission is still active (P1-RR2).
     list.hold(Box::new(lease));
-    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
-    let region = copy_box(active);
-    // SAFETY: an open list; both textures live (held by the list below); the source goes to copy source and
-    // back around the copy, ours from its rest state to copy destination and back.
-    unsafe {
-        let dst = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&snap),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        let src = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        list.list.ResourceBarrier(&[crate::host::transition(&snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-        list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
-        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-        list.list.ResourceBarrier(&[crate::host::transition(&snap, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
-    }
-    list.note_gpu_work();
-    list.keep(&snap);
-    list.hold(Box::new(copy));
+    record_copy(list, copy, layout, &snap, active);
     {
         let mut rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
         rings.publish(generation, seq, i, frame);
@@ -651,9 +721,48 @@ pub(crate) fn snapshot(list: &HostList, source: usize, cbv_refl_size: Option<[f3
     }
 }
 
-/// The newest snapshot paired with its active guide dimensions if captured in the current frame.
-pub(crate) fn newest() -> Option<Snapshot> {
+/// Records the copy of the `active` region of the title's texture `copy`, in `layout`, into `snap` (in [`REST`]).
+fn record_copy(list: &HostList, copy: Arc<crate::resource::HostTexture>, layout: u32, snap: &ID3D12Resource, active: [u32; 2]) {
+    let texture = &copy.texture;
+    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
+    let region = copy_box(active);
+    list.flush_pending_barriers();
+    // SAFETY: an open list; both textures live (held by the list below); the source goes to copy source and
+    // back around the copy, ours from its rest state to copy destination and back.
+    unsafe {
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(snap),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.list.ResourceBarrier(&[crate::host::transition(snap, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
+        list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&region));
+        crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
+        list.list.ResourceBarrier(&[crate::host::transition(snap, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+    }
+    list.note_gpu_work();
+    list.keep(snap);
+    list.hold(Box::new(copy));
+}
+
+/// The newest snapshot paired with its active guide dimensions if captured in the current frame, for an
+/// evaluation on `list`; under `LARP_RR_HIT_ONE` the one its frame's resolve writes.
+pub(crate) fn newest(list: &HostList) -> Option<Snapshot> {
     let frame = current_frame();
+    if one(list) {
+        let fresh = ONE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|one| one.fresh(frame));
+        if let Some((texture, size)) = fresh {
+            // Another may take its place before this list has run.
+            list.keep(&texture);
+            return Some(Snapshot { texture, size, lease: Arc::new(()) });
+        }
+    }
     let rings = RINGS.lock().unwrap_or_else(|e| e.into_inner());
     rings.newest_for_frame(frame).map(|(texture, size, lease)| Snapshot { texture, size, lease })
 }
@@ -1113,6 +1222,30 @@ mod tests {
         let others: Vec<_> = (0..RING - 1).map(|_| state.acquire(sizes[1].0, 43, |_| panic!("made again")).unwrap()).collect();
         assert!(others.iter().all(|a| a.texture != held.texture));
         assert!(state.acquire(sizes[1].0, 43, |_| panic!("made again")).is_none());
+    }
+
+    #[test]
+    fn the_one_snapshot_serves_an_evaluation_recorded_before_or_after_its_resolve() {
+        let mut one = One { texture: 7usize, size: [1280, 720], format: 10, frame: None };
+        assert!(one.fresh(10).is_none(), "no resolve yet");
+        // A list of frame `f` counts `f`, or `f - 1` while the frame before is not presented.
+        let counts = |f: u64| [f - 1, f];
+        for evaluation in counts(100) {
+            // Its own frame's resolve recorded first, or only the frame before's so far, or the next one's already.
+            for resolve in counts(100).into_iter().chain(counts(99)).chain(counts(101)) {
+                one.frame = Some(resolve);
+                assert_eq!(one.fresh(evaluation), Some((7, [1280, 720])), "resolve at {resolve}, evaluation at {evaluation}");
+            }
+        }
+        // The resolve no longer runs (no reflections): the noted texture takes over.
+        one.frame = Some(100);
+        assert!(one.fresh(103).is_none());
+        // A resolve without a copy ends it, one behind the last copy's does not.
+        one.invalidate(99);
+        assert!(one.fresh(100).is_some());
+        one.invalidate(100);
+        assert!(one.fresh(100).is_none());
+        assert!(one.of([1280, 720], 10) && !one.of([1480, 832], 10) && !one.of([1280, 720], 41));
     }
 
     #[test]
