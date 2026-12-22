@@ -378,6 +378,10 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
+                if config.launch.cpu_profile == crate::cpu_profile::RETIRED_HYBRID_LARGE {
+                    config.launch.cpu_profile = "hybrid".into();
+                    dirty = true;
+                }
                 dirty |= config.repair_values();
                 if dirty && let Err(error) = config.save(base) {
                     eprintln!("launcher: could not save the repaired configuration: {error:#}");
@@ -1018,6 +1022,18 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn the_retired_large_hybrid_profile_becomes_the_hybrid_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        std::fs::write(&path, r#"{"launch":{"cpuProfile":"hybrid_large","subrenderWorkers":6,"asyncCompute":false}}"#).unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        // The choice itself is kept, not reset to Custom, and so are the manual values under it.
+        assert_eq!(loaded.launch.cpu_profile, "hybrid");
+        assert_eq!((loaded.launch.subrender_workers, loaded.launch.async_compute), (6, false));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("hybrid_large"));
     }
 
     #[test]

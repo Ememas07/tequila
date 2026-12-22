@@ -1326,8 +1326,11 @@ mod tests {
         // Manual values that differ from every profile.
         config.launch.subrender_workers = 6;
         config.launch.async_compute = false;
+        // This one follows the threads of the machine that runs the test.
+        let hybrid = crate::cpu_profile::resolve("hybrid", &crate::cpu_profile::detect()).unwrap();
+        let hybrid = (hybrid.workers.to_string(), !hybrid.async_compute);
         for (profile, workers, async_off) in
-            [("custom", "6", true), ("safe", "5", false), ("hybrid", "5", false), ("x3d", "8", true)]
+            [("custom", "6", true), ("safe", "5", false), ("hybrid", hybrid.0.as_str(), hybrid.1), ("x3d", "8", true)]
         {
             config.launch.cpu_profile = profile.into();
             let child = prepare_command(&config, root, Kind::Play).unwrap();

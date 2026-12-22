@@ -13,17 +13,24 @@ use serde::Serialize;
 /// in the title's 12 context slots, see `config::review_workers`).
 pub const PROFILES: &[Profile] = &[
     Profile { id: "x3d", label: "AMD X3D", workers: 8, async_compute: false },
-    Profile { id: "hybrid", label: "Intel P+E cores", workers: 5, async_compute: true },
-    // Tester report (Core Ultra 9 275HX, 24 threads): 3-4 more base FPS with
-    // 8 workers and Async Compute Off than with the 5 + On above.
-    Profile { id: "hybrid_large", label: "Intel P+E cores, 24+ threads", workers: 8, async_compute: false },
-    Profile { id: "safe", label: "Safe", workers: 5, async_compute: true },
+    // On fewer than [`HYBRID_EIGHT_THREADS`] threads: the Safe pair ([`Profile::on`]).
+    // Measured in a busy city street, same build and save, on an i5-14600KF
+    // (20 threads): 31.5 and 31.8 base FPS with 5 workers and Async Compute On,
+    // 36.4 twice with 8 and Off; the graphics card waited for work 26 % of a
+    // frame, then 12 %. A Core Ultra 9 275HX (24 threads) gained 3-4 FPS too.
+    Profile { id: "hybrid", label: "Intel P+E cores", workers: 8, async_compute: false },
+    SAFE,
 ];
 
-/// Auto selects `hybrid_large` (8 workers, async compute off) at 24 or more
-/// available logical threads on a detected hybrid CPU. Smaller hybrids,
-/// including 20-thread models, retain 5 workers with async compute on.
-pub const LARGE_HYBRID_THREADS: usize = 24;
+const SAFE: Profile = Profile { id: "safe", label: "Safe", workers: 5, async_compute: true };
+
+/// The threads from which a hybrid CPU gets 8 workers: the engine's own limit
+/// for them (`default_workers` in `apps/larp/src/subrender.rs`).
+pub const HYBRID_EIGHT_THREADS: usize = 16;
+
+/// The profile 0.4.3 to 0.5.2 had for hybrids of 24 threads and more. Its
+/// values are what `hybrid` gives those CPUs now, so a saved one becomes it.
+pub const RETIRED_HYBRID_LARGE: &str = "hybrid_large";
 
 /// What Auto falls back to on a CPU that is neither hybrid nor X3D: the 0.4
 /// defaults (engine-chosen worker count, async compute left on).
@@ -49,14 +56,28 @@ impl Profile {
     fn values(&self) -> Values {
         Values { workers: self.workers, async_compute: self.async_compute }
     }
+
+    /// The profile with the values it has on `cpu`: a hybrid with too few
+    /// threads to feed 8 workers keeps the game's own 5.
+    fn on(self, cpu: &CpuInfo) -> Self {
+        if self.id == "hybrid" && cpu.logical_cores < HYBRID_EIGHT_THREADS {
+            return Self { workers: SAFE.workers, async_compute: SAFE.async_compute, ..self };
+        }
+        self
+    }
 }
 
-pub fn profile(id: &str) -> Option<&'static Profile> {
-    PROFILES.iter().find(|p| p.id == id)
+/// Every profile, with the values it has on `cpu`.
+pub fn profiles(cpu: &CpuInfo) -> Vec<Profile> {
+    PROFILES.iter().map(|p| p.on(cpu)).collect()
+}
+
+pub fn profile(id: &str, cpu: &CpuInfo) -> Option<Profile> {
+    PROFILES.iter().find(|p| p.id == id).map(|p| p.on(cpu))
 }
 
 pub fn is_known(id: &str) -> bool {
-    matches!(id, "auto" | "custom") || profile(id).is_some()
+    matches!(id, "auto" | "custom") || PROFILES.iter().any(|p| p.id == id)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -85,7 +106,7 @@ pub fn auto_choice(cpu: &CpuInfo) -> AutoChoice {
     let name = cpu.name.as_deref().unwrap_or("an unidentified CPU");
     let threads = cpu.logical_cores;
     let pick = |id: &'static str, why: String| {
-        let p = profile(id).expect("profile table entry");
+        let p = profile(id, cpu).expect("profile table entry");
         AutoChoice {
             profile: Some(id),
             values: p.values(),
@@ -99,13 +120,8 @@ pub fn auto_choice(cpu: &CpuInfo) -> AutoChoice {
         );
     }
     if cpu.hybrid == Some(true) {
-        let id = if threads >= LARGE_HYBRID_THREADS {
-            "hybrid_large"
-        } else {
-            "hybrid"
-        };
         return pick(
-            id,
+            "hybrid",
             format!("Detected {name} ({threads} threads) with performance and efficiency cores."),
         );
     }
@@ -128,7 +144,7 @@ pub fn auto_choice(cpu: &CpuInfo) -> AutoChoice {
 pub fn resolve(id: &str, cpu: &CpuInfo) -> Option<Values> {
     match id {
         "auto" => Some(auto_choice(cpu).values),
-        other => profile(other).map(Profile::values),
+        other => profile(other, cpu).map(|p| p.values()),
     }
 }
 
@@ -258,15 +274,12 @@ mod tests {
 
     #[test]
     fn auto_picks_by_cpu_family() {
-        let intel = cpu("13th Gen Intel(R) Core(TM) i5-13600KF", Some(true), 20);
+        let intel = cpu("14th Gen Intel(R) Core(TM) i5-14600KF", Some(true), 20);
         let choice = auto_choice(&intel);
         assert_eq!(choice.profile, Some("hybrid"));
-        assert_eq!(choice.values, Values { workers: 5, async_compute: true });
+        assert_eq!(choice.values, Values { workers: 8, async_compute: false });
         assert!(choice.reason.contains("efficiency cores"), "{}", choice.reason);
-
-        let large = cpu("Intel(R) Core(TM) Ultra 9 275HX", Some(true), 24);
-        assert_eq!(auto_choice(&large).profile, Some("hybrid_large"));
-        assert_eq!(resolve("auto", &large), Some(Values { workers: 8, async_compute: false }));
+        assert!(choice.reason.contains("8 Subrender Workers, Async Compute Off"), "{}", choice.reason);
 
         let x3d = cpu("AMD Ryzen 7 7800X3D 8-Core Processor", Some(false), 16);
         assert_eq!(auto_choice(&x3d).profile, Some("x3d"));
@@ -280,43 +293,34 @@ mod tests {
     }
 
     #[test]
-    fn large_hybrid_requires_both_a_hybrid_layout_and_24_threads() {
-        let large = Values {
-            workers: 8,
-            async_compute: false,
-        };
-        assert_eq!(resolve("hybrid_large", &CpuInfo::default()), Some(large));
-        for threads in [20, 23, 24, 32] {
+    fn a_hybrid_gets_8_workers_from_the_threads_the_engine_asks_for() {
+        let eight = Values { workers: 8, async_compute: false };
+        let five = Values { workers: 5, async_compute: true };
+        for (threads, want) in [(8, five), (12, five), (15, five), (16, eight), (20, eight), (24, eight), (32, eight)] {
             let info = cpu("Intel P+E", Some(true), threads);
             let choice = auto_choice(&info);
-            if threads >= 24 {
-                assert_eq!(choice.profile, Some("hybrid_large"));
-                assert_eq!(choice.values, large);
-            } else {
-                assert_eq!(choice.profile, Some("hybrid"));
-                assert_eq!(
-                    choice.values,
-                    Values {
-                        workers: 5,
-                        async_compute: true
-                    }
-                );
-            }
+            assert_eq!((choice.profile, choice.values), (Some("hybrid"), want), "{threads}");
+            // Chosen by hand it is the same, and the launcher shows what applies here.
+            assert_eq!(resolve("hybrid", &info), Some(want), "{threads}");
+            let shown = profiles(&info).into_iter().find(|p| p.id == "hybrid").unwrap();
+            assert_eq!(shown.values(), want, "{threads}");
         }
+        // The threads alone do not make a hybrid of a CPU, nor change another profile.
         for layout in [None, Some(false)] {
             assert_eq!(auto_choice(&cpu("Other", layout, 32)).profile, None);
         }
-        assert_eq!(
-            auto_choice(&cpu("AMD X3D", Some(true), 32)).profile,
-            Some("x3d")
-        );
+        assert_eq!(auto_choice(&cpu("AMD X3D", Some(true), 32)).profile, Some("x3d"));
+        assert_eq!(resolve("safe", &cpu("Intel P+E", Some(true), 32)), Some(five));
+        assert_eq!(resolve("x3d", &cpu("AMD X3D", Some(false), 12)), Some(eight));
     }
 
     #[test]
     fn known_ids() {
-        for id in ["auto", "x3d", "hybrid", "hybrid_large", "safe", "custom"] {
+        for id in ["auto", "x3d", "hybrid", "safe", "custom"] {
             assert!(is_known(id), "{id}");
         }
+        // A saved one is moved to `hybrid` before it is checked (`Config::load`).
+        assert!(!is_known(RETIRED_HYBRID_LARGE));
         assert!(!is_known("turbo"));
     }
 

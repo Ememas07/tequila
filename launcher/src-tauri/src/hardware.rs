@@ -19,7 +19,7 @@ pub struct Hardware {
     pub os: String,
     pub cpu: CpuInfo,
     pub cpu_auto: AutoChoice,
-    pub cpu_profiles: &'static [Profile],
+    pub cpu_profiles: Vec<Profile>,
 }
 
 // Adapted from VODKA 94ca6b8 (GPL-3.0-or-later). Match larp-ultrawide's
@@ -85,8 +85,8 @@ fn finish(
         logical_cores: cpu.logical_cores,
         os,
         cpu_auto: cpu_profile::auto_choice(&cpu),
+        cpu_profiles: cpu_profile::profiles(&cpu),
         cpu,
-        cpu_profiles: cpu_profile::PROFILES,
     }
 }
 
