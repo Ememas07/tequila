@@ -85,7 +85,10 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     }
 }
 
-#[tauri::command]
+// `(async)` = off the window's own thread, here and below. These read and write files (each save waits for the disk) or
+// ask Windows about the card: on a busy PC that takes seconds, and the window did not move or close meanwhile. The page
+// already waits for one save before it asks for the next.
+#[tauri::command(async)]
 fn hardware_info(state: State<'_, Launcher>) -> hardware::Hardware {
     let mut hw = hardware::detect();
     let _lock = state.settings_io.lock().unwrap();
@@ -107,7 +110,7 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
     reply(validate_path(&key, &path))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config.save(&state.base))?;
@@ -140,23 +143,23 @@ fn open_discord_regions(state: State<'_, Launcher>) -> Reply<()> {
     })())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn ps5_pro_preset_values() -> Reply<Values> {
     reply(settings::ps5_pro_preset_values())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn ps5_pro_max_preset_values() -> Reply<Option<Values>> {
     reply(settings::ps5_pro_max_preset_values())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn export_settings(state: State<'_, Launcher>, path: PathBuf, data_dir: PathBuf, launch: LaunchOptions) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| share::export(&path, &dir, &launch)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn import_settings(
     state: State<'_, Launcher>,
     path: PathBuf,
@@ -167,49 +170,49 @@ fn import_settings(
     reply(config::data_dir(&data_dir).and_then(|dir| share::import(&state.base, &path, &dir, config)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn has_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<bool> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::has_settings_backup(&dir)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_ps5_pro_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_preset(&dir)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_ps5_pro_max_preset(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_ps5_pro_max_preset(&dir)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn apply_console_preset(state: State<'_, Launcher>, data_dir: PathBuf, console: String) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::apply_console_preset(&dir, &console)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn restore_settings_backup(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
     let _lock = state.settings_io.lock().unwrap();
     reply(config::data_dir(&data_dir).and_then(|dir| settings::restore_settings_backup(&dir)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn load_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
@@ -220,7 +223,7 @@ fn load_bindings(
     reply(bindings::load(&target))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,
@@ -232,7 +235,7 @@ fn save_bindings(
     reply(bindings::save(&target, bindings))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn reset_bindings(
     state: State<'_, Launcher>,
     bindings_path: PathBuf,

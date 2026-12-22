@@ -1,5 +1,17 @@
 # Changelog — Tequila
 
+## v0.6.0-test.2 (2026-12-23) — Second test build
+
+What changed since 0.6.0-test.1. The list of what is new in 0.6 is below.
+
+### Fixed — F9 panel and alerts
+- **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last. The graphics card counts as full once it is past what Windows gives the game, or almost there with textures already lowered for it. Memory counts as low once Windows cannot make its page file longer either. When nothing is wrong, F9 shows its figures and nothing else.
+- **F11 dismisses an alert everywhere:** the bar at the top and the red block in F9 both go, for the rest of the session. Before, only the bar did, and without a bar the key did nothing.
+
+### Fixed — launcher
+- **Flickering tabs and buttons that could not be clicked:** with "Animation effects" turned off in Windows, the top bar of 0.6.0-test.1 kept switching between two layouts at some window sizes.
+- **The window no longer stands still** while settings or a preset are being saved on a busy disk.
+
 ## v0.6.0-test.1 (2026-12-22) — Test build: Beer RR, smoother play, DualSense
 
 **A test build, not a public release.** Most of what is below has been measured or tried on one PC only (RTX 4080 SUPER, Intel i5-14600KF, 32 GB). That is what this build is for: tell us what is fixed, the same or worse for you.
@@ -22,10 +34,6 @@
 - **Interface smeared in generated frames:** DLSS Frame Generation is now told where the interface is (not yet in HDR at 4K).
 - **Black dots:** a broken pixel in the picture given to DLSS is filled from the pixels around it. FSR and XeSS now get the same cleaned picture.
 - **Shadow stripes from headlights and lamps**, and layers of dirt or paint that showed through where they are painted over.
-
-### Fixed — F9 panel and alerts
-- **No more false alarms:** "VRAM FULL", "LOW MEMORY" and "CPU BOUND" now show only when they are true and last. The graphics card counts as full once it is past what Windows gives the game, or almost there with textures already lowered for it. Memory counts as low once Windows cannot make its page file longer either. When nothing is wrong, F9 shows its figures and nothing else.
-- **F11 dismisses an alert everywhere:** the bar at the top and the red block in F9 both go, for the rest of the session. Before, only the bar did, and without a bar the key did nothing.
 
 ### Fixed — freezes and crashes
 - **The game standing still for good** when it leaves one of its own locks taken: the lock is given back, and the log says which one it was.

@@ -5182,21 +5182,39 @@ function renderUiScaleControl(): string {
   ).join('')}</div>`
 }
 
+/** What the header was last fitted for: its width and its words. */
+let headerFitted = ''
+
 /** The labels are longer in some languages, and so is the version of a test build. The header goes denser step by
- *  step until all of it is inside the window: in French the maximize and close buttons were not. */
+ *  step until all of it is inside the window: in French the maximize and close buttons were not.
+ *
+ *  A width is only true once no transition is running (`is-fitting` turns them off), and with the same width and the
+ *  same words the header only ever gets denser. So it always settles: in 0.6.0-test.1 it went round the steps for
+ *  ever on PCs with Windows' animation effects off, and its buttons moved away from under the mouse. */
 function fitHeader(): void {
   const nav = document.querySelector<HTMLElement>('.top-nav')
   if (!nav) return
-  for (let step = 0; step <= 4; step++) {
+  const fits = () => nav.scrollWidth <= nav.clientWidth
+  const asked = `${nav.clientWidth} ${nav.textContent}`
+  const same = asked === headerFitted
+  if (same && fits()) return
+  headerFitted = asked
+  nav.classList.add('is-fitting')
+  for (let step = same ? Number(nav.dataset.dense ?? 0) : 0; step <= 4; step++) {
     nav.dataset.dense = String(step)
-    if (nav.scrollWidth <= nav.clientWidth) return
+    if (fits()) break
   }
+  nav.classList.remove('is-fitting')
 }
 
 function watchHeader(): void {
-  // (Settles at once: a second look at the same labels ends at the same step.)
   const observer = new ResizeObserver(fitHeader)
   for (const part of document.querySelectorAll('.top-nav, .top-tabs, .top-nav-right')) observer.observe(part)
+  // The labels get their own font a moment after the page: the room they need changes, and nothing else does.
+  void document.fonts?.ready.then(() => {
+    headerFitted = ''
+    fitHeader()
+  })
 }
 
 async function syncWindowMaxState(): Promise<void> {

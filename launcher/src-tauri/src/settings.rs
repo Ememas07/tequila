@@ -240,8 +240,18 @@ fn pick_gpu(
     }
 }
 
-#[cfg(windows)]
+/// The card the presets go by. Windows is asked once: listing the cards takes a moment (a laptop wakes its second one
+/// for it), and every preset button asked again.
 fn detect_gpu() -> Option<GpuPresetProfile> {
+    static GPU: std::sync::OnceLock<GpuPresetProfile> = std::sync::OnceLock::new();
+    match GPU.get() {
+        Some(gpu) => Some(*gpu),
+        None => find_gpu().map(|gpu| *GPU.get_or_init(|| gpu)),
+    }
+}
+
+#[cfg(windows)]
+fn find_gpu() -> Option<GpuPresetProfile> {
     use windows::{
         Win32::Graphics::Dxgi::{
             CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
@@ -288,7 +298,7 @@ fn detect_gpu() -> Option<GpuPresetProfile> {
 }
 
 #[cfg(not(windows))]
-fn detect_gpu() -> Option<GpuPresetProfile> {
+fn find_gpu() -> Option<GpuPresetProfile> {
     None
 }
 

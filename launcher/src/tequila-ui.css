@@ -579,7 +579,12 @@
   height: 100%;
 }
 
-/* Denser step by step, until the window's own buttons are inside the window (fitHeader). */
+/* Denser step by step, until the window's own buttons are inside the window (fitHeader), measured without transitions. */
+.top-nav.is-fitting,
+.top-nav.is-fitting * {
+  transition: none !important;
+}
+
 .top-nav[data-dense]:not([data-dense="0"]) {
   gap: 10px;
   padding-left: 14px;
@@ -1891,7 +1896,7 @@
 }
 
 /* PS5 Pro Max: PS5 Pro with Beer RR. Amber where PS5 Pro is sunset pink, with a slow
- * glint once it is on. */
+ * glint when it comes on (three times: an endless one keeps drawing the window behind the game). */
 .teq-shell .beer-pill {
   color: #ffe9b8;
   background:
@@ -1922,7 +1927,7 @@
   background-size: 260% 100%, 100% 100%, 100% 100%;
   background-position: 130% 0, 0 0, 0 0;
   box-shadow: 0 0 24px rgba(255, 170, 40, 0.42);
-  animation: beer-glint 5.5s ease-in-out infinite;
+  animation: beer-glint 5.5s ease-in-out 3;
 }
 
 .teq-shell .beer-pill[aria-pressed="true"] .ps5-pill-glyph {

@@ -2627,7 +2627,9 @@ dd {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
+    /* None, and not a very short one: `all 0.01ms` is a transition too, so whatever a script measured right after a
+       change was still the size from before it. */
+    transition: none !important;
   }
 }
 
