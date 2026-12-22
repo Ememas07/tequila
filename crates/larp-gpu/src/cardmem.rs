@@ -1155,6 +1155,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         copies_outside_slabs_mb = mb(outside_slabs),
         copies_owned_mb = mb(crate::shadow::owned_copies()[1]),
         copies_uploaded_mb = mb(crate::shadow::uploaded_copies()[1]),
+        scratch_chunks = ?crate::host::scratch_figures(),
         copies_mapped_windows_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
         cold_pipelines_wanted = cold_pipelines_wanted_for(level, recovering(), f, named),
         // (Each host pipeline's code lies in the card's memory in no pool:
