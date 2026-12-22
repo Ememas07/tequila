@@ -477,9 +477,10 @@ mod tile_copy_tests {
 
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
-/// and of them those for which the copy queue had not reached them (a wait
-/// was put on the queue).
-static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// of them those for which the copy queue had not reached them (a wait was
+/// put on the queue), those that watched the copies land instead
+/// ([`Host::copies_land_first`]), and the microseconds spent watching.
+static COPY_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
@@ -934,8 +935,13 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let joined = COPY_PHASES_JOINED.swap(0, Ordering::Relaxed);
-    if c.iter().all(|&v| v == 0) && waits == [0, 0] && joined == 0 {
+    if c.iter().all(|&v| v == 0) && waits == [0; 4] && joined == 0 {
         return;
+    }
+    static SAID: OnceLock<bool> = OnceLock::new();
+    if *SAID.get_or_init(|| std::env::var_os("LARP_FRAME_REPORTS").is_some_and(|v| v == "1")) {
+        let [behind, told, watched, us] = waits.map(|v| v as f64 / frames);
+        tracing::info!("copies ahead|{behind:.2}|{told:.2}|{watched:.2}|{us:.1}");
     }
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
@@ -945,7 +951,7 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals, {:.1} drains joined behind a barrier (LARP_OPT_COPY_BATCH); host submissions put behind it \
-         {:.1}, of them {:.1} it had not reached",
+         {:.1}, of them {:.1} it had not reached and {:.1} that watched the copies land ({:.0} us)",
         h.0,
         h.1,
         o.0,
@@ -959,6 +965,8 @@ pub(crate) fn copy_line(frames: f64) {
         n(joined),
         n(waits[0]),
         n(waits[1]),
+        n(waits[2]),
+        n(waits[3]),
     );
 }
 
@@ -12441,7 +12449,7 @@ impl Host {
         waited.covered[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        if unsafe { self.copy_fence.GetCompletedValue() } >= value || self.copies_land_first(queue, value) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -12451,6 +12459,44 @@ impl Host {
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
+    }
+
+    /// `LARP_COPY_WAIT_SPIN_US` (0: never): whether the copy queue reached
+    /// `value` within that many microseconds, watched while `queue` still has
+    /// work sent before to run. A wait on a queue ends the batch of lists the
+    /// card reads ahead in, so the card stands for some tens of microseconds
+    /// at each even where the copies landed long before it came to it, and
+    /// the copies of one submission take about as long to land as the
+    /// submission takes to prepare. While the queue is busy the card loses
+    /// nothing to the watching; once it runs out of work this gives up, and
+    /// the wait goes on the queue as before.
+    fn copies_land_first(&self, queue: usize, value: u64) -> bool {
+        static MOST: OnceLock<std::time::Duration> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            let us = std::env::var("LARP_COPY_WAIT_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2000);
+            std::time::Duration::from_micros(us)
+        });
+        if most.is_zero() || queue != crate::queues::GRAPHICS {
+            return false;
+        }
+        let sent = self.signalled[queue].load(Ordering::Acquire);
+        let started = std::time::Instant::now();
+        let landed = loop {
+            // SAFETY: plain queries of our fences.
+            let (copies, card) = unsafe { (self.copy_fence.GetCompletedValue(), self.fences[queue].GetCompletedValue()) };
+            if copies >= value {
+                break true;
+            }
+            if card >= sent || started.elapsed() >= most {
+                break false;
+            }
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+        };
+        COPY_WAITS[2].fetch_add(u64::from(landed), Ordering::Relaxed);
+        COPY_WAITS[3].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        landed
     }
 
     /// Ahead of submission `number`'s lists and of everything else of it:

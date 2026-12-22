@@ -398,6 +398,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COLD_PSO_AFTER_S",
     "LARP_SHORT_SLEEP_HIRES",
     // Native 4K FPS Wave 4 (LMB v0.6.3 store provenance, deep barriers, uber-spec, offlock/v2/slabs/heapahead/ramtrim/nvapi/untile)
+    "LARP_PROMOTED_SRV_EXACT",
     "LARP_STORE_PROVENANCE",
     "LARP_DEEP_BARRIERS",
     "LARP_COPY_BATCH_BARRIERS",
@@ -519,6 +520,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SLOW_ZONES_US",
     "LARP_KERNEL_ZONES",
     "LARP_FRAME_REPORTS",
+    "LARP_COPY_WAIT_SPIN_US",
     "LARP_TICK_HOLD_MARGIN_US",
     "LARP_HEAP_HELD_SNAP",
     "LARP_SLOW_SUBMIT_MS",

@@ -11709,7 +11709,9 @@ impl State {
     /// Guarantees at least `need = max_bytes.max(16) <= 65536` live bytes from
     /// `gpu_va + bias` with deterministic zero-padding for any truncated view
     /// (`0 < len < need`), so an unbounded D3D12 root SRV can never page-fault
-    /// or read stale tail bytes past the title's buffer bounds.
+    /// or read stale tail bytes past the title's buffer bounds. A view that
+    /// holds the `max_bytes` its program reads is bound where it lies, also
+    /// where they are fewer than 16 (`LARP_PROMOTED_SRV_EXACT`).
     fn promoted_srv_gpu(
         &mut self,
         list: &HostList,
@@ -11725,6 +11727,8 @@ impl State {
             (crate::shadow::zeros().unwrap_or(0), 0u32)
         };
         let need = u64::from(max_bytes.max(16));
+        // What a view has to hold of it to be bound where it lies.
+        let read = if crate::perf_flags::promoted_srv_exact() { u64::from(max_bytes.max(4)) } else { need };
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_slot)) else {
             return Ok(zeros(PromotedNull::Described));
         };
@@ -11769,14 +11773,14 @@ impl State {
                 return Ok(zeros(PromotedNull::Described));
             }
             let view_len = u64::from(len);
-            if view_len >= need
-                && let Some(copy) = crate::heapfeed::copy_holding(at, need)
+            if view_len >= read
+                && let Some(copy) = crate::heapfeed::copy_holding(at, read)
             {
                 let offset = copy.offset(at);
                 let gpu = copy.gpu(at);
                 let bias = (offset & 15) as u32;
-                if offset >= u64::from(bias) && gpu >= u64::from(bias) && copy.left(at) >= need {
-                    hold_fed_once(&mut self.fed_held, list, copy, at, need, Who::TableSrv);
+                if offset >= u64::from(bias) && gpu >= u64::from(bias) && copy.left(at) >= read {
+                    hold_fed_once(&mut self.fed_held, list, copy, at, read, Who::TableSrv);
                     inc_promoted_srv(0);
                     return Ok((gpu - u64::from(bias), bias));
                 }
@@ -11833,7 +11837,7 @@ impl State {
         {
             let view_len = u64::from(len);
             let bias = (offset & 15) as u32;
-            if view_len >= need && block_left >= need && offset >= u64::from(bias) && gpu >= u64::from(bias) {
+            if view_len >= read && block_left >= read && offset >= u64::from(bias) && gpu >= u64::from(bias) {
                 let ans = (gpu - u64::from(bias), bias);
                 self.srv_gpu_cache.insert(cache_key, ans);
                 inc_promoted_srv(3);
@@ -11864,7 +11868,7 @@ impl State {
             let gpu = shadow.gpu(address);
             let offset = shadow.offset(address);
             let bias = (offset & 15) as u32;
-            let direct_ok = len >= need && left >= need && offset >= u64::from(bias) && gpu >= u64::from(bias);
+            let direct_ok = len >= read && left >= read && offset >= u64::from(bias) && gpu >= u64::from(bias);
             let copy_len = refresh_len.min(need);
             if !direct_ok
                 && !shadow.only_held()

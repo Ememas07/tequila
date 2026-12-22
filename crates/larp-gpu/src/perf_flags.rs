@@ -214,6 +214,16 @@ pub(crate) fn store_provenance() -> bool {
     opt_in(&CHOICE, "LARP_STORE_PROVENANCE", "shader store provenance for UAV/twin tracking")
 }
 
+/// Promoted table SRVs whose program reads less than the 16 bytes they are
+/// promoted with are bound where they lie, not copied into a padded buffer
+/// ahead of each command (`crate::pipeline::host` `promoted_srv_bytes`;
+/// default OFF, `1` enables, [`opt_in`]).
+#[inline]
+pub(crate) fn promoted_srv_exact() -> bool {
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    opt_in(&CHOICE, "LARP_PROMOTED_SRV_EXACT", "short promoted table SRVs bound where they lie")
+}
+
 /// The in-list depth-twin ledger (`crate::barriers` `TwinLedger`,
 /// `LARP_TWIN_LEDGER`): a copy of a depth texture into its twin, as the
 /// title takes it back into UNORDERED_ACCESS, is left out where the same

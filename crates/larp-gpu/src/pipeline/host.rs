@@ -23,6 +23,40 @@ use crate::host::{FastMap, host};
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 
+/// Promoted table SRVs of which the title's program reads less than the 16
+/// bytes every one is promoted with at least: the program, the table's slot,
+/// the entry, the bytes. Each is a counter in a view of these 4 bytes, which
+/// the program (all of them compute) loads once and reads by one
+/// `s_buffer_load_dword` of its first word.
+const SHORT_PROMOTED_SRVS: [(&str, u8, u32, u32); 7] = [
+    ("1c7e5f3b44c89040", 1, 0, 4),
+    ("1e2975e51218868a", 0, 0, 4),
+    ("38c29f6b6174d69f", 1, 1, 4),
+    ("585ecfc8622dffca", 1, 0, 4),
+    ("8317f8682f5b541c", 0, 1, 4),
+    ("ce9bffef35f184db", 1, 0, 4),
+    ("f1eff11f31566a6e", 0, 0, 4),
+];
+
+/// The bytes a stage of `shader` reads at most of the promoted SRV at
+/// `entry` of the table in `table_slot`: the translator's `max_bytes` (16 at
+/// least), or with `LARP_PROMOTED_SRV_EXACT` what [`SHORT_PROMOTED_SRVS`]
+/// says of the title's own program (not of one `replaced`).
+///
+/// A buffer with less left than a stage may read is copied into a padded one
+/// ahead of the command (`crate::draw` `promoted_srv_gpu`): of these views
+/// always, though the program stays inside them.
+fn promoted_srv_bytes(shader: &Shader, replaced: bool, table_slot: u8, entry: u32, max_bytes: u32) -> u32 {
+    let least = max_bytes.max(16);
+    if least != 16 || replaced || !crate::perf_flags::promoted_srv_exact() {
+        return least;
+    }
+    SHORT_PROMOTED_SRVS
+        .iter()
+        .find(|&&(hash, slot, at, _)| hash == shader.hash.as_str() && slot == table_slot && at == entry)
+        .map_or(least, |&(_, _, _, bytes)| bytes)
+}
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -1616,7 +1650,7 @@ impl HostPipeline {
                             slot - larp_shader::emit::PROMOTED_SRV_BASE,
                             table_slot,
                             entry,
-                            max_bytes,
+                            promoted_srv_bytes(shader, translated.replaced, table_slot, entry, max_bytes),
                             param_idx,
                         ));
                     } else {
