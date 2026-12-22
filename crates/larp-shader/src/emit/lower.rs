@@ -8684,6 +8684,26 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, nan, least, median)
     }
 
+    /// `d`, the divisor of a reciprocal, kept off 0 where it is what a reflectance leaves of
+    /// the light, `saturate(1 - max(..))`.
+    ///
+    /// The title's lighting weighs the light under a surface's shine with
+    /// `colour * (1 / (1 - max(f0))) * (1 - max(f))`. Where the reflectance reaches 1 (chrome)
+    /// the console multiplies an infinity by 0, and its zero rule gives 0. Between the two
+    /// products stand a lerp and joins of the program, past which [`Self::legacy_mul`] does not see
+    /// that a factor can be infinite: the guard went, and `Inf * 0` was NaN, a black texel.
+    /// With a finite reciprocal the 0 wins without a guard. A float in [0, 1] taken from 1
+    /// leaves 0 or at least 2^-24, so every other reciprocal keeps its bits.
+    fn off_zero(&mut self, d: V) -> V {
+        let Some((rest, guard)) = self.s.m.rest_of_max(d) else {
+            return d;
+        };
+        let least = self.s.m.f32(LEAST_REST.to_bits());
+        let rest = self.binary(35, rest, least);
+        // (a lane outside the guard divides by what its register had)
+        guard.map_or(rest, |(guard, old)| self.s.m.select(self.cur, guard, rest, old))
+    }
+
     /// Whether a rounding to a whole number ([`RCP_QUANTIZERS`]) reads the reciprocal `inst`
     /// writes after at most [`RCP_QUANT_DEPTH`] float multiplies or adds ([`RCP_CARRIERS`]);
     /// moves, selects and phis count none. Only there is a quotient one ULP off a whole step
@@ -16615,6 +16635,7 @@ impl<'a> Lower<'a> {
                 // Correct 1-ULP host reciprocal error where a whole-number rounding reads
                 // it soon after (ported from `larpcity/larp` #3251; fixes 4x4 SSR squares).
                 let a = f(self, 0)?;
+                let a = self.off_zero(a);
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
                 let r = if inst.name() == "v_rcp_f32" && self.rcp_quantized(inst) {
@@ -21838,6 +21859,9 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
 /// The largest exponent field [`Lower::rcp_rounded`] corrects (`larpcity/larp` #3251).
 const RCP_EXP_MAX: u32 = 251;
 
+/// The least a float in [0, 1] leaves of 1 without being 1: 2^-24 ([`Lower::off_zero`]).
+const LEAST_REST: f32 = f32::EPSILON / 2.0;
+
 /// Roundings to a whole number: a reciprocal they read soon after is corrected
 /// ([`Lower::rcp_quantized`]).
 const RCP_QUANTIZERS: &[&str] = &[
@@ -24058,6 +24082,72 @@ mod lower_opt_tests {
             }
         });
         n
+    }
+
+    #[test]
+    fn what_a_full_reflectance_leaves_has_a_finite_reciprocal() {
+        use super::int_image_load_tests::{emit_image_load_cs, s_mov_b32, vop1, vop3};
+        let native = image_program(&[0xBF81_0000]);
+        with_test_lower(native, |mut l| {
+            let c = l.cur;
+            let f32t = l.s.t.f32;
+            let ptr = l.s.m.global("in", f32t, 3);
+            let (x, y) = (l.s.m.load(c, ptr), l.s.m.load(c, ptr));
+            let one = l.s.m.f32(1.0f32.to_bits());
+            let max = l.binary(35, x, y);
+            let rest = l.s.m.bin(c, Bin::Sub, one, max);
+            let rest = l.unary(7, rest);
+            let least = l.off_zero(rest);
+            assert_ne!(least, rest);
+            assert_eq!(l.s.m.min_positive_bound(least, 2), Some(LEAST_REST));
+            // A product with it needs no guard, and neither does any after that.
+            let r = l.s.m.bin(c, Bin::SDiv, one, least);
+            assert!(!l.s.m.may_produce_non_finite(r, 3));
+            let inst = &l.x.p.blocks[0].insts[0];
+            let n0 = l.s.m.inst_count();
+            let _ = l.legacy_mul(inst, x, r);
+            assert_eq!(l.s.m.inst_count() - n0, 1);
+            // Any other divisor stays as it is.
+            let other = l.s.m.bin(c, Bin::Sub, one, x);
+            let other = l.unary(7, other);
+            for d in [x, max, other] {
+                assert_eq!(l.off_zero(d), d);
+            }
+        });
+        // The same from the title's code, for all lanes and for some of them.
+        // v_max3_f32 v6, v5, v1, v2; v_sub_f32 v6, 1.0, v6 clamp; v_rcp_f32 v0, v6
+        let max = vop3(0x154, 6, 256 + 5, 256 + 1, 256 + 2);
+        let mut rest = vop3(0x104, 6, 242, 256 + 6, 0);
+        rest[0] |= 1 << 15;
+        let rcp = [vop1(0x2A, 0, 256 + 6)];
+        // s_mov_b32 s24, exec_lo; v_cmpx_lt_u32 1, v3; ..; s_mov_b32 exec_lo, s24
+        let (some, all) = ([s_mov_b32(24, 126), 0x7C00_0000 | 0xD1 << 17 | 3 << 9 | 129], [s_mov_b32(126, 24)]);
+        let bounded = |body: &[&[u32]]| {
+            let mut found = false;
+            dxil_records(&emit_image_load_cs(&body.concat()), |block, code, ops| {
+                // a float in the block of constants
+                found |= (block, code) == (11, 6) && ops == [u64::from(LEAST_REST.to_bits())];
+            });
+            found
+        };
+        assert!(bounded(&[&max, &rest, &rcp]));
+        assert!(bounded(&[&some, &max, &rest, &rcp, &all]));
+        assert!(!bounded(&[&max, &rcp]));
+        // Only the reciprocal of 0 changes, and it is finite.
+        let recip = |f0: f32| (1.0 - f0).clamp(0.0, 1.0).recip();
+        let kept = |f0: f32| (1.0 - f0).clamp(0.0, 1.0).max(LEAST_REST).recip();
+        let mut f0 = 1.0f32;
+        for _ in 0..100_000 {
+            f0 = f0.next_down();
+            assert_eq!(kept(f0).to_bits(), recip(f0).to_bits(), "{f0}");
+        }
+        for i in 0..=1000u16 {
+            let f0 = f32::from(i) / 1001.0;
+            assert_eq!(kept(f0).to_bits(), recip(f0).to_bits(), "{f0}");
+        }
+        assert_eq!((recip(1.0), kept(1.0)), (f32::INFINITY, 16_777_216.0));
+        assert!((recip(1.0) * 0.0).is_nan());
+        assert_eq!(kept(1.0) * 0.0, 0.0);
     }
 
     #[test]
