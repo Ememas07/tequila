@@ -1158,6 +1158,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         copies_uploaded = crate::shadow::uploaded_copies()[0],
         // Made so far: in a slab, on their own, the latter's bytes, and how
         // many of those a slab could have held.
+        small_textures = ?crate::texslab::summary(),
         object_copies_made = ?crate::shadow::object_copies(),
         scratch_chunks = ?crate::host::scratch_figures(),
         copies_mapped_windows_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),

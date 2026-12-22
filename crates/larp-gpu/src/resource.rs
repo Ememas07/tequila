@@ -3316,7 +3316,16 @@ fn host_texture(
                 }
             }
         }
+        // A small one nothing writes: in a heap that is there already.
+        if in_pool.is_none()
+            && clear_arg.is_none()
+            && let Some(t) = crate::texslab::texture(device, desc1_arg, D3D12_BARRIER_LAYOUT(state as i32), &formats)
+        {
+            pooled.set(true);
+            return Ok(Some(t));
+        }
         let _zone = larp_tracy::zone!("host texture: CreateCommittedResource3");
+        let started = std::time::Instant::now();
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
@@ -3332,6 +3341,7 @@ fn host_texture(
                 &mut texture,
             )
         };
+        note_slow_creation(started.elapsed(), desc1_arg, heap_flags.get());
         made.map(|()| texture)
     };
     let mut made = make(&desc1_use, &plain_use, clear_use.as_ref(), use_pool, &casts);
@@ -3415,7 +3425,8 @@ fn host_texture(
     }
     match made {
         Ok(Some(t)) => {
-            // (One placed in the alias pool's heap is counted with the heap.)
+            // (One placed in the alias pool's heap, or in a heap of
+            // `crate::texslab`'s, is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
@@ -3433,6 +3444,24 @@ fn host_texture(
             None
         }
     }
+}
+
+/// The creation of a committed texture took longer than a third of a frame
+/// at 60 fps on the thread that asked for it (a recording one, most often):
+/// which texture it was.
+fn note_slow_creation(took: std::time::Duration, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1, heap: windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS) {
+    if took.as_micros() < 5_500 {
+        return;
+    }
+    tracing::info!(
+        ms = format_args!("{:.1}", took.as_secs_f64() * 1e3),
+        size = format_args!("{}x{}x{}", desc.Width, desc.Height, desc.DepthOrArraySize),
+        mips = desc.MipLevels,
+        format = desc.Format.0,
+        flags = format_args!("{:#x}", desc.Flags.0),
+        resident = heap.0 & windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0 == 0,
+        "slow creation of a committed texture"
+    );
 }
 
 /// A texture's console memory and description; `None` for buffers and for
