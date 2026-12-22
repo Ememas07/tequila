@@ -3217,16 +3217,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         let raw_guides = record_raw_guides(list, frame, &guides, title_depth, render, title_jitter, [planes, [fov, 0.0]], depth_inverted, stock);
                         if let Err(why) = raw_guides {
                             crate::rrraw::state::boot_refused(frame, why);
-                            raw_rr_failed(why);
                             state.after_foreign(list);
                             // Tequila has no camera hook: a frame without any camera still goes to Ray
                             // Reconstruction (stock hit distance) rather than to DLSS SR, which would show
                             // the raw frame undenoised and restart RR's history on the way back.
-                            // So does the frame Ray Reconstruction was made on by giving SR's memory
-                            // back: SR would be made again at once, beside it. (Beer refuses before it
-                            // records anything: the stock guides are whole.)
+                            // So does any frame while no SR feature is at hand (its memory given back, or
+                            // never made): making one here, beside Ray Reconstruction, is a hitch. (Beer
+                            // refuses before it records anything: the stock guides are whole.)
                             // The raw frame itself stays unevaluated, as on the SR path.
-                            if why == RR_NO_CAMERA || handed_off_sr {
+                            let keep_rr = why == RR_NO_CAMERA
+                                || ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).feature.is_none();
+                            raw_rr_failed(why, keep_rr);
+                            if keep_rr {
                                 if let Some(frame) = raw_exit.0.take() {
                                     crate::rrraw::state::boot_evaluated(frame, false, false, false);
                                 }
@@ -3515,14 +3517,15 @@ impl Drop for RawExit {
 }
 
 const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
-/// Beer RR frames refused (no camera, or DLSS SR just released) that Ray Reconstruction still
-/// denoised (stock hit distance).
+/// Beer RR frames refused (no camera, or no DLSS SR at hand) that Ray Reconstruction still denoised
+/// (stock hit distance).
 static RAW_REFUSED_KEPT_RR: AtomicU64 = AtomicU64::new(0);
 
-fn raw_rr_failed(why: &'static str) {
+fn raw_rr_failed(why: &'static str, kept_rr: bool) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if !SAID.swap(true, Relaxed) {
-        tracing::warn!("LARP_RR_RAW_RR_FAILED why=\"{why}\" (said once; the frame takes DLSS SR)");
+        let takes = if kept_rr { "Ray Reconstruction with the stock hit distance" } else { "DLSS SR" };
+        tracing::warn!("LARP_RR_RAW_RR_FAILED why=\"{why}\" (said once; the frame takes {takes})");
     }
 }
 
