@@ -16,7 +16,8 @@
 //! reset), so a piece is never taken again while the card may use it.
 //!
 //! What a piece holds when it is taken again is what the buffer before it
-//! held: a committed buffer starts zeroed, a placed one does not. So only
+//! held: a committed buffer starts zeroed, a placed one does not, nor is a new
+//! heap of the PC's memory zeroed ([`quick_pc_heaps`]). So only
 //! buffers whose taker writes every byte it reads later are cut here: upload
 //! memory the CPU fills, read-back buffers a copy fills, ray tracing's
 //! structures, scratch, decoded inputs, instance arrays and compacted sizes
@@ -109,6 +110,17 @@ pub(crate) const OBJECTS_CHUNK: u64 = 2 << 20;
 const OBJECTS_AHEAD: u64 = 4;
 /// Whether the first heaps of the two kinds were made ([`mapped_early`]).
 static MAPPED_EARLY: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+
+/// A heap's size for [`Kind::Shared`], whose only pieces are the sizes the card
+/// writes of the structures it built. A thread of the title's makes it in the
+/// first frame of the world. One of [`HEAP`] took 6 to 34 ms there (79 runs, 9
+/// ms in the middle), nearly all of it the wait until the system had it ready,
+/// and what 5 to 12 other threads began to make after it was ready only behind
+/// it. The pieces took 2 MiB at the most, but that was seen standing still only
+/// (8 runs), with up to 3 structures built a frame; four played sessions built
+/// 12 to 26 in the middle and up to 139. So it holds 16 times what was seen: a
+/// thread of the title's would make the next one too, with a frame waiting.
+const SHARED_HEAP: u64 = MOST;
 
 /// Use the effective budget, falling back to dedicated memory when the
 /// system reports no figures. Latched with the chunk size in pieces.
@@ -235,6 +247,7 @@ fn selected_heap_size_with(
         Kind::CardMapped => MAPPED_HEAP,
         Kind::CardObjects => OBJECTS_HEAP,
         Kind::Card => card.unwrap_or_else(automatic),
+        Kind::Shared if quick_pc_heaps() => SHARED_HEAP,
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload | Kind::ReadBack | Kind::Shared => if automatic() == SMALL_CARD_HEAP { 64 << 20 } else { HEAP },
     }
@@ -1547,7 +1560,6 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut heap: Option<ID3D12Heap> = None;
     let _driver = match kind {
         Kind::CardTilesFixed => larp_tracy::zone!("driver: a heap made (ray tracing's tiles)"),
         Kind::CardGeometryTiles => larp_tracy::zone!("driver: a heap made (geometry's tiles)"),
@@ -1555,10 +1567,9 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
         Kind::CardMapped | Kind::CardObjects => larp_tracy::zone!("driver: a heap made (the card's, the CPU maps)"),
         Kind::Upload | Kind::ReadBack | Kind::Shared => larp_tracy::zone!("driver: a heap made"),
     };
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = create_heap(device, desc, unzeroed(kind));
     let error = made.as_ref().err().map(|e| e.code());
-    let Some(heap) = made.ok().and(heap) else {
+    let Ok(heap) = made else {
         if len == 0 {
             return None;
         }
@@ -1612,6 +1623,42 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
     }
     let number = install(&mut pool.heaps, made);
     Some((heap, number, 0))
+}
+
+/// `LARP_PC_HEAPS_QUICK` (on by default, `0` or `off` turns it off): heaps of
+/// the PC's memory that take less time to make, for other threads' textures
+/// and heaps wait meanwhile. [`Kind::Shared`]'s are small ([`SHARED_HEAP`]),
+/// and none is zeroed ([`unzeroed`]).
+fn quick_pc_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PC_HEAPS_QUICK", "the PC's buffer heaps not zeroed, ray tracing's small")
+}
+
+/// Whoever takes a piece expects old bytes in it (module comment), so the
+/// system need not zero the PC's memory for a heap. Made again and again, one
+/// of 64 MiB took 5.5 and 15.9 ms zeroed (two runs), and 1.3 and 1.8 not
+/// zeroed. For the card's memory it made no difference.
+fn unzeroed(kind: Kind) -> D3D12_HEAP_FLAGS {
+    if !kind.on_card() && quick_pc_heaps() { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE }
+}
+
+/// The heap of `desc`, without `extra` flags where the system does not know them.
+fn create_heap(device: &ID3D12Device, mut desc: D3D12_HEAP_DESC, extra: D3D12_HEAP_FLAGS) -> windows::core::Result<ID3D12Heap> {
+    let make = |desc: &D3D12_HEAP_DESC| {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        unsafe { device.CreateHeap(desc, &mut heap) }?;
+        heap.ok_or_else(windows::core::Error::empty)
+    };
+    let plain = desc.Flags;
+    desc.Flags |= extra;
+    make(&desc).or_else(|e| {
+        if extra == D3D12_HEAP_FLAG_NONE || e.code() != windows::Win32::Foundation::E_INVALIDARG {
+            return Err(e);
+        }
+        desc.Flags = plain;
+        make(&desc)
+    })
 }
 
 /// A buffer over the whole of `heap`, mapped as long as the heap lives: the
@@ -2531,6 +2578,46 @@ mod tests {
     }
 
     #[test]
+    fn the_pcs_heaps_are_not_zeroed_and_an_unknown_flag_is_left_out() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        for kind in CARD_KINDS {
+            assert_eq!(unzeroed(kind), D3D12_HEAP_FLAG_NONE);
+        }
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(unzeroed(kind), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
+        }
+        // SAFETY: plain DXGI and D3D12 calls on WARP, with pointers to live locals.
+        let device = unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                return eprintln!("no WARP adapter: skipped");
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                return eprintln!("no WARP device: skipped");
+            }
+            device.expect("device")
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: STEP,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let unknown = D3D12_HEAP_FLAGS(1 << 30);
+        for extra in [D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, unknown] {
+            let heap = create_heap(&device, desc, extra).expect("a heap");
+            // SAFETY: a plain question to a live heap.
+            let got = unsafe { heap.GetDesc() };
+            assert_eq!((got.SizeInBytes, got.Flags & unknown), (STEP, D3D12_HEAP_FLAG_NONE));
+            assert_eq!(got.Flags & desc.Flags, desc.Flags);
+        }
+        // What is wrong for another reason stays an error.
+        let nothing = D3D12_HEAP_DESC { SizeInBytes: 0, ..desc };
+        assert!(create_heap(&device, nothing, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).is_err());
+    }
+
+    #[test]
     fn fixed_chunks_have_small_card_heaps_of_their_own() {
         assert!(Kind::CardTilesFixed.on_card() && Kind::Card.on_card());
         assert!(!Kind::Upload.on_card() && !Kind::ReadBack.on_card() && !Kind::Shared.on_card());
@@ -2698,9 +2785,10 @@ mod tests {
                 assert_eq!(size, mb << 20);
                 assert!(size >= MOST && size.is_multiple_of(STEP));
                 assert_eq!(selected_heap_size(Kind::CardTilesFixed, || unreachable!(), card), FIXED_TILE_HEAP);
-                for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+                for kind in [Kind::Upload, Kind::ReadBack] {
                     assert_eq!(selected_heap_size(kind, || automatic, card), system);
                 }
+                assert_eq!(selected_heap_size(Kind::Shared, || automatic, card), SHARED_HEAP);
             }
         }
         assert_eq!(card_heap_override("32"), Some(MOST));
