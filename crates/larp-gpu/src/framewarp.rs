@@ -374,10 +374,28 @@ pub fn active() -> bool {
     MODE.load(Ordering::Relaxed) != Mode::Off as u8
 }
 
-/// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame Warp.
+/// Presents without an interface plane before Frame Warp's inputs are let go.
+const PLANE_KEPT: u32 = 600;
+/// How many of them are left; 0 until the title presents such a plane.
+static PLANE_LEFT: AtomicU32 = AtomicU32::new(0);
+
+fn planes_left(left: u32, has_ui_plane: bool) -> u32 {
+    if has_ui_plane { PLANE_KEPT } else { left.saturating_sub(1) }
+}
+
+/// The title presents a frame, its interface in a plane of its own or not.
+pub(crate) fn note_plane(has_ui_plane: bool) {
+    PLANE_LEFT.store(planes_left(PLANE_LEFT.load(Ordering::Relaxed), has_ui_plane), Ordering::Relaxed);
+}
+
+/// Whether `dlssfg::dispatched` should capture depth + camera inputs for Frame
+/// Warp. A picture with the interface in it is never warped ([`direct_inputs`],
+/// [`WarpPath::for_generation`]), so without a plane of its own they would be
+/// copied each frame for nothing (44 MB a frame at 2560x1440, into two pairs of
+/// textures).
 #[inline]
 pub(crate) fn wants_inputs() -> bool {
-    active()
+    active() && PLANE_LEFT.load(Ordering::Relaxed) != 0
 }
 
 /// Whether Frame Warp should also warp the HUDless frame when DLSS FG / MFG is on.
@@ -3260,6 +3278,18 @@ mod tests {
         assert_eq!(parse_reach_env("NaN"), None);
         assert_eq!(parse_reach_env("inf"), None);
         assert_eq!(parse_reach_env("wide"), None);
+    }
+
+    #[test]
+    fn inputs_are_kept_for_a_while_after_the_last_interface_plane() {
+        assert_eq!(planes_left(0, false), 0, "no plane yet: nothing to warp");
+        let mut left = planes_left(0, true);
+        for _ in 1..PLANE_KEPT {
+            left = planes_left(left, false);
+            assert_ne!(left, 0);
+        }
+        assert_eq!(planes_left(left, true), PLANE_KEPT);
+        assert_eq!(planes_left(left, false), 0);
     }
 
     #[test]

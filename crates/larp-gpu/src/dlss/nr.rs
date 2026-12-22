@@ -956,7 +956,7 @@ static PAUSE: AtomicU32 = AtomicU32::new(0);
 static WAITING: AtomicU32 = AtomicU32::new(QUICK_FRAMES as u32);
 
 fn pause(reason: u32) {
-    // The presenter is the sole writer. F10 only reads the snapshot.
+    // Written under `STATE`'s lock alone. F10 only reads the snapshot.
     if PAUSE.load(Relaxed) != reason {
         PAUSE.store(reason, Relaxed);
         match reason {
@@ -1510,6 +1510,50 @@ fn release(state: &mut Option<State>) {
             session_error("Cannot clear the NR session marker", e);
         }
         tracing::info!("DLSS neural rendering: off; its feature and textures are released");
+    }
+}
+
+/// Bytes a pixel of the picture that the title's targets take when it makes
+/// them again beside the old ones, which it lets go of only some frames
+/// later: 2400 MB at 3840x2160, rendered at 2560x1440.
+const TARGET_BYTES: u64 = 300;
+/// The longest [`make_room`] waits for the lists of the last presents.
+const ROOM_WAIT: Duration = Duration::from_millis(250);
+
+/// The card holds a second set of the title's targets for a picture of
+/// `size` within its budget. No figures: no shortage known.
+fn targets_fit(memory: Option<crate::cardmem::Figures>, size: [u32; 2]) -> bool {
+    let need = u64::from(size[0]) * u64::from(size[1]) * TARGET_BYTES;
+    memory.is_none_or(|f| f.budget == 0 || f.used.saturating_add(need) <= f.budget)
+}
+
+/// The title's frame reset is about to make its targets at another size
+/// (`crate::dlss::resetting`). Where the card cannot hold them beside the
+/// old ones, NR pauses here, as it would for memory at the next present:
+/// that one comes only once they are all made. (In the one change measured
+/// with NR on, the card was 905 MB over its budget meanwhile, and a target took
+/// up to 114 ms to make.) What the last presents sent is waited for, no longer
+/// than [`ROOM_WAIT`]; if it still runs then, the next present lets go.
+/// `LARP_NR_ROOM_FIRST=0` leaves it to the next present.
+pub(crate) fn make_room() {
+    if !NEEDS_CLEANUP.load(Relaxed) || !guardrails() || !crate::optimization("LARP_NR_ROOM_FIRST") {
+        return;
+    }
+    let mut presenter = held(&STATE);
+    let Some(made) = presenter.state.as_ref().and_then(|s| s.made_for) else { return };
+    if targets_fit(crate::cardmem::figures(), made.size) {
+        return;
+    }
+    if asked() {
+        let frame = crate::frame::current();
+        presenter.recovery(frame, false).observe(frame, false, false);
+        pause(MEMORY);
+    }
+    let start = Instant::now();
+    presenter.stop();
+    while presenter.state.is_some() && start.elapsed() < ROOM_WAIT {
+        std::thread::sleep(Duration::from_millis(1));
+        presenter.stop();
     }
 }
 
@@ -2171,6 +2215,20 @@ mod tests {
         }
         assert!(!p.memory_blocked(false, 2 * last + 3, 2, fit, size, size));
         assert!(p.recovery.is_none());
+    }
+
+    #[test]
+    fn a_second_set_of_targets_is_measured_against_the_budget() {
+        let picture = [3840, 2160];
+        let need = 3840 * 2160 * TARGET_BYTES;
+        // The 16 GB card that went 905 MB past its budget with NR still made.
+        let budget = 14_663 << 20;
+        let used = 13_170 << 20;
+        assert!(!targets_fit(figures(budget, used), picture));
+        assert!(targets_fit(figures(budget, used), [1920, 1080]));
+        assert!(targets_fit(figures(budget, budget - need), picture));
+        assert!(!targets_fit(figures(budget, budget - need + 1), picture));
+        assert!(targets_fit(None, picture));
     }
 
     #[test]

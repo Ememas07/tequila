@@ -2050,6 +2050,7 @@ pub(crate) fn present(
 ) -> bool {
     let arrival = Instant::now();
     DIRECT_UI_PLANE.set(!over.is_empty());
+    crate::framewarp::note_plane(!over.is_empty());
     crate::framewarp::finish_direct(host);
     *held(&SL_WARPED) = None;
     if crate::xefg::presents() {

@@ -11,9 +11,7 @@
 //! textures as before, with nothing recorded, made or looked up.
 //!
 //! Tequila 0.4.4 (ADS stutter / VRAM, Fluxer 2026-12-18):
-//! - Each kind keeps a ring of [`RING`] copies: with DLSS FG 3x/4x or a
-//!   submit-ahead queue, three or more frames can be in flight, and a ring of
-//!   two let a frame clean into a copy DLSS was still reading.
+//! - Each kind keeps [`RING`] copies, one after another.
 //! - Colour and motion vectors are cleaned together ([`record_pair`]): one
 //!   barrier flush, one descriptor heap bind, one pipeline bind and one
 //!   `after_foreign`, where two separate passes invalidated the title's state twice.
@@ -21,6 +19,13 @@
 //!   over the title's geometry and textures on 12 GB cards, and a copy at least
 //!   as large as a smaller new input is kept rather than made again in the middle
 //!   of a frame ([`reusable`]).
+//!
+//! One copy per kind is enough on one queue, however many frames are in flight:
+//! the list that writes it is the list DLSS reads it on, between this pass's own
+//! transitions, and a queue runs its lists in order, so the next frame's first
+//! transition waits for this frame's reads. Four of them held 170 MB more at
+//! 2960x1664. Lists of the two types have copies of their own, and where the
+//! type does not tell the queue there is the ring of four ([`copies`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -31,9 +36,16 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, s};
 
 const GROUP: u32 = 8;
-/// Copies per kind: more than the frames that can be in flight (FG 3x/4x,
-/// submit-ahead), so no frame cleans into a copy DLSS still reads.
+/// Copies per kind where two queues may run lists of one type: more than the
+/// frames that can be in flight (FG 3x/4x, submit-ahead), so no frame cleans
+/// into a copy DLSS still reads.
 const RING: usize = 4;
+
+/// Copies per kind and list type: one where every list of a type runs on one
+/// queue (`separate`: the compute queues' lists are of a type of their own).
+fn copies(separate: bool) -> usize {
+    if separate { 1 } else { RING }
+}
 const HEAPS: usize = 16;
 /// Colour SRV + UAV, then motion vectors SRV + UAV.
 const VIEWS: u32 = 4;
@@ -169,8 +181,17 @@ pub(super) fn float_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
     kind: Kind,
+    /// For lists of the compute type ([`copies`]).
+    compute: bool,
     format: DXGI_FORMAT,
     size: [u32; 2],
+}
+
+impl Key {
+    /// The two are copies of one input for lists of one type, whatever their size and format.
+    fn of(self, other: Key) -> bool {
+        self.kind == other.kind && self.compute == other.compute
+    }
 }
 
 struct Slot {
@@ -237,19 +258,20 @@ fn acquire_output(device: &ID3D12Device, key: Key) -> Option<ID3D12Resource> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = pool
         .iter_mut()
-        .find(|s| s.key.kind == key.kind && s.key.format == key.format && reusable(s.key.size, key.size))
+        .find(|s| s.key.of(key) && s.key.format == key.format && reusable(s.key.size, key.size))
     {
         let tex = slot.textures[slot.next % slot.textures.len()].clone();
         slot.next = slot.next.wrapping_add(1);
         return Some(tex);
     }
     // A new size or format for this kind: retire the old copies of the kind.
-    let (old, kept): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut *pool).into_iter().partition(|s| s.key.kind == key.kind);
+    let (old, kept): (Vec<Slot>, Vec<Slot>) = std::mem::take(&mut *pool).into_iter().partition(|s| s.key.of(key));
     *pool = kept;
     if !old.is_empty() {
         crate::host::retire(old);
     }
-    let textures = (0..RING).map(|_| make_texture(device, key.size, key.format)).collect::<Option<Vec<_>>>()?;
+    let count = copies(crate::queues::async_compute());
+    let textures = (0..count).map(|_| make_texture(device, key.size, key.format)).collect::<Option<Vec<_>>>()?;
     let first = textures[0].clone();
     pool.push(Slot { key, next: 1, textures });
     Some(first)
@@ -290,7 +312,13 @@ struct Job<'a> {
 
 /// The copy for `input`, or `None` (bind `input` as it is) for a format with
 /// no NaN, or on any failure.
-fn plan<'a>(device: &ID3D12Device, input: &'a *mut c_void, kind: Kind, render: [u32; 2]) -> Option<Job<'a>> {
+fn plan<'a>(
+    device: &ID3D12Device,
+    input: &'a *mut c_void,
+    kind: Kind,
+    compute: bool,
+    render: [u32; 2],
+) -> Option<Job<'a>> {
     if input.is_null() || render[0] == 0 || render[1] == 0 {
         return None;
     }
@@ -313,7 +341,7 @@ fn plan<'a>(device: &ID3D12Device, input: &'a *mut c_void, kind: Kind, render: [
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let out = acquire_output(device, Key { kind, format, size })?;
+    let out = acquire_output(device, Key { kind, compute, format, size })?;
     let [width, height] = area(render, size);
     let words = [width, height, if kind == Kind::Color { NON_NEGATIVE } else { 0 }];
     Some(Job { source, out, format, words })
@@ -339,7 +367,10 @@ pub(super) fn record_pair(
     let Some(host) = crate::host::host() else { return (None, None) };
     let device = &host.device;
     let Some(pass) = pass(device) else { return (None, None) };
-    let jobs = [plan(device, &color, Kind::Color, color_render), plan(device, &vectors, Kind::Vectors, vector_render)];
+    let jobs = [
+        plan(device, &color, Kind::Color, list.compute, color_render),
+        plan(device, &vectors, Kind::Vectors, list.compute, vector_render),
+    ];
     if jobs.iter().all(Option::is_none) {
         return (None, None);
     }
@@ -428,9 +459,14 @@ mod tests {
     }
 
     #[test]
-    fn the_ring_outlasts_three_frames_in_flight() {
+    fn one_copy_where_a_list_type_has_one_queue_else_more_than_the_frames_in_flight() {
+        assert_eq!(copies(true), 1);
         // DLSS FG 3x or a submit-ahead queue keeps three frames in flight.
-        const { assert!(RING > 3) };
+        assert!(copies(false) > 3);
+        let key = |kind, compute| Key { kind, compute, format: DXGI_FORMAT_R16G16_FLOAT, size: [8, 8] };
+        assert!(key(Kind::Color, false).of(key(Kind::Color, false)));
+        assert!(!key(Kind::Color, false).of(key(Kind::Vectors, false)));
+        assert!(!key(Kind::Color, false).of(key(Kind::Color, true)));
         assert_eq!(VIEWS as usize, 2 * PASS_VIEWS, "one pass's views each for colour and vectors");
     }
 
