@@ -21920,7 +21920,8 @@ impl Host {
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
-        let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+        let shot = crate::capture::take_shot();
+        let read_now = shot.is_some() || crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
         // Synchronize FG-active barrier safety gate (zero-cost relaxed atomic on Native 4K)
@@ -22060,7 +22061,7 @@ impl Host {
                     list.ResourceBarrier(&[transition(w, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, rest)]);
                 }
             }
-            let capture = crate::capture::wanted(frame)
+            let capture = (shot.is_some() || crate::capture::wanted(frame))
                 .then(|| {
                     if drawn && !crate::capture::scene_only() {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -22119,7 +22120,7 @@ impl Host {
                 retire(before);
             }
             if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
+                crate::capture::save_read_back(frame, shot, &buffer, &footprint);
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");

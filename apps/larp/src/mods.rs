@@ -261,6 +261,14 @@ pub fn load_mods() {
     }
     let mut loaded = 0usize;
     load_from(&mod_dirs(), load_library, |event| {
+        if let ModEvent::Loaded(ref path) = event
+            && let Some(name) = std::path::Path::new(path).file_name().and_then(|n| n.to_str())
+            && larp_hle::modules::gameinput::DUALSENSE_MOD
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        {
+            larp_hle::modules::gameinput::defer_dualsense_haptics_to_mod();
+        }
         if matches!(event, ModEvent::Loaded(_) | ModEvent::LeftToHost { .. }) {
             loaded += 1;
         }

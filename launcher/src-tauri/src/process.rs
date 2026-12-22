@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     config::{self, Config, GAME_EXE},
@@ -296,6 +296,12 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
+    "LARP_HAPTICS_GAIN_DB",
+    "LARP_HAPTICS_LOG",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_PS5_FEEL",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_XBOX_LED",
@@ -570,6 +576,24 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
     }
+    if !launch.ds_speaker {
+        child.env("LARP_DS_SPEAKER", "0");
+    }
+    if !launch.ds_police_radio {
+        child.env("LARP_DS_POLICE_RADIO", "0");
+    }
+    if matches!(launch.ds_ps5_feel.as_str(), "on" | "off") {
+        child.env("LARP_DS_PS5_FEEL", &launch.ds_ps5_feel);
+    }
+    if let Some(gain) = launch.ds_haptics_gain_db {
+        child.env("LARP_HAPTICS_GAIN_DB", gain.clamp(-24, 24).to_string());
+    }
+    if let Some(gain) = launch.ds_speaker_gain_db {
+        child.env("LARP_DS_SPEAKER_GAIN_DB", gain.clamp(-24, 24).to_string());
+    }
+    if launch.ds_haptics_log {
+        child.env("LARP_HAPTICS_LOG", "1");
+    }
     if matches!(launch.ds_trigger_strength.as_str(), "strong" | "medium" | "weak" | "off") {
         child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
     }
@@ -814,6 +838,11 @@ impl Runner {
             };
             output.note(&message);
             output.message(message);
+            output
+                .app
+                .state::<crate::Launcher>()
+                .discord
+                .set_process_state(None, None);
             *active = Active::default();
         });
         Ok(())
@@ -884,10 +913,17 @@ impl Runner {
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let mut child = command.spawn().context("Starting tequila.exe")?;
+        let child_pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
         drop(active);
+
+        output
+            .app
+            .state::<crate::Launcher>()
+            .discord
+            .set_process_state(Some(output.status.kind), Some(child_pid));
 
         if output.status.kind == Kind::Play {
             output.message("Game running");
@@ -1532,6 +1568,12 @@ mod tests {
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
         launch.xbox_led = "dynamic".into();
+        launch.ds_speaker = false;
+        launch.ds_police_radio = false;
+        launch.ds_ps5_feel = "on".into();
+        launch.ds_haptics_gain_db = Some(-6);
+        launch.ds_speaker_gain_db = Some(3);
+        launch.ds_haptics_log = true;
         launch.mip_bias = Some(-0.5);
         launch.texture_policy = Some("full".into());
         launch.quad_prewarm = true;
@@ -1544,7 +1586,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
