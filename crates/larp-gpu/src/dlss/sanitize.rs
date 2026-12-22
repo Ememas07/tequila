@@ -375,7 +375,7 @@ fn acquire_output(device: &ID3D12Device, key: Key) -> Option<ID3D12Resource> {
     Some(first)
 }
 
-fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
+pub(super) fn acquire_heap(device: &ID3D12Device) -> Option<ID3D12DescriptorHeap> {
     let mut heaps = HEAP_LIST.lock().unwrap_or_else(|e| e.into_inner());
     while heaps.0.len() < HEAPS {
         // SAFETY: plain shader-visible CBV/SRV/UAV descriptor heap creation.

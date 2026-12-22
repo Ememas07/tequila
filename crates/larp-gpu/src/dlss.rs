@@ -56,6 +56,7 @@ use crate::console::Console;
 use crate::object::This;
 
 mod bias_mask;
+mod colour_check;
 // Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
 mod mask_combine;
 mod menu;
@@ -2925,6 +2926,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         reap_completed_leases(crate::frame::current(), crate::host::submissions());
+        colour_check::record(list, state, color, render);
         // Tequila 0.4.3: DLSS reads clean copies of the colour and the motion
         // vectors; a NaN/Inf texel there spreads through DLSS's history into
         // the black squares seen below Native and in the sky. Both are
