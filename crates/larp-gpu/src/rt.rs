@@ -96,6 +96,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -322,12 +323,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let batch_copies = batched.is_some();
     let triangles = batched.or_else(|| pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT))?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = if crate::rtmiss::on() {
-        let traced = format!("#define MISSED_AT {}u\n{INSTANCES}", (MISSED_AT - MISS_AT as u32) * 4);
-        pass(device, "instances with their copies", &traced, &INSTANCES_ROOT)?
-    } else {
-        pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?
-    };
+    let instances = pass(device, "instances with their copies", &instances_source(), &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
         None
@@ -10428,8 +10424,55 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 4, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+/// The sources of the passes [`make_ready`] makes, and what each is for.
+fn sources() -> [(&'static str, Cow<'static, str>); 5] {
+    let triangles = if crate::renderopt::enabled_by_default("LARP_RT_BATCH_COPIES") {
+        ("paired triangle positions", paired_triangles().into())
+    } else {
+        ("triangle positions", TRIANGLES.into())
+    };
+    [
+        ("packed indices", DECODE.into()),
+        ("quantised positions", POSITIONS.into()),
+        triangles,
+        ("copies of positions", COPY.into()),
+        ("instances with their copies", instances_source()),
+    ]
+}
+
+/// Compiles our passes before the title asks for its first structure, on a thread of its
+/// own (`LARP_RT_COMPILE_AHEAD`, on by default): the system's compiler takes 0.25 s for them,
+/// and the title's start stood still for it. Only the compiling: their root signatures are
+/// made where they always were, as the driver's shader cache goes by the order of those
+/// (`crate::pipeline::roots`).
+pub(crate) fn compile_ahead() {
+    if !crate::renderopt::enabled_by_default("LARP_RT_COMPILE_AHEAD") {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-rt-compile".into()).spawn(|| {
+        let _zone = larp_tracy::zone!("ray tracing: passes compiled ahead");
+        for (what, source) in sources() {
+            bytecode(what, &source);
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "host ray tracing: the passes are compiled at the first ask");
+    }
+}
+
+/// `source` compiled, once in a run: by [`compile_ahead`] or by the first [`pass`] that needs
+/// it. A pass that comes while it is being compiled waits for the rest.
+fn bytecode(what: &str, source: &str) -> Option<Arc<[u8]>> {
+    type Code = Arc<OnceLock<Option<Arc<[u8]>>>>;
+    static CODE: Mutex<BTreeMap<String, Code>> = Mutex::new(BTreeMap::new());
+    let code = {
+        let mut all = CODE.lock().unwrap_or_else(|e| e.into_inner());
+        all.entry(source.to_owned()).or_default().clone()
+    };
+    code.get_or_init(|| compiled(what, source)).clone()
+}
+
+fn compiled(what: &str, source: &str) -> Option<Arc<[u8]>> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -10458,13 +10501,19 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         return None;
     }
     let code = code?;
+    // SAFETY: the blob's own bytes.
+    Some(unsafe { std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize()) }.into())
+}
+
+/// One of our passes, `source` compiled for a root signature of `shape`.
+fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    let bytes = bytecode(what, source)?;
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
     let root = crate::host::root_signature_from_params(device, &params).ok()?;
-    // SAFETY: the blob's own bytes; the root signature outlives the call.
+    // SAFETY: the bytecode and the root signature outlive the call.
     let pso = unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
@@ -10713,6 +10762,15 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 fn paired_triangles() -> String {
     format!("#define BATCH_COPIES 1\n{TRIANGLES}")
+}
+
+/// [`INSTANCES`] as this run has it, with the record of the misses for `crate::rtmiss`.
+fn instances_source() -> Cow<'static, str> {
+    if crate::rtmiss::on() {
+        format!("#define MISSED_AT {}u\n{INSTANCES}", (MISSED_AT - MISS_AT as u32) * 4).into()
+    } else {
+        INSTANCES.into()
+    }
 }
 
 /// A bottom level's copy of its triangles' positions ([`Range`]), one geometry per row,
@@ -12756,6 +12814,20 @@ mod triangles_shader_tests {
         ] {
             assert_eq!(pair(1, change), None);
         }
+    }
+
+    #[test]
+    fn every_pass_is_compiled_once_whoever_asks_first() {
+        let asked: Vec<_> = std::thread::scope(|scope| {
+            let ask = || super::sources().map(|(what, source)| super::bytecode(what, &source).expect(what));
+            let other = scope.spawn(ask);
+            vec![ask(), other.join().unwrap()]
+        });
+        for (first, second) in asked[0].iter().zip(&asked[1]) {
+            assert!(first.starts_with(b"DXBC"));
+            assert!(std::sync::Arc::ptr_eq(first, second));
+        }
+        assert_eq!(super::bytecode("not a program", "void main("), None);
     }
 
     #[test]
