@@ -3636,11 +3636,7 @@ impl Shadow {
             UPLOADED_LIVE[1].fetch_add(shadow.copy_capacity(), Ordering::Relaxed);
             return Some(shadow);
         }
-        let direct = if mapped {
-            host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
-        } else {
-            None
-        };
+        let direct = if mapped { uploaded_buffer(host()?, size) } else { None };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
             None => match crate::ownedslab::shadow_buffer(size, false) {
@@ -7260,6 +7256,27 @@ fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
     assert!(rolled_back);
     let spilled = mirror_buffers(false, true, || Some(42), || None::<u32>, || panic!("no charge"));
     assert_eq!(spilled, Some((42, None)));
+}
+
+/// A zeroed buffer of `size` bytes in card memory that the CPU maps, for the
+/// copy of a buffer object too large for a slab. An object's first use makes
+/// it, on the thread that records the list, and a buffer of its own is a call
+/// into the graphics kernel that held one there for up to 43 ms: up to
+/// `OBJECTS_CHUNK` it is a piece of a heap that stands already
+/// (`crate::heaps`) where one has room.
+fn uploaded_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    const POOL: crate::hostmem::Pool = crate::hostmem::Pool::Copies;
+    if size <= crate::heaps::OBJECTS_CHUNK
+        && let Some((buffer, map)) = host.card_mapped_piece(POOL, size, true)
+    {
+        // SAFETY: a buffer mapped for its `size` bytes, which nothing else
+        // knows of yet. The submissions that ran when the piece's last buffer
+        // went have finished.
+        let _zone = larp_tracy::zone!("shadow: an object's copy zeroed");
+        unsafe { crate::directslab::zero_slice(map, size as usize) };
+        return Some((buffer, map));
+    }
+    host.card_mapped_buffer_as(POOL, size, true).filter(|(_, map)| !map.is_null())
 }
 
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in

@@ -5522,11 +5522,20 @@ fn zeros_copy_source(host: &Host) -> Option<&'static ID3D12Resource> {
 pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
-/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
+/// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory. Lists ask for
+/// it on the threads that record them, up to eight of those at once, and a
+/// buffer of its own held them for up to 38 ms while playing: it is a piece of
+/// a heap that stands ready where one has room.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
-        crate::made::at("card-mapped buffer", size);
+    let mut made = host.card_mapped_piece(Pool::Bind, size, false);
+    if made.is_none() {
+        made = host.card_mapped_buffer(Pool::Bind, size);
+        if made.is_some() {
+            crate::made::at("card-mapped buffer", size);
+        }
+    }
+    if let Some(made) = made {
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
         return Some(made);
@@ -18344,9 +18353,26 @@ impl HostList {
     /// them itself (`WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
+    ///
+    /// Each list's is made at its first clamp, on the thread that records it,
+    /// and stays with it: a piece of the heaps of chunks that stay
+    /// (`crate::heaps`). A buffer of its own takes as much of the card's memory
+    /// (64 KiB) and is an allocation of the graphics kernel's, which held the
+    /// thread for up to 36 ms while playing. What the piece held before does
+    /// not matter: the words are zeroed ahead of the first clamp
+    /// ([`HostList::begin_card_budget`]), and only they are read.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
+        let host = host()?;
+        let buffer = crate::heaps::buffer(
+            &host.device,
+            crate::heaps::Kind::CardTilesFixed,
+            Pool::Bind,
+            256,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )
+        .or_else(|| host.uav_buffer(Pool::Bind, 256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -21947,6 +21973,36 @@ impl Host {
     /// Starts in the common state. Counted in `pool` (`crate::hostmem`).
     pub(crate) fn card_mapped_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         self.card_mapped_buffer_as(pool, size, false)
+    }
+
+    /// [`Host::card_mapped_buffer_as`]'s buffer as a piece of a heap that
+    /// stands already (`crate::heaps`: `Kind::CardObjects` for the copies of
+    /// buffer objects, else `Kind::CardMapped`), for which the
+    /// graphics kernel is asked for nothing. Not zeroed: its bytes are what the
+    /// piece's last buffer held. `None` where no heap has room (the next one is
+    /// being made then) or the card has none to spare: the caller makes a
+    /// buffer of its own.
+    #[track_caller]
+    pub(crate) fn card_mapped_piece(&self, pool: Pool, size: u64, uav: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        if !crate::heaps::card_mapped_on() || !self.card_mapped_supported() {
+            return None;
+        }
+        let buffer = crate::heaps::buffer(
+            &self.device,
+            if pool == Pool::Copies { crate::heaps::Kind::CardObjects } else { crate::heaps::Kind::CardMapped },
+            pool,
+            size,
+            D3D12_RESOURCE_STATE_COMMON,
+            if uav { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        )?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer in a heap the CPU maps, mapped whole.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+        note_buffer("mapped in the card's memory, a piece of a heap", &buffer, size);
+        Some((buffer, data.cast()))
     }
 
     pub(crate) fn card_mapped_supported(&self) -> bool {

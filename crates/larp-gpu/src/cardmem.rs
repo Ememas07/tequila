@@ -1178,6 +1178,12 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
+    // Most of `other_heap_free_mb`: the heaps of the frame's buffers, of ray
+    // tracing's tiles, of geometry's, and those that the CPU maps, for lists'
+    // scratch and for buffer objects (left out: in use just now). The rest is
+    // `crate::card_pool`'s blocks, which count whole, live buffers included.
+    let [buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb] = crate::heaps::card_free_mb();
+    tracing::info!(buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb, "card heaps: free space by kind");
     if no_pool >= NO_POOL_HINT {
         // What owns `NoPool!`, for support logs: the tagged kinds
         // (`crate::hostmem` `tag_nopool`), the live pipelines and what no

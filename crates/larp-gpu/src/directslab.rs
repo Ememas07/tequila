@@ -601,7 +601,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
 }
 
 /// SAFETY: the caller owns `len` writable bytes at `data`, with no pending GPU access.
-unsafe fn zero_slice(data: *mut u8, len: usize) {
+pub(crate) unsafe fn zero_slice(data: *mut u8, len: usize) {
     // SAFETY: by the contract. The fence flushes the write-combined mapping.
     unsafe {
         std::ptr::write_bytes(data, 0, len);
