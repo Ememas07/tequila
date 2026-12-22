@@ -451,7 +451,9 @@ impl WheelPulse {
                 return Some(dir);
             }
             self.active = None;
-            self.free_at = until + WHEEL_GAP_MS;
+            // A long frame is the first to see the release: the next notch
+            // waits for a later frame, or both would be one press.
+            self.free_at = (until + WHEEL_GAP_MS).max(now_ms + 1);
         }
         if now_ms >= self.free_at
             && let Some(dir) = self.queue.pop_front()
@@ -2068,6 +2070,18 @@ mod tests {
             p.scroll(-delta);
             assert_eq!(p.poll_for(1003, cfg), Some(expected));
         }
+    }
+
+    #[test]
+    fn a_long_frame_keeps_two_wheel_notches_apart() {
+        let mut p = WheelPulse::default();
+        p.scroll(-240);
+        assert_eq!(p.poll(1000), Some(WheelDir::Down));
+        // One frame outlasts the press and its gap; both looks in it see the release.
+        assert_eq!((p.poll(1160), p.poll(1160)), (None, None));
+        assert_eq!(p.poll(1161), Some(WheelDir::Down));
+        assert_eq!(p.poll(1261), None);
+        assert_eq!(p.poll(1500), None);
     }
 
     #[test]
