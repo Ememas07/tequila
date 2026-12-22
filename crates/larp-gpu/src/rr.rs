@@ -23,7 +23,9 @@ const GIVE_UP_AFTER: u64 = 30;
 
 // Tequila 94e3ef8 lets fades reuse guides for up to 600 frames. These
 // caches hold title addresses, not resource identities. Allow a tighter
-// window but never extend the existing four-frame lifetime.
+// window but never extend the existing four-frame lifetime. Presents without
+// the upscaler are left out of it only under `gbuffer::over_cuts`, which asks
+// first whether the textures are the same ones.
 const MAX_FRESH_FRAMES: u64 = 4;
 
 fn guide_age_limit(value: &str) -> u64 {
@@ -573,7 +575,8 @@ pub(crate) fn creation_failed() {
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
-// The dispatch reset arrives after this frame's bindings. Keep them on
+// The dispatch reset arrives after this frame's bindings, unless the
+// upscaler is recorded ahead of them (`gbuffer::over_cuts`). Keep them on
 // a camera cut, but discard every address before a target rebuild, and
 // let the guide targets go there: the title is about to make its own
 // targets again, and the card need not hold the old size's guides beside

@@ -1392,6 +1392,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     );
     if upscaler == DLSS {
         crate::rr::make_ahead();
+        menu::make_ahead();
     }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
@@ -2694,6 +2695,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut idle_rr: Option<Arc<Feature>> = None;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    crate::rr::gbuffer::dispatching();
     if reset {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
     }

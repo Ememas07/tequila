@@ -1,6 +1,7 @@
 //! Bilinear pass for stale RR guides, adapted from VODKA #4251 (GPL-3.0-or-later).
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -55,6 +56,33 @@ void main(uint3 tid : SV_DispatchThreadID) {
 }
 "#;
 
+static PASS: OnceLock<Option<sanitize::Pass>> = OnceLock::new();
+
+fn pass(device: &ID3D12Device) -> Option<&'static sanitize::Pass> {
+    PASS.get_or_init(|| {
+        let code = crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1"))
+            .map_err(|e| tracing::warn!(%e, "DLSS menu shader compilation failed")).ok()?;
+        sanitize::make_pass(device, &code)
+    }).as_ref()
+}
+
+/// `LARP_RR_PLAIN_AHEAD` (default on): makes the pass on a thread of its own
+/// at the title's upscaler context. The first frame that needed it, one of a
+/// camera cut or a menu's end, held its recording for 11 ms to make it.
+pub(super) fn make_ahead() {
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if !crate::rr::asked()
+        || !crate::renderopt::enabled_by_default("LARP_RR_PLAIN_AHEAD")
+        || ASKED.swap(true, Relaxed)
+    {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let device = host.device.clone();
+    // Without the thread the first frame that needs the pass makes it.
+    _ = crate::pipeline::worker_builder().name("larp-rr-plain".into()).spawn(move || _ = pass(&device));
+}
+
 /// Records [`UPSCALE_SOURCE`] from `color`'s `render` corner (viewed as
 /// `color_format`) into `output`'s `upscale` corner. Whether it was
 /// recorded; the caller restores the title's bindings after it.
@@ -66,18 +94,13 @@ pub(super) fn plain_upscale(
     render: [u32; 2],
     upscale: [u32; 2],
 ) -> bool {
-    static PASS: OnceLock<Option<sanitize::Pass>> = OnceLock::new();
     if render.contains(&0) || upscale.contains(&0) {
         return false;
     }
     // SAFETY: the host texture of the title's output, alive through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return false };
     let Some(host) = crate::host::host() else { return false };
-    let Some(pass) = PASS.get_or_init(|| {
-        let code = crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1"))
-            .map_err(|e| tracing::warn!(%e, "DLSS menu shader compilation failed")).ok()?;
-        sanitize::make_pass(&host.device, &code)
-    }) else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
     // SAFETY: a live resource.
     let (src, dst) = unsafe { (color.GetDesc(), output.GetDesc()) };
     let out_format = dst.Format;
