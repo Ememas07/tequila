@@ -281,6 +281,72 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+    // Compares r8 bytes at rdx (title memory) with those at rcx (ours): 0 if
+    // they are the same, 2 if not, 1 if a page faulted. At least 32 bytes, so
+    // the last vector, which ends where the range ends, starts inside it.
+    ".p2align 4",
+    ".globl larp_same_in_place_avx2",
+    ".def larp_same_in_place_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_same_in_place_avx2",
+    "larp_same_in_place_avx2:",
+    ".seh_endprologue",
+    ".globl larp_same_in_place_avx2_at",
+    "larp_same_in_place_avx2_at:",
+    "cmp r8, 128",
+    "jb 3f",
+    "2:",
+    "vmovdqu ymm0, [rdx]",
+    "vmovdqu ymm1, [rdx + 32]",
+    "vmovdqu ymm2, [rdx + 64]",
+    "vmovdqu ymm3, [rdx + 96]",
+    "vpxor ymm0, ymm0, [rcx]",
+    "vpxor ymm1, ymm1, [rcx + 32]",
+    "vpxor ymm2, ymm2, [rcx + 64]",
+    "vpxor ymm3, ymm3, [rcx + 96]",
+    "vpor ymm0, ymm0, ymm1",
+    "vpor ymm2, ymm2, ymm3",
+    "vpor ymm0, ymm0, ymm2",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 2b",
+    "3:",
+    "cmp r8, 32",
+    "jb 4f",
+    "vmovdqu ymm0, [rdx]",
+    "vpxor ymm0, ymm0, [rcx]",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "jmp 3b",
+    "4:",
+    "test r8, r8",
+    "jz 6f",
+    "vmovdqu ymm0, [rdx + r8 - 32]",
+    "vpxor ymm0, ymm0, [rcx + r8 - 32]",
+    "vptest ymm0, ymm0",
+    "jnz 5f",
+    ".globl larp_same_in_place_avx2_end",
+    "larp_same_in_place_avx2_end:",
+    "6:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    "5:",
+    "vzeroupper",
+    "mov eax, 2",
+    "ret",
+    ".globl larp_same_in_place_avx2_fault",
+    "larp_same_in_place_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -300,6 +366,12 @@ unsafe extern "C" {
     static larp_read_in_place_small_at: u8;
     static larp_read_in_place_small_end: u8;
     static larp_read_in_place_small_fault: u8;
+    /// Whether `len` (at least 32) bytes at `ours` and `src` are the same: 0
+    /// if so, 2 if not, 1 if a page faulted.
+    fn larp_same_in_place_avx2(ours: *const u8, src: *const u8, len: usize) -> u32;
+    static larp_same_in_place_avx2_at: u8;
+    static larp_same_in_place_avx2_end: u8;
+    static larp_same_in_place_avx2_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -378,6 +450,12 @@ fn install() -> bool {
             let small_end = std::ptr::addr_of!(larp_read_in_place_small_end) as usize;
             if rip >= small_at && rip < small_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let same_at = std::ptr::addr_of!(larp_same_in_place_avx2_at) as usize;
+            let same_end = std::ptr::addr_of!(larp_same_in_place_avx2_end) as usize;
+            if rip >= same_at && rip < same_end {
+                context.Rip = std::ptr::addr_of!(larp_same_in_place_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -783,6 +861,43 @@ fn read_with_heap(src: *const u8, dst: *mut u8, len: usize, in_heap: impl FnOnce
     }
 }
 
+/// Whether title memory at `src` holds just the bytes of `ours`, compared
+/// where they lie. False also where that cannot be said here: outside the
+/// heaps the title committed for the run
+/// ([`crate::regions::in_committed_heap`]), without AVX2, or if a page
+/// faulted. The caller then reads the bytes ([`read`]).
+pub(crate) fn same(src: *const u8, ours: &[u8]) -> bool {
+    let same = crate::regions::in_committed_heap(src as usize, ours.len()) && same_known(src, ours) == Some(true);
+    #[cfg(feature = "diagnostics")]
+    if same {
+        crate::regions::read_any(src as usize, ours.len());
+    }
+    same
+}
+
+/// [`same`] for a source the caller knows committed; `None` where it cannot
+/// be said.
+fn same_known(src: *const u8, ours: &[u8]) -> Option<bool> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if ours.len() < 32 || !std::arch::is_x86_feature_detected!("avx2") || !install() {
+            return None;
+        }
+        // SAFETY: AVX2 and the length are checked above. `ours` is mapped; a
+        // fault reading the source goes to the failure return.
+        match unsafe { larp_same_in_place_avx2(ours.as_ptr(), src, ours.len()) } {
+            0 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, ours);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,6 +1193,59 @@ mod copy_tests {
                     assert_eq!(failed, 0);
                     assert!(got == want, "{name} len {len} dst {dst_at} src {src_at}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compare_in_place_sees_every_byte_and_none_beside() {
+        if !has_avx2() {
+            return;
+        }
+        let ours = pattern(700);
+        for len in (32..=300).chain([383, 384, 385, 512, 600]) {
+            for src_at in [0, 1, 17, 31] {
+                let mut title = vec![0xEEu8; len + 64];
+                title[src_at..src_at + len].copy_from_slice(&ours[5..5 + len]);
+                let mut same = |change: Option<usize>| {
+                    if let Some(at) = change {
+                        title[at] ^= 0x10;
+                    }
+                    let same = same_known(title[src_at..].as_ptr(), &ours[5..5 + len]);
+                    if let Some(at) = change {
+                        title[at] ^= 0x10;
+                    }
+                    same
+                };
+                assert_eq!(same(None), Some(true), "len {len} src {src_at}");
+                for at in 0..len {
+                    assert_eq!(same(Some(src_at + at)), Some(false), "len {len} src {src_at} byte {at}");
+                }
+                assert_eq!(same(Some(src_at + len)), Some(true), "len {len} src {src_at}");
+                assert_eq!(src_at.checked_sub(1).map(|at| same(Some(at))), (src_at > 0).then_some(Some(true)));
+            }
+        }
+        // Too short for a vector, and memory no heap is known to hold.
+        assert_eq!(same_known(ours.as_ptr(), &ours[..31]), None);
+        assert!(!super::same(ours.as_ptr(), &ours));
+    }
+
+    #[test]
+    fn compare_in_place_stops_at_protected_pages() {
+        if !has_avx2() {
+            return;
+        }
+        let mut title = Fenced::new(2);
+        let ours = pattern(2 * PAGE);
+        title.open().copy_from_slice(&ours);
+        for len in (32..=512).chain([1024, PAGE - 1, PAGE, PAGE + 1, 2 * PAGE]) {
+            let ours = &ours[2 * PAGE - len..];
+            assert_eq!(same_known(title.ending(len), ours), Some(true), "len {len}");
+            assert_eq!(same_known(title.ending(0), ours), None, "len {len}");
+            if len < 2 * PAGE {
+                // The same bytes, but the last one lies on the closed page.
+                let shifted: Vec<u8> = ours[1..].iter().copied().chain([0]).collect();
+                assert_eq!(same_known(title.ending(len - 1), &shifted), None, "len {len}");
             }
         }
     }

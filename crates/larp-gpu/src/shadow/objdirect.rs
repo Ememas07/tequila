@@ -79,23 +79,97 @@ const LARGE: u64 = 256 << 10;
 const CACHE_LIMIT: u64 = 64 << 20;
 static CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// `LARP_OBJECT_BLOCKS` (default on; `0` / `off` / `false` / `no` turns it off):
+/// title memory is compared with the snapshot where it lies, one [`BLOCK`]
+/// after the other ([`Snapshots::look`]), not first copied beside it whole.
+/// The rings the title keeps locked are captured at each submission that uses
+/// them, and nearly all their bytes are the same each time.
+fn by_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_OBJECT_BLOCKS"))
+}
+
+/// Where a block changed or cannot be compared in place, its copy, its title
+/// memory and its part of the snapshot fit a first level cache together.
+const BLOCK: usize = 16 << 10;
+
 struct Snapshots {
     previous: Box<[u8]>,
+    /// The whole object, or one block of it ([`by_blocks`]).
     next: Box<[u8]>,
     valid: bool,
+    /// Where the object lies in title memory; 0 before a capture.
+    title: usize,
 }
 
 impl Snapshots {
     fn new(len: u64) -> Option<Self> {
+        Self::with(len, if by_blocks() { BLOCK as u64 } else { len })
+    }
+
+    fn with(len: u64, beside: u64) -> Option<Self> {
         if !(LARGE..=8 << 20).contains(&len) {
             return None;
         }
-        CACHE_BYTES.fetch_update(Relaxed, Relaxed, |n| (n + 2 * len <= CACHE_LIMIT).then_some(n + 2 * len)).ok()?;
+        let both = len + beside;
+        CACHE_BYTES.fetch_update(Relaxed, Relaxed, |n| (n + both <= CACHE_LIMIT).then_some(n + both)).ok()?;
         Some(Self {
             previous: vec![0; len as usize].into_boxed_slice(),
-            next: vec![0; len as usize].into_boxed_slice(),
+            next: vec![0; beside as usize].into_boxed_slice(),
             valid: false,
+            title: 0,
         })
+    }
+
+    /// Brings `previous` up to title memory as it is now and returns the end
+    /// of what changed. `read` reads at an offset, false if a page is not
+    /// readable: the object is then zeros.
+    fn update(&mut self, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> usize {
+        if self.next.len() == self.previous.len() {
+            if !read(0, &mut self.next) {
+                self.next.fill(0);
+            }
+            return self.advance();
+        }
+        if self.valid && let Some(end) = self.look(&mut read) {
+            return end;
+        }
+        if !read(0, &mut self.previous) {
+            self.previous.fill(0);
+        }
+        self.valid = true;
+        self.previous.len()
+    }
+
+    /// [`Self::advance`] block by block: an equal block is compared where it
+    /// lies in title memory and copied nowhere. `None` where title memory is
+    /// not readable.
+    fn look(&mut self, read: &mut impl FnMut(usize, &mut [u8]) -> bool) -> Option<usize> {
+        let mut end = self.previous.len();
+        while end != 0 {
+            let start = (end - 1) & !(BLOCK - 1);
+            let before = &mut self.previous[start..end];
+            if crate::safecopy::same((self.title + start) as *const u8, before) {
+                BYTES[ALIKE].fetch_add(before.len() as u64, Relaxed);
+                end = start;
+                continue;
+            }
+            let now = &mut self.next[..end - start];
+            if !read(start, now) {
+                return None;
+            }
+            let mut changed = now.len();
+            while changed != 0 {
+                let page = (changed - 1) & !4095;
+                if now[page..changed] != before[page..changed] {
+                    before[..changed].copy_from_slice(&now[..changed]);
+                    return read(0, &mut self.previous[..start]).then_some(start + changed);
+                }
+                changed = page;
+            }
+            end = start;
+        }
+        Some(0)
     }
 
     /// The host copies from offset zero. Compare from the high end and
@@ -120,7 +194,7 @@ impl Snapshots {
 
 impl Drop for Snapshots {
     fn drop(&mut self) {
-        CACHE_BYTES.fetch_sub(2 * self.previous.len() as u64, Relaxed);
+        CACHE_BYTES.fetch_sub((self.previous.len() + self.next.len()) as u64, Relaxed);
     }
 }
 
@@ -143,13 +217,11 @@ impl Staged {
 
     fn capture(&mut self, object: &crate::bufobj::Object, why: crate::bufobj::Sent) -> usize {
         let cache = self.snapshots.as_mut().unwrap();
-        // Ordinary cached memory. Diagnostics can hash this exact snapshot.
-        if !crate::host::read_title(object.start as *const u8, &mut cache.next) {
-            cache.next.fill(0);
-        }
-        crate::bufobj::sent(object, why, &cache.next);
+        cache.title = object.start;
         let valid = cache.valid;
-        let end = cache.advance();
+        let end = cache.update(|at, into| crate::host::read_title((object.start + at) as *const u8, into));
+        // Ordinary cached memory. Diagnostics can hash this exact snapshot.
+        crate::bufobj::sent(object, why, &cache.previous);
         if end < object.len {
             self.misses = 0;
         } else if valid {
@@ -247,7 +319,9 @@ const DIRECT_BUSY: usize = 3;
 const RECOVERED: usize = 4;
 const SENT: usize = 5;
 const TRIMMED: usize = 6;
-static BYTES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Unchanged, seen in title memory ([`Snapshots::look`]).
+const ALIKE: usize = 7;
+static BYTES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 fn snapshot() -> (u64, u64, bool) {
     let cut = crate::heapfeed::direct_cut();
@@ -625,7 +699,7 @@ pub(crate) fn line(frames: f64) {
          instead, an upload pending or a submission in flight saw it {:.1} ({:.2} MB); {:.1} % in place; \
          superseded before submission {:.1} ({:.2} MB); queued MB by guard: pending {:.2}, post-cut {:.2}, \
          copy {:.2}, direct {:.2}; direct after large retry {:.2} MB; actual sends including first use {:.2} MB, \
-         identical tails omitted {:.2} MB",
+         identical tails omitted {:.2} MB; unchanged, seen in title memory (LARP_OBJECT_BLOCKS) {:.2} MB",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
@@ -634,7 +708,7 @@ pub(crate) fn line(frames: f64) {
         c[4] as f64 / frames,
         c[5] as f64 / 1e6 / frames,
         mb[PENDING_SEND], mb[POST_CUT], mb[COPY_BUSY], mb[DIRECT_BUSY], mb[RECOVERED],
-        mb[SENT], mb[TRIMMED],
+        mb[SENT], mb[TRIMMED], mb[ALIKE],
     );
 }
 
@@ -647,7 +721,7 @@ mod tests {
         assert!(Snapshots::new(LARGE - 1).is_none());
         assert!(Snapshots::new((8 << 20) + 1).is_none());
         let n = LARGE as usize + 7;
-        let mut cache = Snapshots::new(n as u64).unwrap();
+        let mut cache = Snapshots::with(n as u64, n as u64).unwrap();
         assert_eq!(cache.advance(), n);
         assert_eq!(cache.advance(), 0);
         for (at, end) in [(4095, 4096), (4096, 8192), (n - 1, n)] {
@@ -687,21 +761,119 @@ mod tests {
     #[test]
     fn pending_prefix_accumulates_changes_across_replacements_and_two_drains() {
         let n = LARGE as usize;
-        let mut cache = Snapshots::new(n as u64).unwrap();
-        let mut card = vec![0; n];
-        let mut title = vec![37; n];
-        for changes in [vec![0], vec![16384, 7, 7], vec![2, 3, n - 1], vec![]] {
-            let mut upload = vec![0xee; n];
-            let mut prefix = 0;
-            for at in changes.into_iter().map(Some).chain([None]) {
-                if let Some(i) = at { title[i] ^= 1; }
-                cache.next.copy_from_slice(&title);
-                let changed = cache.advance();
-                upload[..changed].copy_from_slice(&cache.previous[..changed]);
-                prefix = prefix.max(changed);
+        for beside in [n, BLOCK] {
+            let mut cache = Snapshots::with(n as u64, beside as u64).unwrap();
+            let mut card = vec![0; n];
+            let mut title = vec![37; n];
+            for changes in [vec![0], vec![16384, 7, 7], vec![2, 3, n - 1], vec![]] {
+                let mut upload = vec![0xee; n];
+                let mut prefix = 0;
+                for at in changes.into_iter().map(Some).chain([None]) {
+                    if let Some(i) = at { title[i] ^= 1; }
+                    let changed = cache.update(from(&title));
+                    upload[..changed].copy_from_slice(&cache.previous[..changed]);
+                    prefix = prefix.max(changed);
+                }
+                card[..prefix].copy_from_slice(&upload[..prefix]);
+                assert_eq!(card, title);
             }
-            card[..prefix].copy_from_slice(&upload[..prefix]);
-            assert_eq!(card, title);
+        }
+    }
+
+    /// Title memory with every page readable, for [`Snapshots::update`].
+    fn from(title: &[u8]) -> impl FnMut(usize, &mut [u8]) -> bool + '_ {
+        |at, into| {
+            into.copy_from_slice(&title[at..at + into.len()]);
+            true
+        }
+    }
+
+    /// Block by block, a capture finds the same end and leaves the same
+    /// bytes as with the whole object copied beside, wherever bytes change.
+    #[test]
+    fn blocks_find_what_the_whole_copy_finds() {
+        let n = LARGE as usize + 5000;
+        let mut whole = Snapshots::with(n as u64, n as u64).unwrap();
+        let mut blocks = Snapshots::with(n as u64, BLOCK as u64).unwrap();
+        let mut title = vec![0u8; n];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let edges = [0, 4095, 4096, BLOCK - 1, BLOCK, n - 5000, n - 5001, n / BLOCK * BLOCK, n / 4096 * 4096, n - 1];
+        for turn in 0..400 {
+            // No change, one of the edges, or some bytes anywhere.
+            match turn % 4 {
+                0 => {}
+                1 => title[edges[random(edges.len())]] ^= 1,
+                _ => {
+                    for _ in 0..=random(3) {
+                        title[random(n)] ^= 1 << random(8);
+                    }
+                }
+            }
+            if turn % 50 == 49 {
+                whole.valid = false;
+                blocks.valid = false;
+            }
+            assert_eq!(whole.update(from(&title)), blocks.update(from(&title)), "turn {turn}");
+            assert!(*whole.previous == *title && *blocks.previous == *title, "turn {turn}");
+        }
+    }
+
+    /// The same in memory that can be compared where it lies.
+    #[test]
+    fn blocks_compared_in_title_memory_find_the_same() {
+        let n = LARGE as usize + 5000;
+        // Never given back: such a heap is known for the rest of the run.
+        let title: &'static mut [u8] = vec![7u8; n].leak();
+        crate::regions::reserved(title.as_ptr() as usize, n, 0x3000, 0x183, 0x22004, false);
+        let mut cache = Snapshots::with(n as u64, BLOCK as u64).unwrap();
+        cache.title = title.as_ptr() as usize;
+        assert_eq!(cache.update(from(title)), n);
+        for at in [None, Some(0), Some(4095), Some(BLOCK), Some(n - 5000), Some(n - 1), None] {
+            if let Some(at) = at {
+                title[at] ^= 1;
+            }
+            let mut reads = 0;
+            let end = cache.update(|start, into| {
+                reads += 1;
+                from(title)(start, into)
+            });
+            assert_eq!(end, at.map_or(0, |at| ((at & !4095) + 4096).min(n)), "{at:?}");
+            assert!(*cache.previous == *title, "{at:?}");
+            if at.is_none() && std::arch::is_x86_feature_detected!("avx2") {
+                assert_eq!(reads, 0);
+            }
+        }
+    }
+
+    /// A page that cannot be read makes the object zeros and sends it whole,
+    /// wherever the page lies and whatever changed above it.
+    #[test]
+    fn blocks_read_an_unreadable_object_as_zeros() {
+        let n = LARGE as usize;
+        for bad in [0, 5 * BLOCK + 9, n - 1] {
+            for touched in [None, Some(6 * BLOCK), Some(n - 1)] {
+                let mut title = vec![7u8; n];
+                let mut cache = Snapshots::with(n as u64, BLOCK as u64).unwrap();
+                assert_eq!(cache.update(from(&title)), n);
+                assert_eq!(cache.update(from(&title)), 0);
+                if let Some(at) = touched {
+                    title[at] ^= 1;
+                }
+                let end = cache.update(|at, into| {
+                    into.copy_from_slice(&title[at..at + into.len()]);
+                    !(at..at + into.len()).contains(&bad)
+                });
+                assert_eq!(end, n);
+                assert!(cache.previous.iter().all(|&b| b == 0));
+                assert_eq!(cache.update(from(&title)), n);
+                assert!(*cache.previous == *title);
+            }
         }
     }
 
