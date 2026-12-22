@@ -322,7 +322,12 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let batch_copies = batched.is_some();
     let triangles = batched.or_else(|| pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT))?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
-    let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
+    let instances = if crate::rtmiss::on() {
+        let traced = format!("#define MISSED_AT {}u\n{INSTANCES}", (MISSED_AT - MISS_AT as u32) * 4);
+        pass(device, "instances with their copies", &traced, &INSTANCES_ROOT)?
+    } else {
+        pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?
+    };
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
         None
@@ -366,8 +371,11 @@ pub(crate) const POSITION_COUNTS_AT: u32 = 34000 / 4;
 const POSITION_COUNTS: u32 = 16;
 const _: () = assert!(COUNT_DWORDS <= POSITION_COUNTS_AT);
 
+/// Diagnostics (`crate::rtmiss`): the addresses last missed, two dwords each.
+const MISSED_AT: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+
 /// Dwords of the counts buffer.
-const COUNTS_DWORDS: u32 = POSITION_COUNTS_AT + POSITION_COUNTS;
+const COUNTS_DWORDS: u32 = MISSED_AT + 2 * crate::rtmiss::RING;
 
 // ---- the pool ----
 
@@ -1086,7 +1094,10 @@ const C_PREBUILT_COPIES: usize = C_BUILD_BARRIERS + 1;
 const C_LATE_ROWS: usize = C_PREBUILT_COPIES + 1;
 const C_UNRESOLVED_ROWS: usize = C_LATE_ROWS + 1;
 const C_COMPACT_UNSTABLE: usize = C_UNRESOLVED_ROWS + 1;
-static C: [AtomicU64; C_COMPACT_UNSTABLE + 1] = [const { AtomicU64::new(0) }; C_COMPACT_UNSTABLE + 1];
+/// Builds refused because a title copy from their destination is still pinned
+/// ([`CopyAccess::write`]).
+const C_BUILD_PINNED: usize = C_COMPACT_UNSTABLE + 1;
+static C: [AtomicU64; C_BUILD_PINNED + 1] = [const { AtomicU64::new(0) }; C_BUILD_PINNED + 1];
 
 /// Per program of the site table (`larp_shader::emit::sites::program`): its structure
 /// views bound to a host top level, to the empty one, its dispatches dropped before the host
@@ -1262,6 +1273,18 @@ struct Structure {
 }
 
 impl Structure {
+    /// Whether `next`, built in the memory this structure lies in, is the same kind of
+    /// structure (the title's refit of it, or its full build again): of the same size, flags
+    /// and geometry layout, with the same copy of positions. A copy sized and described from
+    /// either fits what the other leaves. Never a top level: its holds are its own.
+    fn alike(&self, next: &Self) -> bool {
+        // (a refit can lose ALLOW_COMPACTION, [`resolved_build_flags`])
+        let key = |s: &Self| {
+            (s.size, s.updatable, s.build_flags & !ALLOW_COMPACTION, s.geom_sig, s.range.as_ref().map(Arc::as_ptr))
+        };
+        !self.top && !next.top && key(self) == key(next)
+    }
+
     /// Why a title COMPACT of this structure became a clone (a counter of
     /// [`C`]): it was never flagged, is kept whole, or its size was unread.
     fn clone_reason(&self, keep_whole: bool) -> usize {
@@ -1359,6 +1382,9 @@ unsafe impl Send for Structure {}
 struct Generation<T = Structure> {
     allocation: u64,
     build: u64,
+    /// The first build of the run of recordings this one is of, each of which leaves the same
+    /// kind of structure in the same memory ([`Structure::alike`]). Never 0.
+    kind: u64,
     list: u64,
     // Nonzero only after the producer is no longer replayable. A fresh
     // recording (including an in-place refit) always starts with zero.
@@ -1381,10 +1407,18 @@ static NEXT_BUILD: AtomicU64 = AtomicU64::new(1);
 /// which can start before the structure itself is recorded.
 #[derive(Default)]
 struct CopyAccess {
-    writers: smallvec::SmallVec<[u64; 1]>,
-    readers: usize,
+    writers: smallvec::SmallVec<[Writer; 1]>,
+    /// The list of each title copy pinned to it.
+    readers: smallvec::SmallVec<[u64; 1]>,
     // Unlike a title copy reader this only rules out reusing a slab in place.
     compacting: usize,
+}
+
+/// A list's claim to write a structure, and the [`Generation::kind`] it writes: 0 until its
+/// build or copy is recorded ([`ListAccess::recorded`]).
+struct Writer {
+    list: u64,
+    kind: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1395,15 +1429,15 @@ enum CopySource {
 
 impl CopyAccess {
     fn write(&mut self, list: u64) -> bool {
-        if self.readers != 0 {
+        if !self.readers.is_empty() {
             return false;
         }
-        self.writers.push(list);
+        self.writers.push(Writer { list, kind: 0 });
         true
     }
 
     fn can_land(&self) -> bool {
-        self.writers.is_empty() && self.readers == 0
+        self.writers.is_empty() && self.readers.is_empty()
     }
 
     fn can_compact(&self) -> bool {
@@ -1428,18 +1462,41 @@ impl CopyAccess {
             // The same native list always executes this writer before the copy.
             return Some(CopySource::SameList);
         }
+        if self.unordered(versions).is_some() {
+            return None;
+        }
+        self.readers.push(list);
+        Some(CopySource::Pinned)
+    }
+
+    /// Why a copy on another list cannot rely on what its source holds when it runs (as
+    /// [`crate::rtmiss`] says it), or `None`.
+    fn unordered<T>(&self, versions: &Versions<T>) -> Option<&'static str> {
+        let Some((source, submitted)) = versions.latest().zip(versions.submitted.as_ref()) else {
+            return Some("copy refused, its source is not submitted yet; source");
+        };
         // A replay can be between two writes from the very same list, with
         // neither writer pending anymore. The list ID alone cannot distinguish
         // the intermediate submission from the final contents of the buffer.
-        if versions.submitted.as_ref()?.build != source.build
-            || !versions.pending.is_empty()
-            || self.writers.len() > 1
-            || self.writers.first().is_some_and(|&writer| writer != source.list)
-        {
-            return None;
+        let settled = submitted.build == source.build
+            && versions.pending.is_empty()
+            && self.writers.len() <= 1
+            && self.writers.first().is_none_or(|w| w.list == source.list);
+        // The title builds a structure, refits it in the next frame and compacts it in the one
+        // after, while both lists still hold their claims. Whichever of them ran last then, it
+        // left the structure the copy is sized for (at full size: no compacted size is read
+        // while a writer is outstanding, [`stable_copy`]). Refusing the copy would leave the
+        // address the title names from then on without a structure.
+        let alike = submitted.kind == source.kind
+            && versions.pending.iter().all(|g| g.kind == source.kind)
+            && self.writers.iter().all(|w| w.kind == source.kind);
+        if settled || alike {
+            None
+        } else if versions.pending.is_empty() {
+            Some("copy refused, its source has other writers outstanding; source")
+        } else {
+            Some("copy refused, its source has a writer not submitted yet; source")
         }
-        self.readers += 1;
-        Some(CopySource::Pinned)
     }
 }
 
@@ -1522,6 +1579,22 @@ fn copy_plan<T>(
 
 static COPY_ACCESS: Mutex<BTreeMap<u64, CopyAccess>> = Mutex::new(BTreeMap::new());
 
+/// The title takes back the memory at `at`: what its lists claimed of the structure there ends
+/// with it. The title frees a structure frames after its last use (it goes through its deferred
+/// free list), so none of those lists runs again, but each keeps its claims until it is
+/// recycled. A copy made from the old structure would then refuse the first build or copy of
+/// the next one the title places at the address. A compaction of ours keeps its claim: it ends
+/// by itself, and lands only on the build it was made from.
+fn end_claims(at: u64) {
+    let mut access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = access.get_mut(&at) else { return };
+    a.writers.clear();
+    a.readers.clear();
+    if a.compacting == 0 {
+        access.remove(&at);
+    }
+}
+
 /// Scoped to a native recording, including cancellation and repeated submission.
 /// Acquire after MAP when nested. Never hold this lock over a list or MAP call.
 struct ListAccess {
@@ -1582,14 +1655,32 @@ impl ListAccess {
     fn copy<T>(&mut self, source: u64, versions: &Versions<T>, dest: u64) -> bool {
         let mut access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
         if !self.write(&mut access, dest) {
+            crate::rtmiss::note(dest, "copy refused, its place is still copied from; source", source);
             return false;
         }
-        match access.entry(source).or_default().read(versions, self.list) {
-            Some(kind) => {
-                self.read = (kind == CopySource::Pinned).then_some(source);
+        let from = access.entry(source).or_default();
+        match from.read(versions, self.list) {
+            Some(order) => {
+                self.read = (order == CopySource::Pinned).then_some(source);
                 true
             }
-            None => false,
+            None => {
+                if let Some(why) = from.unordered(versions) {
+                    crate::rtmiss::note(dest, why, source);
+                }
+                false
+            }
+        }
+    }
+
+    /// The build or copy this list claimed `dest` for is recorded, as one of `kind`. Called
+    /// under the MAP lock it is recorded under. No claim is left if the title freed `dest`.
+    fn recorded(&self, dest: u64, kind: u64) {
+        let mut access = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(a) = access.get_mut(&dest)
+            && let Some(w) = a.writers.iter_mut().find(|w| w.list == self.list && w.kind == 0)
+        {
+            w.kind = kind;
         }
     }
 }
@@ -1603,18 +1694,26 @@ impl Drop for ListAccess {
         for &at in &self.compactions {
             let a = access.get_mut(&at).expect("outstanding compaction claim");
             a.compacting -= 1;
-            if a.readers == 0 && a.writers.is_empty() && a.compacting == 0 {
+            if a.readers.is_empty() && a.writers.is_empty() && a.compacting == 0 {
                 access.remove(&at);
             }
         }
+        // Only claims of this list's: the title may have freed the address since, and what is
+        // claimed there now be another structure ([`end_claims`]).
         for at in self.writes.iter().copied().chain(self.read) {
             let Some(a) = access.get_mut(&at) else { continue };
             if self.read == Some(at) {
-                a.readers -= 1;
-            } else if let Some(i) = a.writers.iter().position(|&id| id == self.list) {
+                if let Some(i) = a.readers.iter().position(|&id| id == self.list) {
+                    a.readers.swap_remove(i);
+                }
+            } else if let Some(i) = (0..a.writers.len())
+                .filter(|&i| a.writers[i].list == self.list)
+                // (of several, the last: one not recorded ([`ListAccess::release`]), else the newest)
+                .max_by_key(|&i| (a.writers[i].kind == 0, a.writers[i].kind))
+            {
                 a.writers.swap_remove(i);
             }
-            if a.readers == 0 && a.writers.is_empty() && a.compacting == 0 {
+            if a.readers.is_empty() && a.writers.is_empty() && a.compacting == 0 {
                 access.remove(&at);
             }
         }
@@ -1647,10 +1746,18 @@ impl<T> Versions<T> {
         self.record_on(data, replacement, 0)
     }
 
+    #[cfg(test)]
     fn record_on(&mut self, data: T, replacement: bool, list: u64) -> Arc<Generation<T>> {
+        self.record_alike(data, replacement, false, list)
+    }
+
+    /// `alike`: `data` is of the kind of the newest recording, in the same memory.
+    fn record_alike(&mut self, data: T, replacement: bool, alike: bool, list: u64) -> Arc<Generation<T>> {
         let build = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
-        let allocation = self.latest().filter(|_| !replacement).map_or(build, |g| g.allocation);
-        let g = Arc::new(Generation { allocation, build, list, final_size: AtomicU64::new(0), data });
+        let before = self.latest().filter(|_| !replacement);
+        let allocation = before.map_or(build, |g| g.allocation);
+        let kind = before.filter(|_| alike).map_or(build, |g| g.kind);
+        let g = Arc::new(Generation { allocation, build, kind, list, final_size: AtomicU64::new(0), data });
         self.pending.push(g.clone());
         g
     }
@@ -1700,7 +1807,9 @@ impl<T> Versions<T> {
             return None;
         }
         let build = NEXT_BUILD.fetch_add(1, Ordering::Relaxed);
-        self.submitted.replace(Arc::new(Generation { allocation: build, build, list: 0, final_size: AtomicU64::new(0), data }))
+        self.submitted.replace(Arc::new(Generation {
+            allocation: build, build, kind: build, list: 0, final_size: AtomicU64::new(0), data,
+        }))
     }
 
     /// Claim the newest completion under MAP, atomically with the slot swap.
@@ -2002,6 +2111,93 @@ mod generation_tests {
         for at in [src, dst, dst + 4096] {
             assert!(!active.contains_key(&at));
         }
+    }
+
+    /// The title's compaction of a structure it refits: built in one frame, refit in the next,
+    /// copied in the one after, on three lists, the first two neither recycled yet nor (the
+    /// refit) sure to be submitted. The copy is made whichever of them wrote last, and never
+    /// from a source that is not submitted, is being written or may be of another kind.
+    #[test]
+    fn a_copy_is_made_behind_a_build_and_its_refit_on_two_lists() {
+        let (src, dst) = (0x7A60_0000_1000u64, 0x7A60_0000_2000u64);
+        let claim = |access: &mut ListAccess| assert!(access.write(&mut COPY_ACCESS.lock().unwrap(), src));
+        let copy = |v: &Versions<u64>| {
+            let mut access = ListAccess::new(53);
+            let made = access.copy(src, v, dst);
+            made.then_some(access)
+        };
+        let mut v = Versions::<u64>::new();
+        let (mut build, mut refit, mut other) = (ListAccess::new(51), ListAccess::new(52), ListAccess::new(54));
+
+        claim(&mut build);
+        let a = v.record_alike(4096, false, false, 51);
+        build.recorded(src, a.kind);
+        assert!(copy(&v).is_none(), "its list can still be cancelled");
+        v.submit(&a, false).unwrap();
+        claim(&mut refit);
+        assert!(copy(&v).is_none(), "a build being prepared can be of any kind");
+        let b = v.record_alike(4096, false, true, 52);
+        refit.recorded(src, b.kind);
+        assert_eq!((b.kind, b.allocation), (a.kind, a.allocation));
+
+        let pinned = copy(&v).expect("the refit runs before it, after it or never");
+        assert_eq!(pinned.read, Some(src));
+        assert_eq!(COPY_ACCESS.lock().unwrap()[&src].readers.as_slice(), [53]);
+        drop(pinned);
+        v.submit(&b, false).unwrap();
+        assert!(copy(&v).is_some(), "both submitted, neither recycled");
+        // Such a copy is a clone at full size: neither build's compacted size is final.
+        assert!(!super::stable_copy(&v, COPY_ACCESS.lock().unwrap().get(&src)));
+
+        // Another kind of structure there: only once no list before it can run again.
+        claim(&mut other);
+        let c = v.record_alike(256, false, false, 54);
+        other.recorded(src, c.kind);
+        assert_ne!(c.kind, a.kind);
+        assert!(copy(&v).is_none());
+        v.submit(&c, false).unwrap();
+        assert!(copy(&v).is_none(), "a replay of the refit leaves another size");
+        drop((build, refit));
+        assert!(copy(&v).is_some());
+        drop(other);
+        let active = COPY_ACCESS.lock().unwrap();
+        assert!(!active.contains_key(&src) && !active.contains_key(&dst));
+    }
+
+    /// The title frees a source and builds another structure at its address while the list of
+    /// the copy from it is not recycled yet.
+    #[test]
+    fn a_free_ends_the_claims_on_what_was_there() {
+        let (at, to, again) = (0x7A60_0000_3000u64, 0x7A60_0000_4000u64, 0x7A60_0000_5000u64);
+        let claim = |access: &mut ListAccess| access.claim_build(&mut COPY_ACCESS.lock().unwrap(), at);
+        let submitted = |list: u64| {
+            let mut v = Versions::<u64>::new();
+            let g = v.record_on(4096, false, list);
+            v.submit(&g, false).unwrap();
+            v
+        };
+        let mut copy = ListAccess::new(62);
+        assert!(copy.copy(at, &submitted(61), to));
+        let mut build = ListAccess::new(63);
+        assert_eq!(claim(&mut build), None, "the source of a copy that can still run");
+        super::end_claims(at);
+        assert_eq!(claim(&mut build), Some(true));
+        drop(build);
+        // The old copy's list goes only now: it leaves the pin of a copy from the new structure.
+        let mut next = ListAccess::new(64);
+        assert!(next.copy(at, &submitted(63), again));
+        drop(copy);
+        let mut late = ListAccess::new(65);
+        assert_eq!(claim(&mut late), None);
+        drop(next);
+        // A compaction of ours goes on, so its slab range is still not built in again.
+        let mut compact = ListAccess::new(66);
+        assert!(compact.compact(&mut COPY_ACCESS.lock().unwrap(), at));
+        super::end_claims(at);
+        assert_eq!(claim(&mut late), Some(false));
+        drop((compact, late));
+        let active = COPY_ACCESS.lock().unwrap();
+        assert!([at, to, again].iter().all(|a| !active.contains_key(a)));
     }
 
     #[test]
@@ -2594,7 +2790,10 @@ fn current_for_list(at: u64, list: u64) -> (Option<Arc<Generation>>, Option<u64>
 
 /// A placement or copy can fail after consulting the title or driver.
 /// Only invalidate the allocation we sized against, never a concurrent replacement.
+#[track_caller]
 fn discard_previous(at: u64, previous: Option<&Arc<Generation>>) {
+    let line = std::panic::Location::caller().line();
+    crate::rtmiss::note(at, "a build given up; line", line.into());
     let Some(previous) = previous else { return };
     let old = {
         let mut guard = map();
@@ -2608,7 +2807,9 @@ fn discard_previous(at: u64, previous: Option<&Arc<Generation>>) {
     ended(at, old);
 }
 
+#[track_caller]
 fn discard(at: u64) {
+    crate::rtmiss::note(at, "let go; line", std::panic::Location::caller().line().into());
     let old = map().as_mut().and_then(|m| gone(m, at));
     drop_evicted_parts();
     ended(at, old);
@@ -2626,7 +2827,8 @@ struct Recordings {
 }
 
 impl Recordings {
-    fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) {
+    /// The recording's [`Generation::kind`], for the list's claim ([`ListAccess::recorded`]).
+    fn put(&mut self, m: &mut Structures, at: u64, list: u64, data: Structure) -> u64 {
         let old = m.get(&at);
         // A pending first build's identity can change without moving its
         // backing. Refresh even list-scoped cached rows in that case (#3699).
@@ -2638,16 +2840,20 @@ impl Recordings {
                 || s.resource != data.resource
                 || s.lease.as_ref().map(Arc::as_ptr) != data.lease.as_ref().map(Arc::as_ptr)
         });
+        let alike = !replacement && old.is_some_and(|s| s.alike(&data));
         if let Some(s) = old {
             self.prior.extend(s.readers().cloned());
         }
-        let g = m.entry(at).or_insert_with(Versions::new).record_on(data, replacement, list);
+        let g = m.entry(at).or_insert_with(Versions::new).record_alike(data, replacement, alike, list);
+        let kind = g.kind;
+        crate::rtmiss::note(at, if replacement { "recorded anew on list" } else { "recorded on list" }, list);
         self.writes.push((at, g));
         if changed {
             bottoms_changed(at);
         }
         #[cfg(feature = "diagnostics")]
         with(&ENDED, |e| e.remove(&at));
+        kind
     }
 
     fn attach(self, list: &HostList) {
@@ -2663,12 +2869,19 @@ impl Recordings {
             let mut guard = map();
             let Some(m) = guard.as_mut() else { return };
             for (dest, g) in &self.writes {
-                let Some(s) = m.get_mut(dest) else { continue };
+                let Some(s) = m.get_mut(dest) else {
+                    crate::rtmiss::note(*dest, "submitted, but let go before; list", g.list);
+                    continue;
+                };
                 // Submission changes the default for foreign lists and may also
                 // remove pending writers from superseded allocations.
                 let changed = s.submitted.as_ref().and_then(|p| bottom(p)) != bottom(g)
                     || s.pending.iter().any(|p| p.allocation < g.allocation && bottom(p) != bottom(g));
-                let Some((submission, previous)) = s.submit(g, replay) else { continue };
+                let Some((submission, previous)) = s.submit(g, replay) else {
+                    crate::rtmiss::note(*dest, "submitted, but not pending; list", g.list);
+                    continue;
+                };
+                crate::rtmiss::note(*dest, "submitted from list", g.list);
                 change_uncompacted(&mut m.uncompacted, *dest, previous.as_deref(), Some(g));
                 if previous.as_ref().is_some_and(|p| p.top && p.allocation != g.allocation) {
                     unshow(*dest, &mut shown);
@@ -2711,6 +2924,7 @@ impl Drop for Recordings {
                     if s.take_pending(g).is_none() {
                         continue;
                     }
+                    crate::rtmiss::note(*at, "recording dropped unsubmitted; list", g.list);
                     if s.latest().is_none() {
                         m.remove(at);
                         if before.is_some() {
@@ -2760,7 +2974,40 @@ unsafe impl Sync for LiveSlab {}
 impl Drop for LiveSlab {
     fn drop(&mut self) {
         if let Some(resource) = self.resource.take() {
-            crate::host::retire((resource, self.bytes.take()));
+            let spare = SpareLive { resource, data: self.data as usize, gpu: self.gpu };
+            crate::host::retire(RestingLive { slab: Some(spare), cap: self.cap, bytes: self.bytes.take() });
+        }
+    }
+}
+
+/// A slab of [`LIVE_SLAB_MIN`] bytes no snapshot uses and no submission reads.
+struct SpareLive {
+    resource: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+}
+
+/// Spare slabs kept, for the next snapshots: the tables of a drive fill one
+/// every few frames, and a buffer made for each stops the threads that ask
+/// the driver for memory at the same time.
+static SPARE_LIVE: Mutex<Vec<SpareLive>> = Mutex::new(Vec::new());
+const SPARE_LIVE_MOST: usize = 8;
+
+/// A slab the submissions sent so far may still read (`crate::host::retire`
+/// drops it once they ran): spare from then on.
+struct RestingLive {
+    slab: Option<SpareLive>,
+    cap: u64,
+    bytes: Option<CountedBytes>,
+}
+
+impl Drop for RestingLive {
+    fn drop(&mut self) {
+        drop(self.bytes.take());
+        let Some(slab) = self.slab.take().filter(|_| self.cap == LIVE_SLAB_MIN) else { return };
+        let mut spare = SPARE_LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < SPARE_LIVE_MOST {
+            spare.push(slab);
         }
     }
 }
@@ -2807,12 +3054,21 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         None => {
             let host = host()?;
             let cap = total.max(LIVE_SLAB_MIN);
-            let (resource, data) = host
-                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
-                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
-            crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            let spare = (cap == LIVE_SLAB_MIN)
+                .then(|| SPARE_LIVE.lock().unwrap_or_else(|e| e.into_inner()).pop())
+                .flatten();
+            let (resource, data, gpu) = match spare {
+                Some(s) => (s.resource, s.data as *mut u8, s.gpu),
+                None => {
+                    let (resource, data) = host
+                        .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                        .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+                    crate::host::name(&resource, || "host ray tracing: live bottom-level table slab".into());
+                    // SAFETY: a live buffer.
+                    let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                    (resource, data, gpu)
+                }
+            };
             let bytes = Some(CountedBytes::new(&LIVE_TABLES, cap));
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap, bytes });
             let old = {
@@ -2991,6 +3247,28 @@ fn prune_obsolete_live() {
     if old.is_some() || !parts.is_empty() {
         crate::host::retire((old, parts));
     }
+}
+
+/// Diagnostics (`crate::rtmiss`): what the map and the table made last hold at `name`.
+fn missed_state(name: u64) -> String {
+    let guard = map_read();
+    let Some(m) = guard.as_ref() else { return "no map".into() };
+    let held = match m.get(&name) {
+        None => {
+            let near = m.range(..name).next_back().map(|(at, v)| (name - at, v.size));
+            format!("not in the map (the one before it is (bytes before, size) {near:?})")
+        }
+        Some(v) => format!(
+            "in the map, top {}, submitted {:?}, pending {:?} (list, build)",
+            v.top,
+            v.submitted.as_ref().map(|g| (g.list, g.build)),
+            v.pending.iter().map(|g| (g.list, g.build)).collect::<Vec<_>>(),
+        ),
+    };
+    drop(guard);
+    let live = live(0);
+    let shown = live.table.as_chunks::<2>().0.binary_search_by_key(&name, |row| row[0]).is_ok();
+    format!("{held}, {} the table made now", if shown { "in" } else { "NOT in" })
 }
 
 /// Once per host sweep. Retire outside the cache lock. Recordings and
@@ -3448,7 +3726,9 @@ impl Titles {
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
 /// was there, or none was).
 fn end_at(at: u64) {
+    crate::rtmiss::note(at, "the title freed it", 0);
     let gone = map().as_mut().and_then(|m| gone(m, at));
+    end_claims(at);
     C[if gone.is_some() { C_FREED } else { C_FREED_OTHER }].fetch_add(1, Ordering::Relaxed);
     ended(at, gone);
 }
@@ -3489,6 +3769,7 @@ pub(crate) fn released(at: usize, len: usize) {
     let last = from.saturating_add(len as u64 - 1);
     for (name, s) in gone_range(from, last) {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
+        crate::rtmiss::note(name, "ended with its streamed memory; bytes", len as u64);
         if s.versions.lease.is_none() {
             C[C_ENDED_UNLEASED].fetch_add(1, Ordering::Relaxed);
         }
@@ -4319,6 +4600,7 @@ pub(crate) fn freed(at: u64) -> bool {
     SLOTS.release(at, block.as_ref().map(|b| b.len).or(title).unwrap_or(1));
     if let Some(block) = block {
         for (name, s) in gone_range(at, at.saturating_add(block.len.saturating_sub(1))) {
+            crate::rtmiss::note(name, "ended with its block; bytes", block.len);
             ended(name, Some(s));
         }
         arrays_end(at, block.len);
@@ -5049,7 +5331,15 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let scratch_need = job.scratch_size(standing.is_some());
             let at = scratches[i as usize];
             let next = next_scratch(&ordered_scratches, at, &mut after);
-            let Some((scratch, buffer)) = title_scratch(at, next, scratch_need, full_tlas) else { continue };
+            let Some((scratch, buffer)) = title_scratch(at, next, scratch_need, full_tlas) else {
+                let why = if standing.is_none() && job.flags & PERFORM_UPDATE != 0 {
+                    "an update without its structure refused for its scratch; need"
+                } else {
+                    "build refused for its scratch; need"
+                };
+                crate::rtmiss::note_once(dest, why, scratch_need);
+                continue;
+            };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = scratch;
@@ -5531,6 +5821,7 @@ impl Drop for Landed {
                 to += c.size;
                 replaced.push(old);
                 c.landed.store(true, Ordering::Relaxed);
+                crate::rtmiss::note(c.name, "compacted to", c.size);
                 mark_live_dirty(c.name);
             }
             if !replaced.is_empty() {
@@ -5903,6 +6194,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
     };
     if !disjoint_copy(from.gpu, from.size, gpu, size) {
+        crate::rtmiss::note(dest, "copy refused, its source overlaps it; source", source);
         return;
     }
     let previous = current(dest);
@@ -5950,6 +6242,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             // Same VA, flags and size are insufficient after free/reuse. Keep
             // the source generation used for sizing, including all BLAS holds.
             if m.get(&dest).map(|s| s.build) != previous.as_ref().map(|s| s.build) {
+                crate::rtmiss::note(dest, "copy refused, another build came between; source", source);
                 return;
             }
             let Some(src) = m.get(&source).filter(|s| s.build == from.build) else {
@@ -5968,7 +6261,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 return;
             }
             recording.prior.push(from.clone());
-            recording.put(m, dest, access.list, Structure {
+            let kind = recording.put(m, dest, access.list, Structure {
                 resource: resource.clone(),
                 gpu,
                 size,
@@ -5986,6 +6279,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 refitted: from.refitted,
                 updated,
             });
+            access.recorded(dest, kind);
         }
         l.hold(Box::new(access));
         let how = if compact.is_some() {
@@ -7249,6 +7543,7 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
         let m = guard.get_or_insert_default();
         for mut b in accepted.drain(..) {
             if !still_previous(m, b.dest, b.previous) {
+                crate::rtmiss::note(b.dest, "build refused, another came between; list", into.list);
                 rejected.push(b);
                 continue;
             }
@@ -7294,7 +7589,8 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             b.structure.compactable = compactable_after_build(b.structure.build_flags, b.updating, prev_compactable);
             b.structure.compacted = compacted;
             b.structure.updated = updated;
-            into.recording.put(m, b.dest, into.list, b.structure);
+            let kind = into.recording.put(m, b.dest, into.list, b.structure);
+            access.recorded(b.dest, kind);
             if let Some((updates, activity)) = b.tl_refit {
                 let build = m.get(&b.dest).map(|s| s.build);
                 tl_refit_note(b.dest, build.zip(activity), updates);
@@ -7412,7 +7708,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         jobs.retain_mut(|j| {
             // No compaction can start after this check until we release the
             // writer. A copy that won the race sends this build elsewhere.
-            let Some(reuse) = access.claim_build(&mut active, j.dest) else { return false };
+            let Some(reuse) = access.claim_build(&mut active, j.dest) else {
+                C[C_BUILD_PINNED].fetch_add(1, Ordering::Relaxed);
+                crate::rtmiss::note(j.dest, "build refused, its place is still copied from; list", l.id());
+                return false;
+            };
             j.reuse_slab = reuse;
             true
         });
@@ -7689,7 +7989,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // the layer's buffer, its offset given at publication.
             let title_scratch = match job.scratch {
                 Some((gpu, range)) => {
-                    let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else { continue };
+                    let Some(at) = access.recheck_scratch(job.dest, gpu, range, need) else {
+                        crate::rtmiss::note_once(job.dest, "build refused for its scratch; need", need);
+                        continue;
+                    };
                     Some(at)
                 }
                 None => None,
@@ -10389,6 +10692,9 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.zw = uint2(0u, 0u);
             uint was;
             misses.InterlockedAdd(missOffset, 1u, was);
+#ifdef MISSED_AT
+            misses.Store2(MISSED_AT + 8u * (was & 63u), blas);
+#endif
         }
     }
     outb.Store4(64u * i, d0);
@@ -11245,7 +11551,19 @@ pub(crate) fn completeness(frames: f64) {
         now.wrapping_sub(LAST_MISSES[i].swap(now, Ordering::Relaxed))
     });
     let misses = active.wrapping_add(masked);
-    let gaps = refused + c[C_NO_MEMORY] + c[C_NO_LIST] + u64::from(misses);
+    if misses != 0 && crate::rtmiss::on() {
+        // SAFETY: as above; the ring is the buffer's last dwords.
+        let missed = (0..crate::rtmiss::RING as usize).map(|i| unsafe {
+            let at = (ready.counts_data as *mut u64).byte_add(MISSED_AT as usize * 4).add(i);
+            let name = at.read_volatile();
+            at.write_volatile(0);
+            name
+        });
+        crate::rtmiss::report(missed.collect(), missed_state);
+    }
+    let scratch: u64 = c[C_SCRATCH_NONE..=C_SCRATCH_UNALIGNED].iter().sum();
+    let gaps = refused + c[C_NO_MEMORY] + c[C_NO_LIST] + c[C_COPY_WITHOUT] + c[C_BUILD_PINNED] + scratch
+        + u64::from(misses);
     let per = |n: u64| n as f64 / frames.max(1.0);
     let line = format!(
         "ray tracing completeness per frame: builds {:.1}, top-level builds {:.1} (in {:.1} recordings, {:.1} \
@@ -11279,6 +11597,7 @@ pub(crate) fn completeness(frames: f64) {
             active_misses = active, masked_misses = masked, refused,
             late_blas_rows = c[C_LATE_ROWS], unresolved_blas_rows = c[C_UNRESOLVED_ROWS],
             no_memory = c[C_NO_MEMORY], no_list = c[C_NO_LIST],
+            copies_without = c[C_COPY_WITHOUT], builds_pinned = c[C_BUILD_PINNED], scratch_refused = scratch,
             compact_unread_clones = c[C_COMPACT_UNREAD], compact_unstable = c[C_COMPACT_UNSTABLE], "{line}"
         );
     }
@@ -13206,7 +13525,7 @@ mod prebuilt_tests {
         assert_eq!(access.read(&v, 7), Some(CopySource::Pinned));
         assert!(!access.compact());
         assert!(!access.can_land());
-        access.readers -= 1;
+        access.readers.clear();
         assert!(access.compact());
         assert!(access.can_land());
     }
@@ -13382,7 +13701,8 @@ mod cpu_overhaul_tests {
         // A second title appends without deduplicating against the first.
         let mut w: Versions<u32> = Versions::new();
         let c = w.record_on(3u32, false, 1);
-        let published = Arc::new(super::Generation { allocation: 0, build: 0, list: 0, final_size: 0.into(), data: 9u32 });
+        let published =
+            Arc::new(super::Generation { allocation: 0, build: 0, kind: 0, list: 0, final_size: 0.into(), data: 9u32 });
         readers_into(&w, Some(&published), &mut held);
         assert_eq!(held.len(), 4);
         assert!(Arc::ptr_eq(&held[2], &c));
@@ -13515,6 +13835,24 @@ mod cpu_overhaul_tests {
             refitted: false,
             updated: None,
         }
+    }
+
+    #[test]
+    fn a_refit_is_alike_its_build_and_another_layout_is_not() {
+        let Some(device) = warp_device() else { return };
+        let r = warp_buffer(&device).unwrap();
+        let (update, compact) = (super::ALLOW_UPDATE, super::ALLOW_COMPACTION);
+        let build = || Structure { updatable: true, build_flags: update | compact, geom_sig: 7, ..structure(&r, 256, false) };
+        assert!(build().alike(&build()));
+        // (a refit keeps the size and loses ALLOW_COMPACTION where the driver cannot take it)
+        assert!(build().alike(&Structure { build_flags: update, refitted: true, ..build() }));
+        assert!(!build().alike(&Structure { size: 512, ..build() }));
+        assert!(!build().alike(&Structure { geom_sig: 8, ..build() }));
+        assert!(!build().alike(&Structure { updatable: false, build_flags: compact, ..build() }));
+        assert!(super::ranges().is_none(), "standalone test without a runtime positions pool");
+        let positions = || Some(Arc::new(super::Range { at: 64, len: 48, triangles: 1, array: false, span: None }));
+        assert!(!build().alike(&Structure { range: positions(), ..build() }));
+        assert!(!Structure { top: true, ..build() }.alike(&Structure { top: true, ..build() }));
     }
 
     /// A full bottom-level build of job `k` into `dest`, sized against build `previous`.
@@ -13654,8 +13992,11 @@ mod cpu_overhaul_tests {
         {
             let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
             assert!(!active.contains_key(&overtaken), "the overtaken build's claim went back");
-            assert_eq!(active[&twice].writers.as_slice(), [ours], "the accepted repeat keeps its one claim");
-            assert_eq!(active[&fresh].writers.as_slice(), [ours]);
+            // (each with the kind of what it published, which a copy behind it is checked by)
+            let claims = |at: u64| active[&at].writers.iter().map(|w| (w.list, w.kind)).collect::<Vec<_>>();
+            let kinds: Vec<_> = recording.writes.iter().map(|(_, g)| g.kind).collect();
+            assert_eq!(claims(twice), [(ours, kinds[0])], "the accepted repeat keeps its one claim");
+            assert_eq!(claims(fresh), [(ours, kinds[1])]);
         }
         let mut claimed = access.writes.clone();
         claimed.sort_unstable();

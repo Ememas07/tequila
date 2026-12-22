@@ -147,6 +147,7 @@ pub mod root;
 pub mod rootsize;
 mod renderopt;
 mod rt;
+mod rtmiss;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
