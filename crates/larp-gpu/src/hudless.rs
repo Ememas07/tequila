@@ -14,7 +14,7 @@
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
-//! depth, while frame generation or Frame Warp is on ([`wanted`]): the
+//! depth, while frame generation is on ([`wanted`]): the
 //! target is one the title presents ([`SHOWN`]) and the draw is the title's
 //! interface composite ([`INTERFACE_COMPOSITE`]; `triangle`: one triangle,
 //! one instance). One copy a list. A list that recorded one has it taken at
@@ -95,10 +95,19 @@ fn switched_off() -> bool {
     })
 }
 
+/// `LARP_WARP_HUDLESS` (default off): copies are taken for Frame Warp
+/// without a frame generator too. It warps the picture presented and reads
+/// none of them (up to 191 MB, and a copy of the picture a frame, at 4K).
+fn for_warp() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool_default_off(&ON, "LARP_WARP_HUDLESS", "interface capture for Frame Warp alone")
+}
+
 /// Recomputes [`wanted`] from the live frame-generation state: DLSS-G /
 /// MFG generating, any frame generation the presenters reported
-/// (`crate::perf_flags::fg_active`), XeFG, or Frame Warp. Called at every
-/// present ([`presented`]) and wherever frame generation is switched.
+/// (`crate::perf_flags::fg_active`) or XeFG, not Frame Warp alone
+/// ([`for_warp`]). Called at every present ([`presented`]) and wherever
+/// frame generation is switched.
 pub(crate) fn update_wanted() {
     // Only these infrequent updates take a lock. Read live inputs under it so
     // an older update cannot publish a stale snapshot over a newer one.
@@ -108,7 +117,7 @@ pub(crate) fn update_wanted() {
         switched_off(),
         crate::dlssfg::generated_each(),
         crate::perf_flags::fg_active() || crate::xefg::on(),
-        crate::framewarp::active(),
+        crate::framewarp::active() && for_warp(),
     );
     if WANTED.swap(needed, Ordering::Relaxed) != needed {
         tracing::info!(on = needed, "hudless: interface capture for frame generation / Frame Warp");
@@ -793,7 +802,7 @@ fn report() {
 
 /// Whether interface capture runs: not switched off, and frame generation
 /// generates (`generated_each`), runs by another path (`fg_on`), or Frame
-/// Warp is on.
+/// Warp is to have it (`framewarp`).
 #[inline]
 fn hudless_needed(off: bool, generated_each: u32, fg_on: bool, framewarp: bool) -> bool {
     !off && (generated_each != 0 || fg_on || framewarp)
@@ -808,7 +817,7 @@ mod tests {
         assert!(!hudless_needed(false, 0, false, false), "native without FG captures nothing");
         assert!(hudless_needed(false, 1, false, false));
         assert!(hudless_needed(false, 0, true, false));
-        assert!(hudless_needed(false, 0, false, true), "Frame Warp alone captures");
+        assert!(hudless_needed(false, 0, false, true), "LARP_WARP_HUDLESS=1: Frame Warp alone captures");
         assert!(!hudless_needed(true, 2, true, true), "LARP_FG_HUDLESS=0 always wins");
     }
 
