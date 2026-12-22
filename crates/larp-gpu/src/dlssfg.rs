@@ -3234,7 +3234,9 @@ fn streamline_frame(
         // rather than silently bypassing it.
         (u32::MAX, 1)
     };
-    if !focus_regained && held(&slfg::RECOVERY).stalled(presented, status, Instant::now()) {
+    // (Without the title's own frames one shown to a present is no stall.)
+    let whole = !crate::streamline::only_generated();
+    if whole && !focus_regained && held(&slfg::RECOVERY).stalled(presented, status, Instant::now()) {
         if let Some(p) = held(&SL_SIDE).as_mut() {
             p.cut();
         }

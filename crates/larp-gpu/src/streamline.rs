@@ -96,8 +96,20 @@ const fn lifecycle(lasts: bool) -> u32 {
     if lasts { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW }
 }
 
+/// `DLSSGFlags::eShowOnlyInterpolatedFrame`.
+const SHOW_ONLY_GENERATED: u32 = 1 << 0;
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
+
+/// `LARP_FG_ONLY_GENERATED=1` (a test aid, off unless asked for): while
+/// DLSS-G runs the title's own frames are not shown, only those it
+/// generates, so every picture taken of the screen is one of these.
+/// (`crate::capture` has none: behind a frame it reads back nothing is
+/// generated.)
+pub(crate) fn only_generated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_ONLY_GENERATED"))
+}
 
 const INVALID_FLOAT: f32 = f32::MAX;
 
@@ -1318,7 +1330,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             base: Base::new(Guid(0xfac5f1cb, 0x2dfd, 0x4f36, [0xa1, 0xe6, 0x3a, 0x9e, 0x86, 0x52, 0x56, 0xc5]), 5),
             mode: u32::from(on),
             num_frames_to_generate: try_count,
-            flags: RETAIN_RESOURCES_WHEN_OFF,
+            flags: RETAIN_RESOURCES_WHEN_OFF | if only_generated() { SHOW_ONLY_GENERATED } else { 0 },
             dynamic_res_width: 0,
             dynamic_res_height: 0,
             num_back_buffers: 0,
