@@ -7036,6 +7036,12 @@ pub(crate) fn precreate(address: u64, len: u64, budget: u64) -> Option<Arc<Shado
     lookup_inner(address, len, end, Some(budget), None).ok().flatten()
 }
 
+/// Whether [`precreate`] would only find a copy again that is made already.
+/// Answered by the lock-free table alone: false where [`lookup`] must decide.
+pub(crate) fn has_copy(address: u64, end: u64) -> bool {
+    address < end && shadow_radix_enabled() && matches!(shadow_from_radix(address, end), RadixOutcome::Hit(_))
+}
+
 #[track_caller]
 fn lookup_inner(
     address: u64, len: u64, end: u64, budget: Option<u64>, span: Option<&mut (u64, u64, u64)>,

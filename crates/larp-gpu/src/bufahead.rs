@@ -8,6 +8,7 @@
 //! `larp-bufahead` worker rechecks registrations in `crate::shadow::precreate`
 //! before allocating. Work is bounded per frame (`LARP_BUFFER_AHEAD_FRAME_MB`,
 //! `LARP_BUFFER_AHEAD_FRAME_N`) and by idle budget (`LARP_BUFFER_AHEAD_IDLE_MB`).
+//! Ranges with nothing left to make do not wake it (`LARP_BUFFER_AHEAD_SKIP_MADE`).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
@@ -75,6 +76,15 @@ fn frame_n() -> u64 {
 fn idle_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| env_u64("LARP_BUFFER_AHEAD_IDLE_MB", DEFAULT_IDLE_MB))
+}
+
+/// `LARP_BUFFER_AHEAD_SKIP_MADE` (default on; `0` hands every range, as
+/// before): a range the worker could make nothing for is not handed to it.
+fn skip_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::perf_flags::flag_on_default_on(std::env::var("LARP_BUFFER_AHEAD_SKIP_MADE").ok().as_deref())
+    })
 }
 
 const REHAND_MS: u64 = 2_000;
@@ -325,6 +335,14 @@ pub(crate) fn taken_missing(address: u64, len: u64) {
     hand(address, len, true);
 }
 
+/// Whether the worker can make nothing for title memory at `address`,
+/// whatever is registered there: the fed graphics heap has one copy for all
+/// of it, and a piece (`crate::pieces`) is a part of a buffer that stands,
+/// found by its address and never in the table of title buffers.
+fn never_made(address: u64, len: u64) -> bool {
+    crate::heapfeed::holds(address, len) || crate::pieces::holds(address, len)
+}
+
 fn hand(address: u64, len: u64, missing: bool) {
     let mode = mode();
     if mode == 0 || address == 0 || len == 0 {
@@ -333,9 +351,21 @@ fn hand(address: u64, len: u64, missing: bool) {
     let Some(end) = address.checked_add(len) else {
         return;
     };
+    // The title hands the graphics heap's memory out anew every frame, and
+    // every streamed buffer is a new piece: the filters below do not know
+    // these ranges.
+    let skip = !missing && skip_made();
+    if skip && never_made(address, len) {
+        return;
+    }
     let now = Instant::now();
     let (slot, recent_word) = RECENT.packed(address, end, now);
     if !missing && RECENT.seen(slot, recent_word) {
+        return;
+    }
+    // The worker would only find this copy again, at the price of a wake-up.
+    if skip && crate::shadow::has_copy(address, end) {
+        RECENT.remember(slot, recent_word);
         return;
     }
     let (inserted, cleared) = NOTED.note(address, end, now, missing && mode == 2);
@@ -671,6 +701,22 @@ mod tests {
         let address = data.as_ptr() as u64;
         assert!(crate::shadow::precreate(address, 128, 4 << 20).is_none());
         assert!(crate::shadow::precreate(u64::MAX, 128, 4 << 20).is_none());
+    }
+
+    #[test]
+    fn a_range_with_no_copy_is_still_handed() {
+        let data = [0u8; 4096];
+        let address = data.as_ptr() as u64;
+        assert!(!never_made(address, 4096));
+        assert!(!crate::shadow::has_copy(address, address + 4096));
+        assert!(!crate::shadow::has_copy(address, address));
+        assert!(!crate::shadow::has_copy(u64::MAX, 128));
+        if !on() {
+            return;
+        }
+        written(address, 4096);
+        let noted = NOTED.covering(address).map(|(start, end, ..)| (start, end));
+        assert_eq!(noted, Some((address, address + 4096)));
     }
 
     #[test]
