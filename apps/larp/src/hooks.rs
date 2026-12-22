@@ -30,6 +30,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     // The title's recursive locks also wait when GPU fence detours are off.
     watchdog_lock::install(blake3_hex, base);
     watchdog_table::install(blake3_hex, base);
+    node_lock::install(blake3_hex, base);
     // Cache the switch before title threads run, even with the detour off.
     #[cfg(feature = "diagnostics")]
     larp_gpu::fence::waits::enabled();
@@ -60,6 +61,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
 
 const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+mod node_lock;
 mod watchdog_table;
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
