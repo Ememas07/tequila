@@ -21769,10 +21769,20 @@ impl Host {
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
+            let mut apart = None;
             if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                // A picture with the interface in it (a 4K output): the copy made
+                // in front of that draw is given (`crate::hudless`), or the
+                // interface would be moved with the scene.
+                let before = if drawn { None } else { crate::hudless::take_for_frame(texture, [width, height], format) };
+                let (scene, scene_state) = match before.as_deref() {
+                    Some(before) => (before, D3D12_RESOURCE_STATE_COPY_DEST),
+                    None => (texture, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                };
+                if let Some(inputs) = crate::xefg::tag(list, scene, scene_state, [width, height]) {
                     copy.hold(Box::new(inputs));
                 }
+                apart = before;
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -21842,6 +21852,12 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(before) = apart {
+                // Likewise, and no longer: one of a few textures used in turn. The
+                // list itself would keep it until it is recorded again, and one
+                // that a hitch added may lie idle for good.
+                retire(before);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
