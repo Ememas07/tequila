@@ -98,8 +98,12 @@ struct Seen {
 }
 
 impl Seen {
+    /// The previous frame can present between a prepass and its cull, which moves the sequence on by
+    /// one. The words still belong to this frame: every prepass replaces the pending ones.
     fn take_boot_prepass_rays(&mut self, frame: BootFrame) -> Option<(BootFrame, Arc<HostTexture>, [u32; 2])> {
-        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| *pending == frame) {
+        if self.boot_prepass_rays.as_ref().is_some_and(|(pending, _, _)| {
+            pending.generation == frame.generation && matches!(frame.sequence.checked_sub(pending.sequence), Some(0 | 1))
+        }) {
             self.boot_prepass_rays.take()
         } else {
             None
@@ -1640,13 +1644,16 @@ mod tests {
         let lookup = |table, word| ((table, word) == RAYS).then_some(View::Unordered(producer as usize, 0, None));
         let frame = BootFrame { generation: state::boot_generation(), sequence: 1, id: 1, token: Token::STOCK };
         let next = BootFrame { sequence: 2, id: 2, ..frame };
+        let later = BootFrame { sequence: 3, id: 3, ..frame };
         let host = crate::host::host().unwrap();
 
         remember_boot_prepass(frame, render, &lookup).unwrap();
         assert!(seen().boot_rays.is_none(), "Prepass keeps only the pending title source");
         let other = host.new_list().unwrap();
-        assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
+        assert!(!boot_dispatched(&other, later, Role::Cull, &forbidden));
         assert!(other.untouched(), "Cull on another frame leaves the pending source alone");
+        let stale = BootFrame { generation: frame.generation + 1, ..next };
+        assert!(seen().take_boot_prepass_rays(stale).is_none(), "another generation leaves it alone too");
 
         let cull = host.new_list().unwrap();
         assert!(!boot_dispatched(&cull, frame, Role::Cull, &forbidden));
@@ -1665,6 +1672,13 @@ mod tests {
         assert!(seen().boot_prepass_rays.is_none(), "Resolve consumes the pending source");
         assert!(!boot_dispatched(&other, next, Role::Cull, &forbidden));
         assert!(other.untouched(), "Resolve avoids a snapshot when Cull was skipped");
+
+        remember_boot_prepass(frame, render, &lookup).unwrap();
+        let presented = host.new_list().unwrap();
+        assert!(!boot_dispatched(&presented, next, Role::Cull, &forbidden));
+        assert!(!presented.untouched(), "a present between Prepass and Cull does not lose the copy");
+        assert!(seen().boot_prepass_rays.is_none());
+        presented.close();
         cull.close();
         other.close();
         release_paging_test_texture(producer);
