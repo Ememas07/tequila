@@ -292,3 +292,19 @@ fn enabled_by_default(name: &str) -> bool {
 pub(crate) fn optimization(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
+
+/// Counts one more failure of a kind in `times`. Its number when it is one
+/// to say, the 1st, 2nd, 4th, 8th ...: a log then tells how often it
+/// happened with a few lines.
+pub(crate) fn nth_said(times: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    let nth = times.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    nth.is_power_of_two().then_some(nth)
+}
+
+#[cfg(test)]
+#[test]
+fn a_failure_is_said_at_each_doubling_of_its_count() {
+    let times = std::sync::atomic::AtomicU64::new(0);
+    let said: Vec<u64> = (0..20).filter_map(|_| nth_said(&times)).collect();
+    assert_eq!(said, [1, 2, 4, 8, 16]);
+}

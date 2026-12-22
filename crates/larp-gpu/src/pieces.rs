@@ -55,7 +55,9 @@
 //!   them (`Host::pieces_send`, [`take`]). Upload bytes waiting are bounded
 //!   ([`MOST`]): a making past the bound waits for a submission to take
 //!   them, at most a second. Upload memory is made with no lock held,
-//!   then installed under a separate cursor lock ([`upload`]).
+//!   then installed under a separate cursor lock ([`upload`]). A piece whose
+//!   bytes could not go up at its making is given back at once
+//!   ([`Went::keeps`]): the title makes a buffer once.
 //!   The ready queue has its own lock
 //!   ([`PENDING`], VODKA v0.7.7 `d0ac26f`), so a submission's drain never
 //!   waits for the piece table. A queued copy pins its sparse mapping
@@ -1090,6 +1092,13 @@ impl State {
         Some((slot, offset, span))
     }
 
+    /// Releases the piece at `address` if it is still the one made as `id`.
+    fn give_back(&mut self, address: u64, id: u64, bounds: &LiveBounds) {
+        if self.current(address, id).is_some() {
+            self.release(address, bounds);
+        }
+    }
+
     /// Invalidate staged views immediately. Storage remains pinned through
     /// the recording grace and the corresponding submission boundary.
     fn release(&mut self, address: u64, bounds: &LiveBounds) {
@@ -1230,10 +1239,67 @@ fn fragmented_units_keep_first_fit_after_misses_and_joins() {
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
 static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
-static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
 
 fn said_once(once: &'static std::sync::Once, text: &'static str) {
     once.call_once(|| tracing::warn!("{text}"));
+}
+
+/// What became of a piece's bytes ([`go_up`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Went {
+    /// On their way up. Or nothing to send: no bytes, or the piece is not
+    /// the one that asked any more.
+    Up,
+    /// Not sent, for want of upload memory: the piece holds whatever its
+    /// space held before.
+    Nowhere,
+    /// The system copy could not be read: zeros went up.
+    Zeros,
+}
+
+/// How often bytes did not go up, by [`Went`]: without upload memory, and
+/// as zeros. Release builds too: what the piece draws is missing or wrong.
+static NOT_UP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl Went {
+    /// Whether [`make`] keeps the piece. The title makes a buffer once, when
+    /// it loads the object, and only a vertex copy is filled again. So a
+    /// piece made without its bytes draws nothing, or something else, until
+    /// the title loads the object again. Given back, its buffer is served
+    /// from title memory like one refused a piece: slower, and right.
+    fn keeps(self, fall_back: bool) -> bool {
+        self == Went::Up || !fall_back
+    }
+
+    /// Counts and says that `len` bytes of the system copy at `system` did
+    /// not go up into the piece at `address`: the first time, the second,
+    /// the fourth and so on.
+    #[cold]
+    fn say(self, address: u64, system: usize, len: usize) {
+        let (count, what) = match self {
+            Went::Up => return,
+            Went::Nowhere => (&NOT_UP[0], "no upload memory; a buffer's bytes did not go up"),
+            Went::Zeros => (&NOT_UP[1], "a buffer's bytes could not be read; zeros went up"),
+        };
+        let n = count.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::warn!(
+                n,
+                piece = format_args!("{address:#x}"),
+                system = format_args!("{system:#x}"),
+                len,
+                "pieces: {what} (said at 1, 2, 4, 8 ...)"
+            );
+        }
+    }
+}
+
+/// `LARP_PIECES_FALL_BACK` (on unless `0`, `off` or `false`): a piece whose
+/// bytes did not go up at its making is given back ([`Went::keeps`]). Off:
+/// it is kept without them, as before. Read once.
+fn fall_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::draw::opt_flag("LARP_PIECES_FALL_BACK"))
 }
 
 /// The title creates buffer object `object` (its vtable `vtable`, bind
@@ -1241,8 +1307,8 @@ fn said_once(once: &'static std::sync::Once, text: &'static str) {
 /// replaced by the front end). Memory in the arena gets a piece: its
 /// address, which the object's +0x38 holds from now on, its bytes as they
 /// are now on their way up. None for memory outside the arena, and
-/// (counted) when the card or the range has no room: the buffer is then
-/// served from title memory as any other.
+/// (counted) when the card or the range has no room or the bytes could not
+/// go up: the buffer is then served from title memory as any other.
 pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
@@ -1326,7 +1392,14 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    let went = go_up(address, id, system, len, 0);
+    if !went.keeps(fall_back()) {
+        if let Some(s) = state().as_mut() {
+            s.give_back(address, id, &LIVE);
+        }
+        add(REFUSED, 1);
+        return None;
+    }
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -1365,9 +1438,9 @@ pub fn ended(object: usize, system: usize) {
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`. Only publish if the same piece is still live
 /// after preparing the upload.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) -> Went {
     if len == 0 {
-        return;
+        return Went::Up;
     }
     let mut reservation = reserve(&PENDING, &DRAINED, len as u64, || add(WAITS, 1));
     // Overlap fetching the source's first lines with the upload allocation.
@@ -1375,8 +1448,8 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
-        said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        Went::Nowhere.say(address, system, len);
+        return Went::Nowhere;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
@@ -1390,9 +1463,9 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         add(UNREADABLE, 1);
     }
     let g = state();
-    let Some(s) = g.as_ref() else { return };
-    let Some(piece) = s.current(address, id) else { return };
-    let Some(destination) = s.buffers.get(&piece.slot) else { return };
+    let Some(s) = g.as_ref() else { return Went::Up };
+    let Some(piece) = s.current(address, id) else { return Went::Up };
+    let Some(destination) = s.buffers.get(&piece.slot) else { return Went::Up };
     let copy = crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to: destination.resource.clone(),
@@ -1404,6 +1477,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     // Do not let release or reuse intervene between validation and publication.
     reservation.publish(copy, piece.span.clone());
     drop(g);
+    if read {
+        return Went::Up;
+    }
+    Went::Zeros.say(address, system, len);
+    Went::Zeros
 }
 
 /// `LARP_PIECES_READ_IN_PLACE` (on unless `0`, `off` or `false`): a
@@ -2181,6 +2259,33 @@ mod tests {
         assert!(s.at(UNIT).unwrap().1.written);
         assert!(s.at_mut(end).is_none());
         assert!(!s.at_mut(next).unwrap().written);
+    }
+
+    #[test]
+    fn a_piece_made_without_its_bytes_is_not_kept() {
+        for went in [Went::Up, Went::Nowhere, Went::Zeros] {
+            assert_eq!(went.keeps(true), went == Went::Up);
+            assert!(went.keeps(false), "off: kept as before");
+        }
+    }
+
+    #[test]
+    fn only_the_piece_that_was_made_is_given_back() {
+        let mut s = State::default();
+        let bounds = LiveBounds::new();
+        insert(&mut s, &bounds, UNIT, 0, 4096);
+        insert(&mut s, &bounds, 32 * UNIT, 4096, 4096);
+        // (The tests' pieces have their address for an id.)
+        s.give_back(UNIT, 32 * UNIT, &bounds);
+        s.give_back(2 * UNIT, 2 * UNIT, &bounds);
+        assert_eq!((s.pieces.len(), s.resting.len()), (2, 0));
+        s.give_back(UNIT, UNIT, &bounds);
+        assert!(s.at(UNIT).is_none() && s.at(32 * UNIT).is_some());
+        assert_eq!((s.by_object.len(), s.resting.len()), (1, 1));
+        // Its space rests like any released piece's: recorded lists may name it.
+        assert_eq!(s.by_system[&0], [32 * UNIT]);
+        s.give_back(UNIT, UNIT, &bounds);
+        assert_eq!(s.resting.len(), 1);
     }
 
     #[test]
