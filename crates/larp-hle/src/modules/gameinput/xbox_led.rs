@@ -96,11 +96,30 @@ fn other_active_with(other_setting: u32, sony_present: bool) -> bool {
 /// Whether non-Sony controller lighting (Xbox Guide, SDL RGB, PadLights) is
 /// active right now. In `auto` mode (the default), it automatically yields
 /// whenever a PlayStation/DualSense controller is detected to avoid conflicts.
+///
+/// Asked at every light update, some of them on the thread that reads the
+/// pads: only what the readers keep noted, never a listing of the devices.
 pub(super) fn other_active() -> bool {
     other_active_with(
         setting(false),
-        super::playstation::connected() || super::playstation::present(),
+        super::playstation::connected() || SONY_IN_SDL.load(Relaxed),
     )
+}
+
+/// Whether one of the pads SDL has open is a PlayStation one.
+static SONY_IN_SDL: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn note_sdl_pads(sony: bool) {
+    SONY_IN_SDL.store(sony, Relaxed);
+}
+
+/// The HID devices' comings and goings so far, and whether they are told at
+/// all (from the Guide light's worker, once it is up).
+static HID_CHANGES: AtomicU32 = AtomicU32::new(0);
+static HID_TOLD: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn hid_changes() -> (u32, bool) {
+    (HID_CHANGES.load(Relaxed), HID_TOLD.load(Relaxed))
 }
 
 pub(super) const COLORS: &[&str] = &[
@@ -182,11 +201,6 @@ pub(super) fn padlights_color() -> Option<Rgb> {
         AMBIENT | AUTO => TITLE_SEEN.load(Relaxed).then(|| rgb(BUS.load(Relaxed))),
         fixed => Some(rgb(fixed)),
     }
-}
-
-#[cfg(test)]
-pub(super) fn color(sony: bool) -> Rgb {
-    desired_color(sony).unwrap_or(LIGHTBAR_DEFAULT)
 }
 
 fn publish(bus: &AtomicU32, frame: u32, accent: bool) -> bool {
@@ -482,7 +496,9 @@ mod native {
         _: u32,
     ) -> u32 {
         HOTPLUG.store(true, Relaxed);
+        HID_CHANGES.fetch_add(1, Relaxed);
         wake();
+        super::super::padlights::wake();
         0
     }
 
@@ -605,6 +621,7 @@ mod native {
             CM_Register_Notification(&filter, null(), Some(changed), &mut notification)
                 == CR_SUCCESS
         };
+        HID_TOLD.store(registered, Relaxed);
         let mut previous: Option<Vec<Vec<u16>>> = None;
         let mut driver = None;
         let mut devices = Vec::new();

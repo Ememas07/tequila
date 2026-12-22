@@ -813,8 +813,8 @@ fn default_gain_db(ps5_gain: bool) -> f32 {
     if ps5_gain { 0.0 } else { DEFAULT_GAIN_DB }
 }
 
-#[cfg(windows)]
-pub(crate) fn set_haptics(on: bool) {
+#[cfg(all(windows, test))]
+fn set_haptics(on: bool) {
     ENABLED.store(on, Ordering::Release);
     if on && HOOKED.load(Ordering::Acquire) && super::playstation::present() {
         start_player();

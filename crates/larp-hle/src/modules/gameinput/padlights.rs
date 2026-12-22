@@ -352,6 +352,53 @@ fn match_pad(
     None
 }
 
+/// Whether a HID device's path names a maker whose pads are lit here:
+/// `vid_3537&pid_100e` over USB, `vid&0002054c_pid&0ce6` over Bluetooth.
+fn wanted_maker(cfg: &Config, path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let names = |vid: u16| path.contains(&format!("vid_{vid:04x}")) || path.contains(&format!("{vid:04x}_pid&"));
+    match cfg.pin {
+        Some((vid, _)) => names(vid),
+        None => names(GAMESIR_VID) || cfg.custom.iter().filter_map(|pad| pad.vid).any(names),
+    }
+}
+
+/// When to look for a pad to light: a few times after the devices changed,
+/// as one can take a moment to answer once it is listed, then not again
+/// until they change. Every look lists all of the PC's HID devices, for
+/// nothing with most pads.
+struct Looks {
+    /// The devices' changes at the last look.
+    seen: Option<u32>,
+    left: u32,
+    next: Instant,
+}
+
+impl Looks {
+    const AFTER_A_CHANGE: u32 = 3;
+    const APART: Duration = Duration::from_secs(2);
+    /// Between looks when nobody tells of changes.
+    const UNTOLD: Duration = Duration::from_secs(10);
+
+    fn new(now: Instant) -> Self {
+        Self { seen: None, left: 0, next: now }
+    }
+
+    fn due(&mut self, changes: u32, told: bool, now: Instant) -> bool {
+        if self.seen != Some(changes) {
+            self.seen = Some(changes);
+            self.left = Self::AFTER_A_CHANGE;
+            self.next = now;
+        }
+        if now < self.next || self.left == 0 && told {
+            return false;
+        }
+        self.left = self.left.saturating_sub(1);
+        self.next = now + if self.left == 0 { Self::UNTOLD } else { Self::APART };
+        true
+    }
+}
+
 fn padded(mut bytes: Vec<u8>, len: usize) -> Vec<u8> {
     if bytes.len() < len {
         bytes.resize(len, 0);
@@ -405,14 +452,9 @@ pub(super) fn shutdown() {
 mod native {
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-        SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
-        SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
-    };
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
         HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS, HidD_FreePreparsedData,
-        HidD_GetAttributes, HidD_GetHidGuid, HidD_GetPreparsedData, HidP_GetCaps,
+        HidD_GetAttributes, HidD_GetPreparsedData, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
@@ -611,106 +653,70 @@ mod native {
     }
 
     fn open_matching(cfg: &Config) -> Option<Device> {
-        // SAFETY: plain Win32 SetupAPI/HID enumeration; non-matching devices are
-        // probed with desiredAccess=0 and closed immediately.
-        unsafe {
-            let mut guid = std::mem::zeroed();
-            HidD_GetHidGuid(&mut guid);
-            let set = SetupDiGetClassDevsW(
-                &guid,
-                null(),
-                null_mut(),
-                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-            );
-            if set == INVALID_HANDLE_VALUE as isize || set == 0 {
-                return None;
+        for mut path in super::super::playstation::hid_paths() {
+            // By name first: opening a device to ask what it is holds up
+            // some of them, and none but a few makers' are ours to open.
+            if !wanted_maker(cfg, &String::from_utf16_lossy(&path)) {
+                continue;
             }
-            let mut found = None;
-            for index in 0u32.. {
-                let mut interface: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
-                interface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-                if SetupDiEnumDeviceInterfaces(set, null(), &guid, index, &mut interface) == 0 {
-                    break;
-                }
-                let mut needed = 0u32;
-                SetupDiGetDeviceInterfaceDetailW(set, &mut interface, null_mut(), 0, &mut needed, null_mut());
-                if needed == 0 || needed > 4096 {
-                    continue;
-                }
-                let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-                let detail = buffer.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
-                (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-                if SetupDiGetDeviceInterfaceDetailW(set, &mut interface, detail, needed, null_mut(), null_mut()) == 0 {
-                    continue;
-                }
-                let path_ptr = std::ptr::addr_of!((*detail).DevicePath).cast::<u16>();
-                let probe = CreateFileW(
-                    path_ptr,
-                    0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    null(),
-                    OPEN_EXISTING,
-                    0,
-                    null_mut(),
-                );
-                if probe == INVALID_HANDLE_VALUE {
-                    continue;
-                }
-                let mut attrs = HIDD_ATTRIBUTES {
-                    Size: size_of::<HIDD_ATTRIBUTES>() as u32,
-                    ..Default::default()
-                };
-                let mut caps: HIDP_CAPS = std::mem::zeroed();
-                let ok = HidD_GetAttributes(probe, &mut attrs) && read_caps(probe, &mut caps);
-                CloseHandle(probe);
-                if !ok {
-                    continue;
-                }
-                if let Some((pin_vid, pin_pid)) = cfg.pin
-                    && (attrs.VendorID != pin_vid || attrs.ProductID != pin_pid)
-                {
-                    continue;
-                }
-                let out_len = caps.OutputReportByteLength as usize;
-                let Some((family, name)) =
-                    match_pad(cfg, attrs.VendorID, attrs.ProductID, caps.UsagePage, out_len)
-                else {
-                    continue;
-                };
-                let mut handle = CreateFileW(
-                    path_ptr,
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    null(),
-                    OPEN_EXISTING,
-                    0,
-                    null_mut(),
-                );
-                if handle == INVALID_HANDLE_VALUE {
-                    handle = CreateFileW(
-                        path_ptr,
-                        GENERIC_WRITE,
+            path.push(0);
+            let open = |access: u32| {
+                // SAFETY: a NUL-terminated path, no security attributes.
+                unsafe {
+                    CreateFileW(
+                        path.as_ptr(),
+                        access,
                         FILE_SHARE_READ | FILE_SHARE_WRITE,
                         null(),
                         OPEN_EXISTING,
                         0,
                         null_mut(),
-                    );
+                    )
                 }
-                if handle == INVALID_HANDLE_VALUE {
-                    continue;
-                }
-                found = Some(Device {
-                    handle,
-                    family,
-                    out_len,
-                    name,
-                });
-                break;
+            };
+            let probe = open(0);
+            if probe == INVALID_HANDLE_VALUE {
+                continue;
             }
-            SetupDiDestroyDeviceInfoList(set);
-            found
+            let mut attrs = HIDD_ATTRIBUTES {
+                Size: size_of::<HIDD_ATTRIBUTES>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: plain data.
+            let mut caps: HIDP_CAPS = unsafe { std::mem::zeroed() };
+            // SAFETY: the handle just opened, closed right after.
+            let ok = unsafe { HidD_GetAttributes(probe, &mut attrs) } && read_caps(probe, &mut caps);
+            // SAFETY: as above.
+            unsafe { CloseHandle(probe) };
+            if !ok {
+                continue;
+            }
+            if let Some((pin_vid, pin_pid)) = cfg.pin
+                && (attrs.VendorID != pin_vid || attrs.ProductID != pin_pid)
+            {
+                continue;
+            }
+            let out_len = caps.OutputReportByteLength as usize;
+            let Some((family, name)) =
+                match_pad(cfg, attrs.VendorID, attrs.ProductID, caps.UsagePage, out_len)
+            else {
+                continue;
+            };
+            let mut handle = open(GENERIC_READ | GENERIC_WRITE);
+            if handle == INVALID_HANDLE_VALUE {
+                handle = open(GENERIC_WRITE);
+            }
+            if handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            return Some(Device {
+                handle,
+                family,
+                out_len,
+                name,
+            });
         }
+        None
     }
 
     pub(super) fn run() {
@@ -727,7 +733,7 @@ mod native {
 
         let mut pad: Option<Device> = None;
         let mut last_colour: Option<Rgb> = None;
-        let mut next_scan = Instant::now();
+        let mut looks = Looks::new(Instant::now());
         let mut focus_resync = xbox_led::FocusResync::new();
 
         while !STOP.load(Relaxed) {
@@ -750,9 +756,11 @@ mod native {
                 }
                 continue;
             };
-            if pad.is_none() && Instant::now() >= next_scan {
-                next_scan = Instant::now() + Duration::from_secs(2);
-                if let Some(mut device) = open_matching(&cfg) {
+            if pad.is_none() {
+                let (changes, told) = xbox_led::hid_changes();
+                if looks.due(changes, told, Instant::now())
+                    && let Some(mut device) = open_matching(&cfg)
+                {
                     if device.init(&cfg, colour) {
                         tracing::info!(pad = %device.name, "PadLights: connected");
                         pad = Some(device);
@@ -771,14 +779,15 @@ mod native {
                     tracing::info!(pad = %device.name, "PadLights: write failed, rescanning");
                     pad = None;
                     last_colour = None;
-                    next_scan = Instant::now();
+                    looks = Looks::new(Instant::now());
                 }
             }
+            // A new colour or device wakes this sooner.
+            let most = Duration::from_millis(if pad.is_some() { 250 } else { 1000 });
             let wait = focus_resync
                 .next_deadline()
-                .map(|d| d.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_millis(250));
-            thread::park_timeout(wait.min(Duration::from_millis(250)));
+                .map_or(most, |d| d.saturating_duration_since(Instant::now()));
+            thread::park_timeout(wait.min(most));
         }
     }
 }
@@ -821,6 +830,41 @@ mod tests {
         assert_eq!(resolved, vec![0x02, 0x05, 255, 0, 0, 0, 100, 100]);
         let matched = match_pad(&cfg, 0x1234, 0x5678, 0xFF00, 8);
         assert_eq!(matched.map(|(f, _)| f), Some(Family::Custom(0)));
+    }
+
+    #[test]
+    fn pads_are_looked_for_after_a_change_and_not_again_until_the_next() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut looks = Looks::new(start);
+        assert!(looks.due(0, true, at(0)));
+        assert!(!looks.due(0, true, at(1)));
+        assert!(looks.due(0, true, at(2)));
+        assert!(looks.due(0, true, at(4)));
+        for s in 5..3600 {
+            assert!(!looks.due(0, true, at(s)));
+        }
+        // A pad comes: at once, whatever was waited for.
+        assert!(looks.due(1, true, at(3600)));
+        assert!(!looks.due(1, true, at(3601)));
+        // With nobody to tell of changes: now and then.
+        let mut looks = Looks::new(start);
+        assert_eq!((0..=24).filter(|&s| looks.due(0, false, at(s))).count(), 5);
+    }
+
+    #[test]
+    fn only_known_makers_devices_are_opened() {
+        let cfg = Config::default();
+        let usb = r"\\?\HID#VID_3537&PID_100E&MI_02#8&1a2b3c&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        let wireless = r"\\?\hid#{00001812-0000-1000-8000-00805f9b34fb}_dev_vid&023537_pid&100e_rev&0100#9#{4d1e55b2}";
+        let keyboard = r"\\?\hid#vid_046d&pid_c339&mi_01&col02#8&3537abcd&0&0001#{4d1e55b2-f16f-11cf-88cb-001111000030}";
+        assert!(wanted_maker(&cfg, usb));
+        assert!(wanted_maker(&cfg, wireless));
+        assert!(!wanted_maker(&cfg, keyboard));
+        let own = Config::parse("[pad.k]\nvid=046D\npid=C339\nupdate=02 {r} {g} {b}\n");
+        assert!(wanted_maker(&own, keyboard) && wanted_maker(&own, usb));
+        let pinned = Config::parse("[settings]\ndevice=3537:100E\n[pad.k]\nvid=046D\npid=C339\nupdate=02\n");
+        assert!(wanted_maker(&pinned, usb) && !wanted_maker(&pinned, keyboard));
     }
 
     #[test]

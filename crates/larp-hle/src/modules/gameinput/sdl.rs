@@ -616,6 +616,7 @@ impl Thread<'_> {
             pad.close(&self.api);
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            xbox_led::note_sdl_pads(self.pads.iter().flatten().any(|pad| pad.is_playstation));
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -652,6 +653,7 @@ impl Thread<'_> {
                 focus_resync: xbox_led::FocusResync::new(),
                 rumble: None,
             });
+            xbox_led::note_sdl_pads(self.pads.iter().flatten().any(|pad| pad.is_playstation));
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 id,
