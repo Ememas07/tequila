@@ -255,6 +255,21 @@ fn bits(mask: u8, n: u8) -> String {
     (0..n).map(|i| if mask & 1 << i != 0 { '1' } else { '0' }).collect()
 }
 
+/// `route_pick` as Tequila's ultrawide patch leaves it at any output other than 1920x1080:
+/// the `cmovne eax, ecx` at +0x7e9426 (FSR4 on Series S) is nopped so the pick is always 6,
+/// the FidelityFX route Beer needs anyway.
+const UW_ROUTE_PICK_AT: usize = 0x007E_9426 - 0x007E_93FB;
+
+fn uw_route_pick(s: &Site, live: &[u8]) -> bool {
+    let at = UW_ROUTE_PICK_AT;
+    s.name == "route_pick"
+        && live.len() == s.expect.len()
+        && s.expect.get(at..at + 3) == Some(&[0x0f, 0x45, 0xc1][..])
+        && live[at..at + 3] == [0x90, 0x90, 0x90]
+        && live[..at] == s.expect[..at]
+        && live[at + 3..] == s.expect[at + 3..]
+}
+
 /// Checks every site's bytes, then places them in order; a failed placement puts back every site
 /// already placed. Nothing is written unless every site matched. A checked-only site also matches
 /// as `before_tls` gives its bytes back from before the loader's TLS rewrite.
@@ -273,7 +288,9 @@ pub(crate) unsafe fn arm_sites(
         .map(|s| {
             let at = addr(s.rva);
             let live = unsafe { std::slice::from_raw_parts(at as *const u8, s.expect.len()) };
-            live == s.expect || (s.place == Place::Check && before_tls(at, live) == s.expect)
+            live == s.expect
+                || (s.place == Place::Check && before_tls(at, live) == s.expect)
+                || uw_route_pick(s, live)
         })
         .collect();
     let mut placed = vec![false; sites.len()];
@@ -790,5 +807,18 @@ mod tests {
         let reason = Cell::new(None);
         refuse_asked(Asked { title: TitleMode::Beer, requested: true }, "unknown_build", |r| reason.set(Some(r.reason)));
         assert_eq!(reason.get(), Some("unknown_build"));
+    }
+
+    #[test]
+    fn route_pick_matches_with_the_ultrawide_fsr4_nop() {
+        let s = &ROUTE_SITES[0];
+        assert_eq!(s.name, "route_pick");
+        let mut live = s.expect.to_vec();
+        assert!(!uw_route_pick(s, &live));
+        live[UW_ROUTE_PICK_AT..UW_ROUTE_PICK_AT + 3].copy_from_slice(&[0x90; 3]);
+        assert!(uw_route_pick(s, &live));
+        live[0] ^= 1;
+        assert!(!uw_route_pick(s, &live));
+        assert!(!uw_route_pick(&ROUTE_SITES[1], ROUTE_SITES[1].expect));
     }
 }
