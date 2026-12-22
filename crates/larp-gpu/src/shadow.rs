@@ -3143,6 +3143,11 @@ impl Shadow {
         self.direct_slab.as_ref().map_or(0, |lease| lease.offset)
     }
 
+    /// About how much host memory goes with the copy.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.copy_capacity()
+    }
+
     fn copy_capacity(&self) -> u64 {
         self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |lease| lease.alloc_len)
     }

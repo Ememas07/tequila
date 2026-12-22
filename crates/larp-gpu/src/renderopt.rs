@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
@@ -390,6 +391,11 @@ impl Limits {
     /// mip textures at once, and past 4096 the rest went to WDDM `Release`
     /// inline on the render thread).
     const BOUNDED: Self = Self { slice: 64, objects: 12_288, bytes: 64 << 20 };
+    /// For what recording and landing threads let go ([`hand_over`]). A
+    /// burst of buffer copies past 64 MiB is where a drop inline costs the
+    /// most (one held a frame's recording for 40 ms), and the worker frees
+    /// it as soon as the caller would have.
+    const HANDED: Self = Self { slice: 64, objects: 12_288, bytes: 512 << 20 };
 
     fn current() -> Self {
         if bounded_reap() { Self::BOUNDED } else { Self::WIDE }
@@ -402,8 +408,14 @@ impl Limits {
     }
 }
 
+/// What the worker drops: one resource, or a whole object with all it holds.
+enum Dropped {
+    Resource(ID3D12Resource),
+    Whole(Box<dyn Any + Send>, &'static str),
+}
+
 pub(crate) struct Reaped {
-    resource: ID3D12Resource,
+    what: Dropped,
     bytes: u64,
 }
 // SAFETY: D3D12 resources are free-threaded. The worker drops these references.
@@ -411,14 +423,15 @@ unsafe impl Send for Reaped {}
 
 struct Backlog {
     pending: VecDeque<Reaped>,
-    objects: usize,
-    bytes: u64,
+    /// Objects and bytes waiting: of resources ([`reap`]), and of what was
+    /// handed over whole ([`hand_over`]). Apart, so that a burst of one
+    /// never sends the other back to its caller.
+    waiting: [(usize, u64); 2],
 }
 
 static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
     pending: VecDeque::new(),
-    objects: 0,
-    bytes: 0,
+    waiting: [(0, 0); 2],
 });
 static WAKE: Condvar = Condvar::new();
 
@@ -432,7 +445,34 @@ impl Reaped {
             let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
             texels * 4 * if desc.MipLevels > 1 { 4 } else { 3 } / 3
         };
-        Self { resource, bytes }
+        Self { what: Dropped::Resource(resource), bytes }
+    }
+
+    /// Its place in [`Backlog::waiting`].
+    fn kind(&self) -> usize {
+        usize::from(matches!(self.what, Dropped::Whole(..)))
+    }
+
+    /// Diagnostics: what it is.
+    fn told(&self) -> String {
+        match &self.what {
+            Dropped::Resource(r) => {
+                // SAFETY: a live resource.
+                let d = unsafe { r.GetDesc() };
+                format!(
+                    "resource {}x{}x{} mips {} format {} flags {:#x}, {} references",
+                    d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0, d.Flags.0, crate::host::references(r)
+                )
+            }
+            Dropped::Whole(_, what) => format!("a whole {what}"),
+        }
+    }
+
+    fn let_go(self) {
+        match self.what {
+            Dropped::Resource(resource) => drop(resource),
+            Dropped::Whole(object, _) => drop(object),
+        }
     }
 }
 
@@ -456,15 +496,29 @@ fn reaper() {
             let count = backlog.pending.len().min(limits.slice);
             slice.extend(backlog.pending.drain(..count));
         }
-        let count = slice.len();
-        let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
+        let _zone = larp_tracy::zone!("reaper: a slice dropped");
+        let mut gone = [(0, 0); 2];
         for item in slice.drain(..) {
-            drop(item.resource);
+            let item: Reaped = item;
+            let (objects, bytes) = &mut gone[item.kind()];
+            *objects += 1;
+            *bytes += item.bytes;
+            // Diagnostics (`LARP_SLOW_ZONES`): what took long to let go.
+            let looked = larp_tracy::recording().then(|| (std::time::Instant::now(), item.told(), item.bytes));
+            item.let_go();
+            if let Some((started, what, bytes)) = looked
+                && started.elapsed().as_micros() >= 3_000
+            {
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                tracing::info!(ms = format_args!("{ms:.1}"), %what, kb = bytes >> 10, "reaper: slow to let go");
+            }
         }
         {
             let mut backlog = lock(&BACKLOG);
-            backlog.objects -= count;
-            backlog.bytes -= bytes;
+            for ((objects, bytes), (n, freed)) in backlog.waiting.iter_mut().zip(gone) {
+                *objects -= n;
+                *bytes -= freed;
+            }
         }
         std::thread::yield_now();
     }
@@ -473,6 +527,26 @@ fn reaper() {
 /// Drop fence-complete resources on the worker whenever its backlog has
 /// room. A full backlog or unavailable worker falls back to dropping here.
 pub(crate) fn reap(items: Vec<Reaped>) {
+    reap_within(items, Limits::current());
+}
+
+/// `objects` (about `bytes` each of host memory) are done with: dropped, in
+/// order, on the reaper. The driver takes tens of microseconds to free one
+/// buffer, and a burst of them held the recording thread that reset a list,
+/// or the thread that lands submissions, for 30 to 90 ms with the whole
+/// frame waiting on it. With `LARP_OPT_RELEASE_HELD` off they drop here.
+pub(crate) fn hand_over<T: Send + 'static>(objects: Vec<(T, u64)>) {
+    if objects.is_empty() || !release_held() {
+        return;
+    }
+    let items = objects.into_iter().map(|(object, bytes)| Reaped {
+        what: Dropped::Whole(Box::new(object), std::any::type_name::<T>()),
+        bytes,
+    });
+    reap_within(items.collect(), Limits::HANDED);
+}
+
+fn reap_within(items: Vec<Reaped>, limits: Limits) {
     static STARTED: OnceLock<bool> = OnceLock::new();
     if !*STARTED.get_or_init(|| {
         std::thread::Builder::new()
@@ -485,17 +559,17 @@ pub(crate) fn reap(items: Vec<Reaped>) {
     }) {
         return;
     }
-    let limits = Limits::current();
     let mut overflow = Vec::new();
     let mut backlog = lock(&BACKLOG);
     for item in items {
         // Past the watermark: dropped here, as without the worker.
-        if !limits.admits(backlog.objects, backlog.bytes, item.bytes) {
+        let (objects, bytes) = &mut backlog.waiting[item.kind()];
+        if !limits.admits(*objects, *bytes, item.bytes) {
             overflow.push(item);
             continue;
         }
-        backlog.objects += 1;
-        backlog.bytes += item.bytes;
+        *objects += 1;
+        *bytes += item.bytes;
         backlog.pending.push_back(item);
     }
     let wake = !backlog.pending.is_empty();
@@ -521,6 +595,23 @@ mod reap_tests {
     }
 
     #[test]
+    fn handed_over_objects_drop_whole_in_order_off_the_caller() {
+        struct Probe(usize, std::sync::mpsc::Sender<(usize, std::thread::ThreadId)>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.1.send((self.0, std::thread::current().id()));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::hand_over((0..200).map(|i| (Probe(i, tx.clone()), 1)).collect());
+        for i in 0..200 {
+            let (n, thread) = rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(n, i);
+            assert_ne!(thread, std::thread::current().id());
+        }
+    }
+
+    #[test]
     fn bounded_reap_takes_64_and_spills_past_12288_objects_or_64_mib() {
         let b = Limits::BOUNDED;
         assert_eq!((b.slice, b.objects, b.bytes), (64, 12_288, 64 << 20));
@@ -533,6 +624,10 @@ mod reap_tests {
         assert!(!b.admits(0, 64 << 20, 1));
         // An object larger than the whole budget never waits for the worker.
         assert!(!b.admits(0, 0, (64 << 20) + 1));
+        // What recording and landing threads let go has more room.
+        let h = Limits::HANDED;
+        assert!(h.admits(12_287, 64 << 20, 64 << 20) && !h.admits(12_288, 0, 0));
+        assert!(!h.admits(0, 512 << 20, 1));
         // The earlier limits are kept for the opt-out.
         let w = Limits::WIDE;
         assert!(w.admits(12_288, 0, 0) && !w.admits(16_384, 0, 0));

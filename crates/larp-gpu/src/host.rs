@@ -5427,7 +5427,8 @@ fn return_card_constants(constants: &Mutex<CardConstants>) {
         spare.give(&mut slabs);
         CARD_CONST_SPARE_BYTES.store(spare.bytes, Ordering::Relaxed);
     }
-    // Excess buffers drop here, outside both locks.
+    // Excess buffers go outside both locks.
+    crate::renderopt::hand_over(slabs.into_iter().map(|(slab, size)| (PooledBuffer(slab), size)).collect());
 }
 
 /// Per-list active `card_constants` slabs. Returns all slabs to
@@ -5718,7 +5719,7 @@ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if !chunks.is_empty() {
         let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
         SPARE.lock().unwrap_or_else(|e| e.into_inner()).cap = cap;
-        give_chunks_to(chunks, &SPARE, &ALIVE);
+        crate::renderopt::hand_over(give_chunks_to(chunks, &SPARE, &ALIVE));
     }
 }
 
@@ -5848,7 +5849,9 @@ fn trim_idle_chunks_in<T>(pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8], now: u
     trimmed
 }
 
-fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
+/// Gives `chunks` to `pool`; those it has no room for come back, for the
+/// caller to let go outside the pool's lock.
+fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) -> Vec<(T, u64)> {
     {
         let mut spare = pool.lock().unwrap_or_else(|e| e.into_inner());
         let (count, bytes) = (chunks.len(), spare.bytes);
@@ -5865,13 +5868,9 @@ fn give_chunks_to<T>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: 
         let released = chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
         alive[2].fetch_sub(released, Ordering::Relaxed);
     }
-    // Drop rejected resources outside the pool lock. Keep at most four
-    // empty slots per list (160 bytes on x64) for the next recording.
-    if chunks.capacity() > 4 {
-        *chunks = Vec::new();
-    } else {
-        chunks.clear();
-    }
+    // Keep at most four empty slots per list (160 bytes on x64) for the
+    // next recording.
+    if chunks.capacity() > 4 { std::mem::take(chunks) } else { chunks.drain(..).collect() }
 }
 
 /// Wave 4F: off-lock submission prep, WDDM batching and the reapers
@@ -7230,7 +7229,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// The objects of `kept`, by interface pointer: each is kept once
+    /// The buffers and textures among them. The title may have let go of one
+    /// since, and then the list's hold is the last.
+    kept_resources: Vec<ID3D12Resource>,
+    /// The objects of both, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
@@ -7553,14 +7555,65 @@ fn give_pool_uploads(uploads: &mut Vec<(ID3D12Resource, usize, u64)>) {
     }
     let now = std::time::Instant::now();
     // Those the pool refuses are released together, after its locks.
-    let refused: Vec<PooledBuffer> = uploads
+    let refused = uploads
         .drain(..)
-        .filter_map(|(buffer, mapped, cap)| UPLOAD_POOL.give(PooledBuffer(buffer), mapped, cap, now))
+        .filter_map(|(buffer, mapped, cap)| Some((UPLOAD_POOL.give(PooledBuffer(buffer), mapped, cap, now)?, cap)))
         .collect();
-    drop(refused);
+    crate::renderopt::hand_over(refused);
 }
 
+/// Whether `object` is held by the interface of a buffer or a texture.
+fn is_resource<T: Interface>(_: &T) -> bool {
+    T::IID == ID3D12Resource::IID
+}
+
+/// A buffer or texture on its way to the reaper ([`Deferred::hand_over_resources`]).
+struct LastHold(#[expect(dead_code, reason = "only dropped")] ID3D12Resource);
+
+// SAFETY: D3D12 resources are free-threaded, and it is only dropped.
+unsafe impl Send for LastHold {}
+
 impl Deferred {
+    /// The buffers and textures nothing but this recording holds any more go
+    /// to the reaper, and so do its upload buffers of no bucket: freeing them
+    /// here held the thread that reset the list for up to 46 ms.
+    fn hand_over_resources(&mut self) {
+        // (Their bytes are taken off by [`Deferred::clear`].)
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        let last = self.kept_resources.extract_if(.., |r| references(r) == 1);
+        let last = self.uploads.drain(..).chain(last).map(|r| {
+            // SAFETY: a live resource.
+            let desc = unsafe { r.GetDesc() };
+            let texels = desc.Width * u64::from(desc.Height) * u64::from(desc.DepthOrArraySize);
+            (LastHold(r), if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER { desc.Width } else { 4 * texels })
+        });
+        crate::renderopt::hand_over(last.collect());
+    }
+
+    /// The title buffers' copies nothing but this recording holds any more
+    /// go to the reaper; its other references to copies are dropped here.
+    /// Freeing the card memory of a burst of them on the thread that resets
+    /// the list held the frame for 30 to 45 ms.
+    fn hand_over_copies(&mut self) {
+        // A count of 1 is this reference. Two lists letting go at once can
+        // both see 2, and the later one then frees the copy itself.
+        let mut last = Vec::new();
+        let mut let_go = |copy: std::sync::Arc<crate::shadow::Shadow>| {
+            if std::sync::Arc::strong_count(&copy) == 1 {
+                let bytes = copy.held_bytes();
+                last.push((copy, bytes));
+            }
+        };
+        for step in self.copies.drain(..) {
+            match step {
+                Step::Refresh(copy, ..) | Step::GpuWrite(copy, ..) | Step::Exact(copy, ..) => let_go(copy),
+                other => drop(other),
+            }
+        }
+        self.copies_held.drain().for_each(|(_, copy)| let_go(copy));
+        crate::renderopt::hand_over(last);
+    }
+
     fn note_gpu_write(&mut self, address: usize, len: usize) {
         let end = address.saturating_add(len);
         if address >= end {
@@ -7588,6 +7641,7 @@ impl Deferred {
             pool_uploads,
             upload_bytes,
             kept,
+            kept_resources,
             kept_ids,
             copies_held,
             held,
@@ -7614,6 +7668,8 @@ impl Deferred {
         } = self;
         ALIVE[6].fetch_sub((uploads.len() + pool_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
+        // (Emptied by `hand_over_copies`, as `uploads` by
+        // `hand_over_resources`, where this was called from.)
         reuse_capped_vec(copies, BATCH_KEEP_BYTES);
         gpu_writes.reuse();
         uploads.reuse();
@@ -7621,6 +7677,7 @@ impl Deferred {
         give_pool_uploads(pool_uploads);
         *upload_bytes = 0;
         kept.reuse();
+        kept_resources.reuse();
         kept_ids.reuse();
         reuse_capped_map(copies_held, BATCH_KEEP_BYTES);
         held.reuse();
@@ -7665,6 +7722,8 @@ fn clear_deferred(field: &Mutex<Deferred>, held_lately: &HeldLately) {
         }
         std::mem::take(&mut *deferred)
     };
+    retired.hand_over_copies();
+    retired.hand_over_resources();
     retired.clear();
     std::mem::swap(&mut *field.lock().unwrap_or_else(|e| e.into_inner()), &mut retired);
 }
@@ -16210,6 +16269,9 @@ impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
         return_card_constants(&self.card_constants);
+        let deferred = self.deferred.get_mut().unwrap_or_else(|e| e.into_inner());
+        deferred.hand_over_copies();
+        deferred.hand_over_resources();
     }
 }
 
@@ -17502,6 +17564,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.pool_uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.kept_resources.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
@@ -18442,10 +18505,13 @@ impl HostList {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<windows::core::IUnknown>()
-        {
-            deferred.kept.push(object);
+        if !deferred.kept_ids.insert(object.as_raw() as usize) {
+            return;
+        }
+        if is_resource(object) {
+            deferred.kept_resources.extend(object.cast::<ID3D12Resource>());
+        } else {
+            deferred.kept.extend(object.cast::<windows::core::IUnknown>());
         }
     }
 
