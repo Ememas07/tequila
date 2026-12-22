@@ -25,20 +25,21 @@
 //   translation reads that texture with; here they are one pass with that flag (half the code).
 // - The console lane of a host lane is taken from the wave's first SV_GroupIndex (aligned to 32) plus the
 //   lane, in place of the translation's LDS counter, store, barrier and atomic. Each host wave of 32 still
-//   holds 32 consecutive console lanes, so every quad (the derivative source of the SampleGrad calls) is the
-//   same four pixels.
+//   holds 32 consecutive console lanes.
 // - The 9-tap loop takes its signed offsets from two packed constants in the original order.
-// Where outputs may differ from the translation: the derivative reads (QuadReadLaneAt) of a quad whose lanes
-// do not all run them, as in the translation (a lane that left the 9-tap loop early or took the other path).
-// The values read from such a lane are whatever its register holds, in the translation too. Quads that
-// straddle the two console copies (one lane bit-clear, one bit-set) now run the reads with every lane live.
+// - The point reads of t2, t3 and t4 take level 0 outright. The console samples them with implicit
+//   derivatives (SampleGrad of quad differences in the translation), which with point filters and no
+//   anisotropy only choose a level, and these textures have one: every texture seen made in their formats and
+//   sizes (960x540, 1112x624, 1440x812) has one, and the passes that write them store at full size only. A
+//   gradient costs four more operands a read and the six quad reads of the jitter, in a pass whose lanes
+//   mostly wait for the texture unit.
 //
-// Original replacement checked offline on an RTX 4080 against the runtime translation
+// Original replacement (with the gradients) checked offline on an RTX 4080 against the runtime translation
 // (W6 cache, both variants, and this tree's translator): the same inputs
 // (random textures with mips, constants, biases, both copies, sky, 4-tap, 9-tap and froxel fallbacks,
 // height-fog blend), 256x128 pixels, several seeds. Every pixel of a quad whose four lanes take the same path
 // is bit-identical; every pixel that differs (also on fully random data) is in a quad whose lanes take
-// different paths at the derivative reads.
+// different paths at the derivative reads, which are gone now.
 //
 // Original DXIL (dxc -dumpbin), translation (W6 cache 1,770 / this tree 1,655 instructions) -> 713 instructions,
 // 100 -> 51 memory reads (texture 60 -> 27, raw 26 -> 15, cbuffer 14 -> 9), 1 -> 0 barriers, 60 -> 18 quad
@@ -85,13 +86,6 @@ ByteAddressBuffer tables : register(t252, space1);
 
 SamplerState s0 : register(s0, space0);
 SamplerState s1 : register(s1, space0);
-
-// Coarse quad derivatives as the translation forms them: (lane 1 - lane 0, lane 2 - lane 0).
-float2 quad_grad(float v)
-{
-    float a = QuadReadLaneAt(v, 0u);
-    return float2(QuadReadLaneAt(v, 1u) - a, QuadReadLaneAt(v, 2u) - a);
-}
 
 // The console's multiply where 0 * anything is 0 (`v_mul_legacy`).
 float legacy_mul(float a, float r)
@@ -217,13 +211,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             }
         }
 
-        // Row-major quad layout: lanes 4k..4k+3 share y and step x by +1, so
-        // quad_grad(u) = (scale.x, 2*scale.x) and quad_grad(v) = (0, 0).
-        // Compute only the jitter gradients (6 QuadReadLaneAt instead of 12, 4 floats instead of 8).
-        const float2 du = float2(scale.x, scale.x + scale.x);
         const float thr = asfloat(rawView.Load(56u + b128));
-        const float2 gHx = quad_grad(hx);
-        const float2 gHy = quad_grad(hy);
         const bool notFar = !(thr < Z); // fcmp uge, matching NaN thr handling
         // Issue all four independent depth samples before testing any result.
         float depths[4];
@@ -233,9 +221,7 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             const bool right = (i == 1u) || (i == 2u);
             const bool bot = i >= 2u;
             const float2 tp = float2(right ? (u + hx) : (u - hx), bot ? (v - hy) : (v + hy));
-            const float2 gx = right ? (du + gHx) : (du - gHx);
-            const float2 gy = bot ? -gHy : gHy;
-            depths[i] = lowZ.SampleGrad(s1, tp, float2(gx.x, gy.x), float2(gx.y, gy.y)).x;
+            depths[i] = lowZ.SampleLevel(s1, tp, 0.0f).x;
         }
 
         // Both tap paths use the same exposure, including the froxel fallback.
@@ -262,42 +248,30 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             if (passed[0])
             {
                 const float2 tp = float2(u - hx, v + hy);
-                const float2 gx = du - gHx;
-                const float2 ddx = float2(gx.x, gHy.x);
-                const float2 ddy = float2(gx.y, gHy.y);
-                sumI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
-                sumT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                sumI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                sumT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
             }
             if (passed[1])
             {
                 const float2 tp = float2(u + hx, v + hy);
-                const float2 gx = du + gHx;
-                const float2 ddx = float2(gx.x, gHy.x);
-                const float2 ddy = float2(gx.y, gHy.y);
-                const float3 tapI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
-                const float3 tapT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                const float3 tapI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
                 sumI = tapI + sumI;
                 sumT = tapT + sumT;
             }
             if (passed[2])
             {
                 const float2 tp = float2(u + hx, v - hy);
-                const float2 gx = du + gHx;
-                const float2 ddx = float2(gx.x, -gHy.x);
-                const float2 ddy = float2(gx.y, -gHy.y);
-                const float3 tapI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
-                const float3 tapT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                const float3 tapI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
                 sumI = tapI + sumI;
                 sumT = tapT + sumT;
             }
             if (passed[3])
             {
                 const float2 tp = float2(u - hx, v - hy);
-                const float2 gx = du - gHx;
-                const float2 ddx = float2(gx.x, -gHy.x);
-                const float2 ddy = float2(gx.y, -gHy.y);
-                const float3 tapI = lowI.SampleGrad(s1, tp, ddx, ddy).xyz;
-                const float3 tapT = lowT.SampleGrad(s1, tp, ddx, ddy).xyz;
+                const float3 tapI = lowI.SampleLevel(s1, tp, 0.0f).xyz;
+                const float3 tapT = lowT.SampleLevel(s1, tp, 0.0f).xyz;
                 sumI = tapI + sumI;
                 sumT = tapT + sumT;
             }
@@ -312,8 +286,6 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         {
             float3 sumT = float3(0.0f, 0.0f, 0.0f);
             float3 sumI = float3(0.0f, 0.0f, 0.0f);
-            const float2 ddx = float2(du.x, 0.0f);
-            const float2 ddy = float2(du.y, 0.0f);
             [loop]
             for (uint shift = 0; (shift < 18u) & (count != 4u); shift += 2u)
             {
@@ -321,11 +293,11 @@ void main(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                 const float ofy = float(int(TAP_Y << shift) >> 30);
                 precise float pu = mad(texel.x, ofx, u);
                 precise float pv = mad(texel.y, ofy, v);
-                const float s = lowZ.SampleGrad(s1, float2(pu, pv), ddx, ddy).x;
+                const float s = lowZ.SampleLevel(s1, float2(pu, pv), 0.0f).x;
                 if (abs(s - Z) < 0.25f * max(K_EPS5, s))
                 {
-                    const float3 tapI = lowI.SampleGrad(s1, float2(pu, pv), ddx, ddy).xyz;
-                    const float3 tapT = lowT.SampleGrad(s1, float2(pu, pv), ddx, ddy).xyz;
+                    const float3 tapI = lowI.SampleLevel(s1, float2(pu, pv), 0.0f).xyz;
+                    const float3 tapT = lowT.SampleLevel(s1, float2(pu, pv), 0.0f).xyz;
                     sumI = tapI + sumI;
                     sumT = tapT + sumT;
                     count += 1u;
