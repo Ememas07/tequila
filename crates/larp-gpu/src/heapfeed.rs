@@ -2383,7 +2383,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         if let Some(w) = want {
             made = w.make();
             if made.is_none() {
-                no_upload_memory();
+                missed(at, to);
                 break;
             }
         }
@@ -2428,7 +2428,7 @@ fn put_outside<W, M>(
                 drop(made.take());
                 made = make(want);
                 if made.is_none() {
-                    no_upload_memory();
+                    missed(at, to);
                     return refused;
                 }
             }
@@ -2804,10 +2804,79 @@ fn waited_long(waited: std::time::Duration) {
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
-/// up (said once).
+/// up (said once). Its writes stay queued for the next submission, or the
+/// heap is not fed.
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
+}
+
+/// Announced ranges `[from, to)` whose bytes did not go up ([`missed`]),
+/// until the next flip announces them again ([`again`]).
+static MISSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Whether [`MISSED`] was told of a range since the last flip took it.
+static ANY_MISSED: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_HEAP_MISSED_AGAIN` (on unless `0`, `off`, `false` or `no`): a range
+/// whose bytes did not go up is announced again ([`MISSED`]). Read once.
+fn missed_again() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_HEAP_MISSED_AGAIN"))
+}
+
+/// No upload memory could be made for the announced `[from, to)`: its bytes
+/// did not go up. The title announces much of the heap once, a material's
+/// constants and an object's records when it writes them, so without
+/// another try the card would keep the old bytes until the title loads the
+/// object again. Counted, and said at 1, 2, 4, 8 ... Called with no lock held.
+#[cold]
+fn missed(from: usize, to: usize) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let again = missed_again();
+    if n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            at = format_args!("{from:#x}"),
+            len = to - from,
+            again,
+            "the fed graphics heap: no upload memory; an announced range did not go up (said at 1, 2, 4, 8 ...; again: at the next flip)"
+        );
+    }
+    if again {
+        MISSED.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
+        ANY_MISSED.store(true, Ordering::Release);
+    }
+}
+
+/// Announces the ranges of [`MISSED`] again. Title memory is never older
+/// than the bytes that were missed, and what the title is still writing
+/// there it announces itself when it is done.
+fn again() {
+    if !ANY_MISSED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let ranges = std::mem::take(&mut *MISSED.lock().unwrap_or_else(|e| e.into_inner()));
+    let left = until_missed(crate::copyback::joined(ranges), |from, to| {
+        written(from, to - from, Event::Flip);
+        ANY_MISSED.load(Ordering::Acquire)
+    });
+    if !left.is_empty() {
+        MISSED.lock().unwrap_or_else(|e| e.into_inner()).extend(left);
+    }
+}
+
+/// `announce` over `ranges` until it answers that a range was missed: there
+/// is no memory still, and that range is noted. Returns those behind it.
+fn until_missed(ranges: Vec<(usize, usize)>, mut announce: impl FnMut(usize, usize) -> bool) -> Vec<(usize, usize)> {
+    let mut ranges = ranges.into_iter();
+    for (from, to) in ranges.by_ref() {
+        if announce(from, to) {
+            break;
+        }
+    }
+    ranges.collect()
 }
 
 /// First fill adapted from ka1qux/clancy-larp 25f21397. The caller owns
@@ -3259,7 +3328,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         match want.make() {
             Some(m) => made = Some(m),
             None => {
-                no_upload_memory();
+                missed(a, end.min(heap_end));
                 return;
             }
         }
@@ -3343,10 +3412,12 @@ pub fn regions(named: &[Region]) {
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
-/// calls): with the check, title memory is compared with what went up, the
+/// calls): what did not go up is announced again ([`again`]). With the
+/// check, title memory is compared with what went up, the
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    again();
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -5272,6 +5343,26 @@ mod coalesce_tests {
         assert_eq!(put_outside((100, 900), all, |_, _, _: &mut Option<()>| Put::Want(()), |()| None), 800);
         let whole = |at, to| (0, Some((at, to)));
         assert_eq!(put_outside((100, 900), whole, |_, _, _: &mut Option<()>| Put::Want(()), |()| None), 0);
+    }
+
+    #[test]
+    fn missed_ranges_are_announced_until_one_is_missed_again() {
+        let ranges = crate::copyback::joined(vec![(500, 600), (100, 200), (150, 300), (800, 900)]);
+        let mut said = Vec::new();
+        let left = until_missed(ranges.clone(), |from, to| {
+            said.push((from, to));
+            false
+        });
+        assert_eq!(said, [(100, 300), (500, 600), (800, 900)]);
+        assert!(left.is_empty());
+        // The one that is missed again is noted by its own announcement.
+        let mut tries = 0;
+        let left = until_missed(ranges, |_, _| {
+            tries += 1;
+            tries == 2
+        });
+        assert_eq!((tries, left), (2, vec![(800, 900)]));
+        assert!(until_missed(Vec::new(), |_, _| unreachable!()).is_empty());
     }
 
     use super::*;
