@@ -1828,6 +1828,11 @@ fn give_up(generator: Generator, why: std::fmt::Arguments) {
     }
 }
 
+/// No swap chain could be made through Streamline.
+pub(crate) fn no_swap_chain() {
+    give_up(Generator::Dlss, format_args!("no swap chain could be made through Streamline"));
+}
+
 fn keep_inputs(boundary: bool, active: u32, shared: bool, requested: u32) -> bool {
     active != 0 || shared || (!boundary && requested != 0)
 }
@@ -3010,6 +3015,13 @@ pub(crate) fn before_resize() {
         crate::streamline::resizing();
         SL_PRESENTS.store(0, Relaxed);
     }
+}
+
+/// The swap chain goes for another one ([`before_resize`] ran): neither
+/// side keeps it. Each is made again when its generator next runs.
+pub(crate) fn let_swap_chain_go() {
+    *held(&PRESENTING) = None;
+    *held(&SL_SIDE) = None;
 }
 
 /// The pacer's wake event (auto-reset, made by the pacer; 0: none), set

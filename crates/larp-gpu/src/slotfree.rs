@@ -90,7 +90,7 @@ const FRAMES: u64 = 3;
 /// them: Streamline's count while it owns the swap chain (and XeFG does not),
 /// else `LARP_SWAP_BUFFERS` (2 to 4, 3 when unset or unreadable).
 pub(crate) fn swap_buffers() -> u64 {
-    if !crate::xefg::on() && crate::streamline::active() {
+    if !crate::xefg::on() && crate::streamline::owns_swap_chain() {
         u64::from(crate::streamline::buffers())
     } else {
         static COUNT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();

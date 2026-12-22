@@ -9,7 +9,9 @@
 //! there before the swap chain is made, which is then made through
 //! Streamline's factory and is Streamline's proxy (Present, GetBuffer,
 //! ResizeBuffers and GetCurrentBackBufferIndex go through it), with frame
-//! generation on or off. The integration is Streamline's "manual hooking":
+//! generation on or off; with `LARP_SL_ON_DEMAND=1` only from the first
+//! present frame generation is asked for on ([`takes_swap_chain`]). The
+//! integration is Streamline's "manual hooking":
 //! the device and queues stay the system's; only the factory, and through
 //! it the swap chain, are Streamline's. Where it is not set up (no files,
 //! another card, an old driver) the swap chain is the system's, Reflex is
@@ -38,7 +40,7 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::IDXGIFactory2;
@@ -338,6 +340,58 @@ pub fn active() -> bool {
     matches!(API.get(), Some(Ok(_)))
 }
 
+/// `LARP_SL_ON_DEMAND=1` (off by default): the swap chain is the system's
+/// own until DLSS frame generation is asked for. One made through Streamline
+/// is a proxy, and with frame generation off too each picture goes to a
+/// texture of the proxy's first and from there, on a queue of Streamline's
+/// that ours is held in step with, to the screen's buffer (section 18 of the
+/// DLSS-G guide, which has the swap chain made again at each change for
+/// that). The low latency mode and its markers do not go through it.
+fn on_demand() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SL_ON_DEMAND").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The swap chain in use, or being made, is the system's own although
+/// Streamline is set up ([`on_demand`]). Written under the presenter's lock.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+const fn plain(on_demand: bool, set_up: bool, wanted: bool) -> bool {
+    on_demand && set_up && !wanted
+}
+
+/// Whether the swap chain is Streamline's proxy.
+pub(crate) fn owns_swap_chain() -> bool {
+    active() && !PLAIN.load(Relaxed)
+}
+
+/// A swap chain is about to be made: whether through Streamline. One that
+/// is stays so for the run.
+pub(crate) fn takes_swap_chain() -> bool {
+    let plain = plain(on_demand(), active(), crate::dlssfg::dlss_wanted());
+    PLAIN.store(plain, Relaxed);
+    if on_demand() {
+        tracing::info!(proxy = !plain, "Streamline: the swap chain is its proxy only for DLSS frame generation (LARP_SL_ON_DEMAND)");
+    }
+    !plain
+}
+
+/// Whether DLSS frame generation is asked for and the swap chain is the
+/// system's own: it has to be made again, through Streamline.
+pub(crate) fn wants_swap_chain() -> bool {
+    PLAIN.load(Relaxed) && crate::dlssfg::dlss_wanted()
+}
+
+/// The swap chain could not be made. Through Streamline the one before may
+/// still be on its way out: the next presents try again, and after thirty
+/// the picture goes before the generated ones.
+pub(crate) fn swap_chain_refused() {
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    if on_demand() && owns_swap_chain() && REFUSED.fetch_add(1, Relaxed) == 30 {
+        crate::dlssfg::no_swap_chain();
+    }
+}
+
 /// Swap-chain buffer count when Streamline owns the swap chain.
 /// Defaults to 2 (proven to engage RTX 50 flip metering); `LARP_SL_BUFFERS`
 /// overrides within `2..=8` for diagnostics.
@@ -372,6 +426,7 @@ pub(crate) fn init(device: &ID3D12Device) {
     load_dlss_int8();
     let found = API.get_or_init(|| load(device));
     match found {
+        Ok(_) if on_demand() => tracing::info!("Streamline: on; DLSS frame generation and Reflex go through it"),
         Ok(_) => tracing::info!(
             "Streamline: on; DLSS frame generation and Reflex go through it, the swap chain is its proxy"
         ),
@@ -1514,6 +1569,16 @@ mod tests {
         assert!(!extent_fits(1707, 960, at(0, 0, 0, 960)), "empty width");
         assert!(!extent_fits(1707, 960, at(0, 0, 1707, 0)), "empty height");
         assert!(!extent_fits(u64::from(u32::MAX), u32::MAX, at(u32::MAX, u32::MAX, u32::MAX, u32::MAX)), "no overflow");
+    }
+
+    #[test]
+    fn the_swap_chain_is_the_systems_own_until_frame_generation_is_asked_for() {
+        assert!(super::plain(true, true, false));
+        assert!(!super::plain(true, true, true));
+        for wanted in [false, true] {
+            assert!(!super::plain(false, true, wanted), "without the switch always the proxy");
+            assert!(!super::plain(true, false, wanted), "no Streamline to leave out");
+        }
     }
 
     #[test]

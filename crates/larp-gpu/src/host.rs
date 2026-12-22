@@ -20370,7 +20370,7 @@ fn plain_buffers(raw: Option<&str>) -> u32 {
 }
 
 fn buffers() -> u32 {
-    if !crate::xefg::on() && crate::streamline::active() {
+    if !crate::xefg::on() && crate::streamline::owns_swap_chain() {
         crate::streamline::buffers()
     } else {
         static COUNT: OnceLock<u32> = OnceLock::new();
@@ -20654,11 +20654,15 @@ struct Presenter {
     paced: std::collections::VecDeque<u64>,
     hwnd: HWND,
     meter: Meter,
+    /// Another one takes its place at once: the meter's reports go on.
+    replaced: bool,
 }
 
 impl Drop for Presenter {
     fn drop(&mut self) {
-        METER_REPORTS.finish(METER_REPORT_FLUSH);
+        if !self.replaced {
+            METER_REPORTS.finish(METER_REPORT_FLUSH);
+        }
     }
 }
 
@@ -21391,11 +21395,15 @@ impl Host {
         if WINDOW_LOST.load(Ordering::Acquire) {
             return None;
         }
+        if crate::streamline::wants_swap_chain() {
+            self.let_presenter_go(&mut presenter);
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
+                    crate::streamline::swap_chain_refused();
                     return None;
                 }
             };
@@ -21636,7 +21644,7 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
-                let streamline = !xefg && crate::streamline::active();
+                let streamline = !xefg && crate::streamline::owns_swap_chain();
                 let paced = paced_in_flight(streamline, xefg);
                 match paced {
                     Some(most) => pace_presents(&mut p.paced, most),
@@ -21693,6 +21701,35 @@ impl Host {
         unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency().ok() }.filter(|&f| f > 0)
     }
 
+    /// DLSS frame generation is asked for and the swap chain is not
+    /// Streamline's yet (`LARP_SL_ON_DEMAND`). A window has one at a time:
+    /// the old one goes first, and before it all that names it or its buffers.
+    fn let_presenter_go(&self, presenter: &mut Option<Presenter>) {
+        let Some(p) = presenter.as_mut() else { return };
+        settle_now(WHY_SYNC);
+        invalidate_target_views();
+        crate::dlssfg::before_resize();
+        crate::framewarp::before_resize();
+        crate::dlssfg::let_swap_chain_go();
+        p.replaced = true;
+        let chain = p.swap_chain.clone();
+        // SAFETY: a fence of our own behind the last present on our queue
+        // (without an event the call waits for it); then the last reference
+        // of ours to the swap chain, given back by hand for its count.
+        let left = unsafe {
+            if let Ok(fence) = self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE)
+                && self.queues[crate::queues::GRAPHICS].Signal(&fence, 1).is_ok()
+            {
+                let _ = fence.SetEventOnCompletion(1, HANDLE::default());
+            }
+            *presenter = None;
+            let chain = chain.into_raw();
+            let calls = *chain.cast::<*const windows::core::IUnknown_Vtbl>();
+            ((*calls).Release)(chain)
+        };
+        tracing::info!(left, "swap chain: given back (left: references still held, 0 expected), made again for DLSS frame generation");
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -21713,7 +21750,7 @@ impl Host {
             let plain = factory.clone();
             // Intel's XeSS frame generation swap chain when requested (`LARP_XESS_FG=2..4`);
             // otherwise Streamline's factory proxy, else our plain swap chain.
-            if !crate::xefg::on() {
+            if !crate::xefg::on() && crate::streamline::takes_swap_chain() {
                 if let Some(proxy) = crate::streamline::upgrade_factory(&factory) {
                     factory = proxy;
                 }
@@ -21805,15 +21842,18 @@ impl Host {
                 (u64::from(width) << 32) | u64::from(height),
                 Ordering::Release,
             );
-            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            let again = SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel) == hwnd.0 as usize;
             crate::pacing::outputrate::note_window(hwnd.0 as usize);
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
-            // windowed was requested via settings or LARP_DISPLAY_MODE.
+            // windowed was requested via settings or LARP_DISPLAY_MODE. A
+            // window that had a swap chain before stays as it is.
             let asked = DISPLAY_ASKED.load(Ordering::Acquire);
             let env_mode = std::env::var("LARP_DISPLAY_MODE").ok();
-            if startup_borderless(asked, env_mode.as_deref()) {
+            if again {
+                tracing::info!("display mode: as it was");
+            } else if startup_borderless(asked, env_mode.as_deref()) {
                 let _ = PostMessageW(
                     Some(hwnd),
                     WM_APP_BORDERLESS,
@@ -21846,6 +21886,7 @@ impl Host {
                 paced: std::collections::VecDeque::new(),
                 hwnd,
                 meter: Meter::new(),
+                replaced: false,
             })
         }
     }
