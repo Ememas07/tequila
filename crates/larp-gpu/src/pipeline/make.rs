@@ -2904,38 +2904,6 @@ fn wait_for_cache_probe(began: Instant) -> bool {
     false
 }
 
-fn cache_dir() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
-}
-
-// Count only top-level files, without opening their contents. An incomplete
-// estimate must not authorize a potentially expensive probe.
-fn cache_bytes(dir: &std::path::Path) -> Option<u64> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(0),
-        Err(_) => return None,
-    };
-    let mut bytes = 0u64;
-    for (i, entry) in entries.enumerate() {
-        if i >= 65_536 {
-            return None;
-        }
-        let metadata = entry.ok()?.metadata().ok()?;
-        if metadata.is_file() {
-            bytes = bytes.checked_add(metadata.len())?;
-        }
-    }
-    Some(bytes)
-}
-
-const RAM_MARGIN: u64 = 512 << 20;
-
-fn fits_in_ram(available: Option<u64>, cache: Option<u64>) -> bool {
-    let required = cache.and_then(|n| n.checked_add(RAM_MARGIN));
-    matches!((available, required), (Some(avail), Some(needed)) if avail >= needed)
-}
-
 /// Include both the title's creation calls and the subsequent host wait in
 /// the first cache check, even if the initial menu queue drained earlier.
 pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
@@ -2957,14 +2925,6 @@ pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
                 feeder();
                 WARMING_CACHE.store(true, Ordering::Relaxed);
                 let _warming = Warming;
-                if !drivercache::warm_mapped() {
-                    let cache = cache_dir().and_then(|dir| cache_bytes(&dir));
-                    let available = avail_memory_headroom().map(|(_, phys)| phys);
-                    if !fits_in_ram(available, cache) {
-                        tracing::info!(?available, ?cache, "driver shader cache: skipping startup probe under RAM pressure");
-                        return;
-                    }
-                }
                 PROBING_CACHE.store(true, Ordering::Release);
                 WARMING_CACHE.store(false, Ordering::Relaxed);
                 let began = Instant::now();
@@ -5636,15 +5596,10 @@ mod tests {
     }
 
     #[test]
-    fn startup_cache_requires_known_ram_and_feeds_through_the_probe() {
+    fn the_watchdog_is_fed_through_the_startup_probe() {
         assert!(!cache_needs_watchdog(false, false));
         assert!(cache_needs_watchdog(true, false));
         assert!(cache_needs_watchdog(false, true));
-        assert!(fits_in_ram(Some(GIB + RAM_MARGIN), Some(GIB)));
-        assert!(!fits_in_ram(Some(GIB + RAM_MARGIN - 1), Some(GIB)));
-        assert!(!fits_in_ram(None, Some(0)));
-        assert!(!fits_in_ram(Some(u64::MAX), Some(u64::MAX)));
-        assert!(!fits_in_ram(Some(u64::MAX), None));
     }
 
     #[test]

@@ -353,8 +353,14 @@ fn in_driver_cache(path: &str, resolved: Option<&str>) -> bool {
     path.contains("\\nvidia\\dxcache\\") || resolved.is_some_and(|dir| path.starts_with(dir))
 }
 
+/// The folder of the driver's shader cache: the one this program's driver profile names
+/// (`crate::nvprofile`), else the driver's own, which every program shares and which can hold tens
+/// of gigabytes that this process never maps.
 fn cache_dir() -> Option<std::path::PathBuf> {
-    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache"))
+    match crate::nvprofile::profile_dxcache() {
+        Some(dir) => Some(dir.to_owned()),
+        None => Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("NVIDIA").join("DXCache")),
+    }
 }
 
 // read_dir follows the same directory junction as final_nt_path. Its NT
@@ -405,7 +411,7 @@ fn fits_in_ram(available: Option<u64>, cache: Option<u64>) -> bool {
 }
 
 /// `\Device\HarddiskVolumeN\...\` (lowercase, trailing backslash) of the
-/// folder `%LOCALAPPDATA%\NVIDIA\DXCache` finally resolves to, once. The
+/// folder [`cache_dir`] finally resolves to, once. The
 /// system follows junctions and symlinks while opening (a reparse loop just
 /// fails to open), and this only widens which mapped views count. It never
 /// deletes or writes anything there; a trim only drops pages from our working set.

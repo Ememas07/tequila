@@ -50,6 +50,7 @@
 
 use std::ffi::{OsString, c_void};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::OnceLock;
 
 /// NVAPI's driver settings functions, by their numbers for
 /// `nvapi_QueryInterface` (`nvapi_interface.h`).
@@ -341,6 +342,21 @@ fn dxcache_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     Some(local.join("larp").join("dxcache"))
 }
 
+/// The folder of the driver's disk cache this program's profile named when this process read it
+/// ([`write`]): where the driver keeps it, for `crate::drivercache`. Read whether or not
+/// `LARP_CACHE_DIR` is set: the launcher sets it for the game alone, after `larp nvprofile` wrote
+/// the folder. `None`: the driver's own folder.
+static PROFILE_DXCACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+pub(crate) fn profile_dxcache() -> Option<&'static Path> {
+    PROFILE_DXCACHE.get()?.as_deref()
+}
+
+/// The folder a profile names, where it is one.
+fn named_folder(path: Option<String>) -> Option<PathBuf> {
+    path.map(PathBuf::from).filter(|path| path.is_absolute())
+}
+
 fn normalize_dxcache_dir(raw: &str) -> Result<(String, char), String> {
     if raw.is_empty() {
         return Err("DXCache directory path cannot be empty".to_owned());
@@ -568,6 +584,10 @@ fn write(api: &Api) -> Result<Done, Refused> {
     } else {
         ok(found, "NvAPI_DRS_FindApplicationByName")?;
     }
+
+    // (Before anything is written: a write counts from the next start on.)
+    let folder = if added { None } else { get_wstring(api, session.handle, profile, SHADER_DISK_CACHE_PATH_SETTING).ok().flatten() };
+    let _ = PROFILE_DXCACHE.set(named_folder(folder));
 
     let mut changed = added;
     let before = get_dword(api, session.handle, profile, SHADER_HEAP_SETTING)?.unwrap_or(0);
@@ -806,6 +826,14 @@ mod tests {
         assert_eq!(dxcache_dir(env(&[("LARP_CACHE_DIR", "")])), None);
         assert_eq!(dxcache_dir(env(&[])), None);
         assert_eq!(dxcache_dir(env(&[("LOCALAPPDATA", "")])), None);
+    }
+
+    #[test]
+    fn only_a_folder_named_in_full_is_the_profile_s() {
+        assert_eq!(named_folder(Some(r"C:\fixture\larp\dxcache".into())), Some(PathBuf::from(r"C:\fixture\larp\dxcache")));
+        for other in [None, Some(String::new()), Some("dxcache".into())] {
+            assert_eq!(named_folder(other), None);
+        }
     }
 
     #[test]
