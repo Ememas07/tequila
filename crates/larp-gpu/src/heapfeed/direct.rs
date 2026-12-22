@@ -526,7 +526,8 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// write in place decided while `CUT > EXECUTED` would be stamped
 /// `CUT + 1` ("first seen by N+1") yet land in card memory ahead of
 /// submission N's GPU reads, tearing across them; while the window is open
-/// every write falls back to its queued copy instead.
+/// every write falls back to its queued copy instead (but see
+/// [`post_cut_by_marks`]).
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
 // A successful three-queue probe at a drain proves GPU completion through
@@ -742,7 +743,7 @@ pub(super) fn place<R>(
     let lane = &state.lanes[index];
     let writing = lane.enter(&state.epoch);
     let cut = CUT.load(Acquire);
-    let post_cut = EXECUTED.load(Acquire) != cut;
+    let post_cut = EXECUTED.load(Acquire) != cut && !post_cut_by_marks();
     let verdict = if post_cut {
         Verdict::InFlight
     } else if locked.pending() {
@@ -851,8 +852,22 @@ pub(super) fn start(heap_len: usize, map: usize) {
     let _ = MARKS.set(Marks::new(heap_len));
 }
 
+/// `LARP_HEAP_DIRECT_POST_CUT` (off by default; `1`, `on`, `true` or `yes`
+/// turns it on): a write between a submission's cut and its execute goes by
+/// its marks, as the same write does right after the execute. They count the
+/// submission as in flight from its cut on, so what it is the first to see and
+/// what its copies still write is queued either way. Off, every write in that
+/// window is queued for the next submission to copy: 5 to 20 % of a frame's
+/// ranges and nine tenths of the queued megabytes (59 runs). The feed's locked
+/// path keeps its rule.
+fn post_cut_by_marks() -> bool {
+    static CHOICE: OnceLock<crate::perf_flags::Explicit> = OnceLock::new();
+    crate::perf_flags::opt_in(&CHOICE, "LARP_HEAP_DIRECT_POST_CUT", "heap feed: writes behind a cut by their marks")
+}
+
 /// Whether a cut submission has not been handed to the card yet (P0,
-/// #5707): writes in place must fall back to their queued copies meanwhile.
+/// #5707): writes in place must fall back to their queued copies meanwhile
+/// (but see [`post_cut_by_marks`]).
 pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
@@ -1127,6 +1142,28 @@ mod tests {
         }
         held.clear();
         assert_eq!(m.conflict_span(3, 3 * SPAN, 10, 10, &held), None);
+    }
+
+    /// What [`super::post_cut_by_marks`] rests on: to the marks a submission is
+    /// in flight from its cut, whether the card has it yet or not.
+    #[test]
+    fn a_submission_cut_and_not_executed_is_in_flight_to_the_marks() {
+        let m = Marks::new(4 * SPAN);
+        m.sent([(0, 4 * SPAN as u64)].into_iter(), 0);
+        // For submission 4: written in place, and by a queued copy it takes.
+        m.wrote(100, 192, 3);
+        m.queued(SPAN, SPAN + 92, 3);
+        m.sent([(SPAN as u64, 92)].into_iter(), 4);
+        assert_eq!(m.check(100, 192, 3, 4), Verdict::InFlight);
+        assert_eq!(m.check(SPAN, SPAN + 92, 3, 4), Verdict::CopyPending);
+        // Written behind its cut: first seen by 5, and held back from 5's cut on.
+        assert_eq!(m.check(2 * SPAN, 2 * SPAN + 92, 3, 4), Verdict::InPlace);
+        m.wrote(2 * SPAN, 2 * SPAN + 92, 4);
+        assert_eq!(m.check(2 * SPAN, 2 * SPAN + 92, 3, 4), Verdict::InPlace);
+        assert_eq!(m.check(2 * SPAN, 2 * SPAN + 92, 4, 5), Verdict::InFlight);
+        for s in 0..3 {
+            assert_eq!(m.check(s * SPAN, s * SPAN + 192, 5, 5), Verdict::InPlace);
+        }
     }
 
     #[test]
