@@ -13,6 +13,12 @@
 //! heavy lists eventually grow every allocator in the pool. Release an
 //! idle allocator after 600 resets on Wine or 512 on native Windows,
 //! at most once per frame, to bound that high-water mark on both drivers.
+//! On native Windows only where memory is short ([`spares_none`]): an
+//! allocator made anew has no memory, and the driver asks the graphics
+//! kernel for it piece by piece in the middle of recordings, under a lock
+//! every other recording waits at. With a nearly full card those requests
+//! took 20-50 ms each, several times a minute (2026-12-21).
+//! ([`prewarm`] has the driver ask for most of it before the title starts.)
 //! `LARP_ALLOCATOR_RETIRE` (formerly `LARP_ALLOCATOR_RESETS`) overrides either default, with zero disabling
 //! age and spike retirement. A separate per-kind limit bounds the idle
 //! stacks across workers. Each worker keeps one idle allocator per kind
@@ -112,6 +118,7 @@ impl Pooled {
         self.recording.store(true, Relaxed);
         self.pins.add_list();
         self.lists.store(self.lists.load(Relaxed).saturating_add(1), Relaxed);
+        holds_one_more();
         true
     }
 
@@ -126,6 +133,7 @@ impl Pooled {
 
 impl Drop for Pooled {
     fn drop(&mut self) {
+        HELD[0].fetch_sub(u64::from(*self.lists.get_mut()), Relaxed);
         COUNTS[ALIVE].fetch_sub(1, Relaxed);
     }
 }
@@ -345,13 +353,40 @@ static FREE: std::sync::LazyLock<[Pool; 3]> = std::sync::LazyLock::new(|| {
     IDLE.each_ref().map(|idle| Pool::ring(idle, pool_limits().idle))
 });
 
-/// Defer driver work on callers that may be recording. The submit reaper
-/// already owns completed leases off the recording path (host/submit_workers.rs).
-/// Its name is only a scheduling hint. A caller fallback still defers reset.
+/// Defer driver work on callers that may be recording. The threads that land
+/// submissions and reap what they held record nothing (`crate::host`'s lander,
+/// host/submit_workers.rs, host/completion_reaper.rs): they reset at once, for
+/// an allocator that waits for its reset keeps the driver's command memory of
+/// every list it had, and what the pool then lacks a recording thread asks the
+/// graphics kernel for. A caller fallback still defers reset.
 fn lazy_reset() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_ALLOCATOR_LAZY_RESET"))
-        && std::thread::current().name() != Some("larp-submit-reap")
+    *ON.get_or_init(|| crate::optimization("LARP_ALLOCATOR_LAZY_RESET")) && !REAPS.get()
+}
+
+thread_local! {
+    /// This thread is a reaper: it records nothing.
+    static REAPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread only lands submissions or lets go of what they held.
+pub(crate) fn on_a_reaper() {
+    REAPS.set(true);
+}
+
+/// Lists opened on allocators not reset since, and the most of them at once:
+/// what NVIDIA's driver holds command memory for ([`prewarm`]).
+static HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn holds_one_more() {
+    HELD[1].fetch_max(HELD[0].fetch_add(1, Relaxed) + 1, Relaxed);
+}
+
+/// The lists whose command memory is held, the most at once since the last
+/// call, and the allocators alive.
+pub(crate) fn held() -> [u64; 3] {
+    let now = HELD[0].load(Relaxed);
+    [now, HELD[1].swap(now, Relaxed), COUNTS[ALIVE].load(Relaxed)]
 }
 
 /// About fifteen seconds for an allocator reset every frame at 40 FPS.
@@ -362,20 +397,31 @@ fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
     asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { RETIRE_AFTER_NATIVE })
 }
 
-/// A zero limit disables retirement.
-fn retire_after() -> u32 {
-    static AFTER: OnceLock<u32> = OnceLock::new();
+/// The resets after which an allocator is due, and whether it goes then
+/// however much memory there is. A zero limit disables retirement.
+fn retire_after() -> (u32, bool) {
+    static AFTER: OnceLock<(u32, bool)> = OnceLock::new();
     *AFTER.get_or_init(|| {
         let asked = std::env::var("LARP_ALLOCATOR_RETIRE").or_else(|_| std::env::var("LARP_ALLOCATOR_RESETS")).ok();
-        let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
+        let wine = crate::host::on_wine();
+        let after = retirement_limit(asked.as_deref(), wine);
+        let always = wine || asked.is_some_and(|s| s.trim().parse::<u32>().is_ok());
         if after != 0 {
             tracing::info!(
+                always,
                 "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
-                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RETIRE; 0 keeps them for good)"
+                 gives back the command buffers it keeps for it; unless `always`, only where RAM or the card's memory is \
+                 short (LARP_ALLOCATOR_RETIRE; 0 keeps them for good)"
             );
         }
-        after
+        (after, always)
     })
+}
+
+/// Whether a due allocator is released: `always`, or where RAM is short or
+/// the card's budget is a small one.
+fn spares_none(always: bool, low_ram: bool, tight: impl FnOnce() -> bool) -> bool {
+    always || low_ram || tight()
 }
 
 /// The frame an allocator was last retired in: one a frame at most, so the
@@ -390,7 +436,7 @@ fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
 /// Whether `pooled`, with no lease and no thread, is to be released now
 /// rather than reset and kept.
 fn retires(pooled: &Pooled, spiked: bool) -> bool {
-    let after = retire_after();
+    let (after, always) = retire_after();
     if after == 0 {
         return false;
     }
@@ -403,7 +449,8 @@ fn retires(pooled: &Pooled, spiked: bool) -> bool {
             return false;
         }
     }
-    claim_retirement(&RETIRED_AT, crate::queue::presented())
+    spares_none(always, crate::heaps::low_ram(), crate::cardmem::tight_budget)
+        && claim_retirement(&RETIRED_AT, crate::queue::presented())
 }
 
 /// Pools an allocator no lease and no thread holds,
@@ -437,6 +484,7 @@ fn reset(pooled: &Arc<Pooled>) {
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
+    HELD[0].fetch_sub(u64::from(pooled.lists.swap(0, Relaxed)), Relaxed);
     COUNTS[RESET].fetch_add(1, Relaxed);
 }
 
@@ -684,6 +732,22 @@ mod tests {
     }
 
     #[test]
+    fn command_memory_ahead_is_for_pcs_with_ram_to_spare() {
+        let of = |gib: u64| lists_ahead(Some(gib << 30));
+        assert_eq!((lists_ahead(None), of(4), of(11)), (0, 0, 0));
+        assert_eq!((of(12), of(23), of(24), of(100)), (800, 800, 3_000, 3_000));
+        assert!([800, 3_000].iter().all(|n: &u32| n.is_multiple_of(AHEAD_EACH)));
+    }
+
+    #[test]
+    fn a_due_allocator_stays_where_there_is_memory_unless_asked_otherwise() {
+        assert!(!spares_none(false, false, || false));
+        assert!(spares_none(false, true, || false));
+        assert!(spares_none(false, false, || true));
+        assert!(spares_none(true, false, || unreachable!("asked for: no look at the card")));
+    }
+
+    #[test]
     fn retirement_allows_one_release_per_frame_even_with_late_callers() {
         let last = AtomicU64::new(u64::MAX);
         assert!(claim_retirement(&last, 0));
@@ -811,6 +875,7 @@ fn take(kind: usize, frame: u64, taken: bool, home: Option<&Arc<Pool>>) -> windo
     pooled.recording.store(true, Relaxed);
     pooled.pins.start(taken);
     pooled.lists.store(1, Relaxed);
+    holds_one_more();
     // SAFETY: new or exclusively removed from an idle slot with Acquire.
     // No other thread can receive a lease until this checkout returns.
     let state = unsafe { &mut *pooled.state.get() };
@@ -820,6 +885,73 @@ fn take(kind: usize, frame: u64, taken: bool, home: Option<&Arc<Pool>>) -> windo
         COUNTS[USED].fetch_add(1, Relaxed);
     }
     Ok(pooled)
+}
+
+/// Lists whose command memory NVIDIA's driver takes before the title starts, by
+/// the RAM that is free then, 0.2 MiB each: those of every frame on its way
+/// hold theirs, 1,870 at the most on a quiet street, and a fight has more.
+fn lists_ahead(free_ram: Option<u64>) -> u32 {
+    match free_ram.map_or(0, |free| free >> 30) {
+        0..12 => 0,
+        12..24 => 800,
+        _ => 3_000,
+    }
+}
+
+/// The lists [`prewarm`] opens on each of its allocators.
+const AHEAD_EACH: u32 = 5;
+
+/// NVIDIA's driver has one pool of command memory for all allocators, in the
+/// PC's memory: it asks the graphics kernel for 1 MiB more, enough for five
+/// lists, whenever a list is opened and nothing is free in it, gets an
+/// allocator's share back at its reset, whatever the kind of the next one, and
+/// gives none of it up (621.14; measured). So
+/// each time a scene had more lists on their way than any before, a thread that
+/// recorded one waited for the kernel, up to 60 ms while playing. Here, on a
+/// thread of its own before the title starts, as many lists are open at once as
+/// a heavy scene has, and the driver has their memory from then on.
+/// `LARP_COMMAND_MEMORY_AHEAD=0` leaves it to the scenes.
+pub(crate) fn prewarm() {
+    if !crate::optimization("LARP_COMMAND_MEMORY_AHEAD") || crate::host::on_wine() {
+        return;
+    }
+    let work = || {
+        let lists = lists_ahead(crate::host::available_physical_ram());
+        let Some(host) = crate::host::host().filter(|h| lists != 0 && h.nr_adapter().is_some_and(|a| a.VendorId == 0x10de)) else { return };
+        let start = std::time::Instant::now();
+        // SAFETY: objects of this thread's own. No list is ever sent, and each
+        // is closed before its allocator takes the next one or is reset.
+        let made = unsafe {
+            (|| -> windows::core::Result<u32> {
+                let kind = KINDS[DIRECT];
+                let first: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &first, None)?;
+                list.Close()?;
+                let mut held = vec![first];
+                let mut opened = 0;
+                while opened < lists {
+                    let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                    for _ in 0..AHEAD_EACH {
+                        list.Reset(&allocator, None)?;
+                        list.Close()?;
+                    }
+                    opened += AHEAD_EACH;
+                    held.push(allocator);
+                }
+                held.iter().try_for_each(|a| a.Reset())?;
+                Ok(opened)
+            })()
+        };
+        match made {
+            Ok(lists) => tracing::info!(
+                lists,
+                ms = start.elapsed().as_millis() as u64,
+                "command memory: the driver has it for this many lists ahead (LARP_COMMAND_MEMORY_AHEAD=0 leaves it to the scenes)"
+            ),
+            Err(error) => tracing::debug!(%error, "command memory: none ahead"),
+        }
+    };
+    let _ = std::thread::Builder::new().name("larp-command-memory".into()).spawn(work);
 }
 
 /// Opens the closed list `list`, of `kind`, for recording on one of this

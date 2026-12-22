@@ -33,6 +33,7 @@ impl<T: Send + 'static> Reaper<T> {
         let worker = Builder::new()
             .name("larp-submit-reap".into())
             .spawn(move || {
+                crate::allocators::on_a_reaper();
                 for item in receive {
                     drop(item);
                 }

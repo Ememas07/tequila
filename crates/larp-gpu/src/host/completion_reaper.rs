@@ -212,6 +212,7 @@ impl Reaper {
     }
 
     fn run(&self) {
+        crate::allocators::on_a_reaper();
         let mut batch = Vec::with_capacity(BATCH);
         let mut pending = self.lock();
         loop {

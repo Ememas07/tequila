@@ -2634,6 +2634,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
     PREWARMED.call_once(|| {
         crate::query::prewarm(8);
         crate::detile_gpu::prewarm();
+        crate::allocators::prewarm();
     });
     Ok(())
 }
@@ -10706,6 +10707,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// process ends it.
 fn lander() {
     frame_thread();
+    crate::allocators::on_a_reaper();
     let _mmcss = boost_mmcss_games();
     let mut landed = Vec::new();
     loop {
