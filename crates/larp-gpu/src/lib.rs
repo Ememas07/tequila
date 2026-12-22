@@ -55,6 +55,11 @@ pub(crate) mod raw_shadows;
 pub(crate) mod rrdecode;
 #[allow(dead_code)]
 pub(crate) mod rrhit;
+// Beer RR: the evaluate side (boot frame, surface chain, guides, deferred RR
+// evaluate) is ported but not yet driven by Tequila's frame loop; rrtitle
+// refuses to arm with `runtime_not_wired`, so most of this stays unused.
+#[allow(dead_code)]
+pub mod rrraw;
 mod pix;
 mod made;
 mod heaps;

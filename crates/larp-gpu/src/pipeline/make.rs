@@ -5845,6 +5845,7 @@ mod tests {
             quad: OnceLock::new(),
             unpromoted: OnceLock::new(),
             quad_unpromoted: OnceLock::new(),
+            rr_raw: OnceLock::new(),
         })
     }
 

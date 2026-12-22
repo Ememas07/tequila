@@ -1138,6 +1138,99 @@ pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
     (bits != 0).then(|| unpack_sizes(bits))
 }
 
+/// Whether Ray Reconstruction failed (creation or evaluation) at least once
+/// this boot. Latched; the Beer raw route stays off for the rest of the boot.
+pub(crate) fn rr_broken() -> bool {
+    crate::rr::ever_failed()
+}
+
+/// Whether Ray Reconstruction is actually denoising: wanted, usable, and the
+/// last evaluation was taken by RR rather than SR.
+pub(crate) fn rr_denoising() -> bool {
+    crate::rr::ready() && crate::rr::took_rr_last()
+}
+
+/// The live render and output sizes of the running upscaler.
+pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
+    dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh]))
+}
+
+/// The live render size used by the raw reflection route.
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    dispatch_sizes().map(|[rw, rh, _, _]| [rw, rh])
+}
+
+/// A left-handed, row-vector perspective projection (`w = +z`), as the RR
+/// feature wants it for the raw reflection route. `None` for degenerate planes.
+#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
+fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, depth_inverted: bool) -> Option<[[f64; 4]; 4]> {
+    const FAR_LIMIT: f64 = 1e30;
+    if !(near.is_finite()
+        && !far.is_nan()
+        && near > 0.0
+        && near < far.min(FAR_LIMIT)
+        && fov.is_finite()
+        && fov > 0.01
+        && fov < 3.1
+        && aspect.is_finite()
+        && aspect > 0.1
+        && aspect < 10.0)
+    {
+        return None;
+    }
+    let sy = 1.0 / (fov * 0.5).tan();
+    let sx = sy / aspect;
+    let (a, b) = match (far >= FAR_LIMIT, depth_inverted) {
+        (false, false) => (far / (far - near), -near * far / (far - near)),
+        (false, true) => (-near / (far - near), near * far / (far - near)),
+        (true, false) => (1.0, -near),
+        (true, true) => (0.0, near),
+    };
+    let to_clip = [[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, 1.0], [0.0, 0.0, b, 0.0]];
+    to_clip.iter().flatten().all(|v| v.is_finite()).then_some(to_clip)
+}
+
+#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
+fn gpu_camera_matrices(
+    cam: crate::rrhit::GpuCamera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if planes.iter().any(|p| p.is_nan()) || render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    let aspect = if cam.scale[0] > 0.0 && cam.scale[1] > 0.0 {
+        f64::from(cam.scale[1] / cam.scale[0])
+    } else {
+        f64::from(render[0]) / f64::from(render[1])
+    };
+    let to_clip = perspective_lh(near, far, f64::from(fov), aspect, depth_inverted)?;
+    Some([cam.world_to_view_lh, to_clip.map(|row| row.map(|v| v as f32))])
+}
+
+/// Converts the raw trace pose through the same handedness and translation
+/// path as the stock resolve camera (Beer RR). The trace decoder has already
+/// converted the title's origin offset.
+#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
+pub(crate) fn raw_trace_camera_matrices(
+    camera: crate::rrraw::hit::Camera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if (camera.projection[3][2] > 0.0) != depth_inverted {
+        return None;
+    }
+    let scale = [camera.projection[0][0], camera.projection[1][1]];
+    let camera = crate::rrhit::GpuCamera::from_rh_pose(camera.world_to_view, camera.position, scale)?;
+    gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
+}
+
 /// Wait for the actual dispatch size when an upscaler is running.
 pub(crate) fn output_size() -> Option<(u32, u32)> {
     if on() {

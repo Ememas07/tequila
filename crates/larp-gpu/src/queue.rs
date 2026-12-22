@@ -1623,6 +1623,12 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
+/// Counts one present without presenting (tests of present-paced state).
+#[cfg(test)]
+pub(crate) fn record_present_for_test() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Shows the planes' first resources in our window, the later planes laid
 /// over the first (`crate::planes`).
 ///

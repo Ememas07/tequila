@@ -1386,6 +1386,13 @@ pub(crate) struct HostTexture {
     /// in, which holds the views' reads and the copies out of it). None
     /// for a title texture's host copy.
     rest: Option<u32>,
+    /// The last subresource-0 layout a barrier recorded in any list left
+    /// it in, submitted or not: only kept while raw reflections are armed
+    /// (`crate::rrraw`, [`HostTexture::recorded_layout0`]).
+    recorded_layout0: std::sync::atomic::AtomicU32,
+    /// Marks a test copy as lying in the alias pool ([`HostTexture::pooled`]).
+    #[cfg(test)]
+    pooled_for_test: bool,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2118,7 +2125,50 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
+            recorded_layout0: std::sync::atomic::AtomicU32::new(layout),
+            #[cfg(test)]
+            pooled_for_test: false,
         }
+    }
+
+    /// The host copy of a title texture, made in host layout `layout`.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        Self::new(texture, layout)
+    }
+
+    /// As [`HostTexture::new_for_test`], taken to lie in the alias pool.
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new_for_test(texture, layout);
+        copy.pooled_for_test = true;
+        copy
+    }
+
+    /// Whether it lies in the alias pool's heap, where its memory may be
+    /// other members' too. Asked of the resource each time: only the raw
+    /// reflection path (`crate::rrraw`) asks.
+    pub(crate) fn pooled(&self) -> bool {
+        #[cfg(test)]
+        if self.pooled_for_test {
+            return true;
+        }
+        crate::poolheap::pooled(&self.texture)
+    }
+
+    /// A barrier recorded in some list leaves subresources `sub` in host
+    /// layout `layout` (`crate::barriers::stated_layout`): noted when that
+    /// covers subresource 0 ([`HostTexture::recorded_layout0`]).
+    pub(crate) fn note_stated_layout0(&self, sub: [u32; 6], layout: u32) {
+        if layout != crate::barriers::LAYOUT_KEEP && crate::barriers::subresource_in_range(self.shape(), sub, 0) {
+            self.recorded_layout0.store(layout, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The last subresource-0 layout noted by
+    /// [`HostTexture::note_stated_layout0`], the made layout before any.
+    pub(crate) fn recorded_layout0(&self) -> u32 {
+        self.recorded_layout0.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
@@ -3976,6 +4026,29 @@ fn concurrent_placed_misses_share_one_identity() {
     let object = entries[&desc].get().unwrap() as usize;
     drop(entries);
     assert!(!textures().contains(&object));
+}
+
+#[cfg(test)]
+pub(crate) fn texture_at_address_for_test(address: u64, format: u32, flags: u32, size: [u32; 2]) -> This {
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: u64::from(size[0]), height: size[1], depth_or_array_size: 1,
+        mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags,
+    };
+    let mut this = std::ptr::null();
+    let hr = create_at_address(std::ptr::null(), address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this);
+    assert_eq!(hr, S_OK);
+    this
+}
+
+#[cfg(test)]
+pub(crate) fn placed_view_for_test(address: u64, format: u32, size: [u32; 2]) -> This {
+    texture_at(address, &[3, 0, 0, 0, size[0], 0, size[1], 0x10001, format, 1, 0, 0, 0, 0]).expect("a placed view")
+}
+
+#[cfg(test)]
+#[inline(never)]
+pub(crate) fn release_paging_test_texture(this: This) {
+    assert_eq!(resource_release(this), 0);
 }
 
 #[cfg(test)]
