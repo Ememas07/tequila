@@ -1523,6 +1523,16 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
         .unwrap_or((1280, 720))
 }
 
+/// `LARP_UI_PLANE_4K=1` (off unless asked for): the title's UI plane at a 4K
+/// output too, as at every other. The interface is then no part of the
+/// picture that neural rendering works on and frame generation moves. The
+/// layer lays it over that picture instead of the title: under HDR10 it is
+/// as bright as `LARP_HDR_PAPER_WHITE` says.
+pub fn ui_plane_at_4k() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_flag_on(std::env::var("LARP_UI_PLANE_4K").ok().as_deref()))
+}
+
 /// Retail b99f876b: the UI plane (the video settings' `uiOverlay` +0x638 and
 /// `uiResolution` +0x63C, +0x640). With it on, the title makes a second set
 /// of back buffers at that size, draws its interface into it and hands both
@@ -1533,7 +1543,8 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
 /// maps its UI from that size; at 4K it is
 /// off, as the stock budget expects (a flag the title saved from a run at
-/// another size would otherwise stay on). The size is the run's, from its
+/// another size would otherwise stay on), unless [`ui_plane_at_4k`] has it
+/// on. The size is the run's, from its
 /// first apply: the title makes its back buffers once.
 ///
 /// # Safety
@@ -1565,7 +1576,7 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
         }
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !ui_plane_at_4k() => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

@@ -644,6 +644,9 @@ fn patch_backbuffer_budget(
     h: u32,
     ui: Option<(u32, u32)>,
 ) -> bool {
+    // At 4K the title has a UI plane only where it is asked for: with the
+    // buffers of both in the block then.
+    let ui = ui.or_else(|| ((w, h) == (3840, 2160) && larp_hle::settings::ui_plane_at_4k()).then_some((w, h)));
     let Some(size) = backbuffer_budget_for(w, h, ui) else { return false };
     let mut patched = 0;
     for &(rva, opcode, stock) in sites {

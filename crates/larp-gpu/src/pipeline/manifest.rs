@@ -715,6 +715,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SYSDEP_RENDER_PARK",
     "LARP_TTAS_SPIN_CAP",
     "LARP_TURN_LIMIT",
+    "LARP_UI_PLANE_4K",
     "LARP_VEH_FREELIST_GUARD",
     "LARP_VEH_LOCK",
     // LMB v0.8.0 + VODKA v0.9.0-rc.2 runtime-only switches (none change a pipeline description).
