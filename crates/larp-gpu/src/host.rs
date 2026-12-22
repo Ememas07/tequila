@@ -21755,7 +21755,10 @@ impl Host {
                 None
             };
             let copy_src = sl_warped.as_ref().or(direct_warped.as_ref()).unwrap_or(texture);
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            // A plane laid over the picture in light is computed from it.
+            let scene = (over.len() == 1 && crate::planes::in_light(size)).then_some(copy_src);
+            let access = if scene.is_some() { crate::barriers::ACCESS_READ } else { crate::barriers::ACCESS_COPY_SOURCE };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, access);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
@@ -21773,8 +21776,21 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                // (A warped picture is one of ours, in its state of rest.)
+                let warped = match (&sl_warped, &direct_warped) {
+                    (Some(w), _) => Some((w, crate::dlssfg::HUDLESS_REST)),
+                    (None, Some(w)) => Some((w, D3D12_RESOURCE_STATE_COPY_SOURCE)),
+                    (None, None) => None,
+                };
+                let warped = warped.filter(|_| scene.is_some());
+                if let Some((w, rest)) = warped {
+                    list.ResourceBarrier(&[transition(w, rest, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true, scene);
+                }
+                if let Some((w, rest)) = warped {
+                    list.ResourceBarrier(&[transition(w, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, rest)]);
                 }
             }
             let capture = crate::capture::wanted(frame)

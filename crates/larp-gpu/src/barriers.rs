@@ -120,6 +120,8 @@ pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+/// A copy out of a texture and a shader that reads it, both in one list.
+pub(crate) const ACCESS_READ: u32 = ACCESS_COPY_SOURCE | ACCESS_SHADER_RESOURCE;
 const ACCESS_RESOLVE_DEST: u32 = 0x1000;
 const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
@@ -455,7 +457,8 @@ fn other_queue_cannot_reach(layout: u32, compute_list: bool) -> bool {
 /// has are those of the lists submitted, `HostTexture::layouts`), to a
 /// layout in which a list of the layer's may use it with `access`
 /// ([`ACCESS_COPY_SOURCE`], [`ACCESS_COPY_DEST`] or, for a shader of the
-/// layer's that reads it, [`ACCESS_SHADER_RESOURCE`]), and those that take
+/// layer's that reads it, [`ACCESS_SHADER_RESOURCE`], or [`ACCESS_READ`]
+/// for both reads), and those that take
 /// it back: none for a subresource whose layout holds the access. One in
 /// no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
@@ -564,7 +567,8 @@ fn resting_scope(layout: u32, scoped: bool) -> (u32, u32) {
 
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
-/// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+/// [`ACCESS_COPY_DEST`], [`ACCESS_SHADER_RESOURCE`] or [`ACCESS_READ`]) and
+/// back.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     around_resource(texture.as_raw(), sub, layout, access)
 }
@@ -573,6 +577,7 @@ fn around_resource(resource: *mut core::ffi::c_void, sub: [u32; 6], layout: u32,
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        ACCESS_READ => (LAYOUT_GENERIC_READ, SYNC_COPY | SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let (sync, held) = resting_scope(layout, scoped_barriers());

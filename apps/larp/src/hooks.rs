@@ -17,6 +17,13 @@ static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 /// The retail build (1.0.2.1) every hard-coded offset below is for.
 const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
+/// Retail: how bright the title draws white in its interface on an HDR
+/// output, a `u32` of nits. The settings' apply works it out from the peak
+/// brightness, the brightness and the black level (stored at
+/// title+0x2912CC0, within 70 to 1200), and the interface composite's
+/// constants are made with it (title+0x11FE5F).
+const INTERFACE_WHITE: usize = 0x916_2C5C;
+
 fn opt_fence_wait_enabled() -> bool {
     match std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
         Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
@@ -722,7 +729,11 @@ fn patch_backbuffer_budget(
         }
     }
     tracing::info!(ultrawide_ui = ?ui, "hook: back-buffer block of {size:#x} bytes for a {w}x{h} output, {patched} of 2 budgets patched");
-    patched == sites.len()
+    let fits = patched == sites.len();
+    if fits && (w, h) == (3840, 2160) && ui == Some((w, h)) {
+        larp_hle::settings::ui_room_at_4k();
+    }
+    fits
 }
 
 type SlotEnsureFn = unsafe extern "system" fn(usize, u32, usize) -> usize;
@@ -3199,6 +3210,11 @@ pub fn settings(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return;
     };
+    if blake3_hex.eq_ignore_ascii_case(RETAIL_BUILD) {
+        // SAFETY: an aligned `u32` in the data of this exact image (its
+        // hash), mapped at `base` for good.
+        unsafe { larp_gpu::hdr::title_white_at(base + INTERFACE_WHITE) };
+    }
     let f = &m.apply;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.

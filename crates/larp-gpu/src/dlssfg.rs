@@ -119,7 +119,7 @@ const PICTURE_REST: D3D12_RESOURCE_STATES =
 /// the present, where Streamline may read it itself ([`tags_last`]): without
 /// the pixel shader's part of [`PICTURE_REST`], which a compute queue cannot
 /// take it out of.
-const HUDLESS_REST: D3D12_RESOURCE_STATES =
+pub(crate) const HUDLESS_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
 
 /// The state our copies of the planes over the picture are in between the
@@ -367,6 +367,14 @@ fn fsr_version() -> String {
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
+}
+
+/// Whether something asked for makes another picture of the one the title
+/// presents, and an interface drawn into that would go along with it: frame
+/// generation, frame warp or neural rendering. In a plane of its own the
+/// interface stays out of it (`larp_hle::settings::ui_plane_at_4k`).
+pub fn takes_the_interface_along() -> bool {
+    asked() != 0 || crate::xefg::on() || crate::framewarp::active() || crate::dlss::nr::asked()
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -1705,6 +1713,7 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        let scene = (whole && pictures.over.len() == 1).then_some(source);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let finished = self.reap();
@@ -1728,10 +1737,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false, None);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true, scene);
                     }
                 }
                 if crate::overlay::shown() {
@@ -2653,15 +2662,22 @@ fn sl_cover(side: &mut Presenting, window: [u32; 2]) -> Option<ID3D12Resource> {
 /// layer's own panels: the text on them is not to move either. Returns the
 /// buffers read for those, to be kept until the list has run.
 ///
+/// `scene` is that picture as Streamline is given it, of the window's size:
+/// where a plane is laid over it in light (`crate::planes::in_light`), how
+/// much it hides of the picture's codes depends on them.
+///
 /// # Safety
-/// `list` is an open list of ours, and `cover` in its state of rest in it.
+/// `list` is an open list of ours, and `cover` and `scene` in their state of
+/// rest in it.
 unsafe fn record_cover(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
     cover: &ID3D12Resource,
     window: [u32; 2],
     over: &[Over],
+    scene: Option<&ID3D12Resource>,
 ) -> Vec<ID3D12Resource> {
+    let scene = scene.filter(|_| over.len() == 1 && crate::planes::in_light(window));
     let (mut read, mut unread) = (Vec::new(), Vec::new());
     for (plane, _) in over {
         let (there, back) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -2674,8 +2690,14 @@ unsafe fn record_cover(
     let panels = unsafe {
         list.ResourceBarrier(&[transition(cover, HUDLESS_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
         list.ClearRenderTargetView(target, &[0.0; 4], None);
+        if let Some(scene) = scene {
+            list.ResourceBarrier(&[transition(scene, HUDLESS_REST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+        }
         for (plane, viewed) in over {
-            crate::planes::record(host, list, cover, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, true);
+            crate::planes::record(host, list, cover, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, true, scene);
+        }
+        if let Some(scene) = scene {
+            list.ResourceBarrier(&[transition(scene, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, HUDLESS_REST)]);
         }
         // (The panels take it in a copy's state, as they do the back buffer.)
         list.ResourceBarrier(&[transition(cover, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -2918,7 +2940,7 @@ fn streamline_frame(
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
                     list.ResourceBarrier(&[transition(kept, HUDLESS_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
+                    crate::planes::record(host, list, kept, window, format, &shown.texture, format, false, None);
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, HUDLESS_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
@@ -2983,7 +3005,8 @@ fn streamline_frame(
                 }
             }
             if let Some(cover) = &cover {
-                panels = record_cover(host, list, cover, window, over);
+                let scene = hudless.as_ref().filter(|_| before_interface.is_none() && !stretch);
+                panels = record_cover(host, list, cover, window, over, scene);
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
