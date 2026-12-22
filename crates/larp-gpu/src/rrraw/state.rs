@@ -850,6 +850,8 @@ impl BeerWork {
                 serial = self.frame.id, matched, raw, energy = self.completed.energy,
                 layers_ok, layers_attempted,
                 hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                rays = self.completed.rays, energy_recorded = self.recorded.energy, programs = self.completed.programs,
+                failure = ?self.failure,
                 "LARP_RR_RAW_STAMP_VERDICT"
             );
         }
