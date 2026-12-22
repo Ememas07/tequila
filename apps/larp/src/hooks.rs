@@ -2209,7 +2209,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         global_table_stripe(lock_shard_enabled(), index),
         || global_block_written(index),
         larp_hle::thin_drain,
-        || original(context, block),
+        || {
+            // The byte is still clear only where this bind runs the setter.
+            if index == crate::subrender::REFLECTION_BLOCK && !global_block_written(index) {
+                crate::subrender::note_reflection_setter();
+            }
+            original(context, block)
+        },
     )
 }
 

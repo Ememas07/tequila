@@ -316,6 +316,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_3WAY_SYNC",
     "LARP_LIGHTING_BOOST",
     "LARP_LIGHTING_PROF",
+    "LARP_LIGHTING_REFLECTION_SYNC",
     "LARP_P11_SPLIT",
     "LARP_RT_PHASE_BOOST",
     // Wave 3: swap-chain buffering and the flip queue's rebasing change

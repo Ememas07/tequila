@@ -628,6 +628,7 @@ mod tests {
         assert_eq!(target_of(SITE_LIGHT_48), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49B), 0x0329_8510);
+        assert_eq!(target_of(SITE_LIGHT_62EB), 0x0359_A320);
         assert_eq!(target_of(SITE_LIGHT_63B4), 0x052D_22E0);
         assert_eq!(target_of(SITE_LIGHT_4E), 0x0036_9A50);
         assert_eq!(target_of(SITE_P11_58), 0x0036_9A50);
@@ -2006,6 +2007,63 @@ mod tests {
     }
 
     #[test]
+    fn only_part_b_waits_before_the_reflection_rays_and_only_for_its_producer() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let _guard = LIGHT_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let late = Duration::from_secs(5);
+        let next_set = || {
+            let epoch = light_sync_reset(false);
+            TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+            epoch
+        };
+        let part = |role, epoch, sync| {
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                TLS_LIGHT_ROLE.with(|c| c.set(role));
+                TLS_LIGHT_EPOCH.with(|c| c.set(epoch));
+                light_wait_at_62eb(sync);
+                tx.send(()).unwrap();
+            });
+            (worker, rx)
+        };
+
+        // The producer's marker releases Part B, and so do the end of a
+        // producer that never reached the marker, and the next split set.
+        let releases: [fn(); 3] = [light_signal_past_46, light_signal_part_a_done, || {
+            light_sync_reset(false);
+        }];
+        for release in releases {
+            let (worker, rx) = part(2, next_set(), true);
+            let start = Instant::now();
+            while LIGHT_SYNC.lock().unwrap().waiting[WAITER_B] != PAST_46 {
+                assert!(start.elapsed() < late, "Part B did not wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            release();
+            rx.recv_timeout(late).unwrap();
+            worker.join().unwrap();
+        }
+
+        // Marker still missing: an unsplit phase, A / A1, C and A2 go on, and
+        // Part B does with the switch off. Marker passed: B does not wait.
+        let epoch = next_set();
+        let goes_on = |role, sync| {
+            let (worker, rx) = part(role, epoch, sync);
+            rx.recv_timeout(late).unwrap();
+            worker.join().unwrap();
+        };
+        for (role, sync) in [(0, true), (1, true), (3, true), (4, true), (2, false)] {
+            goes_on(role, sync);
+        }
+        assert_eq!(LIGHT_MARKERS.load(Ordering::Acquire) & PAST_46, 0);
+        light_signal_past_46();
+        goes_on(2, true);
+    }
+
+    #[test]
     fn p11_split_tracks_exact_source_instance_and_waits_for_drain() {
         let base = 0x20_0000_0000usize;
         let p11_fn = base + 0x0125_8AD0;
@@ -2916,6 +2974,8 @@ const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0
 const SITE_LIGHT_48: CallSitePatch = CallSitePatch { name: "light_at_48", rva: 0x015B_5C14, expected: [0xE8, 0x37, 0x3E, 0xDB, 0xFE] };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x015B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
 const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva: 0x015B_6207, expected: [0xE8, 0x04, 0x23, 0xCE, 0x01] };
+// Adapted from VODKA v0.9.0 (7de8424a4), GPL-3.0-or-later (`light_at_62eb`).
+const SITE_LIGHT_62EB: CallSitePatch = CallSitePatch { name: "light_at_62eb", rva: 0x015B_62EB, expected: [0xE8, 0x30, 0x40, 0xFE, 0x01] };
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
@@ -4539,8 +4599,10 @@ fn lighting_prof_enabled() -> bool {
 //   - Part B (`0x49..0x4b`): injected right after Part A/A2 in `run_phases`'s
 //     ring so RAGE 9 allocates adjacent GPU command lists in exact submission
 //     order with native `rage_tex_track` cross-list barrier resolution. Waits
-//     for `PAST_46` before `49b` (`0x15b6207`), signals `PART_B_DONE` at
-//     `0x15b63b4`, and jumps to Epilog (or finishes `0x4e..0x53` in 2-way mode).
+//     for `PAST_46` before `49b` (`0x15b6207`, run only with a mirror on the
+//     screen) and before it lights the reflection rays (`0x15b62eb`), signals
+//     `PART_B_DONE` at `0x15b63b4`, and jumps to Epilog (or finishes
+//     `0x4e..0x53` in 2-way mode).
 //   - Part C (`0x15b63ab..0x53`): runs `LockRT(1)` + `0x4e..0x53` + Epilog.
 
 #[repr(C, align(64))]
@@ -4733,6 +4795,11 @@ static LIGHT_PROF_B_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_C_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_B_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static LIGHT_PROF_C_WAIT_US: AtomicU64 = AtomicU64::new(0);
+// Part B's reflection passes (`light_at_62eb`): the frames, its waits before
+// them, and how often it ran the setter of `REFLECTION_BLOCK` itself.
+static LIGHT_PROF_REFLECTION_FRAMES: AtomicU64 = AtomicU64::new(0);
+static LIGHT_PROF_REFLECTION_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static LIGHT_PROF_REFLECTION_SETTERS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// 0 = normal/unsplit, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = Part A2 (4-way)
@@ -5667,6 +5734,61 @@ extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
     result
 }
 
+/// The global block of the reflection passes (bound through `0x52d22b0`).
+pub(crate) const REFLECTION_BLOCK: usize = 0x2F;
+
+/// `LARP_LIGHTING_REFLECTION_SYNC` (default on; `0`/`off`/`false`/`no`: Part B
+/// lights the reflection rays without waiting for Part A / A2).
+fn reflection_sync_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_default_on(std::env::var("LARP_LIGHTING_REFLECTION_SYNC").ok().as_deref()))
+}
+
+/// This thread's bind of [`REFLECTION_BLOCK`] runs the block's setter: counted
+/// for Part B, where it must not happen (`light_at_62eb`).
+pub(crate) fn note_reflection_setter() {
+    if TLS_LIGHT_ROLE.with(Cell::get) == 2 && lighting_prof_enabled() {
+        LIGHT_PROF_REFLECTION_SETTERS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn light_wait_at_62eb(sync: bool) {
+    if sync && TLS_LIGHT_ROLE.with(Cell::get) == 2 {
+        light_wait_past_46();
+    }
+}
+
+// Adapted from VODKA v0.9.0 (7de8424a4), GPL-3.0-or-later.
+/// Replaces `0x15b62eb: call 0x359a320`, which lights the reflection rays (no
+/// arguments, its result is not used). Part B waits for `PAST_46` first.
+///
+/// A frame's first bind of a global block runs the block's setter on the
+/// binding thread's context, and the one of `0x2F` binds the scene's G-buffer
+/// and depth there (`0x41cbc6`, `0x41cbd0`). Unsplit, that bind is Part A's
+/// (`0x358f643`, from `0x15b5723`). Part B binds the block halfway through
+/// this pass (`0x359519c`). Where it came first, the rest of the pass ran with
+/// the views the setter had left: a reflected sky about three times too bright
+/// for a frame (VODKA #5123), seen as flickering windows and glass at night.
+/// The wait at `49b` does not cover it, because `0x15b61f4` jumps past that
+/// call when no mirror is on the screen.
+extern "system" fn light_at_62eb() -> u64 {
+    let blocked = TLS_B_BLOCKED_US.with(Cell::get);
+    light_wait_at_62eb(reflection_sync_enabled());
+    let waited = TLS_B_BLOCKED_US.with(Cell::get).saturating_sub(blocked);
+    // SAFETY: `base + 0x0359_A320` is the byte-verified target of this call.
+    let f: extern "system" fn() -> u64 = unsafe { std::mem::transmute(LPT_BASE.load(Ordering::Relaxed) + 0x0359_A320) };
+    let result = f();
+    if TLS_LIGHT_ROLE.with(Cell::get) == 2 && lighting_prof_enabled() {
+        LIGHT_PROF_REFLECTION_WAIT_US.fetch_add(waited, Ordering::Relaxed);
+        if (LIGHT_PROF_REFLECTION_FRAMES.fetch_add(1, Ordering::Relaxed) + 1).is_multiple_of(120) {
+            let wait_ms = LIGHT_PROF_REFLECTION_WAIT_US.swap(0, Ordering::Relaxed) as f64 / 120_000.0;
+            let setters = LIGHT_PROF_REFLECTION_SETTERS.swap(0, Ordering::Relaxed);
+            tracing::info!("LIGHTING_REFLECTION_PROF (120fr): partB wait={wait_ms:.3}ms, ran the block's setter {setters} times (0 is right)");
+        }
+    }
+    result
+}
+
 /// 16-byte aligned constant-buffer payload, as the title's CBV upload expects.
 #[repr(C, align(16))]
 struct DeferredMirrorConstants<T>(T);
@@ -6515,6 +6637,7 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),
+                            (SITE_LIGHT_62EB, call(light_at_62eb as *const () as usize)),
                             (SITE_LIGHT_4E, call(light_at_4e as *const () as usize)),
                         ],
                     )
@@ -6555,8 +6678,9 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         }
                     }
                     tracing::info!(
-                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
+                        "lighting split: installed (3-way={three_way_ok} 4-way={four_way_ok} sync={:?} reflection_sync={}: A1=0x3e..0x15b511b, A2=0x15b5120..0x48, B=0x49..0x4b, C=0x15b63ab..0x53)",
                         lighting_3way_sync(),
+                        reflection_sync_enabled(),
                     );
                 }
                 Err(e) => tracing::warn!("lighting split: not placed, falling back to unsplit: {e}"),
