@@ -2453,6 +2453,9 @@ static SL_REARM_HELD: AtomicU64 = AtomicU64::new(0);
 /// When the last present reached Streamline, in microseconds since
 /// [`sl_clock_us`]'s start (0: none yet).
 static SL_LAST_US: AtomicU64 = AtomicU64::new(0);
+/// The usual time between two of them, in microseconds ([`stalled`]; 0: none
+/// yet, or the last one was a stall).
+static SL_STEP_US: AtomicU64 = AtomicU64::new(0);
 
 /// `LARP_SL_TAG_DROP_GRACE` (0..=8, default 0): consecutive transient
 /// untagged presents (no inputs, no camera, a refused tag) DLSS-G is held on
@@ -2486,6 +2489,18 @@ const fn rearm_wait(wait: u32) -> (bool, u32) {
 /// and frames generated across such a stall would blend two moments apart.
 const SL_STALL_US: u64 = 100_000;
 
+/// An interval below this is not counted for the usual one: a frame that
+/// catches up 1 to 3 ms after a hitch would make the one after it a hitch too.
+const SL_STEP_LEAST_US: u64 = 8_000;
+
+/// `LARP_FG_HITCH_RESET=1` (off unless asked for): a frame that comes three
+/// times later than usual resets DLSS-G's history too, not only one past
+/// [`SL_STALL_US`].
+fn hitch_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_HITCH_RESET"))
+}
+
 /// Microseconds since the first call (never 0 after it).
 fn sl_clock_us() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -2493,9 +2508,24 @@ fn sl_clock_us() -> u64 {
 }
 
 /// Whether the present at `now_us` comes more than [`SL_STALL_US`] after the
-/// one at `previous_us` (0: none before it).
-const fn stalled(previous_us: u64, now_us: u64) -> bool {
-    previous_us != 0 && now_us.saturating_sub(previous_us) > SL_STALL_US
+/// one at `previous_us` (0: none before it), or, with `hitches`, more than
+/// three times the `usual` interval, a moving mean. That begins anew behind
+/// such a one: a frame rate that stays lower is one stall, not many.
+// Adapted from VODKA a73b329eb (there from larp-more-better v0.8.0), GPL-3.0-or-later.
+fn stalled(usual: &AtomicU64, hitches: bool, previous_us: u64, now_us: u64) -> bool {
+    if previous_us == 0 {
+        return false;
+    }
+    let interval = now_us.saturating_sub(previous_us);
+    let step = usual.load(Relaxed);
+    if interval > SL_STALL_US || (hitches && step != 0 && interval > step * 3) {
+        usual.store(0, Relaxed);
+        return true;
+    }
+    if interval >= SL_STEP_LEAST_US {
+        usual.store(if step == 0 { interval } else { (step * 7 + interval) / 8 }, Relaxed);
+    }
+    false
 }
 
 fn tag_drop_grace() -> u32 {
@@ -2602,6 +2632,7 @@ fn streamline_off() {
     SL_UNTAGGED.store(0, Relaxed);
     SL_REARM_WAIT.store(0, Relaxed);
     SL_LAST_US.store(0, Relaxed);
+    SL_STEP_US.store(0, Relaxed);
     if let Some(p) = held(&SL_SIDE).as_mut() {
         p.cut();
     }
@@ -2760,7 +2791,7 @@ fn streamline_frame(
     let inputs = take_submitted();
     let frame = crate::reflex::presenting_frame();
     let now_us = sl_clock_us();
-    let stall = stalled(SL_LAST_US.swap(now_us, Relaxed), now_us);
+    let stall = stalled(&SL_STEP_US, hitch_reset(), SL_LAST_US.swap(now_us, Relaxed), now_us);
     let mut side = held(&SL_SIDE);
     // Reap even on a pause. No submission can intervene under SL_SIDE,
     // so the same completion is safe for list reuse below.
@@ -3244,6 +3275,7 @@ pub(crate) fn before_resize() {
     SL_UNTAGGED.store(0, Relaxed);
     SL_REARM_WAIT.store(0, Relaxed);
     SL_LAST_US.store(0, Relaxed);
+    SL_STEP_US.store(0, Relaxed);
     crate::framewarp::clear_field_refused();
     if crate::streamline::active() && SL_EACH.load(Relaxed) != 0 {
         crate::streamline::resizing();
@@ -4084,11 +4116,41 @@ mod tests {
     #[test]
     fn a_present_after_a_stall_resets_dlssg_history() {
         use super::{SL_STALL_US, stalled};
-        assert!(!stalled(0, 5_000_000), "the first present has nothing to stall from");
-        assert!(!stalled(1_000, 1_000 + 16_667));
-        assert!(!stalled(1_000, 1_000 + SL_STALL_US));
-        assert!(stalled(1_000, 1_000 + SL_STALL_US + 1));
-        assert!(!stalled(5_000, 1_000), "a clock that went back is not a stall");
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        for hitches in [false, true] {
+            let stalled = |previous, now| stalled(&AtomicU64::new(0), hitches, previous, now);
+            assert!(!stalled(0, 5_000_000), "the first present has nothing to stall from");
+            assert!(!stalled(1_000, 1_000 + 16_667));
+            assert!(!stalled(1_000, 1_000 + SL_STALL_US));
+            assert!(stalled(1_000, 1_000 + SL_STALL_US + 1));
+            assert!(!stalled(5_000, 1_000), "a clock that went back is not a stall");
+        }
+        // One step after the other, in microseconds: what is a stall, and the usual step behind it.
+        let run = |hitches, steps: &[(u64, bool, u64)]| {
+            let (usual, mut now) = (AtomicU64::new(0), 1);
+            for &(step, stall, after) in steps {
+                let was = now;
+                now += step;
+                assert_eq!(stalled(&usual, hitches, was, now), stall, "{step}");
+                assert_eq!(usual.load(Relaxed), after, "{step}");
+            }
+        };
+        run(true, &[
+            (16_000, false, 16_000),
+            (48_000, false, 20_000),
+            (60_001, true, 0),
+            // The new rate is the usual one from here.
+            (40_000, false, 40_000),
+            (100_000, false, 47_500),
+            (100_001, true, 0),
+            (200_000, true, 0),
+            // The frame that catches up is no measure for the next.
+            (1_100, false, 0),
+            (28_000, false, 28_000),
+            (2_000, false, 28_000),
+            (84_001, true, 0),
+        ]);
+        run(false, &[(16_000, false, 16_000), (99_000, false, 26_375), (100_001, true, 0)]);
     }
 
     #[test]
