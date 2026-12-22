@@ -2401,6 +2401,15 @@ pub(crate) fn taken_copies() -> [u64; 2] {
 /// many, and their buffers' bytes in the card's memory. Not among
 /// [`OWNED_LIVE`].
 static UPLOADED_LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Copies of buffer objects made: in a slab, in a buffer of their own, the
+/// bytes of the objects of the latter, and how many of them would have fit
+/// a slab.
+static OBJECT_COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`OBJECT_COPIES`], for the card memory summary.
+pub(crate) fn object_copies() -> [u64; 4] {
+    std::array::from_fn(|i| OBJECT_COPIES[i].load(Ordering::Relaxed))
+}
 
 /// For the buffer objects' lines: [`UPLOADED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -3622,20 +3631,30 @@ impl Shadow {
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
         let mapped = crate::bufobj::direct_wanted();
-        if !mapped && len <= crate::directslab::MAX_SLICE
+        // A small one is a slice of a slab the CPU maps whole, written in
+        // place all the same. Its own buffer is 64 KiB of the card's memory
+        // for a few KiB, and two calls into the kernel, one at a time across
+        // the threads of a heap pass (75 ms for 26,000 slots after a load).
+        if (!mapped || crate::bufobj::slab_wanted()) && len <= crate::directslab::MAX_SLICE
             && let Some(slice) = crate::directslab::alloc(
                 crate::directslab::PoolKind::Uploaded, len,
                 crate::copyback::readbacks::of(start as usize, len as usize).is_some(),
             )
         {
+            let map = slice.data;
             let mut shadow = Self::direct_copy(start, len, slice);
             *shadow.watched.get_mut() = NOT_WATCHED;
             shadow.owned = true;
             shadow.uploaded = Some(object);
+            shadow.object_direct = mapped.then(|| Box::new(objdirect::Direct::new(map)));
+            OBJECT_COPIES[0].fetch_add(1, Ordering::Relaxed);
             UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_add(shadow.copy_capacity(), Ordering::Relaxed);
             return Some(shadow);
         }
+        OBJECT_COPIES[1].fetch_add(1, Ordering::Relaxed);
+        OBJECT_COPIES[2].fetch_add(len, Ordering::Relaxed);
+        OBJECT_COPIES[3].fetch_add(u64::from(len <= crate::directslab::MAX_SLICE), Ordering::Relaxed);
         let direct = if mapped { uploaded_buffer(host()?, size) } else { None };
         let (buffer, object_direct, slab) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),

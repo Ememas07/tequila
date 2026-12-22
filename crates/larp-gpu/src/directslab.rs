@@ -35,6 +35,7 @@
 //! - Each slice reserves [`crate::descriptor::host::VIEW_SLACK`] bytes past
 //!   the payload (VODKA v0.8.0 #5522), so a typed view's tail stays inside
 //!   its own slice and is never clamped short.
+//! - A block is made before it is needed ([`Spare`], `LARP_SLAB_AHEAD`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -444,7 +445,14 @@ pub(crate) struct DirectAlloc {
     pub(crate) lease: DirectLease,
     pub(crate) buffer: ID3D12Resource,
     pub(crate) gpu: u64,
+    /// Where the CPU maps the slice (write-combined card memory).
+    pub(crate) data: *mut u8,
 }
+
+/// One maker of a pool's next slab at a time: threads that found no room
+/// together wait for one slab and share it, where each made its own and all
+/// but one went back.
+static GROWING: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
 
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -506,8 +514,110 @@ impl Drop for SlabReservation {
 
 fn release_slabs(slabs: Vec<Slab>) {
     for slab in slabs {
-        crate::heaps::release_later(slab, SLAB_SIZE);
+        // Under pressure every empty block goes back to the card, still on
+        // the release thread: freeing one is a kernel call too.
+        let unwanted = if crate::cardmem::pressure_level() == 0 { keep_block(slab) } else { Some(slab) };
+        if let Some(slab) = unwanted {
+            crate::heaps::release_later(slab, SLAB_SIZE);
+        }
     }
+}
+
+/// A block of zeroes no pool holds yet. Making one is a kernel call of 3 to
+/// 14 ms; in a burst of new objects every thread that found no room waited
+/// for it ([`GROWING`]), the frame with them. A worker keeps [`SPARES_MOST`]
+/// ready instead, from emptied blocks (which were freed, and made again
+/// moments later) or new ones. `LARP_SLAB_AHEAD=0` turns it off.
+struct Spare {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: as [`Slab`]; nothing else writes a spare block's mapping.
+unsafe impl Send for Spare {}
+
+/// 8 MiB: a block for each pool.
+const SPARES_MOST: usize = 2;
+static SPARES: Mutex<Vec<Spare>> = Mutex::new(Vec::new());
+
+enum KeepWork {
+    /// Make blocks until [`SPARES_MOST`] are ready.
+    Fill,
+    /// Zero this emptied block and keep it.
+    Empty(Slab),
+}
+
+fn block_keeper() -> Option<&'static std::sync::mpsc::SyncSender<KeepWork>> {
+    static KEEPER: OnceLock<Option<std::sync::mpsc::SyncSender<KeepWork>>> = OnceLock::new();
+    KEEPER
+        .get_or_init(|| {
+            if !crate::renderopt::enabled_by_default("LARP_SLAB_AHEAD") {
+                return None;
+            }
+            let (tx, rx) = std::sync::mpsc::sync_channel(8);
+            std::thread::Builder::new()
+                .name("larp-slab-ahead".into())
+                .spawn(move || {
+                    for work in rx {
+                        match work {
+                            KeepWork::Fill => fill_spares(),
+                            KeepWork::Empty(slab) => keep_empty(slab),
+                        }
+                    }
+                })
+                .inspect_err(|e| tracing::warn!(error = %e, "could not start the direct slab worker"))
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn spares_short() -> bool {
+    SPARES.lock().unwrap_or_else(|e| e.into_inner()).len() < SPARES_MOST
+}
+
+/// Hands an emptied block to the worker; gives it back if it is not wanted.
+fn keep_block(slab: Slab) -> Option<Slab> {
+    let Some(keeper) = block_keeper().filter(|_| spares_short()) else { return Some(slab) };
+    let (std::sync::mpsc::TrySendError::Full(work) | std::sync::mpsc::TrySendError::Disconnected(work)) =
+        keeper.try_send(KeepWork::Empty(slab)).err()?;
+    match work {
+        KeepWork::Empty(slab) => Some(slab),
+        KeepWork::Fill => None,
+    }
+}
+
+/// On the worker: `slab` was emptied behind the fence of its last slices and
+/// nothing views it (`SlabPool::drain_retired`), so its bytes are ours.
+fn keep_empty(slab: Slab) {
+    if !spares_short() {
+        crate::heaps::release_later(slab, SLAB_SIZE);
+        return;
+    }
+    // SAFETY: the whole mapping of a block no slice or view is left in.
+    unsafe { zero_slice(slab.data, SLAB_SIZE as usize) };
+    let spare = Spare { buffer: slab.buffer.clone(), data: slab.data };
+    drop(slab);
+    SPARES.lock().unwrap_or_else(|e| e.into_inner()).push(spare);
+}
+
+/// On the worker, which alone adds blocks.
+fn fill_spares() {
+    while spares_short() {
+        let figures = crate::cardmem::sweep_figures();
+        if figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target()) {
+            return;
+        }
+        let Some((buffer, data)) = crate::host::host().and_then(make_block) else { return };
+        SPARES.lock().unwrap_or_else(|e| e.into_inner()).push(Spare { buffer, data });
+    }
+}
+
+/// A fresh 4 MiB `GPU_UPLOAD` buffer, zeroed by its creation.
+fn make_block(host: &crate::host::Host) -> Option<(ID3D12Resource, *mut u8)> {
+    let _zone = larp_tracy::zone!("direct slab: a block made");
+    host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)
+        .filter(|(_, data)| !data.is_null())
 }
 
 fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Option<DirectAlloc> {
@@ -523,17 +633,29 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
 
     let (slab_id, offset, buffer, slab_data, gpu, needs_zero) = match hit {
         Some(h) => h,
-        None => {
+        None => 'grown: {
+            let _growing = GROWING[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut pool = pool_for(kind).lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = pool.try_take(alloc_len, fullest) {
+                    break 'grown hit;
+                }
+            }
             // Admission only applies to growth. Reuse stays available under
             // pressure. Reserve across both pools before the driver call.
             let figures = crate::cardmem::sweep_figures();
             let budget = figures.map_or(0, |f| f.budget);
             let over = figures.is_some_and(|f| f.budget != 0 && f.used.saturating_add(SLAB_SIZE) > f.target());
             let reservation = SlabReservation::try_new(budget, over)?;
-            // Allocate a fresh 4 MiB GPU_UPLOAD buffer outside the pool lock.
-            let (buf, data) = host
-                .card_mapped_buffer_as(crate::hostmem::Pool::Copies, SLAB_SIZE, true)
-                .filter(|(_, data)| !data.is_null())?;
+            // A block made ahead, or a fresh one made outside the pool lock.
+            let spare = SPARES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            if let Some(keeper) = block_keeper() {
+                let _ = keeper.try_send(KeepWork::Fill);
+            }
+            let (buf, data) = match spare {
+                Some(spare) => (spare.buffer, spare.data),
+                None => make_block(host)?,
+            };
             crate::host::name(&buf, || match kind {
                 PoolKind::Uploaded => "direct slab: uploaded buffer objects (4 MiB)".into(),
                 PoolKind::Taken => "direct slab: taken WC buffers (4 MiB)".into(),
@@ -577,8 +699,8 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     // SAFETY: `offset + alloc_len <= USABLE <= SLAB_SIZE`; the slice is
     // exclusively owned by this `DirectAlloc` (either fresh from bump or
     // reclaimed only after `finished >= retired_at`).
+    let slice_ptr = unsafe { slab_data.add(offset as usize) };
     if needs_zero {
-        let slice_ptr = unsafe { slab_data.add(offset as usize) };
         // SAFETY: exclusively owned write-combined slice; flush WC buffers so
         // the GPU observes zeroes before any shader reads tail padding or
         // untouched bytes.
@@ -597,7 +719,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
         slab.leases.insert(offset, (alloc_len, Arc::downgrade(&core)));
         DirectLease::of(core, slab.handles.clone())
     };
-    Some(DirectAlloc { lease, buffer, gpu })
+    Some(DirectAlloc { lease, buffer, gpu, data: slice_ptr })
 }
 
 /// SAFETY: the caller owns `len` writable bytes at `data`, with no pending GPU access.

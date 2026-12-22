@@ -74,6 +74,14 @@ pub(crate) fn direct_wanted() -> bool {
     *ON.get_or_init(|| crate::optimization("LARP_OBJECT_DIRECT"))
 }
 
+/// `LARP_OBJECT_SLAB` (on by default, `0|off|false|no` turns it off): the
+/// mapped copy of a small object is a slice of a shared buffer
+/// (`crate::directslab`), not a buffer of its own. Read once.
+pub(crate) fn slab_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_OBJECT_SLAB"))
+}
+
 /// The heap an object of the class lies in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u8)]
