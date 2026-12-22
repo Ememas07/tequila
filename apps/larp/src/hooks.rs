@@ -2555,6 +2555,8 @@ extern "system" fn upscaler_mode_picked() -> u32 {
         picked
     };
     larp_hle::dlss::mode_picked(picked, answered);
+    // Beer RR (off by default): a pick other than FidelityFX disarms the raw chain.
+    larp_hle::rrtitle::route_picked(answered);
     answered
 }
 

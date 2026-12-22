@@ -418,6 +418,11 @@ fn spacing_strike(drifting: bool, strikes: &AtomicU32, said: &AtomicBool) -> boo
 }
 
 unsafe fn sync_upscale(base: usize) {
+    // Beer RR: the title's upscale store is patched off; its reflections stay full resolution.
+    if crate::rrtitle::armed() {
+        larp_gpu::set_full_res_reflections(true);
+        return;
+    }
     if UPSCALE_OK.load(Relaxed) {
         unsafe {
             let tier: i32 = read(base, GI_TIER);
@@ -617,6 +622,9 @@ fn effective_tune(
 }
 
 fn denoise_active_now() -> bool {
+    if crate::rrtitle::armed() {
+        return true;
+    }
     // A reset must use the preset applied to the globals, even during SR fallback.
     mode() != 3 && WROTE.load(Relaxed) != 3
 }
@@ -715,7 +723,10 @@ unsafe fn apply_tune(base: usize, t: Tune) {
 unsafe fn write_globals(base: usize, s: &DenoiserGlobals) {
     unsafe {
         write(base, SR_DENOISE, s.denoise);
-        write(base, SR_SPATIAL, s.spatial);
+        // Beer RR holds the spatial filter off (its store is patched out at boot).
+        if !crate::rrtitle::armed() {
+            write(base, SR_SPATIAL, s.spatial);
+        }
         write(base, SR_CAP1, s.cap1);
         write(base, SR_CAP2, s.cap2);
         write(base, SR_RAMP, s.ramp);

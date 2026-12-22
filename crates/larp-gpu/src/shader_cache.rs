@@ -508,12 +508,23 @@ pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader
     translation(container, Variant::QuadUnpromoted, translate)
 }
 
+/// The raw reflection sibling of one of the Beer RR programs
+/// (`larp_shader::emit::translate_rr_raw`), from the cache when there is one:
+/// an entry of its own under `shader-rr-raw.dxil`, and for the cull program one
+/// per keep mask. Made only while `LARP_RR_RAW_TITLE=beer` is armed.
+/// Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+pub(crate) fn host_shader_rr_raw(container: &[u8], raw: larp_shader::emit::RrRaw) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| larp_shader::emit::translate_rr_raw(c, raw).map_err(|e| e.to_string());
+    translation(container, Variant::RrRaw(raw), translate)
+}
+
 #[derive(Clone, Copy)]
 enum Variant {
     Base,
     Quad,
     BaseUnpromoted,
     QuadUnpromoted,
+    RrRaw(larp_shader::emit::RrRaw),
 }
 
 fn variant_id(variant: Variant) -> &'static str {
@@ -522,6 +533,7 @@ fn variant_id(variant: Variant) -> &'static str {
         Variant::Quad => "shader-quad-mask.dxil",
         Variant::BaseUnpromoted => "shader-replace-base.dxil",
         Variant::QuadUnpromoted => "shader-quad-mask-lean.dxil",
+        Variant::RrRaw(_) => "shader-rr-raw.dxil",
     }
 }
 
@@ -534,9 +546,17 @@ fn translation_key(state: &BuildState, container: &[u8], variant: Variant, strip
         &state.source,
         state.settings.facts.wave32(),
         larp_shader::emit::differs_by_diagnostics(container),
-        &postfx_key(larp_shader::emit::rules_for(container), strips),
+        &postfx_key(variant_rules(container, variant), strips),
         container,
     )
+}
+
+/// The rules by hash a variant's key takes: a raw sibling's carry its tag and keep mask.
+fn variant_rules(container: &[u8], variant: Variant) -> [u8; 32] {
+    match variant {
+        Variant::RrRaw(raw) => larp_shader::emit::rules_for_rr_raw(container, raw),
+        _ => larp_shader::emit::rules_for(container),
+    }
 }
 
 /// Probe persistence before shedding DXIL. A miss must never translate,
@@ -1325,6 +1345,21 @@ mod tests {
         assert_eq!(result.unwrap(), shader());
         assert_eq!(cache.cached_dxil(no_key), None);
         assert_eq!(cache.store_failures.load(Ordering::Relaxed), 1);
+    }
+
+    /// A raw reflection sibling (Beer RR) has an entry of its own: never the
+    /// stock program's, and one per keep mask through its rules.
+    #[test]
+    fn rr_raw_siblings_keep_entries_apart_from_stock_and_each_keep_mask() {
+        use larp_shader::emit::RrRaw;
+        let raw = |keep| Variant::RrRaw(RrRaw { keep });
+        assert_eq!(variant_id(raw(0x444)), "shader-rr-raw.dxil");
+        for other in [Variant::Base, Variant::Quad, Variant::BaseUnpromoted, Variant::QuadUnpromoted] {
+            assert_ne!(variant_id(other), variant_id(raw(0x444)));
+        }
+        let key = |variant, rules: [u8; 32]| cache_key(variant_id(variant), &[3; 32], true, false, &rules, b"container");
+        assert_ne!(key(Variant::Base, [7; 32]), key(raw(0x444), [7; 32]));
+        assert_ne!(key(raw(0x444), [7; 32]), key(raw(0x244), [8; 32]));
     }
 
     #[test]

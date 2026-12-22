@@ -752,6 +752,12 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .is_none_or(|v| v >= 0.5)
 }
 
+/// Whether the title's settings manager is hooked, so the layer's settings
+/// floors reach the title (the Beer RR title arm holds one).
+pub fn is_hooked() -> bool {
+    state().as_ref().is_some_and(|s| s.manager.is_some())
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
@@ -1179,7 +1185,18 @@ fn clamp_buggy_untested(
     written
 }
 
+/// Beer RR: raw reflections run only at Ultra, so an armed boot holds the
+/// reflection quality there. Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+fn raw_reflections_held(key: &str, armed: bool) -> bool {
+    armed && key == "reflection_quality"
+}
+
 fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
+    if raw_reflections_held(key, crate::rrtitle::armed()) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("settings: reflection_quality held at Ultra: Beer RR raw reflections run only at that level"));
+        return Some(3.0);
+    }
     static SUN_FREE: OnceLock<bool> = OnceLock::new();
     static SUN_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();
     static SOFT_SHADOWS_CLAMP: OnceLock<bool> = OnceLock::new();

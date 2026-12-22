@@ -42,6 +42,7 @@ static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
+static EVER_FAILED: AtomicBool = AtomicBool::new(false);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// Whether converted guide targets ([`convert::record`]) may be resident.
 static TARGETS_LIVE: AtomicBool = AtomicBool::new(false);
@@ -564,12 +565,24 @@ pub(crate) fn took(by_rr: bool) {
     }
 }
 
+/// Whether the last DLSS evaluation was taken by Ray Reconstruction (not SR).
+pub(crate) fn took_rr_last() -> bool {
+    LAST_TAKEN.load(Relaxed) == 2
+}
+
+/// Whether NGX failed to create or evaluate the Ray Reconstruction feature
+/// at least once this boot (a size refusal does not count). Latched.
+pub(crate) fn ever_failed() -> bool {
+    EVER_FAILED.load(Relaxed)
+}
+
 pub(crate) fn eval_succeeded() {
     FAILED_IN_A_ROW.store(0, Relaxed);
     USED.fetch_add(1, Relaxed);
 }
 
 pub(crate) fn creation_failed() {
+    EVER_FAILED.store(true, Relaxed);
     let _ = fallback("NGX could not create the Ray Reconstruction feature");
 }
 
@@ -621,6 +634,7 @@ pub(crate) fn refused_for_now() {
 }
 
 pub(crate) fn eval_failed(code: u32) {
+    EVER_FAILED.store(true, Relaxed);
     let _ = fallback(&format!("NGX EvaluateFeature refused Ray Reconstruction ({code:#x})"));
     if FAILED_IN_A_ROW.fetch_add(1, Relaxed) + 1 >= GIVE_UP_AFTER && !GIVEN_UP.swap(true, Relaxed) {
         tracing::warn!("Ray Reconstruction: {GIVE_UP_AFTER} consecutive NGX refusals; falling back to DLSS SR for this run");

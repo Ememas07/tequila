@@ -7166,6 +7166,39 @@ struct Deferred {
     /// What its close found of `copies`' refreshes and shader writes
     /// (`LARP_HOST_OFFLOCK_PREP`), boxed: most lists never make one.
     span_prep: Option<Box<SpanPrep>>,
+    /// Work run once the list's submission has signalled its queue's
+    /// fence, given that fence value ([`HostList::after_signal`]).
+    after_signal: Vec<AfterSignal>,
+}
+
+/// A queue's fence value: work that reached it has completed on the GPU.
+/// Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QueueFence {
+    pub(crate) queue: usize,
+    pub(crate) value: u64,
+}
+
+impl QueueFence {
+    /// Whether `completed` (the queue's completed fence value) reached it;
+    /// a lost device (`u64::MAX`) reaches nothing.
+    pub(crate) fn reached(self, completed: impl FnOnce(usize) -> u64) -> bool {
+        let done = completed(self.queue);
+        done != u64::MAX && done >= self.value
+    }
+
+    /// Whether the GPU has completed the work behind it.
+    pub(crate) fn is_complete(self) -> bool {
+        self.reached(capture_completed)
+    }
+}
+
+/// Work a list's submission runs after its signal.
+pub(crate) type AfterSignal = Box<dyn FnOnce(QueueFence) + Send>;
+
+/// The completed fence value of `queue` (0 before the host exists).
+pub(crate) fn capture_completed(queue: usize) -> u64 {
+    host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
 }
 
 /// Higher retention cap for the three `Deferred` containers populated by
@@ -7474,6 +7507,7 @@ impl Deferred {
             fed_reads,
             ends_at_write,
             span_prep,
+            after_signal,
         } = self;
         ALIVE[6].fetch_sub((uploads.len() + pool_uploads.len()) as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -7509,6 +7543,7 @@ impl Deferred {
         if let Some(prep) = span_prep {
             prep.clear();
         }
+        after_signal.clear();
     }
 }
 
@@ -13723,6 +13758,15 @@ impl Host {
         }
     }
 
+    /// Tests: runs closed lists, waits for them (`execute` is synchronous)
+    /// and checks the device stayed live.
+    #[cfg(test)]
+    pub(crate) fn wait_for_t4_test(&self, runs: &[&HostList]) {
+        self.execute(runs);
+        // SAFETY: a plain query of this host's device.
+        unsafe { self.device.GetDeviceRemovedReason() }.expect("test device stayed live");
+    }
+
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
@@ -14561,6 +14605,7 @@ impl Host {
         // close left it ([`HostList::card_budget_submitted`]). Inline: a
         // submission's runs rarely hold more, and this is on every one.
         let mut budget_primes: smallvec::SmallVec<[&HostList; 16]> = smallvec::SmallVec::new();
+        let mut signalled_work: Vec<AfterSignal> = Vec::new();
         let fold_barriers = !own && !dred_on();
         #[cfg(feature = "diagnostics")]
         let fold_barriers =
@@ -14755,6 +14800,7 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(Some((*list.list).clone()));
+                list.take_after_signal(&mut signalled_work);
                 // Its close leaves the card budget zeroed for the next
                 // recording or not (`crate::bubbles`); a zeroing close that
                 // ran on the other queue goes ahead of this run of it.
@@ -15099,6 +15145,9 @@ impl Host {
             for list in budget_primes.drain(..) {
                 list.card_budget_submitted(queue, fence);
             }
+            for work in signalled_work.drain(..) {
+                work(QueueFence { queue, value: fence });
+            }
             let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(mark);
@@ -15268,6 +15317,9 @@ impl Host {
         cut_executed.fire();
         for list in budget_primes.drain(..) {
             list.card_budget_submitted(crate::queues::GRAPHICS, submitted[crate::queues::GRAPHICS]);
+        }
+        for work in signalled_work.drain(..) {
+            work(QueueFence { queue: crate::queues::GRAPHICS, value: submitted[crate::queues::GRAPHICS] });
         }
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::Release);
@@ -16409,7 +16461,19 @@ impl HostList {
         copy: &std::sync::Arc<crate::resource::HostTexture>,
         subresource: u32,
     ) -> Option<u32> {
-        let initial = copy.layout_of(subresource)?;
+        self.layout_from(copy, subresource, None)
+    }
+
+    /// As [`HostList::layout_of_now`], from layout `prefix` in place of the
+    /// submitted one where given. Adapted from larp-more-better v0.8.1
+    /// (Beer, GPL-3.0-or-later), as are the raw reflection helpers below.
+    pub(crate) fn layout_from(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        let initial = prefix.or_else(|| copy.layout_of(subresource))?;
         if !self.has_dirty(DIRTY_ENTRIES) {
             return Some(initial);
         }
@@ -16419,6 +16483,101 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// A concrete subresource-0 layout from this recording or its ordered
+    /// submission prefix (`crate::rrraw`). A pooled copy needs a local
+    /// transition.
+    pub(crate) fn ordered_layout0(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        use crate::barriers::LAYOUT_KEEP;
+        let initial = if copy.pooled() { LAYOUT_KEEP } else { prefix.unwrap_or(LAYOUT_KEEP) };
+        self.layout_from(copy, 0, Some(initial)).filter(|&layout| layout != LAYOUT_KEEP)
+    }
+
+    /// Overlays the layouts left by this closed predecessor in the same
+    /// submission (`crate::rrraw`).
+    #[allow(dead_code)] // Beer RR: used by the surface guide layers, not wired in Tequila
+    pub(crate) fn raw_surface_prefix_layouts(&self, views: &mut crate::rrraw::guides::surfaces::PrefixLayouts) {
+        if !self.has_dirty(DIRTY_ENTRIES) {
+            return;
+        }
+        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if *layout == crate::barriers::LAYOUT_KEEP || !crate::barriers::subresource_in_range(copy.shape(), *sub, 0) {
+                continue;
+            }
+            for (view, prior) in &mut *views {
+                if std::sync::Arc::ptr_eq(view, copy) {
+                    *prior = Some(*layout);
+                }
+            }
+        }
+    }
+
+    /// Like [`HostList::layout_of_now`], but for unpooled DLSS-RR guide
+    /// targets (`crate::rrraw`): if this list has no barrier entry for
+    /// `copy` yet and its submitted layout is still `LAYOUT_UNDEFINED`
+    /// (an earlier list recorded barriers without submitting yet), the
+    /// latest subresource-0 layout recorded across open lists.
+    pub(crate) fn guide_layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        let initial = copy.layout_of(subresource)?;
+        let shape = copy.shape();
+        let mut has_own = false;
+        let resolved = if self.has_dirty(DIRTY_ENTRIES) {
+            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+                std::sync::Arc::ptr_eq(held, copy).then(|| {
+                    has_own = true;
+                    (*sub, *stated)
+                })
+            });
+            crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)?
+        } else {
+            crate::barriers::resolve_subresource_layout(shape, initial, [], subresource)?
+        };
+        if subresource == 0 && !has_own && !copy.pooled() && resolved == crate::barriers::LAYOUT_UNDEFINED {
+            let recorded = copy.recorded_layout0();
+            if recorded != crate::barriers::LAYOUT_UNDEFINED {
+                return Some(recorded);
+            }
+        }
+        Some(resolved)
+    }
+
+    /// Notes barrier entries `textures` of `copies` as the title's reader
+    /// would ([`HostList::stated`]); `refine` is kept for the tests' shape.
+    /// The number of entries before them.
+    #[cfg(test)]
+    pub(crate) fn stated_all(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        textures: &[crate::barriers::Texture],
+        says: &[(usize, bool)],
+        refine: bool,
+    ) -> usize {
+        let _ = refine;
+        let base = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
+        for (texture, &(at, written)) in textures.iter().zip(says) {
+            let stated = crate::barriers::stated_layout(texture.layout);
+            copies[at].note_stated_layout0(texture.sub, stated);
+            if stated != crate::barriers::LAYOUT_KEEP {
+                self.stated(&copies[at], texture.sub, stated, written);
+            }
+        }
+        base
+    }
+
+    /// A GPU work command was recorded on this list (`crate::rrraw`).
+    #[inline]
+    pub(crate) fn mark_work(&self) {
+        self.note_gpu_work();
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -17973,6 +18132,17 @@ impl HostList {
     /// As [`HostList::defer`], for work that writes only host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work)));
+    }
+
+    /// Runs `work` once this list's submission has signalled its queue's
+    /// fence, with that fence value (the work it recorded completes there).
+    pub(crate) fn after_signal(&self, work: impl FnOnce(QueueFence) + Send + 'static) {
+        self.deferred().after_signal.push(Box::new(work));
+    }
+
+    /// Moves the list's after-signal work into `work`.
+    fn take_after_signal(&self, work: &mut Vec<AfterSignal>) {
+        work.append(&mut self.deferred().after_signal);
     }
 
     /// As [`HostList::defer_host`], recording the title-memory range
@@ -20375,6 +20545,8 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
+            // Beer RR: the raw chain's per-present reports (`crate::rrraw`); nothing unarmed.
+            crate::rrraw::present(copy);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

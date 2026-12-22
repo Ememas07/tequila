@@ -13680,3 +13680,11 @@ mod tl_refit_tests {
         assert_eq!(instance_activity(&[], &[]), instance_activity(&[], &table));
     }
 }
+
+/// Whether host ray tracing compacts its own copies of the title's structures
+/// (asked by the raw reflection path, `crate::rrraw`, which needs compacted
+/// static levels). Tequila's host structures always go through the
+/// compaction modes above, so this is always on.
+pub(crate) fn own_compaction() -> bool {
+    true
+}

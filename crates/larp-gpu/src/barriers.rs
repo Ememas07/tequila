@@ -124,6 +124,15 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
+/// No layout change: a barrier from and to `LAYOUT_UNDEFINED` (the raw
+/// reflection path's reading, `crate::rrraw`). Adapted from
+/// larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+pub(crate) const LAYOUT_KEEP: u32 = u32::MAX - 1;
+/// The layout a barrier leaves its subresources in, `LAYOUT_KEEP` for one
+/// from and to `LAYOUT_UNDEFINED`.
+pub(crate) fn stated_layout(layout: [u32; 2]) -> u32 {
+    if layout == [LAYOUT_UNDEFINED, LAYOUT_UNDEFINED] { LAYOUT_KEEP } else { layout[1] }
+}
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -213,12 +222,18 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
 /// D3D12 Enhanced Barriers requires for buffer barriers).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Buffer {
+pub(crate) struct Buffer {
     sync: [u32; 2],
     access: [u32; 2],
     resource: *mut core::ffi::c_void,
     offset: u64,
     size: u64,
+}
+
+impl Buffer {
+    pub(crate) fn whole(sync: [u32; 2], access: [u32; 2], resource: &ID3D12Resource) -> Self {
+        Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
 }
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
@@ -235,6 +250,14 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
+}
+
+impl Texture {
+    #[inline]
+    #[allow(dead_code)] // Beer RR: used by the surface guide layers, not wired in Tequila
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -632,6 +655,21 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
         }
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
+}
+
+/// Like [`record_textures`], using an already-held `ID3D12GraphicsCommandList7`
+/// (raw reflections, larp-more-better v0.8.1 Beer, GPL-3.0-or-later).
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
+    }
+}
+
+/// Flushes the barriers buffered on `list` before a host-recorded pass
+/// (raw reflections, larp-more-better v0.8.1 Beer, GPL-3.0-or-later).
+#[inline]
+pub(crate) fn flush(list: &crate::host::HostList) {
+    list.flush_pending_barriers();
 }
 
 /// The barriers that take the whole of a depth texture from the common
@@ -1705,7 +1743,10 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     record_buffers(list, &[barrier]);
 }
 
-fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_BUFFER,
         NumBarriers: barriers.len() as u32,
@@ -2992,6 +3033,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             // A texture given zeros is written in this list.
             let says = says || zero.contains(&i);
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+            if crate::rrraw::state::armed() {
+                read.copies[at].note_stated_layout0(texture.sub, crate::barriers::stated_layout(texture.layout));
+            }
             if texture.discards_contents() {
                 let host = &read.copies[at].texture;
                 let raw = host.as_raw() as usize;

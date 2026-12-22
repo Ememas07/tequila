@@ -41,6 +41,12 @@ pub(crate) mod tune_table;
 pub(crate) use tune_table::current_tune;
 pub(crate) use tune_table::tune_for;
 
+// Raw reflection siblings adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
+#[path = "by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
     /// The key: the length in bytes and the FNV-1a (64-bit) of the program's GFX10 code as
@@ -1530,6 +1536,8 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         any = true;
     }
     any |= feed_rr_rt_blend(h, rr_rt_blend(), &mut f);
+    // Beer raw reflection siblings (only inside `translate_rr_raw`; nothing outside it)
+    any |= raw_sites::feed_rr_raw(h, &mut f);
     if idle_lds_reads_of(h) {
         f.u64(5);
         any = true;
@@ -2500,6 +2508,85 @@ mod tuned_host_tests {
         assert_eq!(opt_profile_of(profiled), OptProfile::Auto, "{profiled:016x}");
         for e in super::LMB_PROFILES {
             assert_eq!(opt_profile_of(e.0), OptProfile::Auto, "{:016x}", e.0);
+        }
+    }
+}
+
+// Beer raw reflection scope tests, adapted from larp-more-better v0.8.1
+// (GPL-3.0-or-later).
+#[cfg(test)]
+mod rr_raw_tests {
+    use super::{
+        Feed, NO_RULES, RR_RAW, RT_OPAQUE, RrRaw, raw_sites, rr_raw, stripped_gone_of, with_rr_raw,
+    };
+
+    fn raw_digest(h: u64) -> [u8; 32] {
+        let mut f = Feed(blake3::Hasher::new());
+        if raw_sites::feed_rr_raw(h, &mut f) {
+            *f.0.finalize().as_bytes()
+        } else {
+            NO_RULES
+        }
+    }
+
+    #[test]
+    fn rr_raw_is_scoped_and_only_cull_keys_the_mask() {
+        assert_eq!(RrRaw::default().keep, 0x444);
+        assert_eq!(RR_RAW, [
+            0xfd8393c7f4e0e3da,
+            0x049459e0c78e0d50,
+            0x11276d0c8bbe180a,
+            0x03e3e26783a5799b,
+            0xf0c91b4d2578f5bf,
+        ]);
+        for h in RR_RAW {
+            assert!(rr_raw(h));
+            assert_eq!(raw_digest(h), NO_RULES, "raw tag on stock {h:016x}");
+            let keyed = |keep| with_rr_raw(RrRaw { keep }, || raw_digest(h));
+            let keys = [0x444, 0x244, 0x144, 0x744, 0x440].map(keyed);
+            assert!(!keys.contains(&NO_RULES));
+            assert_eq!(keyed(0xf444), keys[0]);
+            assert_eq!(
+                keys.into_iter().collect::<std::collections::BTreeSet<_>>().len(),
+                if h == raw_sites::CULL { 5 } else { 1 }
+            );
+            assert_eq!(raw_digest(h), NO_RULES);
+        }
+        with_rr_raw(RrRaw::default(), || {
+            assert!(stripped_gone_of(raw_sites::CULL));
+            for h in RT_OPAQUE.into_iter().chain([0x4031c6c05fa7ec48]) {
+                assert!(!rr_raw(h));
+                assert_eq!(raw_digest(h), NO_RULES);
+            }
+        });
+    }
+
+    #[test]
+    fn rr_raw_scope_restores_after_a_nested_failure() {
+        use raw_sites::{CULL, scoped_rr_raw};
+        with_rr_raw(RrRaw::default(), || {
+            assert!(
+                std::panic::catch_unwind(|| with_rr_raw(RrRaw { keep: 0x744 }, || {
+                    assert_eq!(scoped_rr_raw(CULL).unwrap().keep, 0x744);
+                    panic!("translation failed");
+                }))
+                .is_err()
+            );
+            assert_eq!(scoped_rr_raw(CULL), Some(RrRaw::default()));
+        });
+        assert_eq!(scoped_rr_raw(CULL), None);
+    }
+
+    #[test]
+    fn non_beer_rules_digest_is_untouched_by_the_scope() {
+        for h in [0u64, 0x4031c6c05fa7ec48, 0x0123456789abcdef]
+            .into_iter()
+            .chain(RT_OPAQUE)
+        {
+            assert_eq!(raw_digest(h), NO_RULES);
+            for keep in [0x444, 0x744, 0x440] {
+                assert_eq!(with_rr_raw(RrRaw { keep }, || raw_digest(h)), NO_RULES, "{h:016x}");
+            }
         }
     }
 }
