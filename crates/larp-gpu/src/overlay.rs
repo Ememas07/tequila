@@ -724,7 +724,7 @@ fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
     (*number != drawn).then(|| (*number, panel.clone()))
 }
 
-pub(crate) use copy::{record, unsubmitted};
+pub(crate) use copy::{record, record_cover, unsubmitted};
 use copy::{Output as CornerOutput, Prepared, prepare_corner, prepare_corner_tequila};
 
 /// Hardware alpha-blending pass for translucent Tequila glassmorphism panels:
@@ -773,6 +773,9 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     uint2 p = uint2(clamp(int2(at.xy) - int2(left, top), int2(0, 0), int2(wide, high) - 1));
     uint word = picture.Load(p.y * pitch + p.x * 4);
     float4 c = float4(word & 255, (word >> 8) & 255, (word >> 16) & 255, word >> 24) / 255.0;
+    if (pq == 2) {
+        return float4(1.0, 1.0, 1.0, c.a);
+    }
     if (c.a > 0.0) {
         c.rgb = saturate(c.rgb / c.a);
     }
@@ -873,7 +876,12 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         p
     }
 
+    /// `linear_light` and `pq` of the shader. Into a target of one channel
+    /// (pq 2) goes how much the panel hides of what is under it, no colour.
     pub(super) fn hdr_blend_modes(format: DXGI_FORMAT, hdr_active: bool) -> (u32, u32) {
+        if format == DXGI_FORMAT_R8_UNORM {
+            return (0, 2);
+        }
         let linear = if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
             if hdr_active { 2 } else { 1 }
         } else {
@@ -889,6 +897,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
             DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R8_UNORM,
         ]
         .contains(&format)
     }
@@ -972,6 +981,7 @@ mod copy {
     use std::sync::mpsc::{Sender, channel};
     use std::sync::{Arc, Mutex, OnceLock};
 
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
@@ -1156,10 +1166,74 @@ mod copy {
     /// VRAM copies recorded into the last list, undone if the list is never submitted.
     static RECORDED_UPLOADS: Mutex<Vec<Arc<AtomicBool>>> = Mutex::new(Vec::new());
 
+    /// A panel as the last present drew it: the pixels it was blended from
+    /// with their row pitch (none: a solid one), and where it went: x, y,
+    /// width and height.
+    #[derive(Clone)]
+    struct Laid {
+        pixels: Option<(ID3D12Resource, u32)>,
+        at: [u32; 4],
+    }
+
+    /// The panels of the last present that drew any.
+    static LAID: Mutex<Vec<Laid>> = Mutex::new(Vec::new());
+
     pub(crate) fn unsubmitted() {
         for flag in RECORDED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
             flag.store(false, Ordering::Release);
         }
+        // (Their pixels may never have reached the card's memory.)
+        LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    /// Records into `list` how much the panels hide of each pixel under
+    /// them, over what `cover` holds: a texture of one channel and of the
+    /// picture's size, in the copy-destination state. They are taken as the
+    /// last present drew them, since frame generation is told of the
+    /// interface before this one draws them. Returns the buffers read, which
+    /// the caller keeps until the list has run.
+    pub(crate) fn record_cover(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        cover: &ID3D12Resource,
+        [width, height]: [u32; 2],
+    ) -> Vec<ID3D12Resource> {
+        let mut read = Vec::new();
+        if !super::shown() {
+            return read;
+        }
+        let laid = LAID.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for Laid { pixels, at: [x, y, w, h] } in laid {
+            if let Some((pixels, pitch)) = pixels {
+                if blend::draw(host, list, cover, DXGI_FORMAT_R8_UNORM, (width, height), &pixels, pitch, (x, y), (w, h)) {
+                    read.push(pixels);
+                }
+            } else if let Some(whole) = rect_within([x, y, w, h], [width, height]) {
+                let view = host.rtv(0, Some(cover), None);
+                // SAFETY: the caller's open list and texture, and a view of that one.
+                unsafe {
+                    list.ResourceBarrier(&[transition(
+                        cover,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    )]);
+                    list.ClearRenderTargetView(view, &[1.0; 4], Some(&[whole]));
+                    list.ResourceBarrier(&[transition(
+                        cover,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
+        }
+        read
+    }
+
+    /// The part of a picture of `size` that x, y, width and height lie in.
+    fn rect_within([x, y, w, h]: [u32; 4], size: [u32; 2]) -> Option<RECT> {
+        let (right, bottom) = (x.saturating_add(w).min(size[0]), y.saturating_add(h).min(size[1]));
+        (x < right && y < bottom)
+            .then_some(RECT { left: x as i32, top: y as i32, right: right as i32, bottom: bottom as i32 })
     }
 
     #[derive(Clone)]
@@ -1463,6 +1537,7 @@ mod copy {
         let menu = shown(Place::Middle);
         let mut room = Room { reserve_alert: !menu && shown(Place::Alert), ..Room::default() };
         let mut buffers = Vec::new();
+        LAID.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // All visible panels share one snapshot, even during a live adjustment.
         let hdr_white = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         // In `PLACES`' order: the advisor's panel after those it avoids.
@@ -1739,8 +1814,13 @@ mod copy {
                 kept.push(buffer.clone());
                 buffer
             };
-            return blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height))
-                .then_some((kept, [x, y, f.Width, f.Height]));
+            let at = [x, y, f.Width, f.Height];
+            let drawn = blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height));
+            if drawn {
+                let pixels = Some((src.clone(), f.RowPitch));
+                LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels, at });
+            }
+            return drawn.then_some((kept, at));
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1758,7 +1838,9 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some((vec![buffer.clone()], [x, y, f.Width, f.Height]))
+        let at = [x, y, f.Width, f.Height];
+        LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels: None, at });
+        Some((vec![buffer.clone()], at))
     }
 
     #[test]
@@ -1795,6 +1877,16 @@ mod copy {
             query_heap(&query, 2);
             assert_eq!(accounting_tags(&query), [false, true]);
         }
+    }
+
+    #[test]
+    fn a_solid_panel_covers_no_more_than_the_picture() {
+        let rect = |at, size| rect_within(at, size).map(|r| [r.left, r.top, r.right, r.bottom]);
+        assert_eq!(rect([20, 20, 300, 200], [1920, 1080]), Some([20, 20, 320, 220]));
+        assert_eq!(rect([1800, 1000, 300, 200], [1920, 1080]), Some([1800, 1000, 1920, 1080]), "made smaller since");
+        assert_eq!(rect([1920, 0, 10, 10], [1920, 1080]), None, "outside");
+        assert_eq!(rect([5, 5, 0, 10], [1920, 1080]), None, "empty");
+        assert_eq!(rect([u32::MAX, 0, 2, 2], [u32::MAX, 1]), None, "no overflow");
     }
 
     #[cfg(test)]
@@ -2256,7 +2348,7 @@ mod theme_tests {
     #[test]
     fn blend_shader_selects_exact_sdr_scrgb_and_hdr10_pq_modes() {
         use windows::Win32::Graphics::Dxgi::Common::{
-            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
         };
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R8G8B8A8_UNORM, false), (0, 0));
@@ -2265,5 +2357,8 @@ mod theme_tests {
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R10G10B10A2_UNORM, true), (0, 1));
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (1, 0));
         assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (2, 0));
+        for hdr in [false, true] {
+            assert_eq!(blend::hdr_blend_modes(DXGI_FORMAT_R8_UNORM, hdr), (0, 2), "a cover is no colour");
+        }
     }
 }

@@ -79,6 +79,9 @@ const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
 /// Streamline 2.14.16 sl_core_types.h, kBufferTypeBidirectionalDistortionField.
 const BUFFER_DISTORTION: u32 = 50;
+/// Streamline 2.14.16 sl_core_types.h, kBufferTypeUIAlpha: how much the
+/// interface covers each pixel of the picture shown, in one channel.
+const BUFFER_UI_ALPHA: u32 = 69;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -1172,8 +1175,17 @@ impl Tag<'_> {
 /// given at all (false: the caller has DLSS-G off for the present, so
 /// Streamline never looks for a `kBufferTypeDepth` or
 /// `kBufferTypeMotionVectors` the frame lacks); an optional input that
-/// cannot be is left out.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
+/// cannot be is left out. `cover`: how much the interface covers of the
+/// HUD-less picture; with both, DLSS-G moves the two apart ([`APART`]).
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    cover: Option<Tag>,
+    distortion: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     if !depth.fits() || !vectors.fits() {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1187,6 +1199,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         return false;
     }
     let hudless = hudless.filter(Tag::fits);
+    let cover = cover.filter(|cover| hudless.is_some() && cover.fits());
     let distortion = distortion.filter(Tag::fits);
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -1215,9 +1228,10 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&depth), BUFFER_DEPTH, depth.extent, depth.lasts)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent, vectors.lasts)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent, h.lasts)),
+        cover.as_ref().map(|c| (resource(c), BUFFER_UI_ALPHA, c.extent, c.lasts)),
         distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent, d.lasts)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 5, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
@@ -1240,12 +1254,32 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
     // an open list of ours.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
+    if result == 0 && cover.is_some() {
+        APART.store(true, Relaxed);
+    }
     result == 0
 }
 
-/// The DLSS-G options last given: 0 for none yet, else 1 + mode * 8 +
-/// frames generated.
+/// Whether DLSS-G is asked to move the interface apart from the scene
+/// (`enableUserInterfaceRecomposition`): from the first frame that had a
+/// HUD-less picture and the interface's cover until there is no cover any
+/// more ([`no_cover`]). Not frame by frame: a change makes the feature anew.
+static APART: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The interface's cover is given with no frame from here on, until
+/// [`tag`] has one again.
+pub(crate) fn no_cover() {
+    APART.store(false, Relaxed);
+}
+
+/// The DLSS-G options last given ([`options_key`]): 0 for none yet.
 static GIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// 1 + mode * 8 + frames generated, and 16 more with the interface apart.
+const fn options_key(on: bool, count: u32, apart: bool) -> u32 {
+    1 + (apart as u32) * 16 + (on as u32) * 8 + count
+}
+
 /// If Streamline rejected a higher requested `num_frames_to_generate` (e.g.
 /// 3x/4x on a card whose driver caps DLSS-G at 2x), remember the stepped-down
 /// maximum so we don't churn `slDLSSGSetOptions` on every present.
@@ -1272,7 +1306,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
     } else {
         requested
     };
-    let key = 1 + u32::from(on) * 8 + effective;
+    let apart = APART.load(Relaxed);
+    let key = options_key(on, effective, apart);
     if GIVEN.load(Relaxed) == key {
         return Some(effective);
     }
@@ -1299,7 +1334,7 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
             on_error_callback: std::ptr::null(),
             reserved15: 2,
             queue_parallelism_mode: 0,
-            enable_user_interface_recomposition: 0,
+            enable_user_interface_recomposition: u8::from(apart),
             dynamic_target_frame_rate: 0.0,
         };
         // SAFETY: options of the SDK's layout, alive for the call.
@@ -1313,8 +1348,8 @@ pub(crate) fn dlssg(on: bool, count: u32) -> Option<u32> {
                     "Streamline: stepped DLSS-G generated frame count down to what this card supports"
                 );
             }
-            GIVEN.store(1 + u32::from(on) * 8 + try_count, Relaxed);
-            tracing::debug!(on, count = try_count, result, "Streamline: DLSS-G options given");
+            GIVEN.store(options_key(on, try_count, apart), Relaxed);
+            tracing::debug!(on, count = try_count, apart, result, "Streamline: DLSS-G options given");
             return Some(try_count);
         }
         if on && try_count > 1 {
@@ -1590,6 +1625,18 @@ mod tests {
         assert!(!extent_fits(1707, 960, at(0, 0, 0, 960)), "empty width");
         assert!(!extent_fits(1707, 960, at(0, 0, 1707, 0)), "empty height");
         assert!(!extent_fits(u64::from(u32::MAX), u32::MAX, at(u32::MAX, u32::MAX, u32::MAX, u32::MAX)), "no overflow");
+    }
+
+    #[test]
+    fn options_are_given_again_for_a_change_of_any_of_them() {
+        let mut keys = std::collections::HashSet::from([0]);
+        for on in [false, true] {
+            for count in 1..=5 {
+                for apart in [false, true] {
+                    assert!(keys.insert(super::options_key(on, count, apart)), "{on} {count} {apart}");
+                }
+            }
+        }
     }
 
     #[test]

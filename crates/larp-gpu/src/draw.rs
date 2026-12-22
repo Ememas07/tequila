@@ -14523,16 +14523,23 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             list.note_gpu_work();
+            let mut without_interface = None;
             if crate::hudless::wanted() && self.targets.len() == 1 && self.depth == 0 {
                 let triangle = vertices == 3 && instances == 1;
                 self.hudless_candidate |= triangle;
-                crate::hudless::before_target_draw(list, self.targets[0] as This, p, triangle);
+                without_interface = crate::hudless::before_target_draw(list, self.targets[0] as This, p, triangle);
             }
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if let Some(drawn) = without_interface {
+                // Now the frame itself (copies leave all that is set as it is).
+                drawn.copied(list);
+                // SAFETY: as above.
+                unsafe { list.list.DrawInstanced(count, instances, from, first_instance) };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]

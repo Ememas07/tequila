@@ -86,7 +86,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
@@ -1517,6 +1517,8 @@ struct Presenting {
     warp_field: Option<crate::framewarp::field::Field>,
     field_refused: bool,
     stretched: Option<(ID3D12Resource, [u32; 2], i32)>,
+    /// How much the interface covers of each pixel ([`sl_cover`]).
+    cover: Option<(ID3D12Resource, [u32; 2], i32)>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// FSR 2x queues exactly one real picture per successful generated call.
@@ -1557,6 +1559,7 @@ impl Presenting {
             warp_field: None,
             field_refused: false,
             stretched: None,
+            cover: None,
             retiring: Vec::new(),
             waiting: None,
             cadence: Cadence::default(),
@@ -1593,6 +1596,10 @@ impl Presenting {
         }
         self.warp_field = None;
         retire_stretched(&mut self.stretched, crate::host::retire);
+        if self.cover.is_some() {
+            retire_stretched(&mut self.cover, crate::host::retire);
+            crate::streamline::no_cover();
+        }
     }
 
     fn resize_ready(&mut self, done: Finished) {
@@ -2621,6 +2628,65 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+/// `LARP_FG_UI_ALPHA` (default on): DLSS-G is told how much the interface
+/// covers of each pixel where the title has it in planes of its own, and
+/// moves it apart from the scene. Off: it makes the interface out by itself,
+/// from the picture without it and the one presented, and bends what it
+/// misses with the scene.
+fn ui_alpha_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_FG_UI_ALPHA"))
+}
+
+/// How much the interface covers of each pixel, for Streamline: a render
+/// target of the window's size with one channel, made and kept as the
+/// picture of [`sl_stretched`] is.
+fn sl_cover(side: &mut Presenting, window: [u32; 2]) -> Option<ID3D12Resource> {
+    std::mem::swap(&mut side.stretched, &mut side.cover);
+    let cover = sl_stretched(side, window, DXGI_FORMAT_R8_UNORM);
+    std::mem::swap(&mut side.stretched, &mut side.cover);
+    cover
+}
+
+/// Draws into `cover` ([`sl_cover`]) how much of the picture the title's
+/// planes `over` it hide, by their alpha as they are laid over it, then the
+/// layer's own panels: the text on them is not to move either. Returns the
+/// buffers read for those, to be kept until the list has run.
+///
+/// # Safety
+/// `list` is an open list of ours, and `cover` in its state of rest in it.
+unsafe fn record_cover(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    cover: &ID3D12Resource,
+    window: [u32; 2],
+    over: &[Over],
+) -> Vec<ID3D12Resource> {
+    let (mut read, mut unread) = (Vec::new(), Vec::new());
+    for (plane, _) in over {
+        let (there, back) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
+        read.extend(there);
+        unread.extend(back);
+    }
+    let target = host.rtv(0, Some(cover), None);
+    crate::barriers::record_textures(list, &read);
+    // SAFETY: the caller's list and texture, and a view of that texture.
+    let panels = unsafe {
+        list.ResourceBarrier(&[transition(cover, HUDLESS_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        list.ClearRenderTargetView(target, &[0.0; 4], None);
+        for (plane, viewed) in over {
+            crate::planes::record(host, list, cover, window, DXGI_FORMAT_R8_UNORM, &plane.texture, *viewed, true);
+        }
+        // (The panels take it in a copy's state, as they do the back buffer.)
+        list.ResourceBarrier(&[transition(cover, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        let panels = crate::overlay::record_cover(host, list, cover, window);
+        list.ResourceBarrier(&[transition(cover, D3D12_RESOURCE_STATE_COPY_DEST, HUDLESS_REST)]);
+        panels
+    };
+    crate::barriers::record_textures(list, &unread);
+    panels
+}
+
 // A field describes this frame's warp only. An unsuccessful warp can still
 // have recorded GPU work, but its output must never reach either picture.
 fn use_warped_picture(path: Option<crate::framewarp::WarpPath>, warped: bool, recorded: bool) -> bool {
@@ -2800,7 +2866,15 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
+    // At a 4K output the title has no plane for its interface and draws it
+    // into the picture: there it is the copy made in front of that draw
+    // (`crate::hudless`), or the interface would be bent with the scene.
+    let before_interface = (over.is_empty() && size == window)
+        .then(|| crate::hudless::take_for_frame(&shown.texture, size, format))
+        .flatten();
+    let hudless: Option<ID3D12Resource> = if let Some(before) = before_interface.as_deref() {
+        Some(before.clone())
+    } else if size == window {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
@@ -2810,6 +2884,12 @@ fn streamline_frame(
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let has_ui_plane = !over.is_empty();
+    // Once there is one it is given with every frame, empty for one without
+    // the planes: DLSS-G would be made anew at each change.
+    let cover = (ui_alpha_on() && hudless.is_some() && (has_ui_plane || p.cover.is_some()))
+        .then(|| sl_cover(p, window))
+        .flatten();
+    let mut panels = Vec::new();
     let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
     if crate::framewarp::active() {
         // Say why no warp is recorded under DLSS-G; a recorded one says its own.
@@ -2831,7 +2911,9 @@ fn streamline_frame(
         // layout holds a copy's read or bracketed to where one does; our
         // picture and input copies in their states of rest, left in them.
         unsafe {
-            if let Some(kept) = &hudless {
+            if let Some(before) = before_interface.as_deref() {
+                list.ResourceBarrier(&[transition(before, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+            } else if let Some(kept) = &hudless {
                 if stretch {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
@@ -2900,6 +2982,9 @@ fn streamline_frame(
                     }
                 }
             }
+            if let Some(cover) = &cover {
+                panels = record_cover(host, list, cover, window, over);
+            }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
         // Tags belong to this frame token (and those that do not last to
@@ -2923,6 +3008,14 @@ fn streamline_frame(
             },
             hudless.as_ref().map(|kept| crate::streamline::Tag {
                 texture: kept,
+                // (The copy from in front of the interface goes back to the
+                // title's list below: it does not last to the present.)
+                state: if before_interface.is_some() { PICTURE_REST } else { HUDLESS_REST }.0 as u32,
+                extent: extent(window[0], window[1]),
+                lasts: tags_last() && before_interface.is_none(),
+            }),
+            cover.as_ref().map(|cover| crate::streamline::Tag {
+                texture: cover,
                 state: HUDLESS_REST.0 as u32,
                 extent: extent(window[0], window[1]),
                 lasts: tags_last(),
@@ -2934,15 +3027,24 @@ fn streamline_frame(
                 lasts: false,
             }),
         );
+        if let Some(before) = before_interface.as_deref() {
+            // SAFETY: as above; back to the state it was taken in.
+            unsafe { list.ResourceBarrier(&[transition(before, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]) };
+        }
     }, |_| true);
     work.bind_private(&p.fence, p.sent, ran);
     let has_hudless = hudless.is_some();
+    let has_cover = cover.is_some();
     // NR can release its output on the very next present. Its own fence
     // covers evaluation, while this list has a later, independent fence.
     let nr_output = shown.rest().map(|_| shown.texture.clone());
-    p.retire(Box::new((hudless, inputs.copies, nr_output)));
+    p.retire(Box::new((hudless, cover, panels, inputs.copies, nr_output)));
     if work.output.is_some() || field_recorded {
         p.retire(Box::new((work, field.as_ref().filter(|_| field_recorded).cloned())));
+    }
+    let interface_apart = has_ui_plane || before_interface.is_some();
+    if let Some(before) = before_interface {
+        p.retire(Box::new(before));
     }
     if field_failed || (field_recorded && !tagged) {
         p.field_refused = true;
@@ -3063,10 +3165,12 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                interface_cover = has_cover,
                 tags_last = inputs_last,
                 color_buffers_hdr = color_buffers_hdr(format),
                 grace_held = SL_GRACE_HELD.load(Relaxed),
                 rearm_held = SL_REARM_HELD.load(Relaxed),
+                interface_apart,
                 "DLSS frame generation: running"
             );
         }

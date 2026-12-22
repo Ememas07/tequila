@@ -68,6 +68,9 @@ float4 texel(Corner c) : SV_Target {
 }
 "#;
 
+/// A view that reads its texture's alpha in all four channels.
+const ALPHA_ALONE: u32 = 3 | 3 << 3 | 3 << 6 | 3 << 9 | 1 << 12;
+
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
 /// its list has run, and a present records one for each plane it draws.
 const VIEWS: u32 = 64;
@@ -248,6 +251,9 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
+///
+/// Into a target of one channel goes the plane's alpha: how much of what is
+/// under it the plane covers (`crate::dlssfg`, for Streamline).
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -261,10 +267,11 @@ pub(crate) fn record(
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let alpha = format == DXGI_FORMAT_R8_UNORM;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Shader4ComponentMapping: if alpha { ALPHA_ALONE } else { D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING },
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
@@ -281,7 +288,8 @@ pub(crate) fn record(
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
+        // (An alpha is no colour to be encoded for the display.)
+        let hdr = crate::hdr::hdr_active() && !alpha;
         let flags: u32 = if hdr && blend { 2 } else if hdr { 1 } else { 0 };
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
@@ -299,4 +307,17 @@ pub(crate) fn record(
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_view_of_a_planes_alpha_reads_it_in_every_channel() {
+        let read = |mapping: u32| [0, 3, 6, 9].map(|at| mapping >> at & 7);
+        assert_eq!(read(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING), [0, 1, 2, 3], "how a mapping is laid out");
+        assert_eq!(read(ALPHA_ALONE), [3; 4]);
+        assert_eq!(ALPHA_ALONE >> 12, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING >> 12, "the bit that marks one");
+    }
 }
