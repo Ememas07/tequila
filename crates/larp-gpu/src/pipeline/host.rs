@@ -924,8 +924,66 @@ impl BindTrace {
     }
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across threads.
+///
+/// Several recording threads can bind the same new PSO at the same moment.
+/// On NVIDIA drivers two such first binds have faulted together on one
+/// driver object (`nvwgf2umx.dll` reading `0x444` from null, or a 0xC0000409
+/// fast-fail a moment later). One thread now binds first while the others for
+/// that PSO wait; every later bind skips the lock after one acquire load. The
+/// locks are striped by PSO address. `LARP_PSO_FIRST_BIND_LOCK=0` turns this
+/// off. Adapted from VODKA 0.8.2 (GPL-3.0-or-later).
+#[derive(Default)]
+pub(crate) struct FirstBind(std::sync::atomic::AtomicBool);
+
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+fn first_bind_lock_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
+}
+
+/// On unless the variable is `0`, `off`, `false` or `no`.
+fn parse_first_bind_lock(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.eq_ignore_ascii_case(off)))
+}
+
+/// The stripe for the object at `key` (its low bits are alignment).
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the object at `key`: under its stripe's lock until a
+    /// first bind of it has returned, then without any lock.
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        if self.0.load(std::sync::atomic::Ordering::Acquire) || !first_bind_lock_enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // `SetPipelineState` does not call back into the layer: a poisoned
+        // stripe guards nothing broken.
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+}
+
 pub(crate) struct HostPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
+    /// The first bind of `pso` is not run on two threads at once.
+    pub(crate) first_bind: FirstBind,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1915,6 +1973,7 @@ impl HostPipeline {
                 uber,
                 canonical_root,
                 bind_trace: BindTrace::new(name),
+                first_bind: FirstBind::default(),
                 compute: true,
                 mesh: false,
                 pso,
@@ -1988,6 +2047,7 @@ impl HostPipeline {
                 uber: None,
                 canonical_root,
                 bind_trace: BindTrace::new(name),
+                first_bind: FirstBind::default(),
                 compute: false,
                 mesh: true,
                 pso,
@@ -2170,6 +2230,7 @@ impl HostPipeline {
             uber,
             canonical_root,
             bind_trace: BindTrace::new(blob),
+            first_bind: FirstBind::default(),
             compute: false,
             mesh: false,
             pso,
@@ -3506,5 +3567,30 @@ mod tests {
         // A root descriptor: two root-signature dwords, whatever the buffer's size.
         assert_eq!(root_param_dwords(&[p]), 2);
         assert_eq!(crate::tonemap::LAYER_CONSTANTS_DWORDS, 32);
+    }
+}
+
+#[cfg(test)]
+mod first_bind_tests {
+    use super::*;
+
+    #[test]
+    fn first_bind_lock_is_on_unless_turned_off() {
+        for raw in [None, Some("1"), Some("on"), Some("")] {
+            assert!(parse_first_bind_lock(raw), "{raw:?}");
+        }
+        for raw in [Some("0"), Some(" off "), Some("FALSE"), Some("no")] {
+            assert!(!parse_first_bind_lock(raw), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn first_bind_marks_done_and_stripes_spread() {
+        let b = FirstBind::default();
+        assert_eq!(b.run(0x1000, || 7), 7);
+        assert!(b.0.load(std::sync::atomic::Ordering::Acquire));
+        let stripes: std::collections::HashSet<usize> =
+            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+        assert!(stripes.len() > 32);
     }
 }

@@ -8331,8 +8331,15 @@ impl State {
         }
         let l = &list.list;
         // SAFETY: an open list and a live pipeline of the bound root
-        // signature (a twin is made with its base's).
-        let set_pipeline = || unsafe { l.SetPipelineState(pso) };
+        // signature (a twin is made with its base's). The base's first bind
+        // is not run on two threads at once (`FirstBind`).
+        let set_pipeline = || {
+            if std::ptr::eq(pso.as_raw(), p.pso.as_raw()) {
+                p.first_bind.run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) })
+            } else {
+                unsafe { l.SetPipelineState(pso) }
+            }
+        };
         if let Some(trace) = &p.bind_trace {
             let (bind, elapsed_us) = if compute {
                 trace.measure(set_pipeline)
