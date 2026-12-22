@@ -160,9 +160,32 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dsHaptics',
-    label: 'DualSense Haptics (USB)',
-    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only; the controller speaker stays silent.',
+    label: 'DualSense Haptics',
+    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators over USB audio or Bluetooth (0x32).',
     control: 'toggle',
+  },
+  {
+    key: 'dsSpeaker',
+    label: 'DualSense Speaker (USB)',
+    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker when wired over USB without headphones.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsPoliceRadio',
+    label: 'DualSense Police Radio (USB)',
+    description: 'Routes police dispatch radio audio through the DualSense built-in speaker when wired over USB.',
+    control: 'toggle',
+  },
+  {
+    key: 'dsPs5Feel',
+    label: 'DualSense PS5 Feel',
+    description: 'Uses the PS5 build\'s haptic gain, vehicle engine haptics table, and pad-shake levels.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto (with PlayStation pad)'],
+      ['on', 'Always on'],
+      ['off', 'Off'],
+    ],
   },
   {
     key: 'ultrawide',
@@ -431,7 +454,15 @@ export const graphicsTabFields: string[] = [
 ]
 
 /** DualSense options shown on the Controls page. */
-export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = [
+  'dsTriggers',
+  'dsTriggerStrength',
+  'dsLightbar',
+  'dsHaptics',
+  'dsSpeaker',
+  'dsPoliceRadio',
+  'dsPs5Feel',
+]
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [

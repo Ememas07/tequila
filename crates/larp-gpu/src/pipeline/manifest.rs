@@ -390,6 +390,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HELD_RUN_MERGE",
     "LARP_DS_SPEAKER",
     "LARP_DS_SPEAKER_GAIN_DB",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_PS5_FEEL",
     // Wave B runtime-only switches (none change a pipeline description).
     "LARP_THIN_WAIT_HELP",
     "LARP_COLD_PSO_EVICT",

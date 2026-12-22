@@ -32,8 +32,14 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod band;
 mod feedback;
+mod feel;
 mod haptics;
+pub use haptics::DUALSENSE_MOD;
+pub fn defer_dualsense_haptics_to_mod() {
+    haptics::defer_to_mod();
+}
 pub(crate) mod menumouse;
 pub mod mnk;
 pub mod playstation;

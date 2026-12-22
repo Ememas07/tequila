@@ -296,6 +296,9 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_WEATHER_FIX",
     "LARP_DS_TRIGGERS",
     "LARP_DS_HAPTICS",
+    "LARP_DS_SPEAKER",
+    "LARP_DS_POLICE_RADIO",
+    "LARP_DS_PS5_FEEL",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
     "LARP_MIP_BIAS",
@@ -568,6 +571,15 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if !launch.ds_haptics {
         child.env("LARP_DS_HAPTICS", "0");
+    }
+    if !launch.ds_speaker {
+        child.env("LARP_DS_SPEAKER", "0");
+    }
+    if !launch.ds_police_radio {
+        child.env("LARP_DS_POLICE_RADIO", "0");
+    }
+    if matches!(launch.ds_ps5_feel.as_str(), "on" | "off") {
+        child.env("LARP_DS_PS5_FEEL", &launch.ds_ps5_feel);
     }
     if matches!(launch.ds_trigger_strength.as_str(), "strong" | "medium" | "weak" | "off") {
         child.env("LARP_DS_TRIGGER_STRENGTH", &launch.ds_trigger_strength);
@@ -1536,6 +1548,9 @@ mod tests {
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
+        launch.ds_speaker = false;
+        launch.ds_police_radio = false;
+        launch.ds_ps5_feel = "on".into();
         launch.mip_bias = Some(-0.5);
         launch.texture_policy = Some("full".into());
         launch.quad_prewarm = true;
@@ -1548,7 +1563,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {
