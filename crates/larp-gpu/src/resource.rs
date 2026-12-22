@@ -2035,6 +2035,9 @@ fn make_hosted(r: &Resource) -> Option<&Made> {
     }
     COPIES_MADE.fetch_add(1, Relaxed);
     let host = std::sync::Arc::new(host);
+    if r.desc.flags & depth.0 as u32 != 0 {
+        crate::depthmem::made(&host, r.host.clear);
+    }
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
     // submission, and fed from then on. Under the lock: a thread that

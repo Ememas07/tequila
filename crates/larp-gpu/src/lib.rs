@@ -174,6 +174,7 @@ mod titleviews;
 mod planes;
 pub mod cutlog;
 mod kernelcalls;
+mod depthmem;
 mod tickhold;
 mod stall;
 #[cfg(feature = "diagnostics")]
