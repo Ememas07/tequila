@@ -602,9 +602,24 @@ fn make_texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Opt
     }
 }
 
-/// How many capture textures the ring holds.
+/// How many capture textures the ring holds at most.
 fn ring_len() -> usize {
     if crate::framewarp::active() { RING_FRAME_WARP } else { RING }
+}
+
+/// `LARP_HUDLESS_RING_GROWS` (default on): a capture texture is made only
+/// where all before it are in use, so that there are as many as frames in
+/// flight need (32 MB each at 4K). Off: the whole ring at its first copy.
+fn ring_grows() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_HUDLESS_RING_GROWS", "frame generation's capture textures made as needed")
+}
+
+/// How many textures to make where none of the `made` ones is free and the
+/// ring holds `most`.
+const fn to_make(made: usize, most: usize, grows: bool) -> usize {
+    let left = most.saturating_sub(made);
+    if grows && left != 0 { 1 } else { left }
 }
 
 /// The first of `textures`, from `id` on, that no recording, submission or
@@ -644,22 +659,25 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
-    let count = ring_len();
     let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0 || t.textures.len() != count) {
+    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
+        // Textures of the old ring still leased stay alive through their Arcs.
+        *slot = Some(HudlessTextures { size, format: format.0, textures: Vec::new() });
+    }
+    let textures = &mut slot.as_mut()?.textures;
+    // Recording, GPU submission, and tagging each keep a lease on the slot.
+    let mut free = free_slot(textures, id);
+    if free.is_none() {
         let mut ours = desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..count)
-            .map(|_| make_texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
-            .collect::<Option<Vec<_>>>()?;
-        // Textures of the old ring still leased stay alive through their Arcs.
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        for _ in 0..to_make(textures.len(), ring_len(), ring_grows()) {
+            textures.push(Arc::new(make_texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST)?));
+        }
+        free = free_slot(textures, id);
     }
-    let textures = &slot.as_ref()?.textures;
-    // Recording, GPU submission, and tagging each keep a lease on the slot.
-    if let Some(pick) = free_slot(textures, id) {
+    if let Some(pick) = free {
         return Some(textures[pick].clone());
     }
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
@@ -832,6 +850,27 @@ mod tests {
         assert_eq!(swap_format(DXGI_FORMAT_R10G10B10A2_TYPELESS), Some(DXGI_FORMAT_R10G10B10A2_UNORM));
         assert_eq!(swap_format(DXGI_FORMAT_R16G16B16A16_FLOAT), Some(DXGI_FORMAT_R16G16B16A16_FLOAT));
         assert_eq!(swap_format(DXGI_FORMAT_D32_FLOAT), None);
+    }
+
+    #[test]
+    fn the_ring_grows_by_one_only_when_all_of_it_is_leased() {
+        let mut ring: Vec<Arc<u8>> = Vec::new();
+        let mut leases = Vec::new();
+        for id in 0..10 {
+            if free_slot(&ring, id).is_none() {
+                assert_eq!(to_make(ring.len(), RING, true), 1);
+                ring.push(Arc::new(id as u8));
+            }
+            leases.push(ring[free_slot(&ring, id).unwrap()].clone());
+            // Two frames in flight behind the one recorded.
+            if leases.len() == 3 {
+                leases.remove(0);
+            }
+        }
+        assert_eq!(ring.len(), 3);
+        assert_eq!(to_make(RING, RING, true), 0, "never more than the ring holds");
+        assert_eq!(to_make(RING_FRAME_WARP, RING, true), 0, "Frame Warp went off");
+        assert_eq!(to_make(0, RING_FRAME_WARP, false), RING_FRAME_WARP, "off: all at once");
     }
 
     #[test]
