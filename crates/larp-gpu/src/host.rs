@@ -12703,6 +12703,7 @@ impl Host {
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
+            let _zone = larp_tracy::zone!("texture events: held slots made");
             let began = std::time::Instant::now();
             for handle in due {
                 crate::descriptor::mirror_now(handle);
@@ -12744,6 +12745,7 @@ impl Host {
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
+        let finding = larp_tracy::zone!("texture events: the uploads' textures made or waited for");
         // Each texture moves once to the copy state and once out of it.
         // A texture with no host copy has no work to record.
         let mut seen = FastSet::default();
@@ -12752,6 +12754,8 @@ impl Host {
             .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
             .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
             .collect();
+        drop(finding);
+        let recording = larp_tracy::zone!("texture events: the uploads recorded");
         if !textures.is_empty() {
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.upload_list(coalesce.as_deref_mut()) else {
@@ -12812,6 +12816,8 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
+        drop(recording);
+        let _zone = larp_tracy::zone!("texture events: written slots made");
         for handle in drained.mirrors {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
@@ -12845,6 +12851,7 @@ impl Host {
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
+        let finding = larp_tracy::zone!("mips: the copies' textures made or waited for");
         crate::mips::prepare_burst(&ops);
         struct Seen {
             hosted: std::sync::Arc<Hosted>,
@@ -12929,9 +12936,11 @@ impl Host {
                 }
             }
         }
+        drop(finding);
         // Shows can be the only operations. A newly made texture still
         // needs its transition out of COPY_DEST even without a resolved copy.
         if mip_needs_list(resolved.len(), seen.iter().map(|s| (s.state, s.hosted.rest()))) {
+            let _zone = larp_tracy::zone!("mips: the copies recorded");
             let ahead = coalesce.is_none();
             let Some((lease, list)) = self.upload_list(coalesce.as_deref_mut()) else {
                 fail(format_args!("no host list for the mip handles' copies"));
@@ -13070,6 +13079,7 @@ impl Host {
             }
             self.finish_upload(number, (lease, list), coalesce.as_deref_mut());
         }
+        let ending = larp_tracy::zone!("mips: the copies' buffers and textures let go");
         for s in &seen {
             s.hosted.drained();
         }
@@ -13105,6 +13115,8 @@ impl Host {
         drop(seen);
         drop(ops);
         drop(shows);
+        drop(ending);
+        let _zone = larp_tracy::zone!("mips: the handles' slots made");
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
