@@ -1008,6 +1008,34 @@ pub extern "system" fn XMemMapPhysicalPages(
     if mapped { address } else { std::ptr::null_mut() }
 }
 
+/// Maps `count` pages from `address` on, for an aliased target of the
+/// title's: `page` gives the number of each. The title makes a call for
+/// every page, and each page that joins the view before it has that view
+/// taken away and mapped again a page longer ([`map_joined`]): 64 views are
+/// made for the last one. Here that one is mapped at once. Pages that cannot
+/// be mapped together go through `one` (address, page number), the title's
+/// way.
+pub fn map_alias_target(
+    address: usize,
+    count: usize,
+    page: impl Fn(usize) -> usize,
+    one: impl Fn(usize, usize),
+) {
+    let mut pages = [0; VIEW_MOST / PAGE];
+    for from in (0..count).step_by(pages.len()) {
+        let n = (count - from).min(pages.len());
+        for (i, number) in pages[..n].iter_mut().enumerate() {
+            *number = page(from + i);
+        }
+        let at = address + from * PAGE;
+        if XMemMapPhysicalPages(at as *mut c_void, n, pages.as_ptr()).is_null() {
+            for (i, &number) in pages[..n].iter().enumerate() {
+                one(at + i * PAGE, number);
+            }
+        }
+    }
+}
+
 struct Plan {
     from: usize,
     to: usize,
@@ -2501,6 +2529,91 @@ mod placeholder_tests {
         assert!(weak.upgrade().is_some());
         assert_eq!(XMemMapPhysicalPagesScatter(aliases.as_ptr(), 1, std::ptr::null()), 1);
         assert!(weak.upgrade().is_none());
+        physical().placeholders.forget(base, PAGES * PAGE);
+        placeholders_there(base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_alias_target_mapped_whole_shows_what_it_shows_page_by_page() {
+        // Two targets, the second after the first in memory. It takes pages
+        // of the first again and leaves some out, as the title's placer does.
+        let first: Vec<usize> = (40..60).collect();
+        let second: Vec<usize> = (0..70).chain(200..260).chain(90..110).collect();
+        let len = first.len() + second.len();
+        let map = |target: &dyn Fn(usize, &[usize], &[usize])| {
+            // SAFETY: reserves a placeholder of our own.
+            let base = unsafe {
+                VirtualAlloc2(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    len * PAGE,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } as usize;
+            assert_ne!(base, 0);
+            let mut pages = vec![0; 260];
+            let mut count = pages.len();
+            assert_eq!(allocate_physical(0, &mut count, pages.as_mut_ptr(), true), 1);
+            target(base, &first, &pages);
+            target(base + first.len() * PAGE, &second, &pages);
+            let mut shown = Vec::new();
+            while !mapped_pages(base, base + len * PAGE, &mut shown) {
+                std::thread::yield_now();
+            }
+            // SAFETY: a page of the first target and the same one in the second, both committed.
+            unsafe {
+                (base as *mut u64).write(0x1234);
+                assert_eq!(((base + (first.len() + 40) * PAGE) as *const u64).read(), 0x1234);
+            }
+            assert!(physical().views.range(base..base + len * PAGE).all(|(_, (len, _))| *len <= VIEW_MOST));
+            assert_eq!(XMemMapPhysicalPages(base as *mut c_void, len, std::ptr::null()) as usize, base);
+            assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+            let mut table = physical();
+            assert!(join(&mut table, base, len * PAGE));
+            table.placeholders.forget(base, len * PAGE);
+            // SAFETY: releases the one placeholder of our own that is left.
+            assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+            shown.into_iter().map(|(at, [_, place])| ((at - base) / PAGE, place)).collect::<Vec<_>>()
+        };
+        let apart = map(&|at, indexes, pages| {
+            for (i, &index) in indexes.iter().enumerate() {
+                let at = (at + i * PAGE) as *mut c_void;
+                assert_eq!(XMemMapPhysicalPages(at, 1, &pages[index]), at);
+            }
+        });
+        assert_eq!(apart.len(), len);
+        let whole = map(&|at, indexes, pages| {
+            map_alias_target(at, indexes.len(), |i| pages[indexes[i]], |_, _| panic!("these can be mapped together"));
+        });
+        assert_eq!(whole, apart);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_alias_target_with_a_page_unknown_goes_page_by_page() {
+        let (base, _) = placeholders_cut(&[], &[], None);
+        let mut pages = [0; 3];
+        let mut count = pages.len();
+        assert_eq!(allocate_physical(0, &mut count, pages.as_mut_ptr(), true), 1);
+        // No page has the number 1.
+        let numbers = [pages[0], 1, pages[2]];
+        let tried = std::cell::RefCell::new(Vec::new());
+        map_alias_target(
+            base,
+            3,
+            |i| numbers[i],
+            |at, page| {
+                let mapped = !XMemMapPhysicalPages(at as *mut c_void, 1, &page).is_null();
+                tried.borrow_mut().push(((at - base) / PAGE, page, mapped));
+            },
+        );
+        assert_eq!(*tried.borrow(), [(0, pages[0], true), (1, 1, false), (2, pages[2], true)]);
+        assert_eq!(XMemMapPhysicalPages(base as *mut c_void, 3, std::ptr::null()) as usize, base);
+        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         physical().placeholders.forget(base, PAGES * PAGE);
         placeholders_there(base);
     }

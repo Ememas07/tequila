@@ -261,6 +261,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_OWN",
     "LARP_ALIAS_WHOLE",
+    "LARP_ALIAS_MAP_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",

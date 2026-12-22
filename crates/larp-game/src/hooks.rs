@@ -336,6 +336,18 @@ pub struct Capacities {
     /// bytes (three in the placer, one in the page allocation). No other
     /// code names the table.
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    /// The placer's loop that maps an aliased target, one
+    /// `XMemMapPhysicalPages` a page. At its head the two loads of a page's
+    /// number (r13: the target's indexes into the table, r15: which of
+    /// them, r11: the table) become the arguments for all of them (rsi: how
+    /// many); its call (rcx: the target's address) is ours; its jump back
+    /// goes. What the loop changes is loaded again behind it.
+    pub alias_map_numbers: Load,
+    pub alias_map_call: CallSite,
+    pub alias_map_again: Load,
+    /// What that call called: `(address, page number)`, maps the one page
+    /// and breaks if it cannot.
+    pub alias_map_page: usize,
     /// The budget of the block the back buffers are carved from
     /// (`tex_backbuffers_create_q`), Series S then Series X: the `mov
     /// eax/ecx, imm32` that loads it, its opcode byte and the stock value.
@@ -1710,6 +1722,21 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x247_40EC, [0x4C, 0x8D, 0x1D]),
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
+        // mov rax, [r13+r15*8]; mov rdx, [r11+rax*8] becomes
+        // mov rdx, r13; mov r8, rsi; mov r9, r11.
+        alias_map_numbers: Load {
+            rva: 0x247_4064,
+            old: &[0x4B, 0x8B, 0x44, 0xFD, 0x00, 0x49, 0x8B, 0x14, 0xC3],
+            new: &[0x4C, 0x89, 0xEA, 0x49, 0x89, 0xF0, 0x4D, 0x89, 0xD9],
+        },
+        alias_map_call: CallSite { rva: 0x247_4074, bytes: [0xE8, 0xE7, 0x05, 0x00, 0x00] },
+        // cmp rsi, r15; jne to the loads above becomes a no-op.
+        alias_map_again: Load {
+            rva: 0x247_408E,
+            old: &[0x4C, 0x39, 0xFE, 0x75, 0xD1],
+            new: &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+        },
+        alias_map_page: 0x247_4660,
     }),
     range_allocator: Some(RangeAllocator {
         // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
@@ -2623,6 +2650,24 @@ mod tests {
         assert_eq!(s.critical_lock.entry[s.critical_lock.entry.len() - 4..], [0x48, 0x83, 0xEC, 0x28]);
         assert_eq!(s.frameheap_alloc.entry[s.frameheap_alloc.entry.len() - 4..], [0x48, 0x83, 0xEC, 0x38]);
         assert!(hooks(&"0".repeat(64)).and_then(|h| h.spin_fixes).is_none());
+    }
+
+    #[test]
+    fn alias_target_loop_sites_fit_together() {
+        let c = retail().capacities.unwrap();
+        let (numbers, call, again) = (c.alias_map_numbers, c.alias_map_call, c.alias_map_again);
+        assert_eq!(numbers.old.len(), numbers.new.len());
+        assert_eq!(again.old.len(), again.new.len());
+        // The call names the function for one page.
+        let to = i32::from_le_bytes(call.bytes[1..].try_into().unwrap()) as isize;
+        assert_eq!((call.rva + 5).wrapping_add_signed(to), c.alias_map_page);
+        // The jump back goes to the loads: the loop is all between them.
+        let back = again.old[4] as i8 as isize;
+        assert_eq!((again.rva + 5).wrapping_add_signed(back), numbers.rva);
+        // The table's address is loaded again behind the call, by an
+        // instruction that moves with the table: apart from all three.
+        assert_eq!(c.alias_page_table_uses[1].0, call.rva + 5);
+        assert!(numbers.rva + numbers.old.len() <= call.rva && call.rva + 5 + 7 <= again.rva);
     }
 
     #[test]

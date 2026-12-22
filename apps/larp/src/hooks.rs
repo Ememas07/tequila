@@ -431,6 +431,8 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     };
     larp_hle::title_wc_heap(base + c.wc_heap_allocator);
     install_wc_demand(c, base);
+    // Changes no size: whoever owns the pools below, it is ours.
+    map_alias_targets_whole(c, base);
     let target = crate::mods::ultrawide_target();
     // Native and oversized ini runs can write these same capacity sites.
     // Settle those before touching any site. A rejected patch falls back
@@ -441,6 +443,62 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     }
     let enlarged = enlarge_render_pools(c, base);
     backbuffer_budget(c, base, enlarged, target.filter(|t| t.hosted));
+}
+
+/// The title's function that maps one page of the alias pool
+/// (`Capacities::alias_map_page`).
+static ALIAS_MAP_PAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the loop that maps an aliased target page by page: `count`
+/// pages from `address` on, by their `indexes` into the pool's `table` of
+/// page numbers.
+extern "system" fn alias_target_map(address: usize, indexes: *const usize, count: usize, table: *const usize) {
+    larp_hle::map_alias_target(
+        address,
+        count,
+        // SAFETY: the title's own arrays, read as its loop reads them.
+        |i| unsafe { table.add(indexes.add(i).read()).read() },
+        |at, page| {
+            // SAFETY: the title's own function, with the arguments its loop gives it.
+            let map: extern "system" fn(usize, usize) -> usize =
+                unsafe { std::mem::transmute(ALIAS_MAP_PAGE.load(Ordering::Acquire)) };
+            map(at, page);
+        },
+    );
+}
+
+/// Has the alias pool's placer map each target at once. It runs at start-up
+/// and at every frame reset, stops the title's drawing until it is through,
+/// and maps the pool page by page: some 47,000 calls, each of which takes
+/// the view before it away and maps it again a page longer. The picture
+/// stood still there for 1.4 to 2.6 s in 53 starts.
+fn map_alias_targets_whole(c: &larp_game::hooks::Capacities, base: usize) {
+    let on = std::env::var("LARP_ALIAS_MAP_WHOLE").ok().is_none_or(|s| s.trim() != "0");
+    tracing::info!(on, "hook: the alias pool's targets mapped whole (LARP_ALIAS_MAP_WHOLE)");
+    if !on {
+        return;
+    }
+    ALIAS_MAP_PAGE.store(base + c.alias_map_page, Ordering::Release);
+    let (numbers, again) = (&c.alias_map_numbers, &c.alias_map_again);
+    // SAFETY (every patch below): the table is for this exact image (its
+    // hash), mapped at `base`; each patch compares the bytes it replaces,
+    // and no title code runs yet.
+    let put = |rva: usize, old: &[u8], new: &[u8]| unsafe { larp_loader::patch(base + rva, old, new) };
+    let placed = put(numbers.rva, numbers.old, numbers.new)
+        .and_then(|()| put(again.rva, again.old, again.new))
+        .and_then(|()| unsafe {
+            larp_loader::call_site(
+                base + c.alias_map_call.rva,
+                &c.alias_map_call.bytes,
+                alias_target_map as *const () as usize,
+            )
+        });
+    if let Err(e) = placed {
+        // All three or none: a site not written yet is left alone.
+        let _ = put(again.rva, again.new, again.old);
+        let _ = put(numbers.rva, numbers.new, numbers.old);
+        tracing::warn!("hook: the alias pool's targets stay mapped page by page: {e}");
+    }
 }
 
 fn install_wc_demand(c: &larp_game::hooks::Capacities, base: usize) {
