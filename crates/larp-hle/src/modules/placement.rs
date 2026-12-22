@@ -9,6 +9,9 @@
 //! better ones, and a host has kinds: cores with a larger shared cache, or
 //! cores of a faster class.
 //!
+//! `LARP_JOB_CORES=all` (off by default) lets the title's job workers run on
+//! a hybrid's spare slower cores too ([`widen_job_worker`]).
+//!
 //! `LARP_CORES` says what is done:
 //! - `ccd` (default, also `auto`): on multi-CCD AMD hosts whose preferred L3
 //!   domain alone gives the console's fourteen processors (16-core 7950X3D /
@@ -1206,6 +1209,54 @@ fn title_priority_for_entry(rva: Option<usize>, priority: i32) -> i32 {
     }
 }
 
+/// Whether a priority request marks a job worker: the audio mixer starts at
+/// the same entry, but asks for time critical.
+fn job_worker(rva: Option<usize>, priority: i32) -> bool {
+    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
+    rva == Some(TITLE_JOB_WORKER_ENTRY) && priority == THREAD_PRIORITY_HIGHEST
+}
+
+/// The job workers' processors with `LARP_JOB_CORES=all`: the title's and the
+/// `spare` slower ones. `None` leaves them bound like the title's other
+/// threads: not asked for, nothing bound, no spare cores, or the spare ones
+/// belong to another cache domain (a job's data would cross between the two).
+fn job_mask(asked: Option<&str>, selected: Placement, spare: usize) -> Option<usize> {
+    let all = asked.is_some_and(|v| v.trim().eq_ignore_ascii_case("all"));
+    if !all || selected.layer.is_some() || selected.offload.is_some() {
+        return None;
+    }
+    selected.bound.filter(|bound| spare & !bound != 0).map(|bound| bound | spare)
+}
+
+/// Lets a job worker use the spare slower cores (`LARP_JOB_CORES=all`). In
+/// play one to two of the thirteen workers are awake but wait for one of the
+/// title's processors, while the spare cores are mostly idle. A job takes
+/// longer on a slower core, so this stays off until a run shows a gain.
+fn widen_job_worker(thread: *mut c_void) {
+    static MASK: OnceLock<Option<usize>> = OnceLock::new();
+    let mask = *MASK.get_or_init(|| {
+        // Choosing the placement also finds the spare cores.
+        let selected = placement();
+        let asked = std::env::var("LARP_JOB_CORES").ok();
+        let mask = job_mask(asked.as_deref(), selected, BACKGROUND_MASK.load(Relaxed) as usize);
+        if let Some(mask) = mask {
+            tracing::info!(
+                processors = listed(mask as u64),
+                "thread placement: the title's job workers may use the spare cores too (LARP_JOB_CORES=all)"
+            );
+        }
+        mask
+    });
+    let Some(mask) = mask else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(thread, mask) == 0 {
+        tracing::warn!(
+            error = %std::io::Error::last_os_error(),
+            "thread placement: the host refused a job worker the spare cores; it stays on the title's"
+        );
+    }
+}
+
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
 /// module's text; the answer is the mask the thread is taken to have, the
 /// better cores); in the other modes the host's call as it is.
@@ -1451,6 +1502,9 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
         priority
     } else {
         let rva = thread_entry_rva(thread);
+        if job_worker(rva, priority) {
+            widen_job_worker(thread);
+        }
         let adjusted = title_priority_for_entry(rva, priority);
         if adjusted != priority {
             tracing::debug!(
@@ -1829,6 +1883,27 @@ pub(crate) mod tests {
         assert_eq!(title_priority_for_entry(Some(0x1234), 2), 2);
         assert_eq!(title_priority_for_entry(Some(TITLE_SUBRENDER_ENTRY), 15), 15);
         assert_eq!(super::title_entry_rva(std::ptr::null(), std::ptr::null_mut()), None);
+    }
+
+    #[test]
+    fn job_workers_use_the_spare_cores_only_when_asked() {
+        use super::{Placement, TITLE_JOB_WORKER_ENTRY, TITLE_SUBRENDER_ENTRY, job_mask, job_worker};
+        let hybrid = Placement { bound: Some(0xffff), ..Default::default() };
+        let spare = 0xff_0000;
+        assert_eq!(job_mask(None, hybrid, spare), None);
+        assert_eq!(job_mask(Some("0"), hybrid, spare), None);
+        assert_eq!(job_mask(Some(" All "), hybrid, spare), Some(0xff_ffff));
+        // No spare cores, nothing bound, or the spare ones are another CCD's.
+        assert_eq!(job_mask(Some("all"), hybrid, 0), None);
+        assert_eq!(job_mask(Some("all"), Placement::default(), spare), None);
+        for ccd in [Placement { layer: Some(spare), ..hybrid }, Placement { offload: Some(spare as u64), ..hybrid }] {
+            assert_eq!(job_mask(Some("all"), ccd, spare), None);
+        }
+        // The mixer shares the entry, but asks for time critical.
+        assert!(job_worker(Some(TITLE_JOB_WORKER_ENTRY), 2));
+        assert!(!job_worker(Some(TITLE_JOB_WORKER_ENTRY), 15));
+        assert!(!job_worker(Some(TITLE_SUBRENDER_ENTRY), 2));
+        assert!(!job_worker(None, 2));
     }
 
     #[test]
