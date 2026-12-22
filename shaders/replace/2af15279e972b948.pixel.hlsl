@@ -35,6 +35,12 @@ Texture2D<float4> T11 : register(t11, space2); // slot 0 entry 115
 static inline uint raw_addr(uint offset, uint shift) {
     return min(offset, 0x7fffffc0u - shift) + shift;
 }
+// One over a range given as a byte. In these two steps, as the console does it: a range of 255 then gives 1 and a full mask is full.
+// Folded into one division, which the compiler does with a plain product, that is the number just below 1, and a layer that is painted
+// over still shows with a trace. Not "precise": that would spread to everything the range comes from, up to the texture coordinates.
+static inline float per_range(float bytes) {
+    return mad((1.0f / bytes), asfloat(0x437effffu), -0.0f);
+}
 
 struct PSIn {
     float4 pos : SV_Position;
@@ -1994,8 +2000,7 @@ PSOut main(PSIn i) {
             float v1020 = mad(asfloat(0xbb808081u), v1019, v1017);
             uint v1021 = ((v929 >> 8u) & 0xffu);
             float v1022 = float(v1021);
-            float v1023 = (1.0f / v1022);
-            float v1024 = (asfloat(0x437effffu) * v1023);
+            float v1024 = per_range(v1022);
             float v1025 = (v1024 * v1020);
             float v1026 = exp2(v991);
             float v1027 = saturate(v1026);
@@ -2004,8 +2009,7 @@ PSOut main(PSIn i) {
             float v1030 = mad(asfloat(0xbb808081u), v1029, v1027);
             uint v1031 = ((v934 >> 8u) & 0xffu);
             float v1032 = float(v1031);
-            float v1033 = (1.0f / v1032);
-            float v1034 = (asfloat(0x437effffu) * v1033);
+            float v1034 = per_range(v1032);
             float v1035 = (v1034 * v1030);
             uint v1036 = (v944 & 255u);
             float v1037 = float(v1036);
@@ -2023,8 +2027,7 @@ PSOut main(PSIn i) {
             float v1049 = mad(asfloat(0xbb808081u), v1048, v1046);
             uint v1050 = (v934 >> 24u);
             float v1051 = float(v1050);
-            float v1052 = (1.0f / v1051);
-            float v1053 = (asfloat(0x437effffu) * v1052);
+            float v1053 = per_range(v1051);
             float v1054 = (v1049 * v1053);
             uint v1055 = ((v944 >> 16u) & 0xffu);
             float v1056 = float(v1055);
@@ -2036,20 +2039,17 @@ PSOut main(PSIn i) {
             float v1062 = mad(v1061, v142, v1060);
             uint v1063 = (v929 >> 24u);
             float v1064 = float(v1063);
-            float v1065 = (1.0f / v1064);
-            float v1066 = (asfloat(0x437effffu) * v1065);
+            float v1066 = per_range(v1064);
             float v1067 = (v1062 * v1066);
             float v1068 = saturate(v1054);
             float v1069 = (v1044 + v1068);
             uint v1070 = ((v939 >> 8u) & 0xffu);
             float v1071 = float(v1070);
-            float v1072 = (1.0f / v1071);
-            float v1073 = (asfloat(0x437effffu) * v1072);
+            float v1073 = per_range(v1071);
             float v1074 = (v1073 * v1041);
             uint v1075 = ((v944 >> 8u) & 0xffu);
             float v1076 = float(v1075);
-            float v1077 = (1.0f / v1076);
-            float v1078 = (asfloat(0x437effffu) * v1077);
+            float v1078 = per_range(v1076);
             float v1079 = (v1078 * v1038);
             uint v1080 = ((v939 >> 16u) & 0xffu);
             float v1081 = float(v1080);
@@ -2057,41 +2057,35 @@ PSOut main(PSIn i) {
             float v1083 = mad(v1061, v142, v1082);
             uint v1084 = (v944 >> 24u);
             float v1085 = float(v1084);
-            float v1086 = (1.0f / v1085);
-            float v1087 = (asfloat(0x437effffu) * v1086);
+            float v1087 = per_range(v1085);
             float v1088 = (v1057 * v1087);
             uint v1089 = ((v949 >> 8u) & 0xffu);
             float v1090 = float(v1089);
-            float v1091 = (1.0f / v1090);
-            float v1092 = (asfloat(0x437effffu) * v1091);
+            float v1092 = per_range(v1090);
             float v1093 = (v1079 * v1092);
             uint v1094 = (v949 & 255u);
             float v1095 = float(v1094);
-            float v1096 = (1.0f / v1095);
-            float v1097 = (asfloat(0x437effffu) * v1096);
+            float v1097 = per_range(v1095);
             float v1098 = (v1074 * v1097);
             float v1099 = saturate(v1069);
             float v1100 = saturate(v1067);
             float v1101 = (v1100 + v1099);
             uint v1102 = (v939 >> 24u);
             float v1103 = float(v1102);
-            float v1104 = (1.0f / v1103);
-            float v1105 = (asfloat(0x437effffu) * v1104);
+            float v1105 = per_range(v1103);
             float v1106 = (v1083 * v1105);
             float v1107 = saturate(v1098);
             float v1108 = saturate(v1093);
             float v1109 = (v1108 + v1107);
             uint v1110 = ((v949 >> 16u) & 0xffu);
             float v1111 = float(v1110);
-            float v1112 = (1.0f / v1111);
-            float v1113 = (asfloat(0x437effffu) * v1112);
+            float v1113 = per_range(v1111);
             float v1114 = (v1088 * v1113);
             float v1115 = saturate(v1101);
             float v1116 = max(v827, v1115);
             uint v1117 = (v949 >> 24u);
             float v1118 = float(v1117);
-            float v1119 = (1.0f / v1118);
-            float v1120 = (asfloat(0x437effffu) * v1119);
+            float v1120 = per_range(v1118);
             float v1121 = (v1106 * v1120);
             float v1122 = saturate(v1114);
             float v1123 = (v1109 + v1122);
@@ -2212,8 +2206,7 @@ PSOut main(PSIn i) {
                     uint v1241 = (v1181 >> 24u);
                     float v1242 = float(v1241);
                     float v1243 = (v1242 - v1239);
-                    float v1244 = (1.0f / v1243);
-                    float v1245 = (asfloat(0x437effffu) * v1244);
+                    float v1245 = per_range(v1243);
                     float v1246 = (v1240 * v1245);
                     float v1247 = saturate(v1246);
                     float v1248 = mad(asfloat(0xbb808081u), v1239, v1130);
@@ -2272,8 +2265,7 @@ PSOut main(PSIn i) {
                     uint v1284 = ((v1281 >> 16u) & 0xffu);
                     float v1285 = float(v1284);
                     float v1286 = (v1283 - v1285);
-                    float v1287 = (1.0f / v1286);
-                    float v1288 = (asfloat(0x437effffu) * v1287);
+                    float v1288 = per_range(v1286);
                     float v1289 = mad(asfloat(0xbb808081u), v1285, v1275);
                     float v1290 = (v1289 * v1288);
                     float v1291 = f16tof32(v1281);
@@ -2439,8 +2431,7 @@ PSOut main(PSIn i) {
             float v1449 = max(v826, v1448);
             uint v1450 = ((v1354 >> 8u) & 0xffu);
             float v1451 = float(v1450);
-            float v1452 = (1.0f / v1451);
-            float v1453 = (asfloat(0x437effffu) * v1452);
+            float v1453 = per_range(v1451);
             uint v1454 = (v1354 & 255u);
             float v1455 = float(v1454);
             float v1456 = mad(asfloat(0xbb808081u), v1455, v1449);
@@ -3586,8 +3577,7 @@ PSOut main(PSIn i) {
         float v2476 = mad(asfloat(0xbb808081u), v2475, v1467);
         uint v2477 = ((v2452 >> 8u) & 0xffu);
         float v2478 = float(v2477);
-        float v2479 = (1.0f / v2478);
-        float v2480 = (asfloat(0x437effffu) * v2479);
+        float v2480 = per_range(v2478);
         float v2481 = (v2476 * v2480);
         float v2482 = saturate(v2481);
         uint v2483 = (v2464 & 255u);
