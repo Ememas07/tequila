@@ -1411,8 +1411,8 @@ impl HostPipeline {
         if let Some(ms) = mesh.filter(|_| dxils.len() == 2) {
             let original = translation(ms, false, fallback, lean.of(0))?;
             if !original.replaced && !ms.container.is_empty() {
-                let linked = larp_shader::emit::link_mesh(
-                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean.of(0),
+                let linked = crate::shader_links::link_mesh(
+                    &ms.container, dxils[0].as_deref()?, dxils[1].as_deref()?, lean.of(0), &original.host,
                 );
                 match linked {
                     Ok(None) => {}
@@ -1425,7 +1425,7 @@ impl HostPipeline {
                         let (ps, _, masked) = stages[1];
                         let pixel = translation(ps, masked, fallback, lean.of(1))?;
                         if !pixel.replaced && !ps.container.is_empty() {
-                            let mut compact = larp_shader::emit::link_pixel(&ps.container, masked, lean.of(1))
+                            let mut compact = crate::shader_links::link_pixel(&ps.container, masked, lean.of(1), &pixel.host)
                                 .map_err(|e| tracing::warn!(?shaders, %e, "pixel signature link failed")).ok()?;
                             let bytes = std::mem::take(&mut compact.dxil);
                             if compact != pixel.host {

@@ -1471,6 +1471,7 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         not_kept_no_room = summary.not_kept_no_room,
         "pipelines: {checkpoint} cache reuse"
     );
+    crate::shader_links::report(checkpoint);
 }
 
 /// Checkpoint a short startup even if the next sweep or normal exit

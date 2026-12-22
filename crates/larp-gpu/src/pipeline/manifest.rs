@@ -179,6 +179,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    // Linked stages from the disk are the bytes the translator gives.
+    "LARP_LINK_CACHE",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_TITLE_WATCHDOG",

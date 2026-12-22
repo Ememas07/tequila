@@ -1986,6 +1986,12 @@ pub fn has(hash: &str, stage: &str) -> bool {
     file(hash, stage).is_some()
 }
 
+/// Whether that replacement brings an interface of its own ([`without_translation`]): the
+/// program is known not to translate.
+pub(crate) fn has_interface(hash: &str, stage: &str) -> bool {
+    file(hash, stage).is_some_and(|f| f.interface.is_some())
+}
+
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {

@@ -491,7 +491,12 @@ impl Shader {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
-                let mut done = translate(&self.container, false, unpromoted, spill_cell);
+                let first = || translate(&self.container, false, unpromoted, spill_cell);
+                let mut done = if crate::shader_replace::has_interface(&self.hash, self.stage) {
+                    crate::shader_links::refusal(&self.container, unpromoted, first)
+                } else {
+                    first()
+                };
                 // No replacement takes this translation's bindings (`replacement_abi`):
                 // an unbounded root CBV gives way to the unpromoted translation.
                 if !unpromoted

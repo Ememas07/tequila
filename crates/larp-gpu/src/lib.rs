@@ -150,6 +150,7 @@ mod rt;
 mod rtmiss;
 mod sampler;
 pub mod shader_cache;
+pub mod shader_links;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
