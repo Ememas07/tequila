@@ -20,11 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[inline]
 pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
-    *cell.get_or_init(|| {
+    let on = *cell.get_or_init(|| {
         let on = flag_on(std::env::var_os(var).as_deref());
         tracing::info!(on, "perf: {label} ({var})");
         on
-    })
+    });
+    crate::abtest::pick(var, on)
 }
 
 /// Whether a flag's value leaves its optimization on: unset, or anything but
@@ -202,7 +203,7 @@ pub(crate) fn opt_in(cell: &OnceLock<Explicit>, var: &'static str, label: &str) 
         tracing::info!(on = resolve(choice, false), ?choice, "perf: {label} ({var}, default off; 1 enables)");
         choice
     });
-    resolve(choice, false)
+    crate::abtest::pick(var, resolve(choice, false))
 }
 
 /// Wave 4: shader store provenance for UAV/depth-twin tracking (default OFF,

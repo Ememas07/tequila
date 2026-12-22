@@ -341,7 +341,7 @@ impl Marks {
     /// For a heap of `heap_len` bytes whose first fill is queued: every
     /// stripe waits for its cut.
     fn new(heap_len: usize) -> Marks {
-        Marks::with(heap_len, by_lines())
+        Marks::with(heap_len, by_lines() || crate::abtest::names("LARP_HEAP_DIRECT_LINES"))
     }
 
     fn with(heap_len: usize, by_lines: bool) -> Marks {
@@ -396,7 +396,7 @@ impl Marks {
     fn wrote_after(&self, from: usize, to: usize, finished: u64, cut: u64) {
         for s in stripes_of(from, to, SPAN) {
             let (a, b) = (from.max(s * SPAN), to.min((s + 1) * SPAN));
-            if !self.viewed.is_empty() && b - a < SPAN {
+            if !self.viewed.is_empty() && b - a < SPAN && crate::abtest::pick("LARP_HEAP_DIRECT_LINES", true) {
                 for p in stripes_of(a, b, PAGE) {
                     if let Some(v) = self.viewed.get(p) {
                         v.recovered(lines(p, a, b), cut + 1, finished);
@@ -1018,7 +1018,7 @@ const WAIT_YIELDS: u32 = 16;
 /// some ten microseconds.
 fn cut_wake() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::optimization("LARP_CUT_WAKE"))
+    crate::abtest::pick("LARP_CUT_WAKE", *ON.get_or_init(|| crate::optimization("LARP_CUT_WAKE")))
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have

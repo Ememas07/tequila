@@ -88,7 +88,10 @@ pub(crate) fn slab_wanted() -> bool {
 /// Read once.
 fn once_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool_default_off(&ON, "LARP_OBJECT_ONCE", "locked buffer objects read once for the submissions queued by then")
+    crate::abtest::pick(
+        "LARP_OBJECT_ONCE",
+        crate::perf_flags::env_bool_default_off(&ON, "LARP_OBJECT_ONCE", "locked buffer objects read once for the submissions queued by then"),
+    )
 }
 
 /// The heap an object of the class lies in.

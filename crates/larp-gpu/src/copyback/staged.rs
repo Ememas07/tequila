@@ -137,7 +137,7 @@ impl Staging {
 /// Makes the queue and the buffer ahead of the title, if they are wanted.
 /// Nothing else makes them: a buffer made in play is a stutter.
 pub(crate) fn prewarm() {
-    if on() {
+    if on() || crate::abtest::names("LARP_COPYBACK_STAGED") {
         STAGING.get_or_init(|| Staging::make(crate::host::host()?));
     }
 }
@@ -188,7 +188,7 @@ pub(super) fn plan(host: &Host, queue: usize, work: impl Iterator<Item = (usize,
         (places.arriving(&to, done), places.free(done))
     };
     // Few bytes too, behind others on their way: the queue keeps the order.
-    if bytes >= WORTH || arriving != 0 {
+    if bytes >= WORTH && crate::abtest::pick("LARP_COPYBACK_STAGED", true) || arriving != 0 {
         if let Some(place) = place
             && let Some(at) = lay(work.map(|(_, size)| size))
             && let Some(list) = host.copy_list()

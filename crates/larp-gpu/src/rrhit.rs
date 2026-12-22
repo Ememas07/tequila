@@ -372,12 +372,12 @@ static ONE: Mutex<Option<One<ID3D12Resource>>> = Mutex::new(None);
 /// Whether the resolve's snapshot is one texture for `list`: not where a list's type does not tell its queue.
 fn one(list: &HostList) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    !list.compute
-        && *ON.get_or_init(|| {
-            let on = crate::renderopt::enabled("LARP_RR_HIT_ONE") && crate::queues::async_compute();
-            tracing::info!(on, "DLSS Ray Reconstruction: one hit distance snapshot in the queue's order (LARP_RR_HIT_ONE)");
-            on
-        })
+    let on = || {
+        let on = crate::renderopt::enabled("LARP_RR_HIT_ONE") && crate::queues::async_compute();
+        tracing::info!(on, "DLSS Ray Reconstruction: one hit distance snapshot in the queue's order (LARP_RR_HIT_ONE)");
+        on
+    };
+    !list.compute && crate::abtest::pick("LARP_RR_HIT_ONE", *ON.get_or_init(on))
 }
 
 /// The one texture of `size` and `format`, made if there is none; one of another size or format goes.

@@ -590,7 +590,7 @@ const PAIRS_IN_TURN: usize = 2;
 /// longest ago is written again ([`in_turn`]) instead of a further one made.
 fn pairs_in_turn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_PAIRS_IN_TURN"))
+    crate::abtest::pick("LARP_FG_PAIRS_IN_TURN", *ON.get_or_init(|| crate::renderopt::enabled("LARP_FG_PAIRS_IN_TURN")))
 }
 
 /// The pair that fits and was written longest ago, once there are
@@ -645,7 +645,7 @@ impl Drop for InputCopies {
 /// (`DLSSGQueueParallelismMode::eBlockPresentingClientQueue`, the default).
 fn tags_last() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::renderopt::enabled("LARP_SL_TAGS_LAST"))
+    crate::abtest::pick("LARP_SL_TAGS_LAST", *ON.get_or_init(|| crate::renderopt::enabled("LARP_SL_TAGS_LAST")))
 }
 
 /// A list of the compute queue has written input copies of ours, or one may

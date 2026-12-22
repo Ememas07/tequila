@@ -48,7 +48,8 @@ const SHORT_PROMOTED_SRVS: [(&str, u8, u32, u32); 7] = [
 /// always, though the program stays inside them.
 fn promoted_srv_bytes(shader: &Shader, replaced: bool, table_slot: u8, entry: u32, max_bytes: u32) -> u32 {
     let least = max_bytes.max(16);
-    if least != 16 || replaced || !crate::perf_flags::promoted_srv_exact() {
+    let exact = || crate::perf_flags::promoted_srv_exact() || crate::abtest::names("LARP_PROMOTED_SRV_EXACT");
+    if least != 16 || replaced || !exact() {
         return least;
     }
     SHORT_PROMOTED_SRVS

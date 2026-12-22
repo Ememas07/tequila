@@ -12632,7 +12632,10 @@ impl Host {
             let us = std::env::var("LARP_COPY_WAIT_SPIN_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0).min(2000);
             std::time::Duration::from_micros(us)
         });
-        if most.is_zero() || queue != crate::queues::GRAPHICS {
+        if most.is_zero()
+            || queue != crate::queues::GRAPHICS
+            || !crate::abtest::pick("LARP_COPY_WAIT_SPIN_US", true)
+        {
             return false;
         }
         let sent = self.signalled[queue].load(Ordering::Acquire);
@@ -20971,6 +20974,7 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
+            crate::abtest::frame(dt_us, frame_draws, h_us[HITCH_PREP]);
             crate::cutlog::frame(dt_us, frame_draws, h_us[HITCH_PSO_WAIT]);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {
                 // Samples overlap across workers and nested waits. They

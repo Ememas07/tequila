@@ -18,6 +18,7 @@
 mod submitzones;
 mod submitahead;
 pub mod framewaits;
+mod abtest;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
