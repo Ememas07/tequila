@@ -8466,6 +8466,9 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    /// When it was sent, for the hold of the game's ticks
+    /// ([`crate::tickhold`]).
+    at: std::time::Instant,
 }
 
 impl Flight {
@@ -10482,6 +10485,7 @@ fn publish_flight(sent: Sent, lists: Vec<crate::list::Detached>, order: Vec<usiz
             touch: sent.touch,
             layers: sent.layers,
             sent_at: sent.sent_at,
+            at: std::time::Instant::now(),
         }));
         items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
         (wake, *flying >= late_most())
@@ -14174,6 +14178,11 @@ impl Host {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    // The other queue's work is not what a frame waits in
+                    // line behind.
+                    if flight.queue == crate::queues::GRAPHICS {
+                        crate::tickhold::landed(flight.number, flight.at, landing);
+                    }
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
@@ -21158,6 +21167,7 @@ impl Host {
                 Some(i) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
+                    crate::tickhold::presented(crate::reflex::presenting_frame(), flown);
                     flown
                 }
                 None => {
@@ -21198,7 +21208,9 @@ impl Host {
                 let sync_interval = vblanks::effective_sync(base_sync, held);
                 let present_t0 = std::time::Instant::now();
                 presented(p.swap_chain.Present(sync_interval, flags));
-                note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                let present_us = present_t0.elapsed().as_micros() as u64;
+                note_hitch_us(HITCH_PRESENT, present_us);
+                crate::tickhold::blocked(crate::reflex::presenting_frame(), present_us);
                 if xefg {
                     crate::xefg::after_present();
                 }
@@ -23874,6 +23886,7 @@ mod relay_tests {
             touch: None,
             layers: Vec::new(),
             sent_at: Default::default(),
+            at: std::time::Instant::now(),
         })
     }
 
@@ -26194,6 +26207,7 @@ impl MeterReport {
         Meter::intervals_line(self.intervals);
         crate::submitahead::line(self.submit_ahead_frames as f64);
         crate::reflex::line();
+        crate::tickhold::line();
         crate::kernelcalls::line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::makings_line();

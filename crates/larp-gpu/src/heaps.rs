@@ -947,6 +947,7 @@ fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest:
 /// newest warm spare survives, and under critical pressure none do.
 /// Freeing a heap can enter the driver, so release after unlocking the table.
 pub(crate) fn second() {
+    crate::reflex::reports_second();
     if tracing::enabled!(tracing::Level::DEBUG) {
         let [
             placed_card_free_mb, placed_fixed_tiles_free_mb, placed_geometry_tiles_free_mb, placed_mapped_free_mb,

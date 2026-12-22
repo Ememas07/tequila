@@ -347,7 +347,10 @@ static GIVEN_FG: AtomicBool = AtomicBool::new(false);
 
 /// Whether the Streamline frame generation state differs from now while on.
 fn fg_stale(wanted: u8) -> bool {
-    wanted != Mode::Off as u8 && crate::streamline::active() && GIVEN_FG.load(Relaxed) != crate::dlssfg::dlss_wanted()
+    wanted != Mode::Off as u8
+        && crate::streamline::active()
+        && (GIVEN_FG.load(Relaxed) != crate::dlssfg::dlss_wanted()
+            || GIVEN_OWN.load(Relaxed) != own_hold_now(GIVEN_LIMIT_US.load(Relaxed)))
 }
 
 /// The driver's `minimum_interval_us` for a pacer interval.
@@ -475,8 +478,11 @@ fn dlss_running() -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlSleep {
-    /// Call `slReflexSleep` normally on native RTX 40/50 DLSS-G (and whenever
-    /// DLSS-G is off or `LARP_SL_REFLEX_LIMIT` is active), and skip
+    /// The layer's own hold ([`crate::tickhold`]) while nothing limits the
+    /// frame rate and no frames are generated, or by native 2x DLSS-G only
+    /// ([`own_hold`]). Else call
+    /// `slReflexSleep` normally on native RTX 40/50 DLSS-G (and whenever
+    /// `LARP_SL_REFLEX_LIMIT` is active), and skip
     /// `slReflexSleep` only while a non-native DLSS-G unlocker (MFG Unlocker or
     /// DLSS INT8 FG proxy) owns presentation. Keeps `slReflexSetOptions` and
     /// every Reflex frame marker in all cases.
@@ -487,6 +493,8 @@ enum SlSleep {
     Auto,
     Always,
     Off,
+    /// The layer's own hold whatever generates frames.
+    Hold,
 }
 
 fn parse_sl_sleep(value: &str) -> SlSleep {
@@ -494,6 +502,7 @@ fn parse_sl_sleep(value: &str) -> SlSleep {
         "" | "auto" => SlSleep::Auto,
         "1" | "on" | "true" | "always" => SlSleep::Always,
         "0" | "off" | "false" => SlSleep::Off,
+        "hold" => SlSleep::Hold,
         _ => {
             tracing::warn!(value, "Invalid LARP_SL_REFLEX_SLEEP, using auto");
             SlSleep::Auto
@@ -511,8 +520,56 @@ const fn should_sl_sleep(
         SlSleep::Auto => !(dlss_fg_running && dlss_fg_unlocker) || limit_active,
         SlSleep::Always => true,
         SlSleep::Off => false,
+        // What the hold does not take ([`own_hold`]) is the driver's.
+        SlSleep::Hold => true,
     }
 }
+
+/// Whether the layer holds the ticks itself ([`crate::tickhold`]) with the
+/// mode on through Streamline, in place of the driver's sleep. The driver's
+/// low latency mode is then off and the markers go on: with it on a present
+/// stands until the card is nearly done with its frame, and what the title's
+/// thread sends behind it comes too late for the card.
+///
+/// Standing still at DLSS Quality with ray tracing on a 16 GB card: 35.9 fps
+/// with the driver's sleep, the card without work for 1.8 ms of a frame, and
+/// 39.5 with the hold, 0.01 ms; the time from one frame's end on the card to
+/// the next changed by over 2 ms in 34 % and 0.5 % of the frames; a frame
+/// done 46 and 50 ms after its tick began. With native 2x DLSS-G on top
+/// 28.8 and 35.4 fps of the title's own frames, the card without work for
+/// 5.1 and 0.5 ms of each, a frame done 56 and 55 ms after its tick; with
+/// neural rendering too 22.2 and 23.6 fps, 65 and 74 ms, and nine of ten
+/// pictures on the screen 20.4 to 24.5 and 20.0 to 22.4 ms after the one
+/// before.
+///
+/// Not with a frame rate limit, a screen's refresh to wait for or a hold that
+/// found its presents standing whatever it did: those are the driver's to
+/// pace. Nor with a generator it was not measured with (`other_fg`), unless
+/// asked for.
+const fn own_hold(policy: SlSleep, other_fg: bool, limited: bool, refresh: bool, given_up: bool) -> bool {
+    let wanted = match policy {
+        SlSleep::Auto => !other_fg,
+        SlSleep::Hold => true,
+        SlSleep::Always | SlSleep::Off => false,
+    };
+    wanted && !limited && !refresh && !given_up
+}
+
+/// Whether what generates frames is something else than DLSS-G as the card
+/// has it, one frame to each of the title's: FSR, XeSS, or DLSS-G unlocked.
+fn other_fg(any: bool, dlss_each: u32, unlocker: bool) -> bool {
+    any && (dlss_each != 1 || unlocker)
+}
+
+/// [`own_hold`] as things stand, and as last given to the driver.
+fn own_hold_now(limit: u32) -> bool {
+    let refresh = crate::host::vsync_requested() || crate::pacing::active();
+    let any = fg_now();
+    let other = any && other_fg(any, crate::dlssfg::dlss_wanted_count(), unlocker_active());
+    own_hold(sl_sleep_policy(), other, limit != 0, refresh, crate::tickhold::given_up())
+}
+
+static GIVEN_OWN: AtomicBool = AtomicBool::new(false);
 
 fn sl_sleep_policy() -> SlSleep {
     static POLICY: OnceLock<SlSleep> = OnceLock::new();
@@ -525,6 +582,9 @@ fn sl_sleep_policy() -> SlSleep {
             }
             SlSleep::Off => {
                 tracing::info!("LARP_SL_REFLEX_SLEEP=0 disables slReflexSleep through Streamline, keeping frame markers");
+            }
+            SlSleep::Hold => {
+                tracing::info!("LARP_SL_REFLEX_SLEEP=hold: the layer holds the game ticks itself whatever generates frames");
             }
         }
         policy
@@ -1261,7 +1321,16 @@ fn give() {
         // promoted to on ([`effective`]), so its markers keep going.
         let mut frames = frames();
         GIVEN_FG.store(streamline_fg_now(), Relaxed);
-        let given = crate::streamline::reflex_mode_with_limit(u32::from(wanted), limit);
+        let own = on && own_hold_now(limit);
+        let fg = GIVEN_FG.load(Relaxed);
+        let given = crate::streamline::reflex_mode_with_limit(if own && !fg { 0 } else { u32::from(wanted) }, limit);
+        if given && own && fg {
+            // DLSS-G wants the mode on from Streamline. The driver itself is
+            // told to leave it off, behind Streamline.
+            let status = API.get_or_init(load).as_ref().map(|api| api.give_mode(false, wanted == Mode::Boost as u8, 0));
+            tracing::info!(?status, "Reflex: the driver's low latency mode off behind Streamline");
+        }
+        GIVEN_OWN.store(own, Relaxed);
         if !given {
             tracing::warn!(limit_us = limit, "Reflex: Streamline refused the mode; no sleep and no markers");
         } else if on {
@@ -1270,6 +1339,7 @@ fn give() {
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
                 limit_us = limit,
+                own_hold = own,
                 ?sleep,
                 unlocker,
                 sleep_with_dlss_fg = should_sl_sleep(sleep, true, unlocker, limit != 0),
@@ -1672,11 +1742,12 @@ fn pace_now(api: &Api) -> (Option<u64>, bool) {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    let own = matches!(api, Backend::Streamline) && GIVEN_OWN.load(Relaxed);
     let (activation, sleeps) = match api {
         Backend::Streamline => {
             // Release the marker lock before querying the generator and loader.
             let activation = frames().tick_activation();
-            (activation, sl_sleep_now())
+            (activation, !own && sl_sleep_now())
         }
         Backend::Nvapi(api) => pace_now(api),
     };
@@ -1701,6 +1772,10 @@ pub fn tick_begin() {
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);
+    }
+    let held = crate::tickhold::tick(frame, own);
+    if held != 0 {
+        crate::host::note_hitch_us(crate::host::HITCH_REFLEX, held);
     }
     frames().tick_begun(activation, frame, &mut |frame, kind| mark(api, frame, kind));
 }
@@ -1802,6 +1877,48 @@ pub(crate) fn present_end(frame: u64) {
     }
 }
 
+/// Diagnostics, for a build that times zones and `LARP_FRAME_REPORTS=1`: what
+/// the driver saw of each frame, by either backend, once a second. Every time
+/// in microseconds, from the frame's simulation start.
+pub(crate) fn reports_second() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    if !larp_tracy::ZONES || !*ON.get_or_init(|| std::env::var_os("LARP_FRAME_REPORTS").is_some_and(|v| v == "1")) {
+        return;
+    }
+    if !ACTIVE.load(Relaxed) {
+        return;
+    }
+    let Ok(api) = API.get_or_init(load) else { return };
+    let Some(latency) = api.latency else { return };
+    let mut results = LatencyResults { version: version::<LatencyResults>(), reports: [FrameReport::ZERO; REPORTS], reserved: [0; 32] };
+    // SAFETY: the host device and a structure of the version it names.
+    if unsafe { latency(api.device as *mut c_void, &mut results) } != 0 {
+        return;
+    }
+    let seen = SEEN.load(Relaxed);
+    let mut newest = seen;
+    for r in results.reports.iter().filter(|r| r.frame > seen) {
+        newest = newest.max(r.frame);
+        let from = |t: u64| t as i64 - r.simulation[0] as i64;
+        let pair = |p: [u64; 2]| p.map(from);
+        tracing::info!(
+            "frame report|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
+            r.frame,
+            r.simulation[0],
+            pair(r.simulation),
+            pair(r.submit),
+            pair(r.present),
+            pair(r.driver),
+            pair(r.os_queue),
+            pair([r.gpu_start, r.gpu_end]),
+            r.gpu_active_us,
+            r.gpu_frame_us
+        );
+    }
+    SEEN.store(newest, Relaxed);
+}
+
 /// The log's line of what was counted since the last, while the mode is on.
 pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
@@ -1877,6 +1994,9 @@ mod tests {
         for value in ["0", "off", "OFF", "false", " False "] {
             assert_eq!(parse_sl_sleep(value), SlSleep::Off, "{value}");
         }
+        for value in ["hold", " Hold "] {
+            assert_eq!(parse_sl_sleep(value), SlSleep::Hold, "{value}");
+        }
     }
 
     #[test]
@@ -1902,6 +2022,34 @@ mod tests {
         assert!(should_sl_sleep(SlSleep::Always, true, true, false));
         assert!(!should_sl_sleep(SlSleep::Off, false, false, false));
         assert!(!should_sl_sleep(SlSleep::Off, true, false, true));
+        // What the layer's own hold does not take.
+        assert!(should_sl_sleep(SlSleep::Hold, false, false, true));
+    }
+
+    #[test]
+    fn the_layers_own_hold_leaves_limits_and_the_refresh_to_the_driver() {
+        let hold = |policy, other_fg| own_hold(policy, other_fg, false, false, false);
+        assert!(hold(SlSleep::Auto, false));
+        // What it was not measured with is the driver's to pace, unless
+        // asked for.
+        assert!(!hold(SlSleep::Auto, true));
+        assert!(hold(SlSleep::Hold, true) && hold(SlSleep::Hold, false));
+        for fg in [false, true] {
+            assert!(!hold(SlSleep::Always, fg) && !hold(SlSleep::Off, fg));
+        }
+        for policy in [SlSleep::Auto, SlSleep::Hold] {
+            assert!(!own_hold(policy, false, true, false, false));
+            assert!(!own_hold(policy, false, false, true, false));
+            assert!(!own_hold(policy, false, false, false, true));
+        }
+    }
+
+    #[test]
+    fn only_native_2x_generation_is_the_layers_own_to_pace() {
+        assert!(!other_fg(false, 0, false) && !other_fg(false, 0, true));
+        assert!(!other_fg(true, 1, false));
+        // FSR or XeSS, more than one frame each, an unlocker.
+        assert!(other_fg(true, 0, false) && other_fg(true, 2, false) && other_fg(true, 1, true));
     }
 
     #[test]

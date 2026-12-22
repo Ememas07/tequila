@@ -171,6 +171,7 @@ mod texture;
 mod titleviews;
 mod planes;
 mod kernelcalls;
+mod tickhold;
 mod stall;
 #[cfg(feature = "diagnostics")]
 pub use stall::ticks;
