@@ -191,7 +191,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.',
     control: 'toggle',
   },
   {

@@ -996,7 +996,7 @@ export default {
   "Fits the game and menus to a wide screen.": "Адаптирует игру и меню к широкому экрану.",
   "Choose data folder": "Выбрать каталог данных",
   "Fix needed": "Требуется исправление",
-  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.": "Исправляет зависание погоды, смену сезонов и переход прогноза через начало цикла. Перенесено из sov87/larp-weather-fix. По умолчанию выключено.",
+  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.": "Исправляет зависание погоды, смену сезонов и переход прогноза через начало цикла. Перенесено из sov87/larp-weather-fix. По умолчанию включено.",
   "Focus / Special ability": "Концентрация / особая способность",
   "Folder": "Папка",
   "Folder containing game_scarlett_master.exe": "Папка с game_scarlett_master.exe",

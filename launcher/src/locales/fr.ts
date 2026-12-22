@@ -1014,7 +1014,7 @@ export default {
   "Fits the game and menus to a wide screen.": "Adapte le jeu et les menus aux écrans larges.",
   "Choose data folder": "Choisir le dossier de données",
   "Fix needed": "Correction nécessaire",
-  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.": "Corrige les verrous météo bloqués, la progression du calendrier saisonnier et le bouclage des prévisions du jour 0 (porté depuis sov87/larp-weather-fix). Désactivé par défaut.",
+  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.": "Corrige les verrous météo bloqués, la progression du calendrier saisonnier et le bouclage des prévisions du jour 0 (porté depuis sov87/larp-weather-fix). Activé par défaut.",
   "Focus / Special ability": "Concentration / Capacité spéciale",
   "Folder": "Dossier",
   "Folder containing game_scarlett_master.exe": "Dossier contenant game_scarlett_master.exe",

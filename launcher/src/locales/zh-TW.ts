@@ -993,7 +993,7 @@ export default {
   "Fits the game and menus to a wide screen.": "讓遊戲畫面和選單符合寬螢幕尺寸。",
   "Choose data folder": "選擇資料目錄",
   "Fix needed": "需要修復",
-  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.": "修復天氣鎖死、季節推進停滯及第 0 天預報迴繞問題（移植自 sov87/larp-weather-fix）。預設關閉。",
+  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.": "修復天氣鎖死、季節推進停滯及第 0 天預報迴繞問題（移植自 sov87/larp-weather-fix）。預設開啟。",
   "Focus / Special ability": "專注 / 特殊能力",
   "Folder": "資料夾",
   "Folder containing game_scarlett_master.exe": "包含 game_scarlett_master.exe 的資料夾",

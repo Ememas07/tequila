@@ -984,7 +984,7 @@ export default {
   "Fits the game and menus to a wide screen.": "게임 화면과 메뉴를 와이드 화면에 맞춥니다.",
   "Choose data folder": "데이터 폴더 선택",
   "Fix needed": "수정 필요",
-  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.": "날씨 고정 버그, 계절 스케줄 진행 및 0일차 예보 오류를 수정합니다 (sov87/larp-weather-fix 포팅). 기본값 꺼짐.",
+  "Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). On by default.": "날씨 고정 버그, 계절 스케줄 진행 및 0일차 예보 오류를 수정합니다 (sov87/larp-weather-fix 포팅). 기본값 켜짐.",
   "Focus / Special ability": "집중 / 특수 능력",
   "Folder": "폴더",
   "Folder containing game_scarlett_master.exe": "game_scarlett_master.exe가 있는 폴더",
