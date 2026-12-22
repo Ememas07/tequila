@@ -301,7 +301,7 @@ impl Config {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
-                let mut config: Self = serde_json::from_slice(&bytes)
+                let mut config = Self::parse_saved(&bytes)
                     .with_context(|| format!("Reading {}", path.display()))?;
                 let beside = env::current_exe()
                     .ok()
@@ -378,8 +378,9 @@ impl Config {
                     config.launch.rt = "hardware".into();
                     dirty = true;
                 }
-                if dirty {
-                    let _ = config.save(base);
+                dirty |= config.repair_values();
+                if dirty && let Err(error) = config.save(base) {
+                    eprintln!("launcher: could not save the repaired configuration: {error:#}");
                 }
                 Ok(config)
             }
@@ -392,64 +393,82 @@ impl Config {
         self.validate()?;
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
-        settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+        let path = base.join("launcher-config.json");
+        // A file that does not read made the launcher start on defaults: it is kept beside, before the first save
+        // replaces it, so the player can still get their settings back.
+        if let Ok(original) = fs::read(&path)
+            && Self::parse_saved(&original).is_err()
+        {
+            backup_unreadable(&path, &original)?;
+        }
+        settings::atomic_write(&path, &bytes)
+    }
+
+    fn parse_saved(bytes: &[u8]) -> Result<Self> {
+        // Windows editors may add a UTF-8 byte order mark on each save.
+        let json = std::str::from_utf8(bytes)?;
+        Ok(serde_json::from_str(json.trim_start_matches('\u{feff}'))?)
+    }
+
+    /// A file of another version, or one edited by hand, can hold values this build rejects. Each goes back to its
+    /// default, so that one of them does not block every save and the Play button. Whether one did.
+    /// (From VODKA v0.9.0 d601add, GPL-3.0-or-later.)
+    fn repair_values(&mut self) -> bool {
+        let before = self.clone();
+        let defaults = LaunchOptions::default();
+        let launch = &mut self.launch;
+        if !console_supported(&launch.console) {
+            launch.console = defaults.console;
+        }
+        if !resolution_supported(&launch.resolution) {
+            launch.resolution = defaults.resolution;
+        }
+        if !dlss_preset_supported(&launch.dlss_preset) {
+            launch.dlss_preset = defaults.dlss_preset;
+        }
+        if !dlss_int8_supported(&launch.dlss_int8) {
+            launch.dlss_int8 = defaults.dlss_int8;
+        }
+        if !prepare_mode_supported(&launch.prepare_mode) {
+            launch.prepare_mode = defaults.prepare_mode;
+        }
+        if !mip_bias_mode_supported(&launch.mip_bias_mode) {
+            launch.mip_bias_mode = defaults.mip_bias_mode;
+        }
+        if !crate::cpu_profile::is_known(&launch.cpu_profile) {
+            launch.cpu_profile = defaults.cpu_profile;
+        }
+        launch.mip_bias = launch.mip_bias.filter(|value| value.is_finite());
+        launch.texture_policy = launch.texture_policy.take().filter(|v| texture_policy_supported(v));
+        launch.rain_barriers = launch.rain_barriers.take().filter(|v| rain_barriers_supported(v));
+        for budget in [&mut launch.stream_budget, &mut launch.card_budget, &mut launch.kept_mips_mb] {
+            *budget = budget.filter(|&amount| budget_mb_supported(amount));
+        }
+        launch.dstorage_cache_gb = launch.dstorage_cache_gb.filter(|&amount| dstorage_supported(amount));
+        if !theme_preset_supported(&self.theme.preset) {
+            self.theme.preset = Theme::default().preset;
+        }
+        self.theme.colors.retain(|key, value| theme_color_supported(key, value));
+        *self != before
     }
 
     pub fn validate(&self) -> Result<()> {
         let options = &self.launch;
-        ensure!(
-            matches!(options.console.as_str(), "series-x" | "series-s"),
-            "Choose a console"
-        );
-        ensure!(
-            options.resolution == DEFAULT
-                || SETTINGS.iter().any(|def| {
-                    def.key == "resolution"
-                        && def
-                            .choices
-                            .iter()
-                            .any(|choice| choice.text == options.resolution)
-                }),
-            "Choose a supported resolution"
-        );
-        ensure!(
-            matches!(
-                options.dlss_preset.as_str(),
-                "default" | "O" | "N" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"
-            ),
-            "Choose a supported DLSS preset"
-        );
-        ensure!(
-            matches!(
-                options.dlss_int8.as_str(),
-                "off"
-                    | "auto-precision"
-                    | "auto-performance"
-                    | "m-int8"
-                    | "m-perf"
-                    | "l-int8"
-                    | "l-perf"
-            ),
-            "Choose a supported DLSS INT8 mode"
-        );
+        ensure!(console_supported(&options.console), "Choose a console");
+        ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
+        ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
+        ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
             "Choose a ray tracing mode"
         );
         ensure!(
-            options.mip_bias.is_none_or(f32::is_finite)
-                && matches!(
-                    options.mip_bias_mode.as_str(),
-                    "stable" | "auto-soft" | "auto" | "off"
-                ),
+            options.mip_bias.is_none_or(f32::is_finite) && mip_bias_mode_supported(&options.mip_bias_mode),
             "Choose a mip bias mode or enter a finite offset"
         );
-        ensure!(
-            matches!(options.prepare_mode.as_str(), "fast" | "balanced" | "full"),
-            "Choose a shader preparation mode"
-        );
-        ensure!(options.texture_policy.as_deref().is_none_or(|v| matches!(v, "vram" | "full")), "Choose a supported texture policy");
-        ensure!(options.rain_barriers.as_deref().is_none_or(|v| v == "off"), "Choose a supported rain barrier mode");
+        ensure!(prepare_mode_supported(&options.prepare_mode), "Choose a shader preparation mode");
+        ensure!(options.texture_policy.as_deref().is_none_or(texture_policy_supported), "Choose a supported texture policy");
+        ensure!(options.rain_barriers.as_deref().is_none_or(rain_barriers_supported), "Choose a supported rain barrier mode");
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
             "Choose Auto or 5 to 8 subrender workers"
@@ -464,34 +483,100 @@ impl Config {
             ("Kept mips budget", options.kept_mips_mb),
         ] {
             ensure!(
-                value.is_none_or(|amount| (1..=(u64::MAX >> 20)).contains(&amount)),
+                value.is_none_or(budget_mb_supported),
                 "{label} must be a positive number of MB"
             );
         }
         ensure!(
-            options
-                .dstorage_cache_gb
-                .is_none_or(|amount| amount <= (u64::MAX >> 30)),
+            options.dstorage_cache_gb.is_none_or(dstorage_supported),
             "DirectStorage cache cap is too large"
         );
-        ensure!(
-            matches!(
-                self.theme.preset.as_str(),
-                "sunset" | "ember" | "obsidian" | "paper" | "zinc" | "chalk"
-            ),
-            "Unknown theme"
-        );
+        ensure!(theme_preset_supported(&self.theme.preset), "Unknown theme");
         for (key, value) in &self.theme.colors {
-            let digits = value.strip_prefix('#').unwrap_or("");
-            ensure!(
-                THEME_TOKENS.contains(&key.as_str())
-                    && digits.len() == 6
-                    && digits.bytes().all(|digit| digit.is_ascii_hexdigit()),
-                "Invalid theme color {key}"
-            );
+            ensure!(theme_color_supported(key, value), "Invalid theme color {key}");
         }
         Ok(())
     }
+}
+
+// The values `Config::validate` takes, and `Config::repair_values` keeps.
+
+fn console_supported(value: &str) -> bool {
+    matches!(value, "series-x" | "series-s")
+}
+
+fn resolution_supported(value: &str) -> bool {
+    value == DEFAULT
+        || SETTINGS
+            .iter()
+            .any(|def| def.key == "resolution" && def.choices.iter().any(|choice| choice.text == value))
+}
+
+fn dlss_preset_supported(value: &str) -> bool {
+    matches!(value, "default" | "O" | "N" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A")
+}
+
+fn dlss_int8_supported(value: &str) -> bool {
+    matches!(value, "off" | "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf")
+}
+
+fn mip_bias_mode_supported(value: &str) -> bool {
+    matches!(value, "stable" | "auto-soft" | "auto" | "off")
+}
+
+fn prepare_mode_supported(value: &str) -> bool {
+    matches!(value, "fast" | "balanced" | "full")
+}
+
+fn texture_policy_supported(value: &str) -> bool {
+    matches!(value, "vram" | "full")
+}
+
+fn rain_barriers_supported(value: &str) -> bool {
+    value == "off"
+}
+
+fn budget_mb_supported(amount: u64) -> bool {
+    (1..=(u64::MAX >> 20)).contains(&amount)
+}
+
+fn dstorage_supported(amount: u64) -> bool {
+    amount <= (u64::MAX >> 30)
+}
+
+fn theme_preset_supported(value: &str) -> bool {
+    matches!(value, "sunset" | "ember" | "obsidian" | "paper" | "zinc" | "chalk")
+}
+
+fn theme_color_supported(key: &str, value: &str) -> bool {
+    let digits = value.strip_prefix('#').unwrap_or("");
+    THEME_TOKENS.contains(&key) && digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+}
+
+/// Keeps the bytes of a configuration that does not read, beside it: `launcher-config.json.bak`, then `.bak.1` and so
+/// on, never over an earlier one. (From VODKA v0.9.0 4740ce7, GPL-3.0-or-later.)
+fn backup_unreadable(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    for index in 0u64.. {
+        let backup = path.with_file_name(match index {
+            0 => "launcher-config.json.bak".to_owned(),
+            n => format!("launcher-config.json.bak.{n}"),
+        });
+        let context = || format!("Keeping the unreadable {} as {}", path.display(), backup.display());
+        let mut file = match fs::File::create_new(&backup) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).with_context(context),
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&backup);
+            return Err(error).with_context(context);
+        }
+        eprintln!("launcher: kept the unreadable {} as {}", path.display(), backup.display());
+        return Ok(());
+    }
+    unreachable!("a free backup name always exists")
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
@@ -933,6 +1018,70 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn invalid_saved_values_are_repaired_before_they_block_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        // (With the byte order mark a Windows editor adds.)
+        std::fs::write(
+            &path,
+            concat!(
+                "\u{feff}",
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+            ),
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        loaded.validate().unwrap();
+        let (launch, defaults) = (&loaded.launch, LaunchOptions::default());
+        assert_eq!(launch.console, defaults.console);
+        assert_eq!(launch.resolution, DEFAULT);
+        assert_eq!(launch.prepare_mode, defaults.prepare_mode);
+        assert_eq!(launch.dlss_preset, DEFAULT);
+        assert_eq!(launch.dlss_int8, "off");
+        assert_eq!((launch.mip_bias, launch.mip_bias_mode.as_str()), (None, "stable"));
+        assert_eq!(launch.cpu_profile, "custom");
+        assert_eq!((&launch.texture_policy, &launch.rain_barriers), (&None, &None));
+        assert_eq!((launch.stream_budget, launch.card_budget, launch.dstorage_cache_gb), (None, None, None));
+        // What was right stays.
+        assert_eq!((launch.kept_mips_mb, launch.skip_intro), (Some(512), false));
+        assert_eq!(loaded.theme.preset, "sunset");
+        assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
+        // The repair is in the file, and no copy was needed: the file did read.
+        let text = std::fs::read_to_string(&path).unwrap();
+        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
+            assert!(!text.contains(stale), "{stale} left in {text}");
+        }
+        assert_eq!(Config::load(dir.path()).unwrap(), loaded);
+        assert!(!dir.path().join("launcher-config.json.bak").exists());
+    }
+
+    #[test]
+    fn an_unreadable_config_is_kept_beside_before_a_save_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher-config.json");
+        let backup = dir.path().join("launcher-config.json.bak");
+        // No file: nothing to keep.
+        Config::default().save(dir.path()).unwrap();
+        assert!(!backup.exists());
+        // One comma too many makes every path in it unreadable.
+        let corrupt = br#"{"paths":{"gameDir":"D:\\Game"},}"#;
+        std::fs::write(&path, corrupt).unwrap();
+        assert!(Config::load(dir.path()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt, "a load alone changes nothing");
+        let config = Config::default();
+        config.save(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), corrupt);
+        assert_eq!(Config::load(dir.path()).unwrap(), config);
+        // It reads now: no copy more. Broken again (here no text at all), a second one, beside the first.
+        config.save(dir.path()).unwrap();
+        assert!(!dir.path().join("launcher-config.json.bak.1").exists());
+        std::fs::write(&path, [0xff, 0xfe, b'{', 0x80]).unwrap();
+        config.save(dir.path()).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), corrupt);
+        assert_eq!(std::fs::read(dir.path().join("launcher-config.json.bak.1")).unwrap(), [0xff, 0xfe, b'{', 0x80]);
     }
 
     #[test]
