@@ -2380,7 +2380,10 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || {
+            let _zone = larp_tracy::zone!("dstorage: BCPack");
+            bcpack::decode(bc, source, out, tables)
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).or_else(|hr| {

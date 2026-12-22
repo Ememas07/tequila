@@ -1,6 +1,6 @@
 // Performance changes adapted from VODKA v0.7.7 (d494eb0, 2475487), GPL-3.0-or-later.
-//! The decoded-result store keeps file-backed BCPack and large plain zlib
-//! results across runs. Set `LARP_DSTORAGE_STORE_ZLIB=0` for BCPack only.
+//! The decoded-result store keeps file-backed BCPack results across runs,
+//! and large plain zlib ones with `LARP_DSTORAGE_STORE_ZLIB=1`.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -383,9 +383,24 @@ pub(super) fn release_queued() {
     drop(discarded);
 }
 
+/// Plain zlib results are not kept unless asked for (VODKA v0.9.0, fd610c0,
+/// GPL-3.0-or-later). The title streams more than the budget holds, so the
+/// store turned over all the time while playing (about 7 GB an hour on one
+/// PC), and inflating a chunk again takes less time than that writing cost.
 fn store_zlib_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("LARP_DSTORAGE_STORE_ZLIB").as_deref() != Ok("0"))
+    *ENABLED.get_or_init(|| {
+        let asked = std::env::var("LARP_DSTORAGE_STORE_ZLIB").ok();
+        // The unit tests below are about the store with both kinds in it.
+        if cfg!(test) { asked.as_deref() != Some("0") } else { zlib_store_asked(asked.as_deref()) }
+    })
+}
+
+fn zlib_store_asked(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || ["on", "true", "yes"].iter().any(|on| v.eq_ignore_ascii_case(on))
+    })
 }
 
 fn parse_cap_bytes(raw: Option<&str>) -> u64 {
@@ -856,7 +871,8 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             // Even an orphan may still have a delete-pending reader.
             files.next_id = files.next_id.max(id.saturating_add(1));
             match entry.file_type() {
-                Ok(kind) if kind.is_file() => ids.push(id),
+                // Left alone when not in use: no reading, no deleting.
+                Ok(kind) if kind.is_file() && store_zlib_enabled() => ids.push(id),
                 Ok(_) => {}
                 Err(error) => tracing::warn!(id, %error, "dstorage store: cannot inspect segment"),
             }
@@ -895,6 +911,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         bcpack_cap_gb = store.bcpack_cap >> 30,
         zlib_mb = files.used >> 20,
         zlib_cap_mb = files.cap >> 20,
+        zlib = store_zlib_enabled(),
         "dstorage store: read"
     );
     Ok(files)
@@ -1000,6 +1017,7 @@ impl Files {
                     .fetch_sub((before - index.len()) as u64, Relaxed);
             }
         }
+        let _zone = larp_tracy::zone!("dstorage: a segment of the store goes");
         let id = segment.id;
         let bytes = segment.pair.data_end - HEADER;
         let (data, index) = segment_paths(dir, id);
@@ -1423,7 +1441,10 @@ fn write(store: &Store, mut files: Files) {
                 }
             }
         }
-        if let Err(error) = append_batch(store, &mut files, &batch, &mut write_buf, &mut index_buf) {
+        let writing = larp_tracy::zone!("dstorage: written to the store");
+        let written = append_batch(store, &mut files, &batch, &mut write_buf, &mut index_buf);
+        drop(writing);
+        if let Err(error) = written {
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
             store.stop_writing();
             return;
@@ -1648,6 +1669,7 @@ impl Wanted<'_> {
 
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
+        let _zone = larp_tracy::zone!("dstorage: read from the store");
         let store = current_store()?;
         if store.state.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
@@ -1715,6 +1737,7 @@ impl Wanted<'_> {
 
     /// A copy of `bytes` for the writer, if its queue has room for them.
     pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
+        let _zone = larp_tracy::zone!("dstorage: copied for the store");
         let store = current_store()?;
         let bcpack_bytes = store.bcpack_bytes.load(Relaxed);
         let remaining = if self.key.plain_zlib() {
@@ -2157,6 +2180,8 @@ mod tests {
         assert_eq!(parse_cap_bytes(Some(" 64 ")), 64 << 30);
         assert_eq!(parse_cap_bytes(Some("not-a-number")), DEFAULT_CAP_GB << 30);
         assert_eq!(parse_cap_bytes(Some("18446744073709551615")), u64::MAX);
+        assert!(!zlib_store_asked(None) && !zlib_store_asked(Some("0")) && !zlib_store_asked(Some("off")));
+        assert!(zlib_store_asked(Some("1")) && zlib_store_asked(Some(" On ")) && zlib_store_asked(Some("true")));
         assert_eq!(parse_zlib_cap_bytes(None), None);
         assert_eq!(parse_zlib_cap_bytes(Some("bad")), None);
         assert_eq!(parse_zlib_cap_bytes(Some("0")), Some(0));
