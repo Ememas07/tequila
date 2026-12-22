@@ -3222,14 +3222,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             // Tequila has no camera hook: a frame without any camera still goes to Ray
                             // Reconstruction (stock hit distance) rather than to DLSS SR, which would show
                             // the raw frame undenoised and restart RR's history on the way back.
+                            // So does the frame Ray Reconstruction was made on by giving SR's memory
+                            // back: SR would be made again at once, beside it. (Beer refuses before it
+                            // records anything: the stock guides are whole.)
                             // The raw frame itself stays unevaluated, as on the SR path.
-                            if why == RR_NO_CAMERA {
+                            if why == RR_NO_CAMERA || handed_off_sr {
                                 if let Some(frame) = raw_exit.0.take() {
                                     crate::rrraw::state::boot_evaluated(frame, false, false, false);
                                 }
-                                let n = RAW_NO_CAMERA_KEPT_RR.fetch_add(1, Relaxed) + 1;
+                                let n = RAW_REFUSED_KEPT_RR.fetch_add(1, Relaxed) + 1;
                                 if n.is_power_of_two() {
-                                    tracing::info!(n, "Beer RR: frames without a camera kept on Ray Reconstruction");
+                                    tracing::info!(n, why, "Beer RR: refused frames kept on Ray Reconstruction with the stock hit distance");
                                 }
                                 return Ok(None);
                             }
@@ -3512,8 +3515,9 @@ impl Drop for RawExit {
 }
 
 const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
-/// Beer RR frames without any camera that Ray Reconstruction still denoised (stock hit distance).
-static RAW_NO_CAMERA_KEPT_RR: AtomicU64 = AtomicU64::new(0);
+/// Beer RR frames refused (no camera, or DLSS SR just released) that Ray Reconstruction still
+/// denoised (stock hit distance).
+static RAW_REFUSED_KEPT_RR: AtomicU64 = AtomicU64::new(0);
 
 fn raw_rr_failed(why: &'static str) {
     static SAID: AtomicBool = AtomicBool::new(false);
