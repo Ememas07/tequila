@@ -26,6 +26,11 @@
 //! transition waits for this frame's reads. Four of them held 170 MB more at
 //! 2960x1664. Lists of the two types have copies of their own, and where the
 //! type does not tell the queue there is the ring of four ([`copies`]).
+//!
+//! `LARP_RR_FOLD_CLEAN=1` (default off): Ray Reconstruction's guide conversion
+//! (`crate::rr::convert`) reads the colour anyway, so it writes both copies in
+//! its own dispatch, texel for texel as this pass does ([`plan_fold`]). A frame
+//! whose conversion does not run is cleaned here as before.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -66,23 +71,28 @@ cbuffer Constants : register(b0)
 Texture2D<float4> source_in : register(t0);
 RWTexture2D<float4> clean_out : register(u0);
 
-float clean(float v, bool non_negative)
-{
-    if (!isfinite(v))
-        return 0.0;
-    return non_negative ? max(v, 0.0) : v;
-}
-
 [RootSignature(LARP_SANITIZE_ROOT)]
 [numthreads(8, 8, 1)]
 void larp_dlss_sanitize(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= width || id.y >= height)
         return;
-    bool non_negative = (flags & 1u) != 0u;
-    float4 v = source_in.Load(int3(id.xy, 0));
-    clean_out[id.xy] = float4(clean(v.x, non_negative), clean(v.y, non_negative),
-                              clean(v.z, non_negative), clean(v.w, non_negative));
+    clean_out[id.xy] = larp_clean(source_in.Load(int3(id.xy, 0)), (flags & 1u) != 0u);
+}
+"#;
+
+/// The cleaning of one texel, for this pass and the guide conversion.
+pub(crate) const CLEAN_HLSL: &str = r#"
+float clean(float v, bool non_negative)
+{
+    if (!isfinite(v))
+        return 0.0;
+    return non_negative ? max(v, 0.0) : v;
+}
+float4 larp_clean(float4 v, bool non_negative)
+{
+    return float4(clean(v.x, non_negative), clean(v.y, non_negative),
+                  clean(v.z, non_negative), clean(v.w, non_negative));
 }
 "#;
 
@@ -106,6 +116,17 @@ pub(super) fn enabled() -> bool {
     })
 }
 
+/// Whether Ray Reconstruction's guide conversion makes the copies
+/// (`LARP_RR_FOLD_CLEAN`, default off).
+pub(crate) fn fold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::renderopt::enabled("LARP_RR_FOLD_CLEAN");
+        tracing::info!(on, "DLSS: inputs cleaned inside Ray Reconstruction's guide conversion (LARP_RR_FOLD_CLEAN)");
+        on
+    })
+}
+
 /// Copies made and inputs passed through as they were (non-float formats).
 #[allow(dead_code)]
 pub(super) fn counts() -> (u64, u64) {
@@ -113,7 +134,7 @@ pub(super) fn counts() -> (u64, u64) {
 }
 
 fn source() -> String {
-    format!("#define LARP_SANITIZE_ROOT \"{ROOT}\"\n{SOURCE}")
+    format!("#define LARP_SANITIZE_ROOT \"{ROOT}\"\n{CLEAN_HLSL}{SOURCE}")
 }
 
 pub(super) struct Pass {
@@ -303,27 +324,55 @@ fn area(render: [u32; 2], source: [u32; 2]) -> [u32; 2] {
 
 /// One input to clean: the title's texture, its pooled copy and the view
 /// format and area of the pass.
-struct Job<'a> {
-    source: &'a ID3D12Resource,
-    out: ID3D12Resource,
-    format: DXGI_FORMAT,
+pub(crate) struct Job {
+    pub(crate) source: ID3D12Resource,
+    pub(crate) out: ID3D12Resource,
+    pub(crate) format: DXGI_FORMAT,
     words: [u32; 3],
+}
+
+/// One dispatch's copies: the colour's, then the motion vectors'; `None`
+/// where that input is bound as it is.
+pub(crate) struct Pair(pub(crate) [Option<Job>; 2]);
+
+impl Pair {
+    /// What DLSS binds in place of the colour and the motion vectors.
+    pub(super) fn copies(&self) -> (Option<*mut c_void>, Option<*mut c_void>) {
+        let [color, vectors] = &self.0;
+        let raw = |job: &Option<Job>| job.as_ref().map(|job| job.out.as_raw());
+        (raw(color), raw(vectors))
+    }
+
+    /// The copies from their resting state to unordered access, or back.
+    pub(crate) fn barriers(&self, back: bool) -> impl Iterator<Item = D3D12_RESOURCE_BARRIER> {
+        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let (from, to) = if back { (ua, REST) } else { (REST, ua) };
+        self.0.iter().flatten().map(move |job| crate::host::transition(&job.out, from, to))
+    }
+
+    /// Counts the copies as made, on `list`, which holds them until it has run.
+    pub(crate) fn made_on(&self, list: &crate::host::HostList) {
+        for job in self.0.iter().flatten() {
+            CLEANED.fetch_add(1, Relaxed);
+            list.keep(&job.out);
+        }
+    }
 }
 
 /// The copy for `input`, or `None` (bind `input` as it is) for a format with
 /// no NaN, or on any failure.
-fn plan<'a>(
+fn plan(
     device: &ID3D12Device,
-    input: &'a *mut c_void,
+    input: *mut c_void,
     kind: Kind,
     compute: bool,
     render: [u32; 2],
-) -> Option<Job<'a>> {
+) -> Option<Job> {
     if input.is_null() || render[0] == 0 || render[1] == 0 {
         return None;
     }
     // SAFETY: a live host resource the caller named; borrowed, not released.
-    let source = unsafe { ID3D12Resource::from_raw_borrowed(input) }?;
+    let source = unsafe { ID3D12Resource::from_raw_borrowed(&input) }?.clone();
     // SAFETY: a live D3D12 resource.
     let desc = unsafe { source.GetDesc() };
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -347,6 +396,28 @@ fn plan<'a>(
     Some(Job { source, out, format, words })
 }
 
+/// The copies of the colour and the motion vectors for a dispatch on `list`,
+/// nothing recorded yet; `None` when neither is copied.
+fn plan_pair(
+    list: &crate::host::HostList,
+    color: *mut c_void,
+    color_render: [u32; 2],
+    vectors: *mut c_void,
+    vector_render: [u32; 2],
+) -> Option<Pair> {
+    // `LARP_DLSS_SANITIZE=0`: one cached load, nothing else.
+    if !enabled() || (color.is_null() && vectors.is_null()) {
+        return None;
+    }
+    let device = &crate::host::host()?.device;
+    pass(device)?;
+    let jobs = [
+        plan(device, color, Kind::Color, list.compute, color_render),
+        plan(device, vectors, Kind::Vectors, list.compute, vector_render),
+    ];
+    jobs.iter().any(Option::is_some).then_some(Pair(jobs))
+}
+
 /// Records the cleaning of the colour and the motion vectors (each in
 /// `NON_PIXEL_SHADER_RESOURCE`) into pooled copies left in
 /// `NON_PIXEL_SHADER_RESOURCE`, in one pass over both, and returns the copies;
@@ -360,21 +431,41 @@ pub(super) fn record_pair(
     vectors: *mut c_void,
     vector_render: [u32; 2],
 ) -> (Option<*mut c_void>, Option<*mut c_void>) {
-    // `LARP_DLSS_SANITIZE=0`: one cached load, nothing else.
-    if !enabled() || (color.is_null() && vectors.is_null()) {
-        return (None, None);
+    match plan_pair(list, color, color_render, vectors, vector_render) {
+        Some(pair) if record(list, state, &pair) => pair.copies(),
+        _ => (None, None),
     }
-    let Some(host) = crate::host::host() else { return (None, None) };
+}
+
+/// The same copies for the guide conversion to write ([`fold`]), nothing
+/// recorded yet. `None` where it cannot stand for this pass: it covers
+/// `render` texels, so every copy's area has to be just that.
+pub(super) fn plan_fold(
+    list: &crate::host::HostList,
+    color: *mut c_void,
+    vectors: *mut c_void,
+    vector_render: [u32; 2],
+    render: [u32; 2],
+) -> Option<Pair> {
+    if !fold() || vector_render != render {
+        return None;
+    }
+    let pair = plan_pair(list, color, render, vectors, render)?;
+    pair.0.iter().flatten().all(|job| covers(render, job.words)).then_some(pair)
+}
+
+/// Whether a dispatch over `render` texels writes the whole area of a copy with these constants.
+fn covers(render: [u32; 2], words: [u32; 3]) -> bool {
+    words[..2] == render
+}
+
+/// Records the pass that writes `pair`'s copies; `false` (nothing recorded) on a failure.
+pub(super) fn record(list: &crate::host::HostList, state: &mut crate::draw::State, pair: &Pair) -> bool {
+    let Some(host) = crate::host::host() else { return false };
     let device = &host.device;
-    let Some(pass) = pass(device) else { return (None, None) };
-    let jobs = [
-        plan(device, &color, Kind::Color, list.compute, color_render),
-        plan(device, &vectors, Kind::Vectors, list.compute, vector_render),
-    ];
-    if jobs.iter().all(Option::is_none) {
-        return (None, None);
-    }
-    let Some(heap) = acquire_heap(device) else { return (None, None) };
+    let Some(pass) = pass(device) else { return false };
+    let Some(heap) = acquire_heap(device) else { return false };
+    let jobs = &pair.0;
     crate::cardzones::own(list, "layer: DLSS input cleaning");
     list.flush_pending_barriers();
     // SAFETY: an open host list; each source is in NON_PIXEL_SHADER_RESOURCE
@@ -386,9 +477,6 @@ pub(super) fn record_pair(
         let cpu = heap.GetCPUDescriptorHandleForHeapStart();
         let gpu = heap.GetGPUDescriptorHandleForHeapStart();
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + i * step };
-        let ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let mut to_ua = Vec::with_capacity(2);
-        let mut to_rest = Vec::with_capacity(2);
         for (i, job) in jobs.iter().enumerate() {
             let Some(job) = job else { continue };
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -399,19 +487,17 @@ pub(super) fn record_pair(
                     Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
                 },
             };
-            device.CreateShaderResourceView(Some(job.source), Some(&srv), at(i * PASS_VIEWS));
+            device.CreateShaderResourceView(Some(&job.source), Some(&srv), at(i * PASS_VIEWS));
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: job.format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
             };
             device.CreateUnorderedAccessView(Some(&job.out), None::<&ID3D12Resource>, Some(&uav), at(i * PASS_VIEWS + 1));
-            to_ua.push(crate::host::transition(&job.out, REST, ua));
-            to_rest.push(crate::host::transition(&job.out, ua, REST));
         }
 
         let raw_list = &list.list;
-        raw_list.ResourceBarrier(&to_ua);
+        raw_list.ResourceBarrier(&pair.barriers(false).collect::<Vec<_>>());
         raw_list.SetDescriptorHeaps(&[Some(heap.clone())]);
         raw_list.SetComputeRootSignature(&pass.root);
         raw_list.SetPipelineState(&pass.pso);
@@ -423,19 +509,12 @@ pub(super) fn record_pair(
             raw_list.SetComputeRootDescriptorTable(1, table);
             raw_list.Dispatch(words[0].div_ceil(GROUP), words[1].div_ceil(GROUP), 1);
         }
-        raw_list.ResourceBarrier(&to_rest);
+        raw_list.ResourceBarrier(&pair.barriers(true).collect::<Vec<_>>());
     }
     state.after_foreign(list);
     list.keep(&heap);
-    let [color_job, vector_job] = jobs;
-    let done = |job: Option<Job>| {
-        job.map(|job| {
-            CLEANED.fetch_add(1, Relaxed);
-            list.keep(&job.out);
-            job.out.as_raw()
-        })
-    };
-    (done(color_job), done(vector_job))
+    pair.made_on(list);
+    true
 }
 
 #[cfg(test)]

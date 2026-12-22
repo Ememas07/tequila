@@ -7,7 +7,9 @@
 //!   harmonic mean of the active [`crate::rrhit`] snapshot on glossy surfaces, 64 m on rough ones, the sky
 //!   and wherever no snapshot was taken ([`crate::rrdecode`]; larp-more-better v0.6.3, GPL-3.0-or-later)
 //!
-//! Every input is sanitized (NaN, infinity, negative) before NGX sees it.
+//! Every input is sanitized (NaN, infinity, negative) before NGX sees it. With
+//! `LARP_RR_FOLD_CLEAN` the pass writes the clean copies of the colour and the
+//! motion vectors too, in place of a pass of their own (`crate::dlss`, `sanitize`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,6 +36,8 @@ pub(super) struct Kinds {
     pub rough_channel: u32,
     pub gloss: bool,
     pub specular: u32,
+    /// The pass can write DLSS's clean input copies.
+    pub fold_clean: bool,
 }
 
 impl Kinds {
@@ -47,24 +51,28 @@ impl Kinds {
                 Specular::F0 => 1,
                 Specular::F0Squared => 2,
             },
+            fold_clean: crate::dlss::fold_clean(),
         }
     }
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n{}",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n\
+             #define FOLD_CLEAN {}\n{}",
             u32::from(self.oct24),
             self.rough_channel,
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN,
+            u32::from(self.fold_clean),
             crate::rrdecode::defines(),
         )
     }
 
     /// The pass's whole source for these kinds.
     fn source(&self) -> String {
-        format!("{}{}{SOURCE}", self.defines(), crate::rrdecode::HLSL)
+        let clean = if self.fold_clean { crate::dlss::CLEAN_HLSL } else { "" };
+        format!("{}{}{clean}{SOURCE}", self.defines(), crate::rrdecode::HLSL)
     }
 }
 
@@ -83,7 +91,8 @@ cbuffer Constants : register(b0) {
     float3 up;
     float scale_y;
     float3 back;
-    // bit 0: a hit distance snapshot is bound; 1: mask output; 2: depth; 3: depth inverted; 4: title mask; 5: glass
+    // bit 0: a hit distance snapshot is bound; 1: mask output; 2: depth; 3: depth inverted; 4: title mask; 5: glass;
+    // 6: a clean copy of the colour; 7: of the motion vectors
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -105,6 +114,11 @@ RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
 RWTexture2D<unorm float> reactive_out : register(u4);
+#if FOLD_CLEAN
+Texture2D<float4> vectors_in : register(t9);
+RWTexture2D<float4> clean_color_out : register(u5);
+RWTexture2D<float4> clean_vectors_out : register(u6);
+#endif
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -144,6 +158,14 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
+#if FOLD_CLEAN
+    if ((flags & 64u) != 0u) {
+        clean_color_out[id.xy] = larp_clean(color_in[id.xy], true);
+    }
+    if ((flags & 128u) != 0u) {
+        clean_vectors_out[id.xy] = larp_clean(vectors_in[id.xy], false);
+    }
+#endif
     if ((flags & 2u) != 0u) {
         float bias;
         if ((flags & 16u) != 0u) {
@@ -229,10 +251,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// The 32-bit root constants at `b0` (the `Constants` cbuffer).
 const CONSTANTS: u32 = 20;
-/// The table's shader resource views, `t0..t8`, from its start.
-const SRVS: u32 = 9;
-/// The table's unordered access views, `u0..u4`, after the SRVs.
-const UAVS: u32 = 5;
+/// The table's shader resource views, `t0..t9`, from its start.
+const SRVS: u32 = 10;
+/// The table's unordered access views, `u0..u6`, after the SRVs.
+const UAVS: u32 = 7;
+/// Bits 6 and 7 of the shader's `flags`: the clean copy of the colour and of the motion vectors is written.
+const FLAG_CLEAN: [u32; 2] = [1 << 6, 1 << 7];
 
 /// The root table's ranges, in the order the descriptor slot is filled.
 fn ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
@@ -389,7 +413,7 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
     if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
 }
 
-/// The views of one conversion: the nine inputs' and the five outputs'.
+/// The views of one conversion: the ten inputs' and the seven outputs'.
 const VIEWS: u32 = SRVS + UAVS;
 /// The slots of views the ring starts with: a slot is taken each
 /// conversion and free again once the list that named it has run, so a
@@ -649,6 +673,7 @@ fn make_views(
     color: Option<&ID3D12Resource>,
     depth: Option<&DepthInput<'_>>,
     masks: &crate::dlss::RrMasks,
+    clean: Option<&crate::dlss::CleanPair>,
     outputs: &[Option<&ID3D12Resource>; 5],
 ) -> D3D12_GPU_DESCRIPTOR_HANDLE {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -668,21 +693,27 @@ fn make_views(
         }
         let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.texture.GetDesc().Format);
         device.CreateShaderResourceView(hit.map(|h| h.texture), Some(&srv(hit_format)), at(4));
-        let color_format = color.map_or(FORMAT, |c| c.GetDesc().Format);
-        device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
+        let [clean_color, clean_vectors] = clean.map_or([None, None], |pair| pair.0.each_ref().map(Option::as_ref));
+        // The copy's view format is typed even where the colour's own is not.
+        let color = clean_color.map(|c| (&c.source, c.format)).or_else(|| color.map(|c| (c, c.GetDesc().Format)));
+        device.CreateShaderResourceView(color.map(|c| c.0), Some(&srv(color.map_or(FORMAT, |c| c.1))), at(5));
         let depth_format = depth.map_or(DXGI_FORMAT_R32_FLOAT, |d| d.format);
         device.CreateShaderResourceView(depth.map(|d| d.texture), Some(&srv(depth_format)), at(6));
         for (i, mask) in masks.iter().enumerate() {
             let format = mask.as_ref().map_or(REACTIVE_FORMAT, |(_, f)| *f);
             device.CreateShaderResourceView(mask.as_ref().map(|(t, _)| t), Some(&srv(format)), at(7 + i));
         }
-        for (i, (output, guide)) in outputs.iter().zip(GUIDES).enumerate() {
+        let vectors_format = clean_vectors.map_or(FORMAT, |c| c.format);
+        device.CreateShaderResourceView(clean_vectors.map(|c| &c.source), Some(&srv(vectors_format)), at(9));
+        let guides = outputs.iter().zip(GUIDES).map(|(output, guide)| (*output, guide.format()));
+        let copies = [clean_color, clean_vectors].map(|c| (c.map(|c| &c.out), c.map_or(FORMAT, |c| c.format)));
+        for (i, (output, format)) in guides.chain(copies).enumerate() {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: guide.format(),
+                Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(*output, None, Some(&desc), at(SRVS as usize + i));
+            device.CreateUnorderedAccessView(output, None, Some(&desc), at(SRVS as usize + i));
         }
         D3D12_GPU_DESCRIPTOR_HANDLE { ptr: heap.GetGPUDescriptorHandleForHeapStart().ptr + offset as u64 }
     }
@@ -749,7 +780,9 @@ pub(super) fn record(
     let present = [Some(&outputs.albedo), Some(&outputs.specular), Some(&outputs.normals), outputs.hit.as_ref(), outputs.reactive.as_ref()];
     let (heap, slot) =
         views_slot(list, &host.device).map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
-    let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth, &masks, &present);
+    // Nothing below fails: copies taken here are written, and copies left are cleaned by their own pass.
+    let clean = if kinds.fold_clean { crate::dlss::take_rr_clean() } else { None };
+    let table = make_views(&host.device, &heap, slot, inputs, hit, color, depth, &masks, clean.as_ref(), &present);
     let mut words = constants(render, view, hit.map(|h| h.size), reactive, depth.map(|d| (d.planes, d.inverted)));
     // Bits 2 and 3 already describe Tequila's depth-aware hit filter.
     for (i, mask) in masks.iter().enumerate() {
@@ -757,6 +790,12 @@ pub(super) fn record(
             words[15] |= 16 << i;
             list.keep(tex);
         }
+    }
+    if let Some(pair) = &clean {
+        for (job, flag) in pair.0.iter().zip(FLAG_CLEAN) {
+            words[15] |= if job.is_some() { flag } else { 0 };
+        }
+        pair.made_on(list);
     }
     for tex in present.iter().flatten() {
         list.keep(*tex);
@@ -770,9 +809,18 @@ pub(super) fn record(
     list.keep(&heap);
 
     let (to_uav, to_srv) = barriers_for(&present);
+    crate::cardzones::own(list, "layer: Ray Reconstruction's guides");
     list.note_gpu_work();
     list.flush_pending_barriers();
     record_textures(&list.list, &to_uav);
+    // The copies rest in a legacy state: a call of their own, with no work between it and the guides'.
+    let copies = |back: bool| {
+        if let Some(pair) = &clean {
+            // SAFETY: an open host list; the copies are in the state the barrier starts from.
+            unsafe { list.list.ResourceBarrier(&pair.barriers(back).collect::<SmallVec<[_; 2]>>()) };
+        }
+    };
+    copies(false);
     // SAFETY: open command list, the ring's shader-visible heap & compiled root signature/PSO.
     unsafe {
         list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -783,6 +831,7 @@ pub(super) fn record(
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);
+    copies(true);
     Ok(outputs)
 }
 
@@ -826,10 +875,31 @@ mod tests {
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        let source = Kinds::of(&map).source();
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("RR convert HLSL must compile under FXC cs_5_1");
-        assert!(!code.is_empty());
+        for fold_clean in [false, true] {
+            let source = Kinds { fold_clean, ..Kinds::of(&map) }.source();
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("RR convert HLSL (fold_clean {fold_clean}) must compile under FXC cs_5_1: {e}"));
+            assert!(!code.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_clean_copies_are_written_under_their_flags_before_any_return_for_the_sky() {
+        use crate::rrdecode::{FLAG_DEPTH, FLAG_DEPTH_INVERTED, FLAG_HIT, FLAG_REACTIVE};
+        let used = FLAG_HIT | FLAG_REACTIVE | FLAG_DEPTH | FLAG_DEPTH_INVERTED | 16 | 32;
+        for (flag, write) in FLAG_CLEAN.into_iter().zip([
+            "clean_color_out[id.xy] = larp_clean(color_in[id.xy], true);",
+            "clean_vectors_out[id.xy] = larp_clean(vectors_in[id.xy], false);",
+        ]) {
+            assert_eq!(flag & used, 0);
+            assert!(block_after(&format!("if ((flags & {flag}u) != 0u) {{")).contains(write));
+            assert_eq!(SOURCE.matches(write).count(), 1);
+            // The sky has no surface but a colour and motion: the only way out before it is the size test.
+            let before = &SOURCE[SOURCE.find("void main(").unwrap()..SOURCE.find(write).unwrap()];
+            assert_eq!(before.matches("return").count(), 1);
+        }
+        let plain = Kinds { fold_clean: false, ..Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap()) };
+        assert!(plain.source().contains("#define FOLD_CLEAN 0") && !plain.source().contains("larp_clean(float4"));
     }
 
     /// The body of the first block in [`SOURCE`] opened by `header`, braces matched.
@@ -922,7 +992,7 @@ mod tests {
         assert!(f0.contains("if (mat_id == 19u || mat_id == 21u || mat_id == 22u)"));
         assert!(f0.contains("0.0464609563 * max(0.5, saturate(21.5234489 * specular.x))"));
         for (oct24, specular) in [(false, 0), (true, 2), (false, 2), (true, 1)] {
-            let kinds = Kinds { oct24, rough_channel: 3, gloss: false, specular };
+            let kinds = Kinds { oct24, rough_channel: 3, gloss: false, specular, fold_clean: oct24 };
             let code = crate::host::compile(&kinds.source(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("RR convert HLSL (oct24 {oct24}, specular {specular}) must compile: {e}"));
             assert!(!code.is_empty());
@@ -971,18 +1041,18 @@ mod tests {
     }
 
     #[test]
-    fn ring_holds_fourteen_views_a_slot() {
-        assert_eq!(VIEWS, 14);
-        assert_eq!(ring_descriptors(RING_SLOTS), 14 * RING_SLOTS as u32);
-        assert_eq!(ring_descriptors(2 * RING_SLOTS), 28 * RING_SLOTS as u32);
+    fn ring_holds_seventeen_views_a_slot() {
+        assert_eq!(VIEWS, 17);
+        assert_eq!(ring_descriptors(RING_SLOTS), 17 * RING_SLOTS as u32);
+        assert_eq!(ring_descriptors(2 * RING_SLOTS), 34 * RING_SLOTS as u32);
     }
 
     #[test]
     fn a_slot_starts_a_whole_slot_of_views_after_the_one_before() {
         let step = 32;
         assert_eq!(slot_offset(0, step), 0);
-        assert_eq!(slot_offset(1, step), 14 * 32);
-        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 14 * 32);
+        assert_eq!(slot_offset(1, step), 17 * 32);
+        assert_eq!(slot_offset(RING_SLOTS - 1, step), (RING_SLOTS - 1) * 17 * 32);
     }
 
     #[test]

@@ -2511,6 +2511,31 @@ pub(crate) fn take_rr_masks() -> RrMasks {
     RR_MASKS.take()
 }
 
+pub(crate) use sanitize::{CLEAN_HLSL, Pair as CleanPair, fold as fold_clean};
+
+// The clean copies the guide conversion may write (`LARP_RR_FOLD_CLEAN`),
+// reached as the masks above are, and under the same limits.
+thread_local! {
+    static RR_CLEAN: std::cell::Cell<Option<CleanPair>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `gather` with `pair` for its conversion to take; also returns the pair if it was not taken.
+fn with_rr_clean<T>(pair: Option<CleanPair>, gather: impl FnOnce() -> T) -> (T, Option<CleanPair>) {
+    struct Restore(Option<CleanPair>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RR_CLEAN.set(self.0.take());
+        }
+    }
+    let _restore = Restore(RR_CLEAN.replace(pair));
+    let result = gather();
+    (result, RR_CLEAN.take())
+}
+
+pub(crate) fn take_rr_clean() -> Option<CleanPair> {
+    RR_CLEAN.take()
+}
+
 /// RR and its SR fallback borrow the same title texture. Restore the
 /// producer's layout once, including on a failed fallback's early return.
 struct RestoreMask<F: Fn(u32, u32)> {
@@ -2738,9 +2763,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // the black squares seen below Native and in the sky. Both are
         // cleaned in one pass (one flush, one heap bind, one state reset).
         let vector_area = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
-        let (clean_color, clean_vectors) = sanitize::record_pair(list, state, color, render, vectors, vector_area);
-        let color = clean_color.unwrap_or(color);
-        let vectors = clean_vectors.unwrap_or(vectors);
+        let title_inputs = (color, vectors);
+        let rr_ready = crate::rr::ready();
+        // Under `LARP_RR_FOLD_CLEAN` the guide conversion writes the copies; what it leaves is recorded below.
+        let mut to_fold = rr_ready.then(|| sanitize::plan_fold(list, color, vectors, vector_area, render)).flatten();
+        let (clean_color, clean_vectors) = match &to_fold {
+            Some(pair) => pair.copies(),
+            None => sanitize::record_pair(list, state, color, render, vectors, vector_area),
+        };
+        let mut color = clean_color.unwrap_or(color);
+        let mut vectors = clean_vectors.unwrap_or(vectors);
         let exposure = input(list, exposure);
         let mask_state = (bias_mask::use_title()
             && !title_mask.is_null()
@@ -2755,7 +2787,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         );
         // LMB v0.7.0 `mask_combine`: with a distinct transparency/composition
         // mask, bind the DLSS guide's binary `max(reactive, transparency) >= 0.5`.
-        let rr_ready = crate::rr::ready();
         let transparency_state = (bias_mask::combine_allowed()
             && mask_combine::enabled()
             && !title_transparency.is_null()
@@ -2828,13 +2859,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let (guides, stale_gap) = if rr_refused {
             (None, None)
         } else {
-            crate::rr::gbuffer::gather_with_gap(|| {
-                with_rr_masks(masks.unwrap_or_default(), || {
-                    crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth)
+            let (gathered, left) = with_rr_clean(to_fold.take(), || {
+                crate::rr::gbuffer::gather_with_gap(|| {
+                    with_rr_masks(masks.unwrap_or_default(), || {
+                        crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth)
+                    })
                 })
-            })
+            });
+            to_fold = left;
+            gathered
         };
         drop(restore_transparency);
+        // No conversion ran: the copies' own pass, before anything reads them.
+        if let Some(pair) = to_fold
+            && !sanitize::record(list, state, &pair)
+        {
+            (color, vectors) = title_inputs;
+        }
         let missed_guides = guides.is_none() && !rr_refused;
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
