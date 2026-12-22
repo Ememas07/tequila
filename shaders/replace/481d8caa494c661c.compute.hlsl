@@ -3147,28 +3147,23 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID)
                         bool v3365 = 0.0f == v3363;
                         bool v3366 = v3364 | v3360;
                         bool v3367 = v3365 | v3366;
-                        if (v3367) {
-                            v3377 = v3363;
-                            v3378 = v3359;
-                            v3379 = v3356;
-                        }
-                        else {
-                            uint v3369 = v3008 + 1u;
-                            bool v3370 = int(v3369) >= int(v2990);
-                            if (v3370) break;
-                            uint v3372 = v3007 + 1u;
-                            bool v3373 = v3372 < 4096u;
-                            if (!v3373) return;
-                            v3007 = v3372;
-                            v3008 = v3369;
-                            v3009 = v3363;
-                            v3010 = v3359;
-                            v3011 = v3356;
-                            v3012 = v3021;
-                        }
+                        // The step's own transmittance counts, also in the last step.
                         v3377 = v3363;
                         v3378 = v3359;
                         v3379 = v3356;
+                        if (v3367) break;
+                        uint v3369 = v3008 + 1u;
+                        bool v3370 = int(v3369) >= int(v2990);
+                        if (v3370) break;
+                        uint v3372 = v3007 + 1u;
+                        bool v3373 = v3372 < 4096u;
+                        if (!v3373) return;
+                        v3007 = v3372;
+                        v3008 = v3369;
+                        v3009 = v3363;
+                        v3010 = v3359;
+                        v3011 = v3356;
+                        v3012 = v3021;
                     }
                 }
                 else {
