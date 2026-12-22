@@ -128,6 +128,19 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     }
 }
 
+# The compiler writes the source path of every panic into the program, and with it the name of the
+# Windows account of whoever builds (Cargo's and rustup's folders are below it). They are shortened.
+# Joined by 0x1F, as CARGO_ENCODED_RUSTFLAGS wants it: a path may hold spaces.
+function Join-RustFlags([string]$Repo, [string[]]$Flags) {
+    $user = [Environment]::GetFolderPath('UserProfile')
+    $cargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $user '.cargo' }
+    $rustup = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $user '.rustup' }
+    # (of several that fit, the compiler takes the last)
+    $remap = "--remap-path-prefix=$user=~", "--remap-path-prefix=$Repo=tequila",
+        "--remap-path-prefix=$rustup=rustup", "--remap-path-prefix=$cargo=cargo"
+    (@($Flags) + $remap | Where-Object { $_ }) -join [string][char]0x1F
+}
+
 $repo = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 if (-not $TargetDir) { $TargetDir = Join-Path $repo 'target' }
 $TargetDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TargetDir)
@@ -213,8 +226,8 @@ if ($SkipBuild) {
     # tequila.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
-        CARGO_ENCODED_RUSTFLAGS = $null
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @('-C', 'target-cpu=x86-64-v3')
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
@@ -224,7 +237,7 @@ if ($SkipBuild) {
     # Embed the web UI built above.
     $launcherEnv = @{
         RUSTFLAGS = $null
-        CARGO_ENCODED_RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = Join-RustFlags $repo @()
         CARGO_TARGET_DIR = $launcherTargetDir
         TEQUILA_BUILD_ID = $buildId
     }
@@ -235,6 +248,13 @@ if ($SkipBuild) {
 
 Assert-BuildId 'tequila.exe' ([IO.File]::ReadAllBytes($exe)) $buildId
 Assert-BuildId 'tequila-launcher.exe' ([IO.File]::ReadAllBytes($launcherExe)) $buildId
+$profileName = Split-Path -Leaf ([Environment]::GetFolderPath('UserProfile'))
+foreach ($path in @($exe, $launcherExe)) {
+    $text = [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($path))
+    if ($text.IndexOf("\Users\$profileName\", [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        Write-Warning "'$path' still holds a path below this Windows account's folder."
+    }
+}
 
 # build.rs writes shader output below the checkout, independent of CARGO_TARGET_DIR.
 $shaderSource = Join-Path $repo 'shaders\replace'
