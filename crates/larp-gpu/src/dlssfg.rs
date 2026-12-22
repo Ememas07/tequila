@@ -3298,7 +3298,7 @@ mod tests {
     #[test]
     fn viewport_pose_puts_the_eye_at_the_origin_and_forward_on_positive_z() {
         let (sin, cos) = 0.6f32.sin_cos();
-        let camera = Camera {
+        let camera = super::Camera {
             matrix: [[cos, sin, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [sin, -cos, 0.0, 0.0], [10.0, -20.0, 5.0, 1.0]],
             near: 0.1, far: 5000.0, fov_degrees: 50.0, aspect: 2.4,
         };
