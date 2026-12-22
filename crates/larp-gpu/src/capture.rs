@@ -421,7 +421,46 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// A 10-bit frame as 8-bit RGBA, rows without padding. An HDR10 one is taken
+/// from the display's encoding and primaries to an sRGB picture's, with 400
+/// nits at the top: for looking at and comparing, not a picture graded for
+/// SDR.
+fn ten_bits(width: u32, height: u32, pitch: usize, rows: &[u8], hdr10: bool) -> Vec<u8> {
+    let encoded = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        let v = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (v * 255.0 + 0.5) as u8
+    };
+    // SMPTE ST 2084, from its 10 bits to light, 1.0 at 400 nits.
+    let light: Vec<f32> = (0..1024)
+        .map(|code| {
+            let p = (code as f32 / 1023.0).powf(1.0 / 78.843_75);
+            let v = ((p - 0.835_937_5).max(0.0) / (18.851_562_5 - 18.687_5 * p)).powf(1.0 / 0.159_301_76);
+            v * 10_000.0 / 400.0
+        })
+        .collect();
+    let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in rows.chunks(pitch).take(height as usize) {
+        for texel in row.chunks_exact(4).take(width as usize) {
+            let bits = u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]);
+            let [r, g, b] = [bits & 1023, bits >> 10 & 1023, bits >> 20 & 1023];
+            if hdr10 {
+                let [r, g, b] = [r, g, b].map(|c| light[c as usize]);
+                // BT.2020 to BT.709 primaries.
+                out.push(encoded(1.660_5 * r - 0.587_6 * g - 0.072_8 * b));
+                out.push(encoded(-0.124_6 * r + 1.132_9 * g - 0.008_3 * b));
+                out.push(encoded(-0.018_2 * r - 0.100_6 * g + 1.118_7 * b));
+            } else {
+                out.extend([r, g, b].map(|c| (c >> 2) as u8));
+            }
+            out.push(255);
+        }
+    }
+    out
+}
+
+/// Saves a frame read back by [`read_back`] (8-bit colour, and 10-bit
+/// through [`ten_bits`]).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
@@ -431,8 +470,9 @@ pub(crate) fn save_read_back(
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        DXGI_FORMAT_R10G10B10A2_UNORM => false,
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: picture not saved; not 8- or 10-bit colour");
             return;
         }
     };
@@ -445,7 +485,12 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if f.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+            let eight = ten_bits(f.Width, f.Height, f.RowPitch as usize, rows, crate::hdr::hdr_active());
+            save(frame, f.Width, f.Height, f.Width as usize * 4, false, &eight);
+        } else {
+            save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        }
         buffer.Unmap(0, None);
     }
 }
@@ -1641,6 +1686,26 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod ten_bit_tests {
+    #[test]
+    fn ten_bit_frames_become_eight_bits_without_their_row_padding() {
+        let word = |r: u32, g: u32, b: u32| r | g << 10 | b << 20 | 3 << 30;
+        let rows: Vec<u8> = [word(1023, 512, 0), 0xDEAD_BEEF, word(0, 4, 1023), 0xDEAD_BEEF]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(super::ten_bits(1, 2, 8, &rows, false), [255, 128, 0, 255, 0, 1, 255, 255]);
+        // ST 2084's 400 nits are code 667, 0 is black, all above is white.
+        let grey = |code| super::ten_bits(1, 1, 4, &word(code, code, code).to_le_bytes(), true);
+        assert_eq!(grey(0), [0, 0, 0, 255]);
+        assert!(grey(667)[..3].iter().all(|&v| v >= 254), "{:?}", grey(667));
+        assert_eq!(grey(1023), [255; 4]);
+        let paper = grey(520);
+        assert!(paper[0].abs_diff(paper[2]) < 3 && (100..200).contains(&paper[0]), "{paper:?}");
+    }
 }
 
 #[cfg(test)]
