@@ -7843,6 +7843,175 @@ fn make_window(
     Some(shadow)
 }
 
+/// `LARP_OFF_GRID_VIEWS` (on by default; `0` leaves these views null, as
+/// before): a typed buffer view that begins off an element of its memory's
+/// host copy is read from a window of its own ([`on_grid`]). Read once.
+fn off_grid_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(
+        &ON,
+        "LARP_OFF_GRID_VIEWS",
+        "typed buffer views off the element grid of their memory's host copy read from a window of their own",
+    )
+}
+
+/// The cells the windows of [`on_grid`] are cut on: whole elements of 8 and
+/// 16 bytes, and of 12. Smaller than [`WINDOW`], as such a window serves a
+/// few views of a few KiB, and big enough that views of one page share one.
+const GRID_CELL: u64 = 1 << 20;
+const GRID_CELL_12: u64 = 3 << 19;
+
+/// The longest view that gets a window of its own ([`on_grid`]).
+const GRID_MOST: u64 = 16 << 20;
+
+/// The window (start, bytes) [`on_grid`] reads `[address, address + len)`
+/// from: whole cells whose first byte lies a whole number of `element`s
+/// before `address`; where these are not `free` (they meet memory the GPU
+/// owns), the view's own bytes; `None` if not even those are.
+fn grid_window(address: u64, len: u64, element: u64, free: impl Fn(u64, u64) -> bool) -> Option<(u64, u64)> {
+    let cell = if element == 12 { GRID_CELL_12 } else { GRID_CELL };
+    let off = address % element;
+    let start = (address - off) / cell * cell + off;
+    let cells = (address.checked_add(len)? - start).checked_next_multiple_of(cell)?;
+    [(start, cells), (address, len)].into_iter().find(|&(at, bytes)| free(at, bytes))
+}
+
+/// The window of title memory a typed shader view of `[address, address +
+/// len)` with elements of `element` bytes is read from, where `main`, the
+/// copy its memory is found by, has no buffer it lies on a whole element of
+/// (no alias of [`Shadow::on_element`]); `None` where `main` serves it (every
+/// view but a handful: one remainder is all it costs them), or none can.
+///
+/// The console's typed views begin at any address on 4 bytes; a host one
+/// begins a whole number of elements into its buffer. An alias moves the
+/// grid by 64 KiB, a multiple of 8 and of 16: it helps 12-byte elements
+/// alone, and only copies with a heap of their own have any. A view of
+/// 8-byte elements (R32G32, R16G16B16A16) at an address that is 4 modulo 8
+/// read nothing for as long as the title kept its data there.
+///
+/// The window is one as [`loose`] makes them, only cut so that the view
+/// lies on its grid: refreshed from title memory for the lists that read
+/// it, told of shaders' writes when they are back there, let go when
+/// nothing shows it. So title memory must hold the view's bytes: a copy
+/// whose bytes the card alone has gets none.
+#[inline]
+pub(crate) fn on_grid(main: &Shadow, address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
+    if !matches!(element, 8 | 12 | 16) || main.offset(address).is_multiple_of(element) {
+        return None;
+    }
+    grid_copy(main, address, len, element)
+}
+
+#[cold]
+fn grid_copy(main: &Shadow, address: u64, len: u64, element: u64) -> Option<Arc<Shadow>> {
+    let aliased = || {
+        main.lines
+            .as_ref()
+            .is_some_and(|l| element_grid_line(l.lead, l.bytes, address - main.start, element).is_some())
+    };
+    // The fed heap: the title's CPU writes it, but for the parts the card
+    // alone does. Else a copy of the GPU's own memory, unless a buffer
+    // object's, whose bytes come from title memory (`crate::bufobj`).
+    let in_title_memory = if main.fed {
+        !crate::heapfeed::touches_cards_own(address, len)
+    } else {
+        !main.owned || main.uploaded.is_some()
+    };
+    if !address.is_multiple_of(4)
+        || len == 0
+        || len > GRID_MOST
+        || !in_title_memory
+        || !off_grid_views()
+        || aliased()
+    {
+        return None;
+    }
+    let free = |at: u64, bytes: u64| at >= NULL_PAGE && !crate::regions::touches_owned(at as usize, bytes as usize);
+    let key = || grid_window(address, len, element, free);
+    // Under the lock, with the handing out: see `let_go_idle`.
+    let note = |shadow: &Shadow| {
+        crate::host::note_used(&shadow.used);
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+        shadow.asked[1].fetch_max(address + len, Ordering::Relaxed);
+    };
+    let (window, made) = loose_window(
+        &LOOSE,
+        window_maker(key()?.0),
+        key,
+        note,
+        |start, bytes| window_mirror(start, bytes, false).map(Arc::new),
+        |_, start, bytes| free(start, bytes),
+        // No lookup answers with it but this one: nothing to look up again.
+        |start, end| {
+            if end - start > WINDOW {
+                LONGEST_WINDOW.fetch_max(end - start, Ordering::Relaxed);
+            }
+        },
+    )?;
+    if made {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            let (start, bytes) = window.span();
+            tracing::info!(
+                n,
+                address = format_args!("{address:#x}"),
+                len,
+                element,
+                window = format_args!("{start:#x}+{bytes:#x}"),
+                fed = main.fed,
+                object = main.uploaded.is_some(),
+                "host copy: a window made for a typed buffer view that begins off an element of its memory's copy \
+                 (said at 1, 2, 4, 8 ...)"
+            );
+        }
+    }
+    Some(window)
+}
+
+#[cfg(test)]
+mod off_grid_tests {
+    use super::*;
+
+    #[test]
+    fn a_window_begins_on_the_views_element_grid() {
+        for element in [8u64, 12, 16] {
+            let cell = if element == 12 { GRID_CELL_12 } else { GRID_CELL };
+            assert_eq!((cell % element, cell % (1 << 16)), (0, 0));
+            for base in [0x1_0000_0000u64, 0x7_1234_0000, 0x7_1234_0000 + cell - 48] {
+                for address in (base..base + 96).step_by(4) {
+                    let (start, bytes) = grid_window(address, 400, element, |_, _| true).unwrap();
+                    assert!((address - start).is_multiple_of(element), "{address:#x} of {element} in {start:#x}");
+                    assert!(start <= address && address + 400 <= start + bytes);
+                    assert!(start.is_multiple_of(4) && bytes.is_multiple_of(cell) && address - start < cell);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn views_of_one_cell_and_grid_share_a_window() {
+        let all = |_: u64, _: u64| true;
+        let first = grid_window(0x5_0000_1104, 64, 8, all);
+        assert_eq!(first, Some((0x5_0000_0004, GRID_CELL)));
+        assert_eq!(grid_window(0x5_0008_0ffc, 4096, 8, all), first);
+        // Across a cell's end: two cells.
+        assert_eq!(grid_window(0x5_000f_fffc, 64, 8, all), Some((0x5_0000_0004, 2 * GRID_CELL)));
+    }
+
+    #[test]
+    fn a_window_stays_out_of_the_gpus_memory() {
+        // A buffer of the GPU's in the same cell: the view's own bytes, which
+        // begin on its grid by themselves. Over them: no window.
+        let taken = |from: u64, to: u64| move |at: u64, bytes: u64| at >= to || at + bytes <= from;
+        let (address, len) = (0x5_0000_1104u64, 64u64);
+        assert_eq!(grid_window(address, len, 8, taken(0x5_0002_0000, 0x5_0003_0000)), Some((address, len)));
+        assert_eq!(grid_window(address, len, 8, taken(0x5_0000_1140, 0x5_0003_0000)), None);
+        // At the address space's end: none.
+        assert_eq!(grid_window(u64::MAX - 7, 64, 8, |_, _| true), None);
+    }
+}
+
 /// Lead 64 KiB lines in a window heap, ahead of the window's buffer, for the
 /// alias buffers [`Shadow::on_element`] places: 65,536 % 12 == 4, so the
 /// buffer and the two lines before it put a stride-12 (`R32G32B32`) view on

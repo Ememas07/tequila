@@ -4753,6 +4753,35 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// Bytes per element of a typed shader view of a buffer, which begins on a
+/// whole element of its host buffer; 0 for a raw or a structured one, which
+/// may begin at any address on 4 bytes ([`raw_window`]).
+fn typed_element(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
+    // SAFETY: a buffer view's union member.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    if buffer.StructureByteStride > 0 || buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+        return 0;
+    }
+    element_size(desc)
+}
+
+/// The copy buffer view `view` reads its `[address, address + len)` from:
+/// `main`, the one its buffer is found by, or the window of the same bytes
+/// it is made on where it begins off an element of `main`
+/// (`crate::shadow::on_grid`, as [`buffer_srv_on`] asks it).
+fn copy_on_grid(view: &View, main: crate::shadow::Found, address: u64, len: u64) -> crate::shadow::Found {
+    let words: Option<&[u32; 10]> = match view {
+        View::Shader(_, Some(desc)) => Some(desc),
+        View::Placed(false, _, desc) => desc[..10].try_into().ok(),
+        _ => None,
+    };
+    let element = words.map_or(0, |words| typed_element(&srv_desc(words)));
+    match crate::shadow::on_grid(&main, address, len, element) {
+        Some(window) => crate::shadow::Found::Shared(window),
+        None => main,
+    }
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -4884,6 +4913,7 @@ fn watched_from_found(
     if address >= base && address - base < width.max(1) {
         let end = address.saturating_add(len);
         let watch = (base.min(address), base.saturating_add(width.max(1)).max(end));
+        let shadow = copy_on_grid(view, shadow, address, len);
         return Some((Some((shadow, address, len)), watch));
     }
     None
@@ -4988,6 +5018,7 @@ pub(crate) fn buffer_copy_watched(
         && address - base < width.max(1)
         && let Some(shadow) = find_in_list(base, width)?
     {
+        let shadow = copy_on_grid(view, shadow, address, len);
         return Ok(Some((Some((shadow, address, len)), watch)));
     }
     let found = find_in_list(address, len)?.map(|shadow| (shadow, address, len));
@@ -6019,8 +6050,9 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// address + len)`: the buffer of the host's on the element grid it was
 /// made on instead of the copy's own (a typed view off the copy's elements,
 /// `crate::shadow::Shadow::on_element`: the fed heap's heap, or a loose
-/// window's heap of its own for stride-12 views — issue #266), and the
-/// bytes its raw view begins early by.
+/// window's heap of its own for stride-12 views — issue #266; or the window
+/// `crate::shadow::on_grid` has for it), and the bytes its raw view begins
+/// early by.
 fn buffer_srv_on(
     shadow: &crate::shadow::Shadow,
     address: u64,
@@ -6029,6 +6061,25 @@ fn buffer_srv_on(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Option<ID3D12Resource>, u32, u8)> {
     use buffer_null as w;
+    // Off an element of the copy, with no buffer of it on the element's
+    // grid: made on a window of the view's own bytes, from its first element
+    // on. Not a view that begins past its buffer's end ([`copy_on_grid`]'s
+    // callers bring that window up to date for no such view).
+    let element = typed_element(&desc);
+    // SAFETY: a buffer view's union member.
+    let (first, count) = unsafe { (desc.Anonymous.Buffer.FirstElement, desc.Anonymous.Buffer.NumElements) };
+    let window_of_its_own = first
+        .checked_mul(element)
+        .filter(|&from| from < len.max(1))
+        .and_then(|from| Some((address.checked_add(from)?, u64::from(count) * element)))
+        .and_then(|(read, bytes)| Some((crate::shadow::on_grid(shadow, read, bytes, element)?, read)));
+    let (shadow, address) = match &window_of_its_own {
+        Some((window, read)) => {
+            desc.Anonymous.Buffer.FirstElement = 0;
+            (&**window, *read)
+        }
+        None => (shadow, address),
+    };
     let offset = shadow.offset(address);
     #[cfg(feature = "diagnostics")]
     let title_format = desc.Format;
@@ -6128,7 +6179,7 @@ fn buffer_srv_on(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    let on_grid = on_grid.map(|g| g.0);
+    let on_grid = on_grid.map(|g| g.0).or_else(|| window_of_its_own.as_ref().map(|(window, _)| window.buffer.clone()));
     // The bytes of an element, as `buffer_view_ok` took them.
     let bytes = match () {
         () if raw => 4,
@@ -6599,7 +6650,7 @@ pub(super) fn make_resolved(
     {
         if address >= base && address - base < width.max(1) {
             (base >= start && base.saturating_add(width.max(1)) <= end)
-                .then(|| (shadow.shared(), address, len))
+                .then(|| (copy_on_grid(view, shadow, address, len).shared(), address, len))
         } else if address >= start && address.saturating_add(len) <= end {
             // The descriptor is already written. Clear it before dropping
             // its resource if this second lookup aborts staging.
@@ -8690,6 +8741,22 @@ mod tests {
         assert_eq!(*kept[base + 40].lock().unwrap(), Some(40));
         assert_eq!(bits[0].load(Acquire), 1 << 40);
         check_summary(&slots);
+    }
+
+    #[test]
+    fn only_typed_buffer_views_have_an_element_grid() {
+        let view = |format: u32, stride: u32, flags: u32| {
+            // Format, dimension 1 (a buffer), mapping, first element (two
+            // words), elements, stride, flags.
+            typed_element(&srv_desc(&[format, 1, 0, 0, 5, 0, 16, stride, flags, 0]))
+        };
+        let raw = D3D12_BUFFER_SRV_FLAG_RAW.0 as u32;
+        for format in [DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32_UINT] {
+            let bytes = crate::resource::element(format.0 as u32).unwrap().0;
+            assert_eq!(view(format.0 as u32, 0, 0), bytes);
+        }
+        assert_eq!(view(DXGI_FORMAT_R32_TYPELESS.0 as u32, 0, raw), 0);
+        assert_eq!(view(DXGI_FORMAT_UNKNOWN.0 as u32, 12, 0), 0);
     }
 
     #[test]

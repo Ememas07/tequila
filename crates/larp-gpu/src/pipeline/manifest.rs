@@ -339,6 +339,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_IA_DEDUP",
     "LARP_PLACED_UNMAP_EVICT",
     "LARP_SHADOW_UNMAP_DROP",
+    "LARP_OFF_GRID_VIEWS",
     "LARP_SLAB_REUSE",
     // Wave 5: buffer sequencing, mip drains, write-combined demand, the
     // descriptor mirror, completion reaping, residency and DirectStorage
