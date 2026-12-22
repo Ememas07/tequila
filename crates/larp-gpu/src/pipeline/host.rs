@@ -889,7 +889,6 @@ impl BindTrace {
 pub(crate) struct HostPipeline {
     /// The Beer RR raw reflection sibling of a compute program
     /// (`crate::rrraw`); `None` unless the boot prepares raw siblings.
-    #[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
     raw: Option<RawSibling>,
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
@@ -1015,7 +1014,6 @@ fn layer_constants_visibility(
 
 // Beer RR raw reflection siblings (`crate::rrraw`).
 // Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 impl HostPipeline {
     /// The PSO a compute bind records: the raw sibling for a raw token when
     /// one was made, else the stock PSO.
@@ -1057,6 +1055,11 @@ impl HostPipeline {
         }
     }
 
+    /// The program hashes of its stages.
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(|stage| u64::from_str_radix(&stage.shader.hash, 16).ok())
+    }
+
     /// The program hash of its first stage.
     pub(crate) fn raw_program(&self) -> Option<u64> {
         self.stages.iter().find_map(|stage| u64::from_str_radix(&stage.shader.hash, 16).ok())
@@ -1080,7 +1083,6 @@ impl<T> KeepSlots<T> {
         Self(Default::default())
     }
 
-    #[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
     fn made(&self, key: u16) -> Option<&T> {
         self.0.iter().filter_map(OnceLock::get).find(|slot| slot.key == key)?.made.get()?.as_ref()
     }
@@ -1109,14 +1111,12 @@ impl<T> KeepSlots<T> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 enum RawDispatch {
     Sibling,
     Absent,
     Stock,
 }
 
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 fn raw_dispatch(token: crate::rrraw::state::Token, sibling_bound: bool) -> RawDispatch {
     match (sibling_bound, token.raw) {
         (true, _) => RawDispatch::Sibling,
@@ -1129,7 +1129,6 @@ fn raw_key(program: u64, keep: u16) -> u16 {
     if program == crate::rrraw::state::CULL { keep } else { 0 }
 }
 
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 fn raw_bound_key(program: u64, token: crate::rrraw::state::Token) -> Option<u16> {
     token.raw.then(|| raw_key(program, token.knobs.keep))
 }
@@ -1149,7 +1148,6 @@ impl RawSibling {
     }
 
     #[inline]
-    #[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
     fn bound(&self, token: crate::rrraw::state::Token) -> Option<&ID3D12PipelineState> {
         self.made.made(raw_bound_key(self.program, token)?)
     }
@@ -1163,7 +1161,6 @@ impl RawSibling {
 }
 
 #[cold]
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 fn raw_sibling_absent() {
     crate::rrraw::state::taint(crate::rrraw::state::Taint::Refused(crate::rrraw::SIBLING_ABSENT));
 }

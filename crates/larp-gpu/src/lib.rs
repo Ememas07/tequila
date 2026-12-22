@@ -55,9 +55,11 @@ pub(crate) mod raw_shadows;
 pub(crate) mod rrdecode;
 #[allow(dead_code)]
 pub(crate) mod rrhit;
-// Beer RR: the evaluate side (boot frame, surface chain, guides, deferred RR
-// evaluate) is ported but not yet driven by Tequila's frame loop; rrtitle
-// refuses to arm with `runtime_not_wired`, so most of this stays unused.
+/// Beer RR: whether the title's reflections run at full render resolution.
+pub use rrhit::set_full_res_reflections;
+// Beer RR (`LARP_RR_RAW_TITLE=beer`, off by default): driven by the draw path and
+// the DLSS evaluate. The surface guide layers and the hooks/full title modes are
+// not wired in Tequila, so parts of the module stay unused.
 #[allow(dead_code)]
 pub mod rrraw;
 mod pix;

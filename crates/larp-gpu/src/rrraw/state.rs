@@ -1982,6 +1982,16 @@ pub fn mode_from(raw: Option<&str>, title: Option<&str>) -> Mode {
     }
 }
 
+/// Tequila's thin lists do not capture the water and glass surfaces of a frame for a deferred
+/// evaluate, so its Beer boots run without the surface guide layers (`LARP_RR_RAW_GUIDES=none`):
+/// the raw siblings and the raw hit distance only.
+fn tequila_knobs(knobs: Knobs) -> Knobs {
+    if knobs.guides && requested() {
+        tracing::info!("LARP_RR_RAW_GUIDES=surfaces is not supported in Tequila; Beer runs with guides=none");
+    }
+    Knobs { guides: false, ..knobs }
+}
+
 fn boot_knobs() -> Knobs {
     static KNOBS: OnceLock<Knobs> = OnceLock::new();
     *KNOBS.get_or_init(|| {
@@ -1996,7 +2006,7 @@ fn boot_knobs() -> Knobs {
         if let Some(why) = refused {
             tracing::warn!("{}", keep_refused_line(keep.as_deref().unwrap_or_default(), why, knobs.keep));
         }
-        knobs
+        tequila_knobs(knobs)
     })
 }
 

@@ -16500,7 +16500,7 @@ impl HostList {
 
     /// Overlays the layouts left by this closed predecessor in the same
     /// submission (`crate::rrraw`).
-    #[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
+    #[allow(dead_code)] // Beer RR: used by the surface guide layers, not wired in Tequila
     pub(crate) fn raw_surface_prefix_layouts(&self, views: &mut crate::rrraw::guides::surfaces::PrefixLayouts) {
         if !self.has_dirty(DIRTY_ENTRIES) {
             return;
@@ -20545,6 +20545,8 @@ impl Host {
             if state != D3D12_RESOURCE_STATE_PRESENT {
                 list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
             }
+            // Beer RR: the raw chain's per-present reports (`crate::rrraw`); nothing unarmed.
+            crate::rrraw::present(copy);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {

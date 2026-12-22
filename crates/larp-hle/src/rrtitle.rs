@@ -4,17 +4,17 @@
 //! Beer mode only: the hooks and full title modes and the reflection probe are not ported.
 //!
 //! The Beer title arm puts the title's reflection pass on a full-resolution, screen-space-free
-//! path so DLSS RR can denoise raw ray-traced reflections. Tequila carries the shader siblings
-//! and the host runtime (`larp_gpu::rrraw`) behind the off switch, but the per-frame Beer
-//! evaluate side of the draw path is not wired yet. Until it is, this module never patches the
-//! title: when Beer is asked for it checks the boot (DLSS RR backend, alias pool) and refuses
-//! with `runtime_not_wired`, reporting the refusal to `larp_gpu::rrraw` so no raw program or
-//! pass is prepared. The site tables and `arm_sites` are kept, and tested, for the day the
-//! runtime is wired.
+//! path so DLSS RR can denoise raw ray-traced reflections. When Beer is asked for, the boot is
+//! checked (DLSS RR backend, alias pool, settings hook), the title's upscaler route is verified
+//! byte for byte and the seven Beer sites are written before title threads start. Every refusal
+//! is logged and reported to `larp_gpu::rrraw`, which then prepares no raw program or pass, and
+//! the title stays on its stock path.
 
 #[cfg(test)]
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TitleMode {
@@ -84,14 +84,12 @@ fn asked_mode(_title: TitleMode) -> TitleMode {
     TitleMode::Beer
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Place {
     Check,
     Write(&'static [u8]),
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Site {
     pub(crate) name: &'static str,
@@ -191,7 +189,6 @@ pub(crate) const ROUTE_SITES: [Site; 7] = [
 ];
 
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn plan(mode: TitleMode) -> Vec<Site> {
     match mode {
         TitleMode::Off => Vec::new(),
@@ -237,7 +234,6 @@ impl ArmOutcome {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn startup_error(&self) -> Result<(), String> {
         if self.partly_patched {
             return Err(format!("LARP_RR_RAW_TITLE left the title partly patched: {}", self.reason));
@@ -260,14 +256,15 @@ fn bits(mask: u8, n: u8) -> String {
 }
 
 /// Checks every site's bytes, then places them in order; a failed placement puts back every site
-/// already placed. Nothing is written unless every site matched.
+/// already placed. Nothing is written unless every site matched. A checked-only site also matches
+/// as `before_tls` gives its bytes back from before the loader's TLS rewrite.
 ///
 /// # Safety
 /// `addr(rva)` must point at `expect.len()` readable bytes for every site.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) unsafe fn arm_sites(
     sites: &[Site],
     addr: impl Fn(usize) -> usize,
+    before_tls: impl Fn(usize, &[u8]) -> Vec<u8>,
     mut place: impl FnMut(&Site, usize) -> Result<(), String>,
     mut undo: impl FnMut(&Site, usize, &[u8]) -> Result<(), String>,
 ) -> ArmOutcome {
@@ -276,7 +273,7 @@ pub(crate) unsafe fn arm_sites(
         .map(|s| {
             let at = addr(s.rva);
             let live = unsafe { std::slice::from_raw_parts(at as *const u8, s.expect.len()) };
-            live == s.expect
+            live == s.expect || (s.place == Place::Check && before_tls(at, live) == s.expect)
         })
         .collect();
     let mut placed = vec![false; sites.len()];
@@ -318,14 +315,28 @@ pub(crate) fn arm_line(mode: TitleMode, sites: &[Site], outcome: &ArmOutcome) ->
     )
 }
 
-/// The reason every asked-for Beer boot is refused until the per-frame Beer path is wired into
-/// Tequila's draw path.
-pub(crate) const NOT_WIRED: &str = "runtime_not_wired";
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Asked {
     pub(crate) title: TitleMode,
     pub(crate) requested: bool,
+}
+
+/// What the boot offers the arm besides the image: the DLSS RR backend and the settings hook.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Boot {
+    pub(crate) backend: Result<(), &'static str>,
+    pub(crate) settings_hooked: bool,
+}
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static ROUTE_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The pick the title's upscaler route must answer for Beer: FidelityFX.
+const FIDELITYFX_PICK: u32 = 7;
+
+/// Whether the title's reflection state was put into the Beer mode at boot.
+pub fn armed() -> bool {
+    ARMED.load(Relaxed)
 }
 
 fn asked_at_boot() -> Asked {
@@ -336,31 +347,89 @@ fn hand_to_host(report: larp_gpu::rrraw::ArmReport) {
     larp_gpu::rrraw::arm(report);
 }
 
-/// Settles the raw reflection title mode for this boot, before title threads start. Nothing is
-/// patched in Tequila yet: an asked-for Beer boot is checked and refused (see the module docs).
-pub fn arm_at_boot(base: usize, rr_at_start: bool) {
-    arm_asked(base, asked_at_boot(), || startup_backend(rr_at_start), hand_to_host);
+/// Settles the raw reflection title mode for this boot, before title threads start. An error
+/// means a failed placement could not be undone and the title must not be started.
+pub fn arm_at_boot(base: usize, rr_at_start: bool) -> Result<(), String> {
+    let boot = || Boot { backend: startup_backend(rr_at_start), settings_hooked: crate::settings::is_hooked() };
+    arm_asked(base, asked_at_boot(), boot, |sites| unsafe { arm_live(base, sites) }, hand_to_host)
+}
+
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+unsafe fn arm_live(base: usize, sites: &[Site]) -> ArmOutcome {
+    let outcome = unsafe {
+        arm_sites(
+            sites,
+            |rva| base + rva,
+            larp_loader::title_code_before_tls,
+            |s, at| match s.place {
+                Place::Check => Ok(()),
+                // SAFETY: the site's bytes matched and no title thread runs yet.
+                Place::Write(new) => larp_loader::patch(at, s.expect, new).map_err(|e| e.to_string()),
+            },
+            |s, at, placed| match s.place {
+                Place::Check => Ok(()),
+                // SAFETY: as above; `placed` is what this arm wrote there.
+                Place::Write(_) => larp_loader::patch(at, placed, s.expect).map_err(|e| e.to_string()),
+            },
+        )
+    };
+    if outcome.ok {
+        ARMED.store(true, Relaxed);
+        // The grid sites put the title's reflections at full render resolution.
+        larp_gpu::set_full_res_reflections(true);
+    }
+    outcome
 }
 
 pub(crate) fn arm_asked(
     base: usize,
     asked: Asked,
-    backend: impl FnOnce() -> Result<(), &'static str>,
+    boot: impl FnOnce() -> Boot,
+    arm: impl FnOnce(&[Site]) -> ArmOutcome,
     report: impl FnOnce(larp_gpu::rrraw::ArmReport),
-) {
+) -> Result<(), String> {
     let Asked { title, requested } = asked;
     if !requested {
         refuse(title, requested, "rr_raw_unset", report);
-        return;
+        return Ok(());
     }
     if base == 0 {
         refuse(title, requested, "no_image_base", report);
+        return Ok(());
+    }
+    let Boot { backend, settings_hooked } = boot();
+    let mode = match boot_mode(title, requested, backend) {
+        Ok(mode) => mode,
+        Err(reason) => {
+            refuse(title, requested, reason, report);
+            return Ok(());
+        }
+    };
+    if !settings_hooked {
+        refuse(title, requested, "settings_hook_missing", report);
+        return Ok(());
+    }
+    let sites = plan(mode);
+    let outcome = arm(&sites);
+    tracing::info!("{}", arm_line(mode, &sites, &outcome));
+    report(outcome.report(mode, &sites));
+    outcome.startup_error()
+}
+
+/// Notes the title's upscaler pick as it was answered. On an armed boot the first pick other
+/// than FidelityFX is logged and disarms the host's raw chain for the rest of the boot (the
+/// title keeps its Beer sites; the host stops binding raw programs).
+pub fn route_picked(answered: u32) {
+    route_picked_with(armed(), answered, hand_to_host);
+}
+
+pub(crate) fn route_picked_with(armed: bool, answered: u32, report: impl FnOnce(larp_gpu::rrraw::ArmReport)) {
+    if !armed || answered == FIDELITYFX_PICK || ROUTE_SAID.swap(true, Relaxed) {
         return;
     }
-    match boot_mode(title, requested, backend()) {
-        Err(reason) => refuse(title, requested, reason, report),
-        Ok(_) => refuse(title, requested, NOT_WIRED, report),
-    }
+    tracing::warn!("LARP_RR_RAW_ROUTE mode=beer pick={answered} reason=not_fidelityfx");
+    report(ArmOutcome::refused("route_not_fidelityfx").report(TitleMode::Beer, &[]));
 }
 
 pub(crate) fn raw_asked(title: TitleMode, requested: bool) -> bool {
@@ -434,6 +503,7 @@ mod tests {
                 arm_sites(
                     sites,
                     &addr,
+                    |_, live| live.to_vec(),
                     |s, at| {
                         if fail == Some(s.name) {
                             return Err("refused".to_owned());
@@ -613,37 +683,99 @@ mod tests {
             "LARP_RR_RAW_TITLE mode=beer ok=1 sites=1111111 held=grid,upscale_off,reflection_quality_ultra reason=armed"
         );
         assert_eq!(
-            arm_line(TitleMode::Beer, &[], &ArmOutcome::refused(NOT_WIRED)),
-            "LARP_RR_RAW_TITLE mode=beer ok=0 sites=0000000 held=none reason=runtime_not_wired"
+            arm_line(TitleMode::Beer, &[], &ArmOutcome::refused("settings_hook_missing")),
+            "LARP_RR_RAW_TITLE mode=beer ok=0 sites=0000000 held=none reason=settings_hook_missing"
         );
         assert!(!ArmOutcome::refused("no_image_base").report(TitleMode::Beer, &[]).complete());
     }
 
-    fn boot(base: usize, asked: Asked, backend: Result<(), &'static str>) -> (Option<&'static str>, bool) {
+    /// What one boot reported, whether it asked the backend and whether it tried the sites.
+    fn boot_with(
+        base: usize,
+        asked: Asked,
+        backend: Result<(), &'static str>,
+        settings_hooked: bool,
+        armed: bool,
+    ) -> (Option<&'static str>, bool, bool) {
         let reported = Cell::new(None);
         let backend_asked = Cell::new(false);
-        arm_asked(
+        let tried = Cell::new(false);
+        let result = arm_asked(
             base,
             asked,
             || {
                 backend_asked.set(true);
-                backend
+                Boot { backend, settings_hooked }
+            },
+            |sites| {
+                tried.set(true);
+                assert_eq!(sites, plan(TitleMode::Beer).as_slice());
+                if armed {
+                    let mut image = Image::stock(sites);
+                    image.arm(sites, None, None).0
+                } else {
+                    ArmOutcome::refused("bytes_differ")
+                }
             },
             |r| {
-                assert!(!r.complete(), "a Tequila boot is never armed: {r:?}");
+                assert_eq!(r.complete(), armed && r.reason == "ok", "{r:?}");
                 reported.set(Some(r.reason));
             },
         );
-        (reported.get(), backend_asked.get())
+        assert_eq!(result, Ok(()));
+        (reported.get(), backend_asked.get(), tried.get())
+    }
+
+    fn boot(base: usize, asked: Asked, backend: Result<(), &'static str>) -> (Option<&'static str>, bool) {
+        let (reported, backend_asked, _) = boot_with(base, asked, backend, true, true);
+        (reported, backend_asked)
     }
 
     #[test]
-    fn every_asked_boot_is_refused_and_reported_while_the_runtime_is_not_wired() {
+    fn an_asked_boot_is_armed_only_past_every_refusal() {
         let on = Asked { title: TitleMode::Beer, requested: true };
-        assert_eq!(boot(0x1_4000_0000, on, Ok(())), (Some(NOT_WIRED), true));
-        assert_eq!(boot(0x1_4000_0000, on, Err("rr_not_there")), (Some("rr_not_there"), true));
-        assert_eq!(boot(0x1_4000_0000, on, Err("alias_pool_shared")), (Some("alias_pool_shared"), true));
-        assert_eq!(boot(0, on, Ok(())), (Some("no_image_base"), false));
+        assert_eq!(boot_with(0x1_4000_0000, on, Ok(()), true, true), (Some("ok"), true, true));
+        assert_eq!(boot_with(0x1_4000_0000, on, Ok(()), true, false), (Some("bytes_differ"), true, true));
+        assert_eq!(boot_with(0x1_4000_0000, on, Ok(()), false, true), (Some("settings_hook_missing"), true, false));
+        for why in ["unknown_build", "boot_upscaler_not_rr", "rr_not_there", "alias_pool_shared"] {
+            assert_eq!(boot_with(0x1_4000_0000, on, Err(why), true, true), (Some(why), true, false), "{why}");
+        }
+        assert_eq!(boot_with(0, on, Ok(()), true, true), (Some("no_image_base"), false, false));
+    }
+
+    #[test]
+    fn a_checked_site_also_matches_its_bytes_from_before_the_tls_rewrite() {
+        let sites = plan(TitleMode::Beer);
+        let mut image = Image::stock(&sites);
+        let route = &ROUTE_SITES[4];
+        let at = image.offset(route.rva);
+        image.bytes[at + 10] ^= 0xff;
+        let start = image.bytes.as_mut_ptr() as usize;
+        let slots = image.slots.clone();
+        let addr = |rva: usize| start + slots.iter().find(|(r, _)| *r == rva).map(|(_, o)| *o).expect("a site");
+        let flipped = start + at + 10;
+        let undo_tls = |live_at: usize, live: &[u8]| {
+            let mut v = live.to_vec();
+            if (live_at..live_at + live.len()).contains(&flipped) {
+                v[flipped - live_at] ^= 0xff;
+            }
+            v
+        };
+        let place = |_: &Site, _: usize| Ok(());
+        let undo = |_: &Site, _: usize, _: &[u8]| Ok(());
+        let strict = unsafe { arm_sites(&sites, addr, |_, live| live.to_vec(), place, undo) };
+        assert_eq!(strict.reason, "route_fidelityfx_once_bytes_differ");
+        let tolerant = unsafe { arm_sites(&sites, addr, undo_tls, place, undo) };
+        assert!(tolerant.ok, "{}", tolerant.reason);
+    }
+
+    #[test]
+    fn a_route_other_than_fidelityfx_disarms_the_host_once() {
+        let said = Cell::new(None);
+        route_picked_with(false, 6, |r| said.set(Some(r.reason)));
+        assert_eq!(said.get(), None, "an unarmed boot says nothing");
+        route_picked_with(true, FIDELITYFX_PICK, |r| said.set(Some(r.reason)));
+        assert_eq!(said.get(), None);
     }
 
     #[test]

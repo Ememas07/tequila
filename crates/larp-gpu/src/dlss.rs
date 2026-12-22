@@ -220,6 +220,10 @@ fn native_fallback(taken: u64) -> bool {
 /// reset (module comment).
 pub fn ask_upscaler(which: Option<u32>) {
     let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | XESS)).unwrap_or(DEFAULT);
+    if crate::rrraw::state::boot_mode() && which != DLSS {
+        tracing::warn!("changing the upscaler while Beer RR raw is armed requires a restart");
+        return;
+    }
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
@@ -363,6 +367,8 @@ pub fn resetting() {
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
+    // Beer RR: the raw chain's views and traces were of the old targets.
+    crate::rrraw::state::reset_boot_generation();
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
@@ -1162,7 +1168,6 @@ pub(crate) fn raw_render() -> Option<[u32; 2]> {
 
 /// A left-handed, row-vector perspective projection (`w = +z`), as the RR
 /// feature wants it for the raw reflection route. `None` for degenerate planes.
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, depth_inverted: bool) -> Option<[[f64; 4]; 4]> {
     const FAR_LIMIT: f64 = 1e30;
     if !(near.is_finite()
@@ -1190,7 +1195,6 @@ fn perspective_lh(near: f64, far: f64, fov: f64, aspect: f64, depth_inverted: bo
     to_clip.iter().flatten().all(|v| v.is_finite()).then_some(to_clip)
 }
 
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 fn gpu_camera_matrices(
     cam: crate::rrhit::GpuCamera,
     render: [u32; 2],
@@ -1215,7 +1219,6 @@ fn gpu_camera_matrices(
 /// Converts the raw trace pose through the same handedness and translation
 /// path as the stock resolve camera (Beer RR). The trace decoder has already
 /// converted the title's origin offset.
-#[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
 pub(crate) fn raw_trace_camera_matrices(
     camera: crate::rrraw::hit::Camera,
     render: [u32; 2],
@@ -2259,6 +2262,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed) + 1;
+    // Beer RR (`crate::rrraw`, off by default): the raw frame this evaluate answers for. A frame
+    // Ray Reconstruction does not evaluate with its raw hit distance is reported unevaluated on
+    // the way out, and the next raw evaluate restarts the history.
+    let boot_raw = if crate::rr::ready() { crate::rrraw::state::boot_frame() } else { None };
+    let mut raw_exit = RawExit(boot_raw);
+    let reset = reset || (boot_raw.is_some() && crate::rrraw::state::boot_eval_reset());
+    let title_jitter = [read::<f32>(desc, 0x168), read::<f32>(desc, 0x16C)].map(|j| if j.is_finite() { j } else { 0.0 });
     if reset {
         crate::rr::reset_guides(Some(crate::queue::presented() + 1));
     }
@@ -2355,11 +2365,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
+            // Beer RR: the raw hit distance written over the converted guide, and the trace
+            // pose's camera; a refused frame takes DLSS SR.
+            let raw_guides = feature.as_ref().and(boot_raw).map(|frame| {
+                let stock = guides.view.map(|v| v.world_to_view).zip(view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
+                let raw_guides = record_raw_guides(list, frame, &guides, title_depth, render, title_jitter, [planes, [fov, 0.0]], depth_inverted, stock);
+                if let Err(why) = raw_guides {
+                    crate::rrraw::state::boot_refused(frame, why);
+                    raw_rr_failed(why);
+                    state.after_foreign(list);
+                }
+                raw_guides
+            });
+            let feature = feature.filter(|_| !matches!(raw_guides, Some(Err(_))));
             if let Some(feature) = feature {
                 crate::cardzones::own(list, "layer: DLSS Ray Reconstruction");
                 let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-                let wtv = guides.view.map(|v| v.world_to_view);
-                let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let raw_camera = raw_guides.and_then(Result::ok).flatten();
+                let wtv = raw_camera.map(|m| m[0]).or_else(|| guides.view.map(|v| v.world_to_view));
+                let vtc = raw_camera.map(|m| m[1]).or_else(|| view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted));
                 let rr_reset = reset || crate::rr::switching(true);
                 let rr_reactive = bias_mask::for_dispatch(true, reactive, guides.reactive.as_ref().map(Interface::as_raw));
                 let result = {
@@ -2416,6 +2440,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::raw_shadows::took(true);
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
+                    if let Some(frame) = raw_exit.0.take() {
+                        list.after_signal(move |fence| {
+                            let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                            crate::rrraw::state::boot_evaluated(frame, submitted, submitted, submitted);
+                        });
+                    }
                 } else {
                     // A failed RR evaluation may have recorded partial UAV writes
                     // to the same output that SR will use on this list.
@@ -2425,7 +2455,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     crate::barriers::compute_uav(list);
                 }
-            } else {
+            } else if !matches!(raw_guides, Some(Err(_))) {
                 if made || guides.converted {
                     state.after_foreign(list);
                 }
@@ -2439,6 +2469,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 if release_idle(&ctx.rr_feature, |_| true) {
                     crate::raw_shadows::stopped();
                     crate::rr::release_guides();
+                    if crate::rrraw::armed() {
+                        crate::rrraw::clear();
+                    }
                 } else {
                     crate::rr::release_unused_targets();
                 }
@@ -2520,12 +2553,63 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         }
     }
+    drop(raw_exit);
     if evaluated_reset.is_some() {
         FFX_OK
     } else {
         crate::dlssfg::missed_upscale(ran.then_some(title_list));
         FFX_ERROR
     }
+}
+
+/// Beer RR: a raw frame this evaluate did not reconstruct with its raw hit distance, reported
+/// unevaluated when the evaluate returns.
+struct RawExit(Option<crate::rrraw::state::BootFrame>);
+
+impl Drop for RawExit {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0.take() {
+            crate::rrraw::state::boot_evaluated(frame, false, false, false);
+        }
+    }
+}
+
+const RR_NO_CAMERA: &str = "no matching camera record (camera hook)";
+
+fn raw_rr_failed(why: &'static str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!("LARP_RR_RAW_RR_FAILED why=\"{why}\" (said once; the frame takes DLSS SR)");
+    }
+}
+
+/// Beer RR: writes the raw hit distance of `frame` into the converted guides and gives the trace
+/// pose's camera matrices (none: the stock camera stays). `lens` is the planes and the field of view.
+#[allow(clippy::too_many_arguments)]
+fn record_raw_guides(
+    list: &crate::host::HostList,
+    frame: crate::rrraw::state::BootFrame,
+    guides: &crate::rr::Guides,
+    depth: This,
+    render: [u32; 2],
+    title_jitter: [f32; 2],
+    [planes, [fov, _]]: [[f32; 2]; 2],
+    depth_inverted: bool,
+    stock: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+) -> Result<Option<[[[f32; 4]; 4]; 2]>, &'static str> {
+    if !guides.converted {
+        return Err("the raw evaluate needs the converted guides");
+    }
+    let hit = guides.hit.as_ref().ok_or("the raw evaluate has no hit distance target")?;
+    let depth = input_resource(list, depth).ok_or("the raw evaluate has no scene depth")?;
+    let trace_camera = crate::rrraw::boot_trace_camera(frame, depth, render, title_jitter);
+    let camera = trace_camera
+        .or_else(|| stock.map(|(wtv, vtc)| crate::rrraw::hit::Camera::from_lh([wtv, vtc])))
+        .ok_or(RR_NO_CAMERA)?;
+    let trace = crate::rrraw::boot_hit_trace(frame, depth, render, camera)?;
+    let targets = crate::rrraw::guides::Targets { specular: &guides.specular, normals: &guides.normals, hit };
+    crate::rrraw::record_surface_chain(list, &trace, depth, &guides.albedo, targets, title_jitter, frame.token, None)?;
+    Ok(trace_camera.and_then(|camera| raw_trace_camera_matrices(camera, render, planes, fov, depth_inverted)))
 }
 
 // SAFETY: two integers that name NGX objects; they are used under `LOCK`.

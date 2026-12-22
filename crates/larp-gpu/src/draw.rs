@@ -869,6 +869,9 @@ impl BindCache {
     }
 }
 
+/// The raw token a compute bind chose and the Beer frame it ran for (`crate::rrraw`).
+type RawBinding = (crate::rrraw::state::Token, Option<crate::rrraw::state::BootFrame>);
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -1034,6 +1037,9 @@ pub(crate) struct State {
     /// Whether the sun's and the lamps' shadows the list makes now go raw for DLSS Ray
     /// Reconstruction (`crate::raw_shadows`, Wave 12B); untouched until it has upscaled a frame.
     raw_chains: crate::raw_shadows::Chains,
+    /// Beer RR: the raw token of the bound compute program, taken by its dispatch; none until
+    /// a raw boot binds one (`crate::rrraw`).
+    raw_binding: Option<Box<RawBinding>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -6949,6 +6955,7 @@ impl State {
             last_staged_heap,
             last_sig,
             raw_chains,
+            raw_binding,
             tables_gone,
             upload_blocks,
             promo_block,
@@ -7072,6 +7079,7 @@ impl State {
         *last_staged_heap = (0, None);
         *last_sig = (0, 0, None);
         *raw_chains = Default::default();
+        *raw_binding = None;
         *tables_gone = false;
         upload_blocks.reuse();
         *promo_block = 0;
@@ -8424,9 +8432,16 @@ impl State {
         } else {
             crate::raw_shadows::Bound::default()
         };
-        let (run_pso, run_unk) = match &raw_shadow.pso {
-            Some(made) => (&made.pso, made.unk.as_ref()),
-            None => self.uber_pso(p, compute),
+        // Beer RR: a raw token runs the program's raw sibling (same root signature) where one
+        // was made; one relaxed load per bind on a stock boot.
+        let raw_token = self.raw_bind_token(p, compute);
+        let raw_sibling = (raw_token != crate::rrraw::state::Token::STOCK)
+            .then(|| p.bound_pso(raw_token))
+            .filter(|sibling| sibling.as_raw() != p.pso.as_raw());
+        let (run_pso, run_unk) = match (&raw_shadow.pso, raw_sibling) {
+            (Some(made), _) => (&made.pso, made.unk.as_ref()),
+            (None, Some(sibling)) => (sibling, None),
+            (None, None) => self.uber_pso(p, compute),
         };
         let run_raw = run_pso.as_raw() as usize;
         let key = |state: &State| BindKey {
@@ -10182,6 +10197,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        if crate::rrraw::armed() && x != 0 && y != 0 && z != 0 {
+            self.raw_dispatched(list, p);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -11080,6 +11098,74 @@ impl State {
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
+        }
+    }
+
+    /// Beer RR: the view at dword `dwords` of root table `slot` of the bound view heap, as the
+    /// raw chain reads it (a placed texture as the resource made for its memory).
+    fn raw_view(&self, compute: bool, slot: usize, dwords: u64) -> Option<View> {
+        let (_, heap) = self.view_heap()?;
+        heap.host()?;
+        let &Root::Table(base) = self.roots_ref(compute).get(slot)? else { return None };
+        let handle = crate::rrhit::checked_descriptor_handle(base, dwords, heap.start, heap.end())?;
+        // Placed heaps can have unreadable backing. Probe before the
+        // descriptor module's stripe-coherent read of the live record.
+        if !crate::host::read_title(handle as *const u8, &mut [0; 16]) {
+            return None;
+        }
+        let view = crate::descriptor::view(handle)?;
+        Some(crate::descriptor::host::placed_texture(&view).unwrap_or(view))
+    }
+
+    /// Beer RR: the raw token a compute bind of `p` runs under; stock on an unarmed boot.
+    fn raw_bind_token(&mut self, p: &HostPipeline, compute: bool) -> crate::rrraw::state::Token {
+        use crate::rrraw::state::{self, Token};
+        if !compute || !crate::rrraw::armed() {
+            return Token::STOCK;
+        }
+        let program = p.raw_program();
+        let boot = program.filter(|program| state::role_of(*program).is_some()).and_then(|_| state::boot_frame());
+        let token = match program.filter(|program| state::program_bit(*program) != 0) {
+            Some(program) => boot.map_or_else(
+                || crate::rrraw::bind_token(program, &|slot, dwords| self.raw_view(true, slot, dwords)),
+                |frame| frame.token,
+            ),
+            None => Token::STOCK,
+        };
+        if let Some(binding) = self.raw_binding.as_deref_mut() {
+            *binding = (token, boot);
+        } else if token != Token::STOCK || boot.is_some() {
+            self.raw_binding = Some(Box::new((token, boot)));
+        }
+        p.prepare_raw_frame();
+        token
+    }
+
+    fn take_raw_binding(&mut self) -> RawBinding {
+        let stock = (crate::rrraw::state::Token::STOCK, None);
+        self.raw_binding.as_deref_mut().map_or(stock, |binding| std::mem::replace(binding, stock))
+    }
+
+    /// Beer RR: notes what a dispatch of `p` ran and lets the raw chain record after it.
+    fn raw_dispatched(&mut self, list: &HostList, p: &HostPipeline) {
+        let Some(program) = p.raw_program() else {
+            return;
+        };
+        let (token, boot) = self.take_raw_binding();
+        if crate::rrraw::state::program_bit(program) != 0 {
+            p.raw_executed(list, program, token, boot, self.host_pipeline);
+        }
+        if crate::rrraw::dispatched(list, program, &|slot, dwords| self.raw_view(true, slot, dwords), boot) {
+            self.after_foreign(list);
+        }
+    }
+
+    /// Beer RR: a full-screen draw of the title's trace pass gives the raw chain its views.
+    fn raw_trace_drawn(&self, list: &HostList, p: &HostPipeline) {
+        if crate::rrraw::trace_stages(p.raw_programs()) {
+            crate::rrraw::trace_drawn(list, self.viewports.first().map(|v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]), &|slot, dwords| {
+                self.raw_view(false, slot, dwords)
+            });
         }
     }
 
@@ -14341,6 +14427,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
             inc_drawn();
+            if crate::rrraw::armed() && vertices == 3 && instances == 1 {
+                self.raw_trace_drawn(list, p);
+            }
         }
         self.queried(list, ran);
         if !ran {
@@ -15009,6 +15098,23 @@ impl State {
         if gather.before {
             crate::barriers::sync_wait(list);
         }
+        // Beer RR: a raw program's counted dispatch runs behind a gate of its own count.
+        let raw_gate = if kind == DISPATCH && crate::rrraw::armed() {
+            counter.as_ref().zip(p.raw_program()).and_then(|((counter, address), program)| {
+                crate::rrraw::state::role_of(program)?;
+                Some(if crate::rrraw::indirect::supported(program) {
+                    crate::rrraw::indirect::prepare(list, &counter.buffer, counter.offset(*address))
+                } else {
+                    Err("the raw indirect program requires a known dispatch count")
+                })
+            })
+        } else {
+            None
+        };
+        let (count_resource, count_offset) = match raw_gate.as_ref() {
+            Some(Ok(gate)) => (Some(gate.buffer()), 0),
+            _ => (counter.as_ref().map(|(s, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at)| s.offset(*at))),
+        };
         if let Some((param, dword)) = parts {
             unsafe {
                 for part in 0..active_parts {
@@ -15024,14 +15130,7 @@ impl State {
             self.sent.forget(true, param);
         } else {
             unsafe {
-                list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                list.list.ExecuteIndirect(signature, max, bounded, at, count_resource, count_offset)
             }
         }
         if gather.after {
@@ -15045,6 +15144,18 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            if crate::rrraw::armed() {
+                match raw_gate {
+                    Some(Ok(gate)) => gate.run(list, || self.raw_dispatched(list, p)),
+                    Some(Err(why)) => {
+                        if let (_, Some(frame)) = self.take_raw_binding() {
+                            crate::rrraw::state::boot_refused(frame, why);
+                        }
+                    }
+                    None if counter.is_none() => self.raw_dispatched(list, p),
+                    None => {}
+                }
+            }
         } else {
             inc_drawn();
         }

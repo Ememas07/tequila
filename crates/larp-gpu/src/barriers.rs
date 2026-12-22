@@ -254,7 +254,7 @@ pub(crate) struct Texture {
 
 impl Texture {
     #[inline]
-    #[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
+    #[allow(dead_code)] // Beer RR: used by the surface guide layers, not wired in Tequila
     pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
         self.resource
     }

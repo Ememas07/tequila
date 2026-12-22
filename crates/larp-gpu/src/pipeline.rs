@@ -691,7 +691,7 @@ impl Shader {
     }
 
     /// The sibling's held DXIL (never shed).
-    #[allow(dead_code)] // Beer RR: the draw path does not drive raw siblings yet (rrtitle refuses: runtime_not_wired)
+    #[allow(dead_code)] // Beer RR: read by the raw hot swap, not ported to Tequila
     pub(crate) fn rr_raw_dxil(&self) -> Option<Arc<[u8]>> {
         let t = self.rr_raw_translated()?;
         t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(Arc::clone)

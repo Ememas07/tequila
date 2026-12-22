@@ -464,9 +464,10 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
-    // Beer RR raw reflections (LARP_RR_RAW_TITLE=beer): boot check only; refuses until wired.
+    // Beer RR raw reflections (LARP_RR_RAW_TITLE=beer, off by default): checks the boot and
+    // writes the title's Beer sites; any refusal leaves the title on its stock path.
     if known_build {
-        larp_hle::rrtitle::arm_at_boot(image.base(), rr_at_start);
+        larp_hle::rrtitle::arm_at_boot(image.base(), rr_at_start).map_err(anyhow::Error::msg)?;
     } else {
         larp_hle::rrtitle::refuse_at_boot("unknown_build");
     }
