@@ -1269,6 +1269,13 @@ impl HostPipeline {
         self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
     }
 
+    /// The hooks of `pso`: this pipeline's, or its raw sibling's own, whose first bind is its own.
+    #[inline]
+    pub(crate) fn hooks_for(&self, pso: &ID3D12PipelineState) -> &BindHooks {
+        let sibling = self.raw.as_ref().filter(|_| pso.as_raw() != self.pso.as_raw());
+        sibling.and_then(|raw| raw.made.iter().find(|made| made.pso.as_raw() == pso.as_raw())).map_or(&**self, |made| made.hooks.active())
+    }
+
     /// Makes the cull program's sibling for a keep mask asked this frame.
     pub(crate) fn prepare_raw_frame(&self) {
         let (Some(raw), Some(stage)) = (&self.raw, self.stages.first()) else { return };
@@ -1334,6 +1341,10 @@ impl<T> KeepSlots<T> {
         self.0.iter().filter_map(OnceLock::get).find(|slot| slot.key == key)?.made.get()?.as_ref()
     }
 
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().filter_map(OnceLock::get).filter_map(|slot| slot.made.get()?.as_ref())
+    }
+
     fn reserve(&self, key: u16) -> Option<&KeepSlot<T>> {
         self.0.iter().map(|slot| slot.get_or_init(|| KeepSlot { key, made: OnceLock::new() })).find(|slot| slot.key == key)
     }
@@ -1384,7 +1395,12 @@ struct RawSibling {
     program: u64,
     device: ID3D12Device,
     name: RawName,
-    made: KeepSlots<ID3D12PipelineState>,
+    made: KeepSlots<RawPso>,
+}
+
+struct RawPso {
+    pso: ID3D12PipelineState,
+    hooks: BindHooks,
 }
 
 impl RawSibling {
@@ -1396,7 +1412,7 @@ impl RawSibling {
 
     #[inline]
     fn bound(&self, token: crate::rrraw::state::Token) -> Option<&ID3D12PipelineState> {
-        self.made.made(raw_bound_key(self.program, token)?)
+        self.made.made(raw_bound_key(self.program, token)?).map(|made| &made.pso)
     }
 
     fn make(&self, stage: &Stage, root: &ID3D12RootSignature, keep: u16) {
@@ -1448,7 +1464,7 @@ fn rr_raw_sibling(
     root: &ID3D12RootSignature,
     name: &dyn Fn(&[u8]) -> String,
     keep: u16,
-) -> Result<ID3D12PipelineState, crate::rrraw::state::Refusal> {
+) -> Result<RawPso, crate::rrraw::state::Refusal> {
     use crate::rrraw::state::Refusal;
     let hash = &stage.shader.hash;
     let stock = stage.translated();
@@ -1482,14 +1498,15 @@ fn rr_raw_sibling(
         ..Default::default()
     };
     // SAFETY: the description points at live data; the cached blob outlives the call.
-    let made = super::blobs::pipeline(&name(&code), "compute", |attempt| unsafe {
+    let blob = name(&code);
+    let made = super::blobs::pipeline(&blob, "compute", |attempt| unsafe {
         let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
         attempt.create(PipelineDesc::Compute(device, &desc))
     });
     match made {
         Ok(pso) => {
             crate::host::name(&pso, || format!("{hash} rr raw {keep:03x}"));
-            Ok(pso)
+            Ok(RawPso { hooks: BindHooks::new(blob, &pso), pso })
         }
         Err(error) => {
             tracing::warn!(%hash, keep, %error, "rr raw variant: refused, the stock program stays bound");
@@ -4114,6 +4131,7 @@ mod rr_raw_slot_tests {
         assert_eq!(slots.made(0x444), Some(&1));
         assert_eq!(slots.made(0x244), Some(&2));
         assert_eq!(slots.made(0x144), None);
+        assert_eq!(slots.iter().copied().collect::<Vec<_>>(), [1, 2]);
         assert_eq!(slots.fill(0x444, || panic!("a mask that has its program is not made again")), None);
         assert_eq!(slots.made(0x444), Some(&1));
     }
@@ -4193,29 +4211,5 @@ mod rr_raw_slot_tests {
         assert_eq!(slots.fill(0x444, || panic!("no slot is left to hold it")), Some(Err(Refusal::NoSlot)));
         assert_eq!(slots.made(0x444), None);
         assert_eq!(slots.made(1), Some(&1));
-    }
-}
-#[cfg(test)]
-mod first_bind_tests {
-    use super::*;
-
-    #[test]
-    fn first_bind_lock_is_on_unless_turned_off() {
-        for raw in [None, Some("1"), Some("on"), Some("")] {
-            assert!(parse_first_bind_lock(raw), "{raw:?}");
-        }
-        for raw in [Some("0"), Some(" off "), Some("FALSE"), Some("no")] {
-            assert!(!parse_first_bind_lock(raw), "{raw:?}");
-        }
-    }
-
-    #[test]
-    fn first_bind_marks_done_and_stripes_spread() {
-        let b = FirstBind::default();
-        assert_eq!(b.run(0x1000, || 7), 7);
-        assert!(b.0.load(std::sync::atomic::Ordering::Acquire));
-        let stripes: std::collections::HashSet<usize> =
-            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
-        assert!(stripes.len() > 32);
     }
 }

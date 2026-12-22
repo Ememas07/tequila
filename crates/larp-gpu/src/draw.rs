@@ -8370,7 +8370,7 @@ impl State {
         // SAFETY: an open list and a live pipeline of the bound root
         // signature (a twin is made with its base's).
         let set_pipeline = || unsafe { l.SetPipelineState(pso) };
-        if let Some(trace) = &p.bind_trace {
+        if let Some(trace) = &p.hooks_for(pso).bind_trace {
             let (bind, elapsed_us) = if compute {
                 trace.measure(set_pipeline)
             } else {
