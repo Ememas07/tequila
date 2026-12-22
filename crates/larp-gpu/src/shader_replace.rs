@@ -543,6 +543,15 @@ fn kill_switch(value: Option<&std::ffi::OsStr>, is_dir: impl FnOnce(&Path) -> bo
     off && !is_dir(Path::new(value))
 }
 
+/// MATERIAL (`CS_GenerateMaterialMasks`): Beer RR needs its stock translation.
+const BEER_MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
+
+fn skip_for_beer(skipped: &mut Vec<u64>) {
+    skipped.push(BEER_MATERIAL);
+    skipped.sort_unstable();
+    skipped.dedup();
+}
+
 /// Parses `LARP_SHADER_REPLACE_SKIP=<comma-separated 16-hex-digit hashes>`.
 /// Accepts upper/lowercase hex and an optional `0x` prefix; trims whitespace;
 /// ignores empty items; warns on malformed items without dropping valid ones.
@@ -665,7 +674,13 @@ pub fn open() -> Result<(), String> {
             tracing::info!("LARP_SHADER_REPLACE=0: shader replacements are off, every program uses its translation");
             return Ok(Replacements { files: HashMap::new(), shadow_od: OnceLock::new(), skipped: Vec::new() });
         }
-        let skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
+        let mut skipped = parse_skip_list(std::env::var_os("LARP_SHADER_REPLACE_SKIP").as_deref());
+        if crate::rrraw::state::requested() {
+            // Beer RR binds a raw sibling of the stock MATERIAL translation; it refuses a
+            // replaced program, so the replacement (a speed-up only) steps aside.
+            skip_for_beer(&mut skipped);
+            tracing::info!("Beer RR requested: MATERIAL f0c91b4d2578f5bf uses its translation");
+        }
         if !skipped.is_empty() {
             let names: Vec<String> = skipped.iter().map(|h| format!("{h:016x}")).collect();
             tracing::info!(count = names.len(), hashes = %names.join(","), "LARP_SHADER_REPLACE_SKIP: skipping replacement shaders");
@@ -2958,5 +2973,18 @@ mod tests {
         let cbvs = super::read_cbvs(&replace_dir.join("11bbed94ee7a3243.compute.cbvs")).unwrap();
         let (_, tsrvs) = super::read_tsrvs(&replace_dir.join("11bbed94ee7a3243.compute.tsrvs")).unwrap();
         assert!(!cbvs.is_empty() && !tsrvs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod beer_skip_tests {
+    #[test]
+    fn beer_skips_the_material_replacement_once() {
+        let mut skipped = vec![0x1, super::BEER_MATERIAL];
+        super::skip_for_beer(&mut skipped);
+        assert_eq!(skipped, vec![0x1, super::BEER_MATERIAL]);
+        let mut none = Vec::new();
+        super::skip_for_beer(&mut none);
+        assert_eq!(none, vec![0xf0c9_1b4d_2578_f5bf]);
     }
 }
