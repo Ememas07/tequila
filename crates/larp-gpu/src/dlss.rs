@@ -1250,6 +1250,13 @@ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// One snapshot so the overlay never mixes two dispatches during a resize.
 static SIZES: AtomicU64 = AtomicU64::new(0);
 
+/// For `crate::cutlog`: features made and released, histories begun again,
+/// frames without Ray Reconstruction's guides that went up plain, and those
+/// that kept its last picture.
+pub(crate) fn cut_counts() -> [u64; 5] {
+    [&CREATED, &RELEASED, &RESETS, &RR_PLAIN, &RR_HELD].map(|n| n.load(Relaxed))
+}
+
 fn pack_sizes(sizes: [u32; 4]) -> u64 {
     if sizes.iter().any(|&side| side == 0 || side > u16::MAX as u32) {
         return 0;
@@ -2626,6 +2633,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     }
     SIZES.store(pack_sizes([render[0], render[1], upscale[0], upscale[1]]), Relaxed);
+    crate::cutlog::upscaling(reset, render, upscale);
     if upscale[0] > 0 && render[0] > 0 {
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }

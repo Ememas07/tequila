@@ -50,6 +50,12 @@ static TARGETS_LIVE: AtomicBool = AtomicBool::new(false);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
+/// For `crate::cutlog`: frames by Ray Reconstruction, frames without its
+/// guides, and changes between it and DLSS.
+pub(crate) fn cut_counts() -> [u64; 3] {
+    [&USED, &FELL_BACK, &SWITCHES].map(|n| n.load(Relaxed))
+}
+
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
     let t = v.trim();

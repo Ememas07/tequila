@@ -1585,6 +1585,12 @@ fn quad_wait_counts() -> (u64, u64) {
     (QUAD_FALLBACKS.load(Ordering::Relaxed), QUAD_WAITED_US.load(Ordering::Relaxed) / 1000)
 }
 
+/// For `crate::cutlog`: draws left out ([`crate::viking_drop`]), and draws
+/// with their base pipeline in place of a variant not made yet.
+pub(crate) fn cut_counts() -> [u64; 2] {
+    [&VIKING_LEFT_OUT, &QUAD_FALLBACKS].map(|n| n.load(Ordering::Relaxed))
+}
+
 /// Whether a draw or dispatch waits beyond the frame's budget, up to
 /// the in-world stall limit. On where the title's watchdog can be fed
 /// ([`feed_watchdog_at`]: this build of the title); otherwise the frame's

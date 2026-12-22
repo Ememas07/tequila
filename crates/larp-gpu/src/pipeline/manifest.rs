@@ -757,6 +757,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASK_WHY",
     "LARP_CAPTURE_SCENE",
     "LARP_CLZERO_STATS",
+    "LARP_CUT_LOG",
     "LARP_D3D12_DRED",
     "LARP_DLSS_LOG",
     "LARP_DUMP_DRAW_BYTES",

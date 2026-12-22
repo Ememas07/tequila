@@ -658,6 +658,12 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
+/// For `crate::cutlog`: presents without inputs, those with inputs that
+/// DLSS-G stayed off for after them, and resets.
+pub(crate) fn cut_counts() -> [u64; 3] {
+    [&NO_INPUTS, &SL_REARM_HELD, &RESETS].map(|n| n.load(Relaxed))
+}
+
 fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
     // SAFETY: a live resource.
     let desc = unsafe { texture.GetDesc() };

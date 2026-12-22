@@ -455,6 +455,9 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             Bound { frame, slots: resolved.iter().map(|s| s.resource).collect(), size },
             render,
         );
+        if kept {
+            crate::cutlog::gbuffer(resolved.iter().map(|s| s.resource));
+        }
         if !kept {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {

@@ -487,6 +487,7 @@ pub fn is_cinematic_camera_active() -> bool {
     };
     if LAST.swap(active, Ordering::Relaxed) != active {
         tracing::debug!(active, src, "vehicle controls: cinematic camera changed");
+        larp_gpu::cutlog::camera(src);
     }
     active
 }

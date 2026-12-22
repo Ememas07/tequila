@@ -1145,6 +1145,12 @@ pub(crate) fn build_activity() -> (u64, u64) {
     (REDIRECTED_BUILDS.load(Ordering::Relaxed), PAIRED_COPIES.load(Ordering::Relaxed))
 }
 
+/// For `crate::cutlog`: bottom levels built whole and updated, since the
+/// log's last line of them.
+pub(crate) fn cut_counts() -> [u64; 2] {
+    [C_BUILDS, C_UPDATES].map(|c| C[c].load(Ordering::Relaxed))
+}
+
 /// `LARP_RT_BATCH_OPT` (default on; `=0` disables): the host device's prebuild sizes are
 /// kept by the exact inputs D3D12 lets a driver look at ([`prebuild_key`]), so the title's
 /// prebuild of a structure ([`prebuild`]) and the build of it ([`size_job`]), and every

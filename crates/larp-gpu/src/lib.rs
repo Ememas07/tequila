@@ -172,6 +172,7 @@ mod texlevels;
 mod texture;
 mod titleviews;
 mod planes;
+pub mod cutlog;
 mod kernelcalls;
 mod tickhold;
 mod stall;
