@@ -2703,8 +2703,8 @@ pub(crate) fn storage_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
-    /// Reads under way: number, start and end.
-    reads: Vec<(u64, usize, usize)>,
+    /// Reads under way: number, start, end and thread.
+    reads: Vec<(u64, usize, usize, u32)>,
     /// Changes: number, start, end, and whether under way (else waiting for
     /// the reads over its bytes to end; no read begins over them meanwhile,
     /// so that one read after another cannot keep a change waiting).
@@ -2927,9 +2927,40 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
-        self.reads.push((self.next, at, end));
+        self.reads.push((self.next, at, end, thread_id()));
         Span(self.next, false)
     }
+
+    /// Whether this thread reads title memory in place now.
+    fn read_here(&self) -> bool {
+        let own = MY_SLOT.try_with(|m| {
+            m.get().and_then(|o| o.0).is_some_and(|slot| slot.end.load(Ordering::Relaxed) != 0)
+        });
+        own.unwrap_or(false) || self.reads.iter().any(|r| r.3 == thread_id())
+    }
+
+    /// Whether this thread, which faulted at `at`, waits for a change
+    /// ([`install_gap`]). One under way waits for nobody, so it ends. One
+    /// that still waits for reads has taken nothing away yet: where the byte
+    /// is mapped (`mapped`), the fault is not its doing, and if it waits for
+    /// a read of this very thread, neither of the two would ever end.
+    fn holds_up_fault(&self, at: usize, mapped: impl FnOnce() -> bool) -> bool {
+        let over = |under_way| self.changes.iter().any(|c| c.3 == under_way && c.1 <= at && at < c.2);
+        over(true) || (over(false) && (gap_wait_all() || !(mapped() || self.read_here())))
+    }
+}
+
+/// `LARP_GAP_WAIT_ALL=1`: a fault waits for every change over its address,
+/// as before, even for one that waits for the faulting thread's own read.
+/// Read before the handler is there: a handler should not allocate.
+fn gap_wait_all() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| std::env::var("LARP_GAP_WAIT_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn thread_id() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
@@ -3057,7 +3088,7 @@ fn install_gap() {
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+        let held = |s: &Spans| s.holds_up_fault(at, || accessible(at, false));
         let mut s = spans();
         if held(&s) {
             while held(&s) {
@@ -3080,6 +3111,7 @@ fn install_gap() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only reads the spans and waits on them.
     ONCE.call_once(|| unsafe {
+        gap_wait_all();
         AddVectoredExceptionHandler(1, Some(on_gap));
     });
 }
@@ -4911,6 +4943,49 @@ mod own_read_tests {
             drop(b);
             change.join().unwrap();
         });
+    }
+
+    /// A thread that faults inside its own read does not wait for a change
+    /// that waits for that read. Any other thread does, unless the byte is
+    /// there. A change under way is always waited for.
+    #[test]
+    fn a_fault_never_waits_for_a_change_that_waits_for_its_own_read() {
+        let at = BASE + 0x900_0000;
+        // Whether a fault waits: with nothing at the byte, and with it mapped.
+        let waits = || [false, true].map(|mapped| spans().holds_up_fault(at + 8, || mapped));
+        let elsewhere = || std::thread::scope(|s| s.spawn(waits).join().unwrap());
+        for listed in [false, true] {
+            // In the thread's own slot, or in the list, where reads go while
+            // any change is registered.
+            let other = listed.then(|| title_memory_remapping(at + 0x10_0000, 4096));
+            let read = title_memory_reading(at, 4096);
+            assert!(!listed || spans().reads.iter().any(|r| r.1 == at));
+            let (under_way, end) = (AtomicBool::new(false), AtomicBool::new(false));
+            let (before, during) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _c = title_memory_remapping(at, 4096);
+                    under_way.store(true, SeqCst);
+                    while !end.load(SeqCst) {
+                        std::thread::yield_now();
+                    }
+                });
+                while !spans().changes.iter().any(|c| c.1 == at) {
+                    std::thread::yield_now();
+                }
+                let before = (waits(), elsewhere());
+                drop(read);
+                while !under_way.load(SeqCst) {
+                    std::thread::yield_now();
+                }
+                let during = (waits(), elsewhere());
+                end.store(true, SeqCst);
+                (before, during)
+            });
+            drop(other);
+            assert_eq!(before, ([false, false], [true, false]));
+            assert_eq!(during, ([true, true], [true, true]));
+            assert_eq!(waits(), [false, false]);
+        }
     }
 
     /// A change that unwinds while it waits for a read leaves the list and
