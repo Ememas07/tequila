@@ -3396,19 +3396,28 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // on CPU-bound frames, NVIDIA's background compiler threads burn 15-35% CPU across
         // 3-6 cores mid-play. Explicit `LARP_D3D_BG_WORK=1` keeps background work enabled,
         // and `LARP_D3D_BG_WORK=0` disables it on any vendor.
-        if disable_d3d_bg_work(nvidia, std::env::var("LARP_D3D_BG_WORK").ok().as_deref()) {
+        // `fixed` asks for the mode beyond it: no recompilation of any kind, in the
+        // background or on the thread that binds.
+        let asked = std::env::var("LARP_D3D_BG_WORK").ok();
+        if disable_d3d_bg_work(nvidia, asked.as_deref()) {
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
                 D3D12_MEASUREMENTS_ACTION_KEEP_ALL, ID3D12Device6,
+            };
+            let mode = match asked.as_deref().map(str::trim) {
+                Some("fixed") => D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM,
+                _ => D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
             };
             if let Ok(dev6) = device.cast::<ID3D12Device6>() {
                 match dev6.SetBackgroundProcessingMode(
-                    D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                    mode,
                     D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
                     None,
                     None,
                 ) {
                     Ok(()) => tracing::info!(
+                        mode = mode.0,
                         "host device: D3D12 background shader recompilation disabled (SetBackgroundProcessingMode)"
                     ),
                     Err(e) => tracing::info!(
