@@ -123,6 +123,23 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
+/// Budgets above this get cold-mip trimming and the warm rollback delay:
+/// 12 GiB by default. `LARP_COLD_TRIM_MID=1` lowers it to 10 GiB so 12 GB
+/// cards, whose DXGI budget sits at 10-11 GiB, are covered too (opt-in until
+/// tested in game on such cards).
+pub(crate) fn cold_trim_floor() -> u64 {
+    static MID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *MID.get_or_init(|| cold_trim_mid(std::env::var("LARP_COLD_TRIM_MID").ok().as_deref())) {
+        10 << 30
+    } else {
+        12 << 30
+    }
+}
+
+fn cold_trim_mid(v: Option<&str>) -> bool {
+    matches!(v.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "on" | "true" | "yes"))
+}
+
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
@@ -134,7 +151,7 @@ impl Figures {
     /// Start returning cold caches on larger cards before the placement
     /// cap. Keep the constrained-card policies and zero-budget fallback.
     pub(crate) fn trim_cold(&self) -> bool {
-        self.budget > 12 << 30 && self.used >= self.target() / 5 * 4
+        self.budget > cold_trim_floor() && self.used >= self.target() / 5 * 4
     }
 
     /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
@@ -1796,6 +1813,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_trim_mid_is_opt_in() {
+        assert!(!super::cold_trim_mid(None));
+        assert!(!super::cold_trim_mid(Some("0")));
+        assert!(super::cold_trim_mid(Some(" On ")));
+        assert!(super::cold_trim_mid(Some("1")));
+    }
+
     use super::*;
 
     #[test]

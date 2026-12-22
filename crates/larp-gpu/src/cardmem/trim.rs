@@ -235,7 +235,7 @@ fn cold_mips_due(f: super::Figures, tier: Tier, dedicated: impl FnOnce() -> u64)
     // Don't switch off cold relief precisely when that crosses 12 GiB.
     // Preserve smaller cards, unknown budgets and explicit lower caps.
     f.trim_cold()
-        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > 12 << 30)
+        || (tier >= Tier::Critical && f.budget != 0 && f.budget == f.system && dedicated() > super::cold_trim_floor())
 }
 
 fn live_tick(at_once: bool, periodic: bool, tiered: bool, said: &mut Said) {
