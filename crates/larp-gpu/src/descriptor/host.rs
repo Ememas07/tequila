@@ -5575,6 +5575,50 @@ fn null_buffer(_why: u8) {
     crate::nullviews::made_null(_why);
 }
 
+/// A buffer view of the title's `[address, address + len)` is left null, as
+/// the memory has no host copy: its shaders read zeros. Counted, and said
+/// at 1, 2, 4, 8 ...; the title's views of no memory are left out.
+#[cold]
+fn no_copy(address: u64, len: u64, unordered: bool) {
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    null_buffer(buffer_null::NO_COPY);
+    if !crate::shadow::in_null_page(address) && let Some(n) = crate::nth_said(&TIMES) {
+        tracing::warn!(
+            n,
+            address = format_args!("{address:#x}"),
+            len,
+            unordered,
+            "buffer view: its memory has no host copy, left null (said at 1, 2, 4, 8 ...)"
+        );
+    }
+}
+
+/// A typed buffer view of the title's `[address, address + len)` is left
+/// null, as `address` is not on an element (`element` bytes) of the memory's
+/// host copy `shadow`, nor of a buffer on another grid
+/// (`crate::shadow::Shadow::on_element`: none serves 8-byte elements on 4
+/// bytes): its shaders read zeros for as long as the title's buffer lies
+/// there. Counted, and said at 1, 2, 4, 8 ....
+#[cold]
+fn off_element(shadow: &crate::shadow::Shadow, address: u64, len: u64, format: i32, element: u64, unordered: bool) {
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(n) = crate::nth_said(&TIMES) {
+        tracing::warn!(
+            n,
+            address = format_args!("{address:#x}"),
+            len,
+            offset = shadow.offset(address),
+            format,
+            element,
+            unordered,
+            fed = shadow.fed(),
+            uploaded = shadow.uploaded(),
+            grids = shadow.has_grids(),
+            "buffer view: not on an element of its host copy, left null (said at 1, 2, 4, 8 ...)"
+        );
+    }
+}
+
 /// Whether a structured view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) is left structured by
 /// [`raw_window`] for its start alone: whole dwords, but not starting on
@@ -5899,7 +5943,7 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> MakeResult<MadeView> {
     let Some(shadow) = find_in_list(address, len)? else {
-        null_buffer(buffer_null::NO_COPY);
+        no_copy(address, len, false);
         return Ok(None);
     };
     let Some((on_grid, shift, shape)) = buffer_srv_on(&shadow, address, len, desc, at) else {
@@ -6034,11 +6078,7 @@ fn buffer_srv_on(
         if element == 0 || offset % element != 0 {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
-                once!(
-                    offset,
-                    element,
-                    "buffer view: not on an element of its host copy, left null"
-                );
+                off_element(shadow, address, len, desc.Format.0, element, false);
                 let why = match () {
                     () if element == 0 => w::REFUSED,
                     () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
@@ -6131,7 +6171,7 @@ fn buffer_uav_inner(
 ) -> MakeResult<MadeView> {
     use buffer_null as w;
     let Some(shadow) = find_in_list(address, len)? else {
-        null_buffer(w::NO_COPY);
+        no_copy(address, len, true);
         return Ok(None);
     };
     let flags = shadow.host_shape().1;
@@ -6174,7 +6214,7 @@ fn buffer_uav_inner(
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
         if element == 0 || offset % element != 0 {
-            once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
+            off_element(&shadow, address, len, format.0, element, true);
             left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
             null_buffer(w::OFF_ELEMENT);
             return Ok(None);

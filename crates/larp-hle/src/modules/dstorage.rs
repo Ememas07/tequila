@@ -1710,10 +1710,25 @@ fn staging_bytes(request: &Request) -> u64 {
     }
 }
 
+/// Reads of the title's were dropped unrun, as their queue is closed: their
+/// memory keeps what it held, and the title hears nothing of them. Counted,
+/// and said at 1, 2, 4, 8 ....
+#[cold]
+fn say_dropped(reads: usize) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(n, reads, "dstorage: reads dropped unrun, their queue is closed (said at 1, 2, 4, 8 ...)");
+    }
+}
+
 /// Notifies `larp_gpu::mips` that an unrun read's transient mip buffer failed
 /// so its buffer and open mip-change counter are released. Must be called
 /// without holding the scheduler lock.
 fn drop_unrun(command: Command) {
+    if matches!(command, Command::Read(..)) {
+        say_dropped(1);
+    }
     if let Command::Read(_, Some(into)) = command {
         larp_gpu::mips::landed(into, false);
     }
@@ -1783,6 +1798,9 @@ impl Scheduler {
             self.finished.notify_all();
         }
         drop(lanes);
+        if !dropped_requests.is_empty() {
+            say_dropped(dropped_requests.len());
+        }
         drop(dropped_requests);
         for into in dropped {
             larp_gpu::mips::landed(into, false);

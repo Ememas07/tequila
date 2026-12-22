@@ -6100,15 +6100,31 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
-/// did not go up (counted; said once).
+/// did not go up (counted; said at 1, 2, 4, 8 ...).
 fn no_upload(shadow: &Shadow) {
     if shadow.uploaded.is_some() {
-        crate::bufobj::no_upload();
-    } else if OWNED_UPLOADS[4].fetch_add(1, Ordering::Relaxed) == 0 {
+        crate::bufobj::no_upload(shadow.start, shadow.len);
+    } else if let Some(n) = crate::nth_said(&OWNED_UPLOADS[4]) {
         tracing::warn!(
+            n,
             start = format_args!("{:#x}", shadow.start),
             len = shadow.len,
-            "taken buffer: its bytes could not go up to its copy, no upload buffer"
+            "taken buffer: its bytes could not go up to its copy, no upload buffer (said at 1, 2, 4, 8 ...)"
+        );
+    }
+}
+
+/// The title memory `[start, start + len)` of an upload could not be read
+/// whole: zeros go up for all of it (counted; said at 1, 2, 4, 8 ...).
+#[cold]
+pub(crate) fn unreadable(start: u64, len: u64) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    if let Some(n) = crate::nth_said(&TIMES) {
+        tracing::warn!(
+            n,
+            start = format_args!("{start:#x}"),
+            len,
+            "host copy: title memory could not be read whole, zeros went up for it (said at 1, 2, 4, 8 ...)"
         );
     }
 }
@@ -6125,6 +6141,7 @@ fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: 
         beside.resize(into.len(), 0);
         if !crate::host::read_title(object.start as *const u8, &mut beside) {
             beside.fill(0);
+            unreadable(object.start as u64, object.len as u64);
         }
         into.copy_from_slice(&beside);
         crate::bufobj::sent(object, why, &beside);
@@ -6133,6 +6150,7 @@ fn write_object(object: &crate::bufobj::Object, why: crate::bufobj::Sent, into: 
     {
         if !crate::host::read_title(object.start as *const u8, into) {
             into.fill(0);
+            unreadable(object.start as u64, object.len as u64);
         }
         crate::bufobj::sent(object, why, into);
     }
@@ -6182,12 +6200,14 @@ fn fill_owned(shadow: &Shadow, why: Upload, into: &mut [u8]) {
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
+                    unreadable(shadow.start, len);
                 }
                 into.copy_from_slice(&beside);
                 crate::copyback::readbacks::sent_up(rb, &beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
+                unreadable(shadow.start, len);
             }
             if !matches!(why, Upload::Readback) {
                 let i = why as usize * 2;

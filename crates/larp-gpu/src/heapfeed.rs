@@ -1223,6 +1223,7 @@ fn take_faulted(src: usize, dst: *mut u8, len: usize) {
         let into = std::slice::from_raw_parts_mut(dst, len);
         if !crate::host::read_title(src as *const u8, into) {
             into.fill(0);
+            crate::shadow::unreadable(src as u64, len as u64);
         }
     }
 }

@@ -1917,7 +1917,7 @@ pub(crate) fn into(to: usize, len: usize) {
 
 /// What still went through title memory where the GPU
 /// owns it, by kind ([`REFUSED_WORDS`]): left undone, or done as before
-/// where nothing else can be. Counted in every build, said once each.
+/// where nothing else can be. Counted in every build, each said at 1, 2, 4, 8 ....
 pub(crate) static REFUSED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 const REFUSED_WORDS: [&str; 9] = [
@@ -1927,7 +1927,7 @@ const REFUSED_WORDS: [&str; 9] = [
     "constants in it read from title memory (no room on the card for the list)",
     "title copies over it not made (no host copy)",
     "windows of title memory outside buffers made in it",
-    "windows of title memory made partly over a taken buffer (mirrored: their bytes there are title memory's)",
+    "asks for title memory outside buffers that reach into a taken buffer (no copy: a view there reads zeros)",
     "windows of title memory already over a buffer when it was taken (retired for new asks; held copies age out)",
     "title copies partly over it made in title memory (a side neither wholly the GPU's nor wholly not)",
 ];
@@ -1941,7 +1941,9 @@ pub(crate) enum Refused {
     Constants,
     Copy,
     Window,
-    /// A window outside buffers made partly over a taken buffer.
+    /// An ask for memory outside buffers that reaches into a taken buffer:
+    /// it gets no copy. (Or a window made partly over one,
+    /// [`window_over_taken`].)
     WindowPart,
     /// A window outside buffers that lay over a buffer when it was taken.
     WindowBefore,
@@ -1950,23 +1952,26 @@ pub(crate) enum Refused {
 }
 
 /// Something of kind `kind` at `[at, at + len)` went through title memory
-/// that the GPU owns ([`REFUSED`]); said once per kind.
+/// that the GPU owns ([`REFUSED`]); of each kind the 1st, 2nd, 4th, 8th ...
+/// is said.
 /// `Refused::WindowBefore` logs at `debug!` because `shadow.rs` immediately
 /// retires overlapping non-owned loose windows when a buffer is taken (issue #266).
 pub(crate) fn refused(kind: Refused, at: usize, len: usize) {
-    if REFUSED[kind as usize].fetch_add(1, Relaxed) == 0 {
+    if let Some(n) = crate::nth_said(&REFUSED[kind as usize]) {
         if matches!(kind, Refused::WindowBefore) {
             tracing::debug!(
+                n,
                 at = format_args!("{at:#x}"),
                 len,
-                "memory the GPU owns: {} (said once; diagnostics builds count them with the reservations)",
+                "memory the GPU owns: {} (said at 1, 2, 4, 8 ...)",
                 REFUSED_WORDS[kind as usize]
             );
         } else {
             tracing::warn!(
+                n,
                 at = format_args!("{at:#x}"),
                 len,
-                "memory the GPU owns: {} (said once; diagnostics builds count them with the reservations)",
+                "memory the GPU owns: {} (said at 1, 2, 4, 8 ...)",
                 REFUSED_WORDS[kind as usize]
             );
         }

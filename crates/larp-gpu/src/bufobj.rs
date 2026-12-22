@@ -669,9 +669,18 @@ pub(crate) fn line(frames: f64) {
     }
 }
 
-/// An upload of an object's bytes found no upload memory (counted).
-pub(crate) fn no_upload() {
-    add(NO_UPLOAD, 1);
+/// An upload of the bytes of the object at `[start, start + len)` found no
+/// upload memory (counted; said at 1, 2, 4, 8 ...). At a lock's close its
+/// copy keeps the old bytes until the next close; a first use asks again.
+pub(crate) fn no_upload(start: u64, len: u64) {
+    if let Some(n) = crate::nth_said(&EVER[NO_UPLOAD]) {
+        tracing::warn!(
+            n,
+            start = format_args!("{start:#x}"),
+            len,
+            "buffer object: its bytes could not go up to its copy, no upload buffer (said at 1, 2, 4, 8 ...)"
+        );
+    }
 }
 
 /// An upload arena was made (`crate::shadow`'s upload memory), or an

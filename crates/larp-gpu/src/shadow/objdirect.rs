@@ -219,7 +219,15 @@ impl Staged {
         let cache = self.snapshots.as_mut().unwrap();
         cache.title = object.start;
         let valid = cache.valid;
-        let end = cache.update(|at, into| crate::host::read_title((object.start + at) as *const u8, into));
+        let len = cache.previous.len();
+        let end = cache.update(|at, into| {
+            let read = crate::host::read_title((object.start + at) as *const u8, into);
+            // (A block that cannot be read has the whole object read again.)
+            if !read && into.len() == len {
+                super::unreadable(object.start as u64, len as u64);
+            }
+            read
+        });
         // Ordinary cached memory. Diagnostics can hash this exact snapshot.
         crate::bufobj::sent(object, why, &cache.previous);
         if end < object.len {

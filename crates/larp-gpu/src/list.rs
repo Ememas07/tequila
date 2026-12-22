@@ -3307,6 +3307,8 @@ fn dropped_indirect(
         crate::pipeline::note_why(format!("unsupported indirect signature {args:?}"));
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = crate::nth_said(&TIMES);
     thread_local! {
         static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
     }
@@ -3321,9 +3323,11 @@ fn dropped_indirect(
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
     });
     if first {
+        // `signature` is the title's description of the arguments (each one's
+        // kind first), not what the argument buffer holds.
         tracing::warn!(
             stride,
-            ?args,
+            signature = ?args,
             max,
             address = ?source.and_then(|b| b.base.checked_add(b.offset)).map(|a| format!("{a:#x}")),
             width = ?source.map(|b| b.width),
@@ -3331,6 +3335,8 @@ fn dropped_indirect(
             counted,
             "indirect execution: dropped (said once per signature)"
         );
+    } else if let Some(n) = nth {
+        tracing::warn!(n, "indirect executions dropped so far (said at 2, 4, 8 ...)");
     }
 }
 
