@@ -1525,7 +1525,7 @@ fn make_ahead(ctx: &Arc<Context>) {
             && (keep == Some(true) || sr_room_now(ctx.max_render, ctx.max_upscale) == SrRoom::Resident)
             && crate::enabled_by_default("LARP_RR_PREWARM_SR")
             && crate::cardmem::fresh_figures()
-                .is_some_and(|m| should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF))
+                .is_some_and(|m| should_prewarm_sr(m.budget, m.used, true, Instant::now(), &SR_BACKOFF))
             && feature_ahead(host, ngx, &ctx, sr);
         let features_ms = started.elapsed().as_secs_f64() * 1e3;
         sanitize::make_ahead(&host.device);
@@ -2440,15 +2440,23 @@ fn standby_request(rr: FeatureRequest, resident: bool, refused: Option<FeatureRe
     (!resident && refused != Some(sr)).then_some(sr)
 }
 
-fn prewarm_room(budget: u64, used: u64) -> bool {
-    budget >= 10 << 30 && budget.saturating_sub(used) >= 2 << 30
+/// The dispatches after a context's first in which the world's textures are
+/// still arriving.
+const FILLING: u64 = 600;
+
+/// Room for a Super Resolution feature nothing asks for yet. `filling`: what
+/// is free now is about to be taken by the world's textures ([`FILLING`]):
+/// the feature (0.8 GB at a 4K output) would stand in their way, and be let
+/// go for them seconds later.
+fn prewarm_room(budget: u64, used: u64, filling: bool) -> bool {
+    budget >= 10 << 30 && budget.saturating_sub(used) >= if filling { 8 << 30 } else { 2 << 30 }
 }
 
 // VODKA v0.8.0 #3238: a fresh RR context can briefly have room for a standby
 // just after we released SR. Creating it now would waste scratch VRAM and
 // cause thrashing without a single SR fallback. Real SR requests bypass this.
-fn should_prewarm_sr(budget: u64, used: u64, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
-    if !prewarm_room(budget, used) {
+fn should_prewarm_sr(budget: u64, used: u64, filling: bool, now: Instant, backoff: &Mutex<SrBackoff>) -> bool {
+    if !prewarm_room(budget, used, filling) {
         return false;
     }
     let state = backoff.lock().unwrap_or_else(|e| e.into_inner());
@@ -3104,7 +3112,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(sr) = standby_request(request, slot.feature.is_some(), slot.refused)
                                 && crate::cardmem::fresh_figures().is_some_and(|m| {
-                                    should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF)
+                                    should_prewarm_sr(m.budget, m.used, dispatch < FILLING, Instant::now(), &SR_BACKOFF)
                                 })
                             {
                                 let standby = {
@@ -4105,7 +4113,7 @@ mod tests {
         let allowed = |released_at, ms, used| {
             let mut backoff = SrBackoff::new();
             backoff.released_at = released_at;
-            super::should_prewarm_sr(11 * gb, used, start + Duration::from_millis(ms), &Mutex::new(backoff))
+            super::should_prewarm_sr(11 * gb, used, false, start + Duration::from_millis(ms), &Mutex::new(backoff))
         };
         assert!(allowed(None, 0, 9 * gb));
         assert!(!allowed(Some(start), 59_999, 9 * gb));
@@ -4123,10 +4131,13 @@ mod tests {
         }
         assert_eq!(super::sr_override(""), None);
         assert_eq!(super::sr_override("auto"), None);
-        assert!(!super::prewarm_room(8 << 30, 1 << 30));
-        assert!(!super::prewarm_room(11 << 30, 10 << 30));
-        assert!(!super::prewarm_room(11 << 30, 12 << 30));
-        assert!(super::prewarm_room(11 << 30, 9 << 30));
+        assert!(!super::prewarm_room(8 << 30, 1 << 30, false));
+        assert!(!super::prewarm_room(11 << 30, 10 << 30, false));
+        assert!(!super::prewarm_room(11 << 30, 12 << 30, false));
+        assert!(super::prewarm_room(11 << 30, 9 << 30, false));
+        // A 16 GB card at the world's first frame: 4 GB free, and spoken for.
+        assert!(!super::prewarm_room(14 << 30, 10 << 30, true));
+        assert!(super::prewarm_room(22 << 30, 10 << 30, true));
     }
 
     #[test]
