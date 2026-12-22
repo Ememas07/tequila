@@ -537,6 +537,24 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Pending::with_key(key, shaders, graphics)
+    }
+
+    /// [`Pending::new`], with `graphics` read from `stream` and nothing else
+    /// (what `super::created` takes down of a creation): its text, a part of
+    /// the key, is only made if no creation before had the same bytes.
+    pub(crate) fn of_stream(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Arc<GraphicsState>>,
+        stream: Option<&[u8]>,
+    ) -> Pending {
+        let (Some(state), Some(stream)) = (&graphics, stream) else { return Pending::new(shaders, graphics) };
+        let text = super::repeats::text(stream, || state.describe());
+        let key = key_with(shaders.iter().map(|s| (s.stage, s.hash.as_str())), &text);
+        Pending::with_key(key, shaders, graphics)
+    }
+
+    fn with_key(key: String, shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let is_compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         let tier = if is_compute {
             TIER_NONE
@@ -995,12 +1013,17 @@ impl Pending {
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+    key_with(shaders, &graphics.map(GraphicsState::describe).unwrap_or_default())
+}
+
+/// [`key_of`], with the graphics state's text (empty without a state).
+fn key_with<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, state: &str) -> String {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
-    key.update(graphics.map(GraphicsState::describe).unwrap_or_default().as_bytes());
+    key.update(state.as_bytes());
     key.finalize().to_hex()[..32].to_owned()
 }
 
@@ -2581,7 +2604,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions) {
                 without_shader += 1;
                 return None;
             };
-            let p = Pending::new(shaders, listed.graphics());
+            let p = Pending::of_stream(shaders, listed.graphics(), listed.stream());
             if lazy && listed_quad_key(&listed.shaders, &p).as_ref() != p.key() {
                 // A shared container resolved with a different stage.
                 // Let live creation supply this record instead.

@@ -113,6 +113,12 @@ impl Record {
         self.count += 1;
     }
 
+    /// The stream's subobjects as taken down: all the graphics state was
+    /// read from. `None` for a description that is no stream.
+    pub(super) fn state(&self) -> Option<&[u8]> {
+        self.state.as_deref()
+    }
+
     /// Takes down a subobject the graphics state read.
     ///
     /// # Safety
@@ -1413,6 +1419,11 @@ impl Listed {
             stream.decoded.replace(Arc::downgrade(&state));
         }
         Some(state)
+    }
+
+    /// The bytes [`Listed::graphics`] reads the state from.
+    pub(super) fn stream(&self) -> Option<&[u8]> {
+        self.state.as_ref().map(|stream| &*stream.bytes)
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).
