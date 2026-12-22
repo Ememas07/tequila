@@ -22,6 +22,7 @@ pub(super) const PERIOD: Duration = Duration::from_millis(17);
 const ACTIVE: u32 = 1 << 31;
 const TITLE: u32 = ACTIVE | (1 << 29);
 const OVERRIDE: u32 = ACTIVE | (2 << 29);
+const AUTO: u32 = ACTIVE | (3 << 29);
 const AMBIENT: u32 = ACTIVE;
 const OFF: u32 = 0;
 const SOURCE: u32 = 0xe000_0000;
@@ -37,28 +38,43 @@ fn rgb(value: u32) -> Rgb {
     [r, g, b]
 }
 
-fn mode(global: Option<&str>, legacy: Option<&str>) -> u32 {
+fn mode_with_default(global: Option<&str>, legacy: Option<&str>, default_mode: u32) -> u32 {
     for raw in [global, legacy].into_iter().flatten() {
-        if raw.trim().eq_ignore_ascii_case("dynamic") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return AUTO;
+        }
+        if trimmed.eq_ignore_ascii_case("dynamic") {
             return AMBIENT;
         }
-        if raw.trim().eq_ignore_ascii_case("off") {
+        if trimmed.eq_ignore_ascii_case("off") {
             return OFF;
         }
-        if let Some(color) = parse_lightbar_color(raw) {
+        if let Some(color) = parse_lightbar_color(trimmed) {
             return OVERRIDE | pack(color);
         }
     }
-    AMBIENT
+    default_mode
+}
+
+#[cfg(test)]
+fn mode(global: Option<&str>, legacy: Option<&str>) -> u32 {
+    mode_with_default(global, legacy, AMBIENT)
 }
 
 static MODES: LazyLock<[u32; 2]> = LazyLock::new(|| {
     let global = std::env::var("LARP_CONTROLLER_LED").ok();
-    ["LARP_XBOX_LED", "LARP_DS_LIGHTBAR"]
-        .map(|key| mode(global.as_deref(), std::env::var(key).ok().as_deref()))
+    [
+        // Index 0 (other controllers: Xbox Guide / SDL / PadLights) defaults to
+        // `auto` so it stays off when a DualSense is detected to avoid conflicts.
+        mode_with_default(global.as_deref(), std::env::var("LARP_XBOX_LED").ok().as_deref(), AUTO),
+        // Index 1 (PlayStation / DualSense) defaults to `dynamic` (on).
+        mode_with_default(global.as_deref(), std::env::var("LARP_DS_LIGHTBAR").ok().as_deref(), AMBIENT),
+    ]
 });
 static LIVE: [AtomicU32; 2] = [const { AtomicU32::new(INHERIT) }; 2];
 static NATIVE_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TITLE_SEEN: AtomicBool = AtomicBool::new(false);
 static BUS: AtomicU32 = AtomicU32::new(AMBIENT | pack(LIGHTBAR_DEFAULT));
 
 fn setting(sony: bool) -> u32 {
@@ -73,6 +89,20 @@ pub(super) fn enabled() -> bool {
     setting(false) != OFF || setting(true) != OFF
 }
 
+fn other_active_with(other_setting: u32, sony_present: bool) -> bool {
+    other_setting != OFF && (other_setting != AUTO || !sony_present)
+}
+
+/// Whether non-Sony controller lighting (Xbox Guide, SDL RGB, PadLights) is
+/// active right now. In `auto` mode (the default), it automatically yields
+/// whenever a PlayStation/DualSense controller is detected to avoid conflicts.
+pub(super) fn other_active() -> bool {
+    other_active_with(
+        setting(false),
+        super::playstation::connected() || super::playstation::present(),
+    )
+}
+
 pub(super) const COLORS: &[&str] = &[
     "launch default",
     "dynamic",
@@ -84,29 +114,79 @@ pub(super) const COLORS: &[&str] = &[
     "white",
 ];
 
+pub(super) const OTHER_COLORS: &[&str] = &[
+    "launch default",
+    "auto",
+    "dynamic",
+    "off",
+    "blue",
+    "magenta",
+    "red",
+    "amber",
+    "white",
+];
+
 pub(super) fn live_index(sony: bool) -> usize {
     let live = LIVE[usize::from(sony)].load(Relaxed);
-    COLORS
-        .iter()
+    let list = if sony { COLORS } else { OTHER_COLORS };
+    list.iter()
         .enumerate()
         .skip(1)
-        .find(|(_, name)| mode(Some(name), None) == live)
+        .find(|(_, name)| mode_with_default(Some(name), None, AMBIENT) == live)
         .map_or(0, |(i, _)| i)
 }
 
 pub(super) fn set_live(sony: bool, spec: Option<&str>) {
-    LIVE[usize::from(sony)].store(spec.map_or(INHERIT, |s| mode(Some(s), None)), Relaxed);
+    LIVE[usize::from(sony)].store(
+        spec.map_or(INHERIT, |s| mode_with_default(Some(s), None, AMBIENT)),
+        Relaxed,
+    );
     if !sony && NATIVE_REQUESTED.load(Relaxed) {
         start();
         wake();
+        super::padlights::wake();
     }
 }
 
-pub(super) fn color(sony: bool) -> Rgb {
-    match setting(sony) {
-        AMBIENT => rgb(BUS.load(Relaxed)),
-        fixed => rgb(fixed),
+/// Desired LED color for a controller family, or `None` when we should NOT
+/// send an LED update (leaves the controller's own / Steam's color untouched).
+pub(super) fn desired_color(sony: bool) -> Option<Rgb> {
+    if sony {
+        match setting(true) {
+            OFF => Some([0, 0, 0]),
+            AMBIENT | AUTO => {
+                let bus = BUS.load(Relaxed);
+                (bus & SOURCE == TITLE).then(|| rgb(bus))
+            }
+            fixed => Some(rgb(fixed)),
+        }
+    } else {
+        if !other_active() {
+            return None;
+        }
+        match setting(false) {
+            AMBIENT | AUTO => Some(rgb(BUS.load(Relaxed))),
+            fixed => Some(rgb(fixed)),
+        }
     }
+}
+
+/// Color for `PadLights` (GameSir / custom HID RGB pads). In `auto`/`dynamic`
+/// mode, waits until the title sends a real lightbar effect before writing,
+/// matching `WaterFB/PadLights` (`HAS_COLOR`).
+pub(super) fn padlights_color() -> Option<Rgb> {
+    if !other_active() {
+        return None;
+    }
+    match setting(false) {
+        AMBIENT | AUTO => TITLE_SEEN.load(Relaxed).then(|| rgb(BUS.load(Relaxed))),
+        fixed => Some(rgb(fixed)),
+    }
+}
+
+#[cfg(test)]
+pub(super) fn color(sony: bool) -> Rgb {
+    desired_color(sony).unwrap_or(LIGHTBAR_DEFAULT)
 }
 
 fn publish(bus: &AtomicU32, frame: u32, accent: bool) -> bool {
@@ -120,6 +200,9 @@ fn publish(bus: &AtomicU32, frame: u32, accent: bool) -> bool {
 }
 
 pub(super) fn title(value: Option<Rgb>) {
+    if value.is_some() {
+        TITLE_SEEN.store(true, Relaxed);
+    }
     let frame = value.map_or(AMBIENT | pack(LIGHTBAR_DEFAULT), |c| TITLE | pack(c));
     if publish(&BUS, frame, false) {
         wake_output();
@@ -131,6 +214,7 @@ pub(super) fn reset_live() {
     for live in &LIVE {
         live.store(INHERIT, Relaxed);
     }
+    TITLE_SEEN.store(false, Relaxed);
     title(None);
 }
 
@@ -190,6 +274,61 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static HOTPLUG: AtomicBool = AtomicBool::new(true);
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static FINISHED: OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<()>>> = OnceLock::new();
+static FOCUS_RESYNC_GEN: AtomicU32 = AtomicU32::new(0);
+
+const FOCUS_FOLLOWUP_DELAYS: [Duration; 2] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+];
+
+/// Called when the game window regains focus. Triggers an immediate LED resync
+/// and two staggered follow-ups so we win back the lightbar from background
+/// tools (like Steam Input) that overwrite it during focus transitions.
+pub(super) fn on_focus_regained() {
+    FOCUS_RESYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    wake();
+}
+
+pub(super) fn focus_resync_gen() -> u32 {
+    FOCUS_RESYNC_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FocusResync {
+    seen_gen: u32,
+    followups: [Option<Instant>; 2],
+}
+
+impl FocusResync {
+    pub(super) fn new() -> Self {
+        Self {
+            seen_gen: focus_resync_gen(),
+            followups: [None, None],
+        }
+    }
+
+    pub(super) fn take_due(&mut self, generation: u32, now: Instant) -> bool {
+        let mut due = false;
+        if generation != self.seen_gen {
+            self.seen_gen = generation;
+            self.followups = FOCUS_FOLLOWUP_DELAYS.map(|delay| Some(now + delay));
+            due = true;
+        }
+        for slot in &mut self.followups {
+            if let Some(deadline) = *slot
+                && now >= deadline
+            {
+                *slot = None;
+                due = true;
+            }
+        }
+        due
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.followups.into_iter().flatten().min()
+    }
+}
 
 fn wake() {
     if let Some(worker) = WORKER.get() {
@@ -198,13 +337,15 @@ fn wake() {
 }
 
 fn wake_output() {
-    if LISTENING.load(Relaxed) && setting(false) == AMBIENT {
+    if LISTENING.load(Relaxed) && matches!(setting(false), AMBIENT | AUTO) {
         wake();
     }
+    super::padlights::wake();
 }
 
 pub(super) fn start() {
     NATIVE_REQUESTED.store(true, Relaxed);
+    super::padlights::start();
     if setting(false) == OFF || FINISHED.get().is_some() {
         return;
     }
@@ -225,6 +366,7 @@ pub(super) fn start() {
 }
 
 pub(super) fn shutdown() {
+    super::padlights::shutdown();
     if let Some(done) = FINISHED.get()
         && !STOP.swap(true, Relaxed)
     {
@@ -468,7 +610,11 @@ mod native {
         let mut devices = Vec::new();
         let mut last = None;
         let mut sent_at = Instant::now() - PERIOD;
+        let mut focus_resync = FocusResync::new();
         while !STOP.load(Relaxed) {
+            if focus_resync.take_due(focus_resync_gen(), Instant::now()) {
+                last = None;
+            }
             if HOTPLUG.swap(false, Relaxed) {
                 let paths = microsoft_paths();
                 if previous.as_ref() != Some(&paths) {
@@ -504,13 +650,13 @@ mod native {
             }
             if let Some(driver) = &driver
                 && !devices.is_empty()
-                && last != Some(color(false))
+                && let Some(current) = desired_color(false)
+                && last != Some(current)
             {
                 if let Some(wait) = PERIOD.checked_sub(sent_at.elapsed()) {
                     thread::park_timeout(wait);
                     continue;
                 }
-                let current = color(false);
                 devices.retain(|&(id, kind)| {
                     // Equally bright red and blue frames are identical on white-only pads.
                     if kind == Guide::Mono
@@ -532,7 +678,11 @@ mod native {
                 continue;
             }
             if registered {
-                thread::park();
+                if let Some(deadline) = focus_resync.next_deadline() {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                } else {
+                    thread::park();
+                }
             } else {
                 thread::park_timeout(Duration::from_secs(5));
                 HOTPLUG.store(true, Relaxed);
@@ -626,5 +776,62 @@ mod tests {
             assert_eq!(guide(0x045e, pid), Some(Guide::Bluetooth));
             assert!(packet(id, Guide::Bluetooth, [1; 3]).is_none());
         }
+    }
+
+    #[test]
+    fn focus_resync_fires_immediately_then_at_250ms_and_750ms() {
+        let start = Instant::now();
+        let mut resync = FocusResync {
+            seen_gen: 0,
+            followups: [None, None],
+        };
+        assert!(!resync.take_due(0, start));
+        assert_eq!(resync.next_deadline(), None);
+
+        // Generation bump fires immediately and schedules both follow-ups.
+        assert!(resync.take_due(1, start));
+        assert_eq!(resync.next_deadline(), Some(start + Duration::from_millis(250)));
+
+        // Not due before 250ms; fires at 250ms and advances deadline to 750ms.
+        assert!(!resync.take_due(1, start + Duration::from_millis(249)));
+        assert!(resync.take_due(1, start + Duration::from_millis(250)));
+        assert_eq!(resync.next_deadline(), Some(start + Duration::from_millis(750)));
+
+        // Coalescing bump mid-window resets both follow-ups relative to new bump.
+        let rebump = start + Duration::from_millis(400);
+        assert!(resync.take_due(2, rebump));
+        assert_eq!(resync.next_deadline(), Some(rebump + Duration::from_millis(250)));
+        assert!(!resync.take_due(2, rebump + Duration::from_millis(249)));
+        assert!(resync.take_due(2, rebump + Duration::from_millis(250)));
+        assert!(!resync.take_due(2, rebump + Duration::from_millis(749)));
+        assert!(resync.take_due(2, rebump + Duration::from_millis(750)));
+        assert!(!resync.take_due(2, rebump + Duration::from_millis(1000)));
+        assert_eq!(resync.next_deadline(), None);
+    }
+
+    #[test]
+    fn other_controllers_auto_yields_when_sony_present() {
+        assert_eq!(mode_with_default(None, None, AUTO), AUTO);
+        assert!(other_active_with(AUTO, false));
+        assert!(!other_active_with(AUTO, true));
+        assert!(other_active_with(AMBIENT, true));
+        assert!(other_active_with(OVERRIDE | 0xff0000, true));
+        assert!(!other_active_with(OFF, false));
+        assert!(!other_active_with(OFF, true));
+    }
+
+    #[test]
+    fn dualsense_dynamic_leaves_idle_color_untouched_until_title_sends_effect() {
+        set_live(true, Some("dynamic"));
+        title(None);
+        TITLE_SEEN.store(false, Relaxed);
+        assert_eq!(desired_color(true), None);
+        title(Some([0xFF, 0x20, 0x00]));
+        assert_eq!(desired_color(true), Some([0xFF, 0x20, 0x00]));
+        set_live(true, Some("off"));
+        assert_eq!(desired_color(true), Some([0, 0, 0]));
+        set_live(true, Some("magenta"));
+        assert_eq!(desired_color(true), Some([0xF3, 0x30, 0xD9]));
+        reset_live();
     }
 }

@@ -298,6 +298,7 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DS_HAPTICS",
     "LARP_DS_TRIGGER_STRENGTH",
     "LARP_DS_LIGHTBAR",
+    "LARP_XBOX_LED",
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_TEXTURE_POLICY",
@@ -574,6 +575,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if launch.ds_lightbar != "dynamic" && !launch.ds_lightbar.is_empty() {
         child.env("LARP_DS_LIGHTBAR", &launch.ds_lightbar);
+    }
+    if launch.xbox_led != "auto" && !launch.xbox_led.is_empty() {
+        child.env("LARP_XBOX_LED", &launch.xbox_led);
     }
     if let Some(kept) = launch.kept_mips_mb {
         child.env("LARP_KEPT_MIPS_MB", kept.to_string());
@@ -1527,6 +1531,7 @@ mod tests {
         launch.ds_haptics = false;
         launch.ds_trigger_strength = "weak".into();
         launch.ds_lightbar = "off".into();
+        launch.xbox_led = "dynamic".into();
         launch.mip_bias = Some(-0.5);
         launch.texture_policy = Some("full".into());
         launch.quad_prewarm = true;

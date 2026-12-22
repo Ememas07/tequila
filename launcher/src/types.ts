@@ -66,6 +66,7 @@ export interface LaunchOptions {
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
+  xboxLed: string
   dsHaptics: boolean
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean

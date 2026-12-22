@@ -159,6 +159,22 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'xboxLed',
+    label: 'Other Controllers LED (Xbox / GameSir)',
+    description: 'Controls Xbox Guide LED, SDL RGB controllers, and GameSir pads via PadLights. Auto turns on for compatible controllers and stays off when a DualSense is detected to avoid conflicts.',
+    control: 'select',
+    choices: [
+      ['auto', 'Auto (off if DualSense connected)'],
+      ['dynamic', 'Dynamic (always on)'],
+      ['off', 'Off'],
+      ['blue', 'Blue'],
+      ['red', 'Red'],
+      ['amber', 'Amber'],
+      ['magenta', 'Magenta'],
+      ['white', 'White'],
+    ],
+  },
+  {
     key: 'dsHaptics',
     label: 'DualSense Haptics (USB)',
     description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only; the controller speaker stays silent.',
@@ -431,7 +447,7 @@ export const graphicsTabFields: string[] = [
 ]
 
 /** DualSense options shown on the Controls page. */
-export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'xboxLed', 'dsHaptics']
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [

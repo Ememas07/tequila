@@ -429,6 +429,7 @@ struct Pad {
     led: Option<SetLed>,
     is_playstation: bool,
     sent_led: Option<(Rgb, Instant)>,
+    focus_resync: xbox_led::FocusResync,
     /// The speeds being held, and when they were last sent.
     rumble: Option<(Motors, Instant)>,
 }
@@ -440,13 +441,20 @@ fn led_due(last: Option<(Rgb, Instant)>, rgb: Rgb, now: Instant) -> bool {
 impl Pad {
     fn update_led(&mut self) {
         let Some(set) = self.led else { return };
-        let rgb @ [r, g, b] = xbox_led::color(self.is_playstation);
-        if self.sent_led.is_some_and(|(old, _)| old == rgb) {
+        let Some(rgb @ [r, g, b]) = xbox_led::desired_color(self.is_playstation) else {
             return;
-        }
+        };
         let now = Instant::now();
-        if !led_due(self.sent_led, rgb, now) {
-            return;
+        let force = self
+            .focus_resync
+            .take_due(xbox_led::focus_resync_gen(), now);
+        if !force {
+            if self.sent_led.is_some_and(|(old, _)| old == rgb) {
+                return;
+            }
+            if !led_due(self.sent_led, rgb, now) {
+                return;
+            }
         }
         // SAFETY: SDL owns this open pad until close on this same thread.
         if unsafe { set(self.gamepad, r, g, b) } {
@@ -641,6 +649,7 @@ impl Thread<'_> {
                 led: self.api.led(gamepad),
                 is_playstation,
                 sent_led: None,
+                focus_resync: xbox_led::FocusResync::new(),
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);

@@ -1435,8 +1435,8 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
         ControlRow::Pad(control) => {
             let (label, help) = match control {
                 PadControl::XboxLed => (
-                    "Xbox Guide light",
-                    "Dynamic follows game effects. White LEDs use brightness only. Requires a compatible driver and controller.",
+                    "Other controllers LED",
+                    "Auto runs Xbox Guide and GameSir/PadLights RGB when no DualSense is detected. Dynamic/color overrides always run.",
                 ),
                 PadControl::Lightbar => (
                     "PlayStation light bar",

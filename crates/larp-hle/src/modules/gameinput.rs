@@ -48,6 +48,7 @@ pub(crate) use mnk::aim_settings;
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
 }
+mod padlights;
 mod script;
 mod sdl;
 mod stats;
@@ -66,7 +67,8 @@ impl PadControl {
 
     pub(crate) fn choices(self) -> &'static [&'static str] {
         match self {
-            Self::XboxLed | Self::Lightbar => xbox_led::COLORS,
+            Self::XboxLed => xbox_led::OTHER_COLORS,
+            Self::Lightbar => xbox_led::COLORS,
             Self::TriggerStrength => &["strong", "medium", "weak", "off"],
         }
     }

@@ -2909,11 +2909,44 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     }
 }
 
+static LED_WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
+
+fn update_led_focus(focused_flag: &AtomicBool, message: u32, wparam: usize) -> bool {
+    match message {
+        wm::WM_KILLFOCUS => {
+            focused_flag.store(false, Relaxed);
+            false
+        }
+        wm::WM_SETFOCUS => !focused_flag.swap(true, Relaxed),
+        wm::WM_ACTIVATE => {
+            let active = (wparam & 0xFFFF) != wm::WA_INACTIVE as usize && (wparam >> 16) == 0;
+            if active {
+                !focused_flag.swap(true, Relaxed)
+            } else {
+                focused_flag.store(false, Relaxed);
+                false
+            }
+        }
+        wm::WM_ACTIVATEAPP => {
+            if wparam != 0 {
+                !focused_flag.swap(true, Relaxed)
+            } else {
+                focused_flag.store(false, Relaxed);
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The windows' message handler (`larp_gpu::on_window_input`): mouse
 /// buttons and the wheel noted, the buttons forgotten with the focus, and
 /// the cursor hidden over the client area while the look holds it. Every
 /// message but a hidden cursor's goes on to the window as before.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    if update_led_focus(&LED_WINDOW_FOCUSED, message, wparam) {
+        super::xbox_led::on_focus_regained();
+    }
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         super::menumouse::cancel();
@@ -5357,5 +5390,20 @@ mod tests {
             GameplayControls::default(),
         );
         assert_eq!(off_aim_x.buttons & X, X);
+    }
+
+    #[test]
+    fn led_focus_helper_detects_only_false_to_true_transitions() {
+        let flag = AtomicBool::new(false);
+        assert!(!update_led_focus(&flag, wm::WM_KILLFOCUS, 0));
+        assert!(!update_led_focus(&flag, wm::WM_ACTIVATE, wm::WA_INACTIVE as usize));
+        assert!(!update_led_focus(&flag, wm::WM_ACTIVATE, (1 << 16) | 1));
+        assert!(update_led_focus(&flag, wm::WM_SETFOCUS, 0));
+        assert!(!update_led_focus(&flag, wm::WM_ACTIVATE, 1));
+        assert!(!update_led_focus(&flag, wm::WM_ACTIVATEAPP, 1));
+        assert!(!update_led_focus(&flag, wm::WM_ACTIVATEAPP, 0));
+        assert!(update_led_focus(&flag, wm::WM_ACTIVATE, 1));
+        assert!(!update_led_focus(&flag, wm::WM_KILLFOCUS, 0));
+        assert!(update_led_focus(&flag, wm::WM_ACTIVATEAPP, 1));
     }
 }
