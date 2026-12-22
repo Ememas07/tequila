@@ -21,6 +21,8 @@ const PS5_PRO_PRESET: &[(&str, &str)] = &[
     ("upscaler", "dlss"),
     ("upscaler_mode", "quality"),
     ("ray_reconstruction", "on"),
+    // PS5 Pro Max turns it on (`ps5_pro_max_values_for`).
+    ("beer_rr", "off"),
     ("frame_generation", "off"),
     ("frame_generator", "dlss"),
     ("frame_rate", "60"),
@@ -340,6 +342,18 @@ fn ps5_pro_values_for(gpu: Option<GpuPresetProfile>) -> Values {
     values
 }
 
+/// PS5 Pro Max: everything in PS5 Pro, with Beer RR (raw reflection rays into DLSS Ray
+/// Reconstruction, which holds the game's reflections at Ultra). `None` on a card the PS5 Pro
+/// preset leaves without Ray Reconstruction: there is nothing for Beer RR to run on.
+fn ps5_pro_max_values_for(gpu: Option<GpuPresetProfile>) -> Option<Values> {
+    let mut values = ps5_pro_values_for(gpu);
+    if values.get("ray_reconstruction").map(String::as_str) != Some("on") {
+        return None;
+    }
+    values.insert("beer_rr".into(), "on".into());
+    Some(values)
+}
+
 /// The screen's settings a preset never changes: HDR on or off and its
 /// calibration, gamma, and the display mode (Tequila 0.5.1).
 const DISPLAY_KEYS: &[&str] = &[
@@ -353,6 +367,17 @@ const DISPLAY_KEYS: &[&str] = &[
 ];
 
 fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
+    replace_with(data_dir, ps5_pro_values_for(gpu))
+}
+
+fn apply_ps5_pro_max_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> Result<Values> {
+    let values = ps5_pro_max_values_for(gpu)
+        .context("PS5 Pro Max needs a GeForce RTX card with 12 GB of memory (it runs on DLSS Ray Reconstruction)")?;
+    replace_with(data_dir, values)
+}
+
+/// Saves the current settings.ini to settings-old.ini, then replaces it with a preset's `values`.
+fn replace_with(data_dir: &Path, mut values: Values) -> Result<Values> {
     let current = path(data_dir);
     let before = match fs::read(&current) {
         Ok(bytes) => bytes,
@@ -362,7 +387,6 @@ fn apply_ps5_pro_preset_for(data_dir: &Path, gpu: Option<GpuPresetProfile>) -> R
     // A preset is a replacement. Merging could retain duplicate overrides or
     // experimental effects from a different GPU. The screen's settings are the
     // player's and are carried over.
-    let mut values = ps5_pro_values_for(gpu);
     let kept = parse(&String::from_utf8_lossy(&before));
     for key in DISPLAY_KEYS {
         if let Some(value) = kept.get(*key).filter(|value| *value != DEFAULT && valid_display(key, value)) {
@@ -484,6 +508,15 @@ pub fn ps5_pro_preset_values() -> Result<Values> {
 
 pub fn apply_ps5_pro_preset(data_dir: &Path) -> Result<Values> {
     apply_ps5_pro_preset_for(data_dir, detect_gpu())
+}
+
+/// The values PS5 Pro Max writes on this PC, or none where the card cannot run it.
+pub fn ps5_pro_max_preset_values() -> Result<Option<Values>> {
+    ps5_pro_max_values_for(detect_gpu()).map(|values| Ok(parse(&rewrite("", &values)?))).transpose()
+}
+
+pub fn apply_ps5_pro_max_preset(data_dir: &Path) -> Result<Values> {
+    apply_ps5_pro_max_preset_for(data_dir, detect_gpu())
 }
 
 pub fn restore_settings_backup(data_dir: &Path) -> Result<Values> {
@@ -825,6 +858,39 @@ mod tests {
         assert_eq!(unknown["ray_reconstruction"], "off");
         assert_eq!(unknown["texture_streaming_quality"], "medium");
         assert_eq!(parse(&rewrite("", &unknown).unwrap()), unknown);
+    }
+
+    #[test]
+    fn ps5_pro_max_is_ps5_pro_with_beer_rr_on_cards_that_run_ray_reconstruction() {
+        let card = |vendor_id, vram_bytes| Some(GpuPresetProfile { vendor_id, vram_bytes });
+        for vram in [11 << 30, 16 << 30, 32 << 30] {
+            let gpu = card(VENDOR_NVIDIA, vram);
+            let (pro, max) = (ps5_pro_values_for(gpu), ps5_pro_max_values_for(gpu).unwrap());
+            assert_eq!((pro["beer_rr"].as_str(), max["beer_rr"].as_str()), ("off", "on"));
+            assert_eq!((max["upscaler"].as_str(), max["ray_reconstruction"].as_str()), ("dlss", "on"));
+            let changed: Vec<_> = max.iter().filter(|(key, value)| pro.get(*key) != Some(value)).collect();
+            assert_eq!(changed.len(), 1, "only Beer RR differs: {changed:?}");
+        }
+        for gpu in [None, card(VENDOR_NVIDIA, 8 << 30), card(VENDOR_AMD, 24 << 30), card(VENDOR_INTEL, 16 << 30)] {
+            assert_eq!(ps5_pro_max_values_for(gpu), None);
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let before = b"[picture]\r\nhdr = on\r\nupscaler = fsr\r\n";
+        atomic_write(&path(dir), before).unwrap();
+        assert!(apply_ps5_pro_max_preset_for(dir, card(VENDOR_AMD, 24 << 30)).is_err());
+        assert_eq!(fs::read(path(dir)).unwrap(), before, "a refusal changes nothing");
+        assert!(!has_settings_backup(dir).unwrap());
+        let applied = apply_ps5_pro_max_preset_for(dir, card(VENDOR_NVIDIA, 16 << 30)).unwrap();
+        assert_eq!((applied["beer_rr"].as_str(), applied["hdr"].as_str()), ("on", "on"));
+        assert_eq!(fs::read(backup_path(dir)).unwrap(), before);
+        // PS5 Pro and the console presets turn it off again.
+        let pro = apply_ps5_pro_preset_for(dir, card(VENDOR_NVIDIA, 16 << 30)).unwrap();
+        assert_eq!(pro["beer_rr"], "off");
+        for console in ["series-s", "series-x"] {
+            assert_eq!(console_values(console)["beer_rr"], DEFAULT);
+        }
     }
 
     #[test]
