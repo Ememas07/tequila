@@ -804,8 +804,10 @@ impl ReclaimState {
             return OwnerAction::Yield;
         }
         // The game window takes the mouse over (`window_message`) while the
-        // other window is still there.
-        if self.parked_foreign.is_some_and(&is_window) {
+        // other window is still there. One that unregistered the mouse is done
+        // with it, its window open or not: nobody else would register it again
+        // (VODKA v0.9.0 e9debac, GPL-3.0-or-later).
+        if *owner != MouseOwner::Unregistered && self.parked_foreign.is_some_and(&is_window) {
             return OwnerAction::Wait;
         }
         match *owner {
@@ -2120,6 +2122,13 @@ mod tests {
         assert_eq!(state.step(&MouseOwner::Other(second), game, true, |h| h == second), OwnerAction::Wait);
         assert_eq!(state.parked_foreign, Some(second));
         assert_eq!(state.streak, 0);
+
+        // An overlay that lets the mouse go and keeps its window open.
+        let mut kept_open = ReclaimState::default();
+        assert_eq!(kept_open.step(&MouseOwner::Other(overlay), game, true, |_| true), OwnerAction::Wait);
+        assert_eq!(kept_open.step(&MouseOwner::Unregistered, game, false, |_| true), OwnerAction::Wait);
+        assert_eq!(kept_open.step(&MouseOwner::Unregistered, game, true, |_| true), OwnerAction::Reclaim);
+        assert_eq!(kept_open.streak, 1);
 
         // A component that takes it back every time gets it in the end.
         let mut contested = ReclaimState::default();
