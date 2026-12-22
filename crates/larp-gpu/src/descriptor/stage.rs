@@ -2606,6 +2606,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    crate::again::made(crate::again::What::View(key), || told(&view, range, staged.resource.as_ref()));
     let is_texture = super::host::is_texture_view(&view);
     let kept = Arc::new(Kept {
         staged,
@@ -2621,6 +2622,19 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         used: AtomicU64::new(0),
     });
     Ok((kept, mip_stamp))
+}
+
+/// `view` in words, for the line of [`crate::again`]: its record, the title
+/// memory it is of, and the host resource it shows.
+#[cold]
+fn told(view: &View, range: Option<(u64, u64)>, shows: Option<&super::host::KeptResource>) -> String {
+    let memory = range.map_or(String::new(), |(start, end)| format!(", {} bytes at {start:#x}", end - start));
+    let host = shows.map_or(String::new(), |r| {
+        // SAFETY: a live resource.
+        let d = unsafe { r.GetDesc() };
+        format!(", of a host resource {}x{}x{}, format {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0)
+    });
+    format!("{view:?}{memory}{host}")
 }
 
 /// At the title's making of `view`, a placed view whose record words are
@@ -3301,6 +3315,7 @@ pub(crate) fn sweep() {
                     page.live.fetch_sub(1, AcqRel);
                     had_range = kept.range.is_some();
                     count(let_go);
+                    crate::again::let_go(crate::again::What::View(kept.key));
                     ended.push(Ended::Kept(kept));
                 }
                 // Under the entry's lock: a making of it inserts its range so.
@@ -3331,6 +3346,7 @@ pub(crate) fn sweep() {
                     unindexed.extend(gone.iter().filter(|view| view.range.is_some()).filter_map(|view| ranged.remove(view.key)));
                 }
                 count_n(N::LetGoPlaced, gone.len() as u64);
+                gone.iter().for_each(|view| crate::again::let_go(crate::again::What::View(view.key)));
             }
         }
         // Out of their map and its index, they end (batched into one `ORDER` lock below).

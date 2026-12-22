@@ -2850,6 +2850,7 @@ fn let_go_idle_carded(available: Option<u64>, card: Option<crate::cardmem::Figur
     }
     let went = gone.len();
     let bytes: u64 = gone.iter().filter_map(|s| s.card.as_ref().map(|c| c.size)).sum();
+    gone.iter().for_each(|s| crate::again::let_go(crate::again::What::Copy(s.start, s.len)));
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -2999,6 +3000,7 @@ fn let_go_idle_with<T>(
 
 fn retire_idle(gone: Vec<Arc<Shadow>>) {
     let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    gone.iter().for_each(|s| crate::again::let_go(crate::again::What::Copy(s.start, s.len)));
     crate::host::trail(|| {
         format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
     });
@@ -3315,6 +3317,7 @@ impl Shadow {
         };
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        crate::again::made(crate::again::What::Copy(start, len), || format!("{len} bytes at {start:#x}"));
         Shadow {
             buffer,
             host_shape: std::sync::OnceLock::new(),
