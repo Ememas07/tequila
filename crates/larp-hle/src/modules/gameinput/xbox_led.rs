@@ -190,6 +190,61 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static HOTPLUG: AtomicBool = AtomicBool::new(true);
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static FINISHED: OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<()>>> = OnceLock::new();
+static FOCUS_RESYNC_GEN: AtomicU32 = AtomicU32::new(0);
+
+const FOCUS_FOLLOWUP_DELAYS: [Duration; 2] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+];
+
+/// Called when the game window regains focus. Triggers an immediate LED resync
+/// and two staggered follow-ups so we win back the lightbar from background
+/// tools (like Steam Input) that overwrite it during focus transitions.
+pub(super) fn on_focus_regained() {
+    FOCUS_RESYNC_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    wake();
+}
+
+pub(super) fn focus_resync_gen() -> u32 {
+    FOCUS_RESYNC_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FocusResync {
+    seen_gen: u32,
+    followups: [Option<Instant>; 2],
+}
+
+impl FocusResync {
+    pub(super) fn new() -> Self {
+        Self {
+            seen_gen: focus_resync_gen(),
+            followups: [None, None],
+        }
+    }
+
+    pub(super) fn take_due(&mut self, generation: u32, now: Instant) -> bool {
+        let mut due = false;
+        if generation != self.seen_gen {
+            self.seen_gen = generation;
+            self.followups = FOCUS_FOLLOWUP_DELAYS.map(|delay| Some(now + delay));
+            due = true;
+        }
+        for slot in &mut self.followups {
+            if let Some(deadline) = *slot
+                && now >= deadline
+            {
+                *slot = None;
+                due = true;
+            }
+        }
+        due
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.followups.into_iter().flatten().min()
+    }
+}
 
 fn wake() {
     if let Some(worker) = WORKER.get() {
@@ -468,7 +523,11 @@ mod native {
         let mut devices = Vec::new();
         let mut last = None;
         let mut sent_at = Instant::now() - PERIOD;
+        let mut focus_resync = FocusResync::new();
         while !STOP.load(Relaxed) {
+            if focus_resync.take_due(focus_resync_gen(), Instant::now()) {
+                last = None;
+            }
             if HOTPLUG.swap(false, Relaxed) {
                 let paths = microsoft_paths();
                 if previous.as_ref() != Some(&paths) {
@@ -532,7 +591,11 @@ mod native {
                 continue;
             }
             if registered {
-                thread::park();
+                if let Some(deadline) = focus_resync.next_deadline() {
+                    thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+                } else {
+                    thread::park();
+                }
             } else {
                 thread::park_timeout(Duration::from_secs(5));
                 HOTPLUG.store(true, Relaxed);
@@ -626,5 +689,36 @@ mod tests {
             assert_eq!(guide(0x045e, pid), Some(Guide::Bluetooth));
             assert!(packet(id, Guide::Bluetooth, [1; 3]).is_none());
         }
+    }
+
+    #[test]
+    fn focus_resync_fires_immediately_then_at_250ms_and_750ms() {
+        let start = Instant::now();
+        let mut resync = FocusResync {
+            seen_gen: 0,
+            followups: [None, None],
+        };
+        assert!(!resync.take_due(0, start));
+        assert_eq!(resync.next_deadline(), None);
+
+        // Generation bump fires immediately and schedules both follow-ups.
+        assert!(resync.take_due(1, start));
+        assert_eq!(resync.next_deadline(), Some(start + Duration::from_millis(250)));
+
+        // Not due before 250ms; fires at 250ms and advances deadline to 750ms.
+        assert!(!resync.take_due(1, start + Duration::from_millis(249)));
+        assert!(resync.take_due(1, start + Duration::from_millis(250)));
+        assert_eq!(resync.next_deadline(), Some(start + Duration::from_millis(750)));
+
+        // Coalescing bump mid-window resets both follow-ups relative to new bump.
+        let rebump = start + Duration::from_millis(400);
+        assert!(resync.take_due(2, rebump));
+        assert_eq!(resync.next_deadline(), Some(rebump + Duration::from_millis(250)));
+        assert!(!resync.take_due(2, rebump + Duration::from_millis(249)));
+        assert!(resync.take_due(2, rebump + Duration::from_millis(250)));
+        assert!(!resync.take_due(2, rebump + Duration::from_millis(749)));
+        assert!(resync.take_due(2, rebump + Duration::from_millis(750)));
+        assert!(!resync.take_due(2, rebump + Duration::from_millis(1000)));
+        assert_eq!(resync.next_deadline(), None);
     }
 }

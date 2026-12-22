@@ -1719,6 +1719,7 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut focus_resync = super::super::xbox_led::FocusResync::new();
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1733,7 +1734,9 @@ mod host {
             let wanted = request.speeds();
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
+            let need_lightbar = lightbar.is_some()
+                && (lightbar != sent_lightbar
+                    || focus_resync.take_due(super::super::xbox_led::focus_resync_gen(), Instant::now()));
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
