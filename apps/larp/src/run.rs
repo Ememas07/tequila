@@ -400,6 +400,8 @@ pub fn run(
     crate::vehlock::install();
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::repairguard::install(&hash, image.base()) };
     // Record-set overflow guard (larp-more-better v0.6.3): only acts on the
     // retail build whose bytes it verifies; `LARP_RECSET_GUARD=0` disables it.
     let known_build = larp_game::hooks::hooks(&hash).is_some();

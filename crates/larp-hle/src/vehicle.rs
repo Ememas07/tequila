@@ -393,6 +393,22 @@ pub(crate) fn in_world() -> bool {
     base != 0 && in_play(base)
 }
 
+/// The vehicle the local player sits in while the game is played, if any.
+pub(crate) fn player_vehicle() -> Option<u64> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: build 1.0.2.1's local player, pointer-checked, as in [`seat`].
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        vehicle_ped_is_in(base, player, ((player + 0x9c) as *const u32).read_unaligned())
+    }
+}
+
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
