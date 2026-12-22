@@ -2674,9 +2674,14 @@ static WRITER_WAITERS: WriterWaiters = WriterWaiters(AtomicUsize::new(0));
 
 impl WriterWaiters {
     fn finish(&self, writing: &AtomicUsize, wake: impl FnOnce(*const std::ffi::c_void)) {
+        self.finish_all(writing, 1, wake);
+    }
+
+    /// `n` writers at once.
+    fn finish_all(&self, writing: &AtomicUsize, n: usize, wake: impl FnOnce(*const std::ffi::c_void)) {
         // Pair with the registration and recheck below. Either the final writer
         // sees a waiter, or the waiter sees the completed copy before sleeping.
-        if writing.fetch_sub(1, Ordering::SeqCst) == 1 && self.0.load(Ordering::SeqCst) != 0 {
+        if writing.fetch_sub(n, Ordering::SeqCst) == n && self.0.load(Ordering::SeqCst) != 0 {
             wake(writing.as_ptr().cast());
         }
     }
@@ -7123,6 +7128,12 @@ mod tests {
         let mut signal = None;
         waiters.finish(&writing, |address| signal = Some(address));
         assert_eq!(signal, Some(writing.as_ptr().cast_const().cast()));
+
+        writing.store(5, Ordering::Relaxed);
+        waiters.finish_all(&writing, 3, |_| panic!("two copies are pending"));
+        signal = None;
+        waiters.finish_all(&writing, 2, |address| signal = Some(address));
+        assert!(signal.is_some());
 
         waiters.0.store(0, Ordering::Relaxed);
         writing.store(1, Ordering::Relaxed);

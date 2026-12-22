@@ -525,7 +525,7 @@ static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static WRITING: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 /// Writes in place and bytes; announcements queued instead because of a
 /// mark (copy pending, submission in flight) and bytes; announcements queued
@@ -891,7 +891,7 @@ pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
 /// their bytes are written ([`written`]); the epoch to give it.
 pub(super) fn writing(n: usize) -> u64 {
     let epoch = EPOCH.load(Relaxed);
-    WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
+    WRITING[(epoch & 1) as usize].fetch_add(n, Release);
     epoch
 }
 
@@ -902,7 +902,7 @@ pub(super) fn writing(n: usize) -> u64 {
 /// fence elsewhere.
 pub(super) fn written(epoch: u64, n: usize) {
     drain();
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    super::WRITER_WAITERS.finish_all(&WRITING[(epoch & 1) as usize], n, crate::fence::wake_address);
 }
 
 fn drain() {
@@ -956,15 +956,24 @@ pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
     WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `wait_written`'s busy budget before it falls back to 1 ms sleeps.
+/// `wait_written`'s busy budget before the submission sleeps.
 const WAIT_SPINS: u32 = 256;
 const WAIT_YIELDS: u32 = 16;
 
+/// `LARP_CUT_WAKE` (default on; `0` / `off` / `false` / `no` turns it off): a
+/// submission asleep in [`wait_written`] is woken by the last writer. Off, it
+/// looks again every 1 ms, though a whole buffer object is written in
+/// some ten microseconds.
+fn cut_wake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_CUT_WAKE"))
+}
+
 /// Waits until the writes in place of `epoch` (decided before its cut) have
-/// their bytes in the card buffer: a short spin, then yields, then 1 ms sleep
-/// backoff to avoid Windows priority-inversion starvation. The feed's lock is
-/// not held. The spin and yield budgets stay short (a write in place is a
-/// small memcpy) so a submit cut does not burn a P-core while a preempted
+/// their bytes in the card buffer: a short spin, then yields, then asleep
+/// ([`cut_wake`]) to avoid Windows priority-inversion starvation. The feed's
+/// lock is not held. The spin and yield budgets stay short (a write in place is
+/// a small memcpy) so a submit cut does not burn a P-core while a preempted
 /// writer waits to get back on a core.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
@@ -979,6 +988,8 @@ pub(super) fn wait_written(epoch: u64) {
         if yields < WAIT_YIELDS {
             yields += 1;
             std::thread::yield_now();
+        } else if cut_wake() {
+            super::WRITER_WAITERS.wait(writing);
         } else {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
