@@ -167,7 +167,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_LOG_FILE",
-    "LARP_CARD_TIMES",
+    "LARP_CARD_TIMES", "LARP_CARD_TIMES_KINDS",
     // Private recording paths, sample position and pacing have no effect
     // on translated title shaders or the pipeline descriptions they use.
     "LARP_CAPTURE",
