@@ -319,6 +319,9 @@ struct Heap<H = ID3D12Heap> {
     large_slots: u64,
     /// When a DEFAULT or upload heap became completely free, cleared on reuse.
     empty_since: Option<u64>,
+    /// No heap of its own but a chunk of one of geometry's ([`lend`]): that
+    /// one's number and where the chunk starts in it, as every offset here does.
+    lent: Option<(usize, u64)>,
 }
 
 impl<H> Heap<H> {
@@ -1419,7 +1422,104 @@ fn heap_name(kind: Kind, size: u64) -> String {
 }
 
 fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if kind == Kind::CardTilesFixed && let Some(piece) = lend(len) {
+        return Some(piece);
+    }
     grow_of(device, kind, heap_size_of(kind), len)
+}
+
+/// `LARP_RT_HEAP_LEND` (off by default, `1|on|true|yes` turns it on): where
+/// geometry's heaps have more chunks free than the next ones it streams in need
+/// ([`LEND_PAST`]), one of them serves as ray tracing's next heap, which is as
+/// large. No driver call, and no more of the card's memory: geometry's chunks
+/// never move, so behind a crowded street hundreds of megabytes lie free
+/// between them, while ray tracing made heap after heap.
+///
+/// What was one's is the other's by the rule under which either's heap may be
+/// released: only free pieces are lent and go back, which no submission uses
+/// and no tile is mapped to (module comment).
+fn lends() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_RT_HEAP_LEND")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    }) && crate::pieces::chunk_size() == FIXED_TILE_HEAP
+}
+
+/// The chunks geometry keeps free for itself: twice what has its own next heap
+/// made ([`TILES_AHEAD`]).
+const LEND_PAST: u64 = 2 * TILES_AHEAD;
+/// Chunks lent now.
+static LENT: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of geometry's heaps lent to ray tracing's, for the log.
+pub(crate) fn lent_bytes() -> u64 {
+    LENT.load(Ordering::Relaxed) * FIXED_TILE_HEAP
+}
+
+/// The chunk of geometry's heaps to lend, if they can spare one: of the fullest
+/// with one free, so that the others may still empty.
+fn chunk_to_lend<H>(heaps: &[Option<Heap<H>>]) -> Option<(usize, u64, u64)> {
+    let free: u64 = heaps.iter().flatten().map(|h| h.free_bytes / FIXED_TILE_HEAP).sum();
+    if free > LEND_PAST { fullest_fit(heaps, FIXED_TILE_HEAP) } else { None }
+}
+
+/// A chunk of geometry's as a heap for ray tracing's tiles, its first `len`
+/// bytes taken: as [`grow_of`].
+fn lend(len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    if !lends() || len > FIXED_TILE_HEAP {
+        return None;
+    }
+    let (heap, parent, base) = {
+        let mut pool = pool(Kind::CardGeometryTiles);
+        let (i, at, n) = chunk_to_lend(&pool.heaps)?;
+        let h = pool.heaps[i].as_mut()?;
+        h.cut(at, n, FIXED_TILE_HEAP);
+        (h.heap.clone(), i, at)
+    };
+    LENT.fetch_add(1, Ordering::Relaxed);
+    let made = lent_heap(heap.clone(), parent, base, len);
+    let number = install(&mut pool(Kind::CardTilesFixed).heaps, made);
+    Some((heap, number, base))
+}
+
+fn lent_heap<H>(heap: H, parent: usize, base: u64, len: u64) -> Heap<H> {
+    let free_bytes = FIXED_TILE_HEAP - len;
+    Heap {
+        _mapped: None,
+        heap,
+        size: FIXED_TILE_HEAP,
+        free: (free_bytes > 0).then_some((base + len, free_bytes)).into_iter().collect(),
+        free_bytes,
+        large_slots: free_bytes / MOST,
+        empty_since: (len == 0).then(crate::host::now_ms),
+        lent: Some((parent, base)),
+    }
+}
+
+/// Gives a lent chunk back to geometry's heaps; any other heap is still to be
+/// released. No pool may be locked.
+fn lent_back(h: Heap) -> Option<Heap> {
+    let Some((parent, base)) = h.lent else { return Some(h) };
+    // (geometry's heap may go with it: not while this holds a reference)
+    drop(h);
+    LENT.fetch_sub(1, Ordering::Relaxed);
+    put_back(Kind::CardGeometryTiles, parent, base, FIXED_TILE_HEAP);
+    None
+}
+
+/// Puts a heap in the table: its number.
+fn install<H>(heaps: &mut Vec<Option<Heap<H>>>, made: Heap<H>) -> usize {
+    match heaps.iter().position(Option::is_none) {
+        Some(i) => {
+            heaps[i] = Some(made);
+            i
+        }
+        None => {
+            heaps.push(Some(made));
+            heaps.len() - 1
+        }
+    }
 }
 
 // A zero reservation installs a whole spare. Failure to make a speculative
@@ -1492,6 +1592,7 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
     let made = Heap {
         _mapped: mapped, heap: heap.clone(), size, free, free_bytes, large_slots: free_bytes / MOST,
         empty_since: (len == 0).then(crate::host::now_ms),
+        lent: None,
     };
     let mut pool = pool(kind);
     // Returns or a pressure sweep can race a speculative CreateHeap.
@@ -1509,16 +1610,7 @@ fn grow_of(device: &ID3D12Device, kind: Kind, size: u64, len: u64) -> Option<(ID
     if len != 0 && matches!(pool.growth, Growth::RetryAfter(_)) {
         pool.growth = Growth::Ready;
     }
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
-    };
+    let number = install(&mut pool.heaps, made);
     Some((heap, number, 0))
 }
 
@@ -1572,11 +1664,15 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         if kind.on_card() || kind == Kind::Upload {
             h.empty_since = Some(crate::host::now_ms());
         }
+        // A lent chunk waits in geometry's heaps for whoever needs it next.
+        let lent = h.lent.is_some();
         let mut others = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
             (i != heap && h.as_ref().is_some_and(Heap::empty)).then_some(i)
         });
         let limit = UPLOAD_SPARES.load(Ordering::Relaxed);
-        let retire = if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
+        let retire = if lent {
+            Some(heap)
+        } else if kind == Kind::Upload && (retain || limit < UPLOAD_LIMIT) {
             retire_on_return(limit, heap, others)
         } else {
             others.nth(spares_kept(kind) - 1).map(|_| heap)
@@ -1584,13 +1680,13 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         retire.and_then(|i| pool.heaps[i].take())
     };
     // The pool lock is gone before either deferred or immediate destruction.
-    if let Some(heap) = released {
+    if let Some(heap) = released.and_then(lent_back) {
         retire_heaps(vec![(kind, heap)]);
     }
 }
 
 fn release(kind: Kind, released: Option<Heap>) {
-    if let Some(h) = released {
+    if let Some(h) = released.and_then(lent_back) {
         let size = h.size;
         {
             let _driver = larp_tracy::zone!("driver: a heap let go of");
@@ -1740,7 +1836,7 @@ mod tests {
         for kind in ALL_KINDS {
             let mut heap = Heap {
                 _mapped: None, heap: kind, size: 64, free: BTreeMap::from([(0, 64)]), free_bytes: 64, large_slots: 0,
-                empty_since: Some(0),
+                empty_since: Some(0), lent: None,
             };
             for len in [16, 32] {
                 let (at, n) = heap.first_fit(len).unwrap();
@@ -1761,7 +1857,60 @@ mod tests {
         let free: BTreeMap<u64, u64> = pieces.iter().copied().collect();
         let free_bytes = free.values().sum();
         let large_slots = free.values().map(|&n| n / MOST).sum();
-        Some(Heap { _mapped: None, heap: (), size, free, free_bytes, large_slots, empty_since: None })
+        Some(Heap { _mapped: None, heap: (), size, free, free_bytes, large_slots, empty_since: None, lent: None })
+    }
+
+    #[test]
+    fn geometry_lends_ray_tracing_whole_chunks_it_has_more_than_enough_of() {
+        const MIB: u64 = 1 << 20;
+        let size = geometry_heap_size(crate::pieces::CHUNK_NORMAL, false);
+        assert_eq!((crate::pieces::CHUNK_NORMAL, size), (FIXED_TILE_HEAP, 8 * FIXED_TILE_HEAP));
+        // What stays free is more than what has the next heap made.
+        assert!(LEND_PAST > TILES_AHEAD);
+        let chunk = |i: u64| (i * FIXED_TILE_HEAP, FIXED_TILE_HEAP);
+        let mut heaps = vec![card_heap(size, &[(0, size)]), None, card_heap(size, &[chunk(5)]), card_heap(size, &[chunk(1), chunk(3)])];
+        assert_eq!(chunk_to_lend::<()>(&[]), None);
+        assert_eq!(chunk_to_lend(&heaps[..1]), None, "eight are geometry's own");
+        // The fullest one's, and the chunk is a heap like another, but that its
+        // offsets are those of the heap it lies in.
+        let (parent, base, n) = chunk_to_lend(&heaps).unwrap();
+        assert_eq!((parent, base, n), (2, 20 * MIB, 4 * MIB));
+        heaps[parent].as_mut().unwrap().cut(base, n, FIXED_TILE_HEAP);
+        let mut lent = lent_heap((), parent, base, STEP);
+        assert_eq!(lent.first_fit(FIXED_TILE_HEAP), None);
+        let (at, n) = lent.first_fit(MIB).unwrap();
+        assert_eq!((at, n), (base + STEP, FIXED_TILE_HEAP - STEP));
+        lent.cut(at, n, MIB);
+        lent.give_back(base, STEP);
+        assert!(!lent.empty());
+        lent.give_back(at, MIB);
+        assert!(lent.empty());
+        assert_eq!(lent.free, BTreeMap::from([(base, FIXED_TILE_HEAP)]));
+        assert_eq!(lent.lent, Some((parent, base)));
+        let whole = lent_heap((), parent, base, FIXED_TILE_HEAP);
+        assert!(whole.free.is_empty() && whole.free_bytes == 0 && whole.empty_since.is_none());
+        assert!(lent_heap((), parent, base, 0).empty());
+        // Lent until geometry has no more than its own, then back as it was.
+        let mut out = vec![(parent, base)];
+        while let Some((i, at, n)) = chunk_to_lend(&heaps) {
+            heaps[i].as_mut().unwrap().cut(at, n, FIXED_TILE_HEAP);
+            out.push((i, at));
+        }
+        assert_eq!(out, [(2, 20 * MIB), (3, 4 * MIB), (3, 12 * MIB)]);
+        for (i, at) in out {
+            heaps[i].as_mut().unwrap().give_back(at, FIXED_TILE_HEAP);
+        }
+        assert_eq!(heaps[3].as_ref().unwrap().free, BTreeMap::from([chunk(1), chunk(3)]));
+        assert_eq!(free_mb(&heaps), 11 * 4);
+    }
+
+    #[test]
+    fn a_heap_installed_takes_the_first_number_free() {
+        let mut heaps = vec![card_heap(STEP, &[]), None, None];
+        assert_eq!(install(&mut heaps, card_heap(STEP, &[]).unwrap()), 1);
+        assert_eq!(install(&mut heaps, card_heap(STEP, &[]).unwrap()), 2);
+        assert_eq!(install(&mut heaps, card_heap(STEP, &[]).unwrap()), 3);
+        assert!(heaps.iter().all(Option::is_some));
     }
 
     #[test]

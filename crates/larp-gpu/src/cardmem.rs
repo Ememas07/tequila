@@ -1223,7 +1223,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // scratch and for buffer objects (left out: in use just now). The rest is
     // `crate::card_pool`'s blocks, which count whole, live buffers included.
     let [buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb] = crate::heaps::card_free_mb();
-    tracing::info!(buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb, "card heaps: free space by kind");
+    // Of the fixed tiles' heaps, those that are chunks of geometry's.
+    let lent_mb = mb(crate::heaps::lent_bytes());
+    tracing::info!(
+        buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb, lent_mb, "card heaps: free space by kind"
+    );
     crate::shadow::pc_copies_report();
     if no_pool >= NO_POOL_HINT {
         // What owns `NoPool!`, for support logs: the tagged kinds
