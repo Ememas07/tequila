@@ -2604,6 +2604,44 @@ pub(crate) fn resolved_input<'a>(
     crate::resource::host_resource(resource)
 }
 
+/// Whether FSR and XeSS read cleaned inputs, as DLSS does (`LARP_UPSCALER_SANITIZE`, default on;
+/// `LARP_DLSS_SANITIZE=0` turns the cleaning off for all three).
+fn cleans_for_others() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::renderopt::enabled_by_default("LARP_UPSCALER_SANITIZE");
+        tracing::info!(on, "upscaler: FSR and XeSS read cleaned colour and motion vectors, as DLSS does (LARP_UPSCALER_SANITIZE)");
+        on
+    })
+}
+
+/// The area of the motion vectors an upscaler reads, by the title's context flags.
+fn vector_area(ctx_flags: u32, render: [u32; 2], upscale: [u32; 2]) -> [u32; 2] {
+    if ctx_flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render }
+}
+
+/// The colour and the motion vectors a dispatch hands FSR or XeSS, without
+/// their broken texels ([`sanitize`]): FSR makes a NaN black, and what either
+/// keeps in its history stays in the picture. `None` for one that is bound as
+/// it is. Both are in a layout compute shaders read, the copies as well.
+pub(crate) fn cleaned_inputs(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    ctx_flags: u32,
+    color: &ID3D12Resource,
+    vectors: &ID3D12Resource,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) -> [Option<ID3D12Resource>; 2] {
+    if !cleans_for_others() {
+        return [None, None];
+    }
+    let area = vector_area(ctx_flags, render, upscale);
+    let (color, vectors) = sanitize::record_pair(list, state, color.as_raw(), render, vectors.as_raw(), area);
+    // SAFETY: a pooled copy, alive: the list holds it until it has run.
+    [color, vectors].map(|copy| copy.and_then(|raw| unsafe { ID3D12Resource::from_raw_borrowed(&raw) }.cloned()))
+}
+
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
 fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
@@ -3358,6 +3396,14 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn motion_vectors_are_cleaned_over_the_area_the_context_says() {
+        let (render, upscale) = ([1280, 720], [1920, 1080]);
+        assert_eq!(super::vector_area(super::FFX_HDR, render, upscale), render);
+        let at_output = super::FFX_HDR | super::FFX_DISPLAY_RESOLUTION_MV;
+        assert_eq!(super::vector_area(at_output, render, upscale), upscale);
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];

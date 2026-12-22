@@ -502,6 +502,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
+            // The colour and the motion vectors without their broken texels.
+            if let [Some(color), _, Some(vectors), ..] = prepared.host {
+                let cleaned =
+                    crate::dlss::cleaned_inputs(list, state, ctx_flags, color, vectors, title.render, title.upscale);
+                for (slot, copy) in [0, 2].into_iter().zip(&cleaned) {
+                    if let Some(copy) = copy {
+                        d.resources[slot] = ffx::resource(copy, ffx::STATE_COMPUTE_READ);
+                    }
+                }
+                crate::cardzones::own(list, "layer: upscaler (FSR)");
+            }
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
