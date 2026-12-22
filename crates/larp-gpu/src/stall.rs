@@ -167,14 +167,16 @@ pub(crate) struct Noted {
     zone: larp_tracy::Zone,
 }
 
-/// The profiler's zone of `what`.
+/// The profiler's zone of `what`, or the slow zones' file's: whoever stands
+/// there is told from a thread at work. That file has no idle threads.
 fn zone(what: Doing) -> larp_tracy::Zone {
     use larp_tracy::location as at;
-    if !larp_tracy::connected() {
+    if !larp_tracy::recording() {
         return larp_tracy::Zone::off();
     }
     larp_tracy::Zone::at(match what {
         Doing::Nothing => return larp_tracy::Zone::off(),
+        Doing::Idle if !larp_tracy::connected() => return larp_tracy::Zone::off(),
         Doing::Idle => at!("idle"),
         Doing::GuardsLock => at!("wait: the guards' lock"),
         Doing::JournalLock => at!("wait: the write-watch journal's lock"),

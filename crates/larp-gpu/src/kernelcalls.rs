@@ -12,14 +12,14 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetCurrentThreadId};
 
 /// `mov r10, rcx; mov eax, <number>; test byte ptr [7FFE0308h], 1`, which the
 /// jump takes the place of, then `jne +3; syscall; ret; int 2Eh; ret`.
@@ -82,6 +82,7 @@ impl Ran {
         if took >= 5.0 && per_ms != 0 {
             let ran = (cycles() - self.cycles) as f64 / per_ms as f64;
             tracing::info!("kernel call|{}|{took:.1}|{ran:.2}", self.name);
+            long(self.name, took);
         }
         if self.name.ends_with("CreateAllocation") {
             asked(took);
@@ -90,6 +91,50 @@ impl Ran {
             presented(self.name, self.from);
         }
     }
+}
+
+/// A graphics call of 5 ms and more: who made it, and when it ended by the
+/// clock of the slow zones' file, whose lines name who waited with it.
+struct Long {
+    ended_us: u128,
+    thread: u32,
+    name: &'static str,
+    ms: f64,
+    path: Vec<usize>,
+}
+
+/// Those since the last [`line`], as many as it writes at once.
+static LONG: Mutex<Vec<Long>> = Mutex::new(Vec::new());
+const MOST_LONG: usize = 256;
+
+#[cold]
+#[inline(never)]
+fn long(name: &'static str, ms: f64) {
+    let ended_us = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_micros());
+    let mut frames = [0; FRAMES];
+    let n = stack(&mut frames);
+    // SAFETY: a plain query of this thread.
+    let thread = unsafe { GetCurrentThreadId() };
+    let mut all = LONG.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() < MOST_LONG {
+        all.push(Long { ended_us, thread, name, ms, path: frames[..n].to_vec() });
+    }
+}
+
+/// `kernel call path|<ended, us since 1970>|<thread>|<call>|<ms>|<the calls that
+/// led there, the innermost first>`, on a thread of its own as in [`line`].
+fn long_lines() {
+    let all = std::mem::take(&mut *LONG.lock().unwrap_or_else(|e| e.into_inner()));
+    if all.is_empty() {
+        return;
+    }
+    let write = move || {
+        for one in all {
+            let path: Vec<String> = one.path.iter().map(|&at| place(at)).collect();
+            tracing::info!("kernel call path|{}|{}|{}|{:.1}|{}", one.ended_us, one.thread, one.name, one.ms, path.join(" "));
+        }
+    };
+    let _ = std::thread::Builder::new().name("larp-kernel-lines".into()).spawn(write);
 }
 
 /// When the last presents went to the kernel, generated frames' too, by call.
@@ -141,14 +186,23 @@ struct Asked {
 
 static ASKED: Mutex<Option<HashMap<u64, Asked>>> = Mutex::new(None);
 
-fn asked(took: f64) {
+const FRAMES: usize = 40;
+
+/// The calls that led to the caller's caller, the innermost first, and how
+/// many there are.
+#[inline(always)]
+fn stack(frames: &mut [usize; FRAMES]) -> usize {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn RtlCaptureStackBackTrace(skip: u32, most: u32, frames: *mut usize, hash: *mut u32) -> u16;
     }
-    let mut frames = [0usize; 40];
     // SAFETY: room for as many frames as asked for.
-    let n = unsafe { RtlCaptureStackBackTrace(2, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    unsafe { RtlCaptureStackBackTrace(2, FRAMES as u32, frames.as_mut_ptr(), std::ptr::null_mut()) as usize }
+}
+
+fn asked(took: f64) {
+    let mut frames = [0; FRAMES];
+    let n = stack(&mut frames);
     let key = frames[..n].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &f| (h ^ f as u64).wrapping_mul(0x100_0000_01b3));
     let mut all = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     let one = all.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| Asked {
@@ -200,6 +254,7 @@ pub(crate) fn line() {
         crate::heaps::alive()
     );
     presents_line();
+    long_lines();
     let Some(all) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
     let write = || {
         let mut all: Vec<Asked> = all.into_values().collect();
@@ -429,6 +484,17 @@ mod tests {
         assert_eq!(code[HEAD..HEAD + 6], [0xff, 0x25, 0, 0, 0, 0]);
         assert_eq!(code[HEAD + 6..], (0x7ff8_1234_5000usize + HEAD).to_le_bytes());
         assert!(HEAD + JUMP <= 32 && JUMP <= HEAD);
+    }
+
+    #[test]
+    fn a_long_call_is_kept_with_its_end_its_thread_and_its_path() {
+        let from = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros();
+        long("kernel: a test", 7.5);
+        let all = LONG.lock().unwrap();
+        let one = all.iter().find(|l| l.name == "kernel: a test").unwrap();
+        // SAFETY: a plain query of this thread.
+        assert_eq!((one.thread, one.ms), (unsafe { GetCurrentThreadId() }, 7.5));
+        assert!(one.ended_us >= from && !one.path.is_empty());
     }
 
     /// The stubs of the Windows this runs on.
