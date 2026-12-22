@@ -78,6 +78,13 @@ const PRUNE_FROM: usize = 4096;
 const PRUNE_BATCH: usize = 64;
 const KEEP_ASKS: u64 = 65_536;
 
+/// Whether at asking `now` the journal still has every write noted after
+/// asking `since`, pinned or not. Half of what `Written::prune` keeps: other
+/// threads may have asked again, and pruned, before the caller reads.
+pub(crate) fn kept(since: u64, now: u64) -> bool {
+    now.saturating_sub(since) <= KEEP_ASKS / 2
+}
+
 #[derive(Default)]
 struct PageWrite {
     asking: u64,

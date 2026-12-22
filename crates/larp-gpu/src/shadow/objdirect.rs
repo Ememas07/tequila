@@ -42,6 +42,9 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use super::{OWNED_SENDS, Sends, Shadow};
 
+/// `LARP_OBJECT_WATCH`: under an open write lock only what was written is read.
+mod watched;
+
 /// A copy's mark while an upload of it waits for a take.
 const PENDING: u64 = u64::MAX;
 
@@ -70,6 +73,9 @@ struct Staged {
     snapshots: Option<Snapshots>,
     /// Back off on streaming objects where even the last page changes.
     misses: u8,
+    /// The write watch's asking the snapshot holds all writes up to
+    /// ([`watched`]).
+    asked: u64,
 }
 
 // Only large objects with a fallback history pay for a comparison. Both buffers are
@@ -461,7 +467,7 @@ fn stage(
     if len >= LARGE && matches!(why, crate::bufobj::Sent::Close) && object.in_class() && writing.cache(len) {
         // Replace the old spin retry with useful work. The take can
         // proceed during the title read, but waits before submitting.
-        let changed = writing.capture(object, why) as u64;
+        let changed = writing.capture_watched(object, why) as u64;
         let mut bytes = len;
         // Never block in reverse lock order. If the take won, finish
         // the original full upload. No other close can have restaged
@@ -591,7 +597,7 @@ impl Write<'_> {
             let end = if captured {
                 into.len()
             } else {
-                let changed = self.writing.capture(self.object, self.why);
+                let changed = self.writing.capture_watched(self.object, self.why);
                 if self.object.in_class() { changed } else { into.len() }
             };
             into[..end].copy_from_slice(&self.writing.snapshots.as_ref().unwrap().previous[..end]);
@@ -699,6 +705,7 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     check::line();
+    watched::line(frames);
     let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     let all = c[0] + c[2];
     let mb = BYTES.each_ref().map(|b| b.swap(0, Relaxed) as f64 / 1e6 / frames);

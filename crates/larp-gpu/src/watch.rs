@@ -992,6 +992,64 @@ pub(crate) fn writes_marked_into(
     }
 }
 
+/// The number of the newest asking. An asking gets its number after the
+/// kernel's answer, so bytes read after this call hold every write noted up
+/// to it.
+pub(crate) fn asking() -> u64 {
+    ASKED.load(Ordering::Acquire)
+}
+
+/// The parts of `[start, end)` written since the asking `since`, in order,
+/// as offsets from `start`, into `out`: 4 KiB pages where the journal knows
+/// them, else all of a 64 KiB page. Returns this asking's number, `None`
+/// where the memory is not write-watched. The kernel is asked each time: an
+/// asking that stands ([`ask_ahead`]) may be older than what a list handed in
+/// since then reads. After larp-more-better v0.8.0 (`dirty_4k_spans`).
+pub(crate) fn written_since(start: usize, end: usize, since: u64, out: &mut Vec<(usize, usize)>) -> Option<u64> {
+    type Notes = (Vec<(usize, u64)>, Vec<Subpage>);
+    thread_local! {
+        static NOTES: std::cell::RefCell<Notes> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    out.clear();
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    NOTES.with(|cell| {
+        let (written, subs) = &mut *cell.borrow_mut();
+        let mut snapshot =
+            Snapshot { written: &mut *written, marks: None, subs: dirty4k().then_some(&mut *subs), cache: false };
+        snapshot.clear();
+        let ww = lock_write_watch(first * PAGE, last * PAGE);
+        let now = query_write_watch_locked(first, last, 1, |pages| {
+            let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+            journal_record_and_read_marked(pages, now, true, Some((first, last, &mut snapshot)));
+            now
+        })?;
+        drop(ww);
+        if !crate::shadow::cold_skip::kept(since, now) {
+            out.push((0, end - start));
+            return Some(now);
+        }
+        for &(page, asking) in written.iter().filter(|w| w.1 > since) {
+            // The bits are the last asking's alone.
+            let bits = match subs.binary_search_by_key(&page, |s| s.0) {
+                Ok(i) if subs[i].1 == asking && subs[i].2 <= since && subs[i].3 != 0 => subs[i].3,
+                _ => u16::MAX,
+            };
+            for sub in (0..u16::BITS as usize).filter(|sub| bits >> sub & 1 != 0) {
+                let at = page * PAGE + sub * KERNEL_PAGE;
+                let (a, b) = (at.max(start), (at + KERNEL_PAGE).min(end));
+                if a >= b {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(run) if run.1 == a - start => run.1 = b - start,
+                    _ => out.push((a - start, b - start)),
+                }
+            }
+        }
+        Some(now)
+    })
+}
+
 /// Zero-allocation fast check for clean guarded spans: returns
 /// `Some(current_region_epoch)` iff `[start, end)` is completely published
 /// clean under `GUARDS` and either its region epoch still matches `clean_epoch`
