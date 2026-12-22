@@ -31,7 +31,8 @@
 //! that tiles of a reserved buffer are mapped to, ray tracing's structure
 //! memory and positions' pool, and streamed geometry (`crate::sparse`).
 //! Their takers write every byte before it is read. Fixed chunks live apart
-//! from transient buffers in [`Kind::CardTilesFixed`] and [`Kind::CardGeometryTiles`].
+//! from transient buffers in [`Kind::CardTilesFixed`] and [`Kind::CardGeometryTiles`],
+//! but for ray tracing's that found no room there ([`borrows`]).
 //!
 //! **Heaps go back.** A piece is taken from the fullest heap that has room
 //! for it, so that pieces gather in few heaps and the others empty. A heap
@@ -934,6 +935,74 @@ fn tiles_ahead(kind: Kind) {
     TILES_ASKED[i].store(false, Ordering::Relaxed);
 }
 
+/// `LARP_RT_HEAP_BORROW` (on by default, `0|off|false|no` turns it off): what
+/// finds no room in ray tracing's heaps takes a piece of the general card heaps
+/// where these have more than they need ([`borrow_fit`]), and the next heap is
+/// still made ahead ([`tiles_ahead`]). To make it there and then, or to wait for
+/// the heaps' thread, held a thread that records the title's structures for up
+/// to 55 ms. Not on a small card, whose general heaps are to empty
+/// ([`FIXED_TILE_HEAP`]).
+fn borrows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_RT_HEAP_BORROW")) && !crate::cardmem::tight_budget()
+}
+
+/// Where `len` bytes are borrowed of the general card heaps: in the fullest one
+/// with room that something lies in, as a structure's piece may stay for long
+/// and an empty heap is to go back. With `opens` in an empty one too, if it is
+/// small ([`SMALL_CARD_HEAP`]) and no other has room: of small heaps, nearly
+/// all that is made ahead lies in empty ones. Nowhere if less than `reserve`
+/// bytes or no piece for the largest buffer ([`MOST`]) were left to the
+/// frame's own buffers ([`card_needs_room`]).
+fn borrow_fit<H>(heaps: &[Option<Heap<H>>], len: u64, reserve: u64, opens: bool) -> Option<(usize, u64, u64)> {
+    let (mut free, mut slots) = (0, 0);
+    let mut best: Option<((bool, u64), usize, u64, u64)> = None;
+    for (i, h) in heaps.iter().enumerate().filter_map(|(i, h)| Some((i, h.as_ref()?))) {
+        free += h.free_bytes;
+        slots += h.large_slots;
+        let order = (h.empty(), h.free_bytes);
+        if (!h.empty() || opens && h.size <= SMALL_CARD_HEAP)
+            && best.is_none_or(|(least, ..)| order < least)
+            && let Some((at, n)) = h.first_fit(len)
+        {
+            best = Some((order, i, at, n));
+        }
+    }
+    let (_, i, at, n) = best?;
+    (free - len >= reserve && slots > n / MOST - (n - len) / MOST).then_some((i, at, n))
+}
+
+/// A piece of the general card heaps for `kind`, if it borrows and they have it
+/// to spare: with the kind it goes back to.
+fn borrowed(kind: Kind, len: u64) -> Option<(Kind, ID3D12Heap, usize, u64)> {
+    static BORROWED: AtomicU64 = AtomicU64::new(0);
+    if kind != Kind::CardTilesFixed || !borrows() {
+        return None;
+    }
+    let piece = {
+        let mut pool = pool(Kind::Card);
+        // One that cannot grow now needs all it has.
+        if pool.growth != Growth::Ready {
+            return None;
+        }
+        // (a card short of memory lets go of its empty ones)
+        let (i, at, n) = borrow_fit(&pool.heaps, len, heap_size_of(Kind::Card), !card_held())?;
+        let h = pool.heaps[i].as_mut()?;
+        h.cut(at, n, len);
+        (Kind::Card, h.heap.clone(), i, at)
+    };
+    let times = BORROWED.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::info!(
+            times,
+            kb = len >> 10,
+            "placed buffer heaps: ray tracing found no room in its own and took a piece of the general ones \
+             (LARP_RT_HEAP_BORROW)"
+        );
+    }
+    Some(piece)
+}
+
 fn trim_upload(empty: usize, since: Option<u64>, now: u64, limit: usize, newest: bool) -> bool {
     match limit {
         0 => true,
@@ -1144,10 +1213,10 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
     }).as_ref()
 }
 
-/// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
-/// offset. Taken from the fullest heap with a free piece that long (module
-/// comment, "Heaps go back"), first fit within it; a heap is made when none
-/// has room.
+/// A piece of `len` bytes of a heap of `kind`: the kind it is of (`kind`, or
+/// the one it was [`borrowed`] from), the heap, its number and the offset.
+/// Taken from the fullest heap with a free piece that long (module comment,
+/// "Heaps go back"), first fit within it; a heap is made when none has room.
 ///
 /// `POOLS` protects the table only: the heap is made outside the pool lock, so
 /// that a creation (a driver call of 128 MiB) never holds up the buffers the
@@ -1157,7 +1226,7 @@ fn reaper() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseWork>> {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Only misses serialize, and only within the same kind.
 #[track_caller]
-fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(Kind, ID3D12Heap, usize, u64)> {
     let one = crate::perf_flags::heap_grow_one();
     // Some(None) is a refusal, not a request for more space.
     let available = || {
@@ -1167,7 +1236,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         {
             let opened = h.empty();
             h.cut(at, n, len);
-            let result = (h.heap.clone(), i, at);
+            let result = (kind, h.heap.clone(), i, at);
             // Trigger background upload refill for any allocation size so small
             // command-list scratch chunks cannot drain the pool to zero and hit
             // a synchronous 128 MiB CreateHeap stall on a translator thread.
@@ -1176,10 +1245,15 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 || one && should_make_tiles_ahead(kind, &pool, len, opened);
             return Some(Some((result, ahead)));
         }
-        (pool.growth != Growth::Ready && !pool.growth.allowed(crate::host::now_ms())).then_some(None)
+        let growth = pool.growth;
+        drop(pool);
+        if let Some(piece) = borrowed(kind, len) {
+            return Some(Some((piece, one)));
+        }
+        (growth != Growth::Ready && !growth.allowed(crate::host::now_ms())).then_some(None)
     };
     let make = || {
-        let made = grow(device, kind, len)?;
+        let (heap, number, at) = grow(device, kind, len)?;
         // A miss on the card pool made its heap here: the next one is made
         // ahead if the room runs low again (the thread looks). As for tiles,
         // of which there was none ahead.
@@ -1187,7 +1261,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && (kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST
                 || kind == Kind::Card && card_prefill_on()
                 || tile_chunk(kind).is_some());
-        Some((made, ahead))
+        Some(((kind, heap, number, at), ahead))
     };
     // For what the CPU maps, no heap is made here nor waited for: the taker has
     // a way of its own, and the next one finds the heap asked for now.
@@ -1220,7 +1294,10 @@ fn take_or_grow<T>(
         UPLOAD_GROWTH.get_or_grow(UPLOAD_WAIT, available, make)
     } else {
         available().unwrap_or_else(|| {
-            let _growth = GROWTH[kind as usize].0.lock().unwrap_or_else(|e| e.into_inner());
+            let _growth = {
+                let _wait = larp_tracy::zone!("placed buffer heaps: wait for one being made");
+                GROWTH[kind as usize].0.lock().unwrap_or_else(|e| e.into_inner())
+            };
             available().unwrap_or_else(make)
         })
     }
@@ -1404,7 +1481,10 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         let size = h.size;
-        drop(h);
+        {
+            let _driver = larp_tracy::zone!("driver: a heap let go of");
+            drop(h);
+        }
         crate::hostmem::heap_of_pieces_gone(kind.place(), size);
         RELEASED.0.fetch_add(1, Ordering::Relaxed);
     }
@@ -1606,6 +1686,73 @@ mod tests {
             let (_, chunk, ahead) = tile_chunk(kind).unwrap();
             assert!(kept(kind) as u64 * heap >= chunk * ahead, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn structures_borrow_only_what_the_frames_buffers_do_not_need() {
+        let mib = |n: u64| n << 20;
+        let spare = || card_heap(HEAP, &[(0, HEAP)]);
+        // The fullest heap with room, not the empty one, nor a small empty one.
+        let heaps = [
+            card_heap(HEAP, &[(0, mib(40))]),
+            spare(),
+            None,
+            card_heap(HEAP, &[(0, STEP), (mib(8), mib(5))]),
+            card_heap(HEAP, &[(mib(4), mib(3))]),
+            card_heap(SMALL_CARD_HEAP, &[(0, SMALL_CARD_HEAP)]),
+        ];
+        for opens in [false, true] {
+            assert_eq!(borrow_fit(&heaps, FIXED_TILE_HEAP, HEAP, opens), Some((3, mib(8), mib(5))));
+            assert_eq!(borrow_fit(&heaps, mib(1), HEAP, opens), Some((4, mib(4), mib(3))));
+            assert_eq!(borrow_fit(&heaps, mib(6), HEAP, opens), Some((0, 0, mib(40))));
+            assert_eq!(borrow_fit(&heaps, mib(41), HEAP, opens), None, "an empty heap would never go back");
+            assert_eq!(borrow_fit::<()>(&[], STEP, HEAP, opens), None);
+        }
+
+        // No more than leaves the general heaps their room: taken until
+        // nothing is given, they still ask for no heap of their own.
+        let mut heaps = [card_heap(HEAP, &[(mib(16), HEAP - mib(16))]), card_heap(HEAP, &[(0, mib(60))])];
+        let mut taken = 0;
+        while let Some((i, at, n)) = borrow_fit(&heaps, FIXED_TILE_HEAP, HEAP, true) {
+            heaps[i].as_mut().unwrap().cut(at, n, FIXED_TILE_HEAP);
+            taken += FIXED_TILE_HEAP;
+            assert!(!card_needs_room(Growth::Ready, &heaps, HEAP));
+        }
+        assert_eq!(taken, mib(44));
+        assert_eq!(heaps.iter().flatten().map(|h| h.free_bytes).sum::<u64>(), HEAP);
+
+        // Nor the last piece the largest buffer fits in.
+        let scattered: Vec<(u64, u64)> = (0..4).map(|i| (i * MOST, MOST - STEP)).collect();
+        let heaps = [card_heap(HEAP, &scattered), card_heap(HEAP, &scattered), card_heap(HEAP, &[(0, MOST)])];
+        assert_eq!(borrow_fit(&heaps, STEP, HEAP, true), None);
+        let mut roomier = heaps.into_iter().collect::<Vec<_>>();
+        roomier.push(card_heap(HEAP, &[(0, 2 * MOST)]));
+        assert_eq!(borrow_fit(&roomier, STEP, HEAP, true), Some((2, 0, MOST)));
+    }
+
+    #[test]
+    fn structures_open_a_small_empty_heap_only_while_another_one_stays() {
+        let mib = |n: u64| n << 20;
+        let empty = || card_heap(SMALL_CARD_HEAP, &[(0, SMALL_CARD_HEAP)]);
+        let mut heaps = [empty(), card_heap(SMALL_CARD_HEAP, &[(mib(4), mib(3))]), empty(), empty()];
+        let fit = |heaps: &[_], len, opens| borrow_fit(heaps, len, SMALL_CARD_HEAP, opens);
+        // What something lies in comes first, and is all there is on a card that is short.
+        assert_eq!(fit(&heaps, mib(1), true), Some((1, mib(4), mib(3))));
+        assert_eq!(fit(&heaps, FIXED_TILE_HEAP, false), None);
+        assert_eq!(fit(&heaps, FIXED_TILE_HEAP, true), Some((0, 0, SMALL_CARD_HEAP)));
+
+        // One is filled before the next is opened, and the last one stays whole.
+        let mut order = Vec::new();
+        while let Some((i, at, n)) = fit(&heaps, FIXED_TILE_HEAP, true) {
+            heaps[i].as_mut().unwrap().cut(at, n, FIXED_TILE_HEAP);
+            order.push(i);
+            assert!(!card_needs_room(Growth::Ready, &heaps, SMALL_CARD_HEAP));
+        }
+        assert_eq!(order, [[0usize; 8], [2; 8]].concat());
+        assert!(heaps[3].as_ref().unwrap().empty());
+        // Nor is a large one opened, or the only small one.
+        assert_eq!(fit(&[card_heap(HEAP, &[(0, HEAP)]), card_heap(HEAP, &[(0, HEAP)])], STEP, true), None);
+        assert_eq!(fit(&[empty(), card_heap(HEAP, &[(0, mib(31)), (mib(40), mib(31))])], mib(32), true), None);
     }
 
     #[test]
@@ -2440,7 +2587,7 @@ pub(crate) fn buffer(
     if len > MOST {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (kind, heap, number, at) = take(device, kind, len)?;
     let desc = buffer_desc(size.max(1), flags);
     let mut made: Option<ID3D12Resource> = None;
     let _driver = larp_tracy::zone!("driver: a buffer placed");
@@ -2534,8 +2681,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = fixed_kind(kind, pool, len);
-    let (heap, number, at) = take(device, kind, len)?;
+    let (kind, heap, number, at) = take(device, fixed_kind(kind, pool, len), len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
