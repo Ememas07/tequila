@@ -361,6 +361,12 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
                 _ => None,
             }
         }
+        // `LARP_RR_RAW_TITLE` names the mode (`larp_hle::rrtitle`).
+        Target::BeerRr => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "beer" => Some(1.0),
+            _ => None,
+        },
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
@@ -415,6 +421,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        // Read once, before the replacement shaders open ([`prepare_beer`]).
+        Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
         Target::FrameGenerator => {
@@ -477,6 +485,7 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
+        Target::BeerRr => larp_gpu::rrraw::status(),
         Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
@@ -563,6 +572,28 @@ pub fn prepare_screen_effects(path: &Path) {
             ours(o.def.target, o.written());
         }
     }
+}
+
+/// `beer_rr` decides which replacement shaders open, before the rest of the settings file is
+/// used: looked at alone, without creating the file.
+pub fn prepare_beer(path: &Path) {
+    // An unreadable file is reported by [`load`] and [`prepare_screen_effects`].
+    let text = read_settings(path).ok().flatten().unwrap_or_default();
+    larp_gpu::rrraw::ask_beer(beer_in(&text));
+}
+
+/// The last valid `beer_rr` of a settings file's text.
+fn beer_in(text: &str) -> bool {
+    let Some(def) = SETTINGS.iter().find(|s| s.target == Target::BeerRr) else { return false };
+    let mut on = false;
+    for e in file::File::parse(text).entries() {
+        if e.key == def.key
+            && let Some(pick) = parse(def, e.value)
+        {
+            on = pick.is_some_and(|i| def.choices[i].value == 1.0);
+        }
+    }
+    on
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -911,6 +942,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
@@ -956,6 +988,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
@@ -2593,6 +2626,26 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_beer_option_is_read_alone_before_the_settings() {
+        assert!(!beer_in(""), "off by default");
+        assert!(!beer_in("[picture]\nray_reconstruction = on\n"));
+        assert!(beer_in("[picture]\nbeer_rr = on\n"));
+        assert!(beer_in("[picture]\nbeer_rr = 1\n"));
+        assert!(!beer_in("[picture]\nbeer_rr = on\nbeer_rr = off\n"), "the last valid choice wins");
+        assert!(beer_in("[picture]\nbeer_rr = on\nbeer_rr = maybe\n"), "an unknown value is passed over");
+        assert!(!beer_in("[picture]\nbeer_rr = default\n"));
+        assert!(!beer_in("; beer_rr = on\n"));
+    }
+
+    #[test]
+    fn the_beer_variable_names_the_mode_or_turns_it_off() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::BeerRr).unwrap();
+        for (text, value) in [("beer", Some(1.0)), (" Beer ", Some(1.0)), ("off", Some(0.0)), ("0", Some(0.0)), ("hooks", None)] {
+            assert_eq!(env_value(def, text), value, "{text}");
+        }
     }
 
     #[test]

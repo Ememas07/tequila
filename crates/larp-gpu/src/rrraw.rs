@@ -6,7 +6,7 @@ pub(crate) mod indirect;
 pub(crate) mod layers;
 pub mod state;
 
-pub use state::{ArmReport, TitleMode, arm, armed, frame_token, issue_token, requested, wanted};
+pub use state::{ArmReport, TitleMode, arm, armed, ask_beer, frame_token, issue_token, requested, status, title_asked, wanted};
 
 use crate::descriptor::View;
 use crate::host::HostList;

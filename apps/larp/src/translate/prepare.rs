@@ -431,7 +431,7 @@ fn scan_files(
 
 /// Resolve the same profile as run.rs without mounting the title, creating
 /// storage or touching saves. Standalone archive scans use the configured title.
-fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
+pub(crate) fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
     let dir = match paths {
         [path] if path.is_dir() => Some(path),
         _ => cfg.game_dir.as_ref(),
@@ -474,7 +474,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
-    larp_hle::settings::prepare_screen_effects(&settings_path(&cfg, &paths));
+    let settings = settings_path(&cfg, &paths);
+    larp_hle::settings::prepare_screen_effects(&settings);
+    larp_hle::settings::prepare_beer(&settings);
     // The pipeline folder gameplay keeps its blobs and the drawn pipelines'
     // history in (`d3d12x::use_shader_cache` names the same one beside the
     // shaders): Balanced reads that history (`drawn_shaders_to_prepare`), and

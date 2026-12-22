@@ -937,6 +937,7 @@ fn worker_threads(
 mod discovery;
 mod prepare;
 pub use prepare::{PrepareMode, prepare_shaders};
+pub(crate) use prepare::settings_path;
 
 // Adapted from readmet3xt-lab/Beer-by-Foxhound 3a862ed (GPL-3.0-or-later).
 #[derive(Default)]

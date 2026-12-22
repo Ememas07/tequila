@@ -1,4 +1,4 @@
-//! Raw reflection title mode (`LARP_RR_RAW_TITLE=beer`) for DLSS Ray Reconstruction.
+//! Raw reflection title mode (`beer_rr = on` or `LARP_RR_RAW_TITLE=beer`) for DLSS Ray Reconstruction.
 //!
 //! Adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later), `crates/larp-hle/src/rrtitle.rs`,
 //! Beer mode only: the hooks and full title modes and the reflection probe are not ported.
@@ -46,10 +46,10 @@ pub(crate) fn parse_title_mode(value: Option<&str>) -> TitleMode {
     }
 }
 
-/// The raw reflection title mode asked for at boot by `LARP_RR_RAW_TITLE`.
+/// The raw reflection title mode asked for at boot by `LARP_RR_RAW_TITLE` or `beer_rr`.
 pub fn title_mode() -> TitleMode {
     static MODE: OnceLock<TitleMode> = OnceLock::new();
-    *MODE.get_or_init(|| parse_title_mode(std::env::var("LARP_RR_RAW_TITLE").ok().as_deref()))
+    *MODE.get_or_init(|| parse_title_mode(larp_gpu::rrraw::title_asked().as_deref()))
 }
 
 pub(crate) fn boot_mode(

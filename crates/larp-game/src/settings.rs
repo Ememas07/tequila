@@ -50,6 +50,9 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// Beer RR: Ray Reconstruction takes the title's reflection rays raw
+    /// (`larp_gpu::rrraw`): 0 off, 1 on.
+    BeerRr,
     /// DLSS 5 neural rendering on the finished picture
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
@@ -113,6 +116,7 @@ impl Target {
             Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::BeerRr => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
@@ -148,6 +152,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
@@ -815,6 +820,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_RR"),
     },
     Setting {
+        key: "beer_rr",
+        page: Page::Picture,
+        label: "Beer RR",
+        about: "Ultra ray-traced reflections: the raw rays go straight to DLSS Ray Reconstruction. Needs an RTX card, DLSS and Ray Reconstruction.",
+        target: Target::BeerRr,
+        choices: TitleChoices::Fixed(SWITCH),
+        when: When::Start("the title's code is patched for it once, before it runs"),
+        env: Some("LARP_RR_RAW_TITLE"),
+    },
+    Setting {
         key: "neural_rendering",
         page: Page::Picture,
         label: "Neural Rendering (DLSS 5)",
@@ -1474,6 +1489,24 @@ mod tests {
             assert_eq!(choice.text.parse::<f64>().unwrap(), choice.value);
         }
         assert!(SETTINGS.iter().all(|s| !s.ini_only()));
+    }
+
+    #[test]
+    fn beer_rr_is_an_off_by_default_option_beside_ray_reconstruction() {
+        let at = |key| SETTINGS.iter().position(|s| s.key == key).unwrap();
+        assert_eq!(at("beer_rr"), at("ray_reconstruction") + 1);
+        let s = &SETTINGS[at("beer_rr")];
+        assert_eq!(s.page, Page::Picture);
+        assert_eq!(s.target, Target::BeerRr);
+        assert_eq!(s.target.layer_default(), Some("off"));
+        assert_eq!(s.choices.all(), SWITCH);
+        assert!(matches!(s.when, When::Start(_)));
+        assert_eq!(s.env, Some("LARP_RR_RAW_TITLE"));
+        assert!(!s.target.in_block() && !s.at_launch() && !s.ini_only());
+        for needed in ["RTX", "DLSS", "Ray Reconstruction"] {
+            assert!(s.about.contains(needed), "{needed}");
+        }
+        assert!(s.label.len() < 32 && lines(s.about, 74) <= 2, "{}", s.about);
     }
 
     #[test]

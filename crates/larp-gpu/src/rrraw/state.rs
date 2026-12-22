@@ -837,7 +837,9 @@ impl BeerWork {
         (self.completed.layers, self.completed.layer_attempts)
     }
 
-    fn log_stamp_verdict(&mut self) {
+    /// Logs this frame's verdict once it is known. A session answers the same thing thirty times a second: only a verdict
+    /// that is not the one `said` last is worth a line, the others are left to the debug level.
+    fn log_stamp_verdict(&mut self, said: &mut Option<Verdict>) {
         if let Some(matched) = self.stamp && self.pending_reports == 0 {
             let raw = self.raw();
             let (layers_ok, layers_attempted) = self.layer_counts();
@@ -845,17 +847,31 @@ impl BeerWork {
             if self.stamp_logged.replace(verdict) == Some(verdict) {
                 return;
             }
-            tracing::info!(
-                frame = self.frame.sequence, generation = self.frame.generation,
-                serial = self.frame.id, matched, raw, energy = self.completed.energy,
-                layers_ok, layers_attempted,
-                hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
-                rays = self.completed.rays, energy_recorded = self.recorded.energy, programs = self.completed.programs,
-                failure = ?self.failure,
-                "LARP_RR_RAW_STAMP_VERDICT"
-            );
+            macro_rules! say {
+                ($level:ident) => {
+                    tracing::$level!(
+                        frame = self.frame.sequence, generation = self.frame.generation,
+                        serial = self.frame.id, matched, raw, energy = self.completed.energy,
+                        layers_ok, layers_attempted,
+                        hit = self.hit, reconstructed = self.reconstructed, siblings = self.completed.siblings,
+                        rays = self.completed.rays, energy_recorded = self.recorded.energy, programs = self.completed.programs,
+                        failure = ?self.failure,
+                        "LARP_RR_RAW_STAMP_VERDICT"
+                    )
+                };
+            }
+            let verdict = Verdict { matched, raw, failure: self.failure };
+            if said.replace(verdict) == Some(verdict) { say!(debug) } else { say!(info) }
         }
     }
+}
+
+/// What a frame's stamp came to, without the counts that move from frame to frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Verdict {
+    matched: bool,
+    raw: bool,
+    failure: Option<Taint>,
 }
 
 struct Beer {
@@ -864,6 +880,7 @@ struct Beer {
     reset_pending: bool,
     frames: std::collections::VecDeque<BeerWork>,
     reports: std::collections::VecDeque<BootReport>,
+    said: Option<Verdict>,
 }
 
 struct BootReport {
@@ -880,7 +897,10 @@ pub(crate) enum BootNote {
 
 impl Beer {
     const fn new() -> Self {
-        Self { generation: 1, next_id: 0, reset_pending: true, frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new() }
+        Self {
+            generation: 1, next_id: 0, reset_pending: true, said: None,
+            frames: std::collections::VecDeque::new(), reports: std::collections::VecDeque::new(),
+        }
     }
 
     fn frame(&mut self, sequence: u64, knobs: Knobs) -> BootFrame {
@@ -922,7 +942,7 @@ impl Beer {
                 None => Some(true),
             };
             let report = self.reports.pop_front().unwrap();
-            let Some(work) = self.work(report.frame) else { continue };
+            let Some(work) = self.frames.iter_mut().find(|work| work.frame == report.frame) else { continue };
             work.pending_reports -= 1;
             if ran.is_none() {
                 work.failure.get_or_insert(Taint::Refused("the raw indirect count readback failed"));
@@ -930,7 +950,7 @@ impl Beer {
             if ran == Some(true) && let Some(failure) = work.completed.note(report.note) {
                 work.failure.get_or_insert(failure);
             }
-            work.log_stamp_verdict();
+            work.log_stamp_verdict(&mut self.said);
         }
     }
 
@@ -1065,10 +1085,12 @@ pub(crate) fn submitted_stamp_serial(serial: u64) -> u64 {
 pub(crate) fn stamped(serial: u64, matched: bool) {
     if boot_mode() {
         let mut beer = beer();
+        let mut said = beer.said;
         if let Some(work) = beer.completed_stamp(serial, matched) {
             // The original present may already have logged while its fence was pending.
-            work.log_stamp_verdict();
+            work.log_stamp_verdict(&mut said);
         }
+        beer.said = said;
         return;
     }
     if matched {
@@ -1969,10 +1991,51 @@ fn chain() -> MutexGuard<'static, Chain> {
 
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let read = |name| std::env::var(name).ok();
-        mode_from(read("LARP_RR_RAW").as_deref(), read("LARP_RR_RAW_TITLE").as_deref())
-    })
+    *MODE.get_or_init(|| mode_from(std::env::var("LARP_RR_RAW").ok().as_deref(), title_asked().as_deref()))
+}
+
+static BEER_SETTING: AtomicBool = AtomicBool::new(false);
+
+/// The player's `beer_rr` option. Read once, by [`requested`]'s first caller (the replacement
+/// shaders' opening), so the settings file is looked at before that.
+pub fn ask_beer(on: bool) {
+    BEER_SETTING.store(on, Relaxed);
+}
+
+/// The title mode this boot is asked for: `LARP_RR_RAW_TITLE` where it is set, else the option.
+pub fn title_asked() -> Option<String> {
+    title_from(std::env::var("LARP_RR_RAW_TITLE").ok(), BEER_SETTING.load(Relaxed))
+}
+
+fn title_from(variable: Option<String>, option: bool) -> Option<String> {
+    variable.filter(|v| !v.trim().is_empty()).or_else(|| option.then(|| "beer".to_owned()))
+}
+
+/// How Beer RR stands, one line for the menu.
+pub fn status() -> String {
+    if !requested() {
+        return "Off.".to_owned();
+    }
+    if !ARM_DECIDED.load(Relaxed) {
+        return "Waiting for the game to start.".to_owned();
+    }
+    if !armed() {
+        return "Not active: turn on DLSS and Ray Reconstruction, then restart the game.".to_owned();
+    }
+    let probe = probe();
+    // One picture in a hundred or so is refused while playing: the line speaks for the last few.
+    let lately = beer().frames.iter().any(|work| work.raw());
+    status_of(probe.engaged || lately, probe.reason)
+}
+
+fn status_of(engaged: bool, reason: Reason) -> String {
+    match (engaged, reason) {
+        (true, _) => "Active: Ray Reconstruction gets the raw reflection rays.".to_owned(),
+        (false, Reason::RrNotDenoising | Reason::RrRefused | Reason::RrBroken) => {
+            "Waiting for Ray Reconstruction: turn it on to use Beer RR.".to_owned()
+        }
+        (false, reason) => format!("Ready, not used in this picture ({reason})."),
+    }
 }
 
 /// Tequila's switch: `LARP_RR_RAW_TITLE=beer` alone asks for a wanted raw boot; an explicit
@@ -2886,8 +2949,27 @@ mod tests {
         for recorded in [true, false] {
             assert_eq!(work.completed.note(BootNote::Producer(Producer::Layer { recorded })), None);
         }
-        work.log_stamp_verdict();
+        let mut said = None;
+        work.log_stamp_verdict(&mut said);
         assert_eq!(work.stamp_logged, Some((true, true, 1, 2)));
+        assert_eq!(said, Some(Verdict { matched: true, raw: true, failure: None }));
+    }
+
+    #[test]
+    fn a_frame_still_waiting_for_its_reports_says_no_verdict() {
+        let mut beer = Beer::new();
+        let frame = beer.frame(123, Knobs::BOOT);
+        let work = beer.work(frame).unwrap();
+        let mut said = None;
+        work.log_stamp_verdict(&mut said);
+        work.stamp = Some(true);
+        work.pending_reports = 1;
+        work.log_stamp_verdict(&mut said);
+        assert_eq!((work.stamp_logged, said), (None, None));
+        work.pending_reports = 0;
+        work.failure = Some(Taint::Stamp);
+        work.log_stamp_verdict(&mut said);
+        assert_eq!(said, Some(Verdict { matched: true, raw: false, failure: Some(Taint::Stamp) }));
     }
 
     #[test]
@@ -4722,6 +4804,27 @@ mod tests {
         assert_eq!(hooked.bind(CULL, 100), Token::STOCK);
         assert_eq!(hooked.counters.token_mismatches, 1, "there an unexplained value binds stock and is counted");
         assert_eq!(hooked.counters.held_title_stock_frames, 0);
+    }
+
+    #[test]
+    fn the_variable_wins_over_the_beer_option() {
+        let text = |t: &str| Some(t.to_owned());
+        assert_eq!(title_from(None, false), None);
+        assert_eq!(title_from(None, true), text("beer"));
+        assert_eq!(title_from(text(" "), true), text("beer"), "an empty variable asks for nothing");
+        assert_eq!(title_from(text("off"), true), text("off"));
+        assert_eq!(title_from(text("beer"), false), text("beer"));
+        assert_eq!(mode_from(None, title_from(None, true).as_deref()), Mode::Wanted);
+        assert_eq!(mode_from(None, title_from(text("off"), true).as_deref()), Mode::Off);
+    }
+
+    #[test]
+    fn the_menu_line_says_what_is_missing() {
+        assert!(status_of(true, Reason::None).starts_with("Active"));
+        for reason in [Reason::RrNotDenoising, Reason::RrRefused, Reason::RrBroken] {
+            assert!(status_of(false, reason).contains("Ray Reconstruction"), "{reason}");
+        }
+        assert!(status_of(false, Reason::Confirming).contains("confirming"));
     }
 
     #[test]

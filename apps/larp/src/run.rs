@@ -136,7 +136,9 @@ pub fn run(
     }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
-    // Our replacement shaders, before the title starts.
+    // Our replacement shaders, before the title starts. Beer RR leaves one out.
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    larp_hle::settings::prepare_beer(&crate::translate::settings_path(&cfg, &[title_dir.to_owned()]));
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     match cfg.cache_subdir("dstorage") {
@@ -146,7 +148,6 @@ pub fn run(
     // The image takes its place first: the libraries that come with the
     // device would take addresses and TLS indices before it.
     let mapped = larp_loader::map(&prepared, &images)?;
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
