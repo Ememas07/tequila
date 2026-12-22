@@ -2332,6 +2332,7 @@ struct Slot {
 struct State {
     slots: [Slot; DEVICES],
     taps: taps::Taps,
+    pad_taps: taps::PadTaps,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -2387,6 +2388,7 @@ impl Hub {
             state: Mutex::new(State {
                 slots: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -2608,6 +2610,9 @@ impl State {
         };
         menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
         let typed = self.taps.poll(typed, retain_taps, now);
+        // The pads' presses too: none fits between two of the title's reads
+        // unseen. Not while the menu or a pipeline hold has them.
+        let pad = self.pad_taps.poll(pad, !holding && !f10_open(), now);
         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -2774,6 +2779,7 @@ extern "system" fn current_reading(
     let result = hand(out, found);
     if result == S_OK && let Some(pad) = seen {
         state.taps.read(pad);
+        state.pad_taps.read(pad);
     }
     result
 }
