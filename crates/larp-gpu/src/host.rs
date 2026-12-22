@@ -10843,6 +10843,42 @@ fn boost_mmcss_games() -> MmcssGuard {
     MmcssGuard { task_handle: None }
 }
 
+/// Whether a value of `LARP_RELAY_CORES` leaves the threads of
+/// [`late_threads`] unbound: `all`. Unset or anything else binds them.
+fn relay_unbound(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("all"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_threads_that_land_flights_are_bound_unless_told_otherwise() {
+    for bound in [None, Some(""), Some("fast"), Some("1"), Some("0")] {
+        assert!(!relay_unbound(bound), "{bound:?}");
+    }
+    assert!(relay_unbound(Some("all")) && relay_unbound(Some(" ALL ")));
+}
+
+/// Called first by each of the [`late_threads`]. Bound to the fast cores as
+/// the other frame threads are ([`frame_thread`]; `LARP_RELAY_CORES=fast`,
+/// the default), they can stand there behind the title's threads for a
+/// processor while other cores idle, and the title hears that much later
+/// that the card is done. `LARP_RELAY_CORES=all` lets them run on any core.
+fn late_thread() {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    let all = *ALL.get_or_init(|| {
+        let all = relay_unbound(std::env::var("LARP_RELAY_CORES").ok().as_deref());
+        if all {
+            tracing::info!("submissions: the threads that land flights run on any core (LARP_RELAY_CORES=all)");
+        }
+        all
+    });
+    if all {
+        disable_thread_power_throttling();
+    } else {
+        frame_thread();
+    }
+}
+
 /// The lander ([`late`]): resets the host lists of landed flights and keeps
 /// them for reuse, as a queue does for the lists it ran
 /// (`crate::list::recycle`: descriptor slots, scratch chunks, allocator
@@ -10855,7 +10891,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
-    frame_thread();
+    late_thread();
     crate::allocators::on_a_reaper();
     let _mmcss = boost_mmcss_games();
     let mut landed = Vec::new();
@@ -10880,7 +10916,7 @@ fn lander() {
 /// away from a queue's own calls ([`late`]; it takes locks a waiter may
 /// hold). It never ends; the process ends it.
 fn late_helper() {
-    frame_thread();
+    late_thread();
     loop {
         {
             let mut line = line();
@@ -10969,7 +11005,7 @@ struct RelayFetch {
 /// lists is left to [`lander`], looking at what queues hold to
 /// [`late_helper`].
 fn relay_worker() {
-    frame_thread();
+    late_thread();
     let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
