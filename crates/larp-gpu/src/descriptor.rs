@@ -15,6 +15,8 @@ use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, T
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
 pub(crate) mod host;
+mod lent;
+pub(crate) mod room;
 mod setnames;
 pub(crate) mod stage;
 pub(crate) mod v2_fast;

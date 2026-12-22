@@ -3449,6 +3449,7 @@ impl Drop for State {
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::descriptor::room::given();
     }
 }
 
@@ -3480,6 +3481,7 @@ impl State {
         for (heap, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::descriptor::room::given();
         self.held.clear();
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
@@ -6927,6 +6929,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        crate::descriptor::room::given();
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -8272,11 +8275,31 @@ impl State {
     /// words are observed for a W11 profile ([`State::observe_uber`]).
     #[inline]
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let bound = self.bind_pipeline(list, p, compute);
+        // Once a command, however often it is bound: this advances the chain
+        // of the raw shadows.
+        let raw_shadow = if compute && crate::raw_shadows::armed() {
+            self.raw_chains.bind_pipeline(p)
+        } else {
+            crate::raw_shadows::Bound::default()
+        };
+        let bound = self.bind_pipeline(list, p, compute, &raw_shadow) || self.bind_again(list, p, compute, &raw_shadow);
         if bound && crate::uber_dump::enabled() {
             self.observe_uber(p, compute);
         }
         bound
+    }
+
+    /// A bind that was short of dynamic slots is made again as lists the card
+    /// has run give some back (`crate::descriptor::room`). One that failed for
+    /// another reason stays failed.
+    #[cold]
+    fn bind_again(&mut self, list: &HostList, p: &HostPipeline, compute: bool, raw_shadow: &crate::raw_shadows::Bound) -> bool {
+        use crate::descriptor::room;
+        room::take_short()
+            && room::again(|| {
+                let bound = self.bind_pipeline(list, p, compute, raw_shadow);
+                (bound || !room::take_short()).then_some(bound)
+            })
     }
 
     /// The PSO a command of `p` records with ([`HostPipeline::pso_for_roots`]):
@@ -8386,7 +8409,7 @@ impl State {
         }
     }
 
-    fn bind_pipeline(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    fn bind_pipeline(&mut self, list: &HostList, p: &HostPipeline, compute: bool, raw_shadow: &crate::raw_shadows::Bound) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
@@ -8416,13 +8439,8 @@ impl State {
         // Wave 12B: a program of the sun's or the lamps' shadows runs its raw version where its
         // group's chain goes raw for DLSS Ray Reconstruction (`crate::raw_shadows`): like the
         // twin, that differs from the pipeline in its code alone (same root signature), and takes
-        // precedence. Looked at only once Ray Reconstruction has upscaled a frame: until then
-        // this is one relaxed load per compute bind.
-        let raw_shadow = if compute && crate::raw_shadows::armed() {
-            self.raw_chains.bind_pipeline(p)
-        } else {
-            crate::raw_shadows::Bound::default()
-        };
+        // precedence. Looked at ([`State::bind`]) only once Ray Reconstruction has upscaled a
+        // frame: until then this is one relaxed load per compute bind.
         let (run_pso, run_unk) = match &raw_shadow.pso {
             Some(made) => (&made.pso, made.unk.as_ref()),
             None => self.uber_pso(p, compute),
@@ -8659,10 +8677,12 @@ impl State {
             STORES.set(true);
             if plan.lists && list_view.is_none() {
                 self.scratch.made = made;
-                once!(
-                    "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory, \
-                     no free slot or a refused upload)"
-                );
+                if !crate::descriptor::room::short() {
+                    once!(
+                        "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory \
+                         or a refused upload)"
+                    );
+                }
                 return false;
             }
             if fast_bind && plan.lists {
@@ -8804,7 +8824,9 @@ impl State {
                             .map(|(slot, bias)| (host.gpu_handle(slot), bias))
                         else {
                             self.scratch.made = made;
-                            once!("draw: dropped, no free dynamic descriptor slot for promoted table SRV");
+                            if !crate::descriptor::room::short() {
+                                once!("draw: dropped, a promoted table SRV could not be made");
+                            }
                             return false;
                         };
                         if shift_idx != 0xFF {
@@ -8832,7 +8854,9 @@ impl State {
                             &mut steady,
                         ) else {
                             self.scratch.made = made;
-                            once!("draw: dropped, no free dynamic descriptor slots for a bundle of promoted table SRVs");
+                            if !crate::descriptor::room::short() {
+                                once!("draw: dropped, a bundle of promoted table SRVs could not be made");
+                            }
                             return false;
                         };
                         let handle_ptr = host.gpu_handle(first).ptr;
@@ -8861,7 +8885,9 @@ impl State {
                             &mut unused_steady,
                         ) else {
                             self.scratch.made = made;
-                            once!("draw: dropped, no free dynamic descriptor slot for promoted table UAV");
+                            if !crate::descriptor::room::short() {
+                                once!("draw: dropped, a promoted table UAV could not be made");
+                            }
                             return false;
                         };
                         if shift_idx != 0xFF {
@@ -8887,7 +8913,9 @@ impl State {
                             &mut unused_steady,
                         ) else {
                             self.scratch.made = made;
-                            once!("draw: dropped, no free dynamic descriptor slots for a bundle of promoted table UAVs");
+                            if !crate::descriptor::room::short() {
+                                once!("draw: dropped, a bundle of promoted table UAVs could not be made");
+                            }
                             return false;
                         };
                         inc_promoted_more(UAV_BOUND, uav_bundle.entries.len() as u64);
@@ -12134,7 +12162,7 @@ impl State {
         {
             return Some(first);
         }
-        let (first, taken) = host.dynamic_batch(n, BUNDLE_SLOTS_AT_ONCE)?;
+        let (first, taken) = host.dynamic_bundle(n, BUNDLE_SLOTS_AT_ONCE)?;
         self.hold_bundle_batch(heap_key, first, n, taken);
         Some(first)
     }

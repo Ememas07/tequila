@@ -9378,6 +9378,13 @@ fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)])
     IN_AIR_SEQ.store(seq.wrapping_add(2), Ordering::Release);
 }
 
+/// Whether lists sent to the card have yet to give back what they hold
+/// (with [`late`]): they are on it, or landed and wait for the lander.
+pub(crate) fn flights_left() -> bool {
+    let line = line();
+    !line.idle() || !line.landed.is_empty()
+}
+
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {

@@ -201,8 +201,7 @@ struct Heap {
     /// shader-visible view heap), and how many staging slots there are.
     base: u32,
     slots: u32,
-    /// Slots never handed out start here.
-    next: Apart<AtomicU32>,
+    fresh: Fresh,
     /// The heap's table of raw view shifts (`super::host::write_shift`).
     shifts: Option<Arc<super::host::Shifts>>,
     /// Slots given back.
@@ -221,6 +220,54 @@ struct Heap {
 unsafe impl Send for Heap {}
 // SAFETY: as above.
 unsafe impl Sync for Heap {}
+
+/// The staging slots never handed out: where they start (low half) and end.
+/// In one word, so that a block and a loan never meet.
+struct Fresh(Apart<AtomicU64>);
+
+impl Fresh {
+    fn new(slots: u32) -> Self {
+        Self(Apart(AtomicU64::new(u64::from(slots) << 32)))
+    }
+
+    fn next(&self) -> u32 {
+        self.0.load(Relaxed) as u32
+    }
+
+    fn end(&self) -> u32 {
+        (self.0.load(Relaxed) >> 32) as u32
+    }
+
+    /// The first [`BLOCK`] of them, for a thread's views.
+    fn block(&self) -> Option<u32> {
+        let taken = self.0.fetch_update(Relaxed, Relaxed, |w| ((w >> 32) as u32 - w as u32 >= BLOCK).then(|| w + u64::from(BLOCK)));
+        taken.ok().map(|w| w as u32)
+    }
+
+    /// The last `n` of them, for good, if `spare` more are left for views.
+    fn lend(&self, n: u32, spare: u32) -> Option<u32> {
+        let at = |w: u64| ((w >> 32) as u32).checked_sub(n).filter(|&at| at >= (w as u32).saturating_add(spare));
+        let taken = self.0.fetch_update(Relaxed, Relaxed, |w| Some(u64::from(at(w)?) << 32 | u64::from(w as u32)));
+        taken.ok().and_then(at)
+    }
+}
+
+/// Fresh slots a loan leaves the region: an eighth of it, with less it is
+/// nearly full ([`pressed`]).
+const SPARE: u32 = 1 << 15;
+
+/// The last `n` slots of `from`'s staged region that no view had yet, no
+/// staging slots from now on (`super::lent`): the first one's index in the
+/// heap.
+pub(super) fn lend(from: &ID3D12DescriptorHeap, n: u32) -> Option<u32> {
+    let (base, _) = region_in(from)?;
+    Some(base + heap()?.fresh.lend(n, SPARE)?)
+}
+
+/// The most staging slots ever handed out, for the log.
+pub(super) fn handed_out() -> u32 {
+    heap().map_or(0, |h| h.fresh.next())
+}
 
 /// The region of the shader-visible view heap made first
 /// (`super::host::HostHeap::new`).
@@ -245,7 +292,7 @@ pub(super) fn use_region(
         shadow: shadow.clone(),
         cpu: cpu + base as usize * step as usize,
         step: step as usize,
-        next: Apart(AtomicU32::new(0)),
+        fresh: Fresh::new(slots),
         shifts,
         free: Apart(Mutex::new(Vec::new())),
         base,
@@ -2942,18 +2989,16 @@ impl Mine {
             self.slots.extend(free.drain(at..));
         }
         if self.slots.is_empty() {
-            let first = heap.next.fetch_add(BLOCK, Relaxed);
-            if first.checked_add(BLOCK).is_none_or(|end| end > heap.slots) {
-                heap.next.fetch_sub(BLOCK, Relaxed);
+            let Some(first) = heap.fresh.block() else {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
                     tracing::warn!(
-                        slots = heap.slots,
+                        slots = heap.fresh.end(),
                         "staged views: the staged region is full; views are made at single slots of their lists"
                     )
                 });
                 return None;
-            }
+            };
             self.slots.extend(first..first + BLOCK);
         }
         self.slots.pop()
@@ -3263,7 +3308,7 @@ fn idle_now(heap: Option<&Heap>, configured: u64, card: CardPressure) -> u64 {
         return PRESSED_IDLE_FRAMES;
     }
     match heap {
-        Some(h) if pressed(h.slots, h.next.load(Relaxed), || h.free.lock().unwrap_or_else(|e| e.into_inner()).len()) => {
+        Some(h) if pressed(h.fresh.end(), h.fresh.next(), || h.free.lock().unwrap_or_else(|e| e.into_inner()).len()) => {
             PRESSED_IDLE_FRAMES
         }
         _ => configured,
@@ -3659,7 +3704,7 @@ pub(crate) fn line(frames: f64) {
     let placed: usize =
         SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
-        (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
+        (h.fresh.next(), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.fresh.end())
     });
     let idle = idle_frames();
     let refused: u64 = c[N::Refused as usize..N::Refused as usize + 6].iter().sum();
@@ -3976,6 +4021,18 @@ pub(super) mod tests {
         assert!(exited.iter().all(|m| m.upgrade().is_none()));
         assert!(live.upgrade().is_some());
         sweep_mines(0, |_| panic!("a block was returned twice"));
+    }
+
+    #[test]
+    fn a_loan_takes_only_slots_no_block_had_and_none_after_it() {
+        let fresh = Fresh::new(64 * BLOCK);
+        assert_eq!((0..45).filter_map(|_| fresh.block()).last(), Some(44 * BLOCK));
+        assert_eq!(fresh.lend(16 * BLOCK, 4 * BLOCK), None);
+        assert_eq!(fresh.lend(65 * BLOCK, 0), None);
+        assert_eq!(fresh.lend(15 * BLOCK, 4 * BLOCK), Some(49 * BLOCK));
+        assert_eq!((fresh.next(), fresh.end()), (45 * BLOCK, 49 * BLOCK));
+        assert_eq!((0..9).filter_map(|_| fresh.block()).last(), Some(48 * BLOCK));
+        assert_eq!((fresh.next(), fresh.block(), fresh.lend(1, 0)), (49 * BLOCK, None, None));
     }
 
     #[test]

@@ -151,6 +151,9 @@ pub(crate) struct HostHeap {
     kept_title: AtomicSlotSet,
     /// Only one allocator has storage. Select it for the lifetime of this heap.
     fast_pool: Option<v2_fast::AtomicSlotPool>,
+    /// The slots of the staged region lent to bundles
+    /// ([`HostHeap::dynamic_bundle`]). None with the legacy allocator.
+    lent: Option<super::lent::Lent>,
     /// Legacy cursor and bitmap of dynamic slots held by outstanding lists.
     next: Mutex<DynamicSlots>,
     /// Dynamic slots (`index >= dynamic_base`) that currently hold a resource
@@ -1337,7 +1340,8 @@ const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
 ///
 /// Keep the long-standing split until peak use in demanding scenes is
 /// measured ([`note_singles_peak`]): moving slots from the staged region
-/// trades staged views for bundle room.
+/// trades staged views for bundle room. When these run low, bundles are lent
+/// what that region has not used (`super::lent`).
 const SINGLES: u32 = 1 << 17;
 
 /// The slots of the view heap made first that hold the staged views
@@ -1386,6 +1390,7 @@ fn note_singles_peak(used: u32, capacity: u32) {
             used,
             capacity,
             staged = STAGED,
+            staged_used = super::stage::handed_out(),
             "dynamic descriptor slots: new peak, {}% of the single slots in use",
             u64::from(used) * 100 / u64::from(capacity),
         );
@@ -1596,7 +1601,7 @@ impl HostHeap {
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let fast_pool = (!sampler && dynamic != 0 && v2_fast::env_enabled()).then(|| {
             let pool = v2_fast::AtomicSlotPool::new(dynamic);
-            assert!(pool.reserve(fixed));
+            assert!(pool.reserve(fixed + super::lent::held_back(dynamic)));
             pool
         });
         let h = HostHeap {
@@ -1635,6 +1640,7 @@ impl HostHeap {
             kept_dynamic: (0..if fast_pool.is_none() { (dynamic as usize).div_ceil(64) } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            lent: fast_pool.as_ref().and_then(|_| super::lent::Lent::new(dynamic)),
             fast_pool,
             strides,
             shifts,
@@ -2728,9 +2734,55 @@ impl HostHeap {
         self.dynamic_batch(n, n).map(|(first, _)| first)
     }
 
-    /// Acquire one contiguous range. A failed speculative batch isn't a dropped
-    /// draw. Retry the exact request if the larger range was unavailable.
+    /// Acquire one contiguous range, `preferred` slots or at least `n`.
     pub(crate) fn dynamic_batch(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
+        self.batch(n, preferred).or_else(|| self.refused(n))
+    }
+
+    /// [`HostHeap::dynamic_batch`] for a promoted bundle. With few slots left
+    /// it takes exactly `n` of the lent ones, and those left go to single
+    /// views, which fit nowhere else (`super::lent`).
+    pub(crate) fn dynamic_bundle(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
+        let low = matches!((&self.fast_pool, &self.lent), (Some(pool), Some(lent)) if lent.low(pool.free()));
+        super::lent::bundle(low, || self.batch(n, preferred), || self.take_lent(n)).or_else(|| self.refused(n))
+    }
+
+    fn take_lent(&self, n: u32) -> Option<(u32, u32)> {
+        let at = self.lent.as_ref()?.take(n, || {
+            let first = super::stage::lend(&self.heap, super::lent::LOAN);
+            tracing::info!(
+                slots = first.map_or(0, |_| super::lent::LOAN),
+                staged_used = super::stage::handed_out(),
+                "dynamic descriptor slots: few left, or LARP_DESC_LEND=always: the staged region lends slots to bundles"
+            );
+            first
+        })?;
+        Some((at, n))
+    }
+
+    /// No run of `n` slots is free: the bind that asked for it waits for some
+    /// (`super::room`), or its draw is left out. Said at the first and at each
+    /// doubling: one such draw and thousands a minute are not the same.
+    #[cold]
+    fn refused(&self, n: u32) -> Option<(u32, u32)> {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        super::room::note_short();
+        let refused = REFUSED.fetch_add(1, Relaxed) + 1;
+        if refused.is_power_of_two() {
+            let free = self.fast_pool.as_ref().map_or_else(
+                || self.next.lock().unwrap_or_else(|e| e.into_inner()).free,
+                v2_fast::AtomicSlotPool::free,
+            );
+            let (lent, lent_free) = self.lent.as_ref().map_or((0, 0), super::lent::Lent::slots);
+            tracing::warn!(refused, n, free, capacity = self.dynamic, lent, lent_free, "dynamic descriptor slots: no free run");
+        }
+        None
+    }
+
+    /// A failed speculative batch isn't a dropped draw. Retry the exact
+    /// request if the larger range was unavailable.
+    fn batch(&self, n: u32, preferred: u32) -> Option<(u32, u32)> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
@@ -2763,8 +2815,6 @@ impl HostHeap {
             note_singles_peak(used, self.dynamic);
         }
         let Some((first, n)) = taken else {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, free, capacity = self.dynamic, "dynamic descriptor slots: no free run"));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -2777,6 +2827,8 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(free);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = free;
         Some((self.dynamic_base + first, n))
     }
 
@@ -3246,6 +3298,9 @@ impl HostHeap {
         let start = at as usize;
         let end = at.saturating_add(n).min(self.dynamic) as usize;
         if start >= end {
+            if let Some(lent) = &self.lent {
+                lent.give(first, n);
+            }
             return;
         }
         let old = if let Some(pool) = &self.fast_pool {
