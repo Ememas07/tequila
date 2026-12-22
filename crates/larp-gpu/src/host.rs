@@ -2634,6 +2634,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
     PREWARMED.call_once(|| {
         crate::query::prewarm(8);
         crate::detile_gpu::prewarm();
+        crate::indirect::prewarm();
         crate::allocators::prewarm();
     });
     Ok(())

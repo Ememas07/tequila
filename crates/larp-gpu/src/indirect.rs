@@ -380,6 +380,18 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+/// Compiles the clamp before the title runs, on a thread of its own. Made at
+/// the first indirect execution, it held every recording thread that came to
+/// one for 40 to 150 ms. One that comes meanwhile waits for the rest.
+pub(crate) fn prewarm() {
+    let spawned = std::thread::Builder::new().name("larp-clamp".into()).spawn(|| {
+        clamp();
+    });
+    if let Err(e) = spawned {
+        tracing::debug!(error = %e, "argument clamp: made at its first use");
+    }
+}
+
 /// The clamp's pipeline: one of our own that any run can make, for what
 /// the host says of itself in a pipeline's cached blob
 /// (`crate::pipeline::blobs`).

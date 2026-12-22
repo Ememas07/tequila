@@ -3902,10 +3902,29 @@ fn donate_priority(p: &Pending, slots: &[WorkerSlot], level: i32) {
     let Some(slot) = slots.get(index) else { return };
     slot.boost_if_epoch_with(epoch, false, |handle, _, _| {
         // SAFETY: the registration keeps the duplicate alive under the slot lock.
-        handle != 0 && unsafe {
+        let raised = handle != 0 && unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(handle as _, level) != 0
+        };
+        if raised {
+            lend_all_cores(handle);
         }
+        raised
     });
+}
+
+/// Lifts a worker's in-play selection of the slower cores
+/// (`crate::host::background_thread`) while a draw waits, or will wait, for
+/// what it compiles: raised priority alone left the title's thread standing
+/// behind a compile on an E-core. `handle` 0 is the calling thread. Its own
+/// guard puts the selection back ([`PipelineOwnerGuard`]).
+fn lend_all_cores(handle: usize) -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    // SAFETY: the pseudo-handle, or a registration's duplicate kept alive by
+    // the slot lock. No sets and a count of zero clear the selection.
+    unsafe {
+        let thread = if handle == 0 { GetCurrentThread() } else { handle as _ };
+        SetThreadSelectedCpuSets(thread, std::ptr::null(), 0) != 0
+    }
 }
 
 struct PipelineOwnerGuard<'a> {
@@ -3913,6 +3932,8 @@ struct PipelineOwnerGuard<'a> {
     slot: &'a WorkerSlot,
     token: u64,
     bulk: bool,
+    /// The worker compiles this one on any core ([`lend_all_cores`]).
+    all_cores: bool,
     current_bulk: &'a mut Option<bool>,
 }
 
@@ -3923,7 +3944,7 @@ impl<'a> PipelineOwnerGuard<'a> {
     ) -> Self {
         let token = pack_owner(index, slot.begin_recording());
         p.owner.store(token, Ordering::SeqCst);
-        Self { p, slot, token, bulk, current_bulk }
+        Self { p, slot, token, bulk, all_cores: false, current_bulk }
     }
 
     fn prepare(&mut self) {
@@ -3933,10 +3954,18 @@ impl<'a> PipelineOwnerGuard<'a> {
         if *current_bulk != Some(self.bulk) {
             self.slot.if_unboosted(|| sync_worker_priority(self.bulk, current_bulk));
         }
+        // A draw with one of these waits in full however long it takes, so
+        // it starts on the fast cores, at the background priority.
+        if !self.bulk && self.p.blocks_draw() {
+            self.all_cores = lend_all_cores(0);
+        }
         if !self.bulk && self.p.blocking.load(Ordering::SeqCst) != 0
             && let Some((_, epoch)) = unpack_owner(self.token)
         {
-            self.slot.boost_if_epoch_with(epoch, true, |_, _, _| set_compile_priority(BOOST_MAKER_LEVEL));
+            self.slot.boost_if_epoch_with(epoch, true, |_, _, _| {
+                self.all_cores |= lend_all_cores(0);
+                set_compile_priority(BOOST_MAKER_LEVEL)
+            });
         }
     }
 }
@@ -3955,11 +3984,15 @@ impl Drop for PipelineOwnerGuard<'_> {
         self.slot.end_recording();
         // A donation can beat prepare() after a bulk transition. The restored
         // baseline then belongs to this job, not to the cached worker mode.
-        if self.slot.is_boosted() {
-            *self.current_bulk = None;
-        }
+        let raised = self.slot.is_boosted();
         let baseline = if self.bulk { 0 } else { -1 };
         self.slot.ensure_normal_with(|_, _, _| set_compile_priority(baseline));
+        if raised || self.all_cores {
+            // Forget the background selection a donation cleared, so the
+            // worker's next look at its priority makes it again.
+            crate::host::background_thread(false);
+            *self.current_bulk = None;
+        }
     }
 }
 
@@ -5855,6 +5888,65 @@ mod tests {
             assert_eq!(p.blocking.load(Ordering::Acquire), 0);
             // SAFETY: querying the calling thread.
             assert_eq!(unsafe { GetThreadPriority(GetCurrentThread()) }, -1);
+        }).join().unwrap();
+    }
+
+    /// How many processors the calling thread selects (0: any).
+    fn selected_cpu_sets() -> u32 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadSelectedCpuSets};
+        let (mut ids, mut count) = ([0u32; 64], 0u32);
+        // SAFETY: the array holds as many ids as said, and outlives the call.
+        assert_ne!(unsafe { GetThreadSelectedCpuSets(GetCurrentThread(), ids.as_mut_ptr(), 64, &mut count) }, 0);
+        count
+    }
+
+    fn select_one_cpu_set() {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetThreadSelectedCpuSets};
+        // SAFETY: the buffer's true size is passed, and the first record is
+        // read only after the call filled it.
+        unsafe {
+            let mut sets = [std::mem::zeroed::<SYSTEM_CPU_SET_INFORMATION>(); 256];
+            let mut len = 0;
+            let size = std::mem::size_of_val(&sets) as u32;
+            assert_ne!(GetSystemCpuSetInformation(sets.as_mut_ptr(), size, &mut len, GetCurrentProcess(), 0), 0);
+            let id = sets[0].Anonymous.CpuSet.Id;
+            assert_ne!(SetThreadSelectedCpuSets(GetCurrentThread(), &id, 1), 0);
+        }
+        assert_eq!(selected_cpu_sets(), 1);
+    }
+
+    #[test]
+    fn a_compile_a_draw_stands_at_runs_on_any_core() {
+        std::thread::spawn(|| {
+            let slots = [WorkerSlot::new()];
+            let _registered = slots[0].register_current_thread();
+            let mut current = Some(false);
+            // Nothing waits: it stays where the background work goes.
+            select_one_cpu_set();
+            let p = Arc::new(Pending::new(Vec::new(), None));
+            let mut job = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, false, &mut current);
+            job.prepare();
+            drop(job);
+            assert_eq!((selected_cpu_sets(), current), (1, Some(false)));
+            // A draw that comes to wait in the middle of the compile.
+            let mut job = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, false, &mut current);
+            job.prepare();
+            donate_priority(&p, &slots, BOOST_MAKER_LEVEL);
+            assert_eq!(selected_cpu_sets(), 0);
+            drop(job);
+            // The next look at the priority selects the background's again.
+            assert_eq!(current, None);
+            // One that waited before the worker took it.
+            current = Some(false);
+            select_one_cpu_set();
+            let waiting = BlockingWait::enter(&p);
+            let mut job = PipelineOwnerGuard::begin(p.clone(), &slots[0], 0, false, &mut current);
+            job.prepare();
+            assert_eq!(selected_cpu_sets(), 0);
+            drop(waiting);
+            drop(job);
+            assert_eq!(current, None);
         }).join().unwrap();
     }
 
