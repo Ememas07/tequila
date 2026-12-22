@@ -115,6 +115,13 @@ const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_
 const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
+/// The state the HUD-less picture for Streamline is in between lists, and at
+/// the present, where Streamline may read it itself ([`tags_last`]): without
+/// the pixel shader's part of [`PICTURE_REST`], which a compute queue cannot
+/// take it out of.
+const HUDLESS_REST: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
 const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -592,6 +599,34 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
     idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
 }
 
+impl Drop for InputCopies {
+    /// Streamline may still read them for the last present ([`tags_last`]):
+    /// they go behind everything the title has sent since.
+    fn drop(&mut self) {
+        crate::host::retire(self.depth.clone());
+        crate::host::retire(self.vectors.clone());
+    }
+}
+
+/// Opt-in `LARP_SL_TAGS_LAST=1`: Streamline reads our copies of the depth,
+/// the motion vectors and the HUD-less picture themselves at the present, as
+/// its guide asks for (`eValidUntilPresent`), instead of a copy of its own of
+/// each, whole, on every frame, of which it keeps two frames' worth (177 MB
+/// at 2960x1664 to 4K). Ours keep their contents that long: the next write to
+/// any of them is on the graphics queue behind this present, and that queue
+/// waits at a present until the frames made for it are done
+/// (`DLSSGQueueParallelismMode::eBlockPresentingClientQueue`, the default).
+fn tags_last() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::renderopt::enabled("LARP_SL_TAGS_LAST"))
+}
+
+/// A list of the compute queue has written input copies of ours, or one may
+/// have, unseen (its lists are told only by a type of their own,
+/// `crate::queues::async_compute`): the copies' next write is then not known
+/// to be behind the present ([`tags_last`]).
+static COPIED_ON_COMPUTE: AtomicBool = AtomicBool::new(false);
+
 /// Inputs by title list until submission, or `None` if the upscale or
 /// the input copy failed.
 static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
@@ -869,6 +904,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     record_textures(&list.list, &restore);
     list.hold(Box::new(copies.clone()));
+    if list.compute || !crate::queues::async_compute() {
+        COPIED_ON_COMPUTE.store(true, Relaxed);
+    }
     COPIED.fetch_add(1, Relaxed);
     // COPIED resets at each diagnostics report and cannot identify a frame.
     static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -1504,8 +1542,12 @@ impl Presenting {
         done
     }
 
+    // Streamline may still read the HUD-less picture for the last present
+    // ([`tags_last`]), which our own fence does not tell.
     fn release_images(&mut self) {
-        self.pictures = None;
+        if let Some(pictures) = self.pictures.take() {
+            crate::host::retire(pictures);
+        }
         self.warp_field = None;
         retire_stretched(&mut self.stretched, crate::host::retire);
     }
@@ -1757,7 +1799,8 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let streamline = self.owner == Generator::Dlss;
+        let kept = texture(&desc, if streamline { HUDLESS_REST } else { PICTURE_REST })?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -1771,8 +1814,11 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
-            self.retire(Box::new(old));
+        match self.pictures.replace(made.clone()) {
+            // (As in `release_images`.)
+            Some(old) if streamline => crate::host::retire(old),
+            Some(old) => self.retire(Box::new(old)),
+            None => {}
         }
         Some(made)
     }
@@ -2505,7 +2551,7 @@ fn streamline_off() {
 
 /// The HUD-less picture for Streamline where the title's picture is
 /// stretched to the window: a render target of the window's size and
-/// format, in [`PICTURE_REST`] between uses, made again when either changes.
+/// format, in [`HUDLESS_REST`] between uses, made again when either changes.
 fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
     if let Some((t, w, f)) = side.stretched.as_ref()
         && *w == window
@@ -2524,11 +2570,11 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
         Flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         ..Default::default()
     };
-    let t = texture(&desc, PICTURE_REST)?;
-    // The one made before may still be read by lists in flight.
-    if let Some((old, _, _)) = side.stretched.replace((t.clone(), window, format.0)) {
-        side.retire(Box::new(old));
-    }
+    let t = texture(&desc, HUDLESS_REST)?;
+    // The one made before may still be read by lists in flight, and by
+    // Streamline behind them.
+    retire_stretched(&mut side.stretched, crate::host::retire);
+    side.stretched = Some((t.clone(), window, format.0));
     Some(t)
 }
 
@@ -2712,6 +2758,7 @@ fn streamline_frame(
         sl_stretched(p, window, format)
     };
     let stretch = size != window;
+    let inputs_last = tags_last() && !COPIED_ON_COMPUTE.load(Relaxed);
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
     let has_ui_plane = !over.is_empty();
@@ -2740,9 +2787,9 @@ fn streamline_frame(
                 if stretch {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    list.ResourceBarrier(&[transition(kept, HUDLESS_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
                     crate::planes::record(host, list, kept, window, format, &shown.texture, format, false);
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_RENDER_TARGET, HUDLESS_REST)]);
                     crate::barriers::record_textures(list, &unread);
                 } else {
                     let target = path.and_then(|path| {
@@ -2796,9 +2843,9 @@ fn streamline_frame(
                         Default::default()
                     };
                     crate::barriers::record_textures(list, &read);
-                    list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.ResourceBarrier(&[transition(kept, HUDLESS_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     list.CopyResource(kept, fw_src.unwrap_or(&shown.texture));
-                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
+                    list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, HUDLESS_REST)]);
                     crate::barriers::record_textures(list, &unread);
                     if fw_src.is_some() {
                         warped_for_present = Some(kept.clone());
@@ -2807,8 +2854,9 @@ fn streamline_frame(
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
-        // ONLY_VALID_NOW tags belong to this frame token and recording.
-        // Reusing a texture does not carry its contents across frames.
+        // Tags belong to this frame token (and those that do not last to
+        // this recording). Reusing a texture does not carry its contents
+        // across frames.
         let _zone = larp_tracy::zone!("frame generation: slSetTagForFrame");
         tagged = crate::streamline::tag(
             frame,
@@ -2817,21 +2865,25 @@ fn streamline_frame(
                 texture: &inputs.copies.depth,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.render[0], inputs.render[1]),
+                lasts: inputs_last,
             },
             crate::streamline::Tag {
                 texture: &inputs.copies.vectors,
                 state: INPUT_REST.0 as u32,
                 extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
+                lasts: inputs_last,
             },
             hudless.as_ref().map(|kept| crate::streamline::Tag {
                 texture: kept,
-                state: PICTURE_REST.0 as u32,
+                state: HUDLESS_REST.0 as u32,
                 extent: extent(window[0], window[1]),
+                lasts: tags_last(),
             }),
             field.as_ref().filter(|_| field_recorded).map(|f| crate::streamline::Tag {
                 texture: &f.texture,
                 state: crate::framewarp::field::REST.0 as u32,
                 extent: extent(f.size[0], f.size[1]),
+                lasts: false,
             }),
         );
     }, |_| true);
@@ -2963,6 +3015,7 @@ fn streamline_frame(
                 presented_each = presented,
                 most_generated = most,
                 hudless = has_hudless,
+                tags_last = inputs_last,
                 color_buffers_hdr = color_buffers_hdr(format),
                 grace_held = SL_GRACE_HELD.load(Relaxed),
                 rearm_held = SL_REARM_HELD.load(Relaxed),
@@ -3251,6 +3304,19 @@ mod tests {
         assert!(Arc::ptr_eq(&retired[0], &in_flight));
         drop(retired);
         assert_eq!(Arc::strong_count(&in_flight), 1);
+    }
+
+    // Streamline may take what it is given out of its state of rest on a
+    // compute queue, which knows no pixel shader state.
+    #[test]
+    fn what_streamline_reads_rests_where_any_queue_takes_it() {
+        use super::*;
+        for rest in [INPUT_REST, HUDLESS_REST] {
+            assert_ne!(rest.0 & D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0, 0);
+            assert_eq!(rest.0 & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0, 0);
+        }
+        // The present copies a warped picture out of it as it rests.
+        assert_ne!(HUDLESS_REST.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0, 0);
     }
 
     #[test]

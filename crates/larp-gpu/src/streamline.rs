@@ -84,6 +84,15 @@ const BUFFER_DISTORTION: u32 = 50;
 /// the list it is tagged with.
 const ONLY_VALID_NOW: u32 = 0;
 
+/// `ResourceLifecycle::eValidUntilPresent`: Streamline keeps a reference to
+/// the resource and reads it itself at the present, in the state tagged.
+const VALID_UNTIL_PRESENT: u32 = 1;
+
+/// How long a tagged resource keeps its contents ([`Tag::lasts`]).
+const fn lifecycle(lasts: bool) -> u32 {
+    if lasts { VALID_UNTIL_PRESENT } else { ONLY_VALID_NOW }
+}
+
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
 
@@ -1133,6 +1142,10 @@ pub(crate) struct Tag<'a> {
     pub texture: &'a ID3D12Resource,
     pub state: u32,
     pub extent: Extent,
+    /// It keeps its contents and `state` until the frames made from it at
+    /// the present are done: Streamline reads it there instead of copying
+    /// it now.
+    pub lasts: bool,
 }
 
 /// Whether a texture `width` x `height` holds a non-empty `extent`: a tag
@@ -1154,7 +1167,8 @@ impl Tag<'_> {
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there. Depth or motion vectors that cannot be tagged are not
+/// copies each there, but for those that last ([`Tag::lasts`]). Depth or
+/// motion vectors that cannot be tagged are not
 /// given at all (false: the caller has DLSS-G off for the present, so
 /// Streamline never looks for a `kBufferTypeDepth` or
 /// `kBufferTypeMotionVectors` the frame lacks); an optional input that
@@ -1198,10 +1212,10 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         }
     };
     let mut inputs = [
-        Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
-        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
-        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
-        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
+        Some((resource(&depth), BUFFER_DEPTH, depth.extent, depth.lasts)),
+        Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent, vectors.lasts)),
+        hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent, h.lasts)),
+        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent, d.lasts)),
     ];
     let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
@@ -1211,12 +1225,12 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         extent: Extent::default(),
     });
     let mut count = 0usize;
-    for (r, kind, extent) in inputs.iter_mut().flatten() {
+    for (r, kind, extent, lasts) in inputs.iter_mut().flatten() {
         tags[count] = ResourceTag {
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
             resource: r,
             kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
+            lifecycle: lifecycle(*lasts),
             extent: *extent,
         };
         count += 1;
@@ -1556,6 +1570,13 @@ mod tests {
         assert!(dlssg_result_ok(RESULT_WARN_OUT_OF_VRAM));
         assert!(!dlssg_result_ok(24)); // eErrorExceptionHandler
         assert!(!dlssg_result_ok(1));
+    }
+
+    #[test]
+    fn only_a_tag_that_lasts_is_read_at_the_present() {
+        use super::lifecycle;
+        // sl_core_types.h: eOnlyValidNow 0, eValidUntilPresent 1.
+        assert_eq!([lifecycle(false), lifecycle(true)], [0, 1]);
     }
 
     #[test]
