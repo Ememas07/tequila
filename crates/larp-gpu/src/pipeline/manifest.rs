@@ -397,6 +397,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_HEAPS_FIT",
     "LARP_DISCARD_ZERO",
     "LARP_EXPOSURE_UAV_BARRIER",
+    "LARP_HAIR_SNAPSHOT",
     // Wave 13C (LMB v0.7.0) + Wave A runtime-only switches (none change a pipeline description).
     "LARP_GATHER_BARRIERS",
     // How many groups a dispatch asks, not the program they run.

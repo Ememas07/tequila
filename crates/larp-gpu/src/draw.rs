@@ -10156,6 +10156,7 @@ impl State {
             return;
         }
         self.observe_rr_dispatch(list, p);
+        self.note_hair_tables(p);
         let asked = [x, y, z];
         let groups = if threads { groups_of(p, asked) } else { asked };
         // Past D3D12's 65,535 groups a dimension the device is removed
@@ -11121,6 +11122,17 @@ impl State {
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
+        }
+    }
+
+    /// The compute program of `p`, just bound, may read the hair's tables:
+    /// their textures are remembered (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        let Some(stage) = p.stages.first() else { return };
+        for &(table, dwords) in crate::hairtables::views(&stage.shader.hash) {
+            if let Some(texture) = self.resolve_table_resource(true, 0, dwords) {
+                crate::hairtables::note(table, texture);
+            }
         }
     }
 
@@ -15292,6 +15304,7 @@ impl State {
         }
         if exec_kind == DISPATCH {
             self.observe_rr_dispatch(list, p);
+            self.note_hair_tables(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
