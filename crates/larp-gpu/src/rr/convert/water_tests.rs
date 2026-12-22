@@ -331,8 +331,17 @@ fn run(steps: &[Step]) -> Option<(Vec<Seen>, u32)> {
     }
 }
 
+/// Runs `test` in a process of its own (`true`: it did, and passed). The software device, one for the whole process, reads a
+/// null pointer now and then when these lists run beside another test's, which ended the whole test program.
+fn alone(test: &str) -> bool {
+    crate::texevents::registry_tests::run_isolated(&format!("rr::convert::water_tests::{test}"))
+}
+
 #[test]
 fn water_in_front_has_guides_of_its_own() {
+    if alone("water_in_front_has_guides_of_its_own") {
+        return;
+    }
     // In whole tiles and in those the picture's edges cut.
     let places = [(3, 2), (8, 0), (19, 0), (0, 11), (19, 11)];
     let mut alike = Water::at(&places, ALIKE);
@@ -374,6 +383,9 @@ fn water_in_front_has_guides_of_its_own() {
 
 #[test]
 fn water_is_used_once_and_only_by_its_own_frame() {
+    if alone("water_is_used_once_and_only_by_its_own_frame") {
+        return;
+    }
     let place = [(3, 2), (19, 11)];
     let water = || Water::at(&place, ALIKE);
     let Some((seen, last)) = run(&[
@@ -408,6 +420,9 @@ fn water_is_used_once_and_only_by_its_own_frame() {
 
 #[test]
 fn the_water_takes_the_roughness_the_titles_pass_adds() {
+    if alone("the_water_takes_the_roughness_the_titles_pass_adds") {
+        return;
+    }
     let mut water = Water::at(&[(1, 1), (2, 1), (3, 1)], ALIKE);
     water.surface[1][1][3] = 0;
     water.surface[1][3][3] = 63;
@@ -419,6 +434,9 @@ fn the_water_takes_the_roughness_the_titles_pass_adds() {
 
 #[test]
 fn without_a_buffer_the_pass_says_only_whether_water_is_in_view() {
+    if alone("without_a_buffer_the_pass_says_only_whether_water_is_in_view") {
+        return;
+    }
     let Some((seen, last)) = run(&[Step::Convert(5), Step::Look(6, 3), Step::Look(7, 0), Step::Convert(7)]) else { return };
     assert!(seen[1].changed(&seen[0]).is_empty());
     assert_eq!(last, 6);

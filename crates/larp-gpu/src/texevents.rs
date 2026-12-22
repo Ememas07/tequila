@@ -7455,7 +7455,7 @@ pub mod mips {
 }
 
 #[cfg(test)]
-mod registry_tests {
+pub(crate) mod registry_tests {
     use super::*;
 
     #[test]
@@ -7492,7 +7492,7 @@ mod registry_tests {
 
     /// Runs `test` alone in a child process (returning `true` in the parent)
     /// so global `QUEUE` / `REGISTRY` state cannot race sibling tests.
-    fn run_isolated(test: &str) -> bool {
+    pub(crate) fn run_isolated(test: &str) -> bool {
         const CHILD: &str = "LARP_TEXEVENTS_ISOLATED_TEST";
         if std::env::var_os(CHILD).is_some() {
             return false;
@@ -8198,6 +8198,10 @@ mod registry_tests {
 
     #[test]
     fn concurrent_holds_teardown_and_freed_slot_reuse() {
+        // (Another test's host may drain the queue meanwhile and keep a part of the textures for lists it never ends.)
+        if run_isolated("texevents::registry_tests::concurrent_holds_teardown_and_freed_slot_reuse") {
+            return;
+        }
         let address = crate::mips::HANDLE | 0x200_0b01;
         let ready = slot_texture(address, true);
         let pending = slot_texture(address + 1, false);
