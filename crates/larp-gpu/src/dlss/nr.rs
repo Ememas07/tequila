@@ -682,6 +682,13 @@ struct Pass {
 
 const SHADER: &str = include_str!("nr/shader.hlsl");
 
+/// `LARP_NR_ENCODE_ONE_TAP=0`: the encode pass takes its four taps at the
+/// picture's own size too, where they are all the same pixel.
+fn encode_one_tap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_NR_ENCODE_ONE_TAP"))
+}
+
 /// The shader's constants, as its `Params`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2122,7 +2129,10 @@ fn apply(
                 slot,
                 [picture_view, None, None],
                 (proxy, PROXY_FORMAT),
-                &constants,
+                &Constants {
+                    same_size: u32::from(work == size && encode_one_tap()),
+                    ..constants
+                },
                 work,
             );
             list.ResourceBarrier(&[transition(
@@ -2933,6 +2943,20 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("neural rendering's shader failed to compile: {e}"));
         assert!(code.len() > 64, "bytecode unexpectedly tiny");
+    }
+
+    #[test]
+    fn at_the_same_size_the_four_taps_are_the_pixel_and_their_mean_its_value() {
+        // As the encode pass places them, with a span of one.
+        for x in 0..16384_u32 {
+            let centre = (x as f32 + 0.5) * 1.0;
+            assert_eq!([-0.25, 0.25].map(|o| (centre + o).floor() as u32), [x, x]);
+        }
+        // As it sums them. The exponent changes nothing.
+        for bits in (0x3f00_0000..0x3f80_0000_u32).step_by(7) {
+            let v = f32::from_bits(bits);
+            assert_eq!((0.0 + v + v + v + v) * 0.25, v);
+        }
     }
 
     #[test]

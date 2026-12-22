@@ -130,8 +130,14 @@ void encode_pass(uint2 tid) {
     if (tid.x >= g_work_w || tid.y >= g_work_h) {
         return;
     }
+    // At the same size the four taps below are all this pixel, and the mean
+    // of four equal values is the value, to the bit.
+    if (g_same_size != 0) {
+        g_dst[tid] = float4(linear_to_srgb(to_proxy(decode(load_src(int2(tid)).rgb))), 1.0);
+        return;
+    }
     // Four taps across the pixel's footprint in the picture, averaged in
-    // the proxy's linear light; at the same size all four are the pixel.
+    // the proxy's linear light.
     float2 span = float2((float)g_src_w / (float)g_work_w, (float)g_src_h / (float)g_work_h);
     float2 centre = (float2(tid) + 0.5) * span;
     float3 sum = float3(0.0, 0.0, 0.0);
