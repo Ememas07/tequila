@@ -185,6 +185,14 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     MADE.get_or_init(|| make_for_device(device)).as_ref()
 }
 
+/// Makes the pass and its heaps ahead of the first dispatch
+/// (`super::make_ahead`); the copies wait for its inputs.
+pub(super) fn make_ahead(device: &ID3D12Device) {
+    if enabled() && pass(device).is_some() {
+        _ = acquire_heap(device);
+    }
+}
+
 /// The float view format of a texture that can hold a NaN, or `None`.
 pub(super) fn float_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format {

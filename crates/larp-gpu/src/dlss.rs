@@ -45,7 +45,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -1215,6 +1215,9 @@ struct Context {
     max_upscale: [u32; 2],
     feature: Mutex<FeatureSlot>,
     rr_feature: Mutex<FeatureSlot>,
+    /// The feature in `rr_feature` was made ahead ([`make_ahead`]), and no
+    /// dispatch has taken it yet.
+    rr_ahead: AtomicBool,
     dispatches: AtomicU64,
     last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1393,6 +1396,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::default(),
         rr_feature: Mutex::default(),
+        rr_ahead: AtomicBool::new(false),
         dispatches: AtomicU64::new(0),
         last_rr: Mutex::new(None),
         fsr,
@@ -1412,8 +1416,12 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         crate::rr::make_ahead();
         menu::make_ahead();
     }
+    let ctx = Arc::new(ctx);
+    if upscaler == DLSS && crate::enabled_by_default("LARP_UPSCALER_AHEAD") {
+        make_ahead(&ctx);
+    }
     // SAFETY: the title's slot for the context.
-    unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
+    unsafe { context.write(Arc::into_raw(ctx).cast_mut().cast()) };
     OPEN.fetch_add(1, Relaxed);
     code
 }
@@ -1429,9 +1437,9 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    let mut ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
-    for slot in [&mut ctx.feature, &mut ctx.rr_feature] {
-        if let Some(feature) = slot.get_mut().unwrap_or_else(|e| e.into_inner()).feature.take() {
+    let ctx = unsafe { Arc::from_raw(ctx.cast_const().cast::<Context>()) };
+    for slot in [&ctx.feature, &ctx.rr_feature] {
+        if let Some(feature) = take_feature(slot) {
             retire_feature(feature);
         }
     }
@@ -1445,6 +1453,145 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     OPEN.fetch_sub(1, Relaxed);
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
     FFX_OK
+}
+
+/// The slot's feature, for a context that goes. None if a thread is making
+/// one ahead ([`feature_ahead`]): no dispatch has used that one, and it goes
+/// with that thread's share of the context.
+fn take_feature<T>(slot: &Mutex<FeatureSlot<T>>) -> Option<Arc<T>> {
+    match slot.try_lock() {
+        Ok(mut slot) => slot.feature.take(),
+        Err(TryLockError::Poisoned(e)) => e.into_inner().feature.take(),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// What must be free on the card for a feature to be made ahead: it takes
+/// some 0.8 GB at an output of 3840x2160, beside what the title is loading.
+const AHEAD_ROOM: u64 = 2 << 30;
+
+/// Whether the card has [`AHEAD_ROOM`]. Unknown figures: it has not.
+fn room_ahead(figures: Option<crate::cardmem::Figures>) -> bool {
+    figures.is_some_and(|f| f.budget != 0 && f.budget.saturating_sub(f.used) >= AHEAD_ROOM)
+}
+
+/// What the context's dispatches ask for while the title renders at the
+/// largest size it made the context for, and gives an exposure texture or
+/// leaves the exposure to DLSS by the context's flag.
+fn request_ahead(
+    console: Console,
+    native_output: Option<(u32, u32)>,
+    flags: u32,
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
+) -> FeatureRequest {
+    feature_request(console, native_output, max_render, max_render, max_upscale, flags & FFX_AUTO_EXPOSURE != 0)
+}
+
+/// Makes what the context's first dispatch would stop for, on a thread of
+/// its own: Ray Reconstruction's feature with Super Resolution's as its
+/// standby, or the latter alone, and the pipelines of the passes around them.
+/// The title makes its context as it begins to load, 14 to 39 s before the
+/// first frame of the world, and some 3 s before the next one after a change
+/// of its render size; that frame's list stood 205 ms at the dispatch while
+/// all this was made. The features are the ones the dispatch would make. One
+/// that asks for another (a smaller render size) makes it as before, as does
+/// one that finds none. `LARP_UPSCALER_AHEAD=0` leaves all of it to the
+/// dispatch.
+fn make_ahead(ctx: &Arc<Context>) {
+    let ctx = Arc::clone(ctx);
+    let begun = crate::pipeline::worker_builder().name("larp-dlss-ahead".into()).spawn(move || {
+        let (Some(ngx), Some(host)) = (NGX.get(), crate::host::host()) else { return };
+        let started = Instant::now();
+        let native_output = BUDGETED_OUTPUT.get().copied().filter(|_| f32::from_bits(selection() as u32) == 1.0);
+        let sr = request_ahead(crate::console::current(), native_output, ctx.flags, ctx.max_render, ctx.max_upscale);
+        let rr = crate::rr::ready().then(crate::rr::packed).flatten().map(|packed| FeatureRequest { packed: Some(packed), ..sr });
+        let first = room_ahead(crate::cardmem::fresh_figures()) && feature_ahead(host, ngx, &ctx, rr.unwrap_or(sr));
+        // The standby under the first dispatch's own conditions.
+        let keep = keep_sr_with_rr();
+        let standby = first
+            && rr.is_some()
+            && keep != Some(false)
+            && (keep == Some(true) || sr_room_now(ctx.max_render, ctx.max_upscale) == SrRoom::Resident)
+            && crate::enabled_by_default("LARP_RR_PREWARM_SR")
+            && crate::cardmem::fresh_figures()
+                .is_some_and(|m| should_prewarm_sr(m.budget, m.used, Instant::now(), &SR_BACKOFF))
+            && feature_ahead(host, ngx, &ctx, sr);
+        let features_ms = started.elapsed().as_secs_f64() * 1e3;
+        sanitize::make_ahead(&host.device);
+        crate::sharpen::make_ahead(&host.device, ctx.flags & FFX_HDR != 0);
+        tracing::info!(
+            ray_reconstruction = first && rr.is_some(),
+            super_resolution = standby || first && rr.is_none(),
+            features_ms,
+            ms = started.elapsed().as_secs_f64() * 1e3,
+            "DLSS: made ahead of the context's first frame (LARP_UPSCALER_AHEAD)"
+        );
+    });
+    if let Err(error) = begun {
+        tracing::warn!(%error, "DLSS: no thread to make the features ahead on; the first dispatch makes them");
+    }
+}
+
+/// Makes the feature `request` asks for into its empty slot, on a list of
+/// ours, and returns once the card has run that. A dispatch that needs the
+/// feature meanwhile waits at the slot, for less than it would take to make
+/// it; its list goes to the card behind ours. False where none was made: the
+/// slot is then as it was, for the dispatch.
+fn feature_ahead(host: &crate::host::Host, ngx: &Ngx, ctx: &Arc<Context>, request: FeatureRequest) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let rr = request.packed.is_some();
+    let slot = if rr { &ctx.rr_feature } else { &ctx.feature };
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    // A dispatch was here first, or the title has let the context go.
+    if slot.feature.is_some() || slot.refused.is_some() || Arc::strong_count(ctx) == 1 {
+        return false;
+    }
+    let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    // SAFETY: plain creation of objects of our own.
+    let ours = unsafe {
+        (|| -> windows::core::Result<_> {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+            let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            Ok((allocator, list, fence))
+        })()
+    };
+    let (allocator, list, fence) = match ours {
+        Ok(ours) => ours,
+        Err(error) => {
+            tracing::warn!(%error, "DLSS: no list to make a feature ahead on");
+            return false;
+        }
+    };
+    let made = {
+        let _held = lock();
+        make_feature(ngx, ctx, list.as_raw(), request).map(Arc::new)
+    };
+    let Some(feature) = made else { return false };
+    // SAFETY: an open list of ours.
+    if let Err(error) = unsafe { list.Close() } {
+        tracing::warn!(%error, "DLSS: a feature made ahead did not record");
+        return false;
+    }
+    if let Err(error) = host.run_own_over_picture(&list, &fence, 1) {
+        tracing::warn!(%error, "DLSS: a feature made ahead could not be followed");
+        // The card may still run the list: nothing it names goes.
+        std::mem::forget((allocator, list, feature));
+        return false;
+    }
+    slot.feature = Some(Arc::clone(&feature));
+    if rr {
+        ctx.rr_ahead.store(true, Relaxed);
+    }
+    drop(slot);
+    // SAFETY: our fence.
+    while unsafe { fence.GetCompletedValue() } < 1 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // What the list named is let go of only now.
+    drop((allocator, list, feature));
+    true
 }
 
 /// FSR's Halton number (`ffx_fsr3upscaler.cpp` `halton`).
@@ -2156,7 +2303,10 @@ fn ensure_rr_feature(
     let mut slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
     slot.idle.frames = 0;
     if slot.feature.as_ref().is_some_and(|f| feature_matches(f, render, request)) {
-        return RrEnsure::Ready { feature: slot.feature.clone().unwrap(), made: false, handed_off_sr: false };
+        // One made ahead counts as made here at its first frame: the standby
+        // is made then if it was not made ahead too.
+        let made = ctx.rr_ahead.swap(false, Relaxed);
+        return RrEnsure::Ready { feature: slot.feature.clone().unwrap(), made, handed_off_sr: false };
     }
     if slot.refused == Some(request) {
         return RrEnsure::Failed { made: false };
@@ -3544,6 +3694,62 @@ mod tests {
             assert!(slot.feature.as_deref() == Some(&sr));
             assert!(super::standby_request(other, false, slot.refused).is_none());
         }
+    }
+
+    #[test]
+    fn a_feature_made_ahead_is_the_one_the_dispatch_asks_for() {
+        use super::{FFX_AUTO_EXPOSURE, FeatureRequest, feature_matches, request_ahead};
+        let made = |r: FeatureRequest| {
+            let mut feature = dummy_feature(r.render, r.output);
+            (feature.quality, feature.auto_exposure, feature.packed) = (r.quality, r.auto_exposure, r.packed);
+            feature
+        };
+        let output = [3840, 2160];
+        for (console, native) in [(Console::SeriesX, None), (Console::SeriesS, None), (Console::SeriesS, Some((3840, 2160)))] {
+            for render in [[3840, 2160], [2960, 1664], [2560, 1440], [2240, 1264], [1920, 1080], [1280, 720]] {
+                for flags in [0, FFX_AUTO_EXPOSURE] {
+                    let ahead = request_ahead(console, native, flags, render, output);
+                    let asked = |auto_exposure| feature_request(console, native, render, render, output, auto_exposure);
+                    let first = asked(flags != 0);
+                    assert!(ahead == first, "{render:?}");
+                    for packed in [None, Some(false), Some(true)] {
+                        let (ahead, first) = (FeatureRequest { packed, ..ahead }, FeatureRequest { packed, ..first });
+                        assert!(feature_matches(&made(ahead), render, first));
+                    }
+                    // No flag and no exposure texture: made again at the dispatch.
+                    assert_eq!(feature_matches(&made(ahead), render, asked(true)), flags != 0);
+                }
+            }
+        }
+        // The title renders smaller than it said, of another mode.
+        let ahead = request_ahead(Console::SeriesX, None, FFX_AUTO_EXPOSURE, [2560, 1440], output);
+        let smaller = feature_request(Console::SeriesX, None, [2560, 1440], [1920, 1080], output, true);
+        assert!(!feature_matches(&made(ahead), [1920, 1080], smaller));
+    }
+
+    #[test]
+    fn a_context_that_goes_leaves_a_feature_being_made_ahead_to_its_maker() {
+        use std::sync::Arc;
+        let slot = Mutex::new(super::FeatureSlot::<u32>::default());
+        assert!(super::take_feature(&slot).is_none());
+        {
+            let mut making = slot.lock().unwrap();
+            making.feature = Some(Arc::new(7));
+            assert!(super::take_feature(&slot).is_none());
+        }
+        assert_eq!(super::take_feature(&slot).as_deref(), Some(&7));
+        assert!(slot.lock().unwrap().feature.is_none());
+    }
+
+    #[test]
+    fn a_feature_is_made_ahead_only_with_room_on_the_card() {
+        use super::{AHEAD_ROOM, room_ahead};
+        let figures = |budget, used| Some(crate::cardmem::Figures { budget, system: budget, used });
+        let budget = 14 << 30;
+        assert!(room_ahead(figures(budget, budget - AHEAD_ROOM)));
+        assert!(!room_ahead(figures(budget, budget - AHEAD_ROOM + 1)));
+        assert!(!room_ahead(figures(budget, budget + 1)));
+        assert!(!room_ahead(figures(0, 0)) && !room_ahead(None));
     }
 
     fn dummy_feature(render: [u32; 2], output: [u32; 2]) -> super::Feature {

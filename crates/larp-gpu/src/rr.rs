@@ -713,6 +713,7 @@ const fn idle_guides_due(run: u64) -> bool {
 /// card's memory (some 800 MB at 4K) until it counted as idle.
 pub(crate) fn make_ahead() {
     if asked()
+        && crate::dlss::rr_available()
         && let Some(Ok(map)) = map()
         && map.converts()
     {
