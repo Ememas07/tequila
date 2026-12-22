@@ -139,12 +139,55 @@ fn target_for(budget: u64, headroom: u64) -> u64 {
     budget.saturating_sub((budget / 32).max(MARGIN_LEAST)).saturating_sub(headroom)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's own rate and switch: the real ones belong to the whole process.
+    static TEST_FG: std::cell::Cell<Option<(u32, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` as if `generated` frames were made to each of the title's, with
+/// `LARP_NEAR_BASE_TARGET` on or off.
+#[cfg(test)]
+pub(crate) fn with_fg(generated: u32, near_base: bool, f: impl FnOnce()) {
+    TEST_FG.set(Some((generated, near_base)));
+    f();
+    TEST_FG.set(None);
+}
+
+/// Burst room at the configured rate, even when a menu temporarily stops
+/// generation. XeSS reports its SDK-clamped count.
+fn configured_fg_headroom() -> u64 {
+    #[cfg(test)]
+    if let Some((generated, _)) = TEST_FG.get() {
+        return fg_headroom(generated);
+    }
+    fg_headroom(crate::dlssfg::generated_each().max(xefg_generated_each()))
+}
+
+fn near_base_target() -> bool {
+    #[cfg(test)]
+    if let Some((_, near_base)) = TEST_FG.get() {
+        return near_base;
+    }
+    // Not while the card recovers from a spill ([`Recovery`]): what the
+    // system moved, and neural rendering after a pause, need that room.
+    crate::perf_flags::near_base_target() && !recovering()
+}
+
 impl Figures {
-    /// The usual margin plus burst room at the configured rate, even when
-    /// a menu temporarily stops generation. XeSS reports its SDK-clamped count.
+    /// The usual margin plus burst room for frame generation.
     pub(crate) fn target(&self) -> u64 {
-        let generated = crate::dlssfg::generated_each().max(xefg_generated_each());
-        target_for(self.budget, fg_headroom(generated))
+        target_for(self.budget, configured_fg_headroom())
+    }
+
+    /// The target with the usual margin alone. The room for frame generation
+    /// is there to be used by it: a use inside that room thins far textures,
+    /// but costs neither the near ones their detail nor the kept mips their
+    /// place. Adapted from VODKA v0.9.0 (f994df725, efeaa2a53),
+    /// GPL-3.0-or-later. Without `LARP_NEAR_BASE_TARGET=1`, and while the card
+    /// recovers from a spill ([`recovering`]), it is the target.
+    pub(crate) fn base_target(&self) -> u64 {
+        if near_base_target() { target_for(self.budget, 0) } else { self.target() }
     }
 
     /// Start returning cold caches on cards above the tight <= 10 GiB tier
@@ -216,6 +259,9 @@ struct Look {
     placed: u64,
     /// The first of the consecutive frames whose sample was over the target.
     over_since: Option<u64>,
+    /// The same for [`Figures::base_target`]: only time inside the usual
+    /// margin thins the near textures.
+    margin_since: Option<u64>,
     /// The first-load window ([`FirstLoad`]).
     first_load: FirstLoad,
 }
@@ -237,6 +283,7 @@ static LOOK: Mutex<Look> = Mutex::new(Look {
     slabs: 0,
     placed: 0,
     over_since: None,
+    margin_since: None,
     first_load: FirstLoad::NEW,
 });
 
@@ -453,7 +500,8 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// with refusals the elastic budget cannot absorb or below the card's
 /// [pressure floor](Look::pressure_floor). Real overruns still raise faster
 /// ([`OVER_RAISE_FRAMES`], [`OVER_FIRST_LEVEL`]). Inside the margin, keep the
-/// nearest band whole until the over-target streak lasts 300 frames.
+/// nearest band whole until the streak past [`Figures::base_target`] lasts 300
+/// frames.
 /// Emergency levels and pools at least 90% full need confirmed room to
 /// recover. Each undone lowering doubles the calm interval, up to three
 /// times. Each full window the lowering holds halves it again.
@@ -480,8 +528,11 @@ pub(crate) struct Sample {
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
     /// The level the card alone asks for; `None` without a usable budget.
-    /// Only `Some(0)` confirms room to recover.
+    /// Only `Some(0)` or `only_fg_room` confirms room to recover.
     pub(crate) card_floor: Option<u32>,
+    /// Of what is kept free, only frame generation's room is in use
+    /// ([`Look::only_fg_room`]).
+    pub(crate) only_fg_room: bool,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
@@ -546,7 +597,8 @@ impl Pressure {
         self.hot = 0;
         // Avoid repeatedly restoring near mips while still inside the margin.
         let needs_room = self.level >= EMERGENCY || s.pool_milli >= 900;
-        if self.level == floor || (needs_room && s.card_floor != Some(0)) {
+        let has_room = s.card_floor == Some(0) || s.only_fg_room;
+        if self.level == floor || (needs_room && !has_room) {
             self.calm = 0;
             return None;
         }
@@ -588,8 +640,9 @@ static PRESSURE: Mutex<(Pressure, Refusals, BudgetWindow, Recovery)> =
 /// (`crate::sparse`), empty card heaps go after one sweep (`crate::heaps`),
 /// texture heap compaction accepts two blocks of slack (`crate::texheap`),
 /// the alias pool prunes freed layouts four times as often
-/// (`crate::poolheap`) and the elastic pool budget aims at the floor
-/// (`crate::pager`). Entered only by a sample over the budget, so a card
+/// (`crate::poolheap`), the elastic pool budget aims at the floor
+/// (`crate::pager`) and near textures and kept mips go by the whole target
+/// ([`Figures::base_target`]). Entered only by a sample over the budget, so a card
 /// that never crosses it (a 16 GB card at level 0) never pays for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Recovery {
@@ -1032,9 +1085,10 @@ pub(crate) fn pressure_tick(frame: u64) {
         crate::pager::elastic_tick(f.used, texture_heap_room(texture_heaps), elastic_target(f, recovering), delta.budget)
     });
     let card_floor = sample.pressure_floor();
+    let only_fg_room = sample.only_fg_room();
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor, only_fg_room }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -1044,6 +1098,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             shortage,
             card_over = card_floor.is_some_and(|floor| floor != 0),
             card_over_budget = card_floor == Some(MOST_PRESSURE),
+            only_fg_room,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -1149,6 +1204,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         peak_card_mb = mb(interval.peak_used),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
+        base_target_mb = mb(f.base_target()),
         budget_samples = interval.samples,
         over_target_samples = interval.over_target,
         at_budget_samples = interval.at_budget,
@@ -1365,19 +1421,18 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool, features: u64, 
 }
 
 impl Look {
-    /// Steps the sample of `frame` in: consecutive samples over the target
-    /// ([`Look::over_since`]; a skipped frame restarts the run)
-    /// and the first-load window.
+    /// Steps the sample of `frame` in: consecutive samples over the targets
+    /// ([`Look::over_since`], [`Look::margin_since`]; a skipped frame restarts
+    /// the runs) and the first-load window.
     fn record(&mut self, frame: u64, figures: Option<Figures>) {
         if frame < self.frame || frame > self.frame.saturating_add(1) {
             self.over_since = None;
+            self.margin_since = None;
         }
         let valid = pressure_figures(figures);
-        if valid.is_some_and(|f| f.used > f.target()) {
-            self.over_since.get_or_insert(frame);
-        } else {
-            self.over_since = None;
-        }
+        let run = |since: Option<u64>, over: bool| over.then(|| since.unwrap_or(frame));
+        self.over_since = run(self.over_since, valid.is_some_and(|f| f.used > f.target()));
+        self.margin_since = run(self.margin_since, valid.is_some_and(|f| f.used > f.base_target()));
         if let Some(f) = valid {
             self.first_load.step(frame, f, first_load_asked());
         }
@@ -1392,11 +1447,17 @@ impl Look {
         if f.over_budget() {
             return Some(MOST_PRESSURE);
         }
-        Some(match self.over_since {
+        Some(match self.margin_since {
             Some(first) if self.frame.saturating_sub(first) >= SUSTAINED_FRAMES - 1 => EMERGENCY,
-            Some(_) => CARD_OVER,
-            None => 0,
+            None if self.over_since.is_none() => 0,
+            _ => CARD_OVER,
         })
+    }
+
+    /// Whether the card is past its target, but only by room that is kept
+    /// for frame generation.
+    fn only_fg_room(&self) -> bool {
+        self.over_since.is_some() && self.margin_since.is_none()
     }
 
     /// Whether the card is over its budget, or over its target for two
@@ -2531,8 +2592,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_floor: Some(0) };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: Some(0) };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_floor: Some(0), only_fg_room: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_floor: Some(0), only_fg_room: false };
     const OVER_TARGET: Sample = Sample { card_floor: Some(CARD_OVER), ..CALM };
 
     fn first_floor(f: Figures) -> Option<u32> {
@@ -2672,6 +2733,132 @@ mod tests {
         let f = Figures { budget, system: budget, used: budget };
         assert!(!f.over_budget());
         assert!(Figures { used: budget + 1, ..f }.over_budget());
+    }
+
+    /// Steps the look and the pressure by `frames` frames of a full pool with
+    /// the card at `used`; the levels it changed to.
+    fn run_look(look: &mut Look, p: &mut Pressure, f: Figures, used: u64, refused: u64, frames: u32) -> Vec<u32> {
+        (0..frames)
+            .filter_map(|_| {
+                look.record(look.frame + 1, Some(Figures { used, ..f }));
+                let (card_floor, only_fg_room) = (look.pressure_floor(), look.only_fg_room());
+                p.step(Sample { refused, card_floor, only_fg_room, ..FULL })
+            })
+            .collect()
+    }
+
+    // This test and the next two: adapted from VODKA v0.9.0 (f994df725),
+    // GPL-3.0-or-later.
+    #[test]
+    fn the_room_for_fg_thins_far_textures_and_never_the_near_ones() {
+        // A 12 GB card (VODKA #4928), and a 16 GB one of a played session:
+        // 13,662 MB in use with the targets at 13,534 and 13,918.
+        for (budget, seen) in [(10_770 << 20, 10_326 << 20), (14_367 << 20, 13_662 << 20)] {
+            with_fg(1, true, || {
+                let f = Figures { budget, system: budget, used: 0 };
+                let (target, base) = (f.target(), f.base_target());
+                assert_eq!(base - target, 384 << 20);
+                let (mut look, mut p) = (Look::default(), Pressure::default());
+                assert_eq!(run_look(&mut look, &mut p, f, target + 1, 0, 900), [1, 2]);
+                for used in [seen, base, target + 1] {
+                    assert!(run_look(&mut look, &mut p, f, used, 0, 900).is_empty());
+                    assert!(look.only_fg_room());
+                    // The placement line still goes by the whole target.
+                    assert!(look.demote_due());
+                }
+                assert_eq!(look.over_since, Some(1));
+                assert_eq!(adaptive_drop(p.level, 3), 0);
+                assert_eq!(run_look(&mut look, &mut p, f, target, 0, LOWER_FRAMES * 2), [1, 0]);
+            });
+        }
+    }
+
+    #[test]
+    fn only_time_inside_the_usual_margin_counts_toward_level_3() {
+        for budget in [EIGHT_GB_BUDGET, 10_770 << 20, 14_367 << 20] {
+            with_fg(1, true, || {
+                let f = Figures { budget, system: budget, used: 0 };
+                let base = f.base_target();
+                let (mut look, mut p) = (Look::default(), Pressure::default());
+                assert_eq!(run_look(&mut look, &mut p, f, base, 0, 900), [1, 2]);
+                // A frame back at the base target starts the count again.
+                let sustained = SUSTAINED_FRAMES as u32;
+                for _ in 0..2 {
+                    assert!(run_look(&mut look, &mut p, f, base + 1, 0, sustained - 1).is_empty());
+                    assert_eq!(look.pressure_floor(), Some(CARD_OVER));
+                    assert!(!look.only_fg_room());
+                    assert!(run_look(&mut look, &mut p, f, base, 0, 1).is_empty());
+                }
+                assert!(run_look(&mut look, &mut p, f, base + 1, 0, sustained + RAISE_FRAMES - 2).is_empty());
+                assert_eq!(run_look(&mut look, &mut p, f, base + 1, 0, 1), [3]);
+                // Near detail comes back with only the room for FG in use.
+                assert_eq!(run_look(&mut look, &mut p, f, base, 0, LOWER_FRAMES), [2]);
+            });
+        }
+    }
+
+    #[test]
+    fn near_detail_waits_for_calm_and_a_free_margin_after_an_emergency() {
+        let budget = 10_770 << 20;
+        with_fg(1, true, || {
+            let f = Figures { budget, system: budget, used: 0 };
+            let base = f.base_target();
+            for (used, refused) in [(budget + 1, 0), (base, 1)] {
+                let (mut look, mut p) = (Look::default(), Pressure::default());
+                assert_eq!(run_look(&mut look, &mut p, f, base, 0, RAISE_FRAMES * 2), [1, 2]);
+                assert_eq!(run_look(&mut look, &mut p, f, used, refused, RAISE_FRAMES * 2), [3, 4]);
+                assert!(run_look(&mut look, &mut p, f, base + 1, 0, 900).is_empty());
+                for level in [3, 2] {
+                    assert!(run_look(&mut look, &mut p, f, base, 0, LOWER_FRAMES - 1).is_empty());
+                    assert!(run_look(&mut look, &mut p, f, base, 1, 1).is_empty());
+                    assert!(run_look(&mut look, &mut p, f, base, 0, LOWER_FRAMES - 1).is_empty());
+                    assert_eq!(run_look(&mut look, &mut p, f, base, 0, 1), [level]);
+                }
+                assert!(run_look(&mut look, &mut p, f, base, 0, 900).is_empty());
+                assert_eq!(adaptive_drop(p.level, 3), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn a_spill_recovery_holds_near_textures_to_the_whole_target() {
+        // An 8 GB card with 3x generation goes past its budget and back to
+        // the base target. Stepped as in `pressure_tick`, with the rule of
+        // `near_base_target`.
+        let budget = 7_000 << 20;
+        let (mut look, mut p, mut r) = (Look::default(), Pressure::default(), Recovery::NEW);
+        let mut run = |used: u64, frames: u32| {
+            let mut levels = Vec::new();
+            for _ in 0..frames {
+                with_fg(2, !r.active(), || {
+                    let f = Figures { budget, system: budget, used };
+                    look.record(look.frame + 1, Some(f));
+                    r.step(Some(f));
+                    let (card_floor, only_fg_room) = (look.pressure_floor(), look.only_fg_room());
+                    levels.extend(p.step(Sample { card_floor, only_fg_room, ..FULL }));
+                });
+            }
+            levels
+        };
+        assert_eq!(run(budget + 1, OVER_RAISE_FRAMES * 2), [3, 4]);
+        let base = target_for(budget, 0);
+        assert!(run(base, RECOVER_MOST + LOWER_FRAMES - 1).is_empty());
+        assert_eq!(run(base, LOWER_FRAMES + 1), [3, 2]);
+    }
+
+    #[test]
+    fn without_the_switch_the_room_for_fg_thins_near_textures_too() {
+        let budget = 14_367 << 20;
+        with_fg(1, false, || {
+            let f = Figures { budget, system: budget, used: 0 };
+            assert_eq!(f.base_target(), f.target());
+            let (mut look, mut p) = (Look::default(), Pressure::default());
+            for (used, levels) in [(f.target() + 1, vec![1, 2, 3]), (13_662 << 20, vec![])] {
+                assert_eq!(run_look(&mut look, &mut p, f, used, 0, 900), levels);
+                assert!(!look.only_fg_room());
+            }
+            assert_eq!(adaptive_drop(p.level, 3), 1);
+        });
     }
 
     #[test]
@@ -2874,7 +3061,7 @@ mod tests {
     }
 
     /// A full pool with nothing refused; `card_floor` says what the card reports.
-    const FULL: Sample = Sample { refused: 0, pool_milli: 950, card_floor: Some(0) };
+    const FULL: Sample = Sample { refused: 0, pool_milli: 950, card_floor: Some(0), only_fg_room: false };
 
     #[test]
     fn a_full_pool_with_confirmed_room_recovers_faster_as_lowerings_hold() {

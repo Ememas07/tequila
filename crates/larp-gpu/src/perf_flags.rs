@@ -79,6 +79,17 @@ pub(crate) fn upload_arena_ahead() -> bool {
     env_bool(&ON, "LARP_UPLOAD_ARENA_AHEAD", "background texture upload arena refill")
 }
 
+/// Near textures and the kept mips go by the card's target without the room
+/// for frame generation (`crate::cardmem` `Figures::base_target`,
+/// `LARP_NEAR_BASE_TARGET`; off unless 1, until the pictures are compared).
+#[inline]
+pub(crate) fn near_base_target() -> bool {
+    const SWITCH: &str = "LARP_NEAR_BASE_TARGET";
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = env_bool_default_off(&ON, SWITCH, "near textures and kept mips apart from the frame generation reserve");
+    crate::abtest::pick(SWITCH, on)
+}
+
 /// Retain bounded upload capacity across bursts, subject to memory pressure.
 #[inline]
 pub(crate) fn upload_heap_retain() -> bool {

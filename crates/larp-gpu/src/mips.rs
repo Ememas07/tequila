@@ -162,7 +162,10 @@
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
-//! reserve, which the next textures take. With the use past the target
+//! reserve, which the next textures take. (The target here is
+//! `Figures::base_target`: the room for frame generation, asked for on top
+//! of the reserve, emptied the store with the card still under its target.)
+//! With the use past the target
 //! from other pools that asks for more free space than the reserve, down
 //! to nothing kept: a heap all of whose textures went is given back to the
 //! system by the allocator. The measure is the heaps' free space and not
@@ -3438,7 +3441,7 @@ impl Store {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             return true;
         };
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = asked_free(f);
         if self.kept.is_empty() || self.going.bytes >= asked {
             return true;
         }
@@ -3551,6 +3554,15 @@ fn free_block_bytes(holes: bool, bytes: impl FnOnce() -> Option<[u64; 2]>) -> Op
     if holes { bytes().map(|[heaps, taken]| heaps.saturating_sub(taken)) } else { Some(0) }
 }
 
+/// What the budget asks free in the host textures' heaps (module comment,
+/// "The limit"). With the reserve on top, the kept textures of a card of 12 GB
+/// or more still go before the use reaches the room for frame generation,
+/// unless its holes ([`credits_holes`]) make up for it.
+/// Adapted from VODKA v0.9.0 (efeaa2a53), GPL-3.0-or-later.
+fn asked_free(f: crate::cardmem::Figures) -> u64 {
+    f.used.saturating_add(f.reserve()).saturating_sub(f.base_target())
+}
+
 /// The bytes still to drop when `asked` are over budget, `going` are on
 /// their way out and `free` are credited free.
 /// Adapted from larp-more-better v0.7.0, GPL-3.0-or-later.
@@ -3652,7 +3664,7 @@ fn sample_kept_ram() {
 /// larger cards. Explicit launch limits take precedence in `KeptCap`.
 fn kept_limit(f: crate::cardmem::Figures) -> u64 {
     if f.budget == 0 || crate::texheap::tight_texture_budget(f.budget) {
-        (f.target() / 48).clamp(128 << 20, 256 << 20)
+        (f.base_target() / 48).clamp(128 << 20, 256 << 20)
     } else {
         512 << 20
     }
@@ -3683,7 +3695,7 @@ fn roomy_kept_limit(f: crate::cardmem::Figures, kept: u64, previous: u64, reserv
         return base;
     }
     let room = f
-        .target()
+        .base_target()
         .saturating_sub(f.used)
         .saturating_add(kept)
         .saturating_sub(f.reserve())
@@ -3749,7 +3761,7 @@ impl KeptCap {
         // The card already counts kept textures. Limit growth to half the spare
         // space and let trim account for reusable heap space under pressure.
         let spare = f
-            .target()
+            .base_target()
             .saturating_sub(f.used)
             .saturating_sub(f.reserve())
             .saturating_sub(reserve);
@@ -5631,13 +5643,13 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        asked_free(f) >> 20
                     )
                 });
                 format!(
                     "{} MB in use against a target of {} MB (a budget of {} MB, the reserve {} MB){heaps}",
                     f.used >> 20,
-                    f.target() >> 20,
+                    f.base_target() >> 20,
                     f.budget >> 20,
                     f.reserve() >> 20
                 )
@@ -6905,6 +6917,41 @@ mod kept_limit_tests {
         assert_eq!(roomy_kept_limit(small, 0, 0, 0), super::kept_limit(small));
         let mid12 = card(11 * GIB, 0).unwrap();
         assert_eq!(roomy_kept_limit(mid12, 0, 0, 0), 512 << 20);
+    }
+
+    // Adapted from VODKA v0.9.0 (efeaa2a53), GPL-3.0-or-later.
+    #[test]
+    fn the_room_for_fg_does_not_empty_the_kept_mips() {
+        use super::{asked_free, kept_deficit, kept_limit};
+        let mb = |budget: u64, used: u64| card(budget << 20, used << 20).unwrap();
+        crate::cardmem::with_fg(2, true, || {
+            // An 8 GB card with 3x generation, under both targets (#4993).
+            let f = mb(7190, 6398);
+            assert_eq!((f.target() >> 20, f.base_target() >> 20), (6517, 6965));
+            assert_eq!(asked_free(f), 0);
+            // Inside the margin and past the budget the store still drains.
+            for used in [f.base_target(), f.base_target() + 1, f.budget, f.budget + (64 << 20)] {
+                assert_eq!(asked_free(Figures { used, ..f }), f.reserve() + used - f.base_target());
+            }
+            // The fixed limit of a small card does not follow the rate.
+            assert_eq!(kept_limit(f), f.base_target() / 48);
+        });
+        // A 16 GB card of a played session: heaps with 281 MB of holes.
+        let f = mb(14_663, 13_300);
+        crate::cardmem::with_fg(1, false, || assert!(kept_deficit(asked_free(f), 0, 281 << 20) > 100 << 20));
+        crate::cardmem::with_fg(1, true, || {
+            assert_eq!(kept_deficit(asked_free(f), 0, 281 << 20), 0);
+            // The store is asked for all it may hold there before the use
+            // reaches the room for frame generation.
+            let full = Figures { used: f.target(), ..f };
+            assert!(kept_deficit(asked_free(full), 0, 0) >= kept_limit(f));
+        });
+        // Without generation nothing changes.
+        crate::cardmem::with_fg(0, true, || {
+            let f = mb(14_663, 14_000);
+            assert_eq!(f.base_target(), f.target());
+            assert_eq!(asked_free(f), f.used + f.reserve() - f.target());
+        });
     }
 
     #[test]
