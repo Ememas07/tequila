@@ -416,6 +416,15 @@ pub(crate) fn card_free_mb() -> [Option<u64>; CARD_KINDS.len()] {
     CARD_KINDS.map(|kind| POOLS[kind as usize].0.try_lock().ok().map(|p| free_mb(&p.heaps)))
 }
 
+/// The heaps alive of every kind and what is free in them, for the log.
+pub(crate) fn alive() -> String {
+    let of = |pool: &CacheLine<Mutex<Pool>>| {
+        let pool = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        format!("{}/{}", pool.heaps.iter().flatten().count(), free_mb(&pool.heaps))
+    };
+    POOLS.iter().map(of).collect::<Vec<_>>().join(" ")
+}
+
 // Adapted from iPixzl/larp's upload burst handling. Keep VODKA's
 // independent heap kinds, variable sizes and card pressure policy.
 static GROWTH: [CacheLine<Mutex<()>>; KINDS] = [const { CacheLine(Mutex::new(())) }; KINDS];

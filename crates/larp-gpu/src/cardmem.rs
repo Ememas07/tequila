@@ -1184,6 +1184,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // `crate::card_pool`'s blocks, which count whole, live buffers included.
     let [buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb] = crate::heaps::card_free_mb();
     tracing::info!(buffers_mb, fixed_tiles_mb, geometry_tiles_mb, scratch_mb, objects_mb, "card heaps: free space by kind");
+    crate::shadow::pc_copies_report();
     if no_pool >= NO_POOL_HINT {
         // What owns `NoPool!`, for support logs: the tagged kinds
         // (`crate::hostmem` `tag_nopool`), the live pipelines and what no
@@ -1756,7 +1757,7 @@ pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
     f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
 }
 
-fn placement_room() -> u64 {
+pub(crate) fn placement_room() -> u64 {
     let look = look();
     look.figures.map_or(0, |f| look.room(f, crate::ownedslab::reserved()))
 }

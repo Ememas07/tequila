@@ -6814,6 +6814,52 @@ fn touch_used_at(used: &AtomicU64, frame: u64, moment: impl FnOnce() -> u64) -> 
     false
 }
 
+/// Diagnostics (`LARP_PC_COPIES=1`): the copies of title memory that lie in
+/// the PC's memory alone, which shaders read over the bus: how many, their
+/// bytes, and the largest of those bound in the last frames.
+pub(crate) fn pc_copies_report() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_PC_COPIES").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let in_pc = |s: &Shadow| s.card.is_none() && !s.mapped && !s.owned && !s.fed && s.uploaded.is_none();
+    // The frame it was last bound in, of either note.
+    let last = |s: &Shadow| {
+        let seen = s.seen.load(Ordering::Relaxed);
+        (if seen == u64::MAX { 0 } else { seen }).max(s.used.load(Ordering::Relaxed) >> 32)
+    };
+    let mut all: Vec<(u64, u64, bool, bool, u64)> = Vec::new();
+    for (key, entry) in buffers().iter() {
+        if let Some(s) = &entry.shadow
+            && in_pc(s)
+        {
+            all.push((key.0, s.len, false, entry.object.is_some(), last(s)));
+        }
+    }
+    for s in LOOSE.read().unwrap_or_else(|e| e.into_inner()).values() {
+        if in_pc(s) {
+            all.push((s.start, s.len, true, false, last(s)));
+        }
+    }
+    let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
+    let mut hot: Vec<_> = all.iter().filter(|c| c.4 != 0 && frame.saturating_sub(c.4) <= 3).copied().collect();
+    hot.sort_by_key(|c| std::cmp::Reverse(c.1));
+    tracing::info!(
+        copies = all.len(),
+        mb = format_args!("{:.1}", mb(all.iter().map(|c| c.1).sum())),
+        bound_lately = hot.len(),
+        bound_lately_mb = format_args!("{:.1}", mb(hot.iter().map(|c| c.1).sum())),
+        windows = all.iter().filter(|c| c.2).count(),
+        windows_mb = format_args!("{:.1}", mb(all.iter().filter(|c| c.2).map(|c| c.1).sum())),
+        windows_on_card_made = MAPPED[1].load(Ordering::Relaxed),
+        windows_left_for_room = MAPPED[2].load(Ordering::Relaxed),
+        placement_room_mb = format_args!("{:.1}", mb(crate::cardmem::placement_room())),
+        largest = %hot.iter().take(24).map(|c| format!("{:#x}+{:#x}{}{}", c.0, c.1, if c.2 { " window" } else { "" }, if c.3 { " object" } else { "" })).collect::<Vec<_>>().join(", "),
+        "copies in the PC's memory alone"
+    );
+}
+
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
     let check_small = !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST;

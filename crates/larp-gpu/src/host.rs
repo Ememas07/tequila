@@ -2761,6 +2761,7 @@ type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
 /// dedicated memory there, and keep a usable UMA device as a fallback.
 fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
+    crate::kernelcalls::install();
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
     let preferred = factory.cast::<IDXGIFactory6>().ok();
@@ -20779,16 +20780,18 @@ impl Meter {
             self.logged = std::time::Instant::now();
             let intervals = std::mem::take(&mut self.intervals);
             let submit_ahead_frames = std::mem::take(&mut self.submit_ahead_frames);
+            // Counted since the last report, not over the last second only.
+            let since = submit_ahead_frames.max(1) as f64;
             let small_taken: [f64; 2] = std::array::from_fn(|i| {
-                crate::shadow::SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / frames
+                crate::shadow::SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / since
             });
             let merge_settles: [f64; 4] = std::array::from_fn(|i| {
-                crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / frames
+                crate::shadow::MERGE_SETTLES[i].swap(0, Ordering::Relaxed) as f64 / since
             });
             let heap_pass_why = [0, 1, 2, 3, 4]
-                .map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                .map(|i| crate::draw::HEAP_PASS_WHY[i].swap(0, Ordering::Relaxed) as f64 / since);
             let freed_slots = [0, 1]
-                .map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+                .map(|i| crate::descriptor::host::FREED_SLOTS[i].swap(0, Ordering::Relaxed) as f64 / since);
             #[cfg(feature = "diagnostics")]
             let copy_stats_frames = std::mem::take(&mut self.copy_stats_frames) as f64;
             #[cfg(feature = "diagnostics")]
@@ -26190,6 +26193,7 @@ impl MeterReport {
         Meter::intervals_line(self.intervals);
         crate::submitahead::line(self.submit_ahead_frames as f64);
         crate::reflex::line();
+        crate::kernelcalls::line();
         #[cfg(feature = "diagnostics")]
         crate::descriptor::makings_line();
         #[cfg(feature = "diagnostics")]
@@ -26352,7 +26356,7 @@ impl MeterReport {
         }
         crate::cardzones::report();
         #[cfg(not(feature = "diagnostics"))]
-        crate::rt::completeness(frames);
+        crate::rt::completeness(self.submit_ahead_frames as f64);
         crate::queue::forced_report(frames);
         crate::mip_bias::report();
         if let Some(report) = ON_EVERY_REPORT.get() {
