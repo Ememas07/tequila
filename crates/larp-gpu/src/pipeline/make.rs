@@ -1359,7 +1359,10 @@ fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
     } else if p.slow.load(Ordering::Relaxed) {
         wait(p, frame);
     } else if waits_for_all() {
-        if !p.is_async_geometry() || wait_all_graphics() {
+        // Shadows drawn beside a colour target are world geometry by their
+        // state, and were left out with no wait at all: a cached one stays
+        // without its caster (`LARP_SHADOW_WAIT`).
+        if !p.is_async_geometry() || wait_all_graphics() || p.blocks_draw() {
             wait_for(p, frame);
         }
     } else {
@@ -1738,6 +1741,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+        // The title stands still for this one: made next, not behind every
+        // one asked for before it that nothing waits for.
+        bump(p);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
     }
     let waited = started.elapsed();
@@ -1813,7 +1819,41 @@ fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     if startup || p.culls() {
         return None;
     }
-    Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
+    let limit = Duration::from_secs(if p.lasting() { 10 } else { 4 });
+    Some(if p.blocks_draw() { limit.max(lasting_wait()) } else { limit })
+}
+
+/// `LARP_LASTING_WAIT_S`: the seconds work that is written once and read for
+/// long ([`Pending::blocks_draw`]: a dispatch, a decoration bake, a cached
+/// shadow) waits for its pipeline in play before it is left out. `0`: as
+/// before, 10 s for dispatches and bakes and 4 s for shadows.
+///
+/// Some of it the title runs once (a character's skin and hair as it loads,
+/// the sky's and the lights' caches): left out, the picture stays wrong until
+/// that is next loaded, for minutes in two cold runs. Compute programs took
+/// one driver up to 14 s to compile, a slower CPU takes longer, and the
+/// workers may be at two others when one is asked for: 10 s gave up on work
+/// that was about to be ready, and each later frame waited up to half a second
+/// for the same pipeline anyway ([`wait`]). The limit is there for a compile
+/// that never ends; every other wait is over with its pipeline.
+const LASTING_WAIT_S: u64 = 120;
+
+fn parse_lasting_wait(configured: Option<&str>) -> Duration {
+    Duration::from_secs(configured.and_then(|v| v.trim().parse().ok()).unwrap_or(LASTING_WAIT_S))
+}
+
+/// [`LASTING_WAIT_S`] or what `LARP_LASTING_WAIT_S` sets, read once.
+fn lasting_wait() -> Duration {
+    static LIMIT: OnceLock<Duration> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_lasting_wait(std::env::var("LARP_LASTING_WAIT_S").ok().as_deref());
+        tracing::info!(
+            s = limit.as_secs(),
+            "pipelines: dispatches, decoration bakes and shadows wait at least this long for theirs before they are \
+             left out (LARP_LASTING_WAIT_S)"
+        );
+        limit
+    })
 }
 
 struct BlockingWait<'a>(&'a Pending);
@@ -2017,11 +2057,7 @@ const LASTING_BANK: Duration = Duration::from_secs(8);
 
 /// Puts `p`, asked for and not taken by a worker yet, at the front of the queue.
 fn bump(p: &Arc<Pending>) {
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
-        // The entry further back is passed over once a worker has taken it.
-        queue.requested.push_front(p.clone());
-    }
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).bump(p);
 }
 
 /// A draw or dispatch keeps what it would write when its pipeline is still
@@ -3596,6 +3632,14 @@ impl Queue {
             }
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    /// [`bump`]'s work.
+    fn bump(&mut self, p: &Arc<Pending>) {
+        if p.queue_state.load(Ordering::Relaxed) == REQUESTED {
+            // The entry further back is passed over once a worker has taken it.
+            self.requested.push_front(p.clone());
+        }
     }
 
     fn begin(&mut self, worker: usize, p: &Pending) {
@@ -5711,7 +5755,7 @@ mod tests {
         assert!(p.made.get().is_none());
 
         let compute = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
-        assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
+        assert_eq!(worker_wait_limit(&compute, false), Some(lasting_wait().max(Duration::from_secs(10))));
         wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
         assert!(compute.slow.load(Ordering::Relaxed));
     }
@@ -7506,6 +7550,45 @@ mod wave6h_tests {
         if crate::cullfirst::shadow_wait() {
             assert_eq!(shadow.shadow.load(Ordering::Relaxed), YES);
         }
+    }
+
+    #[test]
+    fn lasting_work_waits_long_and_an_effect_does_not() {
+        assert_eq!(parse_lasting_wait(None), Duration::from_secs(LASTING_WAIT_S));
+        assert_eq!(parse_lasting_wait(Some("x")), Duration::from_secs(LASTING_WAIT_S));
+        assert_eq!(parse_lasting_wait(Some(" 30 ")), Duration::from_secs(30));
+        assert_eq!(parse_lasting_wait(Some("0")), Duration::ZERO);
+        let limit = |stage, name: &[u8]| {
+            let p = Pending::new(vec![named(stage, "00000000000000d1", name)], None);
+            worker_wait_limit(&p, false)
+        };
+        let short = Duration::from_secs(4);
+        assert_eq!(limit("pixel", b"g:PS_MuzzleFlash_0123abcd_Wrapped"), Some(short));
+        // (The variable is not set in a test run: the default.)
+        if std::env::var_os("LARP_LASTING_WAIT_S").is_none() {
+            assert_eq!(lasting_wait(), Duration::from_secs(LASTING_WAIT_S));
+        }
+        assert_eq!(limit("compute", b"g:CS_HairSetup_0123abcd_Wrapped"), Some(lasting_wait().max(Duration::from_secs(10))));
+        let shadow = if crate::cullfirst::shadow_wait() { lasting_wait().max(short) } else { short };
+        assert_eq!(limit("vertex", b"g:VS_CascadeShadow_0123abcd_Wrapped"), Some(shadow));
+    }
+
+    #[test]
+    fn a_waited_for_pipeline_is_made_before_those_asked_for_earlier() {
+        // [`bump`] on a queue of its own: the front, and only once.
+        let mut queue = Queue::new();
+        let asked: Vec<_> = (0..3).map(|_| Arc::new(Pending::new(Vec::new(), None))).collect();
+        for p in &asked {
+            assert_eq!(queue.push(p, REQUESTED), Some(true));
+        }
+        queue.bump(&asked[2]);
+        for want in [2, 0, 1] {
+            assert!(Arc::ptr_eq(&queue.pop_requested(0).unwrap(), &asked[want]));
+        }
+        assert!(queue.pop_requested(0).is_none());
+        // One a worker has taken already is not queued again.
+        queue.bump(&asked[2]);
+        assert!(queue.pop_requested(0).is_none());
     }
 
     #[test]
