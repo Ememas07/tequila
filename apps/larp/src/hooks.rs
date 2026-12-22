@@ -4278,6 +4278,24 @@ fn frameheap_bump_cas(state_slot: &AtomicU64, size32: u32, is_reverse: bool, del
     }
 }
 
+/// [`frameheap_bump_cas`]'s bytes, as an address. The heap's base is read
+/// after the exchange, as the title does (`0x320C7`): the state then says
+/// which frame's buffer the bytes are in. Read before it, a flip in between
+/// gave the last frame's buffer with an offset into the new one, over bytes
+/// the card may still read and where nothing of the new frame is looked for.
+#[inline]
+fn frameheap_take(
+    base: &AtomicU64,
+    state: &AtomicU64,
+    size32: u32,
+    is_reverse: bool,
+    delta: u64,
+    lcm: u64,
+) -> Option<u64> {
+    let offset = frameheap_bump_cas(state, size32, is_reverse, delta, lcm)?;
+    Some(u64::from(offset).wrapping_add(base.load(Ordering::Relaxed)))
+}
+
 /// In place of the frame heap's allocator `0x31E30(size, is_reverse,
 /// class, caller_align, heap)`: the same bump without the `DIV`s; anything
 /// it does not cover (a full heap, a zero alignment) goes to the original.
@@ -4300,17 +4318,14 @@ extern "system" fn frameheap_alloc_hook(size: u64, is_reverse: u64, class_idx: u
     };
     let heap = (heap_idx as u32) as usize;
     // SAFETY: the title's `g_frameheap` arrays, indexed by heap.
-    let (delta, heap_base, state_slot) = unsafe {
+    let (delta, base_slot, state_slot) = unsafe {
         let bias = u64::from(*((state.base + f.frameheap_bias + heap * 4) as *const u32));
-        let heap_base = *((state.base + f.frameheap_base + heap * 8) as *const u64);
+        let base_slot = &*((state.base + f.frameheap_base + heap * 8) as *const AtomicU64);
         let buf_base = *((state.base + f.frameheap_buffers + heap * f.frameheap_buffer_stride) as *const u64);
         let state_slot = &*((state.base + f.frameheap_state + heap * 8) as *const AtomicU64);
-        (bias.wrapping_add(heap_base).wrapping_sub(buf_base), heap_base, state_slot)
+        (bias.wrapping_add(base_slot.load(Ordering::Relaxed)).wrapping_sub(buf_base), base_slot, state_slot)
     };
-    match frameheap_bump_cas(state_slot, size as u32, (is_reverse as u8) != 0, delta, lcm) {
-        Some(offset) => u64::from(offset).wrapping_add(heap_base),
-        None => fallback(),
-    }
+    frameheap_take(base_slot, state_slot, size as u32, (is_reverse as u8) != 0, delta, lcm).unwrap_or_else(fallback)
 }
 
 /// Places the three spin fixes (`LARP_TTAS_SPINFIX`, default on) in the
@@ -4672,6 +4687,10 @@ mod wave6i_tests {
         let at = frameheap_bump_cas(&slot, 0x40, true, 0, 0x100).unwrap();
         assert_eq!(at, 0xF00);
         assert_eq!((slot.load(Ordering::Relaxed) >> 32) as u32, 0xF00);
+        // As an address: on the base that stands after the exchange.
+        let (base, slot) = (AtomicU64::new(0x7_0000_0000), AtomicU64::new((4096u64 << 32) | 0x10));
+        assert_eq!(frameheap_take(&base, &slot, 0x40, false, 0, 0x100), Some(0x7_0000_0100));
+        assert_eq!(frameheap_take(&base, &slot, 8192, false, 0, 0x100), None, "full");
         // A bias moves the alignment (address = offset + delta).
         assert_eq!(frameheap_align_up_exact(0x10, 0x8, 0x10), 0x18);
         assert_eq!(frameheap_align_down_exact(0x40, 0x8, 0x30), 0x40 - (0x48 % 0x30));
