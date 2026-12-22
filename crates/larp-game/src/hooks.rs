@@ -2183,6 +2183,11 @@ const HOOKS: &[Hooks] = &[Hooks {
             weather_set_count: 0xAB4_6540,
             active_cycle_idx: 0xAB4_6548,
             active_season_idx: 0xAB4_654C,
+            type_count: 0xAB4_5E80,
+            types_ptr: 0xAB4_5EB8,
+            prev_type_idx: 0xAB4_6190,
+            next_type_idx: 0xAB4_6194,
+            type_interp: 0xAB4_6198,
         },
         // Opaque progression condition hashes -> minimum (cycle_idx, season_idx), checked highest first.
         story_stages: [
@@ -2368,6 +2373,13 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+    /// The weather types' records: a u32 count and the table (layout in `apps/larp` `rain.rs`).
+    pub type_count: usize,
+    pub types_ptr: usize,
+    /// The weather on screen: a type, the type it turns to (-1: none) and how far (f32, 0 to 1).
+    pub prev_type_idx: usize,
+    pub next_type_idx: usize,
+    pub type_interp: usize,
 }
 
 /// The darker vignette when aiming or moving fast (the `aim_vignette` option, `apps/larp`
