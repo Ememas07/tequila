@@ -530,6 +530,11 @@ pub(crate) fn reap(items: Vec<Reaped>) {
     reap_within(items, Limits::current());
 }
 
+/// Whether the worker has dropped every resource given to [`reap`] so far.
+pub(crate) fn reaped() -> bool {
+    lock(&BACKLOG).waiting[0].0 == 0
+}
+
 /// `objects` (about `bytes` each of host memory) are done with: dropped, in
 /// order, on the reaper. The driver takes tens of microseconds to free one
 /// buffer, and a burst of them held the recording thread that reset a list,

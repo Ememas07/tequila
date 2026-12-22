@@ -225,6 +225,21 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static VIEW_HEAPS: Mutex<Vec<(u64, Weak<host::HostHeap>)>> = Mutex::new(Vec::new());
 
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    in_view_heaps(|heap, start, step| heap.unmake_reset_views(start, step, keys))
+}
+
+/// The view slots that hold a host resource for a view that has ended let
+/// it go now, where [`view_slot_returning`] does so only as the title's pool
+/// gets them back, some frames later. For the title's frame reset
+/// (`crate::slotfree::frame_reset`), with no list left that could read them.
+/// How many did.
+pub(crate) fn let_go_of_ended() -> u32 {
+    in_view_heaps(host::HostHeap::let_go_of_ended)
+}
+
+/// The sum of `f` (heap, its first title handle, their step) over the live
+/// view heaps.
+fn in_view_heaps(f: impl Fn(&host::HostHeap, u64, u64) -> u32) -> u32 {
     let heaps: Vec<_> = VIEW_HEAPS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -232,7 +247,7 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
         .collect();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
-    heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
+    heaps.into_iter().map(|(start, heap)| f(&heap, start, step)).sum()
 }
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every

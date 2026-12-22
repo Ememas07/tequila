@@ -1554,37 +1554,63 @@ fn release(state: &mut Option<State>) {
     }
 }
 
-/// Bytes a pixel of the picture that the title's targets take when it makes
-/// them again beside the old ones, which it lets go of only some frames
-/// later: 2400 MB at 3840x2160, rendered at 2560x1440.
-const TARGET_BYTES: u64 = 300;
-/// The longest [`make_room`] waits for the lists of the last presents.
+/// Bytes a pixel of the render size that the title's targets take: 2400 MB
+/// at 2560x1440.
+const TARGET_BYTES: u64 = 680;
+/// The longest [`make_room`] waits for the old targets to go, and for the
+/// lists of the last presents.
 const ROOM_WAIT: Duration = Duration::from_millis(250);
+/// How long the system's figure may come after the last drop.
+const ROOM_SETTLE: Duration = Duration::from_millis(20);
 
-/// The card holds a second set of the title's targets for a picture of
-/// `size` within its budget. No figures: no shortage known.
-fn targets_fit(memory: Option<crate::cardmem::Figures>, size: [u32; 2]) -> bool {
-    let need = u64::from(size[0]) * u64::from(size[1]) * TARGET_BYTES;
+/// The card holds the title's targets for a picture of `size`, rendered at
+/// `scale` of it, beside all it holds now, within its budget. No figures: no
+/// shortage known.
+fn targets_fit(memory: Option<crate::cardmem::Figures>, size: [u32; 2], scale: f32) -> bool {
+    let pixels = (size[0] as f32 * scale) as u64 * (size[1] as f32 * scale) as u64;
+    let need = pixels * TARGET_BYTES;
     memory.is_none_or(|f| f.budget == 0 || f.used.saturating_add(need) <= f.budget)
 }
 
-/// The title's frame reset is about to make its targets at another size
-/// (`crate::dlss::resetting`). Where the card cannot hold them beside the
-/// old ones, NR pauses here, as it would for memory at the next present:
-/// that one comes only once they are all made. (In the one change measured
-/// with NR on, the card was 905 MB over its budget meanwhile, and a target took
-/// up to 114 ms to make.) What the last presents sent is waited for, no longer
-/// than [`ROOM_WAIT`]; if it still runs then, the next present lets go.
+/// Whether the card has room (`fits`) within `most`. What was let go of is
+/// dropped on the reaper: until it is through (`dropped`), and
+/// [`ROOM_SETTLE`] longer, no room yet does not mean none.
+fn room_within(most: Duration, mut fits: impl FnMut() -> bool, dropped: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    let mut through: Option<Instant> = None;
+    while !fits() {
+        if start.elapsed() >= most || through.is_some_and(|at| at.elapsed() >= ROOM_SETTLE) {
+            return false;
+        }
+        if dropped() {
+            through.get_or_insert_with(Instant::now);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
+/// The title's frame reset is about to make its targets at another size,
+/// `scale` of the picture's (`crate::dlss::resetting`), and has let go of
+/// the old ones (`crate::slotfree::frame_reset`). Where the card cannot hold
+/// the new ones all the same, NR pauses here, as it would for memory at the
+/// next present: that one comes only once they are all made. (In the one
+/// change measured with NR on, the card was 905 MB over its budget meanwhile,
+/// and a target took up to 114 ms to make.) What the last presents sent is
+/// waited for, no longer than [`ROOM_WAIT`]; if it still runs then, the next
+/// present lets go.
 /// `LARP_NR_ROOM_FIRST=0` leaves it to the next present.
-pub(crate) fn make_room() {
+pub(crate) fn make_room(scale: f32) {
     if !NEEDS_CLEANUP.load(Relaxed) || !guardrails() || !crate::optimization("LARP_NR_ROOM_FIRST") {
         return;
     }
-    let mut presenter = held(&STATE);
-    let Some(made) = presenter.state.as_ref().and_then(|s| s.made_for) else { return };
-    if targets_fit(crate::cardmem::figures(), made.size) {
+    let Some(made) = held(&STATE).state.as_ref().and_then(|s| s.made_for) else { return };
+    // Asked anew: the frame's own figures are from before the old ones went.
+    let fits = || targets_fit(crate::cardmem::fresh_figures(), made.size, scale);
+    if room_within(ROOM_WAIT, fits, crate::renderopt::reaped) {
         return;
     }
+    let mut presenter = held(&STATE);
     if asked() {
         let frame = crate::frame::current();
         presenter.recovery(frame, false).observe(frame, false, false);
@@ -2471,17 +2497,40 @@ mod tests {
     }
 
     #[test]
-    fn a_second_set_of_targets_is_measured_against_the_budget() {
+    fn room_is_looked_for_until_the_old_targets_are_gone() {
+        assert!(room_within(Duration::ZERO, || true, || false));
+        // It comes while they go...
+        let mut asked = 0;
+        assert!(room_within(Duration::from_secs(10), || {
+            asked += 1;
+            asked == 3
+        }, || false));
+        assert_eq!(asked, 3);
+        // ...and is given up on soon after the last, or in the end.
+        let began = Instant::now();
+        assert!(!room_within(Duration::from_secs(60), || false, || true));
+        assert!((ROOM_SETTLE..Duration::from_secs(30)).contains(&began.elapsed()));
+        assert!(!room_within(Duration::from_millis(3), || false, || false));
+    }
+
+    #[test]
+    fn the_new_targets_are_measured_against_the_budget() {
         let picture = [3840, 2160];
-        let need = 3840 * 2160 * TARGET_BYTES;
-        // The 16 GB card that went 905 MB past its budget with NR still made.
+        let quality = 2.0 / 3.0;
+        let need = 2560 * 1440 * TARGET_BYTES;
+        // The 16 GB card that went 905 MB past its budget with NR still made,
+        // the old targets (rendered at 2960x1664) held beside the new ones...
         let budget = 14_663 << 20;
         let used = 13_170 << 20;
-        assert!(!targets_fit(figures(budget, used), picture));
-        assert!(targets_fit(figures(budget, used), [1920, 1080]));
-        assert!(targets_fit(figures(budget, budget - need), picture));
-        assert!(!targets_fit(figures(budget, budget - need + 1), picture));
-        assert!(targets_fit(None, picture));
+        assert!(!targets_fit(figures(budget, used), picture, quality));
+        assert!(targets_fit(figures(budget, used), [1920, 1080], quality));
+        // ...and let go of first: NR stays, but for targets of the full size.
+        let used = used - 2960 * 1664 * TARGET_BYTES;
+        assert!(targets_fit(figures(budget, used), picture, quality));
+        assert!(!targets_fit(figures(budget, used), picture, 1.0));
+        assert!(targets_fit(figures(budget, budget - need), picture, quality));
+        assert!(!targets_fit(figures(budget, budget - need + 1), picture, quality));
+        assert!(targets_fit(None, picture, quality));
     }
 
     #[test]

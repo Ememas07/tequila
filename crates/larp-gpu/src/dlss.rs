@@ -393,7 +393,9 @@ pub fn resetting() {
             scale = f32::from_bits(asked as u32),
             "upscaler: the settings' choice taken at the title's frame reset"
         );
-        nr::make_room();
+        // (The title's own upscaler renders at the same part of the output
+        // as Quality.)
+        nr::make_room(if upscaler_of(asked) == OWN { QUALITY } else { f32::from_bits(asked as u32) });
     }
 }
 

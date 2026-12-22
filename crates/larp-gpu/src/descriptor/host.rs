@@ -647,6 +647,22 @@ impl AtomicSlotSet {
     }
 }
 
+/// The slots of `held` published (`ready`) as made from a view that has
+/// `ended` (index and generation), each with its key.
+fn holding_ended(
+    held: &AtomicSlotSet,
+    ready: &[std::sync::atomic::AtomicU64],
+    ended: impl Fn(u32, u32) -> bool,
+) -> Vec<(u32, u64)> {
+    held.collect_all()
+        .into_iter()
+        .filter_map(|index| {
+            let key = ready.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire);
+            (key != 0 && ended(key as u32, (key >> 32) as u32)).then_some((index, key))
+        })
+        .collect()
+}
+
 /// A fully dirty word is common after a sequential table update. Reserve
 /// and write its 64 indices in one go. Keep sparse words proportional to
 /// the number of changed slots and never round up the final partial word.
@@ -2902,19 +2918,36 @@ impl HostHeap {
             if ready.load(std::sync::atomic::Ordering::Acquire) != key {
                 continue;
             }
-            // A recording thread could have remade this slot after the
-            // fast check. The title handle here is only a registry key.
-            let mut made = self.made.lock(index);
-            if made.get() == key
-                && view_at(key as u32, (key >> 32) as u32).is_none()
-                && crate::texevents::linger_over(start + step * u64::from(index))
-                && self.keeps(index)
-            {
-                self.clear_stale(&mut made, index);
-                cleared += 1;
-            }
+            cleared += u32::from(self.clear_ended(index, key, start + step * u64::from(index)));
         }
         cleared
+    }
+
+    /// Every published title slot that holds a resource for a view that has
+    /// ended, whichever it was (`super::let_go_of_ended`, with no list left
+    /// that could read one). Of the slots that hold something, those of live
+    /// views cost a lookup each, with no lock.
+    pub(super) fn let_go_of_ended(&self, start: u64, step: u64) -> u32 {
+        holding_ended(&self.kept_title, &self.made_ready, |i, generation| view_at(i, generation).is_none())
+            .into_iter()
+            .map(|(index, key)| u32::from(self.clear_ended(index, key, start + step * u64::from(index))))
+            .sum()
+    }
+
+    /// Title slot `index`, found published as `key`, made null if that view
+    /// has ended. The title handle here is only a registry key.
+    fn clear_ended(&self, index: u32, key: u64, handle: u64) -> bool {
+        // A recording thread could have remade this slot after the
+        // caller's check.
+        let mut made = self.made.lock(index);
+        let ended = made.get() == key
+            && view_at(key as u32, (key >> 32) as u32).is_none()
+            && crate::texevents::linger_over(handle)
+            && self.keeps(index);
+        if ended {
+            self.clear_stale(&mut made, index);
+        }
+        ended
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.
@@ -8956,6 +8989,22 @@ mod wave6f_tests {
         shard.prune(0, &|_| 0);
         assert!(shard.by_key.is_empty());
         assert_eq!(shard.listed, 0);
+    }
+
+    #[test]
+    fn a_frame_reset_takes_the_held_slots_of_ended_views_alone() {
+        let key = |generation: u64, i: u64| generation << 32 | i;
+        let shows = ready(&[(1, key(2, 5)), (3, key(1, 6)), (8, key(4, 7)), (63, key(3, 5))]);
+        let held = AtomicSlotSet::new(64);
+        // Slot 2 holds something, but is not published as made; slot 8 is,
+        // and holds nothing.
+        for at in [1, 2, 3, 63] {
+            held.insert(at);
+        }
+        // Entry 5 is at its third generation, the others are at their first.
+        let ended = |i: u32, generation: u32| generation != if i == 5 { 3 } else { 1 };
+        assert_eq!(holding_ended(&held, &shows, ended), [(1, key(2, 5))]);
+        assert!(holding_ended(&held, &shows, |_, _| false).is_empty());
     }
 
     #[test]

@@ -65,6 +65,10 @@
 //! waiting is taken as a fault of this module's: the oldest are pushed
 //! early, their holds ended first all the same, counted and said once.
 //!
+//! The host slots of a frame reset's frees do not wait as long ([`let_go`]):
+//! they hold the old render-size targets, and the title makes the new ones
+//! within a frame. The slots themselves go back on the clock above.
+//!
 //! What the push calls is the title's function as it was, which is a
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread. A dedicated return thread drains finished batches so that
@@ -75,6 +79,7 @@ use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::time::{Duration, Instant};
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment) at the least: the count assumed double
@@ -572,13 +577,85 @@ pub(crate) fn nulled(handle: u64, buffer: bool, what: impl FnOnce() -> String, h
 
 /// The title's frame reset begins (`crate::dlss::resetting`): diagnostics
 /// builds say the next [`SAID`] nulls of [`nulled`] again, those of what the
-/// reset releases.
+/// reset releases. What the views it released showed is let go of
+/// ([`let_go`]) unless `LARP_RESET_LET_GO=0`.
 pub(crate) fn frame_reset() {
     #[cfg(feature = "diagnostics")]
     {
         NULLED_SAID.store(0, Relaxed);
         tracing::debug!("freed view slots: the title's frame reset begins (frame {})", crate::frame::current());
     }
+    if crate::optimization("LARP_RESET_LET_GO") {
+        let_go();
+    }
+}
+
+/// The longest [`let_go`] waits for what was sent last.
+const IDLE_WAIT: Duration = Duration::from_millis(250);
+
+/// The title has waited for all its frames and released its whole pool of
+/// render-size targets just before this, and makes the new ones within the
+/// next frame. The host slots of the freed views would hold the old ones
+/// [`wait_frames`] frames longer, both sets on the card at once: the one
+/// change measured with neural rendering on, at 3840x2160, went 905 MB past
+/// the card's budget, and a target took up to 114 ms to make. No list is left
+/// that could read such a slot, so all of them let go here. Their slots go
+/// back to the title's pool no sooner than before, so no new view meets this.
+/// Should something still run after [`IDLE_WAIT`], all stays as it was.
+fn let_go() {
+    let began = Instant::now();
+    if !idle_within(IDLE_WAIT, || {
+        !crate::submitahead::busy() && crate::host::finished() >= crate::host::started()
+    }) {
+        tracing::info!("frame reset: the card is not done; the old targets go as their view slots return");
+        return;
+    }
+    let waited = began.elapsed();
+    let before = card_mb();
+    let slots = crate::descriptor::let_go_of_ended();
+    if slots != 0 {
+        // The reaper drops what they held, in the order given, so this one
+        // goes once all of it has.
+        crate::renderopt::hand_over(vec![(LetGo { slots, before, waited, began }, 0)]);
+    }
+}
+
+fn card_mb() -> u64 {
+    crate::cardmem::fresh_figures().map_or(0, |f| f.used >> 20)
+}
+
+/// Says, as it is dropped behind the old targets, how much they gave back.
+struct LetGo {
+    slots: u32,
+    before: u64,
+    waited: Duration,
+    began: Instant,
+}
+
+impl Drop for LetGo {
+    fn drop(&mut self) {
+        let after = card_mb();
+        tracing::info!(
+            slots = self.slots,
+            freed_mb = self.before.saturating_sub(after),
+            card_mb = after,
+            waited_ms = format_args!("{:.1}", self.waited.as_secs_f64() * 1e3),
+            ms = format_args!("{:.1}", self.began.elapsed().as_secs_f64() * 1e3),
+            "frame reset: the old targets are let go of before the new ones are made (LARP_RESET_LET_GO)"
+        );
+    }
+}
+
+/// Whether `idle` holds within `most`, asked every millisecond.
+fn idle_within(most: Duration, mut idle: impl FnMut() -> bool) -> bool {
+    let began = Instant::now();
+    while !idle() {
+        if began.elapsed() >= most {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
 }
 
 /// The nulls [`nulled`] says at most, from the start and from each frame
@@ -781,6 +858,18 @@ mod tests {
         assert_eq!(plain_swap_buffers(Some("9")), 4);
         assert_eq!(plain_swap_buffers(Some("1")), 2);
         assert_eq!(plain_swap_buffers(Some("x")), 3);
+    }
+
+    #[test]
+    fn a_reset_waits_for_the_card_but_not_forever() {
+        assert!(idle_within(Duration::ZERO, || true));
+        let mut asked = 0;
+        assert!(idle_within(Duration::from_secs(10), || {
+            asked += 1;
+            asked == 3
+        }));
+        assert_eq!(asked, 3);
+        assert!(!idle_within(Duration::from_millis(3), || false));
     }
 
     #[test]
