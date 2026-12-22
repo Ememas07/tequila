@@ -320,6 +320,12 @@ pub(crate) fn has_registered_depth_plane_uav(resource: usize) -> bool {
     })
 }
 
+/// Whether `view` is an unordered access view of a depth texture's stencil
+/// plane ([`stencil_plane_uav`]); one with no description is of plane zero.
+pub(crate) fn of_stencil_plane(view: &View) -> bool {
+    matches!(view, View::Unordered(_, _, Some(words)) if stencil_plane_uav(&uav_desc(words)))
+}
+
 /// Whether a title unordered access view is of a stencil plane: plane 1,
 /// or a stencil view format (22, 47).
 fn stencil_plane_uav(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {

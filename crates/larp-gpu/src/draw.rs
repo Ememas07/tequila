@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use crate::host::HostList;
+use crate::host::{HostList, TwinReach};
 use crate::list::v2_bind;
 use crate::object::This;
 use crate::pipeline::host::{HostPipeline, RectMode};
@@ -461,6 +461,35 @@ fn dispatch_preserves_twin(p: &HostPipeline) -> bool {
         !(shader.replaced || shader.stores || shader.stores_images)
     };
     keeps_twins(translator, versioning, || provenance_scope(p), p.stages.iter().map(stage_stores))
+}
+
+/// What a dispatch of compute pipeline `p` reaches of the twins of depth
+/// textures (`LARP_TWIN_GIVE_LATE`, [`HostList::note_dispatch`]); `groups`:
+/// its thread groups, none for an indirect one. By what the code of a few
+/// of the title's programs does; of every other program, and of one
+/// replaced or specialized, nothing is known:
+/// - 764ca63daec9c616, 87bf9e3f2bf2f052 and 9146291b38ea9ce1 (culling for
+///   the shadow maps) store to buffers only, and use the view heap for
+///   buffers only;
+/// - bad01f53f53248e5 has unordered access to textures by fixed entries of
+///   its tables only (of the scene's depth texture, to the depth plane);
+/// - ec982aaadc623a49 (a shadow map brought to twice its size) has one
+///   unordered view, which it never reads: each thread of a group of 16x16
+///   stores the four texels of its own 2x2, whatever it finds, from the
+///   first texel of the texture on.
+fn twin_reach(p: &HostPipeline, groups: Option<[u32; 3]>) -> TwinReach {
+    let [stage] = p.stages.as_slice() else {
+        return TwinReach::Any;
+    };
+    if p.twin().is_some() || stage.translated().replaced {
+        return TwinReach::Any;
+    }
+    match (stage.shader.hash.as_str(), groups) {
+        ("764ca63daec9c616" | "87bf9e3f2bf2f052" | "9146291b38ea9ce1", _) => TwinReach::Nothing,
+        ("bad01f53f53248e5", Some(_)) => TwinReach::Viewed,
+        ("ec982aaadc623a49", Some([x, y, 1])) => TwinReach::Covers([x.saturating_mul(32), y.saturating_mul(32)]),
+        _ => TwinReach::Any,
+    }
 }
 
 /// [`dispatch_preserves_twin`]: the translator's answer `translator`, else
@@ -10084,6 +10113,7 @@ impl State {
         if crate::raw_shadows::armed() && self.raw_chains.skip_pipeline(p) {
             return;
         }
+        list.begin_twin_views();
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -10110,7 +10140,10 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        list.note_gpu_commands(|| dispatch_preserves_twin(p));
+        if list.note_dispatch(|| dispatch_preserves_twin(p), || twin_reach(p, Some([x, y, z]))) {
+            // (The copies recorded ahead of it are the layer's zone.)
+            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+        }
         // A dispatch proven to store nothing at all alters no buffer an
         // indirect execution (or a bind's snapshot) reads.
         if !dispatch_read_only(p) {
@@ -15206,7 +15239,9 @@ impl State {
             self.window_mask_synced = None;
             // As a direct dispatch: one that stores no image keeps the
             // list's depth/twin proofs (`LARP_STORE_PROVENANCE`).
-            list.note_gpu_commands(|| dispatch_preserves_twin(p));
+            if list.note_dispatch(|| dispatch_preserves_twin(p), || twin_reach(p, None)) {
+                crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+            }
         } else {
             list.note_gpu_work();
         }
@@ -16061,7 +16096,13 @@ fn readable(
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        list.holds_twin(twin);
+                        if list.twins_due() {
+                            let plane = twin.has_plane() && !crate::descriptor::host::of_stencil_plane(view);
+                            list.twin_viewed(twin, plane);
+                        }
+                    }
                     None => {
                         CAST_USE_DIRTY.set(true);
                         CAST_USE.with_borrow_mut(|c| c.wrote(*resource));

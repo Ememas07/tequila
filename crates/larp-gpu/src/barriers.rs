@@ -3897,6 +3897,43 @@ pub(crate) fn record_batches(list: &ID3D12GraphicsCommandList7, batches: &[Batch
     coalesce_batches(batches, coalesce_list_barriers(), |batch| batch.record(list));
 }
 
+/// Whether a copy of `depth` into its colour twin that a list still owes
+/// (`LARP_TWIN_GIVE_LATE`, `HostList::twin_in`) can wait behind the call
+/// `read`; `stencil`: the twin stands for the texture's stencil plane.
+/// - A call that does not name the texture leaves it as it is, unless the
+///   texture lies in the alias pool and the call gives memory of the pool
+///   to a texture whose contents it drops.
+/// - A call that names it has to take it out of UNORDERED_ACCESS, all the
+///   twin stands for, by one entry that keeps its contents: what
+///   `HostList::twin_out` settles with no copy.
+/// - Of a call with a texture the host refused, too little is known.
+fn twin_can_wait(read: &Read, depth: &std::sync::Arc<crate::resource::HostTexture>, stencil: bool) -> bool {
+    if read.refused != 0 {
+        return false;
+    }
+    let raw = depth.texture.as_raw();
+    let mut named = read.textures.iter().filter(|t| t.resource == raw);
+    match (named.next(), named.next()) {
+        (None, _) => {
+            !depth.pooled()
+                || !read
+                    .textures
+                    .iter()
+                    .zip(&read.says)
+                    .any(|(t, &(at, _))| t.discards_contents() && read.copies[at].pooled())
+        }
+        (Some(entry), None) => {
+            !entry.discards_contents()
+                && read.twins.iter().any(|(into, at, _, sub)| {
+                    !into
+                        && read.copies[*at].texture.as_raw() == raw
+                        && crate::host::holds_colour_twin(*sub, depth.shape(), stencil)
+                })
+        }
+        _ => false,
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -3915,6 +3952,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         // `LARP_DISCARD_ZERO`: S3 ROP fast-clear / zero-copy plan (zero COM calls).
         discard_zero_plan(read, list.compute);
         let has_zero = !read.zeroed.is_empty() || !read.copied.is_empty();
+        // `LARP_TWIN_GIVE_LATE`: ahead of all the call records, the copies
+        // into twins that cannot wait behind it.
+        if list.twins_due() && !list.twins_can_wait(|depth, stencil| twin_can_wait(read, depth, stencil)) {
+            list.give_twins();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {

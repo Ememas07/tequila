@@ -3744,6 +3744,11 @@ pub(crate) struct HostList {
     /// What depth/twin copies made equal on this list when `gpu_work` is
     /// GPU_TWIN_SYNCED (tracks up to 8 concurrent pairs under `LARP_TWIN_VERSIONING`).
     synced_twin: Mutex<TwinSyncTracker>,
+    /// The copies of depth textures into their twins that the list still
+    /// owes, and whether it owes any (`LARP_TWIN_GIVE_LATE`,
+    /// [`HostList::twin_in_later`]).
+    due: Mutex<TwinsDue>,
+    any_due: std::sync::atomic::AtomicBool,
     /// Per-list `TwinLedger` (`LARP_TWIN_LEDGER`), stored inline on the list
     /// to eliminate global ledger mutex contention across recording threads.
     twin_ledger: Mutex<crate::barriers::ListLedger>,
@@ -11840,6 +11845,8 @@ impl Host {
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
                 synced_twin: Mutex::new(TwinSyncTracker::default()),
+                due: Mutex::default(),
+                any_due: std::sync::atomic::AtomicBool::new(false),
                 twin_ledger: Mutex::default(),
                 barrier_batches: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
@@ -16651,6 +16658,9 @@ impl HostList {
     }
 
     fn prepare_close(&self) {
+        // The copies into twins still due: behind the close the list's
+        // commands are the next list's to know.
+        self.give_twins();
         self.flush_pending_barriers();
         crate::query::close(self);
         self.card_budget_out();
@@ -16821,6 +16831,9 @@ impl HostList {
         if self.has_pending_barriers.swap(false, Ordering::Relaxed) {
             self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        if self.any_due.swap(false, Ordering::Relaxed) {
+            *self.due.lock().unwrap_or_else(|e| e.into_inner()) = TwinsDue::default();
+        }
         self.indirect_epoch.store(0, Ordering::Relaxed);
         clear_deferred(&self.deferred, &self.held_lately);
         #[cfg(feature = "diagnostics")]
@@ -16939,10 +16952,48 @@ impl HostList {
     }
 
     /// Commands that cannot modify either twin can retain a synchronized depth region.
+    /// Nor does one of them read a twin: a dispatch, which might, is noted
+    /// by [`HostList::note_dispatch`].
     #[inline(always)]
     pub(crate) fn note_gpu_commands(&self, preserves_twin: impl FnOnce() -> bool) {
+        if self.twins_due() {
+            return self.note_commands_due(preserves_twin);
+        }
+        self.note_commands(preserves_twin);
+    }
+
+    /// [`HostList::note_gpu_commands`], whatever copies into twins are due.
+    #[inline(always)]
+    fn note_commands(&self, preserves_twin: impl FnOnce() -> bool) {
         self.flush_pending_barriers();
         self.advance_gpu_work(preserves_twin);
+    }
+
+    /// [`HostList::note_gpu_commands`] with copies into twins due
+    /// (`LARP_TWIN_GIVE_LATE`): they go ahead of a command that may modify
+    /// (so may read) a twin or its depth texture.
+    #[cold]
+    fn note_commands_due(&self, preserves_twin: impl FnOnce() -> bool) {
+        let preserves = preserves_twin();
+        if !preserves {
+            self.give_twins();
+        }
+        self.note_commands(|| preserves);
+    }
+
+    /// [`HostList::note_gpu_commands`] for a dispatch, its views bound
+    /// ([`HostList::begin_twin_views`]), that reaches `reach` of the twins.
+    /// True if copies due were recorded ahead of it: the list's zone
+    /// (`crate::cardzones`) is theirs then.
+    #[inline(always)]
+    pub(crate) fn note_dispatch(
+        &self,
+        preserves_twin: impl Fn() -> bool,
+        reach: impl FnOnce() -> TwinReach,
+    ) -> bool {
+        let gave = self.twins_due() && self.settle_twins(reach(), !preserves_twin());
+        self.note_commands(preserves_twin);
+        gave
     }
 
     /// A title barrier call this list's barrier batches do not hold (one
@@ -16996,7 +17047,8 @@ impl HostList {
     }
 
     fn note_twin_write(&self, dest: usize) {
-        self.note_gpu_commands(|| {
+        // (Copies still due are of other pairs: this one leaves them be.)
+        self.note_commands(|| {
             self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).retain_after_write(dest, twin_versioning())
         });
     }
@@ -17047,6 +17099,11 @@ impl HostList {
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
         let write = wanted & WRITE_STATES != 0;
+        // (A shader's writes, state 0x8, go to the twin: its dispatch or
+        // draw is noted.)
+        if write && wanted != 0x8 && self.twins_due() {
+            self.give_twins();
+        }
         let legal = legal_for(copy.flags(), wanted);
         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
         let cacheable = !cfg!(feature = "diagnostics") && !write && copy.rest().is_none() && !crate::copyback::writes(legal);
@@ -17450,17 +17507,17 @@ impl HostList {
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
     /// Returns `true` only when `self.twin_copy` actually executed and
-    /// returned `true` (`false` when gated out by `LARP_TWIN_ASKED_GATE` or
-    /// when `twin_copy` returned `false`).
+    /// returned `true` (`false` when gated out by `LARP_TWIN_ASKED_GATE`,
+    /// when left due by `LARP_TWIN_GIVE_LATE` or when `twin_copy` returned
+    /// `false`).
     pub(crate) fn twin_in(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) -> bool {
-        let mut carry = Vec::new();
         let outcome = twin_in_result(crate::perf_flags::twin_asked_gate(), twin_asked(twin).0, || {
-            self.twin_copy(depth, twin, sub, true, &mut carry)
+            !self.twin_in_later(depth, twin, sub) && self.give_twin(depth, twin, sub)
         });
         let Some(copied) = outcome else {
             // `LARP_TWIN_ASKED_GATE`: no unordered view of the twin was ever
@@ -17468,12 +17525,207 @@ impl HostList {
             TWIN_GATED[0].fetch_add(1, Ordering::Relaxed);
             return false;
         };
+        copied
+    }
+
+    /// Records the copy [`HostList::twin_in`] is for.
+    fn give_twin(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> bool {
+        let mut carry = Vec::new();
+        let copied = self.twin_copy(depth, twin, sub, true, &mut carry);
         if copied {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
         self.record_carried(&mut carry);
         copied
+    }
+
+    /// `LARP_TWIN_GIVE_LATE`: notes the copy [`HostList::twin_in`] is asked
+    /// for as due, to be recorded ahead of the first command that may need
+    /// it. False where it is to be recorded at once.
+    ///
+    /// Until that command nothing reads the twin and nothing writes the
+    /// depth texture, which the title's barrier has in the layout the copy
+    /// reads it in, ordered behind all that wrote it: later the copy gives
+    /// the twin the same. And there may be no such command:
+    /// - a program that writes the depth plane only of a texture with a
+    ///   stencil plane leaves the stencil plane's twin as it is; the copy
+    ///   back into the plane is left out with the copy due
+    ///   ([`HostList::take_due`]);
+    /// - a dispatch that writes every texel of the twin needs none of them
+    ///   ([`TwinReach::Covers`]).
+    ///
+    /// The wait ends at a command that may reach a twin
+    /// ([`HostList::note_gpu_commands`], [`HostList::note_dispatch`]), at
+    /// any write of the title's to a texture other than a shader's
+    /// ([`HostList::uses`]), at a title barrier that does more to the
+    /// texture than take it whole out of UNORDERED_ACCESS
+    /// (`crate::barriers` `twin_can_wait`) and at the close. Only textures
+    /// of one mip and slice wait: of others, barriers and views may name a
+    /// part.
+    fn twin_in_later(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> bool {
+        if !crate::perf_flags::twin_give_late() {
+            return false;
+        }
+        // The pass recorder reads the twins ahead of the commands it takes.
+        #[cfg(feature = "diagnostics")]
+        if crate::passrec::on() {
+            return false;
+        }
+        let stencil = twin.through.is_some();
+        if !holds_colour_twin(sub, depth.shape(), stencil)
+            || stencil && sub != crate::barriers::WHOLE && !plane_ranges()
+        {
+            return false;
+        }
+        // A pair proved the same: `twin_copy` finds nothing to record.
+        if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
+            && let Some(next) = TwinSync::for_twin(depth, twin, sub)
+            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).covers(next)
+        {
+            return false;
+        }
+        let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        if due.twins.iter().any(|t| std::sync::Arc::ptr_eq(&t.twin, twin)) {
+            // Taken into the layout twice with no way out between.
+            drop(due);
+            self.give_twins();
+            return false;
+        }
+        due.twins.push(TwinDue {
+            depth: depth.clone(),
+            twin: twin.clone(),
+            sub,
+            viewed: [false; 2],
+            plane: false,
+        });
+        self.any_due.store(true, Ordering::Relaxed);
+        TWINS_LATE[0].fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Whether the list owes copies into twins ([`HostList::twin_in_later`]).
+    #[inline(always)]
+    pub(crate) fn twins_due(&self) -> bool {
+        self.any_due.load(Ordering::Relaxed)
+    }
+
+    /// Records every copy into a twin that is due.
+    pub(crate) fn give_twins(&self) {
+        if !self.twins_due() {
+            return;
+        }
+        self.any_due.store(false, Ordering::Relaxed);
+        let due = std::mem::take(&mut *self.due.lock().unwrap_or_else(|e| e.into_inner()));
+        for t in &due.twins {
+            self.give_twin(&t.depth, &t.twin, t.sub);
+        }
+    }
+
+    /// Whether every copy due can wait on, by `can_wait` of its depth
+    /// texture and whether the twin stands for a stencil plane.
+    pub(crate) fn twins_can_wait(
+        &self,
+        can_wait: impl Fn(&std::sync::Arc<crate::resource::HostTexture>, bool) -> bool,
+    ) -> bool {
+        let due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        due.twins.iter().all(|t| can_wait(&t.depth, t.twin.through.is_some()))
+    }
+
+    /// Before the views of a dispatch are bound: those of twins
+    /// ([`HostList::twin_viewed`]) are its own from here on.
+    #[inline]
+    pub(crate) fn begin_twin_views(&self) {
+        if self.twins_due() {
+            let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+            due.viewed = false;
+            for t in &mut due.twins {
+                t.viewed = [false; 2];
+            }
+        }
+    }
+
+    /// The command being bound has an unordered access view of `twin`:
+    /// `plane`, of the depth plane's twin, else of the colour twin.
+    pub(crate) fn twin_viewed(&self, twin: &std::sync::Arc<crate::resource::Twin>, plane: bool) {
+        let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        due.viewed = true;
+        for t in &mut due.twins {
+            if std::sync::Arc::ptr_eq(&t.twin, twin) {
+                t.viewed[usize::from(plane)] = true;
+            }
+        }
+    }
+
+    /// Ahead of a dispatch that reaches `reach` of the twins (`writes`: it
+    /// may write them): the copies due that it may need are recorded, one
+    /// it writes over whole is forgotten, the others stay due
+    /// ([`due_step`]). Whether any was recorded.
+    #[cold]
+    fn settle_twins(&self, reach: TwinReach, writes: bool) -> bool {
+        let mut give = Vec::new();
+        {
+            let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+            let TwinsDue { twins, viewed } = &mut *due;
+            let only = twins.iter().filter(|t| t.viewed[0]).count() == 1;
+            let mut at = 0;
+            while let Some(t) = twins.get_mut(at) {
+                match due_step(reach, *viewed, t.viewed[0], only, t.size()) {
+                    DueStep::Keep => {
+                        t.plane |= writes && t.viewed[1];
+                        at += 1;
+                    }
+                    DueStep::Give => give.push(twins.swap_remove(at)),
+                    DueStep::Drop => {
+                        drop(twins.swap_remove(at));
+                        TWINS_LATE[1].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            self.any_due.store(!twins.is_empty(), Ordering::Relaxed);
+        }
+        for t in &give {
+            self.give_twin(&t.depth, &t.twin, t.sub);
+        }
+        !give.is_empty()
+    }
+
+    /// Where the title takes the subresources `sub` of `depth` out of
+    /// UNORDERED_ACCESS with the copy into its colour twin still due: no
+    /// command reached that twin, so neither that copy nor the one back
+    /// gives anything. Returns whether a dispatch may have written the depth
+    /// plane's twin meanwhile; none where no copy was due.
+    fn take_due(
+        &self,
+        depth: &std::sync::Arc<crate::resource::HostTexture>,
+        twin: &std::sync::Arc<crate::resource::Twin>,
+        sub: [u32; 6],
+    ) -> Option<bool> {
+        if !self.twins_due() {
+            return None;
+        }
+        let mut due = self.due.lock().unwrap_or_else(|e| e.into_inner());
+        let at = due.twins.iter().position(|t| std::sync::Arc::ptr_eq(&t.twin, twin))?;
+        if !holds_colour_twin(sub, depth.shape(), twin.through.is_some()) {
+            // (`crate::barriers` `twin_can_wait` leaves none such due.)
+            drop(due);
+            self.give_twins();
+            return None;
+        }
+        let plane = due.twins.swap_remove(at).plane;
+        self.any_due.store(!due.twins.is_empty(), Ordering::Relaxed);
+        TWINS_LATE[2].fetch_add(1, Ordering::Relaxed);
+        Some(plane)
     }
 
     /// For [`HostList::twin_out`] when only the depth plane's twin was ever
@@ -17554,8 +17806,16 @@ impl HostList {
         let (run_colour, run_plane) =
             twin_out_targets(crate::perf_flags::twin_asked_gate(), twin_asked(twin));
         let run_plane = run_plane && twin.plane_if_made().is_some();
+        // `LARP_TWIN_GIVE_LATE`: a twin that was never given the texture's
+        // contents, as nothing reached it, has none to give back.
+        let late = self.take_due(depth, twin, sub);
+        let (run_colour, run_plane) = match late {
+            Some(plane) => (false, run_plane && plane),
+            None => (run_colour, run_plane),
+        };
+        let gated = u64::from(late.is_none());
         if !run_colour && !run_plane {
-            TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
+            TWIN_GATED[1].fetch_add(gated, Ordering::Relaxed);
             return TwinOut { left_written: false, colour_copied: false };
         }
         let copied = run_colour;
@@ -17566,7 +17826,7 @@ impl HostList {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         } else {
-            TWIN_GATED[1].fetch_add(1, Ordering::Relaxed);
+            TWIN_GATED[1].fetch_add(gated, Ordering::Relaxed);
             if !self.twin_plane_only(depth, twin, sub) {
                 return TwinOut { left_written: false, colour_copied: false };
             }
@@ -23618,6 +23878,11 @@ fn plane_ranges() -> bool {
 /// passes) left out, as no unordered view of the twin was ever made.
 static TWIN_GATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// `LARP_TWIN_GIVE_LATE`, since the start: copies into twins left due at the
+/// title's barrier; those of them forgotten as a dispatch wrote all of the
+/// twin; and those never needed, left out with the copy back.
+static TWINS_LATE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Twin textures (a colour twin, or a depth plane's twin) an unordered
 /// access view was made of, by interface pointer: what shaders write a twin
 /// through. An insert-only open-addressed set, read by every barrier that
@@ -23691,6 +23956,130 @@ fn twin_asked(twin: &crate::resource::Twin) -> (bool, bool) {
         TWINS_ASKED.contains(twin.colour.texture.as_raw() as usize),
         twin.plane_if_made().is_some_and(|p| TWINS_ASKED.contains(p.texture.as_raw() as usize)),
     )
+}
+
+/// A copy of a depth texture into its colour twin that a list owes
+/// (`LARP_TWIN_GIVE_LATE`): what [`HostList::twin_in`] was asked for.
+struct TwinDue {
+    depth: std::sync::Arc<crate::resource::HostTexture>,
+    twin: std::sync::Arc<crate::resource::Twin>,
+    sub: [u32; 6],
+    /// Whether the command being bound has a view of the colour twin, and
+    /// of the depth plane's ([`HostList::twin_viewed`]).
+    viewed: [bool; 2],
+    /// Whether a dispatch recorded since may have written the depth plane's
+    /// twin.
+    plane: bool,
+}
+
+impl TwinDue {
+    /// The colour twin's width and height.
+    fn size(&self) -> [u32; 2] {
+        // SAFETY: a live texture.
+        let d = unsafe { self.twin.colour.texture.GetDesc() };
+        [u32::try_from(d.Width).unwrap_or(u32::MAX), d.Height]
+    }
+}
+
+/// The copies into twins a list owes ([`TwinDue`]).
+#[derive(Default)]
+struct TwinsDue {
+    twins: Vec<TwinDue>,
+    /// Whether the command being bound has a view of any twin.
+    viewed: bool,
+}
+
+/// What a dispatch reaches of the twins of depth textures, as far as its
+/// program is known (`crate::draw` `twin_reach`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TwinReach {
+    /// Any of them.
+    Any,
+    /// None: the program has no unordered access to a texture.
+    Nothing,
+    /// Those its tables have views of.
+    Viewed,
+    /// The one its table has a view of, whose every texel inside this width
+    /// and height it writes, reading none.
+    Covers([u32; 2]),
+}
+
+/// What becomes of a copy into a twin that is due ahead of a dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DueStep {
+    /// It stays due: the dispatch does not reach the twin.
+    Keep,
+    /// It is recorded ahead of the dispatch.
+    Give,
+    /// It is forgotten: the dispatch writes all it would.
+    Drop,
+}
+
+/// [`DueStep`] ahead of a dispatch that reaches `reach`. `any`: a view of
+/// some twin was bound for it (none was seen of a program that has them:
+/// nothing is known of the bind); `this`: a view of the colour twin the copy
+/// is into, `size` texels wide and high; `only`: and of no other twin with a
+/// copy due.
+fn due_step(reach: TwinReach, any: bool, this: bool, only: bool, size: [u32; 2]) -> DueStep {
+    match reach {
+        TwinReach::Nothing => DueStep::Keep,
+        TwinReach::Viewed | TwinReach::Covers(_) if any && !this => DueStep::Keep,
+        TwinReach::Covers([width, height]) if any && only && size[0] <= width && size[1] <= height => DueStep::Drop,
+        _ => DueStep::Give,
+    }
+}
+
+/// Whether the range `sub` of a depth texture of `shape` (mips, slices,
+/// planes) is all its colour twin stands for, the texture having one mip and
+/// one slice: the stencil plane (`stencil`, [`crate::resource::Twin::through`])
+/// or its only plane.
+pub(crate) fn holds_colour_twin(sub: [u32; 6], shape: [u32; 3], stencil: bool) -> bool {
+    shape[0] == 1
+        && shape[1] == 1
+        && plane_range(sub, shape).is_some_and(|r| (r[4]..r[4] + r[5]).contains(&u32::from(stencil)))
+}
+
+#[cfg(test)]
+mod twins_due_tests {
+    use super::*;
+
+    #[test]
+    fn a_dispatch_settles_only_the_copies_it_may_need() {
+        let size = [2048, 1024];
+        // Of a program nothing is known of, every copy; of one without
+        // textures, none.
+        for (any, this) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(due_step(TwinReach::Any, any, this, true, size), DueStep::Give);
+            assert_eq!(due_step(TwinReach::Nothing, any, this, true, size), DueStep::Keep);
+        }
+        for reach in [TwinReach::Viewed, TwinReach::Covers([2048, 1024])] {
+            // A bind that showed no view of a twin tells nothing.
+            assert_eq!(due_step(reach, false, false, false, size), DueStep::Give);
+            assert_eq!(due_step(reach, true, false, false, size), DueStep::Keep);
+        }
+        assert_eq!(due_step(TwinReach::Viewed, true, true, true, size), DueStep::Give);
+        // Written over whole, or short of an edge.
+        assert_eq!(due_step(TwinReach::Covers([2048, 1024]), true, true, true, size), DueStep::Drop);
+        assert_eq!(due_step(TwinReach::Covers([2048, 1024]), true, true, false, size), DueStep::Give);
+        assert_eq!(due_step(TwinReach::Covers([2016, 1024]), true, true, true, size), DueStep::Give);
+        assert_eq!(due_step(TwinReach::Covers([2048, 992]), true, true, true, size), DueStep::Give);
+    }
+
+    #[test]
+    fn only_ranges_of_one_mip_and_slice_that_hold_the_twins_plane_wait() {
+        const WHOLE: [u32; 6] = crate::barriers::WHOLE;
+        assert!(holds_colour_twin(WHOLE, [1, 1, 1], false));
+        assert!(holds_colour_twin(WHOLE, [1, 1, 2], true));
+        assert!(holds_colour_twin([0, 1, 0, 1, 0, 2], [1, 1, 2], true));
+        assert!(holds_colour_twin([0, 1, 0, 1, 1, 1], [1, 1, 2], true));
+        // The depth plane alone; a flat index of each plane.
+        assert!(!holds_colour_twin([0, 1, 0, 1, 0, 1], [1, 1, 2], true));
+        assert!(!holds_colour_twin([0, 0, 0, 0, 0, 0], [1, 1, 2], true));
+        assert!(holds_colour_twin([1, 0, 0, 0, 0, 0], [1, 1, 2], true));
+        // Mips and slices.
+        assert!(!holds_colour_twin(WHOLE, [2, 1, 1], false));
+        assert!(!holds_colour_twin(WHOLE, [1, 4, 2], true));
+    }
 }
 
 /// Outcome of [`HostList::twin_out`]: `left_written` when the caller must
@@ -26376,6 +26765,17 @@ impl MeterReport {
             du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
             du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
         );
+        let late: [u64; 3] = std::array::from_fn(|i| TWINS_LATE[i].load(Ordering::Relaxed));
+        if late[0] != 0 {
+            tracing::info!(
+                "copies of depth textures into their twins left due at the title's barrier (LARP_TWIN_GIVE_LATE), \
+                 so far: {}, of them {} written over whole by a dispatch and {} never needed, the copy back left \
+                 out too",
+                late[0],
+                late[1],
+                late[2],
+            );
+        }
         tracing::debug!(
             "list upload buffers (LARP_UPLOAD_POOL), so far: {} taken from the pool, {} made for it, {} given \
              back, {} let go; {:.1} MB in the pool",

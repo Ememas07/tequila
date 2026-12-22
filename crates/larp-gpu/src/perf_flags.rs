@@ -269,6 +269,15 @@ pub(crate) fn copy_batch_barriers() -> bool {
     opt_in(&CHOICE, "LARP_COPY_BATCH_BARRIERS", "collapsed copy-after batch barriers")
 }
 
+/// Depth textures' twins given their texture's contents only ahead of the
+/// first command that may need them, and not at all where none does
+/// (`crate::host::HostList::twin_in`; default OFF, `1` enables, [`opt_in`]).
+#[inline]
+pub(crate) fn twin_give_late() -> bool {
+    static CHOICE: OnceLock<Explicit> = OnceLock::new();
+    opt_in(&CHOICE, "LARP_TWIN_GIVE_LATE", "depth twins given their texture's contents at the first need")
+}
+
 /// Wave 4: batch graphics prelude lists into ExecuteCommandLists (default ON; `0`/`off` disables).
 #[allow(dead_code)]
 #[inline]
