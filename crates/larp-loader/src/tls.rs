@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
-use std::ops::{Bound, Range};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
@@ -880,35 +880,73 @@ fn emit_slide_inline_tls(code: &mut [u8], at: usize, end: usize, reg: u8, index:
 /// Checks whether ANY direct branch target across the entire section (including
 /// cross-function / hot-cold split jumps and `.pdata` function entries) lands strictly
 /// inside `(start, end)`, allowing at most one internal `ignore_one` edge (the guard's own `jne`).
-fn has_interior_target(
-    targets: &BTreeMap<u64, usize>,
-    start: u64,
-    end: u64,
-    ignore_one: Option<u64>,
-) -> bool {
-    targets
-        .range((Bound::Excluded(start), Bound::Excluded(end)))
-        .any(|(&t, &cnt)| cnt > 1 || ignore_one != Some(t))
+fn has_interior_target(targets: &[u64], start: u64, end: u64, ignore_one: Option<u64>) -> bool {
+    let from = targets.partition_point(|&t| t <= start);
+    let mut inside = targets[from..].iter().take_while(|&&t| t < end);
+    match inside.next() {
+        None => false,
+        Some(&t) => ignore_one != Some(t) || inside.next().is_some(),
+    }
+}
+
+/// Fewer functions than this are not worth a thread ([`in_parts`]).
+const PART_FUNCS: usize = 4096;
+
+/// `collect` over all of `funcs`, on up to eight threads with a run of them
+/// each: its results, in the order of the runs. For the passes that decode
+/// all of the image's code only to collect something from it, which the
+/// title's start waits for.
+fn in_parts<R: Send>(funcs: &[(u32, u32)], collect: impl Fn(&[(u32, u32)]) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(funcs.len() / PART_FUNCS);
+    if threads < 2 {
+        return vec![collect(funcs)];
+    }
+    let collect = &collect;
+    std::thread::scope(|scope| {
+        let runs: Vec<_> = funcs
+            .chunks(funcs.len().div_ceil(threads))
+            .map(|run| {
+                let thread = std::thread::Builder::new().name("larp-tls-decode".into());
+                thread.spawn_scoped(scope, move || collect(run)).map_err(|_| run)
+            })
+            .collect();
+        runs.into_iter()
+            .map(|run| match run {
+                Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                // No thread for it: done here.
+                Err(run) => collect(run),
+            })
+            .collect()
+    })
 }
 
 /// Collects every direct branch target (conditional/unconditional jump and call) and
 /// `.pdata` function entry across all `.pdata` functions in the section so cross-function
 /// and hot/cold split jumps into an elided span are unconditionally detected.
+/// In address order, each address as often as it is a target.
 fn collect_section_branch_targets(
     code: &[u8],
     section_rva: usize,
     pdata_funcs: &[(u32, u32)],
-) -> BTreeMap<u64, usize> {
+) -> Vec<u64> {
+    let mut targets = in_parts(pdata_funcs, |funcs| branch_targets(code, section_rva, funcs)).concat();
+    // The runs are sorted: this merges them.
+    targets.sort();
+    targets
+}
+
+/// [`collect_section_branch_targets`] of a run of the functions.
+fn branch_targets(code: &[u8], section_rva: usize, pdata_funcs: &[(u32, u32)]) -> Vec<u64> {
     let sec_end_rva = section_rva + code.len();
-    let mut targets: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut targets = Vec::new();
     for &(fb, fe) in pdata_funcs {
         let fb_u = fb as usize;
         let fe_u = fe as usize;
         if fb_u < section_rva || fe_u > sec_end_rva || fe_u <= fb_u {
             continue;
         }
-        // Any function entry is an externally callable target (count >= 2 so it can never be ignored).
-        *targets.entry(fb as u64).or_insert(0) += 2;
+        // Any function entry is an externally callable target (twice, so it can never be ignored).
+        targets.extend([fb as u64; 2]);
         let mut decoder = Decoder::with_ip(
             64,
             &code[(fb_u - section_rva)..(fe_u - section_rva)],
@@ -924,9 +962,40 @@ fn collect_section_branch_targets(
                 FlowControl::UnconditionalBranch
                 | FlowControl::ConditionalBranch
                 | FlowControl::Call => {
-                    *targets.entry(ins.near_branch_target()).or_insert(0) += 1;
+                    targets.push(ins.near_branch_target());
                 }
                 _ => {}
+            }
+        }
+    }
+    targets.sort_unstable();
+    targets
+}
+
+/// The targets of the direct jumps in a run of `.pdata` functions that leave
+/// their own function.
+fn leaving_branch_targets(code: &[u8], section_rva: usize, pdata_funcs: &[(u32, u32)]) -> Vec<u64> {
+    let sec_end_rva = section_rva + code.len();
+    let mut targets = Vec::new();
+    for &(fb, fe) in pdata_funcs {
+        if (fb as usize) < section_rva || (fe as usize) > sec_end_rva || fe <= fb {
+            continue;
+        }
+        let fslice = &code[(fb as usize) - section_rva..(fe as usize) - section_rva];
+        let mut dec = Decoder::with_ip(64, fslice, fb as u64, DecoderOptions::NONE);
+        while dec.can_decode() {
+            let ins = dec.decode();
+            if ins.is_invalid() {
+                break;
+            }
+            if matches!(
+                ins.flow_control(),
+                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
+            ) {
+                let tgt = ins.near_branch_target();
+                if tgt < fb as u64 || tgt >= fe as u64 {
+                    targets.push(tgt);
+                }
             }
         }
     }
@@ -2208,32 +2277,13 @@ fn analyze_keep_tls_index(
     // Collect section-wide direct branch targets from BOTH `.pdata` functions AND non-`.pdata`
     // gaps so Phase 2 detects every cross-unit branch (including gap-to-func and off-boundary
     // targets inside a unit).
-    let mut external_branch_targets_pdata: std::collections::BTreeSet<u64> =
-        std::collections::BTreeSet::new();
+    let external_branch_targets_pdata: std::collections::BTreeSet<u64> =
+        in_parts(pdata_funcs, |funcs| leaving_branch_targets(code, section_rva, funcs))
+            .into_iter()
+            .flatten()
+            .collect();
     let mut external_branch_targets_gap: std::collections::BTreeSet<u64> =
         std::collections::BTreeSet::new();
-    for &(fb, fe) in pdata_funcs {
-        if (fb as usize) < section_rva || (fe as usize) > sec_end_rva || fe <= fb {
-            continue;
-        }
-        let fslice = &code[(fb as usize) - section_rva..(fe as usize) - section_rva];
-        let mut dec = Decoder::with_ip(64, fslice, fb as u64, DecoderOptions::NONE);
-        while dec.can_decode() {
-            let ins = dec.decode();
-            if ins.is_invalid() {
-                break;
-            }
-            if matches!(
-                ins.flow_control(),
-                FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
-            ) {
-                let tgt = ins.near_branch_target();
-                if tgt < fb as u64 || tgt >= fe as u64 {
-                    external_branch_targets_pdata.insert(tgt);
-                }
-            }
-        }
-    }
     for &(gb, ge) in &non_pdata_gaps {
         let gb_off = (gb as usize) - section_rva;
         let ge_off = (ge as usize) - section_rva;
@@ -4156,6 +4206,31 @@ mod tests {
         );
         assert_eq!(rws[0].off, ck_scaled);
         assert_eq!(rws[0].base_reg, 1);
+    }
+
+    #[test]
+    fn collected_parts_come_back_whole_and_in_order() {
+        for n in [0, 1, PART_FUNCS, 2 * PART_FUNCS, 9 * PART_FUNCS + 7] {
+            let funcs: Vec<(u32, u32)> = (0..n as u32).map(|i| (i, i + 1)).collect();
+            let parts = in_parts(&funcs, |run| run.to_vec());
+            assert!(parts.len() <= 8 && (n >= 2 * PART_FUNCS || parts.len() == 1), "{n}");
+            assert_eq!(parts.concat(), funcs);
+        }
+    }
+
+    #[test]
+    fn interior_targets_ignore_only_the_one_edge() {
+        let at = [0x1000, 0x1004, 0x1006, 0x1006, 0x1010];
+        let inside = |start, end, ignore| has_interior_target(&at, start, end, ignore);
+        // Both ends are outside.
+        assert!(!inside(0x1000, 0x1004, None));
+        assert!(!inside(0x1006, 0x1010, None));
+        assert!(inside(0x1000, 0x1005, None));
+        assert!(!inside(0x1000, 0x1005, Some(0x1004)));
+        // Another one beside it, and one met twice.
+        assert!(inside(0x1000, 0x1008, Some(0x1004)));
+        assert!(inside(0x1004, 0x1008, Some(0x1006)));
+        assert!(!has_interior_target(&[], 0, u64::MAX, None));
     }
 
     #[test]
