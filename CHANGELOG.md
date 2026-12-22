@@ -1,5 +1,58 @@
 # Changelog — Tequila
 
+## v0.6.0-test.1 (2026-12-22) — Test build: Beer RR, smoother play, DualSense
+
+**A test build, not a public release.** Most of what is below has been measured or tried on one PC only (RTX 4080 SUPER, Intel i5-14600KF, 32 GB). That is what this build is for: tell us what is fixed, the same or worse for you.
+
+**Your shaders are rebuilt once:** the shader translator changed. Later starts are fast again.
+
+### New
+- **Beer RR, sharper ray traced reflections:** DLSS Ray Reconstruction now gets the raw reflection rays instead of reflections the game has already blurred. Water, wet roads, glass and car paint keep more detail. It needs DLSS with Ray Reconstruction and takes effect at the next start. In the launcher: Settings → Upscaling & Frame Gen. In game: F10. Off by default.
+- **PS5 Pro Max preset:** the PS5 Pro preset with Beer RR on top, beside Series S, Series X and PS5 Pro on the Play page.
+
+### Smoother
+- **Fewer stutters:** upscaler features, ray tracing passes, texture heaps and frame generation buffers are made ahead of time instead of in the middle of play, copies back to system memory have a queue of their own, and F10 no longer holds the picture while it is painted.
+- **Less work for the graphics card:** 50 new and about 100 revised hand-written shaders for lighting, sun shadows, fog, clouds and ray tracing.
+- **Less video memory:** heaps that are no longer needed are given back, small textures and buffers share heaps, and old render targets go before a quality change makes the new ones. Trimming on 12 GB cards no longer has gaps.
+- **Intel P+E processors:** the launcher's "Intel P+E cores" profile records on eight threads instead of five. In a busy city scene this gave 36 instead of 31 fps on an i5-14600KF.
+- **Faster loading:** the game's code is prepared on several threads and the waits while a save loads are shorter.
+
+### Fixed — picture
+- **Shimmering edge of the sun's shadow**, most visible behind moving cars.
+- **Interface smeared in generated frames:** DLSS Frame Generation is now told where the interface is.
+- **Interface too dark or too bright in HDR10:** it is laid over the picture at the brightness the game asks for.
+- **Black dots:** a broken pixel in the picture given to DLSS is filled from the pixels around it. FSR and XeSS now get the same cleaned picture.
+- **Shadow stripes from headlights and lamps**, and layers of dirt or paint that showed through where they are painted over.
+
+### Fixed — freezes and crashes
+- **The game standing still for good** when it leaves one of its own locks taken: the lock is given back, and the log says which one it was.
+- **Crash when the processor is overloaded:** the game now waits for a free job slot instead of ending.
+- **Streaming when Windows is short of memory:** a failed read is tried again instead of being given up.
+- **Weather stuck after a mission or a script.**
+
+### Fixed — controls, saves and settings
+- Quick presses on a controller are kept when a frame is slow, and PlayStation controllers are read while rumble is being sent.
+- Mouse wheel notches no longer run together, and turning the wheel back works at once.
+- Changing one key in F10 no longer moves others, and a bad line in `bindings.ini` no longer turns the keyboard and mouse off.
+- The mouse comes back at full rate after an overlay such as NVIDIA's (Alt+Z) is closed.
+- Saving no longer fails while a virus scanner or a sync client looks at the new files, or while DLSS 5 is on.
+- A launcher setting this version does not know no longer blocks Save and Play.
+
+### DualSense, controller lights, photos and Discord (by Ememas07)
+- **DualSense haptics** over USB and Bluetooth, with the strength and the engine feel of the PS5 version. The **controller's speaker** plays phone calls and the police radio over USB. Each has its own volume.
+- **Light bar:** it no longer turns off or stays on one colour after switching windows. DualSense and Xbox / other controllers have separate settings.
+- **RGB lights of other controllers** such as GameSir (PadLights). Your own can be added in `PadLights.ini`.
+- **Photo Mode pictures** are saved to `Pictures\Grand Theft Auto VI`, in SDR and HDR10.
+- **Discord Rich Presence:** friends see that you are playing and what you are doing. It is on by default: Settings → Game & Paths → Discord Rich Presence turns it off.
+
+### Known issues
+- Changing the DLSS mode in F10 can hold the game for one to two seconds.
+- Memory use still grows in long sessions.
+- The texts of the new launcher options are in English in every language for now, except those of Beer RR and PS5 Pro Max.
+
+### Credits
+Thanks to **Ememas07** for the DualSense, light, photo and Discord work, to **larp-more-better** for Beer RR and the DualSense audio code, to **WaterFB** for PadLights, and to **skuza** (VODKA) for fixes adapted from v0.9.0. See [ATTRIBUTION.md](ATTRIBUTION.md).
+
 ## v0.5.2 (2026-12-21) — Less grain and flicker, fewer freezes
 
 **No shader rebuild:** the shader translator is the same as in 0.5.1, so your shader cache is kept. Only the two local shadow shaders below are rebuilt, in a fraction of a second.

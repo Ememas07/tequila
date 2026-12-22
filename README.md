@@ -2,7 +2,7 @@
 
 **[💬 Join Tequila on Fluxer](https://fluxer.gg/bRXXJq3X)** · **[☕ Support on Buy Me a Coffee](https://buymeacoffee.com/recompdev)**
 
-**Tequila v0.5.2** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
+**Tequila v0.6.0 (test build)** is a Windows D3D12 compatibility runtime and custom desktop launcher compiled with **Fat LTO (`x86-64-v3` / AVX2, `codegen-units=1`)**, focused on clean visuals, smooth frame pacing, and stability on NVIDIA RTX GPUs (8 GB to 16 GB+) and modern multi-core CPUs.
 
 > **GPU support: NVIDIA RTX only.** AMD Radeon and Intel Arc GPUs are **not supported**.
 
@@ -16,6 +16,17 @@
 - **Support development:** [Buy Me a Coffee](https://buymeacoffee.com/recompdev)
 
 ---
+
+## What's New in v0.6.0 (test build)
+
+Shaders are rebuilt once.
+
+- **Beer RR:** sharper ray traced reflections with DLSS Ray Reconstruction, and a **PS5 Pro Max** preset that turns it on.
+- **Smoother:** fewer stutters, less work for the graphics card, less video memory, faster loading.
+- **Intel P+E processors:** better performance in busy scenes with the "Intel P+E cores" profile.
+- **Picture:** steadier sun shadow edges, a clean interface with Frame Generation and in HDR10.
+- **DualSense:** PS5 haptics over USB and Bluetooth, speaker and police radio over USB; lights of GameSir and other RGB controllers.
+- **Photo Mode pictures** saved to your Pictures folder, and **Discord Rich Presence** (can be turned off).
 
 ## What's New in v0.5.2
 
@@ -59,7 +70,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 
 - **Updating from an earlier Tequila release:** open **`tequila-launcher.exe`** and click the version button at the top right for a 1-click update, or extract **`tequila-win64.zip`** into a fresh folder. Your saves and `settings.ini` are preserved.
 - **Fresh install:** download **`tequila-win64.zip`** from **Releases**, extract it, run **`tequila-launcher.exe`**, select your game folder, and install the official runtimes from the **Runtimes** tab.
-- **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating from 0.5.0 or 0.5.1 to 0.5.2 keeps your shader cache.
+- **First launch:** shaders are compiled once on a fresh install; later launches are fast. Updating to 0.6 compiles them once more.
 - **Mods & advanced tuning:** see [docs/mods.md](docs/mods.md), [docs/frame-warp.md](docs/frame-warp.md), and [docs/RECOMMENDED_CONFIG.md](docs/RECOMMENDED_CONFIG.md).
 
 ---
@@ -69,7 +80,7 @@ Full release history: [CHANGELOG.md](CHANGELOG.md).
 Requirements: Rust toolchain (`x86_64-pc-windows-msvc`), LLVM/Clang, Windows SDK, `dxc.exe`, and Node.js 22+ (for the launcher frontend).
 
 ```powershell
-$env:TEQUILA_BUILD_ID = "0.5.2"
+$env:TEQUILA_BUILD_ID = "0.6.0-test.1"
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3 -C lto=fat -C codegen-units=1"
 cargo build --release --locked -p larp --bin tequila
 ```
