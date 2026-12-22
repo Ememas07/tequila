@@ -1129,6 +1129,9 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// How many console groups along x, y and z a host group of it runs
+    /// (`crate::shader_replace::merged_groups`): 1 each but for a few compute replacements.
+    pub(crate) merged_groups: [u32; 3],
     /// Its W11 constant-specialized twin, made beside the base PSO with the
     /// same root signature (`super::dual`): what a command runs only when
     /// its guard proves every assumed word ([`HostPipeline::pso_for_roots`],
@@ -2061,6 +2064,11 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            // A program that is told its first group counts the console's groups.
+            let merged_groups = bound.first().filter(|_| group_base.is_none()).map_or([1; 3], |stage| {
+                let dxil = dxils[0].as_deref().unwrap_or_default();
+                crate::shader_replace::merged_groups(&stage.shader.hash, stage.translated().threads, dxil)
+            });
             let uber = if super::dual::enabled() {
                 bound.first().and_then(|stage| super::dual::compute(stage, dxils[0].as_deref()?, &host.device, &root, &name))
             } else {
@@ -2092,6 +2100,7 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                merged_groups,
             });
         }
         let Some(g) = g else {
@@ -2171,6 +2180,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                merged_groups: [1; 3],
             });
         }
 
@@ -2358,6 +2368,7 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            merged_groups: [1; 3],
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

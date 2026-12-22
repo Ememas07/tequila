@@ -542,6 +542,43 @@ fn host_allows(hash: u64, nvidia: bool, max_wave: u32) -> bool {
     !(WAVE32_ONLY.contains(&hash) && max_wave < 32)
 }
 
+/// Replacements whose host group does the work of several console groups, and
+/// of how many along x, y and z ([`merged_groups`]). Only for programs that are
+/// dispatched directly and take their place from `SV_DispatchThreadID` alone.
+const MERGED: [(u64, [u32; 3]); 1] = [(0x34fb_51b8_a031_2e82, [1, 2, 1])];
+
+/// How many console groups along x, y and z one host group of compute program
+/// `hash` runs, for the host to dispatch that many times fewer: with the
+/// console's count the card also starts the groups past them, which only leave
+/// at the program's bounds test. `threads` is the console's group and `dxil`
+/// the code in use. 1 each for a program not in [`MERGED`], and where that code
+/// has another group than the list says (its translation, another pack's file).
+///
+/// `LARP_MERGED_GROUPS` (default on; `0`, `off`, `false` or `no` turns it off).
+pub(crate) fn merged_groups(hash: &str, threads: Option<[u32; 3]>, dxil: &[u8]) -> [u32; 3] {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| crate::renderopt::enabled_by_default("LARP_MERGED_GROUPS"));
+    let host = || group_size(&Container::parse(dxil).ok()?);
+    on.then(|| merged_as_listed(hash, threads?, host)).flatten().unwrap_or([1; 3])
+}
+
+/// What [`MERGED`] says of `hash`, if a `host` group is that many of the
+/// console's `threads`.
+fn merged_as_listed(hash: &str, threads: [u32; 3], host: impl FnOnce() -> Option<[u32; 3]>) -> Option<[u32; 3]> {
+    let hash = ReplacementHash::parse(hash)?.0;
+    let &(_, times) = MERGED.iter().find(|(listed, _)| *listed == hash)?;
+    let host = host()?;
+    (0..3).all(|d| threads[d].checked_mul(times[d]) == Some(host[d])).then_some(times)
+}
+
+/// The `numthreads` of a compute container: in `PSV0`'s runtime info from its
+/// version 2 (48 bytes, after the word with that size) on.
+fn group_size(c: &Container) -> Option<[u32; 3]> {
+    let psv = c.part(FourCC::PSV0)?.data;
+    let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?));
+    (word(0)? >= 48).then_some([word(40)?, word(44)?, word(48)?])
+}
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the `(nvidia, max_wave)` host [`host`] reports.
@@ -2262,6 +2299,62 @@ mod tests {
             if has_wavesize32(&path, &dir, &mut seen) {
                 let (hash, _, _) = key(name, ".hlsl").expect("valid replacement hlsl name");
                 assert!(wave32_set.contains(&hash.0), "{name} uses [WaveSize(32)] but is missing from WAVE32_ONLY");
+            }
+        }
+    }
+
+    #[test]
+    fn merged_groups_are_those_of_the_code_in_use() {
+        use super::{MERGED, group_size, merged_as_listed};
+        const GI: &str = "34fb51b8a0312e82";
+        let console = [8, 4, 1];
+        assert_eq!(merged_as_listed(GI, console, || Some([8, 8, 1])), Some([1, 2, 1]));
+        // Its translation, and code whose group has the size but not the shape.
+        assert_eq!(merged_as_listed(GI, console, || Some(console)), None);
+        assert_eq!(merged_as_listed(GI, console, || Some([16, 4, 1])), None);
+        assert_eq!(merged_as_listed(GI, console, || None), None);
+        // A program not listed is not even read.
+        assert_eq!(merged_as_listed("577248728544d74b", [64, 1, 1], || panic!("read")), None);
+
+        // The size as a container has it, and one of a version without it.
+        let container = |info: u32| {
+            let mut psv = info.to_le_bytes().to_vec();
+            psv.resize(4 + info as usize, 0);
+            if info >= 48 {
+                for (d, n) in [8u32, 8, 1].into_iter().enumerate() {
+                    psv[40 + 4 * d..44 + 4 * d].copy_from_slice(&n.to_le_bytes());
+                }
+            }
+            psv.extend(0u32.to_le_bytes());
+            let mut c = b"DXBC".to_vec();
+            c.extend([0; 16]);
+            for word in [1, 44 + psv.len() as u32, 1, 36] {
+                c.extend(u32::to_le_bytes(word));
+            }
+            c.extend(b"PSV0");
+            c.extend((psv.len() as u32).to_le_bytes());
+            c.extend(psv);
+            c
+        };
+        let size = |info| group_size(&larp_shader::Container::parse(&container(info)).expect("a container"));
+        assert_eq!(size(52), Some([8, 8, 1]));
+        assert_eq!(size(48), Some([8, 8, 1]));
+        assert_eq!(size(36), None);
+
+        // Each source declares a group the listed factors divide, and takes its place
+        // from the thread's number alone: neither from the group's nor from the host's group base.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for (hash, times) in MERGED {
+            let path = dir.join(format!("{hash:016x}.compute.hlsl"));
+            let text = std::fs::read_to_string(&path).expect("the source of a listed program");
+            let code: String =
+                text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            let threads = code.split("[numthreads(").nth(1).and_then(|r| r.split(')').next()).expect("numthreads");
+            let threads: Vec<u32> = threads.split(',').map(|n| n.trim().parse().expect("a number")).collect();
+            assert!((0..3).all(|d| threads[d] % times[d] == 0), "{hash:016x}: {threads:?} by {times:?}");
+            assert!(code.contains("SV_DispatchThreadID"), "{hash:016x}");
+            for other in ["SV_GroupID", "SV_GroupThreadID", "SV_GroupIndex", "groupshared"] {
+                assert!(!code.contains(other), "{hash:016x} reads {other}");
             }
         }
     }

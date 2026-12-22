@@ -141,7 +141,9 @@ samplers from the console's sampler words. One the translation uses for comparis
 - **Compute.** The host dispatches one group per console group, as many as the console asks (`SV_GroupID`
   is the console's group, plus `Other(260)` in x where listed). Keep the console's group size
   (`[numthreads]` of the translated program) unless the program is written to do one console group's work
-  with another. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
+  with another. A program whose group does several console groups' work goes into `MERGED`
+  (`crates/larp-gpu/src/shader_replace.rs`), and the host then dispatches that many times fewer: without it
+  the groups past the work are started only to leave. Host waves are 32 lanes on this card; `[WaveSize(64)]` needs a host that supports it.
 - **Vertex, pixel, mesh.** The signatures must be the translated program's: the same semantics, indices,
   registers, masks and component types (the input layout and the other stage are the title's and the
   translator's). Pixel outputs are plain 32-bit values. A mesh program keeps the console's lanes per group,

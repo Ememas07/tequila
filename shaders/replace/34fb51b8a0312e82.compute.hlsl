@@ -26,18 +26,18 @@
 // - Every radiance store is finite and in [0, 65504] (a non-finite texel is written as 0). Finite in-range
 //   results are bit-identical.
 //
-// Group shape. The console group is 8x4 (one wave), and the host dispatches one group per console group
-// (crates/larp-gpu/src/draw.rs `groups_of`, from the console's size). Ada (SM 8.9) keeps at most 24
+// Group shape. The console group is 8x4 (one wave). Ada (SM 8.9) keeps at most 24
 // resident thread groups per SM, so one-wave groups cap the SM at 24 of its 48 warps whatever the
 // register count. Each host group here is 8x8 (two waves, each the same 8x4 footprint a console group
 // had), and a pixel is SV_DispatchThreadID.xy as before, so host group (x, y) does the work of console
 // groups (x, 2y) and (x, 2y + 1). The tile mask is uniform across that footprint (no group-shared
 // memory or implicit derivatives) and every output it writes is its own pixel's (or, for even pixels,
-// its half-res pixel's), so each pixel is computed by one thread exactly as before. Host groups with
-// 8y >= 4 * (console groups in y) see only rows past the screen and return at the bounds test below:
-// the program has no group base, runs once a frame (LARP_CARD_TIMES: 1.0 dispatch a frame) and its
-// full-screen outputs are read whole, so its one dispatch covers the screen (at 2160 rows, 540 console
-// groups in y: exactly 270 working host groups).
+// its half-res pixel's), so each pixel is computed by one thread exactly as before. The host dispatches
+// half the console's groups in y (`MERGED`, crates/larp-gpu/src/shader_replace.rs); at 2160 rows, 540
+// console groups in y, 270 host groups. With LARP_MERGED_GROUPS=0 it dispatches them all, and those with
+// 8y >= 4 * (console groups in y) see only rows past the screen and return at the bounds test below: the
+// program has no group base, runs once a frame (LARP_CARD_TIMES: 1.0 dispatch a frame) and its
+// full-screen outputs are read whole, so its one dispatch covers the screen.
 
 cbuffer UserData : register(b0, space0)
 {

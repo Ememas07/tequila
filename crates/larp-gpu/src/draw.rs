@@ -10193,6 +10193,7 @@ impl State {
         if gather.before {
             crate::barriers::sync_wait(list);
         }
+        let [x, y, z] = merged_dispatch([x, y, z], p.merged_groups);
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -15401,6 +15402,13 @@ fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], b
     let x = if has_group_base { groups[0] } else { groups[0].min(most) };
     let out = [x, groups[1].min(most), groups[2].min(most)];
     (out, out != groups)
+}
+
+/// The host groups that run `groups` console groups, `merged` of them each
+/// (`HostPipeline::merged_groups`); the last one along a dimension may have
+/// fewer to run, and its threads past them leave at the program's bounds test.
+fn merged_dispatch(groups: [u32; 3], merged: [u32; 3]) -> [u32; 3] {
+    std::array::from_fn(|d| groups[d].div_ceil(merged[d]))
 }
 
 /// Says a clamped dispatch once per pipeline and size (up to
@@ -21005,7 +21013,7 @@ mod promoted_stage_cache_tests {
 
 #[cfg(test)]
 mod heap_table_and_dispatch_tests {
-    use super::{CLAMP_SIGNATURES, HeapTable, clamp_direct_dispatch, first_clamp_signature};
+    use super::{CLAMP_SIGNATURES, HeapTable, clamp_direct_dispatch, first_clamp_signature, merged_dispatch};
 
     #[test]
     fn fast_heap_tables_answer_only_the_same_list_heaps_and_epoch() {
@@ -21030,6 +21038,15 @@ mod heap_table_and_dispatch_tests {
         // With group_base the caller splits x; y and z still clamp.
         assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
         assert_eq!(clamp_direct_dispatch([131_072, 65_536, 2], true), ([131_072, 65_535, 2], true));
+    }
+
+    #[test]
+    fn merged_dispatches_cover_the_consoles_groups_and_no_more() {
+        assert_eq!(merged_dispatch([480, 540, 1], [1, 2, 1]), [480, 270, 1]);
+        // An odd count keeps its last console group; nothing asked is nothing run.
+        assert_eq!(merged_dispatch([320, 181, 1], [1, 2, 1]), [320, 91, 1]);
+        assert_eq!(merged_dispatch([480, 0, 1], [1, 2, 1]), [480, 0, 1]);
+        assert_eq!(merged_dispatch([7, 5, 3], [1; 3]), [7, 5, 3]);
     }
 
     #[test]
